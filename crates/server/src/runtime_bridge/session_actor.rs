@@ -375,7 +375,7 @@ fn api_child_settings(settings_json: &str) -> Result<subagent::api::ChildSetting
     let private = || Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION");
     let child = settings.get("api_child").filter(|child| !child.is_null()).ok_or_else(private)?;
     let child: subagent::api::ChildSettings = serde_json::from_value(child.clone())?;
-    if child.native_claude {
+    if child.calls_tools_itself() {
         return Err(private());
     }
     Ok(child)

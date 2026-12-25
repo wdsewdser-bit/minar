@@ -223,7 +223,7 @@ impl RuntimeService {
         } else {
             parent.permissions.clone()
         };
-        let meter = recipe.settings.native_claude.then(|| {
+        let meter = recipe.settings.calls_tools_itself().then(|| {
             let job = saved.job.as_ref().map(|(job, _)| job.clone());
             ChildUsageMeter::new(self.store.clone(), parent_id.clone(), job, terminal, saved.started_at)
         });

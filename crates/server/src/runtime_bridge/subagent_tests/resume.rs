@@ -317,6 +317,7 @@ async function turn(p, env) {
             assert!(text.contains("native_claude_session_unavailable_reconstructed_from_history"));
         }
         assert_eq!(settings()["api_child"]["native_claude"], true);
+        assert_eq!(settings()["api_child"]["channel"], "claude_sdk");
         assert_eq!(f.events(&old_id, "run.finished").len(), 2);
     }
 

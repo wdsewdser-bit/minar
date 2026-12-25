@@ -12,7 +12,8 @@ fn admitted(f: &Fixture, parent: &str, background: bool) -> HotChild {
         call: call.into(),
         team: None,
     });
-    let settings = ChildSettings { readonly: true, max_rollovers: 2, native_claude: true };
+    let channel = Some(harness_types::ChannelKind::ClaudeSdk);
+    let settings = ChildSettings { readonly: true, max_rollovers: 2, channel };
     let mut features = HarnessFeatures::ultra_saver();
     settings.restrict(&mut features);
     let run = sessions::ChildRun {

@@ -8,7 +8,8 @@ impl SessionToolRunner {
     pub(super) async fn run_agy_child(&self, mut dispatch: api::Dispatch<'_>) -> api::Report {
         let (plan, registry) = (dispatch.plan, dispatch.route.registry.clone());
         let child_id = plan.child_id.as_str();
-        let settings = api::ChildSettings { readonly: plan.readonly, max_rollovers: 0, native_claude: false };
+        let channel = Some(ChannelKind::AgyCli);
+        let settings = api::ChildSettings { readonly: plan.readonly, max_rollovers: 0, channel };
         let (runner, features) = self.agy_child_runner(&registry, child_id, settings, dispatch.approvals.take());
         let schema = match &dispatch.route.fork {
             Some(fork) => fork.prefix.1.clone(),

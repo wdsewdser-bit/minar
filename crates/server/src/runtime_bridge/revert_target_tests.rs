@@ -237,7 +237,7 @@ fn admit_rewind_team_child(f: &Fixture, parent: &str, child: &str, kind: harness
         tier: Tier::Med,
         thinking: ThinkingLevel::Off,
         features: &HarnessFeatures::default(),
-        api: Some(subagent::api::ChildSettings { readonly: false, max_rollovers: 0, native_claude: false }),
+        api: Some(subagent::api::ChildSettings { readonly: false, max_rollovers: 0, channel: None }),
         job: Some(BackgroundSubagentJob {
             id: format!("job-{child}"),
             parent: parent.into(),

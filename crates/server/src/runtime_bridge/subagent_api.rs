@@ -207,7 +207,7 @@ impl SessionToolRunner {
         let job = dispatch.job().map(|job| (job.id.clone(), job.origin_run.clone()));
         // Native residents can also span several real requests per resume;
         // reuse the same live snapshot and final overwrite as the Claude path.
-        let meter = (settings.native_claude || resident).then(|| {
+        let meter = (settings.calls_tools_itself() || resident).then(|| {
             let job = job.as_ref().map(|(job, _)| job.clone());
             ChildUsageMeter::new(self.store.clone(), self.session_id.clone(), job, dispatch.terminal, started_at)
         });
@@ -271,14 +271,15 @@ impl SessionToolRunner {
         if plan.resumes() && resident && claude.is_some() && !continues {
             return Err("The resident's native Claude session is unavailable; dispatch a fresh resident instead of silently resetting it".into());
         }
-        Ok((ChildSettings { readonly: plan.readonly, max_rollovers, native_claude: claude.is_some() }, continues))
+        let channel = route.registry.channel(&route.provider_id, Some(&self.session_id));
+        Ok((ChildSettings { readonly: plan.readonly, max_rollovers, channel }, continues))
     }
 
     fn child_features(&self, dispatch: &Dispatch<'_>, settings: ChildSettings) -> HarnessFeatures {
         let route = &dispatch.route;
         let mut features = self.features.lock().expect("features").clone();
         settings.restrict(&mut features);
-        if settings.native_claude {
+        if settings.calls_tools_itself() {
             features.enable_thinking_tail_strip = false;
             features.enable_browser &= self.browser.enabled();
         }
@@ -362,7 +363,7 @@ impl SessionToolRunner {
         // Rebuilt Harness messages are supplied directly to API providers. An
         // SDK turn without a native session sends only the latest user prompt,
         // so it still needs the public history fallback even if replay succeeded.
-        let remembers = if settings.native_claude {
+        let remembers = if settings.calls_tools_itself() {
             continues
         } else {
             context.as_ref().is_some_and(|c| !c.window_messages.is_empty() || c.completed_turns != 0)
@@ -376,7 +377,7 @@ impl SessionToolRunner {
         } else {
             format!("[Resumed Subagent Context Fallback]\n{summary}\n\n[Follow-up Task]\n{brief}")
         };
-        let reason = if settings.native_claude {
+        let reason = if settings.is_claude() {
             "native_claude_session_unavailable_reconstructed_from_history"
         } else {
             "native_api_child_history_unavailable_reconstructed_from_summary"
@@ -425,7 +426,7 @@ impl SessionToolRunner {
 
     /// The first message of the child: its brief, the terms of its team card, and how to work across windows.
     fn first_request(&self, dispatch: &Dispatch<'_>, recipe: &ActorRecipe, brief: String) -> TurnRequest {
-        let claude = recipe.settings.native_claude;
+        let claude = recipe.settings.is_claude();
         let brief = match &recipe.team_job {
             Some(job) => {
                 format!("{brief}\n\n[Team card]\n{}", self.team_terms(&dispatch.plan.child_id, job, recipe.team_lead))
@@ -485,7 +486,7 @@ impl SessionToolRunner {
     /// terminal is the job notification, which the same HotChild snapshot re-issues on the new version.
     fn can_move(&self, dispatch: &Dispatch<'_>, recipe: &ActorRecipe, resident: bool) -> bool {
         let background = dispatch.background.is_some();
-        if !recipe.settings.native_claude {
+        if !recipe.settings.is_claude() {
             return background && recipe.team_job.is_none() && !recipe.team_lead && !resident;
         }
         let call_id = dispatch.terminal.call_id.as_str();
@@ -544,7 +545,7 @@ impl SessionToolRunner {
             approvals,
         );
         registry.configure_keeper_tool_runner(&mut runner);
-        if settings.native_claude {
+        if settings.is_claude() {
             registry.configure_keeper_bash(&runner);
         }
         runner.window_server = Arc::downgrade(&registry.bridge_mcp());

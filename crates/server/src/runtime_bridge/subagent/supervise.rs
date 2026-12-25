@@ -162,7 +162,7 @@ impl Watch<'_> {
                 streamed.to_owned()
             }
         };
-        if self.saved.recipe.settings.native_claude {
+        if self.saved.recipe.settings.calls_tools_itself() {
             self.record_error(outcome);
         }
         let run_id = outcome.run_id.clone();
@@ -321,7 +321,7 @@ impl Watch<'_> {
 
     /// File changes of tools that ended after the actor stopped collecting. Read them after its shutdown.
     fn uncollected_changes(&self) -> usize {
-        if !self.saved.recipe.settings.native_claude {
+        if !self.saved.recipe.settings.calls_tools_itself() {
             return 0;
         }
         let late = self.registry.bridge_mcp().take_completed(&self.saved.child_id);

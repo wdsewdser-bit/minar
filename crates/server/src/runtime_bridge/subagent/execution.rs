@@ -96,7 +96,7 @@ impl Execution {
         partial: SubagentPartialState,
     ) -> Self {
         let (settings, team) = (recipe.settings, recipe.team_job.is_some());
-        let claude = settings.native_claude.then_some(ClaudeChild {
+        let claude = settings.is_claude().then_some(ClaudeChild {
             team,
             team_resume: recipe.team_resume,
             max_rollovers: settings.max_rollovers,
