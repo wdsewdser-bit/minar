@@ -43,6 +43,20 @@ pub(super) fn insert_dedupe_in_tx(
     )?)
 }
 
+/// Runs the write of a command that adds no event. A repeat of the command writes nothing and gets the first reply.
+pub(super) fn accept_in_tx(
+    tx: &Transaction<'_>,
+    cmd: &IdempotentCommand,
+    write: impl FnOnce(&Transaction<'_>) -> std::result::Result<Value, StoreError>,
+) -> std::result::Result<Value, StoreError> {
+    if let Some(reply) = query_dedupe_in_tx(tx, cmd)? {
+        return Ok(reply);
+    }
+    let reply = write(tx)?;
+    insert_dedupe_only_in_tx(tx, cmd, &reply.to_string())?;
+    Ok(reply)
+}
+
 /// Like `insert_dedupe_in_tx`, for a command that wrote no event: it refers to the newest event of all streams.
 pub(super) fn insert_dedupe_only_in_tx(
     tx: &Transaction<'_>,

@@ -223,7 +223,6 @@ impl RuntimeService {
                 workspace_root: stored.workspace_root,
                 features,
                 policy_id,
-                tool_runner: Arc::clone(&runner) as Arc<dyn ToolRunner>,
                 session_tool_runner: runner,
                 observations,
                 _job_notifications: job_notifications,
