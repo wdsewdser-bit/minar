@@ -260,7 +260,7 @@ export function createInteractiveQuery({
             "PTY_REWIND_UNAVAILABLE",
             "Interactive Claude CLI does not support verified rewind, fork or ephemeral conversations.",
           );
-        // 工具只经 Harness MCP 暴露，权限在服务端校验；内置工具由 --tools '' 关闭。
+        // The built-in tools are off (--tools '').
         // Tools come only from the Harness MCP servers, which enforce permissions server-side.
         if (options.hooks)
           throw ptyError(
@@ -276,7 +276,7 @@ export function createInteractiveQuery({
         const sid = options.resume ?? randomUUID();
         if (!UUID.test(sid)) throw ptyError("PTY_INVALID_SESSION", "Invalid Claude session UUID");
         const projects = path.join(cliEnv.CLAUDE_CONFIG_DIR, "projects");
-        // 服务端传 \\?\ 扩展路径，JS 版 realpathSync 会对它报 EISDIR / The server passes \\?\ paths, which only the native realpath accepts.
+        // The server passes \\?\ paths, which only the native realpath accepts.
         const cwd = fs.realpathSync.native(options.cwd);
         const resumeFile = path.join(projects, cwd.replace(/[^a-zA-Z0-9]/g, "-"), sid + ".jsonl");
         if (options.resume) {
@@ -284,7 +284,7 @@ export function createInteractiveQuery({
           if (!fs.existsSync(resumeFile))
             throw ptyError("PTY_RESUME_NOT_FOUND", "找不到独立 CLI 配置中的旧会话。请切回原通道或新建 Harness 会话。");
         }
-        // mcp.json 含会话令牌；目录名带上进程号，桥接崩溃后下次启动能认出并清掉 / mcp.json holds the session token; the pid lets the next start clean up after a crash.
+        // mcp.json holds the session token; the pid lets the next start clean up after a crash.
         tmp = fs.mkdtempSync(path.join(os.tmpdir(), "harness-claude-pty-" + process.pid + "-"));
         const [events, screen, settings, mcp, system, expected] = [
           "events.jsonl",
@@ -524,7 +524,7 @@ export function createInteractiveQuery({
             throw ptyError("PTY_PROMPT_TIMEOUT", "Claude CLI did not confirm the submitted prompt");
           if (stopped && now - stopped.at >= settleMs)
             throw ptyError("PTY_TRANSCRIPT_INCOMPLETE", "Claude CLI stopped without a complete assistant transcript");
-          // 工具执行期间没有新记录，不算静默 / A running tool writes nothing, so its time is not silence.
+          // A running tool writes nothing, so its time is not silence.
           if (!stopped && submittedAt && !openTools.size && now - (activeAt ?? submittedAt) >= turnMs)
             throw ptyError("PTY_TURN_TIMEOUT", "Claude CLI did not report a completed turn before the watchdog");
           try {

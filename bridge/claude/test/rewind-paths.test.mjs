@@ -1,4 +1,3 @@
-// 闪回双路径回归测试与参数校验（可注入假 SDK / 假 CLI + 脱敏夹具，零真实网络请求）。
 // Rewind dual-path regression tests & arg validation (injectable fake SDK/CLI + sanitized fixtures, zero network calls).
 
 import assert from "node:assert/strict";
@@ -171,13 +170,13 @@ test("rewind_both_unavailable_degrades_with_warning_and_rejects_missing_session_
   assert.equal(initRes.capabilities.rewind_available, false);
   assert.ok(emittedEvents.some((e) => e.event === "warning" && e.data.code === "REWIND_UNAVAILABLE_DEGRADED"));
 
-  // 缺 session_id 必须拒绝
+  // Refused without a session_id
   await assert.rejects(
     () => session.sendTurn({ prompt: "rewind no sid", resume_session_at: "anchor-1" }),
     (err) => err.code === "INVALID_ARGUMENT",
   );
 
-  // rewind_available=false 时带 session_id 也必须拒绝
+  // and with one too, when no way to rewind is there.
   await assert.rejects(
     () => session.sendTurn({ prompt: "rewind attempt", session_id: "sess-rw-3", resume_session_at: "anchor-uuid-t3" }),
     (err) => err.code === "REWIND_UNAVAILABLE",
@@ -228,7 +227,7 @@ test("rewind_anchor_tool_use_tool_result_pure_thinking_tail_and_unsafe_rejection
           yield { type: "result", subtype: "success", session_id: "s-anchor-1", result: "done", is_error: false };
         })();
       }
-      // scenario 2: T0(已闭合) -> tool_use(A2 未闭合) 结束
+      // Scenario 2: T0 is complete, then the turn ends with a tool use of A2 that has no result.
       return (async function* () {
         yield { type: "system", subtype: "init", session_id: "s-anchor-1" };
         yield {
@@ -285,7 +284,7 @@ test("rewind_anchor_tool_use_tool_result_pure_thinking_tail_and_unsafe_rejection
   assert.equal(s2.last_assistant_uuid, "A2-unclosed-tool");
   assert.equal(s2.safe_rewind_anchor, "T0-closed");
 
-  // 禁止直接闪回到未闭合 tool_use 的 A2-unclosed-tool
+  // No rewind to the message with the open tool use
   await assert.rejects(
     () => session.sendTurn({ prompt: "bad rewind", session_id: "s-anchor-1", resume_session_at: "A2-unclosed-tool" }),
     (err) => err.code === "UNSAFE_REWIND_ANCHOR",

@@ -1,5 +1,3 @@
-// 默认跳过的真实冒烟测试：仅当 HARNESS_LIVE_SMOKE=1 时执行。
-// 使用默认 ~/.claude 登录（删除 API key 与配置目录覆盖），只清理核实属于本次输出会话的转写及同名附属目录。
 // Default-skipped live smoke test (HARNESS_LIVE_SMOKE=1): default ~/.claude subscription login, temp cwd, precise cleanup.
 
 import assert from "node:assert/strict";
@@ -14,7 +12,6 @@ import { createSmokeCleanup, withDefaultClaudeLogin } from "./live-smoke-helpers
 
 const RUN_LIVE = process.env.HARNESS_LIVE_SMOKE === "1";
 
-// Haiku 有最小可缓存长度（~4k token）：基底过短时缓存读恒为 0，补到约 9k 才能验证缓存命中。
 // Haiku has a minimum cacheable prefix (~4k tokens); pad the base so cache hits are actually exercised.
 const CACHE_PAD = Array.from(
   { length: 500 },
@@ -56,7 +53,7 @@ test("live_smoke_haiku_turn_rewind_and_tail_strip", { skip: !RUN_LIVE }, async (
       assert.equal(initRes.state, SessionState.IDLE);
       assert.equal(initRes.capabilities.rewind_available, true);
 
-      // 1. 普通回合
+      // 1. An ordinary turn
       const t1 = await session.sendTurn({
         prompt: "Remember the codeword ORANGE. Reply with OK.",
         max_thinking_tokens: 2000,
@@ -69,14 +66,14 @@ test("live_smoke_haiku_turn_rewind_and_tail_strip", { skip: !RUN_LIVE }, async (
       const anchorUuid = s1.safe_rewind_anchor;
       assert.ok(anchorUuid);
 
-      // 2. 显式开启尾部剥离
+      // 2. The strip, turned on
       const transcriptFile = path.join(targetProjDir, `${s1.session_id}.jsonl`);
       if (fs.existsSync(transcriptFile)) {
         const stripRes = await session.stripTail({ transcript_path: transcriptFile });
         console.log("[live-smoke] tail_strip:", JSON.stringify(stripRes));
       }
 
-      // 3. 干扰回合 + 闪回回到 turn1 安全锚点
+      // 3. Another turn, then back to the anchor of the first one
       const t2 = await session.sendTurn({
         prompt: "Ignore previous codeword; remember NOISE_999. Reply OK.",
         streaming_input: false,

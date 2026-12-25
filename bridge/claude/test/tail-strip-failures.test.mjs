@@ -93,14 +93,14 @@ test("tail_strip_aborts_rename_on_concurrent_modification", (t) => {
     () =>
       stripTailFile(file, {
         beforeRenameHook: () => {
-          // 模拟并发 CLI 在 rename 前向同文件追加了新行
+          // The CLI adds a line before the rename.
           fs.appendFileSync(file, appendedLine, "utf8");
         },
       }),
     (err) => err instanceof StripConcurrentWriteError && err.code === "CONCURRENT_TRANSCRIPT_MODIFICATION",
   );
 
-  // 并发写入的新内容完好保留，未被旧快照覆盖，且 .tmp- 已清理
+  // The line is still there, and the temporary file is gone.
   const afterRaw = fs.readFileSync(file, "utf8");
   assert.ok(afterRaw.includes("u3-new"));
   assert.deepEqual(
@@ -153,7 +153,7 @@ test("tail_strip_concurrent_append_during_verify_skips_restore_and_preserves_bac
   assert.equal(caughtErr.details.restored, false);
   assert.equal(caughtErr.details.skippedRestoreDueToConcurrentAppend, true);
   assert.ok(fs.existsSync(caughtErr.details.backupPath));
-  // 绝不能用旧备份覆盖外部新追加的数据
+  // The old copy must not replace what another program added.
   assert.ok(fs.readFileSync(file, "utf8").includes("u-appended"));
   assert.ok(warnings.some((w) => w.data.code === "TAIL_STRIP_RESTORE_SKIPPED_CONCURRENT_APPEND"));
   await session.stop();

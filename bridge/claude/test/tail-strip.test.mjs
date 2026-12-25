@@ -113,7 +113,7 @@ test("tail_strip_tool_call_turn_and_tool_result_with_system_reminder_text", (t) 
         ],
       },
     },
-    // Claude Code 的 tool_result 常附带 <system-reminder> text 块，绝不可误判为真实用户输入
+    // Claude Code often adds a <system-reminder> text to a tool result: that is no message of the user.
     {
       type: "user",
       uuid: "u2-tr",
@@ -178,7 +178,7 @@ test("tail_strip_image_only_tail_turn_preserves_prior_turn_thinking", (t) => {
       parentUuid: "a1-th",
       message: { id: "m1", role: "assistant", content: [{ type: "text", text: "Turn 1 reply" }] },
     },
-    // 纯图片用户输入（无 text 块），必须被识别为最后一轮真实输入，不得误删 Turn 1 思考
+    // Only an image, no text: still the last message of the user, so the thinking of turn 1 stays.
     {
       type: "user",
       uuid: "u2-img",
@@ -211,7 +211,7 @@ test("tail_strip_image_only_tail_turn_preserves_prior_turn_thinking", (t) => {
   assert.equal(res.strippedBlocks, 1);
 
   const after = parseTranscriptJsonl(fs.readFileSync(file, "utf8"));
-  // 第一轮思考完整保留 / Turn 1 cached thinking must remain untouched
+  // The thinking of turn 1 is cached and stays as it is.
   assert.equal(after.find((e) => e.uuid === "a1-th").message.content[0].thinking, "cached-turn1-think");
   assert.deepEqual(after.find((e) => e.uuid === "a2-th").message.content, [{ type: "text", text: "I see image" }]);
 });
@@ -275,7 +275,7 @@ test("tail_strip_preserves_protected_last_assistant_uuid_and_terminal_tip", () =
       message: { id: "m1", role: "assistant", content: [{ type: "thinking", thinking: "only" }] },
     },
   ];
-  // 链尾纯思考条目 / 受保护 last_assistant_uuid 不可被物理抹除
+  // The last entry has nothing but thinking, and its uuid is protected: it must not go.
   const res = stripTailFromEntries(entries, { protectedUuids: ["a-only-think"] });
   assert.equal(res.changed, false);
   assert.equal(res.entries.length, 2);

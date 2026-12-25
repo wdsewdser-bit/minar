@@ -1,4 +1,3 @@
-// Claude 订阅桥接会话控制器：严格 8 状态机、单一代际锁、安全异步清理、SDK 优先 + CLI 备用闪回。
 // Claude bridge session controller: strict 8-state FSM, single generation lock, awaited child-tree cleanup, SDK-first + CLI-fallback rewind.
 
 import crypto from "node:crypto";
@@ -54,7 +53,7 @@ export class ClaudeBridgeSession {
     this.channel = options.channel ?? claudeChannel();
     this.interactiveQuery = options.interactiveQuery ?? createInteractiveQuery({ buildCliArgs, leanEnv: LEAN_ENV });
 
-    // 构造期绝不因 Windows shim/.cmd 无 .exe 而抛错；交由 initialize() 自检降级
+    // A .cmd shim without an .exe is no error here: the self-check of initialize() chooses another way then.
     this.#rawCliExecutable = options.cliExecutable || null;
     this.#explicitCliExecutable = Boolean(options.cliExecutable || process.env.CLAUDE_EXE);
     const resolvedCli = safeResolveClaudeExecutable(this.#rawCliExecutable);
@@ -422,7 +421,7 @@ export class ClaudeBridgeSession {
         }
       }
 
-      // 在清理过程中若代际已被 stop()/重启推进，放弃后续状态迁移
+      // stop() or a restart during the clean-up owns the state now.
       if (!isCurrent()) {
         return null;
       }

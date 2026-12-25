@@ -1,4 +1,4 @@
-// 待决请求、工具网关与回合跟踪器 / Pending requests, tool-gate, and turn tracker.
+// Pending requests, tool gate and turn tracker.
 import crypto from "node:crypto";
 
 import { userContent } from "./user-content.mjs";
@@ -158,7 +158,6 @@ export class ToolGateTracker {
 }
 
 /**
- * 跟踪单回合元数据、真实 last_assistant_uuid、经过工具闭合检查的 safe_rewind_anchor，以及去重用量。
  * Tracks per-turn metadata, true last_assistant_uuid, tool-closed safe_rewind_anchor, and deduped usage.
  */
 export class TurnTracker {

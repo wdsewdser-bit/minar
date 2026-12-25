@@ -1,4 +1,4 @@
-// 令牌临时文件：只清理属主进程已退出的，其余一律不动 / Token temp files: only those whose owner is gone may be removed.
+// Token temp files: only those whose owner is gone may be removed.
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";

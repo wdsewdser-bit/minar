@@ -364,7 +364,7 @@ export function createMcpHandler(env = process.env, notify = null) {
       const args = params?.arguments && typeof params.arguments === "object" ? params.arguments : {};
       const controller = new AbortController();
       pending.set(id, { method, controller });
-      // 长等待期间定期报进度，让客户端知道调用还活着 / Progress tells the client that a long wait is still alive.
+      // Progress tells the client that a long wait is still alive.
       const progressToken = params?._meta?.progressToken;
       let progress = 0;
       const beat =

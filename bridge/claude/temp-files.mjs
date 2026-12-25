@@ -1,4 +1,4 @@
-// 启动时清掉上次异常退出留下的令牌临时文件 / On start, remove token temp files left by a run that died before its own cleanup.
+// On start, remove token temp files left by a run that died before its own cleanup.
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";

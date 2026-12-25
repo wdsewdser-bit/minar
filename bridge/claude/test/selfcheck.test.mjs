@@ -1,5 +1,4 @@
-// 测试 6.1 纯净初始化基线、真实 SDK exports 解析、禁止 cmd.exe 包装器与参数注入校验。
-// Test 6.1 lean baseline, real SDK resolution, no cmd.exe wrapper on Windows, and CLI flag validation.
+// The settings that every turn starts with, and the self-check: which of the SDK and the CLI this computer has.
 
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -39,7 +38,7 @@ test("baseline_constants_match_spec_6_1_for_sdk_and_cli", () => {
   assert.equal(LEAN_ENV.CLAUDE_CODE_DISABLE_AUTO_MEMORY, "1");
   assert.equal(LEAN_ENV.CLAUDE_CODE_DISABLE_ATTACHMENTS, "1");
   assert.equal(LEAN_ENV.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS, "1");
-  // run_code 说明比 SDK 默认 4096 上限长，必须放宽，否则示例和规则被截断。
+  // The description of run_code is longer than the limit of the SDK (4096), which would cut its rules and examples.
   assert.ok(Number(LEAN_ENV.CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH) >= 8192);
   assert.equal(LEAN_ENV.CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT, "0");
 
@@ -83,7 +82,7 @@ test("baseline_constants_match_spec_6_1_for_sdk_and_cli", () => {
   assert.equal(cliArgs[cliArgs.indexOf("--resume") + 1], "sid-1");
   assert.equal(cliArgs[cliArgs.indexOf("--resume-session-at") + 1], "uuid-1");
 
-  // 按 HANDOFF.md 架构决定 1：can_tail_strip_thinking 默认 false
+  // Off until the host turns it on
   const caps = buildDefaultCapabilities();
   assert.equal(caps.can_strip_thinking_in_window, false);
   assert.equal(caps.can_tail_strip_thinking, false);
@@ -182,7 +181,7 @@ test("selfcheck_cli_probe_injects_lean_env_and_isolation_flags", async () => {
     cliRunner: async (exe, args, opts) => {
       seenCalls.push({ exe, args, opts });
       if (args.includes("--version")) return { code: 0, stdout: "2.1.319", stderr: "" };
-      // 模拟意外返回 exit code 0 但没有 requires --resume 文案：新校验必须拒绝以防真执行 -p
+      // Exit code 0 without the text about --resume: the CLI may have run the prompt.
       return { code: 0, stdout: "", stderr: "" };
     },
   });
@@ -194,7 +193,7 @@ test("selfcheck_cli_probe_injects_lean_env_and_isolation_flags", async () => {
   assert.ok(probeCall.args.includes("--no-chrome"));
   assert.equal(probeCall.args[probeCall.args.indexOf("--setting-sources") + 1], "project");
   assert.equal(probeCall.opts.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, LEAN_ENV.CLAUDE_CODE_DISABLE_AUTO_MEMORY);
-  // exit 0 且无 requires --resume 提示时不得假定支持
+  // That does not count as support.
   assert.equal(res.resume_session_at_supported, false);
 });
 
@@ -228,7 +227,7 @@ test("selfcheck_windows_shim_without_exe_keeps_sdk_working_without_constructor_t
   const sdkCalls = [];
   const warnings = [];
 
-  // 构造期传入找不到 claude.exe 的 .cmd shim，绝不能抛错阻断会话创建
+  // A .cmd shim without its claude.exe must not stop the session from being created.
   const s = new ClaudeBridgeSession({
     cliExecutable: "Z:/nonexistent-dir/claude.cmd",
     emitEvent: (ev) => {
@@ -253,7 +252,7 @@ test("selfcheck_windows_shim_without_exe_keeps_sdk_working_without_constructor_t
   assert.equal(initRes.capabilities.rewind_available, true);
   assert.ok(warnings.some((w) => w.data.code === "CLI_UNAVAILABLE_OR_NO_REWIND"));
 
-  // SDK 应使用自身内置可执行入口，不透传无效的 .cmd pathToClaudeCodeExecutable
+  // The SDK uses its own executable; it does not get the path of the shim.
   const t = await s.sendTurn({ prompt: "hi via sdk" });
   await t.completion;
   assert.equal(sdkCalls.length, 1);

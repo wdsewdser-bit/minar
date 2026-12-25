@@ -183,7 +183,7 @@ test("protocol_utf8_multibyte_split_across_cli_stdout_chunks", async () => {
       );
       const combined = Buffer.concat([line1, line2]);
 
-      // 故意在多字节 UTF-8 字符内部切分 chunk（每 5 字节一帧）
+      // Chunks of 5 bytes, which cut characters in the middle.
       setImmediate(() => {
         for (let off = 0; off < combined.length; off += 5) {
           child.stdout.write(combined.subarray(off, Math.min(off + 5, combined.length)));
@@ -264,7 +264,7 @@ test("protocol_cli_interrupt_registers_pending_request_and_warns_on_reject_or_ti
     chk();
   });
 
-  // 1. 发出 interrupt：必须在 PendingRequestTracker 中登记且收到 error control_response 时告警
+  // 1. An interrupt waits for its answer, and an answer with an error gives a warning
   const intRes = await session.interrupt("test_reject");
   assert.equal(intRes.transport, "cli");
   assert.ok(session.pendingRequests.has(intRes.request_id));
@@ -280,7 +280,7 @@ test("protocol_cli_interrupt_registers_pending_request_and_warns_on_reject_or_ti
   assert.equal(session.pendingRequests.has(intRes.request_id), false);
   assert.ok(warnings.some((w) => w.data.code === "INTERRUPT_CONTROL_REJECTED"));
 
-  // 2. 再发一次不回包，验证超时告警
+  // 2. No answer at all gives a warning after the time limit
   const intRes2 = await session.interrupt("test_timeout");
   await assert.rejects(() => intRes2.ack_promise, /Interrupt timeout/);
   assert.ok(warnings.some((w) => w.data.code === "INTERRUPT_CONTROL_TIMEOUT"));
@@ -335,7 +335,7 @@ test("protocol_stdout_backpressure_drains_completely_before_flush", async () => 
   const chunks = [];
   let delayWrites = true;
 
-  // 低水位线 + 异步延迟写入流，真实触发 write() 返回 false 与 drain 背压
+  // A small buffer and slow writes: write() returns false and the bridge has to wait for drain.
   const slowStdout = new Writable({
     highWaterMark: 16,
     write(chunk, _enc, cb) {
@@ -354,7 +354,7 @@ test("protocol_stdout_backpressure_drains_completely_before_flush", async () => 
     stderr: new PassThrough(),
   });
 
-  // 连续写入超出 highWaterMark 的大数据帧
+  // Frames larger than the buffer
   const bigPayload = "x".repeat(256);
   const p1 = server.writeLine({ type: "response", id: "bp-1", ok: true, result: { data: bigPayload } });
   const p2 = server.writeLine({ type: "response", id: "bp-2", ok: true, result: { data: bigPayload } });

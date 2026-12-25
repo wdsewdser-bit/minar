@@ -1,4 +1,3 @@
-// 测试严格 8 态状态机转换、单读取器代数保护、EOF 判错与异常清理（无孤儿进程）。
 // Test strict 8-state FSM, turn generation lock, early EOF rejection, and orphan cleanup on error.
 
 import assert from "node:assert/strict";
@@ -98,7 +97,7 @@ test("state_machine_send_turn_rejected_in_gated_and_initialize_rejected_in_idle_
   await s.initialize();
   assert.equal(s.cwd, "/safe/orig");
 
-  // Idle 态误调 initialize 必须先校验状态再改属性 / initialize in Idle must fail before mutating cwd
+  // initialize in Idle must fail before it changes cwd
   await assert.rejects(
     () => s.initialize({ cwd: "/polluted/path", model: "bad-model" }),
     (err) => err.code === "INVALID_STATE_TRANSITION",
@@ -107,7 +106,7 @@ test("state_machine_send_turn_rejected_in_gated_and_initialize_rejected_in_idle_
   assert.equal(s.model, null);
   assert.equal(s.state, SessionState.IDLE);
 
-  // Gated 态误调 sendTurn 不得借 Gated->Requesting 篡改状态 / sendTurn in Gated must throw, not bypass
+  // sendTurn in Gated must throw, not go on to Requesting
   s.transition(SessionState.REQUESTING, "manual_req");
   s.transition(SessionState.GATED, "manual_gate");
   await assert.rejects(
@@ -182,7 +181,7 @@ test("state_machine_enforces_single_reader_and_generation_isolation_across_stop"
     (err) => err.code === "READER_ALREADY_ACTIVE",
   );
 
-  // stop 后重启新回合，再让旧回合流退出，旧 finally 不得清空新回合的 #activeReader
+  // A new turn starts after stop(), then the stream of the old one ends: its clean-up must not free the reader.
   await s.stop("restart");
   assert.equal(s.state, SessionState.CLOSED);
   await s.initialize();
@@ -191,7 +190,7 @@ test("state_machine_enforces_single_reader_and_generation_isolation_across_stop"
   releaseTurn1();
   await t1.completion.catch(() => {});
 
-  // 新回合仍受唯一读取器保护 / New turn's reader lock must still be active
+  // The new turn still is the only reader.
   await assert.rejects(
     () => s.sendTurn({ prompt: "concurrent_on_t2" }),
     (err) => err.code === "READER_ALREADY_ACTIVE",
@@ -214,7 +213,7 @@ test("state_machine_sdk_early_eof_without_result_enters_uncertain_not_idle", asy
           uuid: "a-partial",
           message: { id: "m1", role: "assistant", content: [{ type: "text", text: "partial" }] },
         };
-        // 缺少 result 事件提前结束 / Stream ends early without result
+        // The stream ends without a result.
       })(),
   });
 
@@ -233,7 +232,7 @@ test("state_machine_cli_stream_error_not_swallowed_and_kills_child_no_orphan", a
   let sdkClosed = false;
   let sdkAborted = false;
 
-  // 1. CLI 流处理抛异常不得被当作 CLI_NON_JSON_STDOUT 吞掉，且必须 kill 子进程
+  // 1. CLI: an error in the stream is not taken for a line that is no JSON, and the process is ended
   let streamCalls = 0;
   const sCli = new ClaudeBridgeSession({
     emitEvent: (ev) => {
@@ -281,7 +280,7 @@ test("state_machine_cli_stream_error_not_swallowed_and_kills_child_no_orphan", a
   assert.equal(sCli.state, SessionState.UNCERTAIN);
   await sCli.stop();
 
-  // 2. SDK 异常分支必须 abort 并 close query，防止孤儿后台任务残留
+  // 2. SDK: the query is aborted and closed, so that nothing goes on in the background
   const sSdk = new ClaudeBridgeSession({
     selfCheckFn: OK_SELFCHECK,
     sdkQuery: ({ options }) => {
@@ -374,7 +373,7 @@ test("state_machine_child_exit_wait_and_force_tree_kill_on_timeout", async () =>
       child.killed = false;
       child.kill = (sig) => {
         killSignals.push(sig || "SIGTERM");
-        // 故意忽略第一次优雅 kill，强制触发超时强杀路径
+        // Ignores the first signal, so that the time limit ends in a kill.
         if (sig === "SIGKILL") {
           child.exitCode = 1;
           child.emit("close", 1, "SIGKILL");
@@ -389,7 +388,7 @@ test("state_machine_child_exit_wait_and_force_tree_kill_on_timeout", async () =>
             message: { id: "m1", role: "assistant", content: [{ type: "tool_use", id: "tu1", name: "w", input: {} }] },
           }) + "\n",
         );
-        // 触发流错误进入 catch 异常清理
+        // An error of the stream starts the clean-up.
         child.emit("error", new Error("Simulated stream failure"));
       });
       return child;
