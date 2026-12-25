@@ -1,4 +1,4 @@
-<!-- source: docs/platforms.md be47cc8f5628 -->
+<!-- source: docs/platforms.md 6f00ebfe2351 -->
 
 [English](../platforms.md)
 
@@ -37,7 +37,7 @@ Minar 能在 Windows、Linux 和 macOS 上运行。它在 Windows 上开发；�
 - **构建**：安装 Visual Studio Build Tools，勾选“使用 C++ 的桌面开发”；再安装 Rust，用默认的 `x86_64-pc-windows-msvc` 工具链。链接器随 Rust 一起安装。
 - **命令**：助手在 `cmd.exe` 里运行命令，需要时也可以用 PowerShell。
 - **浏览器工具**：使用装在常规位置的 Edge 或 Chrome。
-- **登录时启动**：运行安装脚本时加上 `-Startup`。它会在“启动”文件夹里放一个快捷方式，登录后在最小化的窗口里启动 Minar。关掉这个窗口，Minar 就停止。如果需要能回滚、不用重启就能更新的部署方式，见[在 Windows 上部署](operations/deploy-windows.md)。
+- **登录时启动**：运行安装脚本时加上 `-Startup`。它会在“启动”文件夹里放一个快捷方式，你登录系统后，Minar 在最小化的窗口里启动。请自己打开网页并[登录](getting-started.md#登录网页)。关掉这个窗口，Minar 就停止。如果需要能回滚、不用重启就能更新的部署方式，见[在 Windows 上部署](operations/deploy-windows.md)。
 
 ## Linux
 
@@ -63,6 +63,8 @@ systemctl --user restart minar
 journalctl --user -u minar -f        # 跟踪日志
 loginctl enable-linger               # 退出登录后继续运行
 ```
+
+请自己打开 `http://127.0.0.1:8787` 并[登录](getting-started.md#登录网页)。
 
 服务使用你运行安装脚本时那个 shell 的 `PATH`。以后 `node`、`claude` 或某个构建工具换了位置，请重新运行安装脚本。
 
@@ -106,6 +108,8 @@ launchctl print gui/$(id -u)/dev.minar.server                                   
 launchctl bootout gui/$(id -u)/dev.minar.server                                  # 停止
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.minar.server.plist   # 启动
 ```
+
+请自己打开 `http://127.0.0.1:8787` 并[登录](getting-started.md#登录网页)。
 
 服务使用你运行安装脚本时那个 shell 的 `PATH`。以后 `node`、`claude` 或某个构建工具换了位置，请重新运行安装脚本。
 

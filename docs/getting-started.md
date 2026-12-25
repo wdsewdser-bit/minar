@@ -35,7 +35,15 @@ Linux and macOS:
 curl -fsSL https://github.com/wdsewdser-bit/minar/releases/latest/download/install.sh | sh
 ```
 
-You then have the command `harness`, with `minar` as a second name for it. If the terminal does not find it, open a new one.
+You then have the command `harness`, with `minar` as a second name for it.
+
+If the terminal does not find the command, open a new one. On Linux and macOS the folder `~/.local/bin` must be on your `PATH`; the installer tells you if
+it is not. Add it with one of these lines, then open a new terminal:
+
+```bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile    # macOS
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc      # Linux with bash
+```
 
 ### Options of the installer
 
@@ -56,13 +64,14 @@ Options need a slightly longer command. For example, to start Minar at sign-in:
 curl -fsSL https://github.com/wdsewdser-bit/minar/releases/latest/download/install.sh | sh -s -- --service
 ```
 
-[Platforms](platforms.md) says where the files are and how the service works on each system.
+Minar then starts without opening the browser: go to `http://127.0.0.1:8787` yourself and [sign in](#sign-in-to-the-page). [Platforms](platforms.md) says
+where the files are and how the service works on each system.
 
 ### By hand
 
 1. Download the archive for your system from the [releases page](https://github.com/wdsewdser-bit/minar/releases).
 2. Unpack it into a folder of your choice.
-3. Run `harness` (`harness.exe` on Windows) in that folder.
+3. Open a terminal in that folder and run `./harness serve`, on Windows `.\harness serve`.
 
 To use Claude, install its SDK once. The installer does this for you; by hand run this in the unpacked folder:
 
@@ -81,8 +90,8 @@ npm --prefix bridge/claude ci    # Claude SDK, only needed for Claude
 cargo build --release --locked -p harness-cli
 ```
 
-The program is `target/release/harness` (`harness.exe` on Windows). Keep the repository: the program uses the web build, the script runner and the bridges
-in it.
+The program is `target/release/harness`, on Windows `target\release\harness.exe`. Keep the repository: the program uses the web build, the script runner
+and the bridges in it.
 
 ## Start
 
@@ -90,13 +99,21 @@ in it.
 harness serve
 ```
 
+If you installed Minar by hand or built it yourself, write the path of the program in place of `harness`, here and in all other commands.
+
 The server listens on `http://127.0.0.1:8787`, reachable only from this computer, and opens the web interface in your browser. You are signed in
 automatically. Press Ctrl+C in this terminal to stop the server.
 
-If you prefer the terminal, run `harness` without arguments in your project directory. It starts the server in the background when none is running.
-[Command line](cli.md) describes all commands.
+If you prefer the terminal, run `harness` without arguments in your project directory. When no server is running, this starts one in the background, and it
+goes on after you close the terminal. [Command line](cli.md) describes all commands and [how to stop this server](cli.md#stop-a-server-in-the-background).
 
 Minar keeps its data in `~/.harness`: configuration, database, keys and logs. Set `HARNESS_HOME` to use another folder.
+
+### Sign in to the page
+
+When Minar opens the page itself, you are signed in. In another browser, or when the server runs as a service, the page asks for `电脑主密钥或配对码` (main key of
+the computer or pairing code). Paste the text from the file `~/.harness/auth.key` and choose `配对并连接` (connect). Each browser needs this once. Keep the key
+to yourself: it has all rights. It works only on this computer; other devices use a [pairing code](#use-it-from-your-phone).
 
 ## Connect a model
 

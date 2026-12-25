@@ -1,4 +1,4 @@
-<!-- source: docs/getting-started.md 1cf5c583ebb0 -->
+<!-- source: docs/getting-started.md 70fba5d8a623 -->
 
 [English](../getting-started.md)
 
@@ -35,7 +35,14 @@ Linux 和 macOS：
 curl -fsSL https://github.com/wdsewdser-bit/minar/releases/latest/download/install.sh | sh
 ```
 
-装好后就有了命令 `harness`，`minar` 是它的另一个名字。如果终端找不到它，请开一个新终端。
+装好后就有了命令 `harness`，`minar` 是它的另一个名字。
+
+如果终端找不到这个命令，请开一个新终端。在 Linux 和 macOS 上，文件夹 `~/.local/bin` 必须在 `PATH` 里；不在的话，安装脚本会提醒你。用下面其中一行把它加进去，然后开一个新终端：
+
+```bash
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zprofile    # macOS
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc      # 使用 bash 的 Linux
+```
 
 ### 安装脚本的选项
 
@@ -56,13 +63,13 @@ curl -fsSL https://github.com/wdsewdser-bit/minar/releases/latest/download/insta
 curl -fsSL https://github.com/wdsewdser-bit/minar/releases/latest/download/install.sh | sh -s -- --service
 ```
 
-文件放在哪里、服务在各系统上怎么工作，见[支持的系统](platforms.md)。
+这样启动的 Minar 不会打开浏览器：请自己打开 `http://127.0.0.1:8787` 并[登录](#登录网页)。文件放在哪里、服务在各系统上怎么工作，见[支持的系统](platforms.md)。
 
 ### 手动安装
 
 1. 从[发布页](https://github.com/wdsewdser-bit/minar/releases)下载适合你系统的安装包。
 2. 解压到你想要的文件夹。
-3. 在这个文件夹里运行 `harness`（Windows 上是 `harness.exe`）。
+3. 在这个文件夹里打开终端，运行 `./harness serve`，Windows 上运行 `.\harness serve`。
 
 要用 Claude，需要装一次它的 SDK。安装脚本会替你装好；手动安装时，在解压出来的文件夹里运行：
 
@@ -81,7 +88,7 @@ npm --prefix bridge/claude ci    # Claude SDK，只有用 Claude 才需要
 cargo build --release --locked -p harness-cli
 ```
 
-构建出来的程序是 `target/release/harness`（Windows 上是 `harness.exe`）。不要删掉仓库：程序要用到里面构建好的网页、脚本运行器和桥接程序。
+构建出来的程序是 `target/release/harness`，Windows 上是 `target\release\harness.exe`。不要删掉仓库：程序要用到里面构建好的网页、脚本运行器和桥接程序。
 
 ## 启动
 
@@ -89,11 +96,17 @@ cargo build --release --locked -p harness-cli
 harness serve
 ```
 
+如果是手动安装或自己构建的，这里和其他命令里的 `harness` 都要换成程序的路径。
+
 服务在 `http://127.0.0.1:8787` 上监听，只有这台电脑能访问；它会在浏览器里打开网页界面，并自动登录。在这个终端里按 Ctrl+C 停止服务。
 
-喜欢用终端的话，在项目目录里直接运行 `harness`，不带参数。没有服务在运行时，它会在后台启动一个。全部命令见[命令行](cli.md)。
+喜欢用终端的话，在项目目录里直接运行 `harness`，不带参数。没有服务在运行时，它会在后台启动一个，关掉终端以后服务仍会继续运行。全部命令，以及[怎样停止这个服务](cli.md#停止后台的服务)，见[命令行](cli.md)。
 
 Minar 的数据都在 `~/.harness`：配置、数据库、密钥和日志。想放到别处，设置 `HARNESS_HOME`。
+
+### 登录网页
+
+由 Minar 自己打开的网页会自动登录。换了浏览器，或者服务在后台运行时，网页会要求输入 `电脑主密钥或配对码`。把文件 `~/.harness/auth.key` 里的文字粘贴进去，点 `配对并连接`。每个浏览器只需要做一次。这个密钥有全部权限，不要给别人。它只在这台电脑上有效，其他设备请用[配对码](#在手机上使用)。
 
 ## 接入模型
 

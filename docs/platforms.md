@@ -37,8 +37,9 @@ An update puts the new version into a folder of its own and removes the old one 
   toolchain. The linker comes with Rust.
 - **Commands.** The assistant runs commands in `cmd.exe` and can ask for PowerShell.
 - **Browser tool.** Uses Edge or Chrome from the usual installation folders.
-- **Start at sign-in.** Run the installer with `-Startup`. It adds a shortcut to the Startup folder, which starts Minar in a minimized window. Close this
-  window to stop Minar. [Deploying on Windows](operations/deploy-windows.md) describes a setup with rollback and updates without a restart.
+- **Start at sign-in.** Run the installer with `-Startup`. It adds a shortcut to the Startup folder, which starts Minar in a minimized window. Open the
+  page yourself and [sign in](getting-started.md#sign-in-to-the-page). Close this window to stop Minar. [Deploying on
+  Windows](operations/deploy-windows.md) describes a setup with rollback and updates without a restart.
 
 ## Linux
 
@@ -66,6 +67,8 @@ systemctl --user restart minar
 journalctl --user -u minar -f        # follow the log
 loginctl enable-linger               # keep running after you sign out
 ```
+
+Open `http://127.0.0.1:8787` yourself and [sign in](getting-started.md#sign-in-to-the-page).
 
 The service gets the `PATH` of the shell in which you ran the installer. If `node`, `claude` or a build tool moves later, run the installer again.
 
@@ -112,6 +115,8 @@ launchctl print gui/$(id -u)/dev.minar.server                                   
 launchctl bootout gui/$(id -u)/dev.minar.server                                  # stop
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.minar.server.plist   # start
 ```
+
+Open `http://127.0.0.1:8787` yourself and [sign in](getting-started.md#sign-in-to-the-page).
 
 The service gets the `PATH` of the shell in which you ran the installer. If `node`, `claude` or a build tool moves later, run the installer again.
 
