@@ -1,66 +1,40 @@
 // No production paths, actual service startup, or model calls. Run with Node 24 and PowerShell.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { execFile } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { HANG_MS } from "../bridge/test/child.mjs";
 import { serve } from "../bridge/test/listen.mjs";
-import { functionsOf, load, runPowerShell } from "./test/powershell.mjs";
+import { functionsOf, load, quote, repo, runPowerShell, scripts, windowsOnly } from "./test/powershell.mjs";
+import { tempDir } from "./test/temp-dir.mjs";
 
-const deploy = fileURLToPath(new URL("./deploy.ps1", import.meta.url));
-const smoke = fileURLToPath(new URL("./instance-smoke.mjs", import.meta.url));
-const pwsh = process.env.PWSH || (process.platform === "win32" ? "powershell.exe" : "pwsh");
-const quote = (text) => "'" + text.replaceAll("'", "''") + "'";
 const one = "a".repeat(40),
   two = "b".repeat(40);
 const stagePath = (root, id, hash) => path.join(root, id, hash.slice(0, 12));
 const manifest = (dir) => path.join(dir, "deploy-release.json");
 
-function spawnFixture(t, exe, args) {
-  const child = spawn(exe, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
-  let log = "";
-  for (const fd of [child.stdout, child.stderr]) {
-    fd.setEncoding("utf8");
-    fd.on("data", (chunk) => {
-      log += chunk;
-    });
-  }
-  const done = new Promise((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", (code) => resolve({ code, log }));
-  });
-  t.after(async () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-    await done;
-  });
-  return done;
-}
 async function waitForFile(file) {
-  const until = Date.now() + 10_000;
+  const until = Date.now() + HANG_MS;
   while (Date.now() < until) {
     if (existsSync(file)) return;
     await delay(20);
   }
   throw new Error("the first stage never reached copy: " + file);
 }
-function runBuild(t, root, id, hash, { actual = hash, pauseCopy = false } = {}) {
-  const script = `
-    $ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
-    $Repo=${quote(path.dirname(path.dirname(deploy)))}
+/** Stages a release with made-up tools. The "binary" of the build contains only its commit. */
+function runBuild(root, id, hash, { actual = hash, pauseCopy = false } = {}) {
+  return runPowerShell(`
+    $Repo=${quote(repo)}
     $ReleaseRoot=${quote(path.join(root, id))}
     $TargetDir=${quote(path.join(root, "target with spaces"))}
     $RunId='fixture'
     $Utf8=[Text.UTF8Encoding]::new($false)
     $ActualBuild=${quote(actual)}
     $PauseCopy=${pauseCopy ? "$true" : "$false"}
-    $ast=[Management.Automation.Language.Parser]::ParseFile(${quote(deploy)},[ref]$null,[ref]$null)
-    foreach ($name in @('LockFile','JsonWrite','AssertReleaseBuild','BuildRelease')) {
-      $fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
-      if ($fn) { Invoke-Expression $fn.Extent.Text }
-    }
+    ${functionsOf("deploy.ps1", ["LockFile", "JsonWrite", "AssertReleaseBuild", "BuildRelease"])}
     function Log($Message) {}
     function CheckBridge($Directory) {}
     function NewReleaseDescriptor($Hash,$Directory) { [pscustomobject]@{commit=$Hash; release=$Directory} }
@@ -100,7 +74,7 @@ function runBuild(t, root, id, hash, { actual = hash, pauseCopy = false } = {}) 
       if ($PauseCopy) {
         # Cargo already returned; this is exactly the unprotected window.
         [IO.File]::WriteAllText(${quote(path.join(root, "copy-ready"))},'ready')
-        $until=[DateTime]::UtcNow.AddSeconds(20)
+        $until=[DateTime]::UtcNow.AddMilliseconds(${HANG_MS})
         while (!(Test-Path -LiteralPath ${quote(path.join(root, "copy-go"))})) {
           if ([DateTime]::UtcNow -ge $until) { throw 'copy fixture timed out' }
           Start-Sleep -Milliseconds 20
@@ -110,69 +84,51 @@ function runBuild(t, root, id, hash, { actual = hash, pauseCopy = false } = {}) 
     }
     $result=BuildRelease ${quote(hash)}
     Write-Output ('STAGED ' + $result.commit)
-  `;
-  return spawnFixture(t, pwsh, [
-    "-NoProfile",
-    "-NonInteractive",
-    "-EncodedCommand",
-    Buffer.from(script, "utf16le").toString("base64"),
-  ]);
+  `);
 }
-async function isolated(testBody) {
-  const root = mkdtempSync(path.join(tmpdir(), "minar-build-guard-"));
-  // Run fixture cleanup and reap children before deleting their workspace.
-  const cleanup = [];
-  const fixture = { after: (fn) => cleanup.push(fn) };
-  try {
-    await testBody(fixture, root);
-  } finally {
-    try {
-      for (const fn of cleanup) await fn();
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
+
+test("different release roots sharing a Cargo target cannot race the staged copy", windowsOnly, async (t) => {
+  const root = tempDir("build guard");
+  const first = runBuild(root, "first", one, { pauseCopy: true });
+  const resume = () => writeFileSync(path.join(root, "copy-go"), "go");
+  t.after(async () => {
+    resume(); // Also when an assertion failed: the build would wait on.
+    await first;
+  });
+  await waitForFile(path.join(root, "copy-ready"));
+  const competing = await runBuild(root, "second", two);
+  resume();
+  const complete = await first;
+  assert.notEqual(competing.status, 0, competing.out);
+  assert.match(competing.out, /Deployment lock is held.*\.minar-deploy-build\.lock/);
+  assert.equal(existsSync(stagePath(root, "second", two)), false, "contending runs must be retryable");
+  assert.equal(complete.status, 0, complete.out);
+  const retry = await runBuild(root, "second", two);
+  assert.equal(retry.status, 0, retry.out);
+  for (const [id, hash] of [
+    ["first", one],
+    ["second", two],
+  ]) {
+    const dir = stagePath(root, id, hash);
+    assert.equal(JSON.parse(readFileSync(manifest(dir), "utf8")).commit, hash);
+    assert.equal(readFileSync(path.join(dir, "harness.exe"), "utf8"), hash);
   }
-}
+});
 
-test("different release roots sharing a Cargo target cannot race the staged copy", { timeout: 30_000 }, () =>
-  isolated(async (fixture, root) => {
-    const first = runBuild(fixture, root, "first", one, { pauseCopy: true });
-    await waitForFile(path.join(root, "copy-ready"));
-    const competing = await runBuild(fixture, root, "second", two);
-    writeFileSync(path.join(root, "copy-go"), "go");
-    const complete = await first;
-    assert.notEqual(competing.code, 0, competing.log);
-    assert.match(competing.log, /Deployment lock is held.*\.minar-deploy-build\.lock/);
-    assert.equal(existsSync(stagePath(root, "second", two)), false, "contending runs must be retryable");
-    assert.equal(complete.code, 0, complete.log);
-    const retry = await runBuild(fixture, root, "second", two);
-    assert.equal(retry.code, 0, retry.log);
-    for (const [id, hash] of [
-      ["first", one],
-      ["second", two],
-    ]) {
-      const dir = stagePath(root, id, hash);
-      assert.equal(JSON.parse(readFileSync(manifest(dir), "utf8")).commit, hash);
-      assert.equal(readFileSync(path.join(dir, "harness.exe"), "utf8"), hash);
-    }
-  }),
-);
-
-test("wrong binaries are rejected before manifest publication and on reuse", { timeout: 30_000 }, () =>
-  isolated(async (fixture, root) => {
-    const wrong = await runBuild(fixture, root, "fresh", one, { actual: two });
-    assert.notEqual(wrong.code, 0, wrong.log);
-    assert.match(wrong.log, /Staged executable build mismatch/);
-    assert.equal(existsSync(manifest(stagePath(root, "fresh", one))), false);
-    const existing = await runBuild(fixture, root, "reused", one);
-    assert.equal(existing.code, 0, existing.log);
-    const dir = stagePath(root, "reused", one);
-    writeFileSync(path.join(dir, "harness.exe"), two);
-    const attempt = await runBuild(fixture, root, "reused", one);
-    assert.notEqual(attempt.code, 0, attempt.log);
-    assert.match(attempt.log, /Staged executable build mismatch/);
-  }),
-);
+test("wrong binaries are rejected before manifest publication and on reuse", windowsOnly, async () => {
+  const root = tempDir("build guard");
+  const wrong = await runBuild(root, "fresh", one, { actual: two });
+  assert.notEqual(wrong.status, 0, wrong.out);
+  assert.match(wrong.out, /Staged executable build mismatch/);
+  assert.equal(existsSync(manifest(stagePath(root, "fresh", one))), false);
+  const existing = await runBuild(root, "reused", one);
+  assert.equal(existing.status, 0, existing.out);
+  const dir = stagePath(root, "reused", one);
+  writeFileSync(path.join(dir, "harness.exe"), two);
+  const attempt = await runBuild(root, "reused", one);
+  assert.notEqual(attempt.status, 0, attempt.out);
+  assert.match(attempt.out, /Staged executable build mismatch/);
+});
 
 test("hot deployment smoke does not accept a healthy listener with the wrong build", async (t) => {
   const paths = [];
@@ -181,22 +137,28 @@ test("hot deployment smoke does not accept a healthy listener with the wrong bui
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ ok: true, protocol_major: 1, backend_commit: two }));
   });
-  const result = await spawnFixture(t, process.execPath, [smoke, new URL(origin).port, "unused.key", one]);
+  const smoke = [path.join(scripts, "instance-smoke.mjs"), new URL(origin).port, "unused.key", one];
+  const result = await promisify(execFile)(process.execPath, smoke, { windowsHide: true }).catch((error) => error);
   assert.equal(result.code, 1);
-  assert.match(result.log, /Smoke failed at healthz: Backend build does not match requested release/);
+  assert.match(
+    result.stdout + result.stderr,
+    /Smoke failed at healthz: Backend build does not match requested release/,
+  );
   assert.deepEqual(paths, ["/healthz"]);
 });
 
-test("a dev build counts as healthy under its own build id, any other release only under its commit", async (t) => {
-  const stamp = `${one.slice(0, 7)}-dev-20260101T000000`;
-  const origin = await serve(t, (_req, res) =>
-    res.end(JSON.stringify({ ok: true, protocol_major: 1, backend_commit: stamp })),
-  );
-  const waitForHealth = async (meta) => {
-    const release = mkdtempSync(path.join(tmpdir(), "minar-build-id-"));
-    t.after(() => rmSync(release, { recursive: true, force: true }));
-    writeFileSync(manifest(release), JSON.stringify(meta));
-    return runPowerShell(`
+test(
+  "a dev build counts as healthy under its own build id, any other release only under its commit",
+  windowsOnly,
+  async (t) => {
+    const stamp = `${one.slice(0, 7)}-dev-20260101T000000`;
+    const origin = await serve(t, (_req, res) =>
+      res.end(JSON.stringify({ ok: true, protocol_major: 1, backend_commit: stamp })),
+    );
+    const waitForHealth = async (meta) => {
+      const release = tempDir("build id");
+      writeFileSync(manifest(release), JSON.stringify(meta));
+      return runPowerShell(`
       ${load("instance-tools.ps1")}
       ${functionsOf("deploy.ps1", ["RunningKeeper", "WaitReleaseHealth"])}
       $Port = ${new URL(origin).port}; $SmokeTimeoutSeconds = 5
@@ -204,10 +166,11 @@ test("a dev build counts as healthy under its own build id, any other release on
       $null = WaitReleaseHealth $started ([pscustomobject]@{commit = '${one}'; release = ${quote(release)}})
       'HEALTHY'
     `);
-  };
-  const dev = await waitForHealth({ commit: one, dev_stamp: stamp, dev_build: true });
-  assert.match(dev.out, /HEALTHY/);
-  const other = await waitForHealth({ commit: one });
-  assert.notEqual(other.status, 0);
-  assert.match(other.out, /Health build mismatch/);
-});
+    };
+    const dev = await waitForHealth({ commit: one, dev_stamp: stamp, dev_build: true });
+    assert.match(dev.out, /HEALTHY/);
+    const other = await waitForHealth({ commit: one });
+    assert.notEqual(other.status, 0);
+    assert.match(other.out, /Health build mismatch/);
+  },
+);
