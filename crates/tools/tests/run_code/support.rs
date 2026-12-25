@@ -4,19 +4,22 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 
 use harness_store::{Store, StoreConfig};
-use harness_tools::{CancelToken, RunCodeConfig, RunCodeHost, ToolGateway, ToolsError};
+use harness_tools::{
+    CancelToken, RunCodeConfig, RunCodeExecOutcome, RunCodeHost, RunCodeRunner, ToolGateway, ToolsError,
+};
 use harness_types::HarnessFeatures;
 use serde_json::Value;
+use std::path::PathBuf;
 use tempfile::TempDir;
 
 #[cfg(unix)]
-pub(super) fn write_executable_script(path: &std::path::Path, script: &str) {
+pub(super) fn write_executable_script(path: &Path, script: &str) {
     use std::os::unix::fs::PermissionsExt;
     fs::write(path, script).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-pub(super) fn new_gateway_harness() -> (TempDir, std::path::PathBuf, ToolGateway) {
+pub(super) fn new_gateway_harness() -> (TempDir, PathBuf, ToolGateway) {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("data");
     let ws_path = dir.path().join("workspace");
@@ -54,4 +57,30 @@ pub(super) fn runner_after(dir: &TempDir, first: &str) -> RunCodeConfig {
         format!("import {{ pathToFileURL }} from \"node:url\";\n{first}\nawait import(pathToFileURL({real}).href);\n");
     fs::write(&script, code).unwrap();
     RunCodeConfig { runner_script: Some(script), ..RunCodeConfig::default() }
+}
+
+/// One runner for several scripts, on a workspace of its own.
+pub(super) struct Scripts {
+    pub(super) dir: TempDir,
+    pub(super) workspace: PathBuf,
+    pub(super) gateway: ToolGateway,
+    pub(super) runner: RunCodeRunner,
+}
+
+impl Scripts {
+    pub(super) fn new() -> Self {
+        let (dir, workspace, gateway) = new_gateway_harness();
+        Self { dir, workspace, gateway, runner: RunCodeRunner::new(RunCodeConfig::default()) }
+    }
+
+    pub(super) fn run(&mut self, code: &str) -> RunCodeExecOutcome {
+        self.runner.exec("test", code, Some(30_000), None, &mut self.gateway).unwrap()
+    }
+
+    /// The value of a script that has to succeed.
+    pub(super) fn value(&mut self, code: &str) -> Value {
+        let outcome = self.run(code);
+        assert!(outcome.ok, "{code}\n{:?}", outcome.error);
+        outcome.value
+    }
 }
