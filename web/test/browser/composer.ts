@@ -57,6 +57,8 @@ test("the composer", { timeout: SCENARIO_MS }, async (t) => {
         await tab.resize(360, 780);
         await start(`
           backend.models = ["a-model-whose-name-is-far-too-long-for-a-phone"];
+          backend.replies["provider.list"] = () => ({ items: [backend.provider({ kind: "claude-bridge" })] });
+          backend.replies["session.get"] = () => ({});
           backend.replies["session.subagents"] = () => ({ items: [
             { child_id: "child", child_session: true, name: "Scout", state: "running", brief: "Look around" },
           ] });
@@ -86,6 +88,17 @@ test("the composer", { timeout: SCENARIO_MS }, async (t) => {
           await seen("document.querySelector('.subagent-pill')", "the running child");
           assert.equal((await rows(".subagent-mobile-btn > *")).length, 1, "the button of the children");
         }
+        const links = () =>
+          evaluate(`[...document.querySelectorAll(".composer-status .status-link")].filter((link) => link.offsetWidth)
+            .map((link) => [link.innerText, Math.ceil(link.getBoundingClientRect().right) <= innerWidth])`);
+        await seen("document.querySelector('.composer-status .status-link[title*=子代理]')", "the children below");
+        const children = [running ? "1 个子代理运行中" : "1 个子代理", true];
+        assert.deepEqual(await links(), [children, ["额度", true]]);
+        // Even a text that fills the row on its own leaves the quota where it is.
+        await evaluate(
+          "document.querySelector('.composer-status .status-link[title*=子代理]').textContent = 'x'.repeat(200)",
+        );
+        assert.deepEqual((await links()).at(-1), ["额度", true]);
       });
     }
   });
