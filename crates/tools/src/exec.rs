@@ -1,5 +1,4 @@
-//! h.bash 受控进程树执行、exit 0 按特性开关折叠与报错前后 10 行（含栈）提取（W10）。
-//! Controlled h.bash process-tree execution, feature-gated exit-0 compression, and +-10-line error/stack extraction (W10).
+//! Controlled h.bash process-tree execution, feature-gated exit-0 compression, and +-10-line error/stack extraction.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,20 +19,20 @@ use crate::ToolsError;
 
 pub mod keeper;
 
-/// 默认 h.bash 命令超时（30 秒）/ Default h.bash timeout (30 seconds).
+/// Default h.bash timeout (30 seconds).
 pub const DEFAULT_BASH_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 报错上下文提取半径（错误前后各 10 行）/ Error context extraction radius (+-10 lines).
+/// Error context extraction radius (+-10 lines).
 pub const DEFAULT_ERROR_CONTEXT_RADIUS: usize = 10;
 
-/// exit 0 自动折叠阈值配置 / Threshold configuration for silent exit-0 output folding.
+/// Threshold configuration for silent exit-0 output folding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BashCompressConfig {
-    /// 超过该行数时触发折叠 / Fold when line count exceeds this threshold.
+    /// Fold when line count exceeds this threshold.
     pub min_lines: usize,
-    /// 超过该字节数时触发折叠 / Fold when byte count exceeds this threshold.
+    /// Fold when byte count exceeds this threshold.
     pub min_bytes: usize,
-    /// 折叠后保留末尾行数 / Number of trailing lines kept in the compressed summary.
+    /// Number of trailing lines kept in the compressed summary.
     pub tail_lines: usize,
 }
 
@@ -43,47 +42,47 @@ impl Default for BashCompressConfig {
     }
 }
 
-/// 命令解释器选择 / Shell selector for h.bash and managed daemons.
+/// Shell selector for h.bash and managed daemons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum BashShell {
-    /// 自动按平台选择（Windows 用 cmd.exe，非 Windows 用 bash -lc）/ Platform default (cmd.exe on Windows, bash -lc on Unix).
+    /// Platform default (cmd.exe on Windows, bash -lc on Unix).
     #[default]
     Auto,
-    /// 显式使用 Windows cmd.exe / Explicit Windows cmd.exe.
+    /// Explicit Windows cmd.exe.
     Cmd,
-    /// 显式使用 Windows PowerShell / Explicit Windows PowerShell.
+    /// Explicit Windows PowerShell.
     PowerShell,
-    /// 显式使用 POSIX sh / Explicit POSIX sh.
+    /// Explicit POSIX sh.
     Sh,
 }
 
-/// h.bash 执行参数 / Execution options for h.bash.
+/// Execution options for h.bash.
 #[derive(Clone, Debug, Default)]
 pub struct BashOptions {
-    /// 相对或工作区内绝对工作目录 / Optional working directory confined to workspace_root.
+    /// Optional working directory confined to workspace_root.
     pub cwd: Option<String>,
-    /// 超时毫秒数（必须 >= 1）/ Optional timeout in milliseconds (must be >= 1).
+    /// Optional timeout in milliseconds (must be >= 1).
     pub timeout_ms: Option<u64>,
-    /// 显式指定 shell / Optional explicit shell override.
+    /// Optional explicit shell override.
     pub shell: BashShell,
     /// Opt in for verification pipelines only. Never change ordinary shell/daemon defaults.
     pub pipefail: bool,
-    /// 可选取消令牌 / Optional cancellation token for preemptive process-tree kill.
+    /// Optional cancellation token for preemptive process-tree kill.
     pub cancel: Option<CancelToken>,
-    /// 显式覆盖是否启用 exit 0 折叠（None 时遵循 HarnessFeatures::enable_bash_compress）/ Override folding toggle.
+    /// Override folding toggle.
     pub compress_override: Option<bool>,
-    /// 自定义折叠阈值配置 / Custom compression threshold config.
+    /// Custom compression threshold config.
     pub compress_config: Option<BashCompressConfig>,
-    /// 单流最大捕获字节数 / Max captured bytes per stream (default 4 MiB).
+    /// Max captured bytes per stream (default 4 MiB).
     pub max_capture_bytes: Option<usize>,
-    /// 清理阶段最大等待超时（None 时默认 1500ms）/ Cleanup deadline after process kill or completion.
+    /// Cleanup deadline after process kill or completion.
     pub cleanup_timeout: Option<Duration>,
-    /// 可注入的进程控制钩子（用于测试 Job 降级、Resume 失败注入等）/ Injectable process-control hooks.
+    /// Injectable process-control hooks.
     pub hooks: ProcessControlHooks,
 }
 
-/// 命令执行结果状态 / Terminal status of an h.bash execution.
+/// Terminal status of an h.bash execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecStatus {
@@ -93,33 +92,33 @@ pub enum ExecStatus {
     Cancelled,
 }
 
-/// 提取出的单段报错上下文（前后 10 行含栈）/ Single extracted error context window (+-10 lines with stack).
+/// Single extracted error context window (+-10 lines with stack).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorSnippet {
-    /// 起始行号（1-based）/ 1-based inclusive start line.
+    /// 1-based inclusive start line.
     pub start_line: usize,
-    /// 结束行号（1-based）/ 1-based inclusive end line.
+    /// 1-based inclusive end line.
     pub end_line: usize,
-    /// 命中的错误/栈特征行号（1-based）/ 1-based matched error/stack anchor lines.
+    /// 1-based matched error/stack anchor lines.
     pub match_lines: Vec<usize>,
-    /// 截取出的原始上下文文本 / Extracted context text slice.
+    /// Extracted context text slice.
     pub text: String,
 }
 
-/// 报错上下文提取完整结果 / Complete error context extraction report.
+/// Complete error context extraction report.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorExtract {
-    /// 合并后的可读错误上下文 / Merged human/model-readable error context.
+    /// Merged human/model-readable error context.
     pub rendered: String,
-    /// 各个不重叠窗口片段 / Disjoint merged context windows.
+    /// Disjoint merged context windows.
     pub snippets: Vec<ErrorSnippet>,
-    /// 原始总行数 / Total lines in the inspected output.
+    /// Total lines in the inspected output.
     pub total_lines: usize,
-    /// 命中的错误特征行号列表（1-based）/ 1-based detected error lines.
+    /// 1-based detected error lines.
     pub error_lines_detected: Vec<usize>,
 }
 
-/// h.bash 返回结构 / Return payload of h.bash.
+/// Return payload of h.bash.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BashResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -133,20 +132,20 @@ pub struct BashResult {
     pub compressed: bool,
     pub stdout: String,
     pub stderr: String,
-    /// 送给模型阅读的最终输出（exit 0 时按开关折叠，报错时为前后 10 行含栈提取）/ Final rendered output.
+    /// Final rendered output.
     pub output: String,
     pub stdout_lossy: bool,
     pub stderr_lossy: bool,
-    /// stdout 是否在 max_capture_bytes 处被截断 / Whether stdout exceeded max_capture_bytes and was truncated.
+    /// Whether stdout exceeded max_capture_bytes and was truncated.
     #[serde(default)]
     pub stdout_truncated: bool,
-    /// stderr 是否在 max_capture_bytes 处被截断 / Whether stderr exceeded max_capture_bytes and was truncated.
+    /// Whether stderr exceeded max_capture_bytes and was truncated.
     #[serde(default)]
     pub stderr_truncated: bool,
-    /// 进程树/管道清理是否超时未完全收尾 / Whether post-kill cleanup exceeded cleanup_timeout and moved to reaper.
+    /// Whether post-kill cleanup exceeded cleanup_timeout and moved to reaper.
     #[serde(default)]
     pub cleanup_incomplete: bool,
-    /// 非致命运行时告警（Job 降级、输出截断、清理超时）/ Non-fatal warnings (Job fallback, truncation, incomplete cleanup).
+    /// Non-fatal warnings (Job fallback, truncation, incomplete cleanup).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// Not in the result that scripts and the model get: `output` is its text.
@@ -155,18 +154,18 @@ pub struct BashResult {
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_ref: Option<BlobRef>,
-    /// 存储中记录截断标记与告警的 JSON 元数据引用 / Blob ref to output metadata (truncated flags & warnings).
+    /// Blob ref to output metadata (truncated flags & warnings).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_meta_ref: Option<BlobRef>,
-    /// 会话作用域的不透明证据句柄（由网关按会话账本签发）/ Opaque session-scoped evidence handle.
+    /// Opaque session-scoped evidence handle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_handle: Option<String>,
-    /// 失败路径附带的简短 evidence_slice 调用提示 / Short evidence_slice call hint on failure paths.
+    /// Short evidence_slice call hint on failure paths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_hint: Option<String>,
 }
 
-/// 校验并将 cwd 解析为工作区内存在的目录 / Validate and resolve cwd inside workspace_root.
+/// Validate and resolve cwd inside workspace_root.
 pub(crate) fn resolve_workspace_cwd(workspace_root: &Path, cwd: Option<&str>) -> Result<PathBuf, ToolsError> {
     let target = match cwd {
         Some(raw) => {
@@ -188,7 +187,7 @@ pub(crate) fn resolve_workspace_cwd(workspace_root: &Path, cwd: Option<&str>) ->
     Ok(target)
 }
 
-/// 构造受控子进程 Command（共用于 h.bash 与 daemon_start）/ Build a shell Command for Windows/Unix.
+/// Build a shell Command for Windows/Unix.
 pub(crate) fn build_shell_command(cmd_str: &str, cwd: &Path, shell: BashShell) -> Result<Command, ToolsError> {
     shell_command(cmd_str, cwd, shell, false)
 }
@@ -270,7 +269,7 @@ fn cmd_raw_arg(cmd: &str) -> String {
     format!("/D /S /C \"chcp 65001 >nul & {cmd}\"")
 }
 
-/// 按特性开关与阈值对 exit 0 清洁输出执行静默折叠 / Fold clean exit-0 output when enabled and above threshold.
+/// Fold clean exit-0 output when enabled and above threshold.
 pub fn fold_exit_zero_output(text: &str, config: &BashCompressConfig) -> (String, bool) {
     if text.is_empty() {
         return (String::new(), false);
@@ -345,7 +344,6 @@ fn is_stack_frame(line: &str) -> bool {
     false
 }
 
-/// 在报错输出中提取每个错误/栈特征行前后 radius 行（默认前后 10 行，含栈帧），合并重叠窗口。
 /// Extract +-radius lines (default +-10) around each error/stack line, preserving stack traces and merging overlaps.
 pub fn extract_error_context(text: &str, radius: usize) -> ErrorExtract {
     if text.is_empty() {
@@ -382,7 +380,7 @@ pub fn extract_error_context(text: &str, radius: usize) -> ErrorExtract {
         raw_windows.push((start, end, Vec::new()));
     }
 
-    // 合并重叠或相邻窗口 / Merge overlapping or adjacent windows.
+    // Merge overlapping or adjacent windows.
     let mut merged: Vec<(usize, usize, Vec<usize>)> = Vec::new();
     for (s, e, matches) in raw_windows {
         if let Some(last) = merged.last_mut() {
@@ -529,21 +527,22 @@ fn render_bash(
                 output_ref = Some(blob);
             }
         }
-        let meta = json!({
-            "job_id": job_id.as_str(),
-            "output_ref": output_ref,
-            "max_capture_bytes": max_capture_bytes,
-            "stdout_truncated": outcome.stdout_truncated,
-            "stderr_truncated": outcome.stderr_truncated,
-            "stdout_lossy": outcome.stdout.lossy,
-            "stderr_lossy": outcome.stderr.lossy,
-            "cleanup_incomplete": outcome.cleanup_incomplete,
-            "warnings": warnings,
-        });
-        if let Ok(meta_bytes) = serde_json::to_vec(&meta) {
-            if let Ok(blob) = st.put_blob(&meta_bytes, "application/json") {
-                output_meta_ref = Some(blob);
-            }
+        // Only an output that is not the whole truth needs an explanation beside it.
+        let incomplete =
+            !warnings.is_empty() || outcome.stdout.lossy || outcome.stderr.lossy || outcome.cleanup_incomplete;
+        if incomplete {
+            let meta = json!({
+                "job_id": job_id.as_str(),
+                "output_ref": output_ref,
+                "max_capture_bytes": max_capture_bytes,
+                "stdout_truncated": outcome.stdout_truncated,
+                "stderr_truncated": outcome.stderr_truncated,
+                "stdout_lossy": outcome.stdout.lossy,
+                "stderr_lossy": outcome.stderr.lossy,
+                "cleanup_incomplete": outcome.cleanup_incomplete,
+                "warnings": warnings,
+            });
+            output_meta_ref = st.put_blob(meta.to_string().as_bytes(), "application/json").ok();
         }
     }
 

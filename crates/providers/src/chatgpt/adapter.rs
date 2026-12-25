@@ -264,7 +264,6 @@ impl Attempts {
 }
 
 /// Keeps the structured status before the general error mapping. Message texts are not parsed.
-/// Preserve structured status before W07's generic error mapping; never parse message text.
 struct StatusTransport {
     inner: Arc<dyn HttpTransport>,
     auth_failure: Arc<Mutex<Option<crate::HttpStatusFailure>>>,

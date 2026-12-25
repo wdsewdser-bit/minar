@@ -1,5 +1,3 @@
-//! W04 黄金契约测试：ToolGateway、h.read/grep/edit/write、BLAKE3 快照回滚、
-//! 乐观并发 STALE_REVISION、外部修改防覆盖、以及批次级双层静默预检门禁。
 //! W04 Golden Contract Tests: ToolGateway, h.read/grep/edit/write, BLAKE3 snapshot rollback,
 //! optimistic concurrency STALE_REVISION, external-edit preservation, and two-tier preflight gate.
 
@@ -24,7 +22,6 @@ use harness_types::{HarnessFeatures, RejectionCode, RevertMode, SessionId, Works
 use serde_json::json;
 use tempfile::TempDir;
 
-/// 测试夹具脚手架：在临时目录内构造独立 store 根与工作区根，绝不写仓库外部路径。
 /// Test fixture harness: builds isolated store root and workspace root inside TempDir.
 struct TestFixture {
     _tmp: TempDir,
@@ -165,7 +162,7 @@ fn read_returns_blake3_digest_slice_and_outline() {
     assert_eq!(res.total_lines, 7);
     assert_eq!(res.numbered_content, "5: pub fn make_widget(id: u64) -> Widget {\n6:     Widget { id }\n7: }");
 
-    // 验证统一 JSON 分发接口（h.read 与 read 别名）/ Verify JSON call_tool dispatch.
+    // Verify JSON call_tool dispatch.
     let json_res = gw
         .call_tool("h.read", json!({ "path": "src/lib.rs", "outline_only": true }))
         .expect("call_tool h.read outline");
@@ -244,7 +241,7 @@ fn grep_matches_regex_glob_and_skips_ignored_and_binary() {
     assert_eq!(res.matches[1].path, "src/nested/mod.rs");
     assert_eq!(res.matches[1].line, 1);
 
-    // 验证 max_matches 截断标记 / Verify max_matches truncation flag.
+    // Verify max_matches truncation flag.
     let truncated_res =
         gw.grep(r"pub fn", GrepOptions { max_matches: Some(1), ..Default::default() }).expect("grep truncated");
     assert_eq!(truncated_res.returned_count, 1);
@@ -323,14 +320,13 @@ fn edit_and_write_persist_two_phase_blake3_snapshot_and_similar_diff() {
     assert!(edit_res.unified_diff.contains("-    10"));
     assert!(edit_res.unified_diff.contains("+    42"));
 
-    // 验证写前快照真实持久化进 harness-store，且字节 100% 相同。
     // Verify pre-write snapshot was persisted in harness-store and matches original bytes verbatim.
     let before_hash = edit_res.before_blake3.as_deref().expect("before_blake3");
     let stored_before = fx.open_store().get_blob(before_hash).expect("load blob").expect("blob exists");
     assert_eq!(stored_before, original.as_bytes());
     assert_eq!(fx.read_disk("src/lib.rs"), b"fn value() -> i32 {\n    42\n}\n");
 
-    // 验证 SQLite file_change 审计表同步写入 / Verify file_change table recorded via harness-store.
+    // Verify file_change table recorded via harness-store.
     let cp_count: i64 = store
         .read_with(|conn| {
             let count = conn.query_row(
@@ -343,7 +339,7 @@ fn edit_and_write_persist_two_phase_blake3_snapshot_and_similar_diff() {
         .expect("query file_change");
     assert_eq!(cp_count, 1);
 
-    // 验证 h.write 新建文件与带 expected_rev 覆盖 / Verify h.write create & CAS replace.
+    // Verify h.write create & CAS replace.
     let created = gw.write("src/new_mod.rs", "pub fn hi() {}\n", WriteOptions::default()).expect("write new file");
     assert_eq!(created.operation, ChangeOperation::Create);
     assert!(created.before_rev_short.is_none());
@@ -370,7 +366,7 @@ fn stale_revision_rejects_edit_and_write_preserving_external_modification() {
 
     let r = gw.read("src/lib.rs", ReadOptions::default()).expect("initial read");
 
-    // 模拟外部进程修改文件 / Simulate external process modifying the file on disk.
+    // Simulate external process modifying the file on disk.
     let external_bytes = b"line1\nexternal_change\nline3\n";
     fx.seed_file("src/lib.rs", external_bytes);
     let (ext_full, ext_short) = compute_blake3(external_bytes);
@@ -388,10 +384,10 @@ fn stale_revision_rejects_edit_and_write_preserving_external_modification() {
     assert_eq!(detail["actual_rev_short"], ext_short);
     assert_eq!(detail["actual_blake3"], ext_full);
     assert!(detail["slice"]["numbered_lines"].as_str().unwrap().contains("2: external_change"));
-    // 绝不覆盖外部修改 / External modification must remain untouched.
+    // External modification must remain untouched.
     assert_eq!(fx.read_disk("src/lib.rs"), external_bytes);
 
-    // h.write 带旧 rev 或不带 expected_rev/force 同样拒绝 STALE_REVISION，禁止覆盖。
+    // h.write with an old rev, or without a rev and force, is refused with STALE_REVISION and never overwrites.
     // h.write with stale expected_rev or missing expected_rev/force also rejects STALE_REVISION.
     let write_err_stale = gw
         .write(
@@ -422,7 +418,7 @@ fn anchor_mismatch_rejects_ambiguous_or_out_of_range_without_fuzzy_patch() {
     let mut gw = ToolGateway::new(&fx.workspace_root, store, HarnessFeatures::default());
     let rev = gw.read("src/lib.rs", ReadOptions::default()).unwrap().rev_short;
 
-    // 1) 行号区间 [1, 6] 内出现两次 "return 1;" -> ANCHOR_MISMATCH
+    // 1) "return 1;" occurs twice in the lines 1 to 6 -> ANCHOR_MISMATCH
     let amb_err = gw
         .edit(
             "src/lib.rs",
@@ -433,7 +429,7 @@ fn anchor_mismatch_rejects_ambiguous_or_out_of_range_without_fuzzy_patch() {
     assert_eq!(amb_err.rejection_code(), Some(RejectionCode::AnchorMismatch));
     assert_eq!(amb_err.rejection_detail().unwrap()["match_count"], 2);
 
-    // 2) 区间 [7, 9] 内没有 "return 1;"，全文却有两处 -> 不重定位，ANCHOR_MISMATCH
+    // 2) not in the lines 7 to 9 but twice in the file -> no new place, ANCHOR_MISMATCH
     let miss_err = gw
         .edit(
             "src/lib.rs",
@@ -444,7 +440,7 @@ fn anchor_mismatch_rejects_ambiguous_or_out_of_range_without_fuzzy_patch() {
     assert_eq!(miss_err.rejection_code(), Some(RejectionCode::AnchorMismatch));
     assert_eq!(miss_err.rejection_detail().unwrap()["match_count"], 0);
 
-    // 3) 目标在第 8 行，调用方传 [1, 3]，但锚点全文唯一 -> 精确重定位（非模糊匹配）
+    // 3) the target is line 8, the call says 1 to 3, the anchor is unique -> it is found exactly, not by similarity
     gw.edit(
         "src/lib.rs",
         vec![EditHunk { start: 1, end: 3, old_anchor: "unique_target();".to_owned(), new_text: "other();".to_owned() }],
@@ -474,7 +470,7 @@ fn cross_file_batch_preflight_runs_once_at_commit_and_respects_feature_toggle() 
             vec![EditHunk { start: 1, end: 1, old_anchor: "1".to_owned(), new_text: "10".to_owned() }],
             &ra.rev_short,
         )?;
-        // 批次中途尚未运行预检 / Preflight must NOT run mid-batch.
+        // Preflight must NOT run mid-batch.
         assert_eq!(checker.tier1_count(), 0);
         assert_eq!(checker.tier2_count(), 0);
 
@@ -497,7 +493,6 @@ fn cross_file_batch_preflight_runs_once_at_commit_and_respects_feature_toggle() 
     assert_eq!(report.rejection_code, None);
     assert!(report.diagnostics.is_empty());
 
-    // 验证 HarnessFeatures 开关关闭（vanilla_classic）时完全跳过预检，即使注入失败检查器也不拦截。
     // Verify disabling enable_silent_preflight (vanilla_classic) skips preflight completely.
     let failing_checker = Arc::new(FakePreflightChecker::new(
         TierCheckResult::Failed {
@@ -537,8 +532,6 @@ fn batch_preflight_failure_keeps_writes_disallows_squash_and_reports_diagnostics
     let orig_a = b"pub fn a() -> i32 {\n    1\n}\n";
     let orig_b = b"pub fn b() -> i32 {\n    2\n}\n";
 
-    // 场景 A：内置 DefaultPreflightChecker Tier 1 检出未闭合括号 -> 按 SPEC 1.8/4.4 保留写入落地，
-    // 返回 PREFLIGHT_FAILED_NO_SQUASH + squash_allowed=false + 报错行，供下一轮修复。
     // Case A: Built-in Tier 1 detects unclosed brace -> writes stay on disk per SPEC 1.8/4.4,
     // returns PREFLIGHT_FAILED_NO_SQUASH + squash_allowed=false + diagnostics.
     {
@@ -554,7 +547,7 @@ fn batch_preflight_failure_keeps_writes_disallows_squash_and_reports_diagnostics
                 vec![EditHunk { start: 2, end: 2, old_anchor: "    1".to_owned(), new_text: "    100".to_owned() }],
                 &ra.rev_short,
             )?;
-            // src/b.rs 引入未闭合 '{' / Introduce unclosed '{' in src/b.rs.
+            // Introduce unclosed '{' in src/b.rs.
             batch.edit(
                 "src/b.rs",
                 vec![EditHunk {
@@ -578,14 +571,12 @@ fn batch_preflight_failure_keeps_writes_disallows_squash_and_reports_diagnostics
         assert!(!report.diagnostics.is_empty());
         assert_eq!(report.diagnostics[0].path.as_deref(), Some("src/b.rs"));
 
-        // 磁盘必须保留写后新内容，绝不回滚 / Disk must retain post-write content.
+        // Disk must retain post-write content.
         assert_eq!(fx.read_disk("src/a.rs"), b"pub fn a() -> i32 {\n    100\n}\n");
         assert_eq!(fx.read_disk("src/b.rs"), b"pub fn b() -> i32 {\n    200\n");
         assert_eq!(fx.read_disk("src/created_tmp.rs"), b"pub fn tmp() {}\n");
     }
 
-    // 场景 B：注入假 Tier 2 编译报错 -> 保留写入 + squash_allowed=false + 附带 Tier 2 报错行，
-    // 同时 journal 写前快照完整保留，随后可通过显式 rollback_committed_batch 精确撤销恢复。
     // Case B: Injectable fake Tier 2 compiler failure -> keeps writes + squash_allowed=false + diagnostics,
     // while pre-write snapshots remain in journal for future explicit rollback_committed_batch.
     {
@@ -613,7 +604,7 @@ fn batch_preflight_failure_keeps_writes_disallows_squash_and_reports_diagnostics
                 vec![EditHunk { start: 2, end: 2, old_anchor: "    1".to_owned(), new_text: "    10".to_owned() }],
                 &ra1.rev_short,
             )?;
-            // 同一批次内再次修改 src/a.rs / Second edit to src/a.rs within same batch.
+            // Second edit to src/a.rs within same batch.
             batch.edit(
                 "src/a.rs",
                 vec![EditHunk { start: 2, end: 2, old_anchor: "    10".to_owned(), new_text: "    20".to_owned() }],
@@ -637,12 +628,11 @@ fn batch_preflight_failure_keeps_writes_disallows_squash_and_reports_diagnostics
         assert_eq!(report.diagnostics[0].line, Some(2));
         assert!(report.diagnostics[0].message.contains("mismatched types"));
 
-        // 写后内容保留在磁盘 / Writes remain landed on disk.
+        // Writes remain landed on disk.
         assert_eq!(fx.read_disk("src/a.rs"), b"pub fn a() -> i32 {\n    20\n}\n");
         assert_eq!(fx.read_disk("src/b.rs"), b"pub fn b() -> i32 {\n    \"bad\"\n}\n");
         assert_eq!(fx.read_disk("src/new_file.rs"), b"pub fn x() {}\n");
 
-        // 验证 journal 快照仍保留，且显式调用 rollback_committed_batch 可按字节精确恢复！
         // Verify journal snapshots remain intact and explicit rollback_committed_batch restores exact bytes.
         let rb_report =
             gw.rollback_committed_batch(report.batch_id).expect("explicit rollback_committed_batch succeeds");
@@ -690,7 +680,7 @@ fn batch_preflight_timeout_marked_skipped_without_failing_or_rolling_back() {
     assert!(report.squash_allowed);
     assert_eq!(report.rejection_code, None);
 
-    // 写入保留落地且放行折叠，绝不误杀回滚 / Writes remain applied on disk and squash is allowed.
+    // Writes remain applied on disk and squash is allowed.
     assert_eq!(fx.read_disk("src/a.rs"), b"pub fn a() -> i32 { 99 }\n");
     assert_eq!(fx.read_disk("src/b.rs"), b"pub fn b() -> i32 { 88 }\n");
 }
@@ -734,7 +724,6 @@ fn explicit_rollback_api_restores_exact_bytes_and_preserves_external_modificatio
     )
     .expect("edit ext");
 
-    // 先 commit_batch：预检失败但保留写入（不回滚），同时保留快照以供显式撤销。
     // First commit_batch: preflight fails yet writes stay landed, with snapshots kept for explicit undo.
     let report = gw.commit_batch().expect("commit_batch keeps writes");
     assert_eq!(report.rejection_code, Some(RejectionCode::PreflightFailedNoSquash));
@@ -742,12 +731,10 @@ fn explicit_rollback_api_restores_exact_bytes_and_preserves_external_modificatio
     assert_eq!(fx.read_disk("src/clean.rs"), b"pub fn clean() -> i32 { 100 }\n");
     assert_eq!(fx.read_disk("src/ext.rs"), b"pub fn ext() -> i32 { 200 }\n");
 
-    // 外部用户在显式回滚前修改了 src/ext.rs / External user edits src/ext.rs before explicit rollback.
+    // External user edits src/ext.rs before explicit rollback.
     let user_external_bytes = b"pub fn ext() -> i32 { 999 } // user edit\n";
     fx.seed_file("src/ext.rs", user_external_bytes);
 
-    // 显式调用回滚 API（Rewind / 撤销）：src/ext.rs 触发 RESTORE_EXTERNAL_MODIFIED 保护不被覆盖，
-    // 无冲突文件 src/clean.rs 按 BLAKE3 快照精确恢复！
     // Explicit rollback API: src/ext.rs hits RESTORE_EXTERNAL_MODIFIED and stays untouched,
     // while clean src/clean.rs is restored byte-for-byte from its BLAKE3 snapshot.
     let rb = gw.rollback_committed_batch(report.batch_id).expect("explicit rollback returns report");
@@ -774,7 +761,6 @@ fn path_escape_and_workspace_locked_are_rejected() {
     let esc = gw.read("../outside.txt", ReadOptions::default()).expect_err("path traversal must fail");
     assert!(matches!(esc, ToolsError::PathEscape { .. }));
 
-    // 模拟另一并发写租约占用工作区 -> WORKSPACE_LOCKED。
     // Simulate another active write lease holding workspace lock -> WORKSPACE_LOCKED.
     let lock_handle = gw.write_lock();
     let _held = lock_handle.lock().expect("acquire external lock");
@@ -803,7 +789,6 @@ fn preflight_tier1_skip_on_uncertainty_never_false_positives_and_supports_inject
 
     let fx = TestFixture::new();
 
-    // 三个历史误报回归夹具（无论原生工具还是保守词法兜底，一律不得判 Failed）：
     // Three required non-false-positive regression fixtures (never Failed under either native tool or fallback):
     // 1) pub fn get<'a>(&'a self) -> &'a str { "ok" }
     // 2) const s = 'hello (world';
@@ -846,8 +831,9 @@ impl<'x> Holder<'x> {
         operation: ChangeOperation::Replace,
     };
 
-    // 1. 保守词法兜底（强制无外部工具）：生命周期、原始字符串、模板字符串、未知语言(.py/.ts)一律 Skipped 且允许折叠；
-    //    明确错误（如 fn 内真实未闭合 [ ）精确报错并定位行号。
+    // 1. The check without any tool: lifetimes, raw strings, template strings and unknown languages (.py, .ts)
+    //    are all Skipped and may be folded;
+    //    a certain error (a [ that is not closed in a fn) is reported with its line.
     let fallback_checker = SyntaxPreflightChecker::with_runner(Arc::new(UnavailableSyntaxToolRunner));
 
     for rel in ["src/life_fixture.rs", "src/raw_stmt.rs", "src/raw_fn.rs", "src/tpl.js", "src/script.py", "src/app.ts"]
@@ -871,7 +857,7 @@ impl<'x> Holder<'x> {
     assert_eq!(fallback_bad.tier1_status, PreflightStatus::Failed);
     assert_eq!(fallback_bad.diagnostics[0].line, Some(2));
 
-    // 2. 默认预检器（优先调用 node/rustfmt，若机器无对应工具则自动降级且同样绝不误报 Failed）：
+    // 2. The default checker uses node and rustfmt, and without them falls back without ever a false Failed:
     let default_checker = DefaultPreflightChecker;
     for rel in ["src/life_fixture.rs", "src/js_single.js", "src/raw_fn.rs"] {
         let out = syntax_gate(&default_checker, &fx.workspace_root, &[tf(rel)]);
@@ -887,7 +873,7 @@ impl<'x> Holder<'x> {
     assert_eq!(no_tool_lang.tier1_status, PreflightStatus::Skipped);
     assert!(no_tool_lang.allow_squash);
 
-    // 3. 可注入 SyntaxToolRunner trait 验证：mock 工具通过与报错无需真实外部命令。
+    // 3. A SyntaxToolRunner of the test: pass and error without a real tool.
     let mocked_ok = SyntaxPreflightChecker::with_runner(Arc::new(MockToolRunner { fail_ext: "never" }));
     let mock_ok_out = syntax_gate(&mocked_ok, &fx.workspace_root, &[tf("src/app.ts")]);
     assert_eq!(mock_ok_out.tier1_status, PreflightStatus::Passed);
@@ -1058,7 +1044,7 @@ fn two_phase_journal_persists_prepared_preflight_event_and_rolls_back_on_store_f
     })
     .expect_err("post-write put_blob > 32KiB must fail with StorageFull");
     assert!(matches!(err, ToolsError::Store(_)), "expected store error, got {err:?}");
-    // 磁盘不足要直说，不能让模型照“请重试”空转 / A full disk must be named, never reported as a transient failure.
+    // A full disk must be named, never reported as a transient failure.
     let text = err.to_string();
     assert!(text.contains("空间不足") && text.contains("1024 MB") && !text.contains("暂时出错"), "{text}");
     // The change was journaled before the write, so the batch can undo it although storing the new bytes failed.
@@ -1085,7 +1071,7 @@ fn two_phase_journal_persists_prepared_preflight_event_and_rolls_back_on_store_f
     let events2 = gw2.journal().store().list_events(sess2.as_str(), 0, 100).expect("list events 2");
     assert!(!events2.iter().any(|e| e.event_id.as_str().starts_with("ev-fc-uncertain-")));
 
-    // Part D: 批次提交后 store event 流中包含 file.preflight 持久化记录。
+    // Part D: after the commit of a batch the event stream has a file.preflight event.
     fx2.seed_file("src/ok.rs", b"pub fn a() {}\n");
     gw2.begin_batch(BatchOptions::default()).expect("begin batch");
     gw2.write("src/ok.rs", "pub fn b() {}\n", WriteOptions { force: true, ..WriteOptions::default() })
@@ -1144,12 +1130,12 @@ fn symlink_and_junction_are_skipped_by_grep_and_checked_against_workspace_root()
 
     let gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
 
-    // 1. grep 不得跟随软链/junction 泄露外部内容，也不得重复遍历区内软链。
+    // 1. grep follows no link or junction to content outside, and walks no linked folder twice.
     let grep_res = gw.grep("TOP_SECRET|marker_inside", GrepOptions::default()).expect("grep with links");
     assert_eq!(grep_res.matches.len(), 1);
     assert_eq!(grep_res.matches[0].path, "inside_target/real.rs");
 
-    // 2. 读取逃出工作区的链接与悬挂外部链接必须被 PathEscape 拒绝。
+    // 2. A read through a link out of the workspace, or through a dangling one, is a PathEscape.
     let err_out = gw.read("link_out/secret.txt", ReadOptions::default()).expect_err("outside link read must escape");
     assert!(matches!(err_out, ToolsError::PathEscape { .. }));
 
@@ -1157,7 +1143,7 @@ fn symlink_and_junction_are_skipped_by_grep_and_checked_against_workspace_root()
         gw.read("link_dangling/anything.txt", ReadOptions::default()).expect_err("dangling outside link must escape");
     assert!(matches!(err_dangling, ToolsError::PathEscape { .. }));
 
-    // 3. 工作区内合法链接路径在读写时归一化到真实目标路径。
+    // 3. A link inside the workspace is resolved to the real path for reads and writes.
     let read_in = gw.read("link_in/real.rs", ReadOptions::default()).expect("read through inside link succeeds");
     assert_eq!(read_in.path, "inside_target/real.rs");
 }
@@ -1301,7 +1287,7 @@ fn rollback_aggregates_multi_edits_per_file_and_survives_external_dir_replacemen
     let rep = gw.commit_batch().expect("commit batch");
     assert_eq!(rep.batch_id, b);
 
-    // 外部删除 src/doomed.rs 并改放一个同名目录 / External user replaces src/doomed.rs with a directory.
+    // External user replaces src/doomed.rs with a directory.
     let doomed_abs = fx.workspace_root.join("src/doomed.rs");
     fs::remove_file(&doomed_abs).expect("remove doomed file");
     fs::create_dir_all(&doomed_abs).expect("replace doomed file with dir");
@@ -1324,7 +1310,7 @@ fn shortened_file_rejection_slices_stay_clamped_and_valid() {
     let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
     let r = gw.read("src/shrink.rs", ReadOptions::default()).expect("read original 10 lines");
 
-    // 外部将文件缩短为 2 行 / Shorten file on disk to 2 lines.
+    // Shorten file on disk to 2 lines.
     fx.seed_file("src/shrink.rs", b"only1\nonly2\n");
 
     let stale_err = gw
@@ -1347,7 +1333,7 @@ fn shortened_file_rejection_slices_stay_clamped_and_valid() {
             vec![EditHunk {
                 start: 8,
                 end: 10,
-                // 文件缩短后行号越界，且 "only" 全文出现两次 -> 不重定位。
+                // The file became shorter, the line number is past its end, and "only" occurs twice -> no new place.
                 old_anchor: "only".to_owned(),
                 new_text: "x".to_owned(),
             }],
@@ -1367,7 +1353,7 @@ fn atomic_write_bytes_cas_blocks_pre_rename_external_write() {
     let (v1_hash, _) = compute_blake3(b"v1");
     let abs = fx.workspace_root.join("src/cas.txt");
 
-    // 模拟在 prepare 与 rename 之间外部进程抢先修改文件 / Simulate concurrent external write before rename.
+    // Simulate concurrent external write before rename.
     fx.seed_file("src/cas.txt", b"v2");
     let cas_err = atomic_write_bytes_cas(&abs, Some(&v1_hash), b"v3").expect_err("pre-rename CAS mismatch must reject");
     assert_eq!(cas_err.rejection_code(), Some(RejectionCode::StaleRevision));
@@ -1383,7 +1369,8 @@ fn preflight_rustfmt_stdin_respects_cargo_edition_and_allows_missing_mod() {
     assert_eq!(detect_rust_edition(&fx.workspace_root, &file_path), "2024");
     assert_eq!(detect_rust_edition(&fx.workspace_root, &fx.workspace_root.join("unrelated/foo.rs")), "2024");
 
-    // 确认组件缺失、无法解析子模块或未知非零退出一律判 Skipped；仅真实 syntax error + --> 判 Failed。
+    // A missing component, an unresolved module and an unknown exit code are all Skipped; only a real syntax error
+    // with --> is Failed.
     assert_eq!(
         classify_rustfmt_output(
             false,
@@ -1403,7 +1390,7 @@ fn preflight_rustfmt_stdin_respects_cargo_edition_and_allows_missing_mod() {
         SyntaxToolOutcome::Failed { line: Some(2), .. }
     ));
 
-    // 若宿主机装有支持 2024 的 rustfmt，验证真实 stdin 执行不因 missing_sub 或 2024 gen 报错。
+    // With a rustfmt that knows 2024 on this machine, a real run over stdin must not fail for missing_sub or for gen.
     let runner = SystemSyntaxToolRunner::default();
     let outcome = runner.check_syntax(&fx.workspace_root, "rs", &file_path);
     assert!(
@@ -1418,7 +1405,7 @@ fn preflight_tool_runner_timeout_and_dash_prefixed_filename_handling() {
     fx.seed_file("-v.js", b"const ok = 1;\n");
     fx.seed_file("-bad.js", b"const broken = (\n");
 
-    // 1. 以 '-' 开头的文件名必须经过 ./ 保护，且真实调用 node --check -- ./-v.js 不得误触发帮助退出。
+    // 1. A file name that starts with '-' is passed as ./-v.js, so that node --check does not read it as an option.
     assert_eq!(safe_cli_path_arg(Path::new("-v.js")), PathBuf::from("./-v.js"));
     assert_eq!(classify_node_output(false, "Error: Cannot find module './foo.js'\n"), SyntaxToolOutcome::Skipped);
     assert!(matches!(
@@ -1441,7 +1428,7 @@ fn preflight_tool_runner_timeout_and_dash_prefixed_filename_handling() {
         );
     }
 
-    // 2. 子进程超时必须 kill 并返回 TimedOut（对应 Tier 1 Skipped）。
+    // 2. A check that runs out of time is killed and returns TimedOut (Tier 1: Skipped).
     #[cfg(windows)]
     let slow_cmd = {
         let mut c = harness_process::command("ping");
@@ -1468,7 +1455,8 @@ fn resolve_workspace_path_rejects_two_hop_dangling_symlink_escape_and_physical_d
     let outside_sub = outside_dir.join("sub");
     fs::create_dir_all(&outside_sub).expect("create outside_hop_root/sub");
 
-    // 构造两跳路径：workspace/hop1 -> outside_hop_root，workspace/hop2 -> hop1/sub，再删掉 outside_hop_root/sub 使两跳链成为悬挂软链。
+    // Two hops: workspace/hop1 -> outside_hop_root, workspace/hop2 -> hop1/sub. Then outside_hop_root/sub is deleted,
+    // which leaves a dangling chain.
     let hop1 = fx.workspace_root.join("hop1");
     let hop2 = fx.workspace_root.join("hop2");
     if let Err(reason) = create_dir_link_or_junction(&hop1, &outside_dir) {
@@ -1480,12 +1468,14 @@ fn resolve_workspace_path_rejects_two_hop_dangling_symlink_escape_and_physical_d
         return;
     }
 
-    // 验证 .. 在遇到软链时不作纯词法消除：workspace/hop1/../outside_secret.txt 在物理上会先进入 outside_dir 再回退到 tmp 根目录。
+    // A .. after a link must not be resolved by text alone: workspace/hop1/../outside_secret.txt goes into outside_dir
+    // first and from there to the parent.
     let err_dotdot = resolve_workspace_path(&fx.workspace_root, "hop1/../outside_secret.txt")
         .expect_err("physical '..' after symlink must not collapse lexically into workspace");
     assert!(matches!(err_dotdot, ToolsError::PathEscape { .. }));
 
-    // 删掉 outside_sub 与 outside_dir，使 hop2 -> hop1/sub 成为两跳悬挂软链，然后请求 hop2/new_escape.txt。
+    // Without outside_sub and outside_dir, hop2 -> hop1/sub is a dangling chain of two hops; then hop2/new_escape.txt
+    // is asked for.
     fs::remove_dir(&outside_sub).expect("remove outside_sub");
     fs::remove_dir(&outside_dir).expect("remove outside_dir");
 
@@ -1503,7 +1493,7 @@ fn force_write_cas_and_stale_abort_cleanup_and_preflight_sqlite_sync() {
     let mut gw = ToolGateway::with_checker(&fx.workspace_root, fx.open_store(), features.clone(), checker_pass);
     let (ws_id, sess_id) = gw.bootstrap_session().expect("bootstrap session");
 
-    // 1. STALE_REVISION 中止清理验证：在 prepare 与 write 之间模拟磁盘外部并发篡改，abort 后 SQLite 无任何 prepared 残留。
+    // 1. A change by another program between prepare and write -> STALE_REVISION, and no prepared row stays in the database.
     fx.seed_file("src/abort_me.txt", b"initial");
     let wp = resolve_workspace_path(&fx.workspace_root, "src/abort_me.txt").expect("resolve");
     let mut direct_journal = journal_of(&fx, &ws_id, &sess_id);
@@ -1524,7 +1514,7 @@ fn force_write_cas_and_stale_abort_cleanup_and_preflight_sqlite_sync() {
         "STALE_REVISION abort must leave zero prepared rows in SQLite"
     );
 
-    // 2. 新建文件的 pre-rename CAS（before = None）在 rename 前被外部创建同类文件时也必须拒写。
+    // 2. A new file (before = None) that somebody else creates just before the rename is refused as well.
     let absent_abs = fx.workspace_root.join("src/race_create.rs");
     fx.seed_file("src/race_create.rs", b"external_created_first");
     let force_race_err = atomic_write_bytes_cas(&absent_abs, None, b"agent_force_write")
@@ -1532,7 +1522,8 @@ fn force_write_cas_and_stale_abort_cleanup_and_preflight_sqlite_sync() {
     assert_eq!(force_race_err.rejection_code(), Some(RejectionCode::StaleRevision));
     assert_eq!(fx.read_disk("src/race_create.rs"), b"external_created_first");
 
-    // 3. ToolGateway force:true 新建 + commit_batch 通过后，SQLite file_change.preflight_status 同步更新为 passed，且 0 prepared 残留。
+    // 3. After a create with force:true and a passed commit_batch, file_change.preflight_status is passed and nothing is
+    // left prepared.
     gw.begin_batch(BatchOptions::default()).expect("begin batch 1");
     gw.write("src/force_ok.rs", "pub fn ok_file() -> i32 { 1 }\n", WriteOptions { expected_rev: None, force: true })
         .expect("force write ok_file");
@@ -1550,7 +1541,7 @@ fn force_write_cas_and_stale_abort_cleanup_and_preflight_sqlite_sync() {
         Some(("applied".to_owned(), "passed".to_owned()))
     );
 
-    // 4. 真实 Tier 1 失败批次后，SQLite file_change.preflight_status 同步更新为 failed（不回滚磁盘、禁 squash）。
+    // 4. After a real Tier 1 failure file_change.preflight_status is failed; the file stays, the squash is refused.
     let checker_fail = Arc::new(FakePreflightChecker::new(
         TierCheckResult::Failed {
             diagnostics: vec![PreflightDiagnostic {
@@ -1597,7 +1588,7 @@ fn round3_two_hop_dangling_symlink_gw_write_rejected() {
         return;
     }
 
-    // 删除目标目录，构成两跳悬挂软链：chain -> escape_dir/sub -> outside_nonexistent_dir/sub。
+    // Without the target folder this is a dangling chain of two hops: chain -> escape_dir/sub -> outside_nonexistent_dir/sub.
     fs::remove_dir(&outside_sub).expect("remove outside_sub");
     fs::remove_dir(&outside_dir).expect("remove outside_dir");
 
@@ -1893,7 +1884,7 @@ fn round3_preflight_missing_rustfmt_component_or_unavailable_returns_skipped() {
     let fx = TestFixture::new();
     let features = HarnessFeatures { enable_silent_preflight: true, ..Default::default() };
 
-    // 1. 组件缺失 -> Tier 1 标 Skipped，允许 squash。
+    // 1. A missing component -> Tier 1 is Skipped, the squash is allowed.
     let checker_missing = Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(MissingComponentRunner)));
     let mut gw_missing =
         ToolGateway::with_checker(&fx.workspace_root, fx.open_store(), features.clone(), checker_missing);
@@ -1903,7 +1894,7 @@ fn round3_preflight_missing_rustfmt_component_or_unavailable_returns_skipped() {
     assert_eq!(rep_missing.preflight.as_ref().expect("outcome").status, PreflightStatus::Skipped);
     assert!(rep_missing.squash_allowed);
 
-    // 2. 工具完全不可用（UnavailableSyntaxToolRunner）-> 无误报 Failed。
+    // 2. No tool at all (UnavailableSyntaxToolRunner) -> no false Failed.
     let fx2 = TestFixture::new();
     let checker_unavail = Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(UnavailableSyntaxToolRunner)));
     let mut gw_unavail = ToolGateway::with_checker(&fx2.workspace_root, fx2.open_store(), features, checker_unavail);
@@ -1978,7 +1969,7 @@ fn round3_preflight_dash_prefixed_filename_not_treated_as_option() {
     );
     assert!(report.squash_allowed);
 
-    // 若系统安装有 node，确认合法 '-v.js' 明确 Passed 且非法 '-bad.js' 真实 SyntaxError 仍被检出 Failed。
+    // With node on this machine, a correct '-v.js' is Passed and a wrong '-bad.js' is still Failed.
     let direct_ok = runner.check_syntax(&fx.workspace_root, "js", &fx.workspace_root.join("-v.js"));
     if direct_ok != SyntaxToolOutcome::Unavailable {
         assert_eq!(direct_ok, SyntaxToolOutcome::Passed);
@@ -1992,7 +1983,8 @@ fn round3_preflight_dash_prefixed_filename_not_treated_as_option() {
 fn round3_force_write_pre_rename_cas_detects_external_create_and_overwrite() {
     let fx = TestFixture::new();
 
-    // 1. 新增文件窗口期（写前快照为 None）：外部抢先创建并写入 "user_data" 后，CAS 必须拒写，不得无快照覆盖或回滚误删。
+    // 1. A new file (no bytes before): somebody else creates it first with "user_data" -> the write is refused, nothing is
+    // overwritten and no rollback deletes it.
     let new_abs = fx.workspace_root.join("src/new.rs");
     fx.seed_file("src/new.rs", b"user_data");
     let create_race_err = atomic_write_bytes_cas(&new_abs, None, b"agent_v1")
@@ -2000,7 +1992,7 @@ fn round3_force_write_pre_rename_cas_detects_external_create_and_overwrite() {
     assert_eq!(create_race_err.rejection_code(), Some(RejectionCode::StaleRevision));
     assert_eq!(fx.read_disk("src/new.rs"), b"user_data");
 
-    // 2. 已有文件在采样后被外部篡改：CAS 必须检出 STALE_REVISION，保留外部内容。
+    // 2. An existing file that is changed after it was read -> STALE_REVISION, the foreign content stays.
     fx.seed_file("src/old.rs", b"v1");
     let (v1_hash, _) = compute_blake3(b"v1");
     fx.seed_file("src/old.rs", b"external_user_edit");
@@ -2010,7 +2002,7 @@ fn round3_force_write_pre_rename_cas_detects_external_create_and_overwrite() {
     assert_eq!(overwrite_race_err.rejection_code(), Some(RejectionCode::StaleRevision));
     assert_eq!(fx.read_disk("src/old.rs"), b"external_user_edit");
 
-    // 3. 无外部并发冲突时，ToolGateway force:true 正常写入成功。
+    // 3. Without anybody else, force:true writes.
     let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
     gw.write("src/clean_force.rs", "pub fn clean_force() {}\n", WriteOptions { expected_rev: None, force: true })
         .expect("clean force write succeeds");
@@ -2035,7 +2027,7 @@ fn round3_stale_revision_abort_cleans_prepared_in_memory_and_sqlite() {
     assert_eq!(journal.entries()[idx].phase, ChangePhase::Prepared);
     assert_eq!(fx.open_store().count_file_changes_in_phase(&ws_id, "prepared").expect("count prepared before cas"), 1);
 
-    // 外部写入导致 rename 前置 CAS 返回 StaleRevision，中止并清理 prepared 记录。
+    // The write of somebody else makes the check before the rename fail: the change is given up and its prepared row goes.
     fx.seed_file("src/a.rs", b"concurrent_external_change");
     let err = atomic_write_bytes_cas(&wp.abs, Some(&before_hash), b"agent_after")
         .expect_err("CAS mismatch yields StaleRevision");
@@ -2103,13 +2095,13 @@ fn round4_stale_abort_emits_paired_abort_event_preserving_seq_continuity() {
     let wp = resolve_workspace_path(&fx.workspace_root, "src/abort_event.rs").expect("resolve");
     let (before_hash, _) = compute_blake3(b"before_v1");
 
-    // 1. 准备变更（按 SPEC 1.4 写入 phase=prepared 的 file.change 事件并分配 prepared_gseq）。
+    // 1. A prepared change writes a file.change event with phase=prepared.
     let mut journal = journal_of(&fx, &ws_id, &sess_id);
     let idx =
         journal.prepare_change(None, &wp, ChangeOperation::Replace, Some(b"before_v1"), None).expect("prepare change");
     let aborted_cid = journal.entries()[idx].change_id.clone();
 
-    // 2. 模拟外部并发篡改导致 rename 前置 CAS 检出 STALE_REVISION，随后调用 abort_prepared_change 中止。
+    // 2. Somebody else changes the file, the check before the rename returns STALE_REVISION, abort_prepared_change follows.
     fx.seed_file("src/abort_event.rs", b"concurrent_external_v2");
     let cas_err =
         atomic_write_bytes_cas(&wp.abs, Some(&before_hash), b"agent_stale_write").expect_err("CAS mismatch must fail");
@@ -2121,7 +2113,7 @@ fn round4_stale_abort_emits_paired_abort_event_preserving_seq_continuity() {
     assert_eq!(store.count_file_changes_in_phase(&ws_id, "prepared").expect("zero prepared rows"), 0);
     assert_eq!(store.get_file_change_status(&aborted_cid).expect("status"), None);
 
-    // 3. 核实事件流：seq 严格连续无空洞，且原本的 prepared file.change 事件已有配对的 file.change.aborted 终止事件（无孤立 prepared 事件）。
+    // 3. The events are numbered without a gap, and the prepared one has its file.change.aborted.
     let events_mid = store.list_events(sess_id.as_str(), 0, 100).expect("list events");
     for (idx_ev, ev) in events_mid.iter().enumerate() {
         assert_eq!(ev.seq, (idx_ev as u64) + 1, "event stream seq must remain contiguous without gaps");
@@ -2142,7 +2134,7 @@ fn round4_stale_abort_emits_paired_abort_event_preserving_seq_continuity() {
     assert_eq!(abort_ev.payload_json["aborted"], true);
     assert!(abort_ev.seq > prep_ev.seq);
 
-    // 确认该 change_id 没有任何其他未闭合状态。
+    // No other state of this change stays open.
     let all_prepared_ids: Vec<&str> = events_mid
         .iter()
         .filter(|e| e.event_type == "file.change" && e.payload_json["phase"] == "prepared")
@@ -2158,7 +2150,7 @@ fn round4_stale_abort_emits_paired_abort_event_preserving_seq_continuity() {
         assert!(closed, "prepared file.change {cid} must not remain orphaned in event stream");
     }
 
-    // 4. 中止之后继续在同一会话做正常写入，seq 顺接递增、可正常转为 applied。
+    // 4. A later write of the same session continues the numbers and is applied.
     gw.begin_batch(BatchOptions::default()).expect("begin follow-up batch");
     let fresh = gw.read("src/abort_event.rs", ReadOptions::default()).expect("re-read disk");
     gw.write(
@@ -2217,7 +2209,6 @@ fn sync_file_tools_return_cancelled_early_when_token_already_cancelled() {
     }
 }
 
-// 两次真正的新进程复用同一 store，计数器归零也不能撞持久事件 ID。
 // Two fresh processes reuse one store; reset counters must not collide with durable event IDs.
 #[test]
 fn r2_write_child_process() {
@@ -2347,7 +2338,6 @@ fn r2_uuidv7_reopen_rollback_and_truncation_never_reuse_historical_ids() {
     assert!(history.len() >= 17);
 }
 
-/// 反斜杠路径、中文内容、CRLF 与 BOM：读、改、写都要逐字节保真。
 /// Backslash paths, CJK content, CRLF and BOM must round-trip byte-for-byte.
 #[cfg(windows)]
 #[test]
@@ -2463,7 +2453,10 @@ fn gbk_and_utf16_edits_keep_encoding_and_crlf() {
 }
 
 #[test]
-fn backslash_path_cjk_crlf_and_bom_round_trip() {
+fn a_path_in_the_form_of_the_system_keeps_bom_and_crlf_of_a_chinese_file() {
+    // Only Windows takes a backslash for a separator. Elsewhere it is part of a name, for the permission rules too.
+    let path = |name: &str| ["src", "nested", name].join(if cfg!(windows) { r"\" } else { "/" });
+    let (file, new_file) = (path("中文.rs"), path("新建.txt"));
     let fx = TestFixture::new();
     let bom_crlf = "\u{feff}// 说明：中文注释\r\nfn 值() -> i32 {\r\n    10\r\n}\r\n";
     fx.seed_file("src/nested/中文.rs", bom_crlf.as_bytes());
@@ -2472,28 +2465,24 @@ fn backslash_path_cjk_crlf_and_bom_round_trip() {
     let mut gw = ToolGateway::new(&fx.workspace_root, store, HarnessFeatures::balanced());
     let _ = gw.bootstrap_session().expect("bootstrap session");
 
-    // 反斜杠路径与正斜杠路径指向同一文件、同一修订号。
     let fwd = gw.read("src/nested/中文.rs", ReadOptions::default()).expect("read fwd");
-    let back = gw.read(r"src\nested\中文.rs", ReadOptions::default()).expect("read backslash");
+    let back = gw.read(&file, ReadOptions::default()).expect("read in the form of the system");
     assert_eq!(fwd.rev_short, back.rev_short);
     assert_eq!(fwd.numbered_content, back.numbered_content);
     assert_eq!(fwd.total_lines, 4);
     assert!(fwd.numbered_content.contains("说明：中文注释"));
 
-    // 用反斜杠路径编辑：BOM 与 CRLF 必须保留。
     let _edit = gw
         .edit(
-            r"src\nested\中文.rs",
+            &file,
             vec![EditHunk { start: 3, end: 3, old_anchor: "    10".to_owned(), new_text: "    42".to_owned() }],
             &back.rev_short,
         )
-        .expect("edit via backslash path");
+        .expect("edit in the form of the system");
     let after = fx.read_disk("src/nested/中文.rs");
     assert_eq!(after, "\u{feff}// 说明：中文注释\r\nfn 值() -> i32 {\r\n    42\r\n}\r\n".as_bytes());
 
-    // 反斜杠路径新建中文文件，写入内容逐字节落盘。
-    gw.write(r"src\nested\新建.txt", "第一行\r\n第二行\r\n", WriteOptions::default())
-        .expect("write via backslash path");
+    gw.write(&new_file, "第一行\r\n第二行\r\n", WriteOptions::default()).expect("write in the form of the system");
     assert_eq!(fx.read_disk("src/nested/新建.txt"), "第一行\r\n第二行\r\n".as_bytes());
 }
 
@@ -2554,7 +2543,6 @@ fn hot_run_code_handoff_requires_an_empty_non_squash_batch() {
     assert!(!report.squash_allowed);
 }
 
-// PATH_ESCAPE 错误信息带工作区根与建议，错误码类型不变。
 // PATH_ESCAPE message carries workspace root and a hint; variant unchanged.
 #[test]
 fn path_escape_message_has_workspace_root_and_hint() {

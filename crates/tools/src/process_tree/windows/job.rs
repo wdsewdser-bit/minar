@@ -12,8 +12,6 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
-/// Windows Job Object RAII 封装：开启 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE，
-/// 保证超时、取消或宿主退出时整棵父/子/孙进程树全部终止。
 /// RAII wrapper for a Windows Job Object configured with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
 pub struct JobObject {
     handle: HANDLE,
@@ -26,7 +24,6 @@ unsafe impl Send for JobObject {}
 unsafe impl Sync for JobObject {}
 
 impl JobObject {
-    /// 创建配置了 KILL_ON_JOB_CLOSE 的匿名 Windows Job Object。
     /// Create an anonymous Windows Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
     pub fn new() -> io::Result<Self> {
         Self::create(None)
@@ -40,7 +37,7 @@ impl JobObject {
         Ok(job)
     }
 
-    /// 只许一个进程：成员再起别的进程，系统会拒绝 / One process only: the system refuses any other its member tries to start.
+    /// One process only: the system refuses any other its member tries to start.
     pub fn single_process() -> io::Result<Self> {
         use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
         let job = Self::new()?;
@@ -230,7 +227,7 @@ impl JobObject {
         Ok(())
     }
 
-    /// 强杀 Job Object 内全部进程（父、子、孙整棵树）/ Terminate every process in the job tree.
+    /// Terminate every process in the job tree.
     pub fn terminate(&self, exit_code: u32) -> io::Result<()> {
         let ok = unsafe { TerminateJobObject(self.handle, exit_code) };
         if ok == 0 {
@@ -239,7 +236,7 @@ impl JobObject {
         Ok(())
     }
 
-    /// 查询 Job Object 内当前仍活跃的进程数 / Query the number of active processes in this job.
+    /// Query the number of active processes in this job.
     pub fn active_process_count(&self) -> io::Result<u32> {
         let mut buf = [0usize; 128];
         let ok = unsafe {
@@ -264,7 +261,7 @@ impl JobObject {
         }
     }
 
-    /// 轮询等待直到 Job Object 内全部进程彻底退出或到达绝对截止时间 / Wait until job is empty or deadline.
+    /// Wait until job is empty or deadline.
     pub fn wait_until_empty_deadline(&self, deadline: Instant) -> bool {
         loop {
             match self.active_process_count() {
@@ -280,7 +277,7 @@ impl JobObject {
         }
     }
 
-    /// 轮询等待直到 Job Object 内全部进程彻底退出或超时 / Wait until all processes in the job exit.
+    /// Wait until all processes in the job exit.
     pub fn wait_until_empty(&self, timeout: Duration) -> bool {
         self.wait_until_empty_deadline(Instant::now() + timeout)
     }

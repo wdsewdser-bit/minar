@@ -1,6 +1,5 @@
-//! Anthropic Messages API native adapter (SPEC 3.2, W07).
+//! The Anthropic Messages API.
 //!
-//! Supported features:
 //! - Adaptive thinking (`thinking: {type: adaptive}` with `output_config.effort`) or a budget. A level the model lacks
 //!   becomes the closest one it has.
 //! - Keeps all earlier thinking: clearing a block ends the cache from there on. `clear_thinking_20251015` is only sent
@@ -43,7 +42,6 @@ pub const MAX_ANTHROPIC_CACHE_BREAKPOINTS: usize = 4;
 pub const ANTHROPIC_CONTEXT_MANAGEMENT_BETA: &str = "context-management-2025-06-27";
 
 /// Configuration of the adapter. `Debug` hides `api_key`.
-/// Configuration for `AnthropicProvider` (custom `Debug` redacts `api_key`, SEC1).
 #[derive(Clone)]
 pub struct AnthropicConfig {
     pub base_url: String,
@@ -187,7 +185,6 @@ impl AnthropicConfig {
 }
 
 /// Builds a request that has no images.
-/// Convenience payload builder without image resolver.
 pub fn build_anthropic_payload(req: &PreparedRequest, config: &AnthropicConfig) -> Result<Value, ProviderError> {
     build_anthropic_payload_with_options(req, config, CapabilityTable::shared(), None)
 }
@@ -205,8 +202,9 @@ pub fn build_anthropic_payload_with_options(
 
     apply_anthropic_thinking_config(&mut payload, req, table)?;
 
-    // clear_thinking_20251015 only when stripping is asked for, because the cache ends at the first cleared block, and only
-    // while thinking is on: with thinking off Anthropic refuses the edit, and the history is stripped here instead.
+    // clear_thinking_20251015 only when stripping is asked for, because the cache ends at the first cleared block, and
+    // only while thinking is on: with thinking off Anthropic refuses the edit, and the history is stripped here
+    // instead.
     let thinking_active = matches!(
         payload.get("thinking").and_then(|t| t.get("type")).and_then(Value::as_str),
         Some("adaptive" | "enabled")
@@ -272,8 +270,8 @@ pub fn build_anthropic_payload_with_options(
         image_resolver,
     )?;
 
-    // At most 4 breakpoints at the borders of the stable layers, never on a thinking block, the last one at the end of the
-    // request. 3600 s needs ttl "1h".
+    // At most 4 breakpoints at the borders of the stable layers, never on a thinking block, the last one at the end of
+    // the request. 3600 s needs ttl "1h".
     inject_anthropic_cache_breakpoints(
         &mut tools_arr,
         &mut system_blocks,
@@ -373,13 +371,15 @@ fn convert_anthropic_messages(
         };
         let is_real_user = msg.starts_user_turn();
 
-        // Thinking of the active turn and its tool loop (msg_idx >= active_turn_start) stays, whatever msg.complete says.
+        // Thinking of the active turn and its tool loop (msg_idx >= active_turn_start) stays, whatever msg.complete
+        // says.
         let strip_this_msg = strip_client_before_active && msg_idx < active_turn_start && msg.complete;
 
         let mut blocks_out = Vec::new();
 
         if wire_role == "assistant" && !strip_this_msg {
-            // Replay the captured native_items unchanged: thinking needs its signature, redacted_thinking goes as it is.
+            // Replay the captured native_items unchanged: thinking needs its signature, redacted_thinking goes as it
+            // is.
             let mut replayed_native_thinking = false;
             for item in &msg.native_items {
                 if item.backend != "anthropic" {
@@ -409,7 +409,8 @@ fn convert_anthropic_messages(
                     _ => {}
                 }
             }
-            // Without them a Block::Reasoning is replayed only with a real signature; thinking without one is never made up.
+            // Without them a Block::Reasoning is replayed only with a real signature; thinking without one is never
+            // made up.
             if !replayed_native_thinking {
                 for block in &msg.blocks {
                     if let Block::Reasoning { text, signature } = block {
@@ -554,8 +555,8 @@ fn inject_anthropic_cache_breakpoints(
         }
     }
 
-    // Only the stable system layers: a Role::System or SystemSquash that is added later would break the cached prefix when
-    // it is folded.
+    // Only the stable system layers: a Role::System or SystemSquash that is added later would break the cached prefix
+    // when it is folded.
     let stable_end = if stable_system_len > 0 { stable_system_len.min(system.len()) } else { system.len() };
     if used < budget && stable_end > 1 {
         if let Some(first_sys) = system.first_mut().and_then(Value::as_object_mut) {

@@ -55,9 +55,10 @@ pub struct Rig {
     cookie: String,
     endpoint: String,
     old_server: u64,
-    releases: Releases,
+    // Dropped in this order: the processes end before their folder is deleted.
     keeper: ChildGuard,
     _provider: ChildGuard,
+    releases: Releases,
     _socket: Option<TempDir>,
 }
 

@@ -531,7 +531,6 @@ impl AgyCommandRunner for MockRunner {
 
 /// A signed-out AGY opens the browser by itself: the first program of that name in PATH must do nothing during a turn.
 /// This only looks it up and never runs it.
-/// Signed out, AGY opens a browser by itself; in a turn the first opener it finds on PATH must do nothing. This only looks for it and never runs it.
 #[tokio::test]
 async fn a_turn_gives_agy_no_way_to_open_a_browser() {
     let tmp = TempDir::new("no-browser");
@@ -613,7 +612,6 @@ async fn a_signed_out_agy_does_not_keep_the_next_turn_waiting() {
 }
 
 /// No browser opens any more, so a missing sign-in must be reported at once instead of after the 60 s of AGY.
-/// With no browser opening, being signed out must be reported at once, not after the 60 seconds AGY waits.
 #[tokio::test]
 async fn a_signed_out_agy_fails_the_turn_at_once() {
     let tmp = TempDir::new("signed-out");

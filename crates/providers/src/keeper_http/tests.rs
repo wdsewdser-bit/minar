@@ -93,7 +93,6 @@ async fn answering_server(head: String) -> (String, Arc<std::sync::atomic::Atomi
 }
 
 /// The n-th request gets the n-th group of chunks, later ones the last group.
-/// The nth request sends the nth list of chunks; later ones repeat the last list.
 fn scripted_bodies(bodies: Vec<Vec<String>>) -> (Arc<AtomicU64>, Arc<dyn HttpTransport>) {
     let attempts = Arc::new(AtomicU64::new(0));
     let attempts_cb = Arc::clone(&attempts);

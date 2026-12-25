@@ -6,21 +6,20 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::jobs::now_unix_ms;
 use crate::process_tree::decode_raw_output;
 use crate::ToolsError;
+use harness_types::clock::now_ms;
 
-/// 守护进程默认日志环形缓冲行数上限 / Default ring-buffer capacity in lines.
+/// Default ring-buffer capacity in lines.
 pub const DEFAULT_DAEMON_LOG_LINES: usize = 2000;
 
-/// 单行日志最大字节数（64 KiB），切块时保留末尾不完整 UTF-8 序列到下一块。
 /// Per-line byte cap (64 KiB); splits preserve trailing incomplete UTF-8 sequences across chunks.
 pub const DEFAULT_DAEMON_MAX_LINE_BYTES: usize = 64 * 1024;
 
-/// 默认每次 daemon_logs 拉取的末尾行数 / Default number of tail lines returned by h.daemon_logs.
+/// Default number of tail lines returned by h.daemon_logs.
 pub const DEFAULT_DAEMON_LOG_TAIL: usize = 100;
 
-/// 日志流来源 / Log stream origin.
+/// Log stream origin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LogStream {
@@ -28,7 +27,7 @@ pub enum LogStream {
     Stderr,
 }
 
-/// 环形缓冲单条日志 / Single log entry retained in a daemon's ring buffer.
+/// Single log entry retained in a daemon's ring buffer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogLine {
     pub seq: u64,
@@ -47,7 +46,6 @@ pub(super) struct RingBufferInner {
     lines: VecDeque<LogLine>,
 }
 
-/// 线程安全有界日志环形缓冲（支持非 UTF-8 安全解码与丢弃计数）。
 /// Thread-safe bounded log ring buffer with lossy UTF-8 decoding and eviction counters.
 #[derive(Clone, Debug)]
 pub struct LogRingBuffer {
@@ -55,7 +53,7 @@ pub struct LogRingBuffer {
 }
 
 impl LogRingBuffer {
-    /// 创建指定行数上限的环形缓冲 / Create a bounded ring buffer with max line capacity.
+    /// Create a bounded ring buffer with max line capacity.
     pub fn new(capacity: usize) -> Result<Self, ToolsError> {
         if capacity == 0 {
             return Err(ToolsError::InvalidArgument("max_log_lines must be >= 1".to_owned()));
@@ -71,7 +69,7 @@ impl LogRingBuffer {
         })
     }
 
-    /// 推入一行原始字节并按环形上限淘汰最旧日志 / Push a raw-byte log line, evicting oldest when full.
+    /// Push a raw-byte log line, evicting oldest when full.
     pub fn push_raw_line(&self, stream: LogStream, raw_line: &[u8]) {
         let decoded = decode_raw_output(raw_line);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -88,11 +86,11 @@ impl LogRingBuffer {
             stream,
             text: decoded.text,
             lossy: decoded.lossy,
-            timestamp_ms: now_unix_ms(),
+            timestamp_ms: now_ms(),
         });
     }
 
-    /// 拉取末尾若干行日志并报告缓冲淘汰统计 / Fetch trailing lines and eviction stats.
+    /// Fetch trailing lines and eviction stats.
     pub fn tail(&self, count: Option<usize>) -> (Vec<LogLine>, u64, u64, bool) {
         let limit = count.unwrap_or(DEFAULT_DAEMON_LOG_TAIL);
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -104,18 +102,17 @@ impl LogRingBuffer {
         (items, guard.total_lines, guard.dropped_lines, truncated)
     }
 
-    /// 当前缓冲中保留的行数 / Current number of retained lines in the ring buffer.
+    /// Current number of retained lines in the ring buffer.
     pub fn len(&self) -> usize {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).lines.len()
     }
 
-    /// 缓冲是否为空 / Whether the ring buffer currently holds zero lines.
+    /// Whether the ring buffer currently holds zero lines.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 }
 
-/// 在不超过 max_len 的位置寻找 UTF-8 安全切分点，保留末尾不完整的多字节 UTF-8 序列到下一块。
 /// Compute a UTF-8 boundary split <= max_len so trailing incomplete multi-byte sequences stay buffered.
 pub fn utf8_safe_split_index(buf: &[u8], max_len: usize) -> usize {
     if buf.is_empty() || max_len == 0 {
@@ -123,7 +120,8 @@ pub fn utf8_safe_split_index(buf: &[u8], max_len: usize) -> usize {
     }
     let end = buf.len().min(max_len);
 
-    // 最多回退 3 个续字节（10xx_xxxx）寻找尾部字符的起始字节（即使 buf.len() == max_len 也必须检查，避免恰好在读缓冲边界切碎多字节字符）。
+    // Go back at most 3 continuation bytes (10xx_xxxx) to the start of the last character, also when buf.len() == max_len:
+    // a read that ends inside a character must not cut it.
     let mut back = 0usize;
     while back < 3 && back < end {
         let idx = end - 1 - back;
@@ -135,7 +133,7 @@ pub fn utf8_safe_split_index(buf: &[u8], max_len: usize) -> usize {
     }
     let lead_idx = end - 1 - back;
     if (buf[lead_idx] & 0xC0) == 0x80 {
-        // 连续 4 个以上孤立续字节（本身就是非法 UTF-8），按 end 切分以保证前进。
+        // 4 or more continuation bytes in a row are no UTF-8 anyway: split at `end`, so that the loop goes on.
         return end;
     }
 
@@ -177,7 +175,7 @@ pub(super) fn feed_log_bytes(
         if line.last() == Some(&b'\r') {
             line.pop();
         }
-        // 单行本身超过上限时同样采用 UTF-8 安全切块。
+        // A single line above the limit is split at a character as well.
         while line.len() > chunk_cap {
             let split_at = utf8_safe_split_index(&line, chunk_cap);
             let part: Vec<u8> = line.drain(..split_at).collect();

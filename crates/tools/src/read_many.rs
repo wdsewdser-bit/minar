@@ -50,9 +50,9 @@ pub fn read_many(root: &Path, args: &Value, cancel: Option<&CancelToken>) -> Res
             return Err(ToolsError::InvalidArgument(format!("invalid read_many range: {}", request.path)));
         }
         let path = resolve_workspace_path(root, &request.path)?;
-        let file = fs::metadata(&path.abs).map_err(|err| match err.kind() {
-            std::io::ErrorKind::NotFound => ToolsError::NotFound { path: path.display },
-            _ => err.into(),
+        let file = fs::metadata(&path.abs).map_err(|err| match crate::files::is_absent(&err) {
+            true => ToolsError::NotFound { path: path.display },
+            false => err.into(),
         })?;
         if !file.is_file() || file.len() > left {
             return Err(ToolsError::InvalidArgument(

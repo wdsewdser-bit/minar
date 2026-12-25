@@ -1,4 +1,3 @@
-//! Codex apply_patch 补丁解析与规划：支持统一 diff 头、乱序/渐进匹配、近似源码诊断与逐文件部分提交。
 //! Codex apply_patch parsing and planning: unified diff headers, out-of-order/fuzzy fallback,
 //! rich mismatch diagnostics, and optional per-file partial planning.
 
@@ -64,7 +63,7 @@ pub fn patch_paths(patch: &str) -> Option<Vec<String>> {
     Some(paths)
 }
 
-/// 规划后的单文件动作 / One planned file action.
+/// One planned file action.
 #[derive(Debug)]
 pub(crate) enum Planned {
     Write(crate::files::PreparedWrite),
@@ -84,14 +83,14 @@ pub(crate) enum Planned {
     },
 }
 
-/// 单个 PatchOp 的规划单元（Move 会展开为多个动作）。
+/// The plan of one PatchOp (a move becomes several actions).
 #[derive(Debug)]
 pub(crate) struct PlannedOp {
     pub path: String,
     pub actions: Vec<Planned>,
 }
 
-/// 单个 PatchOp 的校验失败信息。
+/// Why one PatchOp failed.
 #[derive(Debug, Clone)]
 pub(crate) struct PatchOpError {
     pub path: String,
@@ -100,7 +99,7 @@ pub(crate) struct PatchOpError {
     pub detail: Option<serde_json::Value>,
 }
 
-/// 逐文件规划结果：保留通过的文件与全部失败诊断。
+/// The result per file: the files that passed, and every failure.
 #[derive(Debug)]
 pub(crate) struct PlanBatch {
     pub valid: Vec<PlannedOp>,
@@ -111,11 +110,11 @@ fn bad(msg: impl Into<String>) -> ToolsError {
     ToolsError::InvalidArgument(format!("apply_patch: {}", msg.into()))
 }
 
-/// 解析 '@@ ...' 行头：
-/// - 标准 unified diff 范围头 '@@ -old[,len] +new[,len] @@ [optional ctx]'
-///   -> 返回 (trailing_ctx, soft_header=true, hint_line=Some(old.saturating_sub(1)), insert_at=len 为 0 时的 old)
-/// - Codex 风格 '@@ fn main'
-///   -> 返回 (Some("fn main"), soft_header=false, hint_line=None, insert_at=None)
+/// Parses the line '@@ ...':
+/// - a range header of a unified diff '@@ -old[,len] +new[,len] @@ [optional ctx]'
+///   -> (trailing_ctx, soft_header=true, hint_line=Some(old.saturating_sub(1)), insert_at=old if len is 0)
+/// - the Codex form '@@ fn main'
+///   -> (Some("fn main"), soft_header=false, hint_line=None, insert_at=None)
 fn parse_hunk_header(raw: &str) -> (Option<String>, bool, Option<usize>, Option<usize>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -296,7 +295,8 @@ fn find_header_in_range(lines: &[String], header: &str, start: usize, end: usize
     (0..=3).find_map(|level| (start..end).find(|&i| line_eq(&lines[i], header, level)))
 }
 
-/// 当 hunk 找不到匹配时，构造最接近的带行号源码切片与第一失配行提示（有界，不超过 10 行 / ~700 字符）。
+/// For a hunk that fits nowhere: the closest source lines with their numbers and the first line that differs
+/// (at most 10 lines, about 700 characters).
 fn build_mismatch_diagnostic(
     lines: &[String],
     pat: &[String],
@@ -646,7 +646,8 @@ fn plan_single_op(root: &Path, op: PatchOp, touched: &mut BTreeSet<String>) -> R
     }
 }
 
-/// 逐文件规划整个补丁，不提前中止，便于默认模式一次报出所有失败文件，或 partial=true 逐文件提交。
+/// Plans every file of the patch without stopping at the first failure: all failures are reported at once,
+/// and partial=true can commit file by file.
 pub(crate) fn plan_batch(root: &Path, ops: Vec<PatchOp>) -> PlanBatch {
     let mut touched = BTreeSet::new();
     let mut valid = Vec::with_capacity(ops.len());
@@ -670,7 +671,8 @@ pub(crate) fn plan_batch(root: &Path, ops: Vec<PatchOp>) -> PlanBatch {
     PlanBatch { valid, errors }
 }
 
-/// 校验所有文件操作并产出原子规划：任何一个文件失败都会拒绝整个补丁且不写入，同时一次性汇总所有失败诊断。
+/// Checks every file and returns one plan. A single failure refuses the whole patch before anything is written,
+/// with all failures in one message.
 pub(crate) fn plan(root: &Path, ops: Vec<PatchOp>) -> Result<Vec<Planned>, ToolsError> {
     let batch = plan_batch(root, ops);
     if batch.errors.is_empty() {

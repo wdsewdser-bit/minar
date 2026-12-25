@@ -30,6 +30,11 @@ async fn begin(script: &str, files: &[(&str, &str)]) -> (Rig, Command) {
 }
 
 impl Command {
+    /// Every start of the command adds a line to the file.
+    fn started_once(&self, rig: &Rig) {
+        assert_eq!(fs::read_to_string(rig.work.join("command-pid.txt")).unwrap(), format!("{}\n", self.pid));
+    }
+
     /// The one result that the store keeps of it. Its owner heard of the end once.
     fn result(&self, records: &Records, state: &str) -> Value {
         let result = records.store.read_with(|db| {
@@ -53,7 +58,7 @@ impl Command {
 
     /// One process wrote all of the output: before the switch and after it.
     fn wrote_all(&self, rig: Rig, output: impl FnOnce(&Command, Value) -> Value) {
-        assert_eq!(fs::read_to_string(rig.work.join("command-pid.txt")).unwrap(), format!("{}\n", self.pid));
+        self.started_once(&rig);
         let records = rig.end();
         assert_eq!(records.history.turns(), 2, "one turn starts the command, one hears of its end");
         let output = output(self, self.result(&records, "succeeded"));
@@ -117,6 +122,7 @@ async fn the_new_server_can_stop_a_script_with_every_process_of_its_command() {
     rig.finished().await;
     // Before the keeper ends: it would stop them as well.
     assert_eq!(alive(), [false, false], "the command or its child lived on");
+    command.started_once(&rig);
     let records = rig.end();
     assert_eq!(records.history.turns(), 3, "one turn starts the script, one stops it, one hears of its end");
     command.result(&records, "cancelled");

@@ -211,7 +211,8 @@ impl AgyBridge {
         )
     }
 
-    /// Starts one turn. With `AgyTurnOptions::resident` in the resident process, which falls back to `-p` when it fails.
+    /// Starts one turn. With `AgyTurnOptions::resident` in the resident process, which falls back to `-p` when it
+    /// fails.
     pub fn run_turn_with_options(
         &self,
         session_id: impl Into<String>,

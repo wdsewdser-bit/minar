@@ -381,7 +381,7 @@ test("sidebar order follows the user's last message, not assistant streaming", (
   // Assistant output in a must not move it up.
   state = reduceState(state, {
     type: "event.received",
-    event: makeEvt(3, "a", "message.started", 900, { message_id: "m1", role: "assistant" }),
+    event: makeEvt(3, "a", "message.finalized", 900, { message_id: "m1", role: "assistant" }),
   } as never);
   assert.equal(state.sessions.a.lastActivityAtMs, 900);
   assert.deepEqual(

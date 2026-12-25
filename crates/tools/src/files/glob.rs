@@ -116,7 +116,6 @@ fn tokenize_glob(pat: &[u8]) -> Vec<GlobTok> {
     toks
 }
 
-/// 精确路径 Glob 匹配：'*' 与 '?' 绝不跨越 '/'，仅 '**' / '**/' 跨目录边界。
 /// Exact path glob matching: '*' and '?' never cross '/'; only '**' / '**/' spans directories.
 fn wildcard_match(pat: &[u8], text: &[u8]) -> bool {
     // Fast path for the most common patterns: `*.ext` and `**/*.ext` with literal suffix.
@@ -140,8 +139,8 @@ fn wildcard_match(pat: &[u8], text: &[u8]) -> bool {
     for i in (0..m).rev() {
         match toks[i] {
             GlobTok::DoubleStarSlash => {
-                // in_seg：位于某个目录段内部，必须吃到下一个 '/' 才能退出到后续 token，
-                // 保证 '**/' 只匹配完整目录段，不会在文件名中途停下。
+                // in_seg: inside a folder name, which is consumed up to the next '/' before the later tokens go on,
+                // so that '**/' matches whole folder names only and never stops in the middle of a file name.
                 let mut in_seg = false;
                 for j in (0..=n).rev() {
                     in_seg = j < n && if text[j] == b'/' { next_row[j + 1] || curr_row[j + 1] } else { in_seg };

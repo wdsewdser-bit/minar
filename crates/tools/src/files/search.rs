@@ -22,7 +22,7 @@ const FEW_FILES: usize = 32;
 /// Results that a thread may have ready before their turn.
 const AHEAD: usize = 8;
 
-/// h.grep 调用参数 / Parameters for h.grep.
+/// Parameters for h.grep.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrepOptions {
     #[serde(default)]
@@ -38,14 +38,14 @@ pub struct GrepOptions {
     pub max_line_chars: Option<usize>,
 }
 
-/// h.grep 上下文行 / Context line before or after a grep hit.
+/// Context line before or after a grep hit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrepContextLine {
     pub line: usize,
     pub text: String,
 }
 
-/// h.grep 单条命中记录 / Single match returned by h.grep.
+/// Single match returned by h.grep.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrepMatch {
     pub path: String,
@@ -58,7 +58,7 @@ pub struct GrepMatch {
     pub after: Vec<GrepContextLine>,
 }
 
-/// h.grep 返回结果 / Output of h.grep.
+/// Output of h.grep.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrepResult {
     pub matches: Vec<GrepMatch>,
@@ -74,14 +74,14 @@ pub struct SkippedGrepFile {
     pub reason: String,
 }
 
-/// h.glob 选项 / Options for h.glob.
+/// Options for h.glob.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlobOptions {
     pub path: Option<String>,
     pub max_files: Option<usize>,
 }
 
-/// h.glob 返回结果 / Output of h.glob.
+/// Output of h.glob.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlobResult {
     pub files: Vec<String>,
@@ -89,12 +89,12 @@ pub struct GlobResult {
     pub truncated: bool,
 }
 
-/// 在工作区内按 glob 模式列举文件 / List workspace files matching a glob pattern.
+/// List workspace files matching a glob pattern.
 pub fn glob_workspace(workspace_root: &Path, pattern: &str, opts: GlobOptions) -> Result<GlobResult, ToolsError> {
     glob_workspace_with_cancel(workspace_root, pattern, opts, None)
 }
 
-/// 可取消的工作区 glob 搜索 / Cancellable variant of glob_workspace.
+/// Cancellable variant of glob_workspace.
 pub fn glob_workspace_with_cancel(
     workspace_root: &Path,
     pattern: &str,
@@ -136,12 +136,12 @@ fn clip_grep_line(text: &str, at: usize, max: Option<usize>) -> String {
     format!("{}{}{}", note(&text[..start]), &text[start..end], note(&text[end..]))
 }
 
-/// 在工作区内按正则与 glob 过滤搜索文本行 / Search workspace files with regex and optional glob.
+/// Search workspace files with regex and optional glob.
 pub fn grep_workspace(workspace_root: &Path, pattern: &str, opts: GrepOptions) -> Result<GrepResult, ToolsError> {
     grep_workspace_with_cancel(workspace_root, pattern, opts, None)
 }
 
-/// 可取消的工作区正则搜索 / Cancellable variant of grep_workspace.
+/// Cancellable variant of grep_workspace.
 pub fn grep_workspace_with_cancel(
     workspace_root: &Path,
     pattern: &str,

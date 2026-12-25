@@ -8,17 +8,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use harness_process::keeper::KeeperProcesses;
-use harness_store::{AppendEventRequest, IdempotentCommand, Store};
+use harness_store::Store;
 use harness_types::events::{DaemonState, JobNotificationPayload, PersistentEvent};
-use harness_types::{CommandId, DaemonId, DeviceId, EventId, SessionId, StreamId, WorkspaceId};
+use harness_types::{DaemonId, DeviceId, SessionId, WorkspaceId};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 
 use crate::exec::{build_shell_command, resolve_workspace_cwd, BashShell};
-use crate::files::compute_blake3;
-use crate::jobs::now_unix_ms;
 use crate::process_tree::{ProcessControlHooks, DEFAULT_CLEANUP_TIMEOUT, UNTRACKED_DESCENDANTS};
+use crate::session_events;
 use crate::ToolsError;
+use harness_types::clock::now_ms;
 
 mod events;
 mod keeper;
@@ -36,7 +36,7 @@ use runtime::{DaemonRuntime, ExitWatch, TeardownReport};
 
 static DAEMON_GEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// h.daemon_start 参数 / Options for h.daemon_start.
+/// Options for h.daemon_start.
 #[derive(Clone, Debug, Default)]
 pub struct DaemonStartOptions {
     pub persist: bool,
@@ -49,14 +49,14 @@ pub struct DaemonStartOptions {
     pub hooks: ProcessControlHooks,
 }
 
-/// h.daemon_logs 参数 / Options for h.daemon_logs.
+/// Options for h.daemon_logs.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DaemonLogsOptions {
     #[serde(default)]
     pub lines: Option<usize>,
 }
 
-/// 守护进程状态摘要 / Status snapshot of a managed daemon.
+/// Status snapshot of a managed daemon.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub daemon_id: DaemonId,
@@ -79,7 +79,7 @@ pub struct DaemonStatus {
     pub stopped_at_ms: Option<i64>,
 }
 
-/// h.daemon_logs 返回结构 / Return payload of h.daemon_logs.
+/// Return payload of h.daemon_logs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonLogs {
     pub daemon_id: DaemonId,
@@ -87,7 +87,7 @@ pub struct DaemonLogs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     pub lines: Vec<LogLine>,
-    /// 拼接后的纯文本日志视图（每行以 \n 分隔）/ Joined plain-text log tail view.
+    /// Joined plain-text log tail view.
     pub text: String,
     pub total_lines: u64,
     pub dropped_lines: u64,
@@ -128,11 +128,13 @@ struct ManagedDaemon {
 }
 
 impl ManagedDaemon {
-    /// The processes have been ended.
-    fn finish(&mut self, state: DaemonState, teardown: TeardownReport) {
-        self.status.state = state;
+    /// The processes have been ended. `exit_code`: the daemon had ended by itself.
+    fn finish(&mut self, exit_code: Option<i32>, teardown: TeardownReport) {
+        let failed = exit_code.is_some_and(|code| code != 0);
+        self.status.state = if failed { DaemonState::Failed } else { DaemonState::Stopped };
+        self.status.exit_code = exit_code;
         self.status.pid = None;
-        self.status.stopped_at_ms = Some(now_unix_ms());
+        self.status.stopped_at_ms = Some(now_ms());
         self.status.cleanup_incomplete |= teardown.deadline_overrun || teardown.untracked;
         if teardown.deadline_overrun {
             let warning = "daemon cleanup incomplete before deadline; background reaper continuing";
@@ -179,7 +181,7 @@ impl Drop for StartingName<'_> {
 }
 
 impl DaemonManager {
-    /// 创建守护进程管理器 / Create a new DaemonManager rooted at workspace_root.
+    /// Create a new DaemonManager rooted at workspace_root.
     pub fn new(workspace_root: impl Into<PathBuf>, store: Option<Store>) -> Self {
         Self {
             starts: Mutex::default(),
@@ -242,13 +244,13 @@ impl DaemonManager {
         }
     }
 
-    /// 注入会话空闲唤醒通知器 / Attach a session wake notifier signaled when a daemon exits.
+    /// Attach a session wake notifier signaled when a daemon exits.
     pub fn set_wake_notify(&self, notify: Arc<tokio::sync::Notify>) {
         let mut guard = self.shared.wake_notify.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(notify);
     }
 
-    /// 绑定会话上下文以同步写入 daemon.changed 持久化事件 / Attach workspace/session for daemon.changed events.
+    /// Attach workspace/session for daemon.changed events.
     pub fn attach_session(&self, workspace_id: WorkspaceId, session_id: SessionId, device_id: Option<DeviceId>) {
         let mut ctx = self.shared.session_ctx.lock().unwrap_or_else(|e| e.into_inner());
         *ctx = Some(DaemonSessionContext { workspace_id, session_id, device_id });
@@ -360,14 +362,18 @@ impl DaemonManager {
 
         let earlier = self.shared.registry().get_mut(id).map(|entry| {
             // It may have ended without its watch having noticed yet.
-            let ended = |runtime: &mut DaemonRuntime| matches!(runtime.child.try_wait(), Ok(Some(_)));
-            if entry.status.state == DaemonState::Running && !entry.runtime.as_mut().is_some_and(ended) {
+            let ended = entry.runtime.as_mut().and_then(|runtime| runtime.child.try_wait().ok().flatten());
+            if entry.status.state == DaemonState::Running && ended.is_none() {
                 return Err(already_running());
             }
-            Ok(entry.runtime.take())
+            Ok(entry.runtime.take().zip(ended))
         });
-        if let Some(runtime) = earlier.transpose()?.flatten() {
-            runtime.teardown(0);
+        if let Some((runtime, exit)) = earlier.transpose()?.flatten() {
+            let teardown = runtime.teardown(0);
+            // This stays under the name if the new daemon does not start.
+            if let Some(entry) = self.shared.registry().get_mut(id) {
+                entry.finish(Some(exit.code().unwrap_or(-1)), teardown);
+            }
         }
         self.start_here(id, cmd_str, opts, ring)
     }
@@ -394,7 +400,7 @@ impl DaemonManager {
             exit_code: None,
             cleanup_incomplete: false,
             warnings,
-            started_at_ms: now_unix_ms(),
+            started_at_ms: now_ms(),
             stopped_at_ms: None,
         };
         // Without a watch the daemon still runs; its end is noticed by the next start of the same name.
@@ -469,7 +475,7 @@ impl DaemonManager {
         let teardown = runtime.teardown(1);
         let status = match self.shared.registry().get_mut(id) {
             Some(entry) if entry.generation == generation => {
-                entry.finish(DaemonState::Stopped, teardown);
+                entry.finish(None, teardown);
                 entry.status.clone()
             }
             // Started again in the meantime.
@@ -536,7 +542,7 @@ impl DaemonManager {
             let teardown = runtime.teardown(1);
             let status =
                 self.shared.registry().get_mut(&id).filter(|entry| entry.generation == generation).map(|entry| {
-                    entry.finish(DaemonState::Stopped, teardown);
+                    entry.finish(None, teardown);
                     entry.status.clone()
                 });
             if let Some(status) = status {

@@ -67,7 +67,7 @@ test("cancelled, global and non-terminal events do not notify or increment unrea
     "the session tries it again without the user",
   );
   assert.equal(classifyAwayEvent(streamEvent(2, "global", "run.finished", { status: "succeeded" })), null);
-  assert.equal(classifyAwayEvent(streamEvent(3, "s1", "message.started", { role: "assistant" })), null);
+  assert.equal(classifyAwayEvent(streamEvent(3, "s1", "message.finalized", { role: "assistant" })), null);
   assert.equal(classifyAwayEvent(streamEvent(4, "s1", "provider.warning", { code: "PROVIDER_RETRYING" })), null);
 });
 

@@ -127,7 +127,7 @@ fn withdraw_stale_wraps(registry: &ProviderRegistry, request: &mut PreparedReque
         });
         if message.native_items.len() < before {
             message.blocks = vec![Block::Text {
-                text: "【Harness】如已切换 ChatGPT 订阅账号或有可用备用账号，旧账号的额度收尾指令已撤销；请从当前进度继续原任务，无需等待旧账号重置。".to_owned(),
+                text: "[Harness] The notice to wrap up for the quota of the old ChatGPT account is withdrawn: another account has taken over or is available. Go on with the task from where it is now. There is no need to wait for the reset of the old account.".to_owned(),
             }];
         }
     }

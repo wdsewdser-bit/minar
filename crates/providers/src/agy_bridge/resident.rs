@@ -41,6 +41,20 @@ pub(super) enum Resident {
     Ready(Ready),
 }
 
+impl Resident {
+    /// Waits until the process has named its conversation.
+    pub(super) async fn ready(self) -> Result<Ready, String> {
+        let ready = match self {
+            Self::Ready(ready) => ready,
+            Self::Starting(started) => started.await.map_err(|_| "AGY resident startup was dropped")??,
+        };
+        if ready.process.stdout.is_closed() {
+            return Err("AGY resident exited before submission".to_owned());
+        }
+        Ok(ready)
+    }
+}
+
 struct Entry {
     id: Arc<()>,
     launch: ResidentLaunch,
@@ -89,11 +103,11 @@ impl Residents {
         self.entries().remove(session).is_some()
     }
 
-    /// Starts an unused resident again with another model, so that the next turn does not have to wait for it.
+    /// Starts the resident again with another model, so that the next turn does not have to wait for it. A turn that
+    /// has the process would be stopped.
     pub(super) fn prewarm_model(&self, session: &str, model: &str) {
         let mut entries = self.entries();
-        let Some(entry) = entries.get(session) else { return };
-        if entry.process.is_some() && entry.launch.model != model && entry.launch.conversation.is_some() {
+        if let Some(entry) = entries.get(session).filter(|entry| entry.launch.model != model) {
             let launch = ResidentLaunch { model: model.to_owned(), ..entry.launch.clone() };
             self.replace(&mut entries, session, launch);
         }
@@ -124,6 +138,7 @@ impl Residents {
         let start = launch.clone();
         tokio::spawn(async move {
             tokio::select! {
+                biased;
                 _ = cancelled.cancelled() => {}
                 started = tokio::time::timeout(limit, start_resident(runner, start)) => {
                     let _ = tx.send(started.unwrap_or_else(|_| Err("AGY resident startup timed out".to_owned())));

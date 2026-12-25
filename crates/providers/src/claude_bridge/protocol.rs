@@ -9,8 +9,7 @@ use serde_json::{json, Value};
 use super::{is_auth_error_text, parse_claude_usage, restore_mcp_tool_name, TailStripGuard};
 use crate::quota_reset::is_rate_limit_text;
 
-/// Reads the lines of the stdio bridge (`stream-json`).
-/// Line-by-line parser for both Node bridge event envelopes and raw Claude `stream-json` fixtures.
+/// Reads the lines of the stdio bridge, and the raw `stream-json` of Claude.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ClaudeStreamParser {
     quota_bucket_id: QuotaBucketId,
@@ -533,8 +532,8 @@ impl ClaudeStreamParser {
                         match btype {
                             "text" => {
                                 if let Some(text) = block.get("text").and_then(Value::as_str) {
-                                    // A snapshot of the SDK can renumber the blocks after thinking or tool blocks: go by the message id and the text sent.
-                                    // SDK snapshots can compact thinking/tool indices; reconcile by native message identity and emitted text.
+                                    // A snapshot of the SDK can renumber the blocks after thinking or tool blocks: go
+                                    // by the message id and the text sent.
                                     let native_id = message["id"]
                                         .as_str()
                                         .or_else(|| v["uuid"].as_str())
@@ -548,7 +547,8 @@ impl ClaudeStreamParser {
                                     if previous.as_deref().is_some_and(|prior| prior.starts_with(text)) {
                                         continue;
                                     }
-                                    // An API error the CLI writes in the model's place is a notice, not part of the answer.
+                                    // An API error the CLI writes in the model's place is a notice, not part of the
+                                    // answer.
                                     if message["model"] == "<synthetic>" && v["error"].is_string() {
                                         out.push(Ok(BackendEvent::Warning {
                                             message: format!("[CLAUDE_API_ERROR] {text}"),

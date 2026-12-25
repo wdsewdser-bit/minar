@@ -345,7 +345,6 @@ async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_byt
         "stdout",
         "stderr",
         "output_ref",
-        "output_meta_ref",
         "compressed",
         "timed_out",
         "cancelled",
@@ -370,6 +369,7 @@ async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_byt
         } else {
             assert_eq!(expected["status"], "succeeded");
             assert_eq!(expected["compressed"], false);
+            assert_eq!(expected.get("output_meta_ref"), None, "the output is complete");
             assert!(expected["stdout"].as_str().unwrap().contains("compiled model-view fixture"));
             assert!(expected["stderr"].as_str().unwrap().contains("lint notice from model-view fixture"));
             assert!(expected["output"]

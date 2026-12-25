@@ -8,7 +8,6 @@ use crate::agy_accounts::account_is_out_of_quota;
 use crate::stream::{HttpStatusFailure, HttpTransportError};
 
 /// Reads the JSON error of Google or the AGY gateway: HTTP status, Google status, details[].reason and message.
-/// Parse Google / AGY-gateway JSON error envelopes preserving HTTP status, status code, details[].reason, and message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeminiErrorInfo {
     pub http_status: Option<u16>,
@@ -68,7 +67,6 @@ impl GeminiErrorInfo {
 }
 
 /// Maps an HTTP failure before the stream starts to a `ProviderError` that keeps the status and the reason Google gave.
-/// Classify pre-stream HTTP failures while retaining HTTP status and Google `error.details[].reason`.
 pub fn classify_gemini_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool, Option<u64>) {
     let inferred_retry_after = failure.retry_after_ms.or_else(|| {
         let now = chrono::Utc::now().timestamp_millis();

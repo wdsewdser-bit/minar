@@ -165,12 +165,36 @@ fn on_daemon_process_exited(shared: &DaemonManagerShared, id: &str, generation: 
     let teardown = runtime.teardown(exit_code as u32);
 
     let ended = shared.registry().get_mut(id).filter(|entry| entry.generation == generation).map(|entry| {
-        let state = if exit_code == 0 { DaemonState::Stopped } else { DaemonState::Failed };
-        entry.status.exit_code = Some(exit_code);
-        entry.finish(state, teardown);
+        entry.finish(Some(exit_code), teardown);
         (entry.status.clone(), entry.notification_id.clone())
     });
     if let Some((status, notification_id)) = ended {
         shared.complete_daemon(&status, &notification_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_daemon_whose_end_was_not_noticed_does_not_keep_its_name() {
+        let work = tempfile::tempdir().unwrap();
+        let daemons = DaemonManager::new(work.path(), None);
+        let command = if cfg!(windows) { "ping -n 60 127.0.0.1" } else { "sleep 60" };
+        daemons.start("web", command, DaemonStartOptions::default()).unwrap();
+        {
+            let mut registry = daemons.shared.registry();
+            let entry = registry.get_mut("web").unwrap();
+            // The watch reports only the launch that it belongs to.
+            entry.generation = 0;
+            let child = &mut entry.runtime.as_mut().unwrap().child;
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        let nowhere = DaemonStartOptions { cwd: Some("missing".to_owned()), ..Default::default() };
+        daemons.start("web", command, nowhere).unwrap_err();
+        assert_eq!(daemons.status("web").unwrap().state, DaemonState::Failed);
+        daemons.start("web", command, DaemonStartOptions::default()).unwrap();
     }
 }

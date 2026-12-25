@@ -12,7 +12,7 @@ mod summary;
 #[cfg(test)]
 mod tests;
 
-pub(super) use abort::AbortHook;
+pub(super) use abort::cancel_with;
 pub(super) use output::{
     annotate_log_truncation, cap_model_output, dedup_preflight_diagnostics, format_run_code_failure_json,
     model_view_applied_changes, model_view_run_code_logs, output_cap,
@@ -320,7 +320,7 @@ impl SessionRunCodeHost {
         let preview = tool_permission_preview(&root, tool, args);
         // Not a child of the script's token: the message tells which of the two ended the wait.
         let call_over = CancellationToken::new();
-        let _hook = AbortHook::cancels(cancel, &call_over);
+        let _hook = cancel_with(cancel, &call_over);
         let decision = if let Some(keeper) = keeper {
             let answer = keeper.permission(self, tool, resources, preview, &self.async_cancel, Some(&call_over));
             self.tokio_handle.block_on(answer)?
@@ -370,7 +370,7 @@ impl SessionRunCodeHost {
         let mut input = args.clone();
         input["action"] = json!("wait");
         let wait = self.async_cancel.child_token();
-        let _hook = AbortHook::cancels(cancel, &wait);
+        let _hook = cancel_with(cancel, &wait);
         let (value, changes) = self
             .tokio_handle
             .block_on(runner.child_results(&input, &wait, keeper.map(|keeper| (keeper, &*self))))
@@ -382,7 +382,7 @@ impl SessionRunCodeHost {
     fn image_gen(&self, args: &Value, cancel: Option<&CancelToken>) -> Served {
         let root = self.workspace_root();
         let wait = self.async_cancel.child_token();
-        let _hook = AbortHook::cancels(cancel, &wait);
+        let _hook = cancel_with(cancel, &wait);
         let result = self.tokio_handle.block_on(image_gen::generate(&root, self.chatgpt.as_deref(), args, &wait))?;
         if let Some(job) = &self.h_summary.receipt_job {
             job.record_write()?;

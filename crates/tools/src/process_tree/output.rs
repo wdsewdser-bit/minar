@@ -22,7 +22,6 @@ pub struct DecodedOutput {
     pub lossy: bool,
 }
 
-/// 将任意原始字节安全解码为 UTF-8（遇到非 UTF-8 字节使用 U+FFFD 替换并标记 lossy=true，绝不报错崩溃）。
 /// Decode arbitrary raw bytes into UTF-8 safely (replaces invalid sequences with U+FFFD and flags lossy=true).
 pub fn decode_raw_output(raw: &[u8]) -> DecodedOutput {
     // Detached cmd can keep its original OEM page even after chcp. Only try

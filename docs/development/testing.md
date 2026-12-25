@@ -90,15 +90,14 @@ Some tests need a signed-in account, a second device or a prepared computer. The
 They run only if you ask for them:
 
 ```
-cargo test --locked -p harness-cli --test hot_deploy_e2e -- --ignored
+cargo test --locked -p harness-cli --test it -- --ignored hot_deploy::
 ```
 
 | Test | Needs | Uses up |
 |---|---|---|
-| `hot_deploy_e2e` in `harness-cli` | Windows, Node.js 24, the packages of `bridge/claude`, Chrome or Edge | Nothing |
-| `claude_live` in `harness-cli` | A signed-in Claude Code | Your Claude subscription |
-| `agy_live` in `harness-cli` | A signed-in `agy` | Your AGY quota |
-| `lan_link` in `harness-cli` | A private network, for one test also a phone | Nothing |
+| `hot_deploy::` in `harness-cli` | Node.js 24, the packages of `bridge/claude`, for one test Chrome or Edge | Nothing |
+| `live::` in `harness-cli` | A signed-in Claude Code, a signed-in `agy`, or a server with the Responses interface | The quota of this account |
+| `lan::` in `harness-cli` | A private network | Nothing |
 | `test/live_smoke.test.mjs` in `bridge/claude`, with `HARNESS_LIVE_SMOKE=1` | A signed-in Claude Code | Your Claude subscription |
 
 ## What CI runs

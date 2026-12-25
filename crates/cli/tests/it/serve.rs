@@ -17,7 +17,8 @@ fn the_server_listens_on_this_computer_and_keeps_its_files_where_it_is_told() {
 #[test]
 fn a_saved_address_that_is_not_there_does_not_stop_the_server() {
     let dir = tempfile::tempdir().unwrap();
-    let address = "10.255.255.254";
+    // Not 10.255.255.254: WSL gives that one to its loopback device.
+    let address = "10.254.253.252";
     AppConfig::save_lan(&dir.path().join("auth/config.json"), &[address.parse().unwrap()]).unwrap();
     let mut server = Program::serve(dir.path(), free_port(), |_| ());
     let log = server.says("LAN pending");

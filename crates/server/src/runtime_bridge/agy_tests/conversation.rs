@@ -259,6 +259,8 @@ async fn agy_cancel_handoff_during_actor_await_does_not_cancel_replacement() {
             .await
             .unwrap();
         assert_eq!(bridge.active_turn_run_id(sid).as_deref(), Some("A"));
+        // A turn that is stopped before its process has started has nothing to kill.
+        f.until("the process of A", || mock.call_count() == 1).await;
         let (entered_tx, entered_rx) = oneshot::channel();
         let (resume_tx, resume_rx) = oneshot::channel();
         let cancel_stub = async {
@@ -271,7 +273,7 @@ async fn agy_cancel_handoff_during_actor_await_does_not_cancel_replacement() {
             entered_rx.await.unwrap();
             assert!(bridge.signal_run_cancel(sid, "A"));
             while a.next().await.is_some() {}
-            // A stop during the start ends the turn at once, and its process a moment later.
+            // The stopped turn can end a moment before its process does.
             f.until("the process of run A is killed", || mock.killed_count() == 1).await;
             let b = bridge
                 .run_turn(sid, "B", "gemini-4-hydrogen-low", ".", vec![], "B", None, CancellationToken::new())
@@ -289,6 +291,7 @@ async fn agy_cancel_handoff_during_actor_await_does_not_cancel_replacement() {
         assert!(!bridge.is_turn_cancelling(sid));
         assert_eq!(mock.killed_count(), 1);
         assert_eq!(bridge.active_turn_run_id(sid).as_deref(), Some("B"));
+        f.until("the process of B", || mock.call_count() == 2).await;
         let current = cancel_with_agy_fallback(Some(&bridge), sid, Some("B"), false, async { Ok::<_, Error>(false) })
             .await
             .unwrap();

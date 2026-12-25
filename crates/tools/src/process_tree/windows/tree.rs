@@ -70,7 +70,6 @@ fn open_to_end(pid: u32) -> Option<(OwnedHandle, u64)> {
     Some((process, created))
 }
 
-/// 降级路径：当嵌套 Job Object 加入失败时，使用 ToolHelp 进程快照按父进程 ID 递归收集并终止整棵进程树。
 /// Degraded fallback: recursively collect and terminate root_pid + all descendants via ToolHelp snapshot.
 pub fn terminate_process_tree_toolhelp(root_pid: u32, exit_code: u32, deadline: Instant) -> bool {
     if root_pid == 0 {
@@ -114,7 +113,7 @@ pub(crate) fn process_creation_time(raw: usize) -> io::Result<u64> {
     Ok(u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
 }
 
-/// 检查给定 Windows PID 当前是否仍在运行 / Check whether the given Windows PID is currently alive.
+/// Check whether the given Windows PID is currently alive.
 pub fn is_process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;

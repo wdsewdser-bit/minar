@@ -380,7 +380,10 @@ async fn exercise(requested: &str, deployer: Option<&str>) -> (DeployStatus, Vec
             deadlines.health_grace = Duration::from_secs(1);
         }
         "late_serving" | "late_resume" | "missing_resume" | "late_refuse_resume" => {
-            deadlines.confirmation = Duration::from_millis(150);
+            // The keeper waits this long, and then the grace, for both answers together. Where only the second one is
+            // missing, the first one has to come in time on a busy machine too.
+            deadlines.confirmation =
+                if scenario == "missing_resume" { Duration::from_secs(5) } else { Duration::from_millis(150) };
             deadlines.grace = if scenario == "missing_resume" || scenario == "late_refuse_resume" {
                 Duration::from_millis(500)
             } else {

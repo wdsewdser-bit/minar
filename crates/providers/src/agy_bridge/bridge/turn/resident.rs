@@ -1,22 +1,24 @@
 //! A turn in the resident process: the prompt goes in as one line, and the process stays for the next turn.
 
-use std::collections::HashSet;
+mod thinking;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use harness_types::{BackendEvent, ModelEvent, ProviderError};
+use harness_types::{BackendEvent, ProviderError};
 use serde_json::Value;
-use tokio::task::{spawn_blocking, JoinHandle};
+use tokio::task::spawn_blocking;
 use tokio::time::{sleep_until, Instant};
 
-use super::super::super::encode_stdin_user_message;
-use super::super::super::resident::{Ready, Resident, ResidentLaunch, Slot};
-use super::super::super::transcript::{submitted_steps, transcript_file_path, IncrementalTranscriptReader};
 use super::{RateLimited, RunningTurn};
+use crate::agy_bridge::encode_stdin_user_message;
+use crate::agy_bridge::resident::{Ready, Resident, ResidentLaunch, Slot};
 use crate::quota_reset::is_rate_limit_text;
 use crate::AgyStreamParser;
+
+use thinking::Thinking;
 
 /// Why a turn has not got its result.
 enum Failure {
@@ -79,16 +81,14 @@ impl RunningTurn {
         is_new: bool,
         retire: &AtomicBool,
     ) -> Result<(), Failure> {
-        let ready = self.ready(slot, process).await?;
+        let (brain_dir, prompt) = (self.turn.config.brain_dir.clone(), self.prompt.clone());
+        let prepared = tokio::select! {
+            biased;
+            _ = slot.gone.cancelled() => None,
+            prepared = self.stopped_within(prepare(slot, process, brain_dir, prompt, is_new)) => prepared,
+        };
+        let (ready, thinking) = prepared.ok_or(Failure::Stopped)??;
         let conversation = &ready.conversation;
-        if !slot.claim(conversation) {
-            let reason = "AGY reports a conversation already owned by another session";
-            return Err(Failure::NotReplayed(reason.to_owned()));
-        }
-        let thinking = Thinking::before_turn(self, conversation, is_new).await;
-        if self.turn.cancel.is_cancelled() || slot.gone.is_cancelled() || self.signals.is_stopping() {
-            return Err(Failure::Stopped);
-        }
         let mut parser = AgyStreamParser::new(&self.turn.model_id, &self.launch.version, None);
         parser.saw_init = true;
         let mut first_events = Vec::new();
@@ -99,28 +99,23 @@ impl RunningTurn {
         let turn = ResidentTurn { run: self, slot, ready, parser, thinking, tools_before, confirmed: false };
         turn.follow(retire).await
     }
+}
 
-    /// Waits until the process has named its conversation.
-    async fn ready(&mut self, slot: &Slot, process: Resident) -> Result<Ready, Failure> {
-        let ready = match process {
-            Resident::Ready(ready) => ready,
-            Resident::Starting(ready) => {
-                let started = tokio::select! {
-                    biased;
-                    _ = slot.gone.cancelled() => None,
-                    started = self.stopped_within(ready) => started,
-                };
-                let started = started.ok_or(Failure::Stopped)?;
-                started
-                    .unwrap_or_else(|_| Err("AGY resident startup was dropped".to_owned()))
-                    .map_err(Failure::NotSent)?
-            }
-        };
-        if ready.process.stdout.is_closed() {
-            return Err(Failure::NotSent("AGY resident exited before submission".to_owned()));
-        }
-        Ok(ready)
+/// Everything that comes before the prompt.
+async fn prepare(
+    slot: &Slot,
+    process: Resident,
+    brain_dir: Option<PathBuf>,
+    prompt: String,
+    is_new: bool,
+) -> Result<(Ready, Thinking), Failure> {
+    let ready = process.ready().await.map_err(Failure::NotSent)?;
+    if !slot.claim(&ready.conversation) {
+        let reason = "AGY reports a conversation already owned by another session";
+        return Err(Failure::NotReplayed(reason.to_owned()));
     }
+    let thinking = Thinking::before_turn(brain_dir, ready.conversation.clone(), prompt, is_new).await;
+    Ok((ready, thinking))
 }
 
 /// A turn whose prompt goes to the resident process.
@@ -172,8 +167,7 @@ impl ResidentTurn<'_> {
                     self.thinking.look();
                     continue;
                 }
-                found = async { self.thinking.looking.as_mut().expect("checked by the guard").await }, if self.thinking.looking.is_some() => {
-                    let grown = self.thinking.finish_look(found.ok());
+                grown = self.thinking.looked() => {
                     self.run.events.send_all(self.thinking.new_events());
                     if grown && self.confirmed {
                         deadline = Instant::now() + patience;
@@ -228,7 +222,6 @@ impl ResidentTurn<'_> {
     /// Ends the process, which still works on the turn. The next turn finds a new one, unless there shall be none.
     fn stop(self, retire: &AtomicBool) -> Failure {
         let Self { run, slot, ready, parser, .. } = self;
-        run.signals.mark_stopping();
         drop(ready);
         run.turn.stop_tools();
         run.turn.interrupted(parser.last_active_tool);
@@ -247,107 +240,5 @@ fn frame(line: &str) -> Option<(bool, Value)> {
         "step_update" => Some((false, frame["step_update"].take())),
         "result" => Some((true, frame["result"].take())),
         _ => None,
-    }
-}
-
-/// Follows the transcript to show what the model thinks in this turn.
-struct Thinking {
-    dir: Option<PathBuf>,
-    conversation: String,
-    prompt: String,
-    /// None while a look is under way, and for good after one was lost.
-    reader: Option<IncrementalTranscriptReader>,
-    looking: Option<JoinHandle<IncrementalTranscriptReader>>,
-    /// How many steps are older than this turn. None when nobody knows: old thinking must not look new.
-    older: Option<usize>,
-    generation: u64,
-    known: usize,
-    shown: HashSet<u64>,
-}
-
-impl Thinking {
-    async fn before_turn(run: &RunningTurn, conversation: &str, is_new: bool) -> Self {
-        let dir = run.turn.config.brain_dir.clone();
-        let (mut reader, mut older) = (IncrementalTranscriptReader::new(), None);
-        if let Some(dir) = dir.clone() {
-            let conversation = conversation.to_owned();
-            let first_look = spawn_blocking(move || {
-                let older = reader.turn_start(&dir, &conversation);
-                let no_file = || is_new && !transcript_file_path(&dir, &conversation).exists();
-                let older = older.or_else(|| no_file().then_some(0));
-                (reader, older)
-            });
-            (reader, older) = first_look.await.unwrap_or_default();
-        }
-        Self {
-            dir,
-            conversation: conversation.to_owned(),
-            prompt: run.prompt.clone(),
-            generation: reader.generation,
-            known: reader.steps.len(),
-            reader: Some(reader),
-            looking: None,
-            older,
-            shown: HashSet::new(),
-        }
-    }
-
-    fn can_look(&self) -> bool {
-        self.dir.is_some() && self.older.is_some() && self.reader.is_some()
-    }
-
-    /// Reads what is new, off the async workers.
-    fn look(&mut self) {
-        if let (Some(dir), Some(mut reader)) = (self.dir.clone(), self.reader.take()) {
-            let conversation = self.conversation.clone();
-            self.looking = Some(spawn_blocking(move || {
-                reader.refresh(&dir, &conversation);
-                reader
-            }));
-        }
-    }
-
-    /// Takes the reader back. True when the transcript has grown.
-    fn finish_look(&mut self, reader: Option<IncrementalTranscriptReader>) -> bool {
-        self.looking = None;
-        let Some(reader) = reader else { return false };
-        if reader.generation != self.generation {
-            // Another file: nobody knows which of its steps are new.
-            self.older = None;
-        }
-        let known = std::mem::replace(&mut self.known, reader.steps.len());
-        self.reader = Some(reader);
-        self.known > known
-    }
-
-    /// The thinking after the prompt that has not been shown yet.
-    fn new_events(&mut self) -> Vec<Result<BackendEvent, ProviderError>> {
-        let (Some(older), Some(reader)) = (self.older, &self.reader) else { return Vec::new() };
-        let steps = submitted_steps(reader.steps.get(older..).unwrap_or_default(), &self.prompt);
-        let mut events = Vec::new();
-        for step in steps.iter().skip(1).filter(|step| step["source"] == "MODEL") {
-            if let (Some(index), Some(text)) =
-                (step["step_index"].as_u64(), AgyStreamParser::extract_step_thinking(step))
-            {
-                if self.shown.insert(index) {
-                    events.push(Ok(BackendEvent::Model(ModelEvent::ReasoningDelta { text: text.to_owned() })));
-                }
-            }
-        }
-        events
-    }
-
-    /// Everything that is still to be shown before the end of the turn.
-    async fn rest(&mut self) -> Vec<Result<BackendEvent, ProviderError>> {
-        if let Some(looking) = self.looking.take() {
-            self.finish_look(looking.await.ok());
-        }
-        if self.can_look() {
-            self.look();
-            if let Some(looking) = self.looking.take() {
-                self.finish_look(looking.await.ok());
-            }
-        }
-        self.new_events()
     }
 }

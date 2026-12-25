@@ -213,8 +213,7 @@ export function runPhaseLabel(
     if (
       event.type === "message.part" ||
       event.type === "tool.state" ||
-      ((event.type === "message.started" || event.type === "message.finalized") &&
-        String(event.data?.role ?? "assistant") !== "user")
+      (event.type === "message.finalized" && String(event.data?.role ?? "assistant") !== "user")
     ) {
       return null;
     }

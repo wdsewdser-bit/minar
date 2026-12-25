@@ -238,28 +238,6 @@ function runFinished(next: SessionView, evt: DurableEvent, d: EventData): Sessio
   return next;
 }
 
-function messageStarted(next: SessionView, d: EventData): SessionView {
-  const messageId = String(d.message_id ?? "");
-  const role = String(d.role ?? "assistant");
-  const alreadyFinalized = next.messages.some((m) => m.message_id === messageId && m.finalized);
-  if (messageId && !alreadyFinalized && !next.liveBlocks[messageId]) {
-    next = {
-      ...next,
-      liveBlocks: {
-        ...next.liveBlocks,
-        [messageId]: {
-          session_id: next.session_id,
-          message_id: messageId,
-          rev: "0",
-          text: "",
-          role,
-        },
-      },
-    };
-  }
-  return next;
-}
-
 function messageFinalized(next: SessionView, evt: DurableEvent, d: EventData): SessionView {
   const messageId = String(d.message_id ?? "");
   const role = String(d.role ?? "assistant");
@@ -557,8 +535,6 @@ export function projectEvent(session: SessionView, events: DurableEvent[], evt: 
       return runStarted(next, evt, d);
     case "run.finished":
       return runFinished(next, evt, d);
-    case "message.started":
-      return messageStarted(next, d);
     case "message.finalized":
       return messageFinalized(next, evt, d);
     case "permission.requested":
