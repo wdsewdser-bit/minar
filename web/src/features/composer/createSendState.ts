@@ -1,4 +1,5 @@
 import { createMemo, createSignal } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { omitKey } from "../../lib/record.ts";
 import type { ComposerSendParams } from "../../rpc/turn.ts";
 import type { AppState, DurableEvent } from "../../types.ts";
@@ -15,7 +16,9 @@ export type PendingSend = {
   deviceId: string;
 };
 
-export const UNCONFIRMED_SEND_HINT = "送达未确认；连接恢复后可重试确认上一条，当前草稿会保留";
+export const UNCONFIRMED_SEND_HINT = t(
+  "It is not known whether the message arrived. Ask again when the connection is back. The draft stays",
+);
 
 /** The messages on their way to the server. Each session has its own, so one that waits holds up no other session. */
 export function createSendState(deps: {

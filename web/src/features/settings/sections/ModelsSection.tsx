@@ -3,6 +3,7 @@ import { Icon } from "../../../components/Icon.tsx";
 import { LoadError } from "../../../components/LoadError.tsx";
 import { Select } from "../../../components/Select.tsx";
 import { SettingsCard, SettingsRow } from "../../../components/SettingsCard.tsx";
+import { rich, t } from "../../../i18n/translate.ts";
 import type { FieldDrafts } from "../../../lib/fieldDrafts.ts";
 import { TIER_LABELS } from "../../../lib/labels.ts";
 import type { ProviderStatus } from "../../../rpc/wire.ts";
@@ -46,7 +47,7 @@ function TierCard(props: ModelsSectionProps & { tier: Tier }) {
         <h4>{TIER_LABELS[props.tier]}</h4>
       </div>
       <div class="tier-row">
-        <span class="tier-k">主模型</span>
+        <span class="tier-k">{t("Main model")}</span>
         <div class="tier-v">
           <ModelChoice
             target={binding().primary}
@@ -60,7 +61,7 @@ function TierCard(props: ModelsSectionProps & { tier: Tier }) {
         </div>
       </div>
       <div class="tier-row">
-        <span class="tier-k">备选模型</span>
+        <span class="tier-k">{t("Second model")}</span>
         <div class="tier-v">
           <Show
             when={binding().fallback}
@@ -80,7 +81,7 @@ function TierCard(props: ModelsSectionProps & { tier: Tier }) {
                   }
                 }}
               >
-                <Icon name="plus" size={14} /> 添加备选
+                {rich("{icon} Add a second model", { icon: <Icon name="plus" size={14} /> })}
               </button>
             }
           >
@@ -101,7 +102,7 @@ function TierCard(props: ModelsSectionProps & { tier: Tier }) {
                   disabled={locked()}
                   onClick={() => props.tiers.edit(props.tier, "fallback", null)}
                 >
-                  清除备选
+                  {t("Remove the second model")}
                 </button>
               </>
             )}
@@ -117,8 +118,10 @@ export function ModelsSection(props: ModelsSectionProps) {
     <div class="settings-stack">
       <Show when={props.listModels && props.setModelEnabled}>
         <SettingsCard
-          title="共享模型池"
-          sub="启用或停用可用模型，并按供应商或单模型微调上下文窗口、最大输出与保活 TTL。"
+          title={t("Shared model pool")}
+          sub={t(
+            "Switch models on and off, and set the context window, the longest output and the cache TTL for a provider or a single model.",
+          )}
         >
           <div class="settings-card-body">
             <div class="row">
@@ -145,36 +148,38 @@ export function ModelsSection(props: ModelsSectionProps) {
       </Show>
 
       <SettingsCard
-        title="四档位模型绑定"
-        sub="每个档位绑定一个主模型与可选备选模型，可按本机全局或当前项目单独保存。"
+        title={t("Models of the four tiers")}
+        sub={t(
+          "Each tier has a main model and may have a second one, for this computer or only for the current project.",
+        )}
         aside={
           <Select
-            ariaLabel="作用范围"
+            ariaLabel={t("Where it counts")}
             placement="bottom-end"
             value={props.tiers.scope()}
             onChange={(v) => props.tiers.setScope(v as TierScope)}
             options={[
-              { value: "machine", label: "本机（所有项目）" },
+              { value: "machine", label: t("This computer (all projects)") },
               {
                 value: "project",
-                label: "当前项目",
+                label: t("The current project"),
                 disabled: !props.tiers.canChooseProject(),
-                hint: props.tiers.canChooseProject() ? undefined : "请先打开一个项目会话",
+                hint: props.tiers.canChooseProject() ? undefined : t("Open a session of the project first"),
               },
             ]}
           />
         }
       >
         <Show when={props.tiers.unsupported()}>
-          <p class="inline-alert">当前服务不支持修改档位（tier.set 不可用）</p>
+          <p class="inline-alert">{t("This server cannot change the tiers (tier.set is missing)")}</p>
         </Show>
         <Show when={props.tiers.scope() === "project" && props.tiers.projectState() === "loading"}>
           <p class="muted" role="status">
-            正在读取项目档位…
+            {t("Reading the tiers of the project…")}
           </p>
         </Show>
         <Show when={props.tiers.scope() === "project" && props.tiers.projectState() === "error"}>
-          <LoadError message="无法读取项目档位。" onRetry={props.tiers.retryProject} />
+          <LoadError message={t("The tiers of the project could not be read.")} onRetry={props.tiers.retryProject} />
         </Show>
 
         <div class="tier-grid settings-tier-grid">
@@ -185,9 +190,11 @@ export function ModelsSection(props: ModelsSectionProps) {
       <Show when={props.ultra.tiers()}>
         {(tiers) => (
           <SettingsCard
-            title="Ultra 协作角色默认档位"
-            sub="默认档位保存在本机，按上方选定范围预览生效模型。新建 Ultra 主会话或新成员未显式指定档位时使用此处配置。"
-            aria-label="Ultra 角色默认档位"
+            title={t("Default tiers of the Ultra roles")}
+            sub={t(
+              "Saved on this computer. The models shown are those of the range chosen above. New Ultra sessions and new members use these tiers unless they name one.",
+            )}
+            aria-label={t("Ultra roles and their default tiers")}
           >
             <div class="settings-card-body">
               <For each={ULTRA_ROLES}>
@@ -198,12 +205,16 @@ export function ModelsSection(props: ModelsSectionProps) {
                       title={label}
                       desc={
                         target().model_id
-                          ? `${target().provider_id}/${target().model_id} · 默认思考：${thinkingLabel(target().default_thinking)}`
-                          : "该档位未绑定模型"
+                          ? t("{provider}/{model} · default effort: {effort}", {
+                              provider: target().provider_id,
+                              model: target().model_id,
+                              effort: thinkingLabel(target().default_thinking),
+                            })
+                          : t("No model is set for this tier")
                       }
                     >
                       <Select
-                        ariaLabel={`${label}默认档位`}
+                        ariaLabel={t("Default tier: {role}", { role: label })}
                         value={tiers()[role]}
                         options={TIER_ORDER.map((t) => ({ value: t, label: TIER_LABELS[t] }))}
                         disabled={props.ultraLocked}

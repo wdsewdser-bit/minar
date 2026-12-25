@@ -6,7 +6,7 @@ import { htmlOf } from "./html.ts";
 /** A session with these events and, unless the test says otherwise, one question. */
 export const sessionWith = (
   events: DurableEvent[],
-  messages: unknown[] = [{ message_id: "u1", role: "user", text: "检查", created_at_ms: 1 }],
+  messages: unknown[] = [{ message_id: "u1", role: "user", text: "check it", created_at_ms: 1 }],
 ) =>
   ({
     id: "s1",

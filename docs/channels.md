@@ -3,7 +3,7 @@
 # Channels
 
 A channel is the way Minar reaches a model. You can use several at the same time: each tier has a main model and, if you like, a second one, and every
-session can choose its own model. Set up channels in the settings under `供应商与账户` (providers and accounts).
+session can choose its own model. Set up channels in the settings under `Providers and accounts`.
 
 | Channel | You sign in with | You pay | Systems |
 |---|---|---|---|
@@ -12,11 +12,11 @@ session can choose its own model. Set up channels in the settings under `供应�
 | [Claude](#claude) | Claude Code sign-in, or API key | with your subscription, or per use | all |
 | [AGY](#agy) | Google account in the AGY CLI | with your AGY plan | all |
 
-After a change choose `重新检测` (check again). The list shows whether the channel can be reached and which models it offers.
+After a change choose `Check again`. The list shows whether the channel can be reached and which models it offers.
 
 ## API providers
 
-Choose `添加原生 API 供应商` (add an API provider) and enter a name, the address and the protocol:
+Choose `Add a provider with a native API` and enter a name, the address and the protocol:
 
 | Protocol | For |
 |---|---|
@@ -27,9 +27,9 @@ Choose `添加原生 API 供应商` (add an API provider) and enter a name, the 
 
 - **Key.** Enter the key itself or the name of an environment variable. A key you enter is never shown again. The credential manager keeps it on Windows, a
   file that only your user can read on Linux and macOS. An environment variable must be set before the server starts.
-- **Models.** With `自动获取模型列表` (fetch the model list) on, Minar asks the provider for its models. You can add model IDs by hand; they stay when the list is
+- **Models.** With `Fetch the list of models` on, Minar asks the provider for its models. You can add model IDs by hand; they stay when the list is
   fetched again.
-- **Extra parameters.** `自定义请求参数` adds JSON fields to every request, for the whole provider or for one model, for example `{"service_tier":"flex"}`. Fields
+- **Extra parameters.** The two fields `Extra request parameters …` add JSON to every request, one for the whole provider and one for single models. Example: `{"service_tier":"flex"}`. Values
   that Minar manages, such as the messages and the tools, cannot be replaced. Do not put keys here.
 - **Wrong model data.** If the context window or the price of a model is wrong, correct it with `model_overrides` in
   [`config.json`](configuration.md#configjson).
@@ -46,28 +46,28 @@ models, ChatGPT accounts and subagents are not affected.
 
 ## ChatGPT
 
-Uses your ChatGPT subscription directly, without an API key or another program. Sign in with `用浏览器添加账号` (browser), `用设备码添加账号` (device code) or `从 Codex 导入`
+Uses your ChatGPT subscription directly, without an API key or another program. Sign in with `Add an account with the browser`, `Add an account with a device code` or `Import from Codex`
 (copy the sign-in of the Codex CLI), or run `harness chatgpt login`. A separate sign-in is better than the copy: two programs that share one sign-in can
 invalidate each other's token.
 
 OpenAI does not document this interface for other programs. It can change or stop working at any time. In that case use an API key.
 
-- **Several accounts.** Add as many as you have and switch by hand. With `自动轮换` (automatic rotation) Minar switches to another account when the quota is
+- **Several accounts.** Add as many as you have and switch by hand. With `Rotate the accounts automatically` on, Minar switches to another account when the quota is
   used up, and leaves out accounts that are cooling down or need a new sign-in.
-- **Fast.** Asks for priority processing, which uses more of your quota. Choose `关` (off), `仅 Team 号` (only Team accounts, the default) or `所有号` (all
-  accounts). OpenAI decides whether a request is really processed with priority.
-- **`∞ 持久` (persistent).** An additional thinking effort of `gpt-6.3-astra`. You see it only when the signed-in account offers it. It is meant for long
+- **Fast.** Asks for priority processing, which uses more of your quota. Choose `Never`, `Team accounts only` (the default) or `All accounts`.
+  OpenAI decides whether a request is really processed with priority.
+- **`∞ Persistent`.** An additional thinking effort of `gpt-6.3-astra`. You see it only when the signed-in account offers it. It is meant for long
   tasks. Minar does not replace it with another effort: if OpenAI rejects the request, you get the error.
 
 ## Claude
 
-Install the official Claude Code CLI and sign in with `claude auth login`. Then choose the way to use it under `Claude 通道`:
+Install the official Claude Code CLI and sign in with `claude auth login`. Then choose the way to use it under `Claude channel`:
 
 | Choice | What it does |
 |---|---|
-| `SDK（默认）` | Uses the official Agent SDK. The right choice for almost everybody |
-| `SDK + 自定义标识` | The same, but requests carry the name of Minar instead of the default one |
-| `交互式 CLI（实验）` | Controls the interactive Claude CLI. Windows only, an experiment |
+| `SDK (default)` | Uses the official Agent SDK. The right choice for almost everybody |
+| `SDK with its own name` | The same, but requests carry the name of Minar instead of the default one |
+| `Interactive CLI (experiment)` | Controls the interactive Claude CLI. Windows only, an experiment |
 
 **With an API key.** Set `HARNESS_CLAUDE_API_KEY_FILE` to a file that contains only the key, and restart the server. Claude is then billed through the API.
 `HARNESS_CLAUDE_OAUTH_TOKEN_FILE` does the same with an OAuth token. Set only one of the two.
@@ -97,7 +97,7 @@ Two [feature switches](configuration.md#feature-switches) change how it runs:
 ### AGY gateway
 
 The gateway is optional and meant for advanced users. It gives Minar direct control over the requests, and it can switch between several Google accounts
-when a quota is used up (`AGY 账号池`). To do that it decrypts the traffic between the AGY CLI and Google on your computer. That may violate the terms of the
+when a quota is used up (`AGY account pool`). To do that it decrypts the traffic between the AGY CLI and Google on your computer. That may violate the terms of the
 provider and put your account at risk.
 
 - The archives of a release do not contain it: [build Minar from source](getting-started.md#from-source).
@@ -124,6 +124,6 @@ To enable it, create `codex-persistent.json` in the Minar home directory:
 ```
 
 - Use a Codex profile only for this purpose. Its configuration file must be empty.
-- The panel appears only in a browser on the same computer. Choose `检测支持` (check support) first, then `开始持续推理` (start).
+- The panel appears only in a browser on the same computer. Choose `Check support` first, then `Start reasoning`.
 - One prompt can have up to 8 KB, and the panel keeps the first 64 KB of the answer. The result is not stored in Minar.
 - If the server stops during a run, the result is unknown. Minar does not send the prompt again.

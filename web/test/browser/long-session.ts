@@ -29,8 +29,10 @@ test("a session with 300 turns", { timeout: SCENARIO_MS }, async (t) => {
         await seen(atEnd, "the end stays in view");
 
         // The last turn was cut off by the token limit.
-        assert.match(await evaluate("document.querySelector('.turn-truncated').textContent"), /截断/);
-        await evaluate("[...document.querySelectorAll('button')].find((b) => b.textContent.trim() === '继续').click()");
+        assert.match(await evaluate("document.querySelector('.turn-truncated').textContent"), /The answer was cut/);
+        await evaluate(
+          "[...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Continue').click()",
+        );
         assert.equal(await evaluate("probe.continues"), 1);
         assert.equal(await evaluate("document.querySelectorAll('.flow-group .tl-mark').length"), 4);
       });
@@ -100,9 +102,9 @@ test("a session with 300 turns", { timeout: SCENARIO_MS }, async (t) => {
       await seen(placeholder("u299"), "the former last turn is unmounted");
       await find("问题 29");
       await seen(slot("u29", ".history-jump-focus"), "the first match");
-      await evaluate("document.querySelector('.session-find [aria-label=下一个]').click()");
+      await evaluate("document.querySelector('.session-find [aria-label=Next]').click()");
       await seen(slot("u290", ".history-jump-focus"), "the next match");
-      await evaluate("document.querySelector('.session-find [aria-label=关闭查找]').click()");
+      await evaluate("document.querySelector('.session-find [aria-label=\"Close the search\"]').click()");
       assert.equal(await evaluate("!document.querySelector('.session-find')"), true);
     });
   });

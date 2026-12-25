@@ -1,4 +1,5 @@
 import { createMemo, createSignal } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { explainError } from "../../lib/errors.ts";
 import { compareSeq } from "../../lib/seq.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
@@ -44,7 +45,7 @@ function createReview(client: HarnessRpcClient, setProblem: (problem: string) =>
       if (own !== generation || connection !== client.initResult) return;
       const plan = readRevertPreview(raw, mode);
       if (plan) setReviewed({ sessionId, messageId, plan });
-      else setProblem("回退预览不完整，请重新预览。");
+      else setProblem(t("The preview is not complete. Preview again."));
     } catch (err) {
       if (own === generation) setProblem(explainError(err));
     } finally {
@@ -179,7 +180,7 @@ export function createRevert({
             /REVISION_CONFLICT|REVERT_PREVIEW_(STALE|BLOCKED)/.test(err.message + " " + err.codeName)
           ) {
             review.reset();
-            setProblem("回退范围已变化，请重新预览。");
+            setProblem(t("What goes back has changed. Preview again."));
           }
           throw err;
         }
@@ -203,7 +204,7 @@ export function createRevert({
         client.mutate("session.revert", { session_id, expected_seq, mode: "context_only", undo: true }),
       );
       if (!reply.ok) return;
-      setActionFeedback("已撤销回退，对话恢复到回退前");
+      setActionFeedback(t("Undone: the conversation is as it was before going back"));
       // The message is back in the session, so the copy in the field goes unless it was changed.
       if (refilled?.sessionId === session_id && composerText() === refilled.text) setComposerText("");
       refilled = undefined;

@@ -1,17 +1,20 @@
+import { locale, t } from "../../i18n/translate.ts";
 import type { DurableEvent, TurnQuotaReadings } from "../../types.ts";
 import { getSessionTimelineProjection } from "./projection.ts";
 
-export const TURN_QUOTA_HINT = "这是账号级读数，包含同时段其他会话的消耗，不等于本回合单独扣除的额度。";
+export const TURN_QUOTA_HINT = t(
+  "This is the reading of the whole account. It includes other sessions of the same time and is not what this turn alone has used.",
+);
 
 const QUOTA_LABELS: Record<string, string> = {
-  five_hour: "5 小时额度",
-  seven_day: "周额度",
-  seven_day_sonnet: "Sonnet 周额度",
-  seven_day_opus: "Opus 周额度",
-  seven_day_oauth_apps: "应用周额度",
+  five_hour: t("5-hour quota"),
+  seven_day: t("Weekly quota"),
+  seven_day_sonnet: t("Weekly Sonnet quota"),
+  seven_day_opus: t("Weekly Opus quota"),
+  seven_day_oauth_apps: t("Weekly app quota"),
 };
 
-const quotaFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
+const quotaFormat = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 });
 
 const quotaObject = (value: unknown) => (value ?? {}) as Record<string, unknown>;
 
@@ -40,28 +43,26 @@ export function turnQuotaByRun(events: DurableEvent[], latest: TurnQuotaReadings
       const delta = w.delta_percent;
       const reason =
         w.status === "reset"
-          ? "窗口已重置"
+          ? t("window was reset")
           : w.status === "stale"
-            ? "读数已过期"
+            ? t("reading is out of date")
             : w.status === "reset_unknown"
-              ? "重置时间未知"
-              : "缺少读数";
+              ? t("time of the reset unknown")
+              : t("no reading");
       const change =
         end && w.status === "ok" && typeof delta === "number" && Number.isFinite(delta) && delta >= 0
           ? "+" + quotaFormat.format(delta)
           : reason;
       return [
-        QUOTA_LABELS[w.id] +
-          "已用 " +
-          quotaPercent(end ? w.start : w) +
-          "→" +
-          quotaPercent(w.end) +
-          "（" +
-          change +
-          "）",
+        t("{name} used {from}→{to} ({change})", {
+          name: QUOTA_LABELS[w.id],
+          from: quotaPercent(end ? w.start : w),
+          to: quotaPercent(w.end),
+          change,
+        }),
       ];
     });
-    result.set(id, lines.length ? lines : ["订阅额度：未取得读数"]);
+    result.set(id, lines.length ? lines : [t("Quota of the subscription: no reading")]);
   }
   if (!hasLatest) proj.quotaDefaultBox.value = result;
   return result;

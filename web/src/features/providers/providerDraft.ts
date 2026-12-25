@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 import type { ProviderSave, ProviderStatus } from "../../rpc/wire.ts";
 
 export interface ProviderDraft {
@@ -39,8 +40,9 @@ export function isValidModelId(id: string): boolean {
 /** Add one manual model id. */
 export function addCustomModel(list: string[], raw: string): { list: string[]; error?: string } {
   const id = raw.trim();
-  if (!isValidModelId(id)) return { list, error: "模型 ID 不能为空、不能含空白或控制字符，最长 200 个字符" };
-  if (list.includes(id)) return { list, error: "该模型 ID 已添加" };
+  if (!isValidModelId(id))
+    return { list, error: t("A model ID has 1 to 200 characters, without spaces or control characters") };
+  if (list.includes(id)) return { list, error: t("This model ID is already in the list") };
   return { list: [...list, id] };
 }
 
@@ -55,36 +57,56 @@ function protectedKey(o: Record<string, unknown>): string | undefined {
 
 /** Parameters of the whole channel: empty means not set; else a JSON object without protected keys. */
 export function parseExtraBody(text: string | undefined): JsonObjectResult {
-  const t = (text ?? "").trim();
-  if (!t) return { ok: true, value: undefined };
+  const json = (text ?? "").trim();
+  if (!json) return { ok: true, value: undefined };
   let v: unknown;
   try {
-    v = JSON.parse(t);
+    v = JSON.parse(json);
   } catch {
-    return { ok: false, error: "自定义请求参数不是有效的 JSON" };
+    return { ok: false, error: t("The extra request parameters are not valid JSON") };
   }
-  if (!isPlainObject(v)) return { ok: false, error: '自定义请求参数必须是 JSON 对象，例如 {"service_tier":"flex"}' };
+  if (!isPlainObject(v))
+    return {
+      ok: false,
+      error: t("The extra request parameters must be a JSON object, for example {example}", {
+        example: '{"service_tier":"flex"}',
+      }),
+    };
   const bad = protectedKey(v);
-  if (bad) return { ok: false, error: `参数 ${bad} 由系统管理，不能自定义` };
+  if (bad) return { ok: false, error: t("The parameter {name} belongs to Minar and cannot be set", { name: bad }) };
   return { ok: true, value: v };
 }
 
 /** Parameters per model: {model id: {...}}, each an object without protected keys. */
 export function parseModelExtraBody(text: string | undefined): JsonObjectResult {
-  const t = (text ?? "").trim();
-  if (!t) return { ok: true, value: undefined };
+  const json = (text ?? "").trim();
+  if (!json) return { ok: true, value: undefined };
   let v: unknown;
   try {
-    v = JSON.parse(t);
+    v = JSON.parse(json);
   } catch {
-    return { ok: false, error: "模型级参数不是有效的 JSON" };
+    return { ok: false, error: t("The parameters for single models are not valid JSON") };
   }
-  if (!isPlainObject(v)) return { ok: false, error: '模型级参数必须是 {"模型ID": {...}} 形式的 JSON 对象' };
+  if (!isPlainObject(v))
+    return {
+      ok: false,
+      error: t("The parameters for single models must be a JSON object like {example}", {
+        example: `{"${t("model ID")}": {...}}`,
+      }),
+    };
   for (const [id, body] of Object.entries(v)) {
-    if (!isValidModelId(id)) return { ok: false, error: `模型 ID「${id}」无效` };
-    if (!isPlainObject(body)) return { ok: false, error: `模型「${id}」的参数必须是 JSON 对象` };
+    if (!isValidModelId(id)) return { ok: false, error: t("The model ID “{model}” is not valid", { model: id }) };
+    if (!isPlainObject(body))
+      return { ok: false, error: t("The parameters of the model “{model}” must be a JSON object", { model: id }) };
     const bad = protectedKey(body);
-    if (bad) return { ok: false, error: `模型「${id}」的参数 ${bad} 由系统管理，不能自定义` };
+    if (bad)
+      return {
+        ok: false,
+        error: t("The parameter {name} of the model “{model}” belongs to Minar and cannot be set", {
+          model: id,
+          name: bad,
+        }),
+      };
   }
   return { ok: true, value: v };
 }
@@ -144,24 +166,26 @@ function customPayload(d: ProviderDraft) {
 }
 
 export function validateProviderDraft(d: ProviderDraft): string | null {
-  if (!/^[A-Za-z0-9_-]+$/.test(d.id)) return "供应商 ID 只能包含字母、数字、下划线和连字符";
+  if (!/^[A-Za-z0-9_-]+$/.test(d.id)) return t("The ID of a provider has only letters, digits, _ and -");
   try {
     const u = new URL(d.url);
-    if (!/^https?:$/.test(u.protocol)) return "地址必须以 http:// 或 https:// 开头";
+    if (!/^https?:$/.test(u.protocol)) return t("The address must begin with http:// or https://");
   } catch {
-    return "地址不是有效的 URL";
+    return t("The address is not a valid URL");
   }
   const extra = parseExtraBody(d.extraBodyText);
   if (!extra.ok) return extra.error;
   const perModel = parseModelExtraBody(d.modelExtraText);
   if (!perModel.ok) return perModel.error;
   if (d.discoverModels === false && !(d.customModels ?? []).length)
-    return "已关闭自动获取模型列表，请至少手动添加一个模型 ID";
-  if ((d.customModels ?? []).some((m) => !isValidModelId(m))) return "存在无效的手动模型 ID";
-  if (d.keyMode === "direct") return d.key?.trim() || d.keepKey ? null : "请填写密钥";
-  if (looksLikeKey(d.keyEnv)) return "这里需要环境变量名，粘贴密钥请改用直接填写密钥";
+    return t("The list of models is not fetched, so add at least one model ID by hand");
+  if ((d.customModels ?? []).some((m) => !isValidModelId(m)))
+    return t("One of the model IDs added by hand is not valid");
+  if (d.keyMode === "direct") return d.key?.trim() || d.keepKey ? null : t("Enter the key");
+  if (looksLikeKey(d.keyEnv))
+    return t("This field needs the name of an environment variable. To enter a key, choose “Type the key”");
   if (!/^[A-Za-z0-9_]+$/.test(d.keyEnv.trim()))
-    return "密钥环境变量名只能包含字母、数字和下划线（填变量名，不是密钥值）";
+    return t("The name of the variable has only letters, digits and _ (the name, not the key itself)");
   return null;
 }
 

@@ -110,7 +110,7 @@ for (const channel of channels) {
       add: () => ({ login_state: "pending_browser", authorization_url: channel.url }),
     });
     assert.match(textOf(root), /first@example.com/);
-    await press("用浏览器添加账号");
+    await press("Add an account with the browser");
     assert.ok(calls.some(([name]) => name === "add"));
     assert.match(textOf(root), /first@example.com/);
   });
@@ -126,7 +126,7 @@ for (const channel of channels) {
     );
     assert.deepEqual(
       fields.saveItems().map((item: { label: string }) => item.label),
-      [`${channel.name} 自动轮换`],
+      [`Automatic rotation of ${channel.name}`],
     );
     await fields.saveItems()[0].run();
     assert.deepEqual(calls.at(-1), ["set_auto_rotate", { enabled: false }]);
@@ -136,13 +136,16 @@ for (const channel of channels) {
 for (const channel of channels) {
   test(`${channel.name}: switching asks for the accounts again and reports the change`, async (t) => {
     const { root, press, calls, server } = await pool(t, channel, { switch: () => ({ accounts: [] }) });
-    const buttons = findAll(root, (node) => textOf(node) === "切换" && node.tag === "button");
+    const buttons = findAll(root, (node) => textOf(node) === "Use this account" && node.tag === "button");
     assert.deepEqual(
       buttons.map((node) => node.props.disabled),
       [true, false],
       "the account in use needs no switch",
     );
-    assert.match(textOf(root), /此账号需要重新登录.*冷却至 .*（本地估计）/);
+    assert.match(
+      textOf(root),
+      /This account needs a new login\. Until then the rotation leaves it out\..*Paused until .* \(local estimate\)/,
+    );
     server.status = {
       ...server.status,
       accounts: [
@@ -156,17 +159,17 @@ for (const channel of channels) {
       ["switch", { key: "b" }],
       ["status", undefined],
     ]);
-    assert.match(textOf(root), /second@example.com · 当前账号/);
+    assert.match(textOf(root), /second@example.com · in use/);
     assert.equal(server.changes, 1);
-    await press("刷新");
+    await press("Refresh");
     assert.equal(server.changes, 1, "an unchanged list is not a change");
-    const [kept] = findAll(root, (node) => textOf(node) === "切换" && node.tag === "button");
+    const [kept] = findAll(root, (node) => textOf(node) === "Use this account" && node.tag === "button");
     assert.equal(kept, buttons[0], "the rows keep their buttons, and with them the keyboard focus");
   });
 
   test(`${channel.name}: a refused action says why and keeps the list`, async (t) => {
     const { root } = await pool(t, channel, { switch: () => Promise.reject(new Error("CHANNEL_BUSY")) });
-    click(findAll(root, (node) => textOf(node) === "切换" && node.tag === "button")[1]);
+    click(findAll(root, (node) => textOf(node) === "Use this account" && node.tag === "button")[1]);
     await settle();
     assert.match(textOf(findAll(root, (node) => node.props.role === "alert")[0]), /CHANNEL_BUSY/);
     assert.match(textOf(root), /first@example.com.*second@example.com/);
@@ -189,26 +192,26 @@ test("only the real login page of a channel is opened", async (t) => {
   const { root, press, opened } = await pool(t, channels[1], {
     add: () => ({ verification_url: "https://evil.test/" }),
   });
-  await press("用设备码添加账号");
+  await press("Add an account with a device code");
   assert.deepEqual(opened, []);
-  assert.match(textOf(root), /授权地址无效/);
+  assert.match(textOf(root), /The address for the login is not valid/);
 });
 
 test("AGY: the plan and the pasted code finish a login", async (t) => {
   const { root, press, calls, server } = await pool(t, channels[0]);
-  server.status = { ...server.status, login_state: "pending_plan", plan_options: ["个人", "团队"] };
-  await press("手动粘贴码添加（远程）");
-  await press("团队");
+  server.status = { ...server.status, login_state: "pending_plan", plan_options: ["Personal", "Team"] };
+  await press("Add an account with a code (remote)");
+  await press("Team");
   assert.deepEqual(calls.at(-2), ["submit_code", { code: "2" }]);
-  assert.match(textOf(root), /已选择订阅计划，正在完成登录/);
+  assert.match(textOf(root), /Plan chosen, finishing the login…/);
 
   server.status = { ...server.status, login_state: "pending_manual", authorization_url: channels[0].url };
-  await press("刷新");
+  await press("Refresh");
   assert.equal(findAll(root, (node) => node.tag === "a")[0].props.href, channels[0].url);
-  const field = labelled(root, "授权码或回调 URL");
-  assert.equal(button(root, "提交授权码").props.disabled, true);
+  const field = labelled(root, "Code or callback URL");
+  assert.equal(button(root, "Submit the code").props.disabled, true);
   type(field, " 4/abc ");
-  assert.equal(button(root, "提交授权码").props.disabled, false);
+  assert.equal(button(root, "Submit the code").props.disabled, false);
   findAll(root, (node) => node.tag === "form")[0].props.onSubmit({ preventDefault() {} });
   await settle();
   assert.deepEqual(calls.at(-2), ["submit_code", { code: "4/abc" }]);
@@ -216,8 +219,12 @@ test("AGY: the plan and the pasted code finish a login", async (t) => {
   server.status = { ...server.status, login_state: "complete", authorization_url: null };
   t.mock.timers.tick(2000);
   await settle();
-  assert.match(textOf(root), /AGY 账号已添加到本地隔离目录/, "the new state replaces the text of the last action");
-  assert.equal(labelled(root, "授权码或回调 URL"), undefined);
+  assert.match(
+    textOf(root),
+    /The AGY account was added, in a folder of its own\./,
+    "the new state replaces the text of the last action",
+  );
+  assert.equal(labelled(root, "Code or callback URL"), undefined);
 });
 
 test("AGY: credential files are imported one by one, and a bad file does not stop the others", async (t) => {
@@ -231,23 +238,26 @@ test("AGY: credential files are imported one by one, and a bad file does not sto
   };
   await choose([file("one.json", "bad"), file("two.json", "good")]);
   assert.equal(calls.filter(([name]) => name === "import").length, 2);
-  assert.match(textOf(root), /成功导入 1 个账号；部分失败：one.json: 凭证无效/);
+  assert.match(textOf(root), /1 account was imported, some failed: one.json: 凭证无效/);
   await choose([file("one.json", "bad")]);
-  assert.match(textOf(findAll(root, (node) => node.props.role === "alert")[0]), /导入失败：one.json: 凭证无效/);
+  assert.match(
+    textOf(findAll(root, (node) => node.props.role === "alert")[0]),
+    /The import failed: one.json: 凭证无效/,
+  );
 });
 
 test("AGY: the code field is empty again for the next login", async (t) => {
   const { root, press, server } = await pool(t, channels[0]);
   const waiting = { accounts, auto_rotate: true, login_state: "pending_manual" };
   server.status = waiting;
-  await press("手动粘贴码添加（远程）");
-  type(labelled(root, "授权码或回调 URL"), "4/first");
+  await press("Add an account with a code (remote)");
+  type(labelled(root, "Code or callback URL"), "4/first");
   server.status = { ...waiting, login_state: "complete" };
-  await press("刷新");
-  assert.equal(labelled(root, "授权码或回调 URL"), undefined);
+  await press("Refresh");
+  assert.equal(labelled(root, "Code or callback URL"), undefined);
   server.status = waiting;
-  await press("手动粘贴码添加（远程）");
-  assert.equal(labelled(root, "授权码或回调 URL").props.value, "");
+  await press("Add an account with a code (remote)");
+  assert.equal(labelled(root, "Code or callback URL").props.value, "");
 });
 
 test("AGY: pasted credentials survive folding the field, and go once they are imported", async (t) => {
@@ -258,17 +268,21 @@ test("AGY: pasted credentials survive folding the field, and go once they are im
       return {};
     },
   });
-  await press("粘贴 JSON");
-  type(labelled(root, "凭证 JSON"), ' {"refresh_token":"r"} ');
-  await press("收起粘贴框");
-  await press("粘贴 JSON");
-  await press("校验并导入");
+  await press("Paste JSON");
+  type(labelled(root, "Credentials (JSON)"), ' {"refresh_token":"r"} ');
+  await press("Hide the field");
+  await press("Paste JSON");
+  await press("Check and import");
   assert.match(textOf(root), /credentials expired/);
-  assert.equal(labelled(root, "凭证 JSON").props.value, ' {"refresh_token":"r"} ', "a failed import can be repeated");
+  assert.equal(
+    labelled(root, "Credentials (JSON)").props.value,
+    ' {"refresh_token":"r"} ',
+    "a failed import can be repeated",
+  );
   broken = false;
-  await press("校验并导入");
+  await press("Check and import");
   assert.deepEqual(calls.filter(([name]) => name === "import").at(-1), ["import", { json: '{"refresh_token":"r"}' }]);
-  assert.equal(labelled(root, "凭证 JSON"), undefined);
-  await press("粘贴 JSON");
-  assert.equal(labelled(root, "凭证 JSON").props.value, "");
+  assert.equal(labelled(root, "Credentials (JSON)"), undefined);
+  await press("Paste JSON");
+  assert.equal(labelled(root, "Credentials (JSON)").props.value, "");
 });

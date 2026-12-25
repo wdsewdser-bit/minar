@@ -1,4 +1,5 @@
 import { createSignal, Show } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import type { TimelineMessage } from "../../types.ts";
 import type { MessageCommands } from "./commands.ts";
 import { INPUT_WITHDRAWN_LABEL, type InputWithdrawal } from "./withdrawInput.ts";
@@ -22,8 +23,9 @@ export function QueuedInput(props: {
   };
   const text = () => {
     if (props.label === INPUT_WITHDRAWN_LABEL || withdrawal() === "cancelled") return INPUT_WITHDRAWN_LABEL;
-    if (withdrawal() === "not_pending") return "已开始准备或不在待发队列，未撤回";
-    if (withdrawal() === "unconfirmed") return "撤回未确认，请查看此条消息的投递状态";
+    if (withdrawal() === "not_pending") return t("Not withdrawn: it is being delivered or is no longer in the queue");
+    if (withdrawal() === "unconfirmed")
+      return t("It is not known whether it was withdrawn. See the state of this message");
     return props.label;
   };
   return (
@@ -37,7 +39,7 @@ export function QueuedInput(props: {
             disabled={withdrawal() === "busy"}
             onClick={() => void withdraw()}
           >
-            {withdrawal() === "busy" ? "正在撤回…" : "撤回待发消息"}
+            {withdrawal() === "busy" ? t("Withdrawing…") : t("Withdraw the message")}
           </button>
         </Show>
         {/* Only the device that just received the exact cancellation ACK can
@@ -49,11 +51,11 @@ export function QueuedInput(props: {
               class="btn-link queue-cancel-button"
               onClick={() => props.commands.onRestoreWithdrawn?.(props.msg)}
             >
-              恢复到草稿
+              {t("Put back into the draft")}
             </button>
           </Show>
           <button type="button" class="btn-link queue-cancel-button" onClick={() => props.onCopy()}>
-            复制原文
+            {t("Copy the text")}
           </button>
         </Show>
       </div>

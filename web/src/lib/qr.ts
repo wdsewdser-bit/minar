@@ -360,7 +360,7 @@ export function qrSvg(text: string, options: QrSvgOptions = {}): string {
       if (matrix.modules[y][x]) path += `M${x + margin} ${y + margin}h1v1h-1z`;
     }
   }
-  const label = escapeXml(options.label ?? "配对二维码 / pairing QR code");
+  const label = escapeXml(options.label ?? "QR code");
   return [
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dim} ${dim}" width="${dim * scale}" height="${dim * scale}" shape-rendering="crispEdges" role="img" aria-label="${label}">`,
     `<rect width="${dim}" height="${dim}" fill="${light}"/>`,

@@ -28,40 +28,40 @@ render(
   () => (
     <>
       <button type="button" id="background" onClick={() => setSheet(true)}>
-        会话列表
+        List of sessions
       </button>
       <Show when={sheet()}>
-        <Sheet title="会话" onClose={() => setSheet(false)}>
+        <Sheet title="Sessions" onClose={() => setSheet(false)}>
           <button type="button" id="logout" onClick={() => setDialog(true)}>
-            注销
+            Log out on this device
           </button>
         </Sheet>
       </Show>
       <Show when={dialog()}>
         <Dialog
-          title="确认注销"
+          title="Log out"
           busy={busy()}
           onClose={() => setDialog(false)}
           footer={
             <button type="button" onClick={() => setDialog(false)}>
-              取消
+              Cancel
             </button>
           }
         >
           <button type="button" id="confirm" onClick={() => setBusy(true)}>
-            确认
+            Confirm
           </button>
         </Dialog>
       </Show>
       <button type="button" id="usage" onClick={() => setReceipt(true)}>
-        用量
+        Usage
       </button>
       <Show when={receipt()}>
-        <LazyDialog name="用量明细" page={receiptPage} onClose={() => setReceipt(false)}>
+        <LazyDialog name="Usage details" page={receiptPage} onClose={() => setReceipt(false)}>
           {({ Receipt }) => (
-            <Receipt title="用量明细" onClose={() => setReceipt(false)}>
+            <Receipt title="Usage details" onClose={() => setReceipt(false)}>
               <button type="button" id="copy">
-                复制
+                Copy
               </button>
             </Receipt>
           )}

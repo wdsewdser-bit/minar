@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 import type { SubagentItem } from "../../types.ts";
 
 /** Display state; a finished child whose result is still queued gets its own state. */
@@ -21,7 +22,9 @@ export function subagentFailureText(
 }
 
 /** What the deliver button says while no delivery RPC exists. */
-export const DELIVER_AFTER_TURN_HINT = "结果会在主会话结束当前回合后送达；想马上用到，可以停止或结束当前回合。";
+export const DELIVER_AFTER_TURN_HINT = t(
+  "The main session gets the result when its turn has ended. To use it at once, stop the turn.",
+);
 
 /** One source for the list header and the badge. */
 export function splitSubagents(items: readonly SubagentItem[]): { running: SubagentItem[]; finished: SubagentItem[] } {
@@ -37,11 +40,11 @@ export const modelText = (item: SubagentItem) =>
   [item.tier, item.actual_model ?? item.model].filter(Boolean).join(" · ");
 
 export const triggerTag = (item: SubagentItem) =>
-  item.automatic ? (item.trigger === "prefetch" ? "预取" : "防滑坡") : "";
+  item.automatic ? (item.trigger === "prefetch" ? t("Prefetch") : t("Help for the low tier")) : "";
 
 export const residentPhaseLabel = {
-  running: "运行中",
-  standby: "待命",
-  quota_paused: "额度暂停",
-  released: "已释放",
+  running: t("Running"),
+  standby: t("On standby"),
+  quota_paused: t("Paused for the quota"),
+  released: t("Released"),
 } as const;

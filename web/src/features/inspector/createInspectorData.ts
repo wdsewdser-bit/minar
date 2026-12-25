@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createSignal, on, onCleanup } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { createBusy } from "../../lib/busy.ts";
 import { createPoll } from "../../lib/poll.ts";
 import { type Can, readError } from "../../rpc/can.ts";
@@ -12,7 +13,7 @@ import { jobsFromEvents } from "./jobs.ts";
 import type { NoteDraft } from "./LedgerTab.tsx";
 import type { DiffFileSummary, WorkbenchTab } from "./types.ts";
 
-const DAEMON_FEEDBACK = { start: "已启动", stop: "已停止", restart: "已重启" };
+const DAEMON_FEEDBACK = { start: t("started"), stop: t("stopped"), restart: t("restarted") };
 
 type LedgerChange = Omit<RpcArgs<"ledger.update">[0], "session_id">;
 
@@ -122,7 +123,7 @@ export function createInspectorData(opts: {
         opts.client.mutate("job.cancel", { job_id: jobId, session_id: sessionId() }),
       );
       if (!res.ok) return;
-      opts.setActionFeedback(`已发送停止信号给作业 ${jobId.slice(0, 12)}`);
+      opts.setActionFeedback(t("Told job {id} to stop", { id: jobId.slice(0, 12) }));
       void refreshJobsAndDaemons();
     });
 
@@ -140,7 +141,7 @@ export function createInspectorData(opts: {
       );
       if (!res.ok) return;
       if (action !== "logs") {
-        opts.setActionFeedback(`守护进程 ${daemon.daemon_id} ${DAEMON_FEEDBACK[action]}`);
+        opts.setActionFeedback(t("Service {id} {state}", { id: daemon.daemon_id, state: DAEMON_FEEDBACK[action] }));
         void refreshJobsAndDaemons();
       } else if (sessionId() === sid) {
         setDaemonLogs({ id: daemon.daemon_id, lines: res.value.lines ?? [] });
@@ -165,7 +166,7 @@ export function createInspectorData(opts: {
     const saved = await updateLedger(
       "ledger:add",
       { action: "upsert", kind, status: "active", content, is_pinned: pinned },
-      "已添加跨换窗账本记录",
+      t("Entry added to the ledger. Every new window keeps it."),
     );
     // What was typed meanwhile is a new note.
     if (saved && noteDraft().text === text) changeNoteDraft({ text: "", open: false });
@@ -176,9 +177,9 @@ export function createInspectorData(opts: {
       ? {
           disabled: busyAction() !== "",
           onUpdateStatus: (note_id: string, status: string) =>
-            void updateLedger(`ledger:${note_id}`, { action: "upsert", note_id, status }, "账本状态已更新"),
+            void updateLedger(`ledger:${note_id}`, { action: "upsert", note_id, status }, t("Ledger entry updated")),
           onDelete: (note_id: string) =>
-            void updateLedger(`ledger:del:${note_id}`, { action: "delete", note_id }, "已删除账本记录"),
+            void updateLedger(`ledger:del:${note_id}`, { action: "delete", note_id }, t("Ledger entry deleted")),
         }
       : undefined;
 

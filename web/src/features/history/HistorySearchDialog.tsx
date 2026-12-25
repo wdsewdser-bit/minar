@@ -1,5 +1,6 @@
 import { createSignal, Show } from "solid-js";
 import { Dialog } from "../../components/Dialog.tsx";
+import { t } from "../../i18n/translate.ts";
 import type { HistorySearchHit } from "../../rpc/wire.ts";
 import { createHistorySearch } from "./createHistorySearch.ts";
 import { createMessageReader } from "./createMessageReader.ts";
@@ -30,12 +31,18 @@ export function HistorySearchDialog(props: {
   };
   return (
     <Dialog
-      title={reader.hit() ? "历史消息 · 只读" : search.cross() ? "跨会话搜索" : "搜索当前会话"}
+      title={
+        reader.hit()
+          ? t("Old messages · read only")
+          : search.cross()
+            ? t("Search all sessions")
+            : t("Search this session")
+      }
       wide
       onClose={props.onClose}
       footer={
         <button type="button" class="btn-secondary" onClick={props.onClose}>
-          关闭
+          {t("Close")}
         </button>
       }
     >

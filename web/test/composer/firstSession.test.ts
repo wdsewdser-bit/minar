@@ -34,7 +34,7 @@ test("a lost answer to the first create repeats the same command, device and wor
     policy_id: "default",
   } as const;
   await assert.rejects(first.create(client, "d", p), /lost/);
-  await assert.rejects(first.create(client, "d", { ...p, workspace_id: "b" }), /工作目录/);
+  await assert.rejects(first.create(client, "d", { ...p, workspace_id: "b" }), /Choose its working directory again/);
   fail = false;
   assert.deepEqual(await first.create(client, "d", { ...p, title: "changed", baseline_tier: "low" }), {
     sessionId: "new",
@@ -55,7 +55,7 @@ test("a second click after a lost answer confirms the same session", async () =>
   await inRoot(async () => {
     const calls: Array<{ params: Record<string, unknown>; commandId?: string }> = [];
     let answer: () => unknown = () => {
-      throw new PageUnconfirmedError("session.create", "连接已断开");
+      throw new PageUnconfirmedError("session.create", "No connection. Waiting for it to come back");
     };
     const state = createInitialState();
     const form = createNewSession(

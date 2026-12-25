@@ -21,14 +21,14 @@ test("the phases of a search and its result are one card without codes", () => {
       state: "skipped",
       reason: "main_not_dearer",
       reason_code: "main_not_dearer",
-      reason_label: "主模型不比子代理贵，预取不省钱",
+      reason_label: "The main model costs no more than the subagent, so a prefetch saves nothing",
       authoritative: false,
     }),
     runEvent(2, "prefetch.completed", {
       input_id: "i1",
       action: "pass",
       reason_code: "not_needed",
-      reason_label: "不需要预取",
+      reason_label: "No prefetch needed",
       authoritative: true,
       slices: [],
     }),
@@ -38,11 +38,11 @@ test("the phases of a search and its result are one card without codes", () => {
   openTools(events);
   const html = renderToString(() => ToolActivity({ events }));
   const text = visibleText(html);
-  assert.match(text, /预取 未注入预取证据 · 决策 40ms/);
-  assert.match(text, /精确定位 未命中 子代理 因成本跳过/);
-  assert.match(text, /主模型不比子代理贵/);
+  assert.match(text, /Prefetch No evidence was added · decision 40 ms/);
+  assert.match(text, /Exact places nothing found Subagent skipped because of the cost/);
+  assert.match(text, /The main model costs no more than the subagent, so a prefetch saves nothing/);
   assert(!html.includes("main_not_dearer"));
-  assert(!/本地定位 · 完成/.test(text));
+  assert(!/Search in the files · Finished/.test(text));
   openTools([{ data: { input_id: "i9" } }]);
   const injected = renderToString(() =>
     ToolActivity({
@@ -55,10 +55,10 @@ test("the phases of a search and its result are one card without codes", () => {
       ],
     }),
   );
-  assert.match(visibleText(injected), /已注入 1 段代码/);
-  assert.match(visibleText(injected), /src\/a\.rs 第 3–9 行/);
-  assert.equal(prefetchReasonLabel({ reason: "rule:something new" }), "已跳过");
-  assert.equal(prefetchReasonLabel({ reason_code: "unknown_price" }), "缺少价格数据");
+  assert.match(visibleText(injected), /1 piece of code added/);
+  assert.match(visibleText(injected), /src\/a\.rs lines 3–9/);
+  assert.equal(prefetchReasonLabel({ reason: "rule:something new" }), "Skipped");
+  assert.equal(prefetchReasonLabel({ reason_code: "unknown_price" }), "No prices known");
 });
 
 test("a finished search tells exact misses, ranked hits and skipped ones apart", () => {
@@ -76,12 +76,15 @@ test("a finished search tells exact misses, ranked hits and skipped ones apart",
   ];
   openTools([...events, { data: { input_id: "i2" } }]);
   const text = visibleText(renderToString(() => ToolActivity({ events })));
-  assert.match(text, /精确定位 未命中 排名定位 命中 2 段 子代理 因成本跳过（main_not_dearer）/);
-  assert.match(text, /结论 已注入 2 段代码/);
-  assert(!text.includes("不需要"));
+  assert.match(
+    text,
+    /Exact places nothing found Likely places 2 places found Subagent skipped because of the cost \(main_not_dearer\)/,
+  );
+  assert.match(text, /Result 2 pieces of code added/);
+  assert(!text.includes("Not needed"));
   const negative = [
     runEvent(1, "prefetch.completed", { input_id: "i2", action: "pass", reason_code: "not_needed" }),
     runEvent(2, "prefetch.timing", { input_id: "i2", action: "pass", decision_api_ms: 40 }),
   ];
-  assert.match(visibleText(renderToString(() => ToolActivity({ events: negative }))), /结论 不需要/);
+  assert.match(visibleText(renderToString(() => ToolActivity({ events: negative }))), /Result Not needed/);
 });

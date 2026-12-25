@@ -29,12 +29,12 @@ const { load: loadHtml } = await ssrServer();
 
 test("an empty timeline says why it is empty", (t) => {
   const reasons: Array<[object, RegExp]> = [
-    [{ noProvider: true }, /^还没有可用的供应商，暂时无法发起对话。去配置供应商$/],
-    [{ session, loading: true }, /^正在加载历史消息…$/],
-    [{ session, loading: true, offline: true }, /^离线这个会话的历史还没加载到本机/],
-    [{ session }, /^开始对话在下方输入问题后发送。$/],
-    [{}, /^未选择会话/],
-    [{ home: "今天做点什么？" }, /^今天做点什么？$/],
+    [{ noProvider: true }, /^There is no provider to use yet, so no conversation can start\.Set up a provider$/],
+    [{ session, loading: true }, /^Loading the messages…$/],
+    [{ session, loading: true, offline: true }, /^OfflineThe messages of this session are not on this device yet/],
+    [{ session }, /^Start a conversationWrite a message below and send it\.$/],
+    [{}, /^No session chosen/],
+    [{ home: "What shall we do today?" }, /^What shall we do today\?$/],
   ];
   for (const [props, text] of reasons) assert.match(mounted(t, props), text);
 });
@@ -44,7 +44,7 @@ test("the start page is built once", (t) => {
   mounted(t, {
     get home() {
       built++;
-      return "今天做点什么？";
+      return "What shall we do today?";
     },
   });
   assert.equal(built, 1);
@@ -64,7 +64,10 @@ test("a session whose history never loaded says so instead of loading forever", 
         unsupported: () => false,
       }),
     );
-  assert.match(render(false), /正在加载历史消息/);
-  assert.match(render(true), /恢复连接后会自动加载/);
-  assert.doesNotMatch(render(true), /正在加载历史消息/);
+  assert.match(render(false), /Loading the messages…/);
+  assert.match(
+    render(true),
+    /The messages of this session are not on this device yet\. They load when the connection is back\. Sessions that you opened before can still be read\./,
+  );
+  assert.doesNotMatch(render(true), /Loading the messages…/);
 });

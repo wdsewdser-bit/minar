@@ -22,8 +22,8 @@ test("what belongs to the open session", { timeout: SCENARIO_MS }, async (t) => 
           ],
         });
         backend.addSession("one", "Open session")`);
-      const inbox = "document.querySelector('[aria-label^=跨会话待审批]')";
-      await seen(`${inbox}?.ariaLabel.includes("2 项")`, "the number of requests");
+      const inbox = "document.querySelector('[aria-label^=\"Waiting for approval\"]')";
+      await seen(`${inbox}?.ariaLabel.includes(": 2")`, "the number of requests");
       await press("document.querySelector('.global-actions .foot-btn')", "the button of the settings");
       await seen("document.querySelector('.back-link')", "the settings page");
       await press(inbox, "the inbox button");
@@ -57,7 +57,7 @@ test("what belongs to the open session", { timeout: SCENARIO_MS }, async (t) => 
         backend.emit("two", "message.finalized", { message_id: "a1", role: "assistant", text: "Done" }, "r1");
         backend.emit("two", "run.finished", { reason: "completed" }, "r1")`);
       await press("document.querySelector('.usage-detail-link')", "the link to the receipt");
-      await seen(`${dialog}?.innerText.includes("本轮用量明细")`, "the receipt");
+      await seen(`${dialog}?.innerText.includes("Usage of this turn")`, "the receipt");
       await press("document.querySelector('[data-session-id=one] .session-main')", "the other session");
       await seen(`!${dialog}`, "the closed receipt");
       assert.equal(await evaluate(open), "one");
@@ -65,12 +65,12 @@ test("what belongs to the open session", { timeout: SCENARIO_MS }, async (t) => 
 
     await t.test("a draft kept in this browser comes back for the same device only", async () => {
       const kept = `localStorage['minar.localDrafts.v1.["epoch","device"]']`;
-      const field = "document.querySelector('[aria-label=消息输入框]')";
+      const field = "document.querySelector('[aria-label=\"Message box\"]')";
       await start(`
         ${kept} = JSON.stringify([{ session: "one", text: "kept text", at: Date.now() }]);
         backend.addSession("one", "Session")`);
       await seen(`${field}.value === "kept text"`, "the draft");
-      await seen("document.body.innerText.includes('已恢复本机文字草稿，未发送。')", "the notice");
+      await seen("document.body.innerText.includes('Your draft is back. It was not sent.')", "the notice");
       await evaluate("backend.device.id = 'another'; backend.dropConnections()");
       await seen(`${field}.value === ""`, "the empty field of the other device");
       assert.equal(await evaluate(`${kept} === undefined`), true, "nothing stays behind");

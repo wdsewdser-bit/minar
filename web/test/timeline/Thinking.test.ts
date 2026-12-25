@@ -19,8 +19,8 @@ test("real Thinking component renders public summaries safely; live and finalize
   const html = renderToString(() => Thinking({ reasoning: "public <script> summary", live: true }));
   assert.match(html, /<details/);
   assert(!/<details[^>]*\sopen/.test(html));
-  assert.match(html, /class="k">思考</);
-  assert.match(html, /进行中/);
+  assert.match(html, /class="k">Thoughts</);
+  assert.match(html, /in progress/);
   assert.match(html, /&lt;script/);
   assert(!html.includes("<script>"));
   const finished = renderToString(() => Thinking({ reasoning: "public summary" }));
@@ -31,7 +31,7 @@ test("real Thinking component renders public summaries safely; live and finalize
 test("real Thinking fallback renders counts without inventing text, and recognizes aliases/backend", () => {
   assert.match(
     htmlOf(() => Thinking({ tokens: 37, model: "haiku" })),
-    /已思考 37 tokens/,
+    /37 tokens of thinking/,
   );
   for (const props of [
     { model: "haiku" },
@@ -42,9 +42,13 @@ test("real Thinking fallback renders counts without inventing text, and recogniz
   ])
     assert.match(
       renderToString(() => Thinking(props)),
-      /未返回思考正文/,
+      /The provider sent no thinking text in this turn/,
     );
-  assert(!renderToString(() => Thinking({ model: "custom-other" })).includes("未返回思考"));
+  assert(
+    !renderToString(() => Thinking({ model: "custom-other" })).includes(
+      "The provider sent no thinking text in this turn",
+    ),
+  );
 });
 
 test("count and backend survive real message-finalized event reduction", () => {
@@ -95,7 +99,7 @@ test("the newest thinking of a running turn stands outside the group of tools", 
   );
   assert.equal((live[1] as { text: string }).text, "newest");
   const html = htmlOf(() => Thinking({ reasoning: "新的思考内容", live: true }));
-  assert.doesNotMatch(html, / 字</); // No char count while running
+  assert.doesNotMatch(html, / The text of this part has not come back yet\.</); // No char count while running
 });
 
 test("missing thinking is explained, and no thinking shows nothing", () => {
@@ -105,28 +109,31 @@ test("missing thinking is explained, and no thinking shows nothing", () => {
   );
   assert.match(
     visibleText(renderToString(() => Thinking({ status: "text_unavailable", tokens: 64 }))),
-    /已思考 64 tokens，供应商没有返回思考文本/,
+    /64 tokens of thinking\. The provider sent no text of the thinking/,
   );
-  assert.match(visibleText(renderToString(() => Thinking({ model: "haiku" }))), /未返回思考正文/);
+  assert.match(
+    visibleText(renderToString(() => Thinking({ model: "haiku" }))),
+    /The provider sent no thinking text in this turn/,
+  );
 });
 
 test("while the model thinks and no text has come, the row counts its tokens", () => {
   const row = (props: object) => htmlOf(() => Thinking({ live: true, ...props }));
   const counted = row({ tokens: 1234 });
   assert.match(counted, /<details class="fold act thinking-fold is-running"/);
-  assert.match(visibleText(counted), /思考\s*进行中 · 约 1,234 tokens\s*$/);
+  assert.match(visibleText(counted), /Thoughts\s*in progress · about 1,234 tokens\s*$/);
   setFoldOpen("think:counted", true);
-  assert.match(row({ tokens: 1234, foldId: "think:counted" }), /这一段思考的文字还没有返回/);
+  assert.match(row({ tokens: 1234, foldId: "think:counted" }), /The text of this part has not come back yet\./);
   const first = row({ tokens: 1234, foldId: "think:counted", reasoning: "先读代码" });
-  assert.match(visibleText(first), /进行中 · 先读代码/);
-  assert.doesNotMatch(first, /约 1,234|还没有返回/);
+  assert.match(visibleText(first), /in progress · 先读代码/);
+  assert.doesNotMatch(first, /about 1,234 tokens|The text of this part has not come back yet\./);
   assert.equal(visibleText(row({})).trim(), "", "nothing is counted and nothing has come");
 });
 
 test("a running turn shows one row for the thought that is being counted, at its end", () => {
   restartEvents();
   const events = [
-    nextEvent("input.enqueued", { input_id: "i1", message_id: "u1", text: "检查" }),
+    nextEvent("input.enqueued", { input_id: "i1", message_id: "u1", text: "check it" }),
     nextEvent("run.started", { input_ids: ["i1"] }, "r1"),
     nextEvent("message.part", { message_id: "m", step_id: "a", kind: "text", text: "先看一下。" }, "r1"),
     nextEvent("tool.state", { call_id: "t1", name: "read", state: "completed" }, "r1"),
@@ -142,7 +149,7 @@ test("a running turn shows one row for the thought that is being counted, at its
   const rows = (html: string) => html.match(/thinking-fold/g)?.length ?? 0;
   const afterTool = sessionHtml(MessageList, events, "r1", [block]);
   assert.equal(rows(afterTool), 1);
-  assert.match(visibleText(afterTool), /先看一下。[\s\S]*思考\s*进行中 · 约 800 tokens/);
+  assert.match(visibleText(afterTool), /先看一下。[\s\S]*Thoughts\s*in progress · about 800 tokens/);
 
   const thought = nextEvent(
     "message.part",
@@ -152,7 +159,7 @@ test("a running turn shows one row for the thought that is being counted, at its
   const live = [{ ...block, reasoning: "想清楚了" }];
   const thinking = sessionHtml(MessageList, [...events, thought], "r1", live);
   assert.equal(rows(thinking), 1, "the count belongs to the thought whose text is there");
-  assert.match(visibleText(thinking), /进行中 · 想清楚了\s*800 tok/);
+  assert.match(visibleText(thinking), /in progress · 想清楚了\s*800 tok/);
 
   const ended = nextEvent("run.finished", { status: "succeeded" }, "r1");
   assert.equal(rows(sessionHtml(MessageList, [...events, ended], null, [block])), 0);

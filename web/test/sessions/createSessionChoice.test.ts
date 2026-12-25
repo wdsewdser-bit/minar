@@ -76,11 +76,11 @@ test("one change at a time; the usage is read again only after the server took t
   assert.deepEqual(log, ["update"]);
   answer({ ok: true, value: { seq: "9007199254740994" } });
   await first;
-  assert.deepEqual(log, ["update", "usage", "会话设置已更新"]);
+  assert.deepEqual(log, ["update", "usage", "The session was updated"]);
 
   const refused = choice.changeSession({ baseline_tier: "high" });
   answer({ ok: false });
   await refused;
-  assert.deepEqual(log, ["update", "usage", "会话设置已更新", "update"]);
+  assert.deepEqual(log, ["update", "usage", "The session was updated", "update"]);
   assert.equal(choice.updatingSession(), false);
 });

@@ -1,3 +1,4 @@
+import { t } from "../../../i18n/translate.ts";
 import type { QuotaAutomationConfig } from "../../../types.ts";
 import { createSettingsDraft } from "./createSettingsDraft.ts";
 
@@ -15,17 +16,18 @@ export function createQuotaDraft(props: QuotaSource) {
   });
   const state = createSettingsDraft({
     key: "quota_automation",
-    label: "额度自动化",
+    label: t("Quota automation"),
     canSave: () => !!props.saveQuotaAutomation,
     fields: [
-      ["开启额度自动化", (d) => d.enabled],
-      ["额度使用阈值（%）", (d) => d.threshold],
-      ["订阅额度用尽时使用积分", (d) => d.creditsFallback],
+      [t("Use the quota automation"), (d) => d.enabled],
+      [t("Limit for the used quota (%)"), (d) => d.threshold],
+      [t("Use credits when the quota of the subscription is used up"), (d) => d.creditsFallback],
     ],
     load: () => props.loadQuotaAutomation?.().then(fromConfig),
     persist: async (draft) => {
       const percent = Number(draft.threshold);
-      if (!Number.isInteger(percent) || percent < 1 || percent > 100) throw new Error("请输入 1–100 的整数百分比。");
+      if (!Number.isInteger(percent) || percent < 1 || percent > 100)
+        throw new Error(t("Enter a whole percentage from 1 to 100."));
       return fromConfig(
         await props.saveQuotaAutomation!({
           enabled: draft.enabled,

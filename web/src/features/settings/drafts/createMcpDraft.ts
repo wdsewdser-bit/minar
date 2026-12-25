@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { t } from "../../../i18n/translate.ts";
 import { errorText } from "../../../lib/errors.ts";
 import { omitKey } from "../../../lib/record.ts";
 import { visibleTimer } from "../../../lib/visibility.ts";
@@ -24,8 +25,8 @@ export interface McpSource {
   canManage?: boolean;
 }
 
-const LABEL = "MCP 服务器";
-const CHANGED = "MCP 草稿已修改，保存后生效";
+const LABEL = t("MCP servers");
+const CHANGED = t("The draft of the MCP settings has changed. Save it to use it");
 
 /** The MCP servers as they run, and their settings as they are edited. */
 export function createMcpDraft(props: McpSource) {
@@ -65,17 +66,18 @@ export function createMcpDraft(props: McpSource) {
     await request(async () => {
       const { runtime } = await send(server);
       setState((now) => now && { ...now, runtime });
-      setNotice(server ? `已请求重连 ${server}` : "已请求重连全部已启用 MCP 服务器");
+      setNotice(server ? t("Reconnecting {server}", { server }) : t("Reconnecting all MCP servers in use"));
     });
   };
   const save = async () => {
     await request(async () => {
-      if (!props.saveMcp || props.canManage === false) throw new Error("当前连接不能保存 MCP 配置");
-      if (isNewServerStarted(newServer())) throw new Error("请先添加或清空正在填写的 MCP 服务器");
+      if (!props.saveMcp || props.canManage === false) throw new Error(t("This connection cannot save MCP settings"));
+      if (isNewServerStarted(newServer()))
+        throw new Error(t("Add the MCP server you are filling in first, or clear the form"));
       const checked = validateAndBuildMcpConfig(draft(), typed());
       if (!checked.ok) throw new Error(checked.error);
       apply(await props.saveMcp(checked.config));
-      setNotice("已保存并应用 MCP 配置");
+      setNotice(t("The MCP settings are saved and in use"));
     });
     if (error()) throw new Error(error());
   };

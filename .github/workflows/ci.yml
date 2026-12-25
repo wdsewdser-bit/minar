@@ -179,7 +179,8 @@ jobs:
       # Ignored where a browser is not always installed. One test opens a window, so Linux needs a display.
       - name: The browser tool with a real browser
         if: runner.os != 'Windows'
-        run: ${{ runner.os == 'Linux' && 'xvfb-run --auto-servernum' || '' }} cargo test --locked -p harness-tools --test it -- --ignored browser:: --test-threads=2
+        run: |
+          ${{ runner.os == 'Linux' && 'xvfb-run --auto-servernum' || '' }} cargo test --locked -p harness-tools --test it -- --ignored browser:: --test-threads=2
       - name: Web tests with a real server
         if: runner.os == 'Linux'
         working-directory: web

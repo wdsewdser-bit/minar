@@ -1,4 +1,5 @@
 import { createMemo, createSignal } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { sessionGroupPref } from "../../lib/prefs.ts";
 import { sameList } from "../../lib/sameList.ts";
 import { sessionSortAtMs } from "../../state/selectors.ts";
@@ -13,15 +14,15 @@ export interface SessionListSource {
 
 /** The quick filters of the active sessions: which ones pass, and what stands in an empty list. */
 const PILLS = {
-  all: { empty: "还没有会话，点上方“新建会话”开始", has: () => true },
-  running: { empty: "没有运行中的会话", has: (s: SessionView) => !!s.activeRunId },
-  attn: { empty: "没有等你批准的会话", has: (s: SessionView) => s.pendingPermissions.length > 0 },
-  auto: { empty: "没有自动化创建的会话", has: isAutomated },
+  all: { empty: t("No sessions yet. Press “New session” above"), has: () => true },
+  running: { empty: t("No session is running"), has: (s: SessionView) => !!s.activeRunId },
+  attn: { empty: t("No session needs your approval"), has: (s: SessionView) => s.pendingPermissions.length > 0 },
+  auto: { empty: t("No session comes from an automation"), has: isAutomated },
 };
 export type Pill = keyof typeof PILLS;
 export const PILL_IDS = Object.keys(PILLS) as Pill[];
 
-const projectOf = (s: SessionView | undefined) => projectName(s) ?? "默认目录";
+const projectOf = (s: SessionView | undefined) => projectName(s) ?? t("Default folder");
 
 /** Projects by their most recent session, the sessions of one project in the order they had. */
 function byProject(sessions: SessionView[]): SessionView[] {
@@ -42,7 +43,12 @@ export function createSessionList(source: SessionListSource) {
   const attn = count("attn");
   const withCount = (text: string, n: number) => (n ? `${text} ${n}` : text);
   const pillText = (id: Pill) =>
-    ({ all: "全部", running: withCount("运行", running()), attn: withCount("待批", attn()), auto: "自动" })[id];
+    ({
+      all: t("All"),
+      running: withCount(t("Active"), running()),
+      attn: withCount(t("To approve"), attn()),
+      auto: t("Automatic"),
+    })[id];
 
   const list = createMemo(() => {
     const found = filterSessions(source.parts, source.filter, query());
@@ -70,6 +76,10 @@ export function createSessionList(source: SessionListSource) {
     /** The heading above this row, where a new group starts. */
     heading: (id: string, at: number) => (at === 0 || groupOf(ids()[at - 1]) !== groupOf(id) ? groupOf(id) : undefined),
     emptyText: () =>
-      query().trim() ? `没有匹配“${query().trim()}”的会话` : archived() ? "没有已归档的会话" : PILLS[pill()].empty,
+      query().trim()
+        ? t("No session matches “{query}”", { query: query().trim() })
+        : archived()
+          ? t("No archived sessions")
+          : PILLS[pill()].empty,
   };
 }

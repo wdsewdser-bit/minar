@@ -4,7 +4,7 @@ import { inApp, SCENARIO_MS } from "../helpers/browser.ts";
 
 test("the composer", { timeout: SCENARIO_MS }, async (t) => {
   await inApp(t, async ({ evaluate, keyboard, tab, seen, start }) => {
-    const field = "document.querySelector('[aria-label=消息输入框]')";
+    const field = "document.querySelector('[aria-label=\"Message box\"]')";
 
     await t.test("without a connection a message can be written, and sending says why it stays here", async () => {
       await tab.resize(1440, 900);
@@ -21,7 +21,7 @@ test("the composer", { timeout: SCENARIO_MS }, async (t) => {
       await evaluate(`${field}.focus()`);
       await keyboard.type("written offline");
       await keyboard.press("Enter");
-      await seen("document.body.innerText.includes('当前消息未发出')", "the reason");
+      await seen("document.body.innerText.includes('Not sent: the connection is lost')", "the reason");
       assert.deepEqual([await evaluate(`${field}.value`), await evaluate(sent)], ["written offline", []]);
       await evaluate("backend.online = true; dispatchEvent(new Event('online')); undefined");
       await seen("!document.querySelector('.send-btn').disabled", "the connection");
@@ -91,14 +91,14 @@ test("the composer", { timeout: SCENARIO_MS }, async (t) => {
         const links = () =>
           evaluate(`[...document.querySelectorAll(".composer-status .status-link")].filter((link) => link.offsetWidth)
             .map((link) => [link.innerText, Math.ceil(link.getBoundingClientRect().right) <= innerWidth])`);
-        await seen("document.querySelector('.composer-status .status-link[title*=子代理]')", "the children below");
-        const children = [running ? "1 个子代理运行中" : "子代理", true];
-        assert.deepEqual(await links(), [children, ["额度", true]]);
+        await seen("document.querySelector('.composer-status .status-link[title*=subagents]')", "the children below");
+        const children = [running ? "1 subagent running" : "Subagents", true];
+        assert.deepEqual(await links(), [children, ["Quota", true]]);
         // Even a text that fills the row on its own leaves the quota where it is.
         await evaluate(
-          "document.querySelector('.composer-status .status-link[title*=子代理]').textContent = 'x'.repeat(200)",
+          "document.querySelector('.composer-status .status-link[title*=subagents]').textContent = 'x'.repeat(200)",
         );
-        assert.deepEqual((await links()).at(-1), ["额度", true]);
+        assert.deepEqual((await links()).at(-1), ["Quota", true]);
       });
     }
   });

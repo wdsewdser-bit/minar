@@ -1,24 +1,25 @@
+import { t } from "../../i18n/translate.ts";
 import type { MarkKind, ResponseSample, RunReceipt, SampleClass } from "../../rpc/wire.ts";
 import { runElapsedMs } from "./receipt.ts";
 
 export const CLASSES: Record<SampleClass, string> = {
-  read: "读取",
-  edit: "编辑",
-  execute: "执行",
-  verify: "验证",
-  ledger: "台账",
-  handoff: "交接",
-  other: "其他工具",
-  mixed: "混合",
-  no_tool: "无工具",
-  unknown: "类别未知",
+  read: t("Read"),
+  edit: t("Edit"),
+  execute: t("Run"),
+  verify: t("Verify"),
+  ledger: t("Ledger entry"),
+  handoff: t("Handover"),
+  other: t("Other tool"),
+  mixed: t("Mixed"),
+  no_tool: t("No tool"),
+  unknown: t("Kind unknown"),
 };
 
 export const MARKS: Record<MarkKind, string> = {
-  window: "换窗",
-  advice: "换窗提示",
-  hint: "高上下文提示",
-  cooldown: "冷却拒绝",
+  window: t("New window"),
+  advice: t("Hint about a new window"),
+  hint: t("Hint about a large context"),
+  cooldown: t("Refused while cooling down"),
 };
 
 const known = (n: number | null): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
@@ -112,21 +113,21 @@ export function inspectRun(receipt: RunReceipt) {
 }
 
 export const METRICS = {
-  responses: "响应数",
-  elapsed: "回合耗时 (ms)",
-  model: "响应耗时 (ms)",
-  usd: "折算费用 ($)",
-  input: "未缓存输入",
-  read: "缓存读",
-  write: "缓存写",
-  output: "输出",
-  windows: "换窗",
-  advice: "换窗提示",
-  hints: "高上下文提示",
-  cooldown: "冷却拒绝",
-  single: "单发",
-  multiple: "批量",
-  longest: "最长连续单发",
+  responses: t("Number of responses"),
+  elapsed: t("Time of the turn (ms)"),
+  model: t("Time of the responses (ms)"),
+  usd: t("Estimated cost ($)"),
+  input: t("Input, not cached"),
+  read: t("Cache read"),
+  write: t("Cache write"),
+  output: t("Output"),
+  windows: t("New window"),
+  advice: t("Hint about a new window"),
+  hints: t("Hint about a large context"),
+  cooldown: t("Refused while cooling down"),
+  single: t("Single call"),
+  multiple: t("Batch"),
+  longest: t("Longest run of single calls"),
 };
 
 type Inspection = ReturnType<typeof inspectRun>;

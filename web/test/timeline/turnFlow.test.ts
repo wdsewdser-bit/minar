@@ -27,12 +27,15 @@ const { MessageList } = await load("/src/features/timeline/MessageList.tsx");
 
 test("a window card shows only the reason of its own handoff", () => {
   const events = [windowSwitch(1, "first"), windowSwitch(2, "second"), handoff(3, "second", "force", 200_000)];
-  const second = "超过上限，自动换窗 · 换窗前约 200k tokens";
+  const second = "New window, the limit was reached · about 200k tokens before";
   assert.deepEqual(cards(events), ["", second]);
 
   // The reason of the first window arrives last, and one that names no known window changes nothing.
   const late = [...events, handoff(4, "first", "requested", 90_000), handoff(5, "elsewhere", "force", 1_000)];
-  assert.deepEqual(cards(late), ["模型记账后主动换窗 · 换窗前约 90k tokens", second]);
+  assert.deepEqual(cards(late), [
+    "New window, the model asked for it after writing the ledger · about 90k tokens before",
+    second,
+  ]);
 });
 
 test("a window card without an epoch keeps an empty reason", () => {
@@ -83,9 +86,9 @@ test("an input that waits stands below the live work and above the status", () =
   );
   const queued = html.indexOf('data-message-id="queued"');
   const second = html.indexOf("second tool</span>");
-  const thinking = html.indexOf("进行中 · After second tool: streaming reasoning.");
+  const thinking = html.indexOf("in progress · After second tool: streaming reasoning.");
   const status = html.indexOf('class="run-status"');
-  assert.match(html, /已排队/);
+  assert.match(html, /Queued · delivered after the tool that runs now/);
   assert.equal(
     html.indexOf("first tool</span>"),
     -1,
@@ -105,10 +108,10 @@ test("an input that a run takes splits the display of the run and nothing else",
     nextEvent("input.enqueued", { input_id: "i1", message_id: "u1" }),
     nextEvent("run.started", { input_ids: ["i1"], run_id: "r1" }),
     nextEvent("tool.state", { call_id: "c", name: "run_code", state: "running" }),
-    nextEvent("message.part", { message_id: "m", kind: "text", text: '正文<note kind="fact">内部' }, "r1"),
+    nextEvent("message.part", { message_id: "m", kind: "text", text: 'The text<note kind="fact">inner ' }, "r1"),
     nextEvent("input.enqueued", { input_id: "i2", message_id: "u2", requested_delivery: "queue" }),
     nextEvent("tool.state", { call_id: "c", name: "run_code", state: "completed" }),
-    nextEvent("message.part", { message_id: "m", kind: "text", text: "记录</note>" }, "r1"),
+    nextEvent("message.part", { message_id: "m", kind: "text", text: "note</note>" }, "r1"),
     nextEvent("input.delivered", { input_id: "i2", message_id: "u2", effective_at: "next_step" }, "r1"),
     nextEvent("message.part", { message_id: "m", kind: "text", text: "好的，先做这个。" }, "r1"),
     nextEvent("tool.state", { call_id: "d", name: "run_code", state: "completed" }),
@@ -121,7 +124,7 @@ test("an input that a run takes splits the display of the run and nothing else",
   assert.deepEqual(turnFlow(layout.byAnchor.get("u1")!).at(-1), {
     kind: "text",
     key: "4",
-    text: "正文",
+    text: "The text",
     messageId: "m",
   });
   assert.equal(layout.runningAnchorByRun.get("r1"), "u2");
@@ -175,16 +178,22 @@ test("a notification behind a running turn is queued until its own run starts", 
       text: "后台守护命令 bench 已结束",
     }),
   ];
-  assert.match(getSessionTimelineProjection(waiting).inputDelivery.get("jn1")?.label ?? "", /已排队/);
+  assert.match(
+    getSessionTimelineProjection(waiting).inputDelivery.get("jn1")?.label ?? "",
+    /Queued · its turn comes after the tool that runs now/,
+  );
   const html = sessionHtml(MessageList, waiting, "r1");
-  assert.match(html.slice(html.indexOf('data-message-id="jn1"')), /已排队 · 当前工具结束后处理/);
+  assert.match(
+    html.slice(html.indexOf('data-message-id="jn1"')),
+    /Queued · its turn comes after the tool that runs now/,
+  );
   const started = [
     ...waiting,
     nextEvent("run.finished", { status: "succeeded" }, "r1"),
     nextEvent("run.started", { input_ids: ["n1"] }, "r2"),
   ];
   assert.equal(getSessionTimelineProjection(started).inputDelivery.get("jn1"), undefined);
-  assert.ok(!sessionHtml(MessageList, started, "r2").includes("已排队"));
+  assert.ok(!sessionHtml(MessageList, started, "r2").includes("Queued · delivered after the tool that runs now"));
 });
 
 test("another account removes only the old quota card and keeps the running answer", () => {
@@ -223,8 +232,8 @@ test("another account removes only the old quota card and keeps the running answ
 
 test("texts and tools stand in the order they came, one place per call", () => {
   const events = [
-    runEvent(7, "message.part", { message_id: "m", kind: "reasoning", text: "先" }, "r1"),
-    runEvent(8, "message.part", { message_id: "m", kind: "reasoning", text: "看" }, "r1"),
+    runEvent(7, "message.part", { message_id: "m", kind: "reasoning", text: "Let me " }, "r1"),
+    runEvent(8, "message.part", { message_id: "m", kind: "reasoning", text: "look" }, "r1"),
     runEvent(9, "message.part", { message_id: "m", kind: "text", text: "我来检查。" }, "r1"),
     runEvent(11, "tool.state", { call_id: "c1", name: "read", state: "running" }, "r1"),
     runEvent(12, "tool.state", { call_id: "c1", name: "read", state: "completed" }, "r1"),
@@ -235,7 +244,7 @@ test("texts and tools stand in the order they came, one place per call", () => {
     flow.map((s) => s.kind),
     ["reasoning", "text", "tool", "text"],
   );
-  assert.equal((flow[0] as { text: string }).text, "先看");
+  assert.equal((flow[0] as { text: string }).text, "Let me look");
 });
 
 test("a run belongs to its input, and a call id used again stays in its own run", () => {

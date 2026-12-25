@@ -2,6 +2,7 @@ import { type JSX, Show } from "solid-js";
 import { Icon } from "../components/Icon.tsx";
 import { ThemeSwitcher } from "../components/ThemeSwitcher.tsx";
 import type { SystemHealthInfo } from "../features/usage/systemHealth.ts";
+import { t } from "../i18n/translate.ts";
 
 /** Sidebar foot: health dock, quota card, Settings, and 3-theme switcher. */
 export function GlobalActions(props: {
@@ -12,13 +13,13 @@ export function GlobalActions(props: {
   onSettings: () => void;
 }) {
   return (
-    <nav class="global-actions" aria-label="全局">
+    <nav class="global-actions" aria-label={t("Global")}>
       <Show when={props.health}>
         {(h) => (
           <button
             type="button"
             class={`health-dock severity-${h().dockSeverity}`}
-            title={h().blockingReason ?? "点击在右侧检查器查看磁盘与数据库详情"}
+            title={h().blockingReason ?? t("Show the disks and the database in the inspector")}
             onClick={() => props.onOpenHealth?.()}
           >
             <span class={`health-dot ${h().dockSeverity}`} aria-hidden="true" />
@@ -35,7 +36,7 @@ export function GlobalActions(props: {
           onClick={props.onSettings}
         >
           <Icon name="gear" size={15} />
-          <span>设置</span>
+          <span>{t("Settings")}</span>
         </button>
         <ThemeSwitcher />
       </div>

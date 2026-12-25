@@ -1,4 +1,5 @@
 import { onMount, Show } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import type { HistorySearch } from "./createHistorySearch.ts";
 import { historyQuery } from "./searchQuery.ts";
 
@@ -29,8 +30,8 @@ export function SearchForm(props: {
         <input
           ref={field}
           type="search"
-          aria-label="搜索会话正文"
-          placeholder="关键词，支持中文"
+          aria-label={t("Search the text of the sessions")}
+          placeholder={t("Words to look for")}
           value={props.text}
           onInput={(e) => {
             props.onText(e.currentTarget.value);
@@ -44,7 +45,7 @@ export function SearchForm(props: {
           }}
         />
         <button type="submit" class="btn-primary" disabled={!historyQuery(props.text) || searched()}>
-          搜索
+          {t("Search")}
         </button>
       </form>
       <Show when={props.sessionCount > 1}>
@@ -57,12 +58,14 @@ export function SearchForm(props: {
               field.focus();
             }}
           />{" "}
-          跨会话（已加载目录中的 {props.sessionCount} 个会话，含归档）
+          {t("All sessions ({n} in the loaded list, with the archived ones)", { n: props.sessionCount })}
         </label>
       </Show>
       <p class="muted">
-        输入 2–128 个字符，区分大小写。
-        {props.search.cross() ? "按目录分批查找，其他会话的结果只读。" : "仅搜索本会话保留的对话正文。"}
+        {t("2 to 128 characters. Upper and lower case matter. ")}
+        {props.search.cross()
+          ? t("The list is searched in parts. Results of other sessions are read only.")
+          : t("Only the text that this session keeps is searched.")}
       </p>
     </>
   );

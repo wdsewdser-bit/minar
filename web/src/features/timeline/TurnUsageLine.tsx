@@ -1,4 +1,5 @@
 import { createMemo, Show } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import type { TurnUsageSummary } from "../../types.ts";
 import { formatTurnUsage } from "../usage/turnUsage.ts";
 import { TURN_QUOTA_HINT } from "./turnQuota.ts";
@@ -11,7 +12,7 @@ function QuotaText(props: { lines: string[] }) {
   return (
     <span title={TURN_QUOTA_HINT}>
       {props.lines.join(" · ")}
-      <span class="sr-only">（{TURN_QUOTA_HINT}）</span>
+      <span class="sr-only">{t("({hint})", { hint: TURN_QUOTA_HINT })}</span>
     </span>
   );
 }
@@ -24,7 +25,7 @@ export function TurnUsageLine(props: { usage?: TurnUsageSummary; quota?: string[
   const link = () => (
     <Show when={hasReceipt()}>
       <button type="button" class="btn-link usage-detail-link" onClick={() => props.onShowReceipt?.()}>
-        用量明细
+        {t("Usage details")}
       </button>
     </Show>
   );

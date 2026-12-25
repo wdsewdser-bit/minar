@@ -1,7 +1,8 @@
 import { type JSX, Show } from "solid-js";
 import { RawText } from "../../components/Fold.tsx";
 import { Icon } from "../../components/Icon.tsx";
-import { zhReason } from "../../lib/text.ts";
+import { t } from "../../i18n/translate.ts";
+import { providerReason } from "../../lib/text.ts";
 import type { ProviderStatus } from "../../rpc/wire.ts";
 import { ProviderFacts } from "./ProviderFacts.tsx";
 import { providerAvailability, unavailableProviderLabel } from "./providerStatus.ts";
@@ -23,9 +24,9 @@ export function ProviderCard(props: {
 }) {
   const state = () =>
     props.provider.conversation_status === "ready"
-      ? ["ok", "可对话"]
+      ? ["ok", t("Ready to use")]
       : props.provider.available
-        ? ["ac", "可连通 · 对话待验证"]
+        ? ["ac", t("Reachable, a reply is not confirmed yet")]
         : [
             providerAvailability(props.provider) === "unavailable" ? "warn" : "ac",
             unavailableProviderLabel(props.provider),
@@ -45,7 +46,7 @@ export function ProviderCard(props: {
             onClick={() => props.onRecheck()}
           >
             <Icon name="refresh" size={14} />
-            {props.checking ? "检测中…" : "重新检测"}
+            {props.checking ? t("Checking…") : t("Check again")}
           </button>
           <Show when={props.onEdit}>
             <button
@@ -55,24 +56,26 @@ export function ProviderCard(props: {
               onClick={() => props.onEdit?.()}
             >
               <Icon name="edit" size={14} />
-              {props.editing ? "收起" : "编辑"}
+              {props.editing ? t("Hide") : t("Edit")}
             </button>
           </Show>
           <Show when={props.onDelete}>
             <button type="button" class="btn-ghost btn-sm danger-text" onClick={() => props.onDelete?.()}>
               <Icon name="trash" size={14} />
-              删除
+              {t("Delete")}
             </button>
           </Show>
         </div>
       </div>
       <p class="provider-reason" title={props.provider.reason}>
-        {zhReason(props.provider.reason, props.provider.available)}
+        {providerReason(props.provider.reason, props.provider.available)}
       </p>
       <Show when={props.editing}>{props.children}</Show>
       <ProviderFacts provider={props.provider} />
-      <Show when={props.provider.last_error}>{(text) => <RawText label="对话失败原因" text={text()} />}</Show>
-      <Show when={props.provider.models_error}>{(text) => <RawText label="模型拉取详情" text={text()} />}</Show>
+      <Show when={props.provider.last_error}>{(text) => <RawText label={t("Why no reply came")} text={text()} />}</Show>
+      <Show when={props.provider.models_error}>
+        {(text) => <RawText label={t("Details of fetching the models")} text={text()} />}
+      </Show>
     </article>
   );
 }

@@ -1,4 +1,5 @@
 import { createSignal } from "solid-js";
+import { count, t } from "../../i18n/translate.ts";
 import { errorText } from "../../lib/errors.ts";
 import type { createAccountPool } from "./AccountPool.tsx";
 
@@ -13,7 +14,7 @@ export function createAgyImport(pool: Pick<ReturnType<typeof createAccountPool>,
       await call("import", { json: text().trim() });
       setText("");
       setPasting(false);
-      return "已成功导入 AGY 账号并完成凭证校验。";
+      return t("The AGY account was imported, its credentials are valid.");
     });
 
   /** One file after the other: a bad one does not stop the rest. */
@@ -28,10 +29,19 @@ export function createAgyImport(pool: Pick<ReturnType<typeof createAccountPool>,
         }
       }
       const done = files.length - failed.length;
-      if (!done) throw new Error(`导入失败：${failed.join("；")}`);
+      if (!done) throw new Error(t("The import failed: {errors}", { errors: failed.join(t("; ")) }));
       return failed.length
-        ? `成功导入 ${done} 个账号；部分失败：${failed.join("；")}`
-        : `已成功导入 ${done} 个 AGY 账号并完成凭证校验。`;
+        ? count(
+            done,
+            "{n} account was imported, some failed: {errors}",
+            "{n} accounts were imported, some failed: {errors}",
+            { errors: failed.join(t("; ")) },
+          )
+        : count(
+            done,
+            "{n} AGY account was imported, its credentials are valid.",
+            "{n} AGY accounts were imported, their credentials are valid.",
+          );
     });
 
   return { pasting, setPasting, text, setText, importText, importFiles };

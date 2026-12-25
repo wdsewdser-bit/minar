@@ -9,7 +9,7 @@ test("without a connection the list and the search work and changes are disabled
   const { SidebarFrame } = await load("/src/app/AppSidebar.tsx");
   const frame = (signedIn: boolean) =>
     renderToString(() =>
-      SidebarFrame({ authSession: () => (signedIn ? {} : null), ready: () => false, children: "会话" }),
+      SidebarFrame({ authSession: () => (signedIn ? {} : null), ready: () => false, children: "Sessions" }),
     );
   assert.doesNotMatch(frame(true), /<fieldset[^>]*disabled/);
   assert.match(frame(true), /data-offline/);

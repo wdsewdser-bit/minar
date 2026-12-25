@@ -55,7 +55,7 @@ function open(t: TestContext, props: object = {}) {
       await new Promise((resolve) => setImmediate(resolve));
     },
     search: (query: string) => {
-      type(labelled(root, "搜索会话正文"), query);
+      type(labelled(root, "Search the text of the sessions"), query);
       findAll(root, (node) => node.tag === "form")[0].props.onSubmit({ preventDefault() {} });
     },
     hits: () => findAll(root, (node) => /history-hit\b/.test(node.props.class ?? "") && node.tag === "button"),
@@ -67,16 +67,16 @@ test("the answer to a query that was changed meanwhile does not show up", async 
   search("parser");
   search("lexer");
   await answer(page([hit(1)]));
-  assert.match(text(), /正在搜索/);
+  assert.match(text(), /Searching…/);
   assert.equal(hits().length, 0);
   await answer(page([hit(2)]));
   assert.match(text(), /hit number 2/);
-  assert.doesNotMatch(text(), /hit number 1|正在搜索/);
+  assert.doesNotMatch(text(), /hit number 1|Searching…/);
 });
 
 test("Enter that confirms a word in an input method starts no search", (t) => {
   const { root, search, asked } = open(t);
-  const field = labelled(root, "搜索会话正文");
+  const field = labelled(root, "Search the text of the sessions");
   field.props.onCompositionStart();
   search("解析器");
   assert.equal(asked.length, 0);
@@ -93,17 +93,17 @@ test("a message that is not in the conversation is read here, and a failed piece
   const data = { message_id: "m7", role: "assistant", text: "begin", content_deferred: true };
   await answer({ events: [{ stream_id: "here", seq: "7", type: "message.finalized", data }] });
   await answer({ text: "first piece", next_offset: 8192 });
-  click(button(root, "接着读正文"));
+  click(button(root, "Read on"));
   await answer(new Error("timeout"));
   assert.match(text(), /first piece.*timeout/);
-  click(button(root, "重试"));
+  click(button(root, "Try again"));
   assert.equal(asked[0].params.offset, 8192);
   await answer({ text: ", second piece", next_offset: null });
   assert.match(text(), /first piece, second piece/);
-  assert.doesNotMatch(text(), /timeout|接着读正文|重试/);
-  click(button(root, "返回搜索结果"));
+  assert.doesNotMatch(text(), /timeout|Read on|Try again/);
+  click(button(root, "Back to the results"));
   assert.equal(hits().length, 1, "the results are still there");
-  assert.equal(labelled(root, "搜索会话正文").props.value, "parser");
+  assert.equal(labelled(root, "Search the text of the sessions").props.value, "parser");
 });
 
 test("a search through all sessions says what failed and goes on where it stopped", async (t) => {
@@ -112,13 +112,13 @@ test("a search through all sessions says what failed and goes on where it stoppe
   findAll(root, (node) => node.props.type === "checkbox")[0].props.onChange({ currentTarget: { checked: true } });
   search("parser");
   await answer(page(Array.from({ length: 20 }, (_, i) => hit(i + 1))));
-  assert.match(text(), /继续查找（还有 2 个会话未查完）/);
-  click(button(root, "继续查找（还有 2 个会话未查完）"));
+  assert.match(text(), /Search on \(2 sessions left\)/);
+  click(button(root, "Search on (2 sessions left)"));
   await answer(new Error("timeout"));
   assert.equal(asked[0].params.session_id, "third");
   await answer(page([hit(99)]));
-  assert.match(text(), /1 个会话搜索失败/);
-  assert.match(text(), /Session third · 助手/);
+  assert.match(text(), /1 session could not be searched, so the results are not complete\. Search again\./);
+  assert.match(text(), /Session third · Assistant/);
   assert.equal(hits().length, 21);
   // Another session is read here: a jump would leave the conversation.
   click(hits()[20]);

@@ -1,3 +1,4 @@
+import { t } from "../i18n/translate.ts";
 import { compareSeq } from "../lib/seq.ts";
 import type { NewSession } from "../rpc/methods.ts";
 import type {
@@ -124,10 +125,11 @@ export function eventNoticeMessage(event: DurableEvent): string | null {
   const data = event.data ?? {};
   if (event.type === "context.handoff_advised" && data.source !== "claude_sdk")
     return String(data.message ?? `Context handoff: ${data.level}`);
-  if (event.type === "context.bridge_handoff_failed") return `换窗失败：${String(data.message ?? "未知错误")}`;
+  if (event.type === "context.bridge_handoff_failed")
+    return t("The new window failed: {error}", { error: String(data.message ?? t("unknown error")) });
   if (event.type === "context.bridge_auto_handoff_skipped") return data.message ? String(data.message) : null;
   if (event.type === "context.bridge_handoff_mode" && data.enabled === false)
-    return String(data.message ?? "Claude 回合内换窗未启用");
+    return String(data.message ?? t("New windows inside a Claude turn are off"));
   if (event.type === "provider.warning") {
     if (
       INFO_PROVIDER_CODES.has(String(data.code ?? "")) ||
@@ -181,7 +183,12 @@ export function backendNotices(events: DurableEvent[]): string[] {
       }
       if (dirty) {
         st.out = st.pendingAutoHandoff
-          ? [...st.fixed, String(st.pendingAutoHandoff.data?.message ?? "将自动换窗；5 秒内发送消息可取消。")]
+          ? [
+              ...st.fixed,
+              String(
+                st.pendingAutoHandoff.data?.message ?? t("A new window starts. A message within 5 seconds stops it."),
+              ),
+            ]
           : [...st.fixed];
       }
     },
@@ -219,22 +226,22 @@ export function runPhaseLabel(
     }
     if (event.type === "provider.warning") {
       if (event.data?.code === "AGY_STARTING") {
-        return hasLiveBlocks ? null : "AGY 启动中 / AGY starting";
+        return hasLiveBlocks ? null : t("AGY is starting");
       }
       if (isRewindRecoveredWarning((event.data ?? {}) as Record<string, unknown>)) {
-        return hasLiveBlocks ? null : "已用回退上下文重建会话 / Rebuilt session with rewind context";
+        return hasLiveBlocks ? null : t("The session was rebuilt with the earlier context");
       }
       if (event.data?.code === "MODEL_SWITCH_CONTEXT_REBUILT") {
-        return hasLiveBlocks ? null : "已切换模型并重建会话 / Switched model and rebuilt session";
+        return hasLiveBlocks ? null : t("The model was changed and the session rebuilt");
       }
       if (isContextPrefixRebuildWarning((event.data ?? {}) as Record<string, unknown>)) {
-        return hasLiveBlocks ? null : "已新建会话并带上下文前缀 / Started new session with context prefix";
+        return hasLiveBlocks ? null : t("A new session started with the context so far");
       }
       if (event.data?.code === "AGY_HANDOFF_REBUILD") {
-        return hasLiveBlocks ? null : "已重建 AGY 会话上下文 / Rebuilt AGY session context";
+        return hasLiveBlocks ? null : t("The context of the AGY session was rebuilt");
       }
       if (event.data?.code === "AGY_ROUTE_SWITCH") {
-        return hasLiveBlocks ? null : "已切换 AGY 路由并重建上下文 / Switched AGY route";
+        return hasLiveBlocks ? null : t("The AGY route was changed and the context rebuilt");
       }
       if (event.data?.code === "PROVIDER_RETRYING") {
         if (latestLiveEventSeq && compareSeq(latestLiveEventSeq, event.seq) >= 0) {
@@ -244,7 +251,7 @@ export function runPhaseLabel(
         if (msg) return msg;
         const attempt = typeof event.data?.attempt === "number" ? event.data.attempt : 1;
         const max = typeof event.data?.max_retries === "number" ? event.data.max_retries : attempt;
-        return `上游重试中（第 ${attempt}/${max} 次） / Retrying (${attempt}/${max})`;
+        return t("The provider is tried again ({attempt} of {max})", { attempt, max });
       }
     }
   }
@@ -299,8 +306,8 @@ export function partitionSessions(sessions: Record<string, SessionView>): {
 }
 
 export function workspaceOptionLabel(ws: { workspace_id: string; path_display: string; exists?: boolean }): string {
-  if (ws.workspace_id === "default") return "default（默认工作区）";
-  return ws.exists === false ? `${ws.path_display}（目录不存在）` : ws.path_display;
+  if (ws.workspace_id === "default") return t("default (the default directory)");
+  return ws.exists === false ? t("{path} (does not exist)", { path: ws.path_display }) : ws.path_display;
 }
 
 export function shortWorkspaceLabel(pathOrId: string): string {
@@ -324,7 +331,7 @@ export function buildCreateSessionParams(opts: {
   if (opts.mode === "custom") {
     const custom = opts.customWorkspacePath.trim();
     if (!custom) {
-      return { ok: false, error: "请输入工作目录路径" };
+      return { ok: false, error: t("Enter the path of the working directory") };
     }
     return {
       ok: true,

@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 import type { DeviceRow } from "../../rpc/wire.ts";
 
 /**
@@ -85,11 +86,11 @@ export function groupLocalBrowsers(devices: DeviceRow[]): { visible: DeviceRow[]
 
 export function describeScopes(scopes: string[]): string {
   const names: Record<string, string> = {
-    read: "读",
-    send: "发",
-    approve: "批",
-    manage: "管理",
-    exec: "执行",
+    read: t("read"),
+    send: t("send"),
+    approve: t("approve"),
+    manage: t("manage"),
+    exec: t("run"),
   };
   return scopes.map((scope) => names[scope] ?? scope).join("·") || "—";
 }

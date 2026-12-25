@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 import { shortWorkspaceLabel } from "../../state/selectors.ts";
 import type { SessionView } from "../../types.ts";
 
@@ -25,14 +26,14 @@ export function filterSessions(
 
 /** The heading of a session by the day it was last active. */
 export function activityGroup(atMs: number | undefined, nowMs: number): string {
-  if (!atMs) return "更早";
+  if (!atMs) return t("Earlier");
   const day = (ms: number) => {
     const d = new Date(ms);
     return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
   };
   const diffDays = Math.round((day(nowMs) - day(atMs)) / 86_400_000);
-  if (diffDays <= 0) return "今天";
-  if (diffDays === 1) return "昨天";
-  if (diffDays < 7) return "七天内";
-  return "更早";
+  if (diffDays <= 0) return t("Today");
+  if (diffDays === 1) return t("Yesterday");
+  if (diffDays < 7) return t("Last 7 days");
+  return t("Earlier");
 }

@@ -1,5 +1,6 @@
 import { createSignal, onCleanup, onMount, Show } from "solid-js";
 import { Dialog } from "../../components/Dialog.tsx";
+import { rich, t } from "../../i18n/translate.ts";
 import { visibleTimer } from "../../lib/visibility.ts";
 import {
   activeCompanionRun,
@@ -15,13 +16,13 @@ type Action =
   | { action: "start"; prompt: string; request_id: string }
   | { action: "stop"; run_id: string };
 const statusLabel: Record<CompanionRunState, string> = {
-  starting: "正在启动",
-  running: "持续推理中",
-  stopping: "已请求停止，等待确认",
-  completed: "已完成",
-  interrupted: "已确认停止",
-  failed: "未能完成",
-  unknown: "结果未确认，未重发",
+  starting: t("Starting"),
+  running: t("Reasoning"),
+  stopping: t("Asked to stop, waiting for the answer"),
+  completed: t("Done"),
+  interrupted: t("Has stopped"),
+  failed: t("Did not finish"),
+  unknown: t("Result unknown, not sent again"),
 };
 
 export function PersistentCompanion(props: { csrf: string }) {
@@ -89,8 +90,8 @@ export function PersistentCompanion(props: { csrf: string }) {
     } catch {
       if (body.action === "start" || body.action === "stop") {
         setUnknown(true);
-        setFeedback("本次操作结果未确认。先查看运行状态，不要重发原提示。");
-      } else setFeedback("无法检测 Codex 伴侣，请检查本机配置。");
+        setFeedback(t("The result of this is unknown. Look at the state first and do not send the prompt again."));
+      } else setFeedback(t("The Codex companion was not found. Check Codex on this computer."));
     } finally {
       setBusy(false);
     }
@@ -107,17 +108,21 @@ export function PersistentCompanion(props: { csrf: string }) {
       <button
         type="button"
         class="btn-secondary"
-        title="独立的只读 Codex 伴侣"
+        title={t("A separate, read-only Codex companion")}
         onClick={() => {
           setOpen(true);
           void refresh();
         }}
       >
-        {selected() || active() ? "∞ 6.3 Astra" : "检测 Codex 伴侣"}
+        {selected() || active() ? "∞ 6.3 Astra" : t("Check the Codex companion")}
       </button>
       <Show when={open()}>
         <Dialog
-          title={selected() || active() ? "∞ GPT-6.3 Astra 持续推理" : "检测本机 Codex 伴侣"}
+          title={
+            selected() || active()
+              ? t("∞ GPT-6.3 Astra, long reasoning")
+              : t("Look for the Codex companion on this computer")
+          }
           wide
           onClose={() => setOpen(false)}
           footer={
@@ -128,14 +133,14 @@ export function PersistentCompanion(props: { csrf: string }) {
                 disabled={busy() || active() || snapshot()?.check === "checking"}
                 onClick={() => void act({ action: "check" })}
               >
-                检测支持
+                {t("Check support")}
               </button>
               <Show
                 when={active()}
                 fallback={
                   <Show when={selected()}>
                     <button type="button" class="btn-primary" disabled={busy() || !validPrompt()} onClick={start}>
-                      开始持续推理
+                      {t("Start reasoning")}
                     </button>
                   </Show>
                 }
@@ -149,23 +154,25 @@ export function PersistentCompanion(props: { csrf: string }) {
                     if (run) void act({ action: "stop", run_id: run.id });
                   }}
                 >
-                  停止
+                  {t("Stop")}
                 </button>
               </Show>
             </>
           }
         >
           <p>
-            使用本机 Codex 的 ChatGPT 订阅。只接收提示，不读取当前会话或工作区，不会切换模型。关闭此面板不会停止运行。
+            {t(
+              "It uses the ChatGPT subscription of Codex on this computer. It gets only the prompt: it does not read this session or the workspace, and it does not change the model. Closing this panel does not stop it.",
+            )}
           </p>
           <Show when={snapshot()?.check === "checking"}>
-            <p role="status">正在读取本机伴侣的模型能力…</p>
+            <p role="status">{t("Reading what the companion can do…")}</p>
           </Show>
           <Show when={snapshot()?.check === "unavailable"}>
-            <p role="status">没有确认到原生 GPT-6.3 Astra 持续推理。本次不会发送提示。</p>
+            <p role="status">{t("Long reasoning with GPT-6.3 Astra was not found here, so nothing is sent.")}</p>
           </Show>
           <Show when={selected() && !active()}>
-            <label for="codex-persistent-prompt">新提示（最多 8 KB）</label>
+            <label for="codex-persistent-prompt">{t("New prompt (up to 8 KB)")}</label>
             <textarea
               id="codex-persistent-prompt"
               class="codex-companion-prompt"
@@ -176,7 +183,7 @@ export function PersistentCompanion(props: { csrf: string }) {
             />
           </Show>
           <Show when={unknown()}>
-            <p role="status">之前的运行结果未确认，不会自动重发。</p>
+            <p role="status">{t("The result of the last run is unknown. It is not sent again by itself.")}</p>
           </Show>
           <Show when={feedback()}>
             <p role="status">{feedback()}</p>
@@ -189,12 +196,10 @@ export function PersistentCompanion(props: { csrf: string }) {
                   <pre class="codex-companion-output">{run.text}</pre>
                 </Show>
                 <Show when={run.truncated}>
-                  <p>此面板只保留前 64 KiB 输出。</p>
+                  <p>{t("This panel keeps only the first 64 KiB of the output.")}</p>
                 </Show>
                 <Show when={run.thread_id}>
-                  <p>
-                    Codex 线程：<code>{run.thread_id}</code>
-                  </p>
+                  <p>{rich("Codex thread: {id}", { id: <code>{run.thread_id}</code> })}</p>
                 </Show>
               </>
             )}

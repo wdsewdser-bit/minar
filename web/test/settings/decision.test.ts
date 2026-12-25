@@ -22,7 +22,7 @@ const base: DecisionSettings = {
   max_files: 4,
   timeout_ms: 2000,
   configured: false,
-  reason: "未配置 key",
+  reason: "The key is not set up",
 };
 
 test("early stop is opt-in and independent of prefetch; unavailable API warns", () => {
@@ -31,19 +31,19 @@ test("early stop is opt-in and independent of prefetch; unavailable API warns", 
   assert.equal(decisionPatch({ ...base, early_stop_threshold: 0.95 }).early_stop_threshold, 0.95);
   assert.equal(decisionPatch(base).early_stop_timeout_ms, 6000);
   assert.equal(decisionPatch({ ...base, early_stop: true }).early_stop, true);
-  assert.match(decisionNotice({ ...base, early_stop: true })!, /未配置/);
+  assert.match(decisionNotice({ ...base, early_stop: true })!, /not set up/);
 });
 
 test("default low backend never warns about an optional missing key", () => assert.equal(decisionNotice(base), null));
 
 test("selected decision backend reports missing, invalid and successful key states", () => {
-  assert.match(decisionNotice({ ...base, prefetch_backend: "gemini" })!, /未配置/);
+  assert.match(decisionNotice({ ...base, prefetch_backend: "gemini" })!, /not set up/);
   assert.match(
     decisionNotice({ ...base, prefetch_backend: "gemini", configured: true, reason: "key 无效（401）" })!,
     /401/,
   );
   assert.equal(decisionNotice({ ...base, prefetch_backend: "gemini", configured: true, reason: null }), null);
-  assert.match(decisionNotice({ ...base, prefetch_backend: "gemini", reason: "调用超时" })!, /超时/);
+  assert.match(decisionNotice({ ...base, prefetch_backend: "gemini", reason: "the call timed out" })!, /timed out/);
 });
 
 test("composer focus warms the decision backend at most once per throttle window", async () => {
@@ -98,7 +98,7 @@ test("auto tier is opt-in, persists conservative policy and warns without API", 
     decisionPatch({ ...base, auto_tier: true, tier_downgrade_confirmations: 0 }).tier_downgrade_confirmations,
     0,
   );
-  assert.match(decisionNotice({ ...base, auto_tier: true })!, /未配置/);
+  assert.match(decisionNotice({ ...base, auto_tier: true })!, /not set up/);
 });
 
 test("relative decision defaults are effort, opt-in shadow and asymmetric confidence", () => {
@@ -128,7 +128,7 @@ test("prefetch auto-off exposes status notice and persists window setting", () =
       reason: "近 5 轮预取净收益为负（覆盖 1 / 重复 2 / 未命中 2，净收益 -3），已自动关闭决策 API 分流",
     },
   };
-  assert.match(prefetchAutoOffNotice(autoOffBase)!, /净收益为负/);
+  assert.match(prefetchAutoOffNotice(autoOffBase)!, /近 5 轮预取净收益为负/);
   assert.equal(decisionPatch(autoOffBase).prefetch_auto_off_window, 25);
 });
 
@@ -136,8 +136,8 @@ test("the unsaved changes are named after the settings that differ, not after de
   const saved = { ...base, early_stop: undefined, prefetch_cost_gate: undefined };
   assert.deepEqual(changedDecisionLabels({ ...saved, early_stop: false, prefetch_cost_gate: true }, saved), []);
   assert.deepEqual(changedDecisionLabels({ ...saved, early_stop: true, max_files: 9, timeout_ms: 1 }, saved), [
-    "提前停止时自动续跑一次",
-    "自动化",
+    "Go on once after an early stop",
+    "Automation",
   ]);
 });
 

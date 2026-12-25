@@ -1,5 +1,6 @@
 import { Show } from "solid-js";
 import { SettingsCard } from "../../../components/SettingsCard.tsx";
+import { t } from "../../../i18n/translate.ts";
 import type { ProviderStatus } from "../../../rpc/wire.ts";
 import type { ModelPoolItem } from "../../../types.ts";
 import { AutomationsCard } from "../../automations/AutomationsCard.tsx";
@@ -42,11 +43,14 @@ export function AutomationSection(props: {
         </section>
       </Show>
       <SettingsCard
-        title="智能选档、自动续跑与预取决策"
-        sub="按请求自动调整思考强度或模型档位，并在提前停止时按阈值自动续跑。"
+        title={t("Automatic tier, going on by itself and prefetch")}
+        sub={t("Changes the effort or the tier to fit each request, and goes on by itself after an early stop.")}
         embed
       >
-        <Show when={props.decision.available()} fallback={<p class="muted">当前连接不提供智能决策设置。</p>}>
+        <Show
+          when={props.decision.available()}
+          fallback={<p class="muted">{t("This connection has no settings for automatic decisions.")}</p>}
+        >
           <DecisionCard decision={props.decision} saving={props.saving} />
         </Show>
       </SettingsCard>

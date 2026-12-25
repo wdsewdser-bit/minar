@@ -1,4 +1,5 @@
 import { createSignal } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { explainError } from "../../lib/errors.ts";
 import { randomUuid } from "../../lib/uuid.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
@@ -21,7 +22,7 @@ export interface ContinueDeps {
   getDraftOwner: () => string | undefined;
 }
 
-/** The button “继续” asks the model to go on. What is in the field stays there. */
+/** The button “Continue” asks the model to go on. What is in the field stays there. */
 export function createContinue(deps: ContinueDeps & { sends: SendState; checks: SendChecks }) {
   const { client, sends, checks, setActionFeedback } = deps;
   const [continuing, setContinuing] = createSignal(false);
@@ -50,7 +51,7 @@ export function createContinue(deps: ContinueDeps & { sends: SendState; checks: 
     } catch (err) {
       if (owner !== deps.getDraftOwner()) return;
       if (err instanceof RpcUnconfirmedError || isTransientDisconnectError(err)) sends.keepUnconfirmed(sid, attempt);
-      else setActionFeedback("“继续”未发出：" + explainError(err));
+      else setActionFeedback(t("“Continue” was not sent: {error}", { error: explainError(err) }));
     } finally {
       sends.end(sid);
       setContinuing(false);

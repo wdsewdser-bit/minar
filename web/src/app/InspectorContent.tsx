@@ -12,6 +12,7 @@ import { SubagentDetail } from "../features/subagents/SubagentDetail.tsx";
 import { SubagentList } from "../features/subagents/SubagentList.tsx";
 import { boardChanged } from "../features/subagents/subagentPoll.ts";
 import { TeamCards } from "../features/subagents/TeamCards.tsx";
+import { t } from "../i18n/translate.ts";
 import { inspectorTabPref } from "../lib/prefs.ts";
 import { effectiveHandoffPercent } from "../state/features.ts";
 import { useApp } from "./context.ts";
@@ -24,7 +25,7 @@ function DiffView() {
     const users = s.messages.filter((m) => m.role === "user");
     const lastUser = users.at(-1);
     if (!lastUser) {
-      setActionFeedback("当前会话暂无可回退的用户回合");
+      setActionFeedback(t("This session has no turn to go back to"));
       return;
     }
     revert.open(
@@ -126,7 +127,7 @@ function AgentList() {
   return (
     <>
       <div class="sec-head">
-        <span>子代理与团队树</span>
+        <span>{t("Subagents and teams")}</span>
         <span class="mono">{subagents.subagentCount()}</span>
       </div>
       <div class="insp-subagents-host">
@@ -171,10 +172,10 @@ function AgentsView() {
         <div class="insp-agent-detail">
           <div class="sec-head">
             <button type="button" class="usage-link" onClick={subagents.closeChildSession}>
-              ← 返回子代理列表
+              {t("← Back to the subagents")}
             </button>
             <span class="truncate" style={{ "font-weight": 600 }}>
-              {shownAgent()?.name || "子代理"}
+              {shownAgent()?.name || t("Subagents")}
             </span>
           </div>
           <SubagentDetail
@@ -200,7 +201,7 @@ function AgentsView() {
                     disabled={!ready() || subagents.stoppingChild() === id}
                     onClick={() => void subagents.stopChildSession(subagents.childView()!.parentId!, id as string)}
                   >
-                    停止子代理
+                    {t("Stop the subagent")}
                   </button>
                 </Show>
                 <button
@@ -209,7 +210,7 @@ function AgentsView() {
                   disabled={subagents.childView()?.loading}
                   onClick={() => void subagents.openChildSession(id as string, subagents.childView()?.parentId)}
                 >
-                  刷新
+                  {t("Refresh")}
                 </button>
               </>
             )}

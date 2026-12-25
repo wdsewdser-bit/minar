@@ -1,5 +1,6 @@
 import { createSignal, For, Show } from "solid-js";
 import { SettingsCard } from "../../../components/SettingsCard.tsx";
+import { t } from "../../../i18n/translate.ts";
 import { errorText } from "../../../lib/errors.ts";
 import type { FieldDrafts } from "../../../lib/fieldDrafts.ts";
 import type { ProviderSave, ProviderStatus } from "../../../rpc/wire.ts";
@@ -61,8 +62,10 @@ export function ProvidersSection(props: {
         </section>
       </Show>
       <SettingsCard
-        title="模型供应商与自定义渠道"
-        sub="检测连通性、配置环境变量或加密凭据、管理手动模型列表与请求参数。"
+        title={t("Model providers and your own channels")}
+        sub={t(
+          "Check the connection, set environment variables or encrypted keys, and manage your own lists of models and request parameters.",
+        )}
         embed
       >
         <ProviderList

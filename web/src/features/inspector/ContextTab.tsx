@@ -1,4 +1,5 @@
 import { createMemo, For, Show } from "solid-js";
+import { count, t } from "../../i18n/translate.ts";
 import { formatTokens } from "../../lib/format/tokens.ts";
 import type { CacheKeepaliveStatus, ContextUsage, SessionView, TurnUsageSummary } from "../../types.ts";
 import { cacheKeepaliveText } from "../usage/cacheKeepalive.ts";
@@ -35,15 +36,15 @@ export function ContextTab(props: {
   const ctxTotal = createMemo(() => {
     const used = props.contextUsage?.context_tokens ?? null,
       limit = props.contextUsage?.context_window ?? null;
-    if (used !== null) return `${formatTokens(used)} / ${limit ? formatTokens(limit) : "未知"} tokens`;
-    return limit ? `上限 ${formatTokens(limit)} tokens` : "还没有用量数据";
+    if (used !== null) return `${formatTokens(used)} / ${limit ? formatTokens(limit) : t("Unknown")} tokens`;
+    return limit ? t("Limit {limit} tokens", { limit: formatTokens(limit) }) : t("No usage yet");
   });
   const lastUsageFmt = createMemo(() => (props.lastRunUsage ? formatTurnUsage(props.lastRunUsage) : null));
   return (
     <>
       <div class="sec-head">
         <span>
-          上下文用量 · 窗 {props.currentWindow.number}
+          {t("Context · window {window}", { window: props.currentWindow.number })}
           {props.currentWindow.fromStart ? "" : "+"}
         </span>
         <span class="mono" style={{ color: "var(--ac-text)" }}>
@@ -72,46 +73,55 @@ export function ContextTab(props: {
           </svg>
           <div class="ctx-donut-meta">
             <div class="ctx-donut-tok mono">{ctxTotal()}</div>
-            <div class="muted">{`${props.handoffUrgePercent}% 软提醒 · ${props.handoffForcePercent}% 自动换窗`}</div>
+            <div class="muted">
+              {t("Reminder at {soft}% · new window at {force}%", {
+                soft: props.handoffUrgePercent,
+                force: props.handoffForcePercent,
+              })}
+            </div>
             <Show when={props.sessionUsage}>
               {(u) => (
-                <div class="ok-text">KV-Cache 命中率 {Math.round(u().cache_hit_rate * 1000) / 10}%（本会话累计）</div>
+                <div class="ok-text">
+                  {t("Cache hit rate {percent}% (whole session)", {
+                    percent: Math.round(u().cache_hit_rate * 1000) / 10,
+                  })}
+                </div>
               )}
             </Show>
           </div>
         </div>
 
         <div class="kv-row">
-          <span class="k">账本记录</span>
-          <span class="v mono">{props.session?.ledgerNotes.length ?? 0} 条</span>
+          <span class="k">{t("In the ledger")}</span>
+          <span class="v mono">{count(props.session?.ledgerNotes.length ?? 0, "{n} entry", "{n} entries")}</span>
         </div>
         <div class="kv-row">
-          <span class="k">变更文件</span>
-          <span class="v mono">{props.changedFiles} 个</span>
+          <span class="k">{t("Changed files")}</span>
+          <span class="v mono">{count(props.changedFiles, "{n} file", "{n} files")}</span>
         </div>
         <div class="kv-row">
-          <span class="k">对话消息</span>
-          <span class="v mono">{props.session?.messages.length ?? 0} 条</span>
+          <span class="k">{t("Messages")}</span>
+          <span class="v mono">{count(props.session?.messages.length ?? 0, "{n} message", "{n} messages")}</span>
         </div>
       </div>
 
       <div class="panel-card">
         <div class="sec-head">
-          <span>保活与缓存守卫</span>
+          <span>{t("Prompt cache")}</span>
           <span
             class={`micro-badge${props.cacheState.tone === "ok" ? " ok" : props.cacheState.tone === "warn" ? " warn" : ""}`}
           >
             {props.cacheState.status === "active_turn"
-              ? "运行维持"
+              ? t("Kept by the turn")
               : props.cacheState.status === "warm"
-                ? "热缓存"
+                ? t("Warm")
                 : props.cacheState.status === "expired"
-                  ? "已过期"
-                  : "待基线"}
+                  ? t("Expired")
+                  : t("No baseline yet")}
           </span>
         </div>
         <div class="kv-row">
-          <span class="k">提示缓存剩余</span>
+          <span class="k">{t("Cache time left")}</span>
           <span
             class={`v mono${props.cacheState.tone === "ok" ? " ok-text" : props.cacheState.tone === "warn" ? " warn-text" : " muted"}`}
             data-cache-remaining
@@ -120,21 +130,23 @@ export function ContextTab(props: {
           </span>
         </div>
         <div class="kv-row">
-          <span class="k">空闲前缀保活</span>
+          <span class="k">{t("Kept warm while idle")}</span>
           <span class="v wrap" style={{ "text-align": "right", "font-size": "11.5px" }}>
             {cacheKeepaliveText(props.cacheKeepalive, { turnRunning: props.turnRunning })}
           </span>
         </div>
         <Show when={props.activeModelLabel}>
           <div class="kv-row">
-            <span class="k">当前生效模型</span>
+            <span class="k">{t("Model in use")}</span>
             <span class="v mono">{props.activeModelLabel}</span>
           </div>
         </Show>
         <Show when={lastUsageFmt()}>
           {(fmt) => (
             <div class="kv-row">
-              <span class="k">{props.isLiveRunUsage ? "当前回合用量（实时）" : "最近回合用量"}</span>
+              <span class="k">
+                {props.isLiveRunUsage ? t("Usage of this turn (live)") : t("Usage of the last turn")}
+              </span>
               <span class="v mono" style={{ "font-size": "11.5px" }}>
                 {fmt().text}
               </span>
@@ -147,9 +159,9 @@ export function ContextTab(props: {
         {(health) => (
           <div class="panel-card system-health-card">
             <div class="sec-head">
-              <span>宿主运行与磁盘健康</span>
+              <span>{t("Server and disks")}</span>
               <span class={`micro-badge${health().hotDeployReady ? " ok" : " warn"}`}>
-                {health().hotDeployReady ? "热更新就绪" : "热更新等待"}
+                {health().hotDeployReady ? t("Ready for a hot update") : t("Hot update waits")}
               </span>
             </div>
             <For each={health().volumes}>
@@ -159,7 +171,7 @@ export function ContextTab(props: {
                   <span
                     class={`v mono${vol.severity === "critical" ? " danger-text" : vol.severity === "warn" ? " warn-text" : ""}`}
                   >
-                    剩余 {vol.freeLabel}
+                    {t("{free} free", { free: vol.freeLabel })}
                     {vol.totalLabel ? ` / ${vol.totalLabel}` : ""}
                   </span>
                 </div>
@@ -172,7 +184,7 @@ export function ContextTab(props: {
               </div>
             </Show>
             <div class="kv-row">
-              <span class="k">架构 · 提交</span>
+              <span class="k">{t("Schema · commit")}</span>
               <span class="v mono">
                 {health().schemaVersion ? `v${health().schemaVersion}` : "—"}
                 {health().backendCommit ? ` · ${health().backendCommit!.slice(0, 8)}` : ""}

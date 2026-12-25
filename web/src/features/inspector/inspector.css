@@ -81,11 +81,12 @@
   flex: none;
 }
 
-/* The tabs share the free width; scrolling is only the last resort for enlarged text. */
+/* The tabs share the free width; scrolling is only the last resort for enlarged text. The count of the last tab needs
+   the space on the right. */
 .insp-tabs {
   flex: 1;
   min-width: 0;
-  padding-right: 4px;
+  padding-right: 8px;
   height: 100%;
   display: flex;
   overflow-x: auto;

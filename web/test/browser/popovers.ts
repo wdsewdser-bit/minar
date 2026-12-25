@@ -40,7 +40,7 @@ test("menus and lists", { timeout: SCENARIO_MS }, async (t) => {
       await start(`backend.replies["session.create"] = () => ({}); ${workspaces}`);
       await seen("document.querySelector('.new-session:not(:disabled)')", "the button");
       await evaluate("document.querySelector('.new-session').click()");
-      const choice = "[role=dialog] [aria-label^=选择已有工作区]";
+      const choice = "[role=dialog] [aria-label^='Choose a known workspace']";
       await seen(`document.querySelector("${choice}")`, "the dialog");
       await evaluate(`document.querySelector("${choice}").click()`);
       const options = "[...document.querySelectorAll('[role=option]')]";

@@ -2,6 +2,7 @@ import { onMount, Show } from "solid-js";
 import { DraftPending } from "../../../components/LoadError.tsx";
 import { NumberRow, SettingsRow } from "../../../components/SettingsCard.tsx";
 import { Toggle } from "../../../components/Toggle.tsx";
+import { t } from "../../../i18n/translate.ts";
 import type { createKeepaliveDraft } from "../drafts/createKeepaliveDraft.ts";
 
 export function CacheKeepaliveCard(props: { state: ReturnType<typeof createKeepaliveDraft>; saving: boolean }) {
@@ -11,24 +12,26 @@ export function CacheKeepaliveCard(props: { state: ReturnType<typeof createKeepa
   onMount(() => void s.load());
   return (
     <section class="keepalive">
-      <h3 class="group-h">提示缓存保活</h3>
+      <h3 class="group-h">{t("Keep the prompt cache warm")}</h3>
       <Show when={draft()} fallback={<DraftPending state={s} />}>
         {(c) => (
           <div class="settings-group">
             <SettingsRow
-              title="开启空闲保活"
-              desc="空闲时按 TTL 发极小请求续住提示缓存；后台任务运行时主会话次数不限（0 仍关闭），任务结束后重新计数。"
+              title={t("Keep warm while idle")}
+              desc={t(
+                "While a session is idle, tiny requests in time for the TTL keep the prompt cache alive. While a background job runs, the main session may send any number of them (0 still means off). After the job the count starts again.",
+              )}
             >
               <Toggle
-                label="开启空闲保活"
+                label={t("Keep warm while idle")}
                 checked={c().config.enabled}
                 disabled={disabled()}
                 onChange={(v) => s.edit({ config: { ...c().config, enabled: v } })}
               />
             </SettingsRow>
             <NumberRow
-              title="主会话次数上限"
-              desc="默认 1，0 = 关闭"
+              title={t("Limit for the main session")}
+              desc={t("1 by default, 0 = off")}
               min={0}
               max={10000}
               value={c().config.max_idle_keepalives}
@@ -36,8 +39,8 @@ export function CacheKeepaliveCard(props: { state: ReturnType<typeof createKeepa
               onChange={(n) => s.edit({ config: { ...c().config, max_idle_keepalives: n } })}
             />
             <NumberRow
-              title="每个子代理次数上限"
-              desc="默认 1"
+              title={t("Limit for each subagent")}
+              desc={t("1 by default")}
               min={0}
               max={10000}
               value={c().config.subagent_max_idle_keepalives}
@@ -45,29 +48,32 @@ export function CacheKeepaliveCard(props: { state: ReturnType<typeof createKeepa
               onChange={(n) => s.edit({ config: { ...c().config, subagent_max_idle_keepalives: n } })}
             />
             <SettingsRow
-              title="全局保活间隔"
-              desc="留空按 TTL 自动计算；下限 30 秒，支持 5m / 1h / 秒数（若 ≥ 对应 TTL 则回退自动）"
+              title={t("Global keep-warm interval")}
+              desc={t(
+                "Empty = worked out from the TTL. At least 30 seconds, as 5m, 1h or seconds. A value that is not shorter than the TTL counts as automatic.",
+              )}
             >
               <input
                 class="ctx-win-input"
-                aria-label="全局保活间隔"
+                aria-label={t("Global keep-warm interval")}
                 type="text"
-                placeholder="自动"
+                placeholder={t("Automatic")}
                 value={c().interval}
                 disabled={disabled()}
                 onInput={(e) => s.edit({ interval: e.currentTarget.value })}
               />
             </SettingsRow>
             <details class="advanced inner">
-              <summary>供应商 / 模型 TTL、间隔与次数覆盖（JSON）</summary>
+              <summary>{t("TTL, interval and count for single providers and models (JSON)")}</summary>
               <div class="row stack">
                 <div class="row-d">
-                  TTL 秒数：0 = 关闭、300 = 5 分钟、3600 = 1
-                  小时，也可填自定义秒数；模型覆盖优先于供应商。例：providers: {'{"anthropic":300}'}；models:{" "}
-                  {'{"chatgpt":{"模型ID":3600}}'}。完整字段见 docs/zh-CN/context.md。
+                  {t(
+                    "TTL in seconds: 0 = off, 300 = 5 minutes, 3600 = 1 hour, or any other number. The value of a model counts before the one of its provider. Example: providers: {providers}, models: {models}. All fields: docs/context.md.",
+                    { providers: '{"anthropic":300}', models: '{"chatgpt":{"model-id":3600}}' },
+                  )}
                 </div>
                 <textarea
-                  aria-label="供应商/模型 TTL 和次数覆盖"
+                  aria-label={t("TTL and count for single providers and models")}
                   class="code-input"
                   rows={10}
                   value={c().overrides}

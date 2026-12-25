@@ -64,12 +64,12 @@ test("incomplete or conflicted flashback plans cannot be confirmed; older backen
 test("a revert with conflicts is not reported as done", () => {
   const ctx = revertOutcome("context_only", { file_report: null, rejection: null });
   assert.deepEqual([ctx.complete, ctx.contextReverted], [true, true]);
-  assert.equal(ctx.message, "回退已完成：仅上下文");
+  assert.equal(ctx.message, "Went back: Conversation only");
   const files = revertOutcome("files_only", {
     file_report: { restored_paths: ["a", "b"], conflicts: [], unrestored_paths: [], all_restored: true },
   });
   assert.deepEqual([files.complete, files.contextReverted], [true, false]);
-  assert.match(files.message, /^回退已完成：仅文件，已恢复 2 个文件/);
+  assert.match(files.message, /^Went back: Files only, files restored: 2/);
   const report = {
     restored_paths: ["a"],
     conflicts: [{ path_display: "src/x.ts" }],
@@ -78,8 +78,11 @@ test("a revert with conflicts is not reported as done", () => {
   };
   const conflict = revertOutcome("both", { file_report: report, rejection: { message: "refused" } });
   assert.deepEqual([conflict.complete, conflict.contextReverted], [false, true]);
-  assert(!conflict.message.includes("回退已完成"));
-  assert.match(conflict.message, /1 个文件.*src\/x\.ts.*已恢复 1 个文件.*对话上下文已回退/);
+  assert(!conflict.message.includes("Went back: "));
+  assert.match(
+    conflict.message,
+    /changed elsewhere.*: 1 \(src\/x\.ts\); files restored: 1; the conversation went back/,
+  );
   assert.deepEqual(revertOutcome("files_only", { file_report: report }).contextReverted, false);
   const io = revertOutcome("both", {
     file_report: {
@@ -91,13 +94,15 @@ test("a revert with conflicts is not reported as done", () => {
     },
   });
   assert.deepEqual([io.complete, io.contextReverted], [false, false]);
-  assert.match(io.message, /disk full.*已恢复 1 个文件，2 个未处理.*对话上下文未回退/);
+  assert.match(io.message, /disk full.*Files restored: 1, not handled: 2; the conversation did not go back/);
   assert.equal(revertOutcome("both", undefined).complete, true);
   assert.equal(revertOutcome("both", { rejection: { message: "no" } }).complete, false);
 });
 
 test("a refused restore names the missing permission, a provider refusal does not", () => {
   assert.match(explainError("session.revert: FORBIDDEN"), /exec/);
-  assert.ok(!explainError("provider.save: FORBIDDEN").includes("文件恢复"));
-  assert.ok(!explainError("FORBIDDEN").includes("供应商状态"));
+  assert.ok(!explainError("provider.save: FORBIDDEN").includes("Needs the right to restore files"));
+  assert.ok(
+    !explainError("FORBIDDEN").includes("The backend gave no details. Check the provider, then try again if needed"),
+  );
 });

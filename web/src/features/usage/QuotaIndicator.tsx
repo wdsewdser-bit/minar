@@ -1,6 +1,7 @@
 import { Show } from "solid-js";
 import { Popover } from "../../components/Popover.tsx";
 import { StatusDot } from "../../components/StatusDot.tsx";
+import { t } from "../../i18n/translate.ts";
 import { connectionLabel } from "../../lib/labels.ts";
 import { CLASS_LABELS, currentBucketIds, QuotaDetails, type QuotaProps } from "./QuotaDetails.tsx";
 import { worstQuotaPercent } from "./quota.ts";
@@ -15,20 +16,24 @@ export function QuotaIndicator(props: QuotaProps) {
   const showQuota = () => !props.current?.cache_only;
   const label = () => {
     const cur = props.current;
-    if (!cur) return "额度";
+    if (!cur) return t("Quota");
     const first = cur.quota_bucket_ids.map((id) => props.buckets[id]?.label).find(Boolean);
-    return first ?? CLASS_LABELS[cur.provider_class] ?? "额度";
+    return first ?? CLASS_LABELS[cur.provider_class] ?? t("Quota");
   };
   const percent = () => (worst() === null ? "—" : `${Math.round(worst()!)}%`);
   const inWords = () =>
-    [connectionLabel(props.connection), showQuota() && `${label()} ${percent()}`, `缓存 ${props.cacheState.shortLabel}`]
+    [
+      connectionLabel(props.connection),
+      showQuota() && `${label()} ${percent()}`,
+      t("Cache {state}", { state: props.cacheState.shortLabel }),
+    ]
       .filter(Boolean)
-      .join("，");
+      .join(" · ");
   return (
     <Popover
-      ariaLabel="额度、缓存与连接详情"
+      ariaLabel={t("Details of the quota, the cache and the connection")}
       value={inWords()}
-      title="额度、缓存与连接"
+      title={t("Quota, cache and connection")}
       triggerClass="quota-pill"
       placement="top-start"
       width={320}
@@ -46,7 +51,7 @@ export function QuotaIndicator(props: QuotaProps) {
             <span class="mono">{percent()}</span>
             <span class="sep" aria-hidden="true" />
           </Show>
-          <span>缓存</span>
+          <span>{t("Cache")}</span>
           <span class="mono">{props.cacheState.shortLabel}</span>
         </>
       }

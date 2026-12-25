@@ -1,5 +1,6 @@
 import { Show } from "solid-js";
 import { createLazyPage, LazyPage } from "../components/LazyPage.tsx";
+import { t } from "../i18n/translate.ts";
 import { inspectorOpenPref, sidebarCollapsed } from "../lib/prefs.ts";
 import { AppHeader } from "./AppHeader.tsx";
 import { AppSidebar } from "./AppSidebar.tsx";
@@ -38,7 +39,7 @@ export function App() {
             <Show
               when={view() === "chat"}
               fallback={
-                <LazyPage name="设置" page={settingsPage}>
+                <LazyPage name={t("Settings")} page={settingsPage}>
                   {({ SettingsView }) => <SettingsView />}
                 </LazyPage>
               }

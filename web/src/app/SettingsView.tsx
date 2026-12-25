@@ -1,6 +1,7 @@
 import { LogoutButton } from "../features/auth/LogoutButton.tsx";
 import { Settings } from "../features/settings/Settings.tsx";
-import { zhReason } from "../lib/text.ts";
+import { t } from "../i18n/translate.ts";
+import { providerReason } from "../lib/text.ts";
 import { buildTierSetParams } from "../state/features.ts";
 import { useApp } from "./context.ts";
 
@@ -39,7 +40,7 @@ export function SettingsView() {
       class="auth-controls"
       disabled={!ready()}
       data-region="settings"
-      title={!ready() ? "连接已断开，等待重新连接" : ""}
+      title={!ready() ? t("No connection. Waiting for it to come back") : ""}
     >
       <Settings
         section={settingsSection()}
@@ -54,8 +55,12 @@ export function SettingsView() {
           await bootstrap.refreshProviders();
           const p = bootstrap.providers().find((x) => x.provider_id === provider.id);
           return p
-            ? `已保存；检测：${p.available ? "可连通" : "不可用"}（${zhReason(p.reason, p.available)}），模型 ${p.models.length} 个`
-            : "已保存；尚未取得检测结果";
+            ? t("Saved. Check: {state} ({reason}), {models} models", {
+                state: p.available ? t("reachable") : t("not available"),
+                reason: providerReason(p.reason, p.available),
+                models: p.models.length,
+              })
+            : t("Saved. There is no result of a check yet");
         }}
         tiers={state().tiers}
         automations={automations}

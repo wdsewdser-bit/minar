@@ -1,4 +1,5 @@
 import { createEffect, untrack } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import type { AuthSessionInfo } from "../../types.ts";
 import type { ComposerDrafts } from "./composerDrafts.ts";
 
@@ -37,7 +38,7 @@ export function createDraftOwner(deps: {
   createEffect(() => {
     const sid = deps.draftSession();
     if (deps.ready() && sid && composerDrafts.localEnabled() && untrack(() => composerDrafts.recoverLocal(sid))) {
-      deps.setActionFeedback("已恢复本机文字草稿，未发送。");
+      deps.setActionFeedback(t("Your draft is back. It was not sent."));
     }
   });
 

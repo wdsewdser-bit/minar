@@ -1,6 +1,7 @@
 import { createEffect, createSignal, type JSX, onCleanup, Show } from "solid-js";
 import { Backdrop } from "../../components/Backdrop.tsx";
 import { Icon } from "../../components/Icon.tsx";
+import { t } from "../../i18n/translate.ts";
 import { registerModal } from "../../lib/modalStack.ts";
 import { PANEL_DOCK_QUERY } from "../../lib/prefs.ts";
 import { InspectorTabs, type InspectorTabsProps } from "./InspectorTabs.tsx";
@@ -49,7 +50,7 @@ export function InspectorShell(
       <aside
         ref={panel}
         class={`wb-inspector${props.docked ? " docked" : " drawer"}`}
-        aria-label="工作台检查器"
+        aria-label={t("Inspector panel")}
         {...layer()}
       >
         <InspectorTabs active={props.active} counts={props.counts} onTab={props.onTab} onClose={props.onClose} />
@@ -58,7 +59,7 @@ export function InspectorShell(
             <Show when={props.approvals > 0}>
               <button type="button" onClick={() => props.onApprovals()}>
                 <Icon name="shield" size={13} />
-                {props.approvals} 个待审批
+                {t("{n} waiting for approval", { n: props.approvals })}
               </button>
             </Show>
           </div>

@@ -64,7 +64,10 @@ test("payload carries custom fields; invalid JSON blocks save; empty fields are 
   assert.deepEqual((p as any).model_extra_body, { "@preset/dsk": { temperature: 0.2 } });
   const plain = providerPayload(base, []) as any;
   assert.equal("extra_body" in plain, false);
-  assert.equal(validateProviderDraft({ ...base, extraBodyText: "{oops" }), "自定义请求参数不是有效的 JSON");
+  assert.equal(
+    validateProviderDraft({ ...base, extraBodyText: "{oops" }),
+    "The extra request parameters are not valid JSON",
+  );
   assert.equal(validateProviderDraft({ ...base, extraBodyText: '{"a":1}' }), null);
 });
 
@@ -77,7 +80,10 @@ test("discovery switch: default on, off drops discovered models and needs a manu
   const off = providerPayload({ ...base, discoverModels: false, customModels: ["m"] }, ["api-a"]) as any;
   assert.equal(off.discover_models, false);
   assert.deepEqual(off.models, []);
-  assert.match(validateProviderDraft({ ...base, discoverModels: false, customModels: [] }) ?? "", /手动添加/);
+  assert.match(
+    validateProviderDraft({ ...base, discoverModels: false, customModels: [] }) ?? "",
+    /The list of models is not fetched, so add at least one model ID by hand/,
+  );
   assert.equal(validateProviderDraft({ ...base, discoverModels: false, customModels: ["m"] }), null);
 });
 

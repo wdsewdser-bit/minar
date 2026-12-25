@@ -10,14 +10,26 @@ test("quota exhaustion takes precedence over a transport error and preserves the
     'rate limited (retry_after_ms=Some(1000)): HTTP 429 rate limited: {"message":"Quota exceeded; resets at 16:30 UTC"}',
   ]) {
     const summary = explainError(reason);
-    assert.match(summary, /额度已用尽/);
-    assert.doesNotMatch(summary, /连接中断/);
+    assert.match(
+      summary,
+      /The quota of the provider is used up, or it limits the requests\. Try again when the quota is back/,
+    );
+    assert.doesNotMatch(
+      summary,
+      /The connection was lost or took too long\. Check the network and the provider, then try again/,
+    );
     assert.ok(
       summary.includes(reason.includes("Asia/Singapore") ? "resets 4:20am (Asia/Singapore)" : "resets at 16:30 UTC"),
     );
   }
-  assert.match(explainError("transport error: out of usage credits"), /额度已用尽/);
-  assert.match(explainError("transport error: WebSocket closed"), /连接中断/);
+  assert.match(
+    explainError("transport error: out of usage credits"),
+    /The quota of the provider is used up, or it limits the requests\. Try again when the quota is back/,
+  );
+  assert.match(
+    explainError("transport error: WebSocket closed"),
+    /The connection was lost or took too long\. Check the network and the provider, then try again/,
+  );
 });
 test("canonical overload and billing codes precede generic limits and network diagnostics", () => {
   for (const reason of [
@@ -26,14 +38,26 @@ test("canonical overload and billing codes precede generic limits and network di
     "transport error: HTTP 529 overloaded",
   ]) {
     const summary = explainError(reason);
-    assert.match(summary, /供应商暂时过载/);
-    assert.doesNotMatch(summary, /额度|限流|连接中断/);
+    assert.match(summary, /The provider is overloaded\. Try again in a moment/);
+    assert.doesNotMatch(
+      summary,
+      /Quota|The quota of the provider is used up, or it limits the requests\. Try again when the quota is back|The connection was lost or took too long\. Check the network and the provider, then try again/,
+    );
   }
   const billing = explainError('rate limited: HTTP 429 {"code":"insufficient_quota"}');
-  assert.match(billing, /余额不足.*计费上限/);
-  assert.doesNotMatch(billing, /等待额度恢复|连接中断/);
+  assert.match(
+    billing,
+    /The balance at the provider is used up, or its billing limit is reached\. Check the account there, then try again/,
+  );
+  assert.doesNotMatch(
+    billing,
+    /The quota of the provider is used up, or it limits the requests\. Try again when the quota is back|The connection was lost or took too long\. Check the network and the provider, then try again/,
+  );
 });
 test("AGY timeout has a specific actionable error, not a generic provider hint", () => {
-  assert.match(explainError("transport error: AGY_TIMEOUT: no output"), /AGY 响应超时.*失败.*重试/);
+  assert.match(
+    explainError("transport error: AGY_TIMEOUT: no output"),
+    /AGY did not answer in time and the turn failed\. You can try again/,
+  );
   assert.equal(explainError("AGY 回合已提交；等待输出"), "AGY 回合已提交；等待输出");
 });

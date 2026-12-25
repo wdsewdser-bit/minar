@@ -1,6 +1,7 @@
 import { For, Show } from "solid-js";
 import { Choices } from "../../components/Choices.tsx";
 import { Icon } from "../../components/Icon.tsx";
+import { t } from "../../i18n/translate.ts";
 import { sessionGroupPref, setSessionGroupPref } from "../../lib/prefs.ts";
 import { shortcut } from "../../lib/shortcut.ts";
 import { createSessionList, PILL_IDS, type SessionListSource } from "./createSessionList.ts";
@@ -33,35 +34,35 @@ export function SessionPanel(props: SessionPanelProps) {
           props.offline
             ? OFFLINE_HINT
             : props.createUnsupported
-              ? "当前服务不支持新建会话（session.create 不可用）"
-              : `新建会话（${shortcut("Ctrl+Shift+O")}）`
+              ? t("This server cannot create sessions (session.create is missing)")
+              : t("New session ({key})", { key: shortcut("Ctrl+Shift+O") })
         }
         onClick={props.onCreate}
       >
         <span class="new-session-left">
           <Icon name="plus" size={14} />
-          <span>{props.creating ? "新建中…" : "新建会话"}</span>
+          <span>{props.creating ? t("Creating a session") : t("New session")}</span>
         </span>
         <span class="kbd mono">{shortcut("Ctrl+Shift+O")}</span>
       </button>
       <Show when={props.createUnsupported}>
-        <p class="hint warn-text">当前服务不支持新建会话</p>
+        <p class="hint warn-text">{t("This server cannot create sessions")}</p>
       </Show>
       <label class="search">
         <Icon name="search" size={15} />
         <input
           type="search"
           data-session-search
-          aria-label="搜索会话"
-          placeholder="搜索会话或目录…"
-          title="搜索会话"
+          aria-label={t("Search sessions")}
+          placeholder={t("Search sessions or folders…")}
+          title={t("Search sessions")}
           value={list.query()}
           onInput={(e) => list.setQuery(e.currentTarget.value)}
         />
       </label>
       <Show when={!list.archived()}>
         <Choices
-          label="会话筛选"
+          label={t("Filter of the sessions")}
           class="filter-strip"
           optionClass="filter-pill"
           onClass="active"
@@ -73,23 +74,23 @@ export function SessionPanel(props: SessionPanelProps) {
         </Choices>
       </Show>
       <div class="side-head">
-        <Show when={list.archived()} fallback={<span>会话</span>}>
+        <Show when={list.archived()} fallback={<span>{t("Sessions")}</span>}>
           <button type="button" class="archived-back" onClick={() => props.onFilter("active")}>
             <Icon name="back" size={13} />
-            <span>已归档</span>
+            <span>{t("Archived")}</span>
           </button>
         </Show>
         <Choices
-          label="会话分组方式"
+          label={t("Grouping of the sessions")}
           class="segmented mini"
           options={["time", "project"]}
           value={sessionGroupPref()}
           onChange={setSessionGroupPref}
         >
-          {(id) => (id === "time" ? "按时间" : "按项目")}
+          {(id) => (id === "time" ? t("By time") : t("By project"))}
         </Choices>
       </div>
-      <div class="session-list" role="navigation" aria-label="会话列表">
+      <div class="session-list" role="navigation" aria-label={t("List of sessions")}>
         <For each={list.ids()} fallback={<p class="empty-hint">{list.emptyText()}</p>}>
           {(id, i) => (
             <Show when={list.session(id)}>
@@ -118,7 +119,7 @@ export function SessionPanel(props: SessionPanelProps) {
         <Show when={!list.archived() && props.parts.archived.length > 0 && !list.query().trim()}>
           <button type="button" class="archived-toggle" onClick={() => props.onFilter("archived")}>
             <Icon name="archive" size={15} />
-            <span>已归档</span>
+            <span>{t("Archived")}</span>
             <span class="count">{props.parts.archived.length}</span>
           </button>
         </Show>

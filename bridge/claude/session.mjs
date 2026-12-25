@@ -22,7 +22,7 @@ import {
 } from "./launch-options.mjs";
 import { BackgroundTasks, PendingRequestTracker, ToolGateTracker, TurnTracker } from "./pending.mjs";
 import { QuotaSampler, UNKNOWN_QUOTA } from "./quota-sampler.mjs";
-import { SdkSegment } from "./sdk-segment.mjs";
+import { SdkSegment, TITLES_REFUSED } from "./sdk-segment.mjs";
 import { runSelfCheck, safeResolveClaudeExecutable } from "./selfcheck.mjs";
 import { ALLOWED_TRANSITIONS, InvalidStateTransitionError, SessionState } from "./states.mjs";
 import { StreamEvents } from "./stream-events.mjs";
@@ -74,6 +74,7 @@ export class ClaudeBridgeSession {
     this.pendingTools = new ToolGateTracker();
     this.activeTurn = null;
     this.lastTurnSummary = null;
+    this.titlesRefused = false; // whether the provider has refused to send titles of the thinking
 
     this.#emitEvent = options.emitEvent || (() => {});
     this.#quota = new QuotaSampler({
@@ -462,7 +463,7 @@ export class ClaudeBridgeSession {
   }
 
   async #runSdkTurn(p, isCurrent) {
-    const runSegment = (params, control) =>
+    const startSegment = (params, control) =>
       new SdkSegment(this, params, {
         run: this.#run,
         isCurrent,
@@ -474,6 +475,14 @@ export class ClaudeBridgeSession {
         loadQuery: () => this.#loadSdkQuery(),
         executable: () => (this.channel === INTERACTIVE ? this.cliExecutable : this.#resolvedSdkExecutable()),
       });
+    const runSegment = async (params, control) => {
+      try {
+        await startSegment(params, control);
+      } catch (error) {
+        if (error.code !== TITLES_REFUSED) throw error;
+        if (isCurrent() && !this.activeTurn?.interrupted) await startSegment(params, control);
+      }
+    };
     if (this.channel === INTERACTIVE) return runSegment(p);
     const window = windowClient(p.contextHandoff, p.mcpServers, (work) => this.hot.hostCall(work));
     if (window) return new WindowedTurn(this, p, { window, isCurrent, runSegment }).run();

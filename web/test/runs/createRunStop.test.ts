@@ -34,7 +34,7 @@ test("stopping says what became of the request and is sent once", async (t) => {
     );
     const stopped = stopRun();
     assert.equal(stopping(), true);
-    assert.equal(feedback(), "正在停止…");
+    assert.equal(feedback(), "Stopping…");
     await stopRun();
     await stopped;
     assert.equal(stopInFlight(), undefined);
@@ -43,10 +43,16 @@ test("stopping says what became of the request and is sent once", async (t) => {
     return [feedback(), refreshed];
   };
   const requested = () => Response.json({ status: "requested" });
-  assert.deepEqual(await stop(requested), ["已发送停止请求，正在收尾", 0]);
-  assert.deepEqual(await stop(() => Response.json({ status: "already_terminal" })), ["回合已结束，等待同步", 1]);
-  assert.deepEqual(await stop(() => new Response("no", { status: 403 })), ["未能确认停止，请重试", 0]);
-  assert.deepEqual(await stop(requested, ""), ["回合已结束", 0]);
+  assert.deepEqual(await stop(requested), ["The turn was told to stop and is finishing", 0]);
+  assert.deepEqual(await stop(() => Response.json({ status: "already_terminal" })), [
+    "The turn has ended, its messages are still loading",
+    1,
+  ]);
+  assert.deepEqual(await stop(() => new Response("no", { status: 403 })), [
+    "It is not known whether the turn stopped. Try again",
+    0,
+  ]);
+  assert.deepEqual(await stop(requested, ""), ["The turn has ended", 0]);
 });
 
 test("a stop retries a lost answer with the same command, without a socket", async () => {

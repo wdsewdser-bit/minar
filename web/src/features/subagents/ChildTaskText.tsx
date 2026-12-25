@@ -1,4 +1,5 @@
 import { createEffect, createSignal, onCleanup, onMount, Show } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 
 export function ChildTaskText(props: { text: string; earlier?: boolean }) {
   const [expanded, setExpanded] = createSignal(false);
@@ -30,7 +31,7 @@ export function ChildTaskText(props: { text: string; earlier?: boolean }) {
       </div>
       <Show when={expanded() || clipped()}>
         <button type="button" class="cs-expand" aria-expanded={expanded()} onClick={() => setExpanded(!expanded())}>
-          {expanded() ? "收起" : "展开全文"}
+          {expanded() ? t("Hide") : t("Show all")}
         </button>
       </Show>
     </>

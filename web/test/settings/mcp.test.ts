@@ -39,11 +39,11 @@ test("the form for a new server is read, or says what is wrong with it", () => {
   });
   const refused = (patch: object, reason: RegExp) =>
     assert.throws(() => readNewServer({ ...form, ...patch }, config), reason);
-  refused({ name: "" }, /名称不能为空/);
-  refused({ name: "bad__name" }, /不能包含连续下划线/);
-  refused({ name: "files" }, /'files' 已存在/);
-  refused({ command: " " }, /启动命令不能为空/);
-  refused({ env: '{"A":1}' }, /环境变量 A 的值必须是字符串/);
+  refused({ name: "" }, /The server needs a name/);
+  refused({ name: "bad__name" }, /The name of the server must not contain '__'/);
+  refused({ name: "files" }, /There is already an MCP server 'files'/);
+  refused({ command: " " }, /The start command is missing/);
+  refused({ env: '{"A":1}' }, /The value of the environment variable A must be a string/);
 });
 
 test("server names, lists and the status text are read and written as people type and read them", () => {
@@ -57,11 +57,11 @@ test("server names, lists and the status text are read and written as people typ
 
   assert.match(
     formatMcpStatusText({ name: "files", enabled: true, state: "connected", tool_count: 15, tools: [], pid: 42 }),
-    /已连接 · 15 个工具 · PID 42/,
+    /Connected · 15 tools · PID 42/,
   );
   assert.equal(
     formatMcpStatusText({ name: "files", enabled: false, state: "disabled", tool_count: 0, tools: [] }),
-    "未启用",
+    "Not in use",
   );
 });
 
@@ -71,11 +71,11 @@ test("wrong arguments or variables are refused, and an edit is noticed", () => {
 
   const invalidEnv = validateAndBuildMcpConfig(draft, { files: { env: "{bad json" } });
   assert.equal(invalidEnv.ok, false);
-  if (!invalidEnv.ok) assert.match(invalidEnv.error, /环境变量无效/);
+  if (!invalidEnv.ok) assert.match(invalidEnv.error, /The environment variables of .* are not valid: /);
 
   const invalidArgs = validateAndBuildMcpConfig(draft, { files: { args: '["unclosed' } });
   assert.equal(invalidArgs.ok, false);
-  if (!invalidArgs.ok) assert.match(invalidArgs.error, /参数无效/);
+  if (!invalidArgs.ok) assert.match(invalidArgs.error, /The arguments of .* are not valid: /);
 
   const valid = validateAndBuildMcpConfig(draft, { files: { args: '["mcp","--fast"]', env: '{"A":"1"}' } });
   assert.equal(valid.ok, true);

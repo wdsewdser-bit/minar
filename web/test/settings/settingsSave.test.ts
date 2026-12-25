@@ -13,14 +13,14 @@ test("every changed section is saved on its own, and a partly failed save says s
   const results = await runSaveItems([
     {
       key: "decision",
-      label: "决策 API",
+      label: "Decision API",
       run: async () => {
         calls.push("decision.set");
       },
     },
     {
       key: "tier:low",
-      label: "档位 low",
+      label: "Tier low",
       run: async () => {
         calls.push("tier.set");
         throw new Error("REVISION_CONFLICT");
@@ -28,7 +28,7 @@ test("every changed section is saved on its own, and a partly failed save says s
     },
     {
       key: "features",
-      label: "功能开关",
+      label: "Features",
       run: async () => {
         calls.push("features.set");
       },
@@ -38,7 +38,7 @@ test("every changed section is saved on its own, and a partly failed save says s
       label: "供应商 x",
       run: async () => {
         calls.push("provider.save");
-        return "已保存；检测：可连通";
+        return "Saved. Check: reachable";
       },
     },
   ]);
@@ -51,12 +51,12 @@ test("every changed section is saved on its own, and a partly failed save says s
     results.map((r) => r.ok),
     [true, false, true, true],
   );
-  assert.equal(results[3].message, "已保存；检测：可连通");
+  assert.equal(results[3].message, "Saved. Check: reachable");
   const summary = summarizeSave(results);
   assert.equal(summary.tone, "partial");
-  assert.match(summary.text, /部分保存失败/);
-  assert.match(summary.text, /档位 low/);
-  assert(!/^已保存/.test(summary.text), "partial success must not read as saved");
+  assert.match(summary.text, /3 saved, 1 not saved/);
+  assert.match(summary.text, /Tier low/);
+  assert(!/^Saved\./.test(summary.text), "partial success must not read as saved");
   assert.equal(summarizeSave(results.filter((r) => r.ok)).tone, "ok");
   assert.equal(summarizeSave(results.filter((r) => !r.ok)).tone, "error");
 });
@@ -65,11 +65,11 @@ test("the message of a failed save never holds a secret", async () => {
   const [r] = await runSaveItems([
     {
       key: "decision",
-      label: "决策 API",
+      label: "Decision API",
       run: async () => {
         throw new Error("bad key sk-SECRET");
       },
-      describeError: () => "保存失败，请检查连接",
+      describeError: () => "Not saved. Check the connection",
     },
   ]);
   assert.equal(r.ok, false);

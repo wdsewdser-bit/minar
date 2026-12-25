@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { runInNewContext } from "node:vm";
 import { cargoVersion, section } from "./release/notes.mjs";
 
 const CHINESE_FOLDER = "docs/zh-CN/";
@@ -17,6 +18,8 @@ const ROOT_PAGES = ["README.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md
 const SINGLE_PAGES = ["CODE_OF_CONDUCT.md", ".github/PULL_REQUEST_TEMPLATE.md"];
 const REPOSITORY = "https://github.com/wdsewdser-bit/minar/";
 const SETTINGS_PAGE = "docs/configuration.md";
+/** The texts of the web interface: in every file one object, with the English text as the key of the Chinese one. */
+const INTERFACE_TEXTS = "web/src/i18n/zh/";
 /** Folders that a build makes. */
 const BUILT = ["web/dist"];
 /** Variables that Minar sets for its own processes. Nobody has to set them, so no page names them. */
@@ -194,8 +197,19 @@ const untranslated = ({ language, code }) =>
     .filter(Boolean)
     .join("\n");
 
-/** Both pages have the same headings, code, tables and code spans in the same order. */
+/** Every text of the web interface: [English, Chinese]. */
+function interfaceTexts(repository) {
+  return repository.files
+    .filter((file) => file.startsWith(INTERFACE_TEXTS))
+    .flatMap((file) => Object.entries(runInNewContext("(" + repository.read(file).replace(/^[^{]*|;\s*$/g, "") + ")")));
+}
+
+/** A label on a page is a text of the web interface. With "…" at its end it may also be the beginning of one. */
+const isLabelOf = (span, text) => span === text || (span.endsWith("…") && text.startsWith(span.slice(0, -1).trimEnd()));
+
+/** Both pages have the same headings, code, tables and code spans, with the labels of the web interface in their language. */
 function checkShape(repository, report) {
+  const texts = interfaceTexts(repository);
   for (const page of repository.files.filter(isEnglish)) {
     const chinese = twin(page);
     if (!repository.entries.has(chinese)) continue;
@@ -212,15 +226,22 @@ function checkShape(repository, report) {
     compare("headings", "heading", (heading) => heading.level);
     compare("blocks", "code block", untranslated);
     compare("rows", "table row", (row) => numbers(row.text) + "|" + row.text.replaceAll("\\|", "").split("|").length);
-    const only = (from, other) =>
-      from.spans.filter((span) => !other.spans.some((candidate) => candidate.text === span.text));
-    for (const span of only(left, right))
-      report(chinese, 1, "`" + span.text + "` of " + page + ":" + span.line + " is missing");
-    for (const span of only(right, left)) report(chinese, span.line, "`" + span.text + "` is not in " + page);
+    const found = new Set();
+    for (const { text, line } of left.spans) {
+      const names = [
+        text,
+        ...texts.filter(([english]) => isLabelOf(text, english)).map(([, translation]) => translation),
+      ];
+      const same = right.spans.filter((span) => names.some((name) => isLabelOf(span.text, name)));
+      if (!same.length) report(chinese, 1, "`" + text + "` of " + page + ":" + line + " is missing");
+      for (const span of same) found.add(span);
+    }
+    for (const span of right.spans.filter((span) => !found.has(span)))
+      report(chinese, span.line, "`" + span.text + "` is not in " + page);
   }
 }
 
-/** English pages are in English, except for the names of buttons in code spans. Chinese pages have no English sentences. */
+/** English pages are in English, except for code spans. Chinese pages have no English sentences. */
 function checkLanguage(repository, report) {
   for (const page of repository.files) {
     if (!isEnglish(page) && !isChinese(page)) continue;

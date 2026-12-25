@@ -1,3 +1,4 @@
+import { t } from "../i18n/translate.ts";
 import { wasInterrupted } from "../state/selectors.ts";
 import type { DurableEvent } from "../types.ts";
 
@@ -50,30 +51,38 @@ export function classifyAwayEvent(
     if (typeof event.data?.retry_at_ms === "number") return null;
 
     if (status === "failed" || status === "uncertain" || status === "error" || interrupted) {
-      const detail = reason && reason !== status && reason !== "failed" ? `：${truncateText(reason, 60)}` : "";
-      const body = status === "uncertain" && !detail ? "回合状态未知，请查看详情" : `回合出错${detail}`;
+      const detail =
+        reason && reason !== status && reason !== "failed" ? t(": {reason}", { reason: truncateText(reason, 60) }) : "";
+      const body =
+        status === "uncertain" && !detail
+          ? t("The state of the turn is unknown. Look at the details")
+          : t("The turn failed{detail}", { detail });
       return { kind: "failed", sessionId, body };
     }
 
     return {
       kind: "completed",
       sessionId,
-      body: "回合已完成，点击查看结果",
+      body: t("The turn is done. Click to see the result"),
     };
   }
 
   if (event.type === "permission.requested") {
     const action =
-      typeof event.data?.action === "string" && event.data.action.trim() ? event.data.action.trim() : "操作";
+      typeof event.data?.action === "string" && event.data.action.trim() ? event.data.action.trim() : t("an action");
     return {
       kind: "permission",
       sessionId,
-      body: `需要确认权限：${truncateText(action, 48)}`,
+      body: t("Needs your permission: {action}", { action: truncateText(action, 48) }),
     };
   }
 
   if (event.type === "provider.warning" && event.data?.code === "QUOTA_HIGH") {
-    return { kind: "quota", sessionId, body: truncateText(String(event.data.message ?? "订阅额度快用完了"), 80) };
+    return {
+      kind: "quota",
+      sessionId,
+      body: truncateText(String(event.data.message ?? t("Your quota is almost used up")), 80),
+    };
   }
 
   return null;
@@ -86,7 +95,7 @@ export function evaluateAwayNotification(input: AwayEvaluateInput): AwayEventDec
 
   const countUnread = input.hidden;
   const shouldNotify = input.hidden && input.notifyEnabled && input.permission === "granted";
-  const title = input.sessionTitle?.trim() || "Minar 会话";
+  const title = input.sessionTitle?.trim() || t("Minar session");
 
   return {
     sessionId: classified.sessionId,

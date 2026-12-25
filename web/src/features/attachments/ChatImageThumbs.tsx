@@ -1,5 +1,6 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { Portal } from "solid-js/web";
+import { t } from "../../i18n/translate.ts";
 import { openChatLightbox } from "./ChatLightbox.tsx";
 import { galleryPos, sessionImages, setOwners } from "./gallery.ts";
 import { toolPreviews } from "./toolPreviews.ts";
@@ -57,15 +58,11 @@ export function ChatImageThumbs(props: { name: () => string; images: unknown; gr
             <button
               type="button"
               class="chat-img-thumb"
-              aria-label={
-                "放大预览 " +
-                (baseName(p.path) || props.name()) +
-                "，第 " +
-                (i() + 1) +
-                " 项，共 " +
-                previews().length +
-                " 项"
-              }
+              aria-label={t("Enlarge {name}, {place} of {total}", {
+                name: baseName(p.path) || props.name(),
+                place: i() + 1,
+                total: previews().length,
+              })}
               onClick={(e) => {
                 stopAll(e);
                 openChatLightbox(keyOf(i()));
@@ -103,7 +100,11 @@ export function ChatImageThumbs(props: { name: () => string; images: unknown; gr
                   >
                     <img src={it().preview.url} alt="" />
                     <span>
-                      {it().name + " · 第 " + galleryPos(it().key) + " 项，共 " + sessionImages().length + " 项"}
+                      {t("{name} · {place} of {total}", {
+                        name: it().name,
+                        place: galleryPos(it().key),
+                        total: sessionImages().length,
+                      })}
                     </span>
                   </div>
                 </Portal>

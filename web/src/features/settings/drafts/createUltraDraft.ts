@@ -1,4 +1,5 @@
 import { createSignal } from "solid-js";
+import { t } from "../../../i18n/translate.ts";
 import type { UltraDefaultTiers } from "../../../types.ts";
 import { ULTRA_ROLES } from "../featureMeta.ts";
 
@@ -12,8 +13,8 @@ export function createUltraDraft(props: UltraSource) {
   const [draft, setDraft] = createSignal<UltraDefaultTiers>();
   const tiers = () => draft() ?? props.ultraDefaultTiers;
   const dirtyLabels = () =>
-    ULTRA_ROLES.filter(([role]) => tiers()?.[role] !== props.ultraDefaultTiers?.[role]).map(
-      ([, label]) => `${label}默认档位`,
+    ULTRA_ROLES.filter(([role]) => tiers()?.[role] !== props.ultraDefaultTiers?.[role]).map(([, label]) =>
+      t("Default tier: {role}", { role: label }),
     );
   const saveItems = () => {
     const [submitted, save, labels] = [draft(), props.onSaveUltraDefaultTiers, dirtyLabels()];
@@ -22,7 +23,7 @@ export function createUltraDraft(props: UltraSource) {
       await save(submitted);
       setDraft((current) => (current === submitted ? undefined : current));
     };
-    return [{ key: "ultra_default_tiers", label: labels.join("、"), run }];
+    return [{ key: "ultra_default_tiers", label: labels.join(t(", ")), run }];
   };
   return {
     tiers,

@@ -101,20 +101,20 @@ test("a ChatGPT login finishes on the page although one status request failed", 
   const { root, dispose } = mountWith(nodes, ChatGptLogin, { action, canManage: true, saving: false, fields });
   const said = (role: string) => findAll(root, (node) => node.props?.role === role).map((node) => textOf(node));
   await settle();
-  assert.deepEqual(said("status"), ["尚未登录"]);
+  assert.deepEqual(said("status"), ["Not logged in yet"]);
 
   state = new Error("连接断开");
-  const device = findAll(root, (node) => node.tag === "button" && /设备码/.test(textOf(node)))[0];
+  const device = findAll(root, (node) => node.tag === "button" && /with a device code/.test(textOf(node)))[0];
   device.props.onClick();
   await settle();
   assert.match(said("alert").join(), /连接断开/);
 
   state = { login_state: "pending_device", accounts: [] };
   await pass(2000);
-  assert.deepEqual([said("status"), said("alert")], [["等待浏览器授权…"], []]);
+  assert.deepEqual([said("status"), said("alert")], [["Waiting for the login in the browser…"], []]);
   state = { login_state: "complete", logged_in: true, accounts: [] };
   await pass(2000);
-  assert.deepEqual(said("status"), ["ChatGPT 已登录；模型从订阅端点获取。"]);
+  assert.deepEqual(said("status"), ["Logged in to ChatGPT. The models come from the subscription."]);
   dispose();
 });
 

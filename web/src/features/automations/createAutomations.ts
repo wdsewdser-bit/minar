@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createSignal, on } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { createBusy } from "../../lib/busy.ts";
 import { type Can, readError } from "../../rpc/can.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
@@ -64,7 +65,7 @@ export function createAutomations(opts: {
       opts.safeRpc(() => opts.client.mutate("automation.save", { automation: input })),
     );
     if (!res?.ok) return false;
-    opts.feedback(`自动化「${displayAutomationName(res.value.automation)}」已保存`);
+    opts.feedback(t("The task “{name}” is saved", { name: displayAutomationName(res.value.automation) }));
     void refresh();
     return true;
   };
@@ -73,7 +74,7 @@ export function createAutomations(opts: {
     runBusy(`delete:${id}`, async () => {
       const res = await opts.safeRpc(() => opts.client.mutate("automation.delete", { id }));
       if (!res.ok) return;
-      opts.feedback("自动化模板已删除");
+      opts.feedback(t("The task is deleted"));
       void refresh();
     });
 
@@ -81,7 +82,7 @@ export function createAutomations(opts: {
     runBusy(`run:${id}`, async () => {
       const res = await opts.safeRpc(() => opts.client.mutate("automation.run", { id }));
       if (!res.ok) return;
-      opts.feedback(`已触发自动化任务（会话 ${res.value.session_id.slice(0, 8)}）`);
+      opts.feedback(t("The task has started (session {id})", { id: res.value.session_id.slice(0, 8) }));
       opts.onRun();
       void refresh();
     });

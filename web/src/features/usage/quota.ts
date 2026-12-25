@@ -1,3 +1,4 @@
+import { count, t } from "../../i18n/translate.ts";
 import type { CurrentProvider, QuotaBucketStatus, QuotaWindow } from "../../types.ts";
 
 export function latestChatGptFast(events: readonly { type: string; data: unknown }[]): boolean {
@@ -12,11 +13,11 @@ export function latestChatGptFast(events: readonly { type: string; data: unknown
 
 /** Chinese names for Claude window ids. */
 const WINDOW_NAMES: Record<string, string> = {
-  five_hour: "5 小时",
-  seven_day: "7 天",
-  seven_day_opus: "7 天 · Opus",
-  seven_day_sonnet: "7 天 · Sonnet",
-  seven_day_oauth_apps: "7 天 · 第三方应用",
+  five_hour: t("5 hours"),
+  seven_day: t("7 days"),
+  seven_day_opus: t("7 days · Opus"),
+  seven_day_sonnet: t("7 days · Sonnet"),
+  seven_day_oauth_apps: t("7 days · other apps"),
 };
 
 export function quotaWindowName(id: string): string {
@@ -26,15 +27,17 @@ export function quotaWindowName(id: string): string {
 export function quotaWindowLabel(window: QuotaWindow): string {
   const minutes = window.window_minutes;
   if (typeof minutes !== "number" || !Number.isFinite(minutes) || minutes <= 0) return quotaWindowName(window.id);
-  if (minutes % 1440 === 0) return `${minutes / 1440} 天`;
-  if (minutes % 60 === 0) return `${minutes / 60} 小时`;
-  return `${minutes} 分钟`;
+  if (minutes % 1440 === 0) return count(minutes / 1440, "{n} day", "{n} days");
+  if (minutes % 60 === 0) return count(minutes / 60, "{n} hour", "{n} hours");
+  return count(minutes, "{n} minute", "{n} minutes");
 }
 
 export function formatQuotaPool(qb: QuotaBucketStatus): string {
   const first = qb.windows[0];
   if (!first || first.used_percent === undefined)
-    return "额度暂不可用（不代表无法对话）：" + (qb.unavailable_reason ?? "尚未取得额度数据");
+    return t("The quota is not known (you can still chat): {reason}", {
+      reason: qb.unavailable_reason ?? t("no quota data yet"),
+    });
   return `${Math.round(first.used_percent)}%`;
 }
 

@@ -45,7 +45,7 @@ test("selectExpiringQuotaWindow picks short-period bucket and hides when data is
     "gpt:subscription": {
       quota_bucket_id: "gpt:subscription",
       provider_id: "chatgpt",
-      label: "GPT 订阅",
+      label: "GPT subscription",
       windows: [
         {
           id: "codex-other:5h",
@@ -97,7 +97,7 @@ test("selectExpiringQuotaWindow picks short-period bucket and hides when data is
     bucketId: "claude:weekly",
     bucketLabel: "Claude",
     windowId: "five_hour",
-    windowLabel: "5 小时",
+    windowLabel: "5 hours",
     usedPercent: 38,
     remainingPercent: 62,
     resetAtMs: nowMs + 3_600_000,
@@ -117,7 +117,7 @@ test("selectExpiringQuotaWindow picks short-period bucket and hides when data is
     nowMs,
   });
   assert.equal(gpt?.windowId, "5h");
-  assert.equal(gpt?.windowLabel, "5 小时");
+  assert.equal(gpt?.windowLabel, "5 hours");
   assert.equal(gpt?.remainingPercent, 36);
 
   // Missing reset_at_ms or custom_api returns null (note hidden)

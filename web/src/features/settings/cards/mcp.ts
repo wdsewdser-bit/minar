@@ -1,13 +1,14 @@
+import { count, t } from "../../../i18n/translate.ts";
 import { errorText } from "../../../lib/errors.ts";
 import { omitKey } from "../../../lib/record.ts";
 import type { McpConfig, McpServerConfig, McpServerStatus } from "../../../rpc/wire.ts";
 
 export function validateMcpServerName(name: string): string | null {
   const trimmed = name.trim();
-  if (!trimmed) return "服务器名称不能为空";
-  if (trimmed.includes("__")) return "服务器名称不能包含连续下划线 '__'";
+  if (!trimmed) return t("The server needs a name");
+  if (trimmed.includes("__")) return t("The name of the server must not contain '__'");
   if (!/^[A-Za-z0-9_-]+$/.test(trimmed)) {
-    return "服务器名称只允许 ASCII 字母、数字、'_' 或 '-'";
+    return t("The name of the server may only contain ASCII letters, digits, '_' and '-'");
   }
   return null;
 }
@@ -38,7 +39,7 @@ export function parseArgsText(raw: string): string[] {
   if (trimmed.startsWith("[")) {
     const parsed = JSON.parse(trimmed);
     if (!Array.isArray(parsed) || !parsed.every((v) => typeof v === "string")) {
-      throw new Error("args JSON 必须是字符串数组");
+      throw new Error(t("The JSON of the arguments must be an array of strings"));
     }
     return parsed;
   }
@@ -53,11 +54,12 @@ export function parseEnvJson(raw: string): Record<string, string> {
   if (!trimmed) return {};
   const parsed = JSON.parse(trimmed);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("env 必须是 JSON 对象");
+    throw new Error(t("env must be a JSON object"));
   }
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(parsed)) {
-    if (typeof v !== "string") throw new Error("环境变量 " + k + " 的值必须是字符串");
+    if (typeof v !== "string")
+      throw new Error(t("The value of the environment variable {name} must be a string", { name: k }));
     out[k] = v;
   }
   return out;
@@ -90,7 +92,7 @@ export function readNewServer(form: NewMcpServer, config: McpConfig): { name: st
   const name = form.name.trim();
   const invalid = validateMcpServerName(name);
   if (invalid) throw new Error(invalid);
-  if (config.servers[name]) throw new Error(`MCP 服务器 '${name}' 已存在`);
+  if (config.servers[name]) throw new Error(t("There is already an MCP server '{name}'", { name }));
   const server: McpServerConfig = {
     enabled: true,
     command: form.command.trim(),
@@ -100,7 +102,7 @@ export function readNewServer(form: NewMcpServer, config: McpConfig): { name: st
     allowed_tools: parseCommaList(form.allow),
     blocked_tools: [],
   };
-  if (!server.command) throw new Error("启动命令不能为空");
+  if (!server.command) throw new Error(t("The start command is missing"));
   return { name, server };
 }
 
@@ -112,7 +114,7 @@ export function validateAndBuildMcpConfig(
   for (const [name, srv] of Object.entries(draft.servers)) {
     const command = srv.command.trim();
     if (!command) {
-      return { ok: false, error: `MCP 服务器 '${name}' 启动命令不能为空` };
+      return { ok: false, error: t("The start command of the MCP server '{name}' is missing", { name }) };
     }
     const raw = rawDrafts[name];
     let args = srv.args;
@@ -120,7 +122,10 @@ export function validateAndBuildMcpConfig(
       try {
         args = parseArgsText(raw.args);
       } catch (err) {
-        return { ok: false, error: `${name} 参数无效：${errorText(err)}` };
+        return {
+          ok: false,
+          error: t("The arguments of {name} are not valid: {error}", { name, error: errorText(err) }),
+        };
       }
     }
     let env = srv.env;
@@ -128,7 +133,10 @@ export function validateAndBuildMcpConfig(
       try {
         env = parseEnvJson(raw.env);
       } catch (err) {
-        return { ok: false, error: `${name} 环境变量无效：${errorText(err)}` };
+        return {
+          ok: false,
+          error: t("The environment variables of {name} are not valid: {error}", { name, error: errorText(err) }),
+        };
       }
     }
     nextServers[name] = { ...srv, command, args, env };
@@ -151,14 +159,14 @@ export function isMcpDraftDirty(
 }
 
 export function formatMcpStatusText(status?: McpServerStatus): string {
-  if (!status || status.state === "disabled") return "未启用";
-  if (status.state === "connecting") return "连接中…";
+  if (!status || status.state === "disabled") return t("Not in use");
+  if (status.state === "connecting") return t("Connecting now…");
   if (status.state === "connected") {
     const pid = status.pid ? " · PID " + status.pid : "";
-    return "已连接 · " + status.tool_count + " 个工具" + pid;
+    return count(status.tool_count, "Connected · {n} tool{pid}", "Connected · {n} tools{pid}", { pid });
   }
   if (status.state === "disconnected") {
-    return "已断开" + (status.error ? "（" + status.error + "）" : "");
+    return t("Disconnected{error}", { error: status.error ? t(" ({error})", { error: status.error }) : "" });
   }
-  return "连接失败" + (status.error ? "（" + status.error + "）" : "");
+  return t("Connection failed{error}", { error: status.error ? t(" ({error})", { error: status.error }) : "" });
 }

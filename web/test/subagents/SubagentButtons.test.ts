@@ -23,7 +23,7 @@ test("the badge and the list count the same subagents", () => {
   const html = mobile(9);
   const btn = html.slice(html.indexOf("subagent-mobile-btn"));
   assert.match(btn, /class="subagent-pill">9</);
-  assert.doesNotMatch(btn.slice(0, btn.indexOf("</button>")), />子代理</, "mobile button shows icon + badge only");
-  assert.match(html, /aria-label="子代理：9 个运行中，共 22 个"/);
+  assert.doesNotMatch(btn.slice(0, btn.indexOf("</button>")), />Subagent</, "mobile button shows icon + badge only");
+  assert.match(html, /aria-label="Subagents: 9 running, 22 in all"/);
   assert.doesNotMatch(mobile(0), /subagent-pill/);
 });

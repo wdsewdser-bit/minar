@@ -4,6 +4,7 @@ import {
   applyChildToolContent,
   type ChildViewState,
 } from "../features/subagents/childView.ts";
+import { t } from "../i18n/translate.ts";
 import type { HarnessRpcClient } from "../rpc/client.ts";
 import { type MessageField, readMessageContent, readToolContent } from "../rpc/history.ts";
 import type { SafeRpc } from "../rpc/safeRpc.ts";
@@ -73,7 +74,7 @@ export function createContentReaders({
   const readCurrentMessage = async (sessionId: string, messageId: string, field?: MessageField) => {
     const connection = client.initResult;
     const text = await readMessage(sessionId, messageId, field);
-    if (connection !== client.initResult) throw new Error("连接已变更，请重试。");
+    if (connection !== client.initResult) throw new Error(t("The connection has changed. Try again."));
     return text;
   };
   const loadMessageContent = (sessionId: string, messageId: string, field: MessageField = "text") =>

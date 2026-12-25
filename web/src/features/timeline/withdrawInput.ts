@@ -1,7 +1,8 @@
+import { t } from "../../i18n/translate.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
 import { RpcError } from "../../rpc/codec.ts";
 
-export const INPUT_WITHDRAWN_LABEL = "已撤回 · 未投递";
+export const INPUT_WITHDRAWN_LABEL = t("Withdrawn · not delivered");
 export type InputWithdrawal = "cancelled" | "not_pending" | "unconfirmed";
 
 export async function withdrawInput(

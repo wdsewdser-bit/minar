@@ -1,6 +1,7 @@
 import { Show, useContext } from "solid-js";
 import { AgentAvatar } from "../../components/AgentAvatar.tsx";
 import { Markdown } from "../../components/Markdown.tsx";
+import { t } from "../../i18n/translate.ts";
 import { formatSubagentDuration } from "../../lib/format/time.ts";
 import { DeferredOutput } from "./DeferredOutput.tsx";
 import { StateChip, ToolBodyEnd, ToolRow } from "./ToolRow.tsx";
@@ -8,7 +9,7 @@ import { isToolFailed, isToolRunning, type ToolData } from "./toolCalls.ts";
 import { ChildSessionOpener, SubagentLive } from "./toolContext.ts";
 import { firstLine, plainLine, subagentSummary, usageLabel } from "./toolText.ts";
 
-const LABEL = "子代理";
+const LABEL = t("Subagent");
 
 const text = (value: unknown) => (typeof value === "string" && value.trim() ? value : undefined);
 const number = (value: unknown) => (typeof value === "number" ? value : undefined);
@@ -18,26 +19,26 @@ function SubagentBody(props: { tool: ToolData; onOpen?: () => void }) {
   const failed = () => isToolFailed(props.tool);
   const answer = () =>
     failed() ? (props.tool.error ?? props.tool.output) : (props.tool.output ?? props.tool.summary ?? props.tool.error);
-  const cost = () =>
-    [number(props.tool.duration_ms) !== undefined && `耗时 ${props.tool.duration_ms} ms`, usageLabel(props.tool.usage)]
-      .filter(Boolean)
-      .join(" · ");
+  const cost = () => {
+    const ms = number(props.tool.duration_ms);
+    return [ms !== undefined && t("took {ms} ms", { ms }), usageLabel(props.tool.usage)].filter(Boolean).join(" · ");
+  };
   return (
     <div class="fold-body">
       <Show when={props.onOpen}>
         <button type="button" class="btn-secondary" onClick={() => props.onOpen?.()}>
-          查看子会话
+          {t("Open its session")}
         </button>
       </Show>
       <Show when={props.tool.trigger_reason || props.tool.brief}>
         <div class="subagent-section subagent-trigger">
-          <strong>触发原因</strong>
+          <strong>{t("Why it was started")}</strong>
           <Show when={props.tool.trigger_reason}>
             <p>{String(props.tool.trigger_reason)}</p>
           </Show>
           <Show when={props.tool.brief}>
             <details class="nested">
-              <summary>任务输入</summary>
+              <summary>{t("Its task")}</summary>
               <pre>{String(props.tool.brief)}</pre>
             </details>
           </Show>
@@ -48,9 +49,18 @@ function SubagentBody(props: { tool: ToolData; onOpen?: () => void }) {
       </Show>
       <DeferredOutput tool={props.tool} />
       <div class="subagent-section subagent-conclusion">
-        <strong>{failed() ? "失败原因" : props.tool.state === "waiting" ? "子代理的问题" : "子代理结论"}</strong>
+        <strong>
+          {failed()
+            ? t("Why it failed")
+            : props.tool.state === "waiting"
+              ? t("Question of the subagent")
+              : t("Result of the subagent")}
+        </strong>
         {/* An answer is prose; a failure is shown as it was reported. */}
-        <Show when={!failed() && answer() != null} fallback={<pre>{String(answer() ?? "等待子代理结论")}</pre>}>
+        <Show
+          when={!failed() && answer() != null}
+          fallback={<pre>{String(answer() ?? t("Waiting for the result"))}</pre>}
+        >
           <div class="subagent-prose">
             <Markdown text={String(answer())} />
           </div>
@@ -105,12 +115,12 @@ export function SubagentCard(props: { tool: ToolData; now: number }) {
       <ToolRow
         tool={props.tool}
         class={["subagent-card", name() && "has-sa-name", latest() && "has-sa-latest"].filter(Boolean).join(" ")}
-        verb="派发"
+        verb={t("Dispatch")}
         label={LABEL}
         text={
           <>
             <span class="s">{summary()}</span>
-            <StateChip tool={props.tool} text={answered() ? "已回复" : undefined} alone={!summary()} />
+            <StateChip tool={props.tool} text={answered() ? t("Answered") : undefined} alone={!summary()} />
           </>
         }
         extra={
@@ -134,10 +144,10 @@ export function SubagentCard(props: { tool: ToolData; now: number }) {
         <button
           type="button"
           class="sa-open"
-          aria-label={"查看子代理 " + (name() || String(props.tool.child_id))}
+          aria-label={t("View the subagent {name}", { name: name() || String(props.tool.child_id) })}
           onClick={() => open()?.()}
         >
-          查看
+          {t("View")}
         </button>
       </Show>
     </div>

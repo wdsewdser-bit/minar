@@ -19,12 +19,12 @@ pauses, which can take an hour. Earlier versions cannot read packed files: to go
 
 ## Delete sessions
 
-Open the menu `⋯` of a session in the sidebar and choose `删除…` (delete), then `永久删除` (delete permanently). This needs a device that may manage Minar.
+Open the menu `⋯` of a session in the sidebar and choose `Delete…`, then `Delete permanently`. This needs a device that may manage Minar.
 
 It removes the messages of the session, its attachments, and the stored file versions that no other session uses. This cannot be undone, and you can no
 longer revert the changes of this session. The files in your project stay as they are.
 
-`归档` (archive) only moves a session out of the way. It frees no space.
+`Archive` only moves a session out of the way. It frees no space.
 
 ## Shrink the database
 

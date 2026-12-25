@@ -63,7 +63,7 @@ test("a count of thinking tokens is a tail of its own while no new text has come
   assert.equal(tail(), undefined);
 });
 
-test("合并分块替换已收到的旧分块 / a coalesced part replaces held deltas", () => {
+test("a coalesced part replaces the deltas that came before", () => {
   let state = createInitialState();
   for (const event of [part(1, "a"), part(2, "b")]) state = reduceState(state, { type: "event.received", event });
   state = reduceState(state, { type: "event.received", event: part(4, "abcd", 1) });

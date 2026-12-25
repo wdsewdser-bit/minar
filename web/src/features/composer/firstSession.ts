@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 import { randomUuid } from "../../lib/uuid.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
 import { RpcError, RpcUnconfirmedError } from "../../rpc/codec.ts";
@@ -17,7 +18,11 @@ export class FirstSession {
   async create(client: Pick<HarnessRpcClient, "mutate">, deviceId: string, params: NewSession) {
     if (this.pending && this.pending.deviceId !== deviceId) this.reset();
     if (this.pending && this.pending.params.workspace_id !== params.workspace_id) {
-      throw new Error("上次新建结果未确认，请选回原工作目录，或从会话列表打开已建会话。");
+      throw new Error(
+        t(
+          "It is not known whether the last session was created. Choose its working directory again, or open it from the list of sessions.",
+        ),
+      );
     }
     const attempt = this.pending ?? { deviceId, params, commandId: randomUuid() };
     this.pending = attempt;
@@ -26,7 +31,7 @@ export class FirstSession {
         commandId: attempt.commandId,
       });
       if (this.pending !== attempt) return;
-      if (!res?.session_id) throw new RpcUnconfirmedError("session.create", "未收到会话编号");
+      if (!res?.session_id) throw new RpcUnconfirmedError("session.create", t("The server gave no session ID"));
       this.reset();
       return { sessionId: res.session_id, title: attempt.params.title, seq: res.seq ?? "1" };
     } catch (err) {

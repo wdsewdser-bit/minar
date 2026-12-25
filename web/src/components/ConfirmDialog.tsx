@@ -1,4 +1,5 @@
 import { createSignal, Show, untrack } from "solid-js";
+import { t } from "../i18n/translate.ts";
 import { Dialog } from "./Dialog.tsx";
 
 interface Question {
@@ -38,7 +39,7 @@ export function ConfirmHost() {
           footer={
             <>
               <button type="button" class="btn-secondary" onClick={() => question.answer(false)}>
-                取消
+                {t("Cancel")}
               </button>
               <button
                 type="button"

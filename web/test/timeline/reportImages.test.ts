@@ -58,12 +58,12 @@ test("step list report row shows its images", () => {
       call_id: "rep",
       name: "report",
       state: "completed",
-      arguments: { text: "截图" },
+      arguments: { text: "a screenshot" },
       images: [IMG],
     }),
   ];
   const html = renderToString(() => createComponent(ToolActivity, { events }));
-  assert.ok(html.includes("截图"));
+  assert.ok(html.includes("a screenshot"));
   assert.ok(html.includes(IMG.url));
 });
 
@@ -83,7 +83,7 @@ test("child view exposes the latest completed report across rounds", () => {
       { call_id: "b", name: "report", state: "completed", arguments: { text: "第二步" }, images: [IMG] },
       "child",
     ),
-    ev(5, "tool.state", { call_id: "c", name: "report", state: "failed", arguments: { text: "被拒" } }, "child"),
+    ev(5, "tool.state", { call_id: "c", name: "report", state: "failed", arguments: { text: "refused" } }, "child"),
   ];
   const view = buildChildSessionView(events);
   assert.equal(view.latestReport?.text, "第二步");
@@ -99,7 +99,7 @@ test("subagent list keeps the server-provided latest report when merging live ca
       child_session: true,
       state: "running",
       started_at_ms: 1,
-      latest_report: { text: "进行中", images: [IMG] },
+      latest_report: { text: "half done", images: [IMG] },
     },
   ];
   const live = [
@@ -112,6 +112,6 @@ test("subagent list keeps the server-provided latest report when merging live ca
     }),
   ];
   const merged = mergeSubagentItems(server, live, false);
-  assert.equal(merged[0].latest_report?.text, "进行中");
+  assert.equal(merged[0].latest_report?.text, "half done");
   assert.deepEqual(merged[0].latest_report?.images, [IMG]);
 });

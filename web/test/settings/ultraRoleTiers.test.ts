@@ -33,12 +33,12 @@ const render = (roles: UltraDefaultTiers) =>
       onSaveUltraDefaultTiers: async () => {},
     }),
   );
-const marker = 'aria-label="Ultra 角色默认档位"';
+const marker = 'aria-label="Ultra roles and their default tiers"';
 const rolePickers = (html: string) => {
   const rows = html.slice(html.indexOf(marker)).split('class="row"').slice(1);
   assert.equal(rows.length, ULTRA_ROLES.length);
   return ULTRA_ROLES.map(([role, label], n) => {
-    assert.ok(rows[n].includes(`aria-label="${label}默认档位`));
+    assert.ok(rows[n].includes(`aria-label="Default tier: ${label}: `));
     return [role, rows[n]] as const;
   });
 };
@@ -49,7 +49,9 @@ test("settings: each Ultra picker shows its own tier with that tier's model and 
   for (const [role, row] of rolePickers(html)) {
     const tier = defaults[role];
     assert.ok(
-      row.includes(`demo/model-${tier} · 默认思考：${{ high: "高", med: "低", low: "关闭", xhigh: "最高" }[tier]}`),
+      row.includes(
+        `demo/model-${tier} · default effort: ${{ high: "High", med: "Low", low: "Off", xhigh: "Max" }[tier]}`,
+      ),
     );
     assert.match(row, new RegExp(`aria-haspopup="listbox".*? class="select-v truncate">[^<]*\\(${tier}\\)<`));
   }

@@ -1,5 +1,6 @@
 import { createMemo, For, Show } from "solid-js";
 import { Icon } from "../../components/Icon.tsx";
+import { t } from "../../i18n/translate.ts";
 import { SETTINGS_SECTIONS, type SettingsSection, searchSettings } from "./settingsIndex.ts";
 
 interface SearchProps {
@@ -17,16 +18,16 @@ export function SettingsHeader(props: SearchProps) {
         <div class="settings-heading-title-row">
           <h2>{section().title}</h2>
           <Show when={section().advanced}>
-            <span class="micro-badge">高级</span>
+            <span class="micro-badge">{t("Advanced")}</span>
           </Show>
         </div>
         <p class="lead">{section().lead}</p>
       </div>
-      <label class="settings-search" aria-label="筛选设置项">
+      <label class="settings-search" aria-label={t("Filter the settings")}>
         <Icon name="search" size={14} />
         <input
           type="search"
-          placeholder="快速搜索设置项、开关或键名…"
+          placeholder={t("Search for a setting, a switch or a key name…")}
           value={props.query}
           onInput={(e) => props.onQuery(e.currentTarget.value)}
         />
@@ -34,7 +35,7 @@ export function SettingsHeader(props: SearchProps) {
           <button
             type="button"
             class="icon-btn settings-search-clear"
-            aria-label="清空搜索"
+            aria-label={t("Clear the search")}
             onClick={() => props.onQuery("")}
           >
             <Icon name="close" size={13} />
@@ -50,10 +51,10 @@ export function SettingsSearchResults(props: SearchProps & { onSection: (section
   const hits = createMemo(() => searchSettings(props.query));
   return (
     <Show when={props.query.trim() && props.section !== "advanced"}>
-      <div class="settings-search-results" role="region" aria-label="设置搜索结果">
+      <div class="settings-search-results" role="region" aria-label={t("Found settings")}>
         <Show
           when={hits().length > 0}
-          fallback={<div class="muted">未找到与「{props.query.trim()}」相关的设置项。</div>}
+          fallback={<div class="muted">{t("No settings found for “{query}”.", { query: props.query.trim() })}</div>}
         >
           <For each={hits()}>
             {(hit) => (

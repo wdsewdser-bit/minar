@@ -18,7 +18,7 @@ test("expired approval removes only its own card; restart events reset the think
     s.sessions.s.pendingPermissions.map((p) => p.permission_id),
     ["other"],
   );
-  assert.equal(s.notices.at(-1), "这个审批已失效");
+  assert.equal(s.notices.at(-1), "This request is no longer waiting");
   for (const e of [
     event(4, "permission.resolved", { permission_id: "other", reason: "宿主重启中断，可重试" }),
     { ...event(5, "run.finished", { status: "cancelled", reason: "宿主重启中断，可重试" }), run_id: "old" },

@@ -1,4 +1,5 @@
 import { Show } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { messageLabel } from "../../lib/labels.ts";
 import { asStr } from "../../lib/text.ts";
 import { StateChip, ToolRow } from "./ToolRow.tsx";
@@ -10,10 +11,12 @@ const ARRIVED = new Set<unknown>(["delivered", "completed"]);
 function heading(tool: ToolData): { verb: string; label: string } {
   if (tool.name === "ask_parent") {
     const goesOn = (tool.arguments as ToolData | undefined)?.mode === "continue";
-    return goesOn ? { verb: "上报", label: "告诉主会话" } : { verb: "请示", label: "问主会话，等它回复" };
+    return goesOn
+      ? { verb: t("Report"), label: t("Tells the main session") }
+      : { verb: t("Question"), label: t("Asks the main session and waits for the answer") };
   }
-  if (tool.direction === "to_parent") return { verb: "上报", label: "子代理的上报" };
-  return { verb: "插话", label: "主会话的插话" };
+  if (tool.direction === "to_parent") return { verb: t("Report"), label: t("Report of the subagent") };
+  return { verb: t("Message"), label: t("Message of the main session") };
 }
 
 /** What a subagent and its main session say to each other while the subagent works, in the log of either. */
@@ -35,7 +38,7 @@ export function SubagentMessageRow(props: { tool: ToolData }) {
             <Show when={!ARRIVED.has(props.tool.state)}>
               <StateChip tool={props.tool} text={messageLabel(String(props.tool.state))} alone={false} />
             </Show>
-            <span class="s">{[sender(), firstLine(text())].filter(Boolean).join("：")}</span>
+            <span class="s">{[sender(), firstLine(text())].filter(Boolean).join(t(": "))}</span>
           </>
         }
         time=""

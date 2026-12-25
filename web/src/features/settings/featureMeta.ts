@@ -1,30 +1,37 @@
+import { t } from "../../i18n/translate.ts";
 import type { FeaturePreset, HarnessFeatures, Tier, UltraRole } from "../../types.ts";
 
 export interface PresetMeta {
   id: FeaturePreset;
-  zh: string;
-  descZh: string;
+  name: string;
+  about: string;
   highlights: string[];
 }
 
 export const PRESET_META: PresetMeta[] = [
   {
     id: "ultra_saver",
-    zh: "节省上下文",
-    descZh: "以 run_code 精简工具入口运行，自动压缩长对话、折叠日志并开启行为防循环保护。",
-    highlights: ["精简工具入口", "长对话压缩", "日志折叠", "防循环提醒"],
+    name: t("Save context"),
+    about: t(
+      "Works with run_code as the only tool entry, sums up long conversations, folds logs and watches for loops.",
+    ),
+    highlights: [t("One tool entry"), t("Long conversations summed up"), t("Logs folded"), t("Hint about loops")],
   },
   {
     id: "balanced",
-    zh: "均衡模式",
-    descZh: "使用读、写、改、执行命令等独立工具，保留长对话压缩、语法预检与防滑坡保护。",
-    highlights: ["独立工具集", "长对话压缩", "语法预检", "低干预"],
+    name: t("Balanced"),
+    about: t(
+      "Separate tools to read, write, edit and run commands. Long conversations are summed up, syntax is checked, and the low tier gets help.",
+    ),
+    highlights: [t("Separate tools"), t("Long conversations summed up"), t("Syntax check"), t("Few interventions")],
   },
   {
     id: "vanilla_classic",
-    zh: "原生经典模式",
-    descZh: "使用独立工具并关闭各类历史压缩与行为干预，保留浏览器、截图预览与订阅额度记录。",
-    highlights: ["独立工具集", "原样保留历史", "零行为干预"],
+    name: t("Classic"),
+    about: t(
+      "Separate tools, no shortening of the history and no interventions. The browser, previews of screenshots and the record of the quota stay.",
+    ),
+    highlights: [t("Separate tools"), t("History unchanged"), t("No interventions")],
   },
 ];
 
@@ -44,18 +51,39 @@ export interface FeatureCategoryMeta {
 }
 
 export const FEATURE_CATEGORIES: ReadonlyArray<FeatureCategoryMeta> = [
-  { id: "context", title: "上下文与换窗", sub: "管理上下文窗口上限、自动换窗阈值、图片跨窗留存与历史压缩。" },
-  { id: "tooling", title: "工具面与安全预检", sub: "控制工具暴露形式、写后语法/编译预检、命令输出折叠与内置浏览器。" },
-  { id: "routing", title: "路由与防滑坡", sub: "在轻量档连续报错或停滞时提供自动支援与前置代码切片预取。" },
-  { id: "subagents", title: "子代理与用量追踪", sub: "控制子代理协作权限、回合额度采样，以及当前选中会话的单独覆盖。" },
-  { id: "experimental", title: "实验功能", sub: "面向特定通道或实验性工作流的可选增强，默认保持精简稳定。" },
+  {
+    id: "context",
+    title: t("Context and new windows"),
+    sub: t("Limit of the context, automatic new windows, old images and a shorter history."),
+  },
+  {
+    id: "tooling",
+    title: t("Tools and checks"),
+    sub: t(
+      "How the tools are offered, checks of syntax and build after writing, shorter command output and the built-in browser.",
+    ),
+  },
+  {
+    id: "routing",
+    title: t("Tiers and help"),
+    sub: t("Help when the low tier keeps failing or gets stuck, and a look at the code before the answer."),
+  },
+  {
+    id: "subagents",
+    title: t("Subagents and usage"),
+    sub: t("Whether subagents may work, the quota of each turn, and the setting of the chosen session."),
+  },
+  {
+    id: "experimental",
+    title: t("Experiments"),
+    sub: t("Optional extras for certain channels or new ways of working."),
+  },
 ];
 
 export interface FeatureFlagMeta {
-  descZh: string;
+  about: string;
   key: BooleanFeatureKey;
-  zh: string;
-  en: string;
+  name: string;
   group: FeatureFlagGroup;
   category: FeatureCategory;
 }
@@ -64,49 +92,55 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
   // Context and handoff
   {
     key: "enable_skeletal_handoff",
-    zh: "长对话自动换窗与历史压缩",
-    en: "Long Conversation History Compaction",
-    descZh: "对话接近上下文上限时，自动将早期历史压缩为章节摘要与记忆账本，在全新上下文窗口中继续工作。",
+    name: t("New windows for long conversations"),
+    about: t(
+      "When the context limit comes near, the early history is summed up into chapters and the ledger, and the work goes on in a new window.",
+    ),
     group: "core",
     category: "context",
   },
   {
     key: "enable_claude_in_turn_handoff",
-    zh: "Claude 回合内自动换窗",
-    en: "Claude In-turn Handoff",
-    descZh: "在启用历史压缩且当前 Claude 通道支持时，长任务可在工具调用间隙完成换窗并无缝续跑。",
+    name: t("New windows inside a Claude turn"),
+    about: t(
+      "A long task can get its new window between two tool calls and go on without a break. Needs the setting above and a Claude channel that supports it.",
+    ),
     group: "core",
     category: "context",
   },
   {
     key: "enable_rewind_squash",
-    zh: "检查点回退与中间步骤折叠",
-    en: "Rewind-Squash Compaction",
-    descZh: "在后端支持时，将已完成任务检查点之间的试错过程折叠为精简摘要，节省上下文空间。",
+    name: t("Fold the steps between checkpoints"),
+    about: t(
+      "Where the channel supports it, the attempts between the checkpoints of finished tasks become a short summary. That saves context.",
+    ),
     group: "core",
     category: "context",
   },
   {
     key: "enable_rationale",
-    zh: "回合结束后清掉旧的思考内容",
-    en: "Strip Outdated Thinking",
-    descZh: "在后端支持时，不再把已结束的旧思考带入后续回合；工具调用理由始终选填。",
+    name: t("Drop old thinking after a turn"),
+    about: t(
+      "Where the channel supports it, the thinking of ended turns is not sent again. Reasons for tool calls stay optional.",
+    ),
     group: "core",
     category: "context",
   },
   {
     key: "enable_thinking_tail_strip",
-    zh: "空闲边界剥离尾部历史思考",
-    en: "Idle Thinking Tail Strip",
-    descZh: "在回合结束且通道允许时，清理上下文尾部的历史思考块以减少后续输入占用。",
+    name: t("Drop the last thinking when idle"),
+    about: t(
+      "After a turn, old thinking at the end of the context is removed where the channel allows it, so later requests are smaller.",
+    ),
     group: "core",
     category: "context",
   },
   {
     key: "enable_inline_notes",
-    zh: "正文要点自动记入账本",
-    en: "Inline <note> Extraction",
-    descZh: "自动提取回复正文中用 <note> 标记的关键约束与结论并存入跨换窗账本，自动跳过代码块内文本。",
+    name: t("Notes in answers go to the ledger"),
+    about: t(
+      "Rules and results that an answer marks with <note> are added to the ledger, which every new window keeps. Text in code blocks is skipped.",
+    ),
     group: "core",
     category: "context",
   },
@@ -114,41 +148,46 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
   // Tool surface and safety check
   {
     key: "enable_silent_preflight",
-    zh: "文件写入静默语法预检",
-    en: "Batch Silent Preflight",
-    descZh: "在批量修改源码文件后自动执行轻量语法检查，提前拦截括号不匹配或语法错误。",
+    name: t("Silent syntax check after writing"),
+    about: t(
+      "After changes to source files a light syntax check runs. It finds missing brackets and other syntax errors early.",
+    ),
     group: "core",
     category: "tooling",
   },
   {
     key: "enable_tier2_preflight",
-    zh: "二层编译与类型静默预检",
-    en: "Tier-2 Compile & Typecheck Preflight",
-    descZh: "开启语法预检后，进一步在写批次后执行增量类型/编译检查（如 tsc / cargo check），更早暴露编译错误。",
+    name: t("Silent check of types and build"),
+    about: t(
+      "After the syntax check, an incremental check of types or of the build runs too (such as tsc or cargo check), so errors show up earlier.",
+    ),
     group: "core",
     category: "tooling",
   },
   {
     key: "enable_bash_compress",
-    zh: "成功命令长输出自动折叠",
-    en: "Bash Exit-0 Log Compression",
-    descZh: "对退出码为 0 的长命令日志进行精简折叠，减少上下文浪费；助手仍可在需要时请求完整输出。",
+    name: t("Shorten long output of successful commands"),
+    about: t(
+      "Long logs of commands that end with code 0 are shortened to save context. The assistant can still ask for the full output.",
+    ),
     group: "core",
     category: "tooling",
   },
   {
     key: "enable_browser",
-    zh: "内置浏览器工具",
-    en: "Browser Tool",
-    descZh: "允许新建会话使用内置无头浏览器浏览与截图；不会改变已存在会话的权限。",
+    name: t("Built-in browser"),
+    about: t(
+      "New sessions may browse and take screenshots with the built-in headless browser. The rights of existing sessions do not change.",
+    ),
     group: "core",
     category: "tooling",
   },
   {
     key: "enable_chat_image_preview",
-    zh: "聊天内图片与截图预览",
-    en: "Chat Image Preview",
-    descZh: "在对话时间线中展示工具截图缩略图，支持悬停预览与点击放大查看。",
+    name: t("Images and screenshots in the chat"),
+    about: t(
+      "Shows screenshots of the tools as small pictures in the timeline. Point at one for a preview, click to enlarge it.",
+    ),
     group: "core",
     category: "tooling",
   },
@@ -156,25 +195,28 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
   // Routing and guard rails
   {
     key: "enable_anti_slump",
-    zh: "轻量档防滑坡保护",
-    en: "Anti-Slump Guard",
-    descZh: "当轻量档（low）连续遭遇同类报错或陷入停滞时，自动请主力档子代理支援或临时升档。",
+    name: t("Help when the low tier gets stuck"),
+    about: t(
+      "When the low tier keeps getting the same error or gets stuck, a subagent of the med tier helps, or the tier goes up for a while.",
+    ),
     group: "core",
     category: "routing",
   },
   {
     key: "soft_gate",
-    zh: "无进展循环软提醒",
-    en: "Dynamic Soft Gate",
-    descZh: "检测到助手反复执行相似操作却缺少实质进展时，注入温和提示引导其改变策略。",
+    name: t("Hint when there is no progress"),
+    about: t(
+      "When the assistant repeats similar actions without real progress, a gentle hint tells it to try something else.",
+    ),
     group: "core",
     category: "routing",
   },
   {
     key: "enable_prefetch",
-    zh: "回答前源码切片预取",
-    en: "Smart Slice Prefetch",
-    descZh: "在适合预取的问题上先自动检索相关代码片段，减少主模型反复查找文件的轮次。",
+    name: t("Look up code before the answer"),
+    about: t(
+      "For questions where it helps, matching parts of the code are found first, so the main model searches less.",
+    ),
     group: "core",
     category: "routing",
   },
@@ -182,17 +224,19 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
   // Subagents and usage
   {
     key: "enable_subagents",
-    zh: "允许派发子代理与团队协作",
-    en: "Enable Subagents",
-    descZh: "允许主会话派发并行子代理或 Ultra 协作团队；也可针对单个会话在下方单独覆盖。",
+    name: t("Allow subagents and teams"),
+    about: t(
+      "The main session may start parallel subagents or an Ultra team. A single session can have its own setting below.",
+    ),
     group: "core",
     category: "subagents",
   },
   {
     key: "enable_turn_quota",
-    zh: "按回合记录订阅额度变化",
-    en: "Per-turn Subscription Quota",
-    descZh: "在每次对话回合前后采样账号订阅额度，便于追踪消耗；同账号其他会话的用量也可能并入差值。",
+    name: t("Record the quota of each turn"),
+    about: t(
+      "Reads the quota of the subscription before and after each turn, to follow what it costs. Use by other sessions of the same account can be included.",
+    ),
     group: "core",
     category: "subagents",
   },
@@ -200,82 +244,87 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
   // Experiments
   {
     key: "agy_resident",
-    zh: "AGY 后台常驻交互进程",
-    en: "AGY Resident Interactive Mode",
-    descZh: "让可复用的原生 AGY 会话共用后台常驻 AGY 交互进程，缩短首字延迟，异常时自动回退单次运行。",
+    name: t("Keep AGY running in the background"),
+    about: t(
+      "Native AGY sessions that can be reused share one interactive AGY process, so the first word comes sooner. After an error, single runs are used again.",
+    ),
     group: "experimental",
     category: "experimental",
   },
   {
     key: "agy_gateway",
-    zh: "AGY 本地 Gemini 原生网关",
-    en: "AGY Local Gemini Native Gateway",
-    descZh: "AGY 改走本地 Gemini 原生网关，支持重放思考签名；网关失败会直接报错，不自动回退到 CLI。",
+    name: t("Local Gemini gateway for AGY"),
+    about: t(
+      "AGY goes through the local gateway for native Gemini requests, which can send thinking signatures again. A failure of the gateway is shown as an error, the CLI does not take over.",
+    ),
     group: "experimental",
     category: "experimental",
   },
   {
     key: "enable_mistake_notes",
-    zh: "自动记错笔记",
-    en: "Auto Mistake Notes",
-    descZh:
-      "全局生效（所有新旧会话、全通道通用）。助手在工具报错并自行验证修正后，自动记下简短避坑笔记，并在长对话换窗时带入新窗口；需开启「长对话自动换窗与历史压缩」。",
+    name: t("Notes about mistakes"),
+    about: t(
+      "For all sessions and channels. When a tool failed and the assistant fixed and checked it, it writes a short note on how to avoid the mistake. New windows get these notes. Needs “New windows for long conversations”.",
+    ),
     group: "experimental",
     category: "experimental",
   },
   {
     key: "targeted_verify",
-    zh: "写后定向测试验证工具",
-    en: "Targeted Post-Write Verify",
-    descZh: "向助手暴露定向 pytest 验证工具，便于在修改代码后精确验证指定用例并对比基线。",
+    name: t("Tool for single tests after writing"),
+    about: t(
+      "Gives the assistant a tool that runs chosen pytest cases after a change and compares them with the state before.",
+    ),
     group: "experimental",
     category: "experimental",
   },
   {
     key: "trace_bundling",
-    zh: "失败堆栈源码上下文抽取",
-    en: "Failure Trace Context Bundling",
-    descZh: "当命令失败输出可识别的错误堆栈时，自动附带出错行附近的工作区源码片段，减少重复读取。",
+    name: t("Source lines with a failed command"),
+    about: t(
+      "When the output of a failed command contains a stack trace that can be read, the lines around the error are added from the working directory.",
+    ),
     group: "experimental",
     category: "experimental",
   },
   {
     key: "proof_carrying_patch",
-    zh: "补丁与验证证据版本绑定",
-    en: "Proof-Carrying Patch",
-    descZh: "校验定向测试通过的证据是否仍与当前文件哈希一致，防止修改文件后误用过期测试结果。",
+    name: t("Tie test results to file versions"),
+    about: t(
+      "Checks whether a passed test still matches the files as they are now, so that an old result is not used after a change.",
+    ),
     group: "experimental",
     category: "experimental",
   },
   {
     key: "receipt_facts",
-    zh: "工具执行事实摘要投影",
-    en: "Fact-Backed Receipt Projection",
-    descZh: "在受支持的命令返回中附加客观变更文件与验证覆盖事实摘要，并显式标出未知项。",
+    name: t("Facts in command results"),
+    about: t(
+      "Adds to the results of supported commands which files changed and what was checked, and says what is unknown.",
+    ),
     group: "experimental",
     category: "experimental",
   },
   {
     key: "compact_edit_ack",
-    zh: "精简文件写入回执",
-    en: "Compact File Write Receipts",
-    descZh: "向模型返回更简短的文件写入确认信息，变更记录和回退不受影响。",
+    name: t("Short receipts for written files"),
+    about: t(
+      "The model gets a shorter confirmation after writing a file. The list of changes and going back stay the same.",
+    ),
     group: "experimental",
     category: "experimental",
   },
   {
     key: "object_object_hint",
-    zh: "脚本对象序列化提示",
-    en: "Object Stringification Hint",
-    descZh: "当 run_code 输出反复出现 [object Object] 时，自动提醒助手使用 JSON.stringify 输出结构化结果。",
+    name: t("Hint about [object Object]"),
+    about: t("When the output of run_code keeps showing [object Object], the assistant is told to use JSON.stringify."),
     group: "experimental",
     category: "experimental",
   },
   {
     key: "edit_by_string",
-    zh: "按唯一原文匹配编辑",
-    en: "Edit by String",
-    descZh: "允许助手直接按唯一匹配的原文片段定位替换（无需行号或版本校验参数）。",
+    name: t("Edit by unique text"),
+    about: t("The assistant may replace a piece of text that occurs exactly once, without line numbers or a version."),
     group: "experimental",
     category: "experimental",
   },
@@ -284,9 +333,9 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
 export const TIER_ORDER: Tier[] = ["low", "med", "high", "xhigh"];
 
 export const ULTRA_ROLES: ReadonlyArray<[UltraRole, string]> = [
-  ["main", "主会话"],
-  ["lead", "组长"],
-  ["one_shot", "一次性成员"],
-  ["resident", "驻留成员"],
-  ["review", "审查"],
+  ["main", t("Main session")],
+  ["lead", t("Lead")],
+  ["one_shot", t("Member for one task")],
+  ["resident", t("Lasting member")],
+  ["review", t("Reviewer")],
 ];

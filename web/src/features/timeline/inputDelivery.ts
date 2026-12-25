@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 import type { DurableEvent } from "../../types.ts";
 import { INPUT_WITHDRAWN_LABEL } from "./withdrawInput.ts";
 
@@ -12,11 +13,14 @@ export type InputDelivery = {
 /** What a queued message waits for. The server takes it after the current batch of tools, not at the end of the run. */
 function waiting(inputId: string, d: DurableEvent["data"]): InputDelivery | undefined {
   // A notice is an input too: while an earlier run goes on, it sits at the end of the timeline.
-  if (d.role === "system_notification") return { label: "已排队 · 当前工具结束后处理" };
-  if (d.requested_delivery === "steer") return { label: "插话 · 打断当前输出后送达，运行中的工具转入后台" };
+  if (d.role === "system_notification") return { label: t("Queued · its turn comes after the tool that runs now") };
+  if (d.requested_delivery === "steer")
+    return {
+      label: t("Interrupt · delivered as soon as the output has stopped, running tools go on in the background"),
+    };
   if (d.requested_delivery !== "queue") return undefined;
   return {
-    label: "已排队 · 当前工具结束后送达",
+    label: t("Queued · delivered after the tool that runs now"),
     ...(d.cancelable_before_dispatch === true ? { cancelInputId: inputId } : {}),
   };
 }
@@ -24,9 +28,9 @@ function waiting(inputId: string, d: DurableEvent["data"]): InputDelivery | unde
 /** What became of a message; nothing to say when it arrived in the usual way. */
 function outcome(e: DurableEvent): InputDelivery | undefined {
   if (e.type === "input.cancelled")
-    return { label: e.data.reason === "user_cancelled_before_delivery" ? INPUT_WITHDRAWN_LABEL : "未投递" };
-  if (e.type === "input.uncertain") return { label: "投递未确认 · 不会自动重发", runId: e.run_id };
-  return e.data.effective_at === "next_step" ? { label: "已注入当前回合", runId: e.run_id } : undefined;
+    return { label: e.data.reason === "user_cancelled_before_delivery" ? INPUT_WITHDRAWN_LABEL : t("Not delivered") };
+  if (e.type === "input.uncertain") return { label: t("Delivery unknown · not sent again by itself"), runId: e.run_id };
+  return e.data.effective_at === "next_step" ? { label: t("Added to the running turn"), runId: e.run_id } : undefined;
 }
 
 /** Brings the states by message id up to date. `messageIds` holds the message of each input. */
@@ -46,7 +50,7 @@ export function stepInputDelivery(
     }
     case "input.dispatching": {
       const id = messageIds.get(inputId);
-      if (id && states.get(id)?.cancelInputId) states.set(id, { label: "正在投递 · 不可撤回" });
+      if (id && states.get(id)?.cancelInputId) states.set(id, { label: t("Being delivered · cannot be withdrawn") });
       break;
     }
     case "input.delivered":

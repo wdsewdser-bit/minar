@@ -134,7 +134,7 @@ test("a message of the last run that ends late stands above the next turn", () =
       session: { ...session, activeRunId: "r27" },
       live: [],
       noProvider: false,
-      waiting: { seconds: 1705, phase: null, activity: "思考中", lastOutputSeconds: 3 },
+      waiting: { seconds: 1705, phase: null, activity: "Thinking", lastOutputSeconds: 3 },
       idleNote: null,
       unsupported: () => false,
       onConfigure() {},
@@ -149,9 +149,9 @@ test("a message of the last run that ends late stands above the next turn", () =
   const u27 = html.indexOf('data-message-id="u27"');
   assert.ok(a26 >= 0 && u27 > a26, "previous answer renders before the next input");
   assert.ok(html.indexOf("live thinking") > u27, "the running turn's thinking renders under its own input");
-  assert.match(html, /回合已运行 28 分 25 秒/);
-  assert.match(html, /class="run-activity">思考中/);
-  assert.match(html, /最后输出 3 秒前/);
+  assert.match(html, /The turn has been running for 28 min 25 s/);
+  assert.match(html, /class="run-activity">Thinking/);
+  assert.match(html, /last output 3 s ago/);
 });
 
 test("a late input of an earlier run moves up too", () => {

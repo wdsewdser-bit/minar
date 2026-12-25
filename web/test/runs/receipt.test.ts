@@ -16,19 +16,22 @@ test("the receipt lookup stays bound to the requested run, version and scope", a
   assert.deepEqual(requests, [["usage.receipt", { session_id: "session", run_id: "run" }]]);
   for (const changed of [{ run_id: "other" }, { session_id: "other" }, { version: 2 }, { scope: "all" }]) {
     response = { ...correct, ...changed };
-    await assert.rejects(readRunReceipt(client, "session", "run"), /所属回合/);
+    await assert.rejects(
+      readRunReceipt(client, "session", "run"),
+      /The usage details have another version or belong to another turn/,
+    );
   }
 });
 
 test("zero and missing measurements differ; route profiles never imply a debit", () => {
   assert.equal(receiptTokens(0), "0");
-  assert.equal(receiptTokens(null), "未知");
-  assert.equal(receiptTokens(undefined), "未知");
-  assert.equal(receiptTokens(Number.NaN), "未知");
-  assert.equal(receiptBillingProfile("claude_subscription"), "Claude 订阅");
-  assert.equal(receiptBillingProfile("chatgpt_subscription"), "ChatGPT 订阅");
+  assert.equal(receiptTokens(null), "Unknown");
+  assert.equal(receiptTokens(undefined), "Unknown");
+  assert.equal(receiptTokens(Number.NaN), "Unknown");
+  assert.equal(receiptBillingProfile("claude_subscription"), "Claude subscription");
+  assert.equal(receiptBillingProfile("chatgpt_subscription"), "ChatGPT subscription");
   assert.equal(receiptBillingProfile("anthropic_api"), "Anthropic API");
-  assert.equal(receiptBillingProfile("unknown"), "计费口径未知");
+  assert.equal(receiptBillingProfile("unknown"), "Billing unknown");
 });
 
 test("only completed valid runtime spans produce a duration", () => {

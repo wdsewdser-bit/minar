@@ -152,9 +152,9 @@ test("live thinking_tokens updates status hint, heartbeat timestamp, and clears 
   });
   const live1 = Object.values(s.sessions.s.liveBlocks);
   assert.deepEqual(liveThinkingProgress(live1), { thinkingTokens: 8400, lastLiveAtMs: 5000 });
-  assert.equal(formatThinkingTokensHint("思考中", 8400), " · 约 8,400 tokens");
-  assert.equal(formatThinkingTokensHint("输出正文", 8400), "");
-  assert.equal(formatThinkingTokensHint("执行工具（运行）", 8400), "");
+  assert.equal(formatThinkingTokensHint("Thinking", 8400), " · about 8,400 tokens");
+  assert.equal(formatThinkingTokensHint("Writing the answer", 8400), "");
+  assert.equal(formatThinkingTokensHint("Running Shell", 8400), "");
 
   // When text starts streaming and thinking_tokens is cleared, hint disappears
   s = reduceState(s, {
@@ -163,7 +163,7 @@ test("live thinking_tokens updates status hint, heartbeat timestamp, and clears 
       session_id: "s",
       message_id: "m1",
       rev: "2",
-      text: "结果",
+      text: "result",
       reasoning: "",
       thinking_tokens: undefined,
       updated_at_ms: 6000,
@@ -177,17 +177,17 @@ test("tools without a run id count for the run that started", () => {
   restartEvents();
   const base = [nextEvent("run.started", { input_ids: [] }, "r1", 100)];
   const tool = nextEvent("tool.state", { call_id: "c1", name: "run_code", state: "running" }, undefined, 200);
-  assert.match(runActivity([...base, tool], "r1").activity, /^执行工具（/);
+  assert.match(runActivity([...base, tool], "r1").activity, /^Running run_code/);
   const sub = nextEvent("tool.state", { call_id: "c2", name: "subagent", state: "running" }, undefined, 210);
-  assert.equal(runActivity([...base, sub], "r1").activity, "等待子代理");
+  assert.equal(runActivity([...base, sub], "r1").activity, "Waiting for subagents");
   const settled = nextEvent("tool.state", { call_id: "c1", name: "run_code", state: "completed" }, undefined, 300);
   const think = nextEvent("message.part", { message_id: "m", kind: "reasoning", text: "嗯" }, "r1", 400);
   const r = runActivity([...base, tool, settled, think], "r1");
-  assert.equal(r.activity, "思考中");
+  assert.equal(r.activity, "Thinking");
   assert.equal(r.lastOutputAtMs, 400);
   assert.equal(runActivity([], "r1").lastOutputAtMs, null);
-  assert.equal(formatElapsed(1705), "28 分 25 秒");
-  assert.equal(idleBackgroundNote(false, 9), "空闲 · 9 个子代理在后台运行");
+  assert.equal(formatElapsed(1705), "28 min 25 s");
+  assert.equal(idleBackgroundNote(false, 9), "Idle · 9 subagents work in the background");
   assert.equal(idleBackgroundNote(true, 9), null);
 });
 
@@ -199,7 +199,7 @@ test("between its tools a run thinks, whatever runs in the background", () => {
     nextEvent("tool.state", { call_id: "c1", name: "subagent", state: "running" }, undefined, 200),
     nextEvent("tool.state", { call_id: "c1", name: "subagent", state: "completed" }, undefined, 300),
   ];
-  assert.equal(runActivity(events, "r-back").activity, "思考中");
+  assert.equal(runActivity(events, "r-back").activity, "Thinking");
 });
 
 test("a model that counts thinking tokens after a text thinks, and does not write", () => {
@@ -208,8 +208,8 @@ test("a model that counts thinking tokens after a text thinks, and does not writ
     nextEvent("run.started", { input_ids: [] }, "r-again", 100),
     nextEvent("message.part", { message_id: "m", kind: "text", text: "先看日志。" }, "r-again", 200),
   ];
-  assert.equal(runActivity(events, "r-again").activity, "输出正文");
-  assert.equal(runActivity(events, "r-again", true).activity, "思考中");
+  assert.equal(runActivity(events, "r-again").activity, "Writing the answer");
+  assert.equal(runActivity(events, "r-again", true).activity, "Thinking");
 });
 
 test("keepalive and usage events do not count as output", () => {
@@ -242,7 +242,7 @@ test("an idle session with subagents in the background says so", () => {
       live: [],
       noProvider: false,
       waiting: null,
-      idleNote: "空闲 · 9 个子代理在后台运行",
+      idleNote: "Idle · 9 subagents work in the background",
       unsupported: () => false,
       onConfigure() {},
       onPin() {},
@@ -252,7 +252,7 @@ test("an idle session with subagents in the background says so", () => {
       onFeedback() {},
     }),
   );
-  assert.match(html, /空闲 · 9 个子代理在后台运行/);
+  assert.match(html, /Idle · 9 subagents work in the background/);
 });
 
 for (const late of [false, true])
@@ -278,5 +278,8 @@ for (const late of [false, true])
         .map((m) => [m.message_id, m.status, m.failureReason]),
       [["a2", "partial", reason]],
     );
-    assert.doesNotMatch(explainError(reason), /连接中断或超时/);
+    assert.doesNotMatch(
+      explainError(reason),
+      /The connection was lost or took too long\. Check the network and the provider, then try again/,
+    );
   });

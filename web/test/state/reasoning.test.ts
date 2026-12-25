@@ -100,7 +100,7 @@ test("a text and its thinking are loaded independently", async () => {
     },
   });
   assert.equal(copied, "full answer text");
-  assert.match(feedback, /已复制完整正文/);
+  assert.match(feedback, /The full text is on the clipboard/);
   msg = state.sessions.s1?.messages.find((m) => m.message_id === "m2");
   assert.equal(msg?.contentDeferred, false);
   assert.equal(msg?.reasoning, "full reasoning");

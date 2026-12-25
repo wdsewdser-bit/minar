@@ -24,7 +24,7 @@ test("every section shows its cards", () => {
     },
     {
       id: "auto-2",
-      name: "夜间回归巡检",
+      name: "Nightly check",
       template: "generic" as const,
       enabled: false,
       schedule: { kind: "cron" as const, expr: "0 3 * * *" },
@@ -69,22 +69,22 @@ test("every section shows its cards", () => {
     },
   };
 
-  assert.equal(displayAutomationName({ name: "Auto Make.fun", template: "auto_makefun" }), "定时自动化任务");
-  assert.equal(displayAutomationName({ name: "夜间回归巡检", template: "generic" }), "夜间回归巡检");
+  assert.equal(displayAutomationName({ name: "Auto Make.fun", template: "auto_makefun" }), "Scheduled automation");
+  assert.equal(displayAutomationName({ name: "Nightly check", template: "generic" }), "Nightly check");
 
   const advancedHtml = htmlOf(() => Settings({ ...baseProps, section: "advanced" }));
-  assert.ok(advancedHtml.includes("上下文与换窗"));
-  assert.ok(advancedHtml.includes("工具面与安全预检"));
-  assert.ok(advancedHtml.includes("二层编译与类型静默预检"));
-  assert.ok(advancedHtml.includes("换窗软提醒阈值"));
-  assert.ok(advancedHtml.includes("历史图片跨窗留存轮数"));
+  assert.ok(advancedHtml.includes("Context and new windows"));
+  assert.ok(advancedHtml.includes("Tools and checks"));
+  assert.ok(advancedHtml.includes("Silent check of types and build"));
+  assert.ok(advancedHtml.includes("Reminder before a new window"));
+  assert.ok(advancedHtml.includes("Turns whose images are kept"));
   assert.ok(!/make\.?fun|autofun/i.test(advancedHtml), "advanced Settings must never render make.fun/autofun");
   const featuresHtml = htmlOf(() => Settings({ ...baseProps, section: "features" }));
   for (const flag of FEATURE_FLAGS_META)
-    assert.ok((featuresHtml + advancedHtml).includes(flag.descZh.replaceAll("<", "&lt;")), `${flag.key} is explained`);
+    assert.ok((featuresHtml + advancedHtml).includes(flag.about.replaceAll("<", "&lt;")), `${flag.key} is explained`);
 
   const decisionHtml = htmlOf(() => Settings({ ...baseProps, section: "decision" }));
-  assert.ok(decisionHtml.includes("定时自动化任务"));
-  assert.ok(decisionHtml.includes("夜间回归巡检"));
+  assert.ok(decisionHtml.includes("Scheduled tasks"));
+  assert.ok(decisionHtml.includes("Nightly check"));
   assert.ok(!/make\.?fun|autofun/i.test(decisionHtml), "decision Settings must never render make.fun/autofun");
 });

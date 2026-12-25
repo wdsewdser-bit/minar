@@ -1,5 +1,6 @@
 import { createSignal, type JSX, onCleanup, Show } from "solid-js";
 import { Portal } from "solid-js/web";
+import { t } from "../i18n/translate.ts";
 import { registerPopoverOwner } from "../lib/modalStack.ts";
 import {
   computePopoverStyle,
@@ -145,7 +146,7 @@ export function Popover(props: {
         ref={trigger}
         type="button"
         class={props.triggerClass ?? "btn-ghost"}
-        aria-label={props.value ? `${props.ariaLabel}：${props.value}` : props.ariaLabel}
+        aria-label={props.value ? t("{name}: {value}", { name: props.ariaLabel, value: props.value }) : props.ariaLabel}
         aria-haspopup={props.role ?? "dialog"}
         aria-expanded={open()}
         title={props.title}

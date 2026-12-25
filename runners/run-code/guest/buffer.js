@@ -163,11 +163,12 @@ function findBytes(buffer, value, byteOffset, encoding, forwards) {
   wanted ??= value;
 
   if (wanted.length === 0) return _Math_min(_Math_max(offset, 0), buffer.length);
-  // A text of 16-bit units begins only at an even place.
+  // A text of 16-bit units begins only at an even place: from an odd start on that is the next one.
   const step = typeof value !== "number" && /^(ucs-?2|utf-?16le)$/i.test(unit) ? 2 : 1;
   const last = buffer.length - wanted.length;
   const start = forwards ? _Math_max(offset, 0) : _Math_min(offset, last);
-  for (let at = start - (start % step); at >= 0 && at <= last; at += forwards ? step : -step) {
+  const odd = start % step;
+  for (let at = forwards ? start + odd : start - odd; at >= 0 && at <= last; at += forwards ? step : -step) {
     let same = 0;
     while (same < wanted.length && buffer[at + same] === wanted[same]) same++;
     if (same === wanted.length) return at;

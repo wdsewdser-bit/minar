@@ -2,7 +2,8 @@ import { createMemo, createSelector, createSignal, For, Show } from "solid-js";
 import { Icon } from "../../components/Icon.tsx";
 import { KeyedFor } from "../../components/KeyedFor.tsx";
 import { listHighlight } from "../../components/listHighlight.ts";
-import { zhReason } from "../../lib/text.ts";
+import { t } from "../../i18n/translate.ts";
+import { providerReason } from "../../lib/text.ts";
 import type { ProviderStatus } from "../../rpc/wire.ts";
 import type { ModelPoolItem, TierBindingTarget } from "../../types.ts";
 import { displayTarget, modelLabel, normalizeTarget, unavailableProviderLabel } from "../providers/providerStatus.ts";
@@ -87,17 +88,17 @@ export function EnabledModels(props: EnabledModelsProps) {
   return (
     <div class="mt-sec">
       <div class="mt-h">
-        <span>模型</span>
+        <span>{t("Models")}</span>
         <button type="button" class="btn-link" onClick={props.onManageModels}>
-          管理模型
+          {t("Manage models")}
         </button>
       </div>
       <Show when={total() > 8}>
         <input
           class="mt-search"
           type="search"
-          aria-label="搜索模型"
-          placeholder="搜索模型"
+          aria-label={t("Search models")}
+          placeholder={t("Search models")}
           value={query()}
           onInput={(e) => setQuery(e.currentTarget.value)}
           onKeyDown={onListKeyDown}
@@ -106,7 +107,7 @@ export function EnabledModels(props: EnabledModelsProps) {
       <div
         class="mt-models"
         role="listbox"
-        aria-label="已启用模型"
+        aria-label={t("Enabled models")}
         onMouseLeave={() => highlight.leave()}
         onKeyDown={onListKeyDown}
       >
@@ -115,9 +116,9 @@ export function EnabledModels(props: EnabledModelsProps) {
           by={(g) => g.p.provider_id}
           fallback={
             <p class="empty-hint">
-              没有可用模型。
+              {t("No models are available. ")}
               <button type="button" class="btn-link" onClick={props.onConfigure}>
-                去配置供应商
+                {t("Set up a provider")}
               </button>
             </p>
           }
@@ -163,15 +164,17 @@ function ProviderHead(props: { provider: ProviderStatus; onRecheck: (id: string)
     <div class="select-group">
       <span>{props.provider.provider_id}</span>
       <Show when={!props.provider.available}>
-        <span class="warn-text" title={zhReason(props.provider.reason)}>
+        <span class="warn-text" title={providerReason(props.provider.reason)}>
           {unavailableProviderLabel(props.provider)}
         </span>
       </Show>
       <button
         type="button"
         class="icon-btn mt-recheck"
-        aria-label={`重新检测 ${props.provider.provider_id}`}
-        title={`重新检测（当前：${zhReason(props.provider.reason, props.provider.available)}）`}
+        aria-label={t("Check {provider} again", { provider: props.provider.provider_id })}
+        title={t("Check again (now: {state})", {
+          state: providerReason(props.provider.reason, props.provider.available),
+        })}
         onClick={() => void props.onRecheck(props.provider.provider_id)}
       >
         <Icon name="refresh" size={12} />
@@ -209,13 +212,13 @@ function ModelRow(props: {
         {shortModelLabel(props.model, props.pool, props.provider.provider_id, props.provider)}
       </span>
       <Show when={props.on && props.invalid}>
-        <small class="warn-text">已失效</small>
+        <small class="warn-text">{t("no longer available")}</small>
       </Show>
       <Show when={props.provider.models_supplemental?.includes(props.model)}>
-        <small class="menu-hint">列表未收录</small>
+        <small class="menu-hint">{t("not in the list")}</small>
       </Show>
       <Show when={props.provider.custom_models?.includes(props.model)}>
-        <small class="menu-hint">自定义</small>
+        <small class="menu-hint">{t("custom")}</small>
       </Show>
       <Show when={props.on}>
         <Icon name="check" size={14} class="select-check" />

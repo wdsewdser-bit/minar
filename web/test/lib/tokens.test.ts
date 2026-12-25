@@ -42,5 +42,5 @@ test("a limit field takes digits or a k suffix; an empty one clears the limit", 
     [parseOutputLimitInput, "255", "2000001"],
   ] as const)
     for (const bad of [below, above])
-      assert.match((parse(bad) as { error: string }).error, /^范围需在 \d+ ~ \d+ token 之间$/);
+      assert.match((parse(bad) as { error: string }).error, /^It must be between \d+ and \d+ tokens$/);
 });

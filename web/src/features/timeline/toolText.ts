@@ -1,3 +1,4 @@
+import { count, t } from "../../i18n/translate.ts";
 import { formatDuration } from "../../lib/format/time.ts";
 import { stateLabel } from "../../lib/labels.ts";
 import { isToolRunning, type ToolData } from "./toolCalls.ts";
@@ -5,7 +6,7 @@ import { isToolRunning, type ToolData } from "./toolCalls.ts";
 /** A tool that did not report a state yet is at work. */
 export const toolStateLabel = (state: unknown) => {
   const name = String(state ?? "running");
-  return name === "running" ? "进行中" : stateLabel(name);
+  return name === "running" ? t("In progress") : stateLabel(name);
 };
 
 // Only the host receipt is authoritative. Scripts may return arbitrary look-alike JSON.
@@ -15,33 +16,38 @@ export function runCodeHint(tool: ToolData): string {
   if (!receipt) return "";
   const parts: string[] = [];
   for (const step of Array.isArray(receipt.steps) ? receipt.steps : []) {
-    const name = step?.tool === "bash" ? "命令" : step?.tool === "verify_targets" ? "定向验证" : "";
+    const name = step?.tool === "bash" ? t("Command") : step?.tool === "verify_targets" ? t("Check") : "";
     if (!name) continue;
     switch (step.status) {
       case "failed":
-        parts.push(name + "曾失败" + (Number.isInteger(step.exit_code) ? `（退出码 ${step.exit_code}）` : ""));
+        parts.push(
+          t("{name} failed{code}", {
+            name,
+            code: Number.isInteger(step.exit_code) ? t(" (exit code {code})", { code: step.exit_code }) : "",
+          }),
+        );
         break;
       case "timed_out":
-        parts.push(name + "曾超时");
+        parts.push(t("{name} timed out", { name }));
         break;
       case "cancelled":
-        parts.push(name + "曾取消");
+        parts.push(t("{name} was cancelled", { name }));
         break;
       case "host_error":
-        parts.push(name + "调用出错");
+        parts.push(t("{name} could not be run", { name }));
         break;
       case "no_match":
-        parts.push(name + "未命中");
+        parts.push(t("{name} matched nothing", { name }));
         break;
       case "incomplete":
-        parts.push(name + "不完整");
+        parts.push(t("{name} is incomplete", { name }));
         break;
       default:
         continue;
     }
     break;
   }
-  if (receipt.preflight === "failed") parts.push("预检失败");
+  if (receipt.preflight === "failed") parts.push(t("Preflight failed"));
   const writes = receipt.applied_writes;
   if (
     (tool.state === "failed" || parts.length > 0) &&
@@ -49,7 +55,7 @@ export function runCodeHint(tool: ToolData): string {
     Number.isSafeInteger(writes) &&
     writes > 0
   ) {
-    parts.push(`已写入 ${writes} 次`);
+    parts.push(count(writes, "{n} write done", "{n} writes done"));
   }
   return parts.join(" · ");
 }
@@ -60,7 +66,9 @@ export function subagentSummary(tool: Record<string, unknown>): string {
   if (typeof tool.model === "string" && tool.model.length > 0) parts.push(tool.model);
   if (tool.automatic === true)
     parts.push(
-      tool.trigger === "prefetch" || String(tool.trigger_reason ?? "").includes("预取") ? "预取调查" : "防滑坡",
+      tool.trigger === "prefetch" || String(tool.trigger_reason ?? "").includes("预取")
+        ? t("Prefetch search")
+        : t("Help for the low tier"),
     );
   return parts.join(" · ");
 }
@@ -71,7 +79,7 @@ export function usageLabel(usage: unknown): string | null {
   const input = typeof u.input_tokens === "number" ? u.input_tokens : null;
   const output = typeof u.output_tokens === "number" ? u.output_tokens : null;
   if (input === null && output === null) return null;
-  return `用量：输入 ${input ?? 0} · 输出 ${output ?? 0} tokens`;
+  return t("Usage: input {input} · output {output} tokens", { input: input ?? 0, output: output ?? 0 });
 }
 
 /** How long a call has been at work, or took. Empty while nothing says so. */
@@ -80,7 +88,7 @@ export function toolTime(tool: ToolData, now: number): string {
   const began = running && typeof tool.started_at_ms === "number" ? tool.started_at_ms : undefined;
   if (began === undefined && typeof tool.duration_ms !== "number") return "";
   const ms = Math.max(Number(tool.duration_ms ?? 0), began === undefined ? 0 : now - began);
-  return running && ms >= 60_000 ? `已 ${Math.floor(ms / 60_000)} 分钟` : formatDuration(ms);
+  return running && ms >= 60_000 ? t("{n} min so far", { n: Math.floor(ms / 60_000) }) : formatDuration(ms);
 }
 
 /** The first line that is not blank, short enough for a row. */

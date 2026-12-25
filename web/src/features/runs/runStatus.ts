@@ -1,7 +1,11 @@
+import { count, t } from "../../i18n/translate.ts";
 import { compareSeq } from "../../lib/seq.ts";
 import { toolDisplayName } from "../../lib/toolNames.ts";
 import { createFoldCache, type FoldCache, foldEvents } from "../../state/foldEvents.ts";
 import type { DurableEvent } from "../../types.ts";
+
+/** What a turn does that reasons, or that has not said yet what it does. */
+export const THINKING = t("Thinking");
 
 /** A message sent from this page. */
 export interface SentMark {
@@ -92,7 +96,7 @@ export function runActivity(
   runId: string | null | undefined,
   thinking = false,
 ): RunActivity {
-  if (!runId) return { activity: "等待模型响应", lastOutputAtMs: null };
+  if (!runId) return { activity: t("Waiting for the model"), lastOutputAtMs: null };
   let cache = runActivityCaches.get(runId);
   if (!cache) {
     if (runActivityCaches.size >= 8) {
@@ -106,19 +110,19 @@ export function runActivity(
     if (e.type === "run.started" && e.run_id === runId) Object.assign(state, beforeStart(), { started: true });
     else if (state.started) applyRunActivityEvent(state, e);
   });
-  if (!st.started) return { activity: "等待模型响应", lastOutputAtMs: null };
+  if (!st.started) return { activity: t("Waiting for the model"), lastOutputAtMs: null };
   const foreground: { data: Record<string, unknown>; seq: string }[] = [];
-  for (const t of st.tools.values()) {
-    if (t.data.state === "running" && t.data.background !== true) foreground.push(t);
+  for (const tool of st.tools.values()) {
+    if (tool.data.state === "running" && tool.data.background !== true) foreground.push(tool);
   }
   const wrote =
     st.lastPart && st.lastPart.data?.kind !== "reasoning" && compareSeq(st.lastPart.seq, st.lastToolSeq) > 0;
-  let activity = "思考中";
-  if (foreground.some((t) => t.data.name === "subagent")) activity = "等待子代理";
+  let activity = THINKING;
+  if (foreground.some((tool) => tool.data.name === "subagent")) activity = t("Waiting for subagents");
   else if (foreground.length > 0) {
     const name = String(foreground.at(-1)!.data.name ?? "");
-    activity = `执行工具（${name ? toolDisplayName(name) : "工具"}）`;
-  } else if (wrote && !thinking) activity = "输出正文";
+    activity = t("Running {tool}", { tool: name ? toolDisplayName(name) : t("a tool") });
+  } else if (wrote && !thinking) activity = t("Writing the answer");
   return { activity, lastOutputAtMs: st.lastAt };
 }
 
@@ -149,11 +153,17 @@ export function formatThinkingTokensHint(
   activity: string | undefined,
   thinkingTokens: number | null | undefined,
 ): string {
-  if (activity !== "思考中" || typeof thinkingTokens !== "number" || thinkingTokens <= 0) return "";
-  return ` · 约 ${thinkingTokens.toLocaleString("en-US")} tokens`;
+  if (activity !== THINKING || typeof thinkingTokens !== "number" || thinkingTokens <= 0) return "";
+  return t(" · about {tokens} tokens", { tokens: thinkingTokens.toLocaleString("en-US") });
 }
 
 /** Idle main session with background children. */
 export function idleBackgroundNote(running: boolean, runningSubagents: number): string | null {
-  return !running && runningSubagents > 0 ? `空闲 · ${runningSubagents} 个子代理在后台运行` : null;
+  return !running && runningSubagents > 0
+    ? count(
+        runningSubagents,
+        "Idle · {n} subagent works in the background",
+        "Idle · {n} subagents work in the background",
+      )
+    : null;
 }

@@ -1,4 +1,5 @@
 import { createSignal } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { errorText } from "../../lib/errors.ts";
 import { createPoll } from "../../lib/poll.ts";
 import { fetchAuthSession, logoutSession, pairConsume } from "../../rpc/auth.ts";
@@ -30,7 +31,7 @@ export function createAuth(opts: {
     let session = await fetchAuthSession();
     if (!session && !isLanEntry(window.location.hostname)) {
       const response = await fetch("/auth/local/browser", { method: "POST", credentials: "same-origin" });
-      if (!response.ok) throw new Error("本机登录失败");
+      if (!response.ok) throw new Error(t("The login on this computer failed"));
       session = await fetchAuthSession();
     }
     // A pairing or a logout in the meantime decides.
@@ -50,12 +51,12 @@ export function createAuth(opts: {
     if (pairBusy()) return false;
     const version = authGeneration.begin();
     setPairBusy(true);
-    opts.setActionFeedback("正在配对并连接…");
+    opts.setActionFeedback(t("Pairing and connecting…"));
     setPairError("");
     const normalized = normalizePairCode(raw);
     const codeOrKey = normalized ?? raw.trim();
     if (!codeOrKey) {
-      setPairError("请输入配对码");
+      setPairError(t("Enter the pairing code"));
       setPairBusy(false);
       return false;
     }
@@ -74,12 +75,15 @@ export function createAuth(opts: {
       authGeneration.begin();
       setAuthSession(session);
       await opts.connectAndBootstrap();
-      if (!opts.client.isConnected) throw new Error("已配对，但连接未就绪，请检查连接提示后重试");
-      opts.setActionFeedback("配对成功，已连接");
+      if (!opts.client.isConnected)
+        throw new Error(
+          t("Paired, but there is no connection yet. Look at the notice about the connection, then try again"),
+        );
+      opts.setActionFeedback(t("Paired and connected"));
       return true;
     } catch (err) {
       setPairError(errorText(err));
-      opts.setActionFeedback("配对失败，请查看原因后重试");
+      opts.setActionFeedback(t("Pairing failed. Look at the reason, then try again"));
       return false;
     } finally {
       setPairBusy(false);

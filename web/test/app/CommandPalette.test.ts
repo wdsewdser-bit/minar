@@ -9,8 +9,8 @@ const { CommandPalette } = await load("/src/app/CommandPalette.tsx");
 test("the arrow keys keep the chosen command in view", () => {
   const items = Array.from({ length: 30 }, (_, i) => ({
     id: `c${i}`,
-    label: `命令 ${i}`,
-    category: "命令",
+    label: `Command ${i}`,
+    category: "Command",
     onSelect: () => {},
   }));
   const { root, dispose } = mountWith(nodes, CommandPalette, { items, onClose: () => {} });

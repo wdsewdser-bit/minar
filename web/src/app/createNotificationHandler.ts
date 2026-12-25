@@ -1,8 +1,10 @@
 import type { Setter } from "solid-js";
 import type { createComposerSubmit } from "../features/composer/createComposerSubmit.ts";
+import { STOP_HINTS } from "../features/runs/createRunStop.ts";
 import { restartChildPollOnDispatch } from "../features/subagents/childView.ts";
 import type { createSubagentSync } from "../features/subagents/createSubagentSync.ts";
 import { boardChanged } from "../features/subagents/subagentPoll.ts";
+import { t } from "../i18n/translate.ts";
 import { notifyPref } from "../lib/prefs.ts";
 import type { HarnessRpcClient, RpcNotification } from "../rpc/client.ts";
 import type { SafeRpc } from "../rpc/safeRpc.ts";
@@ -77,11 +79,7 @@ export function createNotificationHandler(deps: {
       if (event.type === "run.started") setActionFeedback("");
       if (event.type === "run.finished")
         setActionFeedback((prev) =>
-          /正在停止|正在收尾|等待同步|finalizing/.test(prev)
-            ? event.data.status === "cancelled"
-              ? "已停止"
-              : "回合已结束"
-            : prev,
+          STOP_HINTS.has(prev) ? (event.data.status === "cancelled" ? t("Stopped") : t("The turn has ended")) : prev,
         );
     }
     dispatch({ type: "event.received", event, keepHome: composer.keepHome() });

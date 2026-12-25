@@ -1,10 +1,11 @@
+import { t } from "../../i18n/translate.ts";
 import { formatCountdown } from "../../lib/format/time.ts";
 import type { CacheHealthStatus, CacheKeepaliveStatus } from "../../types.ts";
 
 /** The time until the prompt cache expires. */
 export function cacheCountdown(ms: number | null): string {
-  if (ms === null) return "暂不可用：尚无缓存活动";
-  return ms <= 0 ? "缓存已过期" : formatCountdown(ms);
+  if (ms === null) return t("Not available: the cache has not been used yet");
+  return ms <= 0 ? t("Cache expired") : formatCountdown(ms);
 }
 
 export interface PromptCacheState {
@@ -107,17 +108,29 @@ export function resolvePromptCacheState(input: ResolvePromptCacheInput): PromptC
       ? {
           status: "active_turn",
           remainingMs,
-          detailLabel: `${cacheCountdown(remainingMs)} · 回合维持中`,
+          detailLabel: t("{time} · kept warm by the turn", { time: cacheCountdown(remainingMs) }),
           shortLabel: cacheCountdown(remainingMs),
           tone: "ok",
         }
-      : { status: "active_turn", remainingMs: null, detailLabel: "回合维持中", shortLabel: "维持中", tone: "ok" };
+      : {
+          status: "active_turn",
+          remainingMs: null,
+          detailLabel: t("Kept warm by the turn"),
+          shortLabel: t("in use"),
+          tone: "ok",
+        };
   if (remainingMs) {
     const label = cacheCountdown(remainingMs);
     return { status: "warm", remainingMs, detailLabel: label, shortLabel: label, tone: "ok" };
   }
   if (known && (remainingMs === 0 || says("expired")))
-    return { status: "expired", remainingMs: 0, detailLabel: cacheCountdown(0), shortLabel: "已过期", tone: "warn" };
-  const detailLabel = noTtl ? "暂不可用：缓存 TTL 未启用" : cacheCountdown(null);
+    return {
+      status: "expired",
+      remainingMs: 0,
+      detailLabel: cacheCountdown(0),
+      shortLabel: t("expired"),
+      tone: "warn",
+    };
+  const detailLabel = noTtl ? t("Not available: the cache has no TTL") : cacheCountdown(null);
   return { status: "unknown", remainingMs: null, detailLabel, shortLabel: "—", tone: "muted" };
 }

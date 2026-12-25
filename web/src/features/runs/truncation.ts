@@ -1,6 +1,7 @@
+import { t } from "../../i18n/translate.ts";
 import type { DurableEvent } from "../../types.ts";
 
-export const CONTINUE_TEXT = "继续";
+export const CONTINUE_TEXT = t("Continue");
 
 export interface TruncationInfo {
   runId: string;
@@ -25,5 +26,7 @@ export function turnTruncation(events: readonly DurableEvent[]): TruncationInfo 
 }
 
 export function truncationLabel(reason: string): string {
-  return /max_tokens|max_output_tokens|length/.test(reason) ? "回答到达输出上限被截断" : "回答被截断";
+  return /max_tokens|max_output_tokens|length/.test(reason)
+    ? t("The answer was cut at the output limit")
+    : t("The answer was cut");
 }

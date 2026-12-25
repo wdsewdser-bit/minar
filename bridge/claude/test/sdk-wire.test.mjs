@@ -72,10 +72,11 @@ function modelReply(res, model, turn) {
 
 /**
  * Starts the server. `offer` is what a call for team updates gets until the bridge reports one as sent, `onTool` runs
- * while the tool does, `onWindow` answers the calls about a new window. Returns what the server has seen.
+ * while the tool does, `onWindow` answers the calls about a new window. With `refusesTitles` the model calls no tool.
+ * Returns what the server has seen.
  */
-async function playServer(t, { offerCall = "offer", offer, onTool, onWindow }) {
-  const seen = { requests: [], teamCalls: [], toolCalls: 0, failures: [] };
+async function playServer(t, { offerCall = "offer", offer, onTool, onWindow, refusesTitles = false }) {
+  const seen = { requests: [], refused: 0, teamCalls: [], toolCalls: 0, failures: [] };
   const reply = (res, value, status = 200) =>
     res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(value));
   const checkAdapter = ({ headers }) => {
@@ -109,9 +110,14 @@ async function playServer(t, { offerCall = "offer", offer, onTool, onWindow }) {
     "POST /v1/messages"(req, res, body) {
       assert.equal(req.headers["x-api-key"], API_KEY);
       assert.equal(body.stream, true);
+      if (refusesTitles && req.headers["anthropic-beta"].includes("thinking-display-titles")) {
+        seen.refused += 1;
+        const error = { type: "invalid_request_error", message: "Unexpected value(s) for the `anthropic-beta` header" };
+        return reply(res, { type: "error", error }, 400);
+      }
       seen.requests.push(body);
       assert.ok(seen.requests.length <= 2, "unexpected third model request");
-      modelReply(res, body.model, seen.requests.length);
+      modelReply(res, body.model, refusesTitles ? 2 : seen.requests.length);
     },
     "POST /v1/messages/count_tokens"(_req, res) {
       reply(res, { input_tokens: 80 });
@@ -266,6 +272,35 @@ test("a fact of the team is in the next request once, after the tool result", op
   const server = await playServer(t, { offer: { through: 1, text: FACT } });
   const bridge = await openBridge(t, server);
   checkFactFollowsToolResult(await finish(server, bridge, await bridge.startTurn()));
+});
+
+test("a provider that refuses titles of the thinking gets the request once more without them", options, async (t) => {
+  const server = await playServer(t, { refusesTitles: true });
+  const bridge = await openBridge(t, server);
+  const ask = async () => {
+    const turn = await bridge.startTurn({ model: "claude-opus-5-6", team_updates_endpoint: undefined });
+    assert.equal((await turn.completion).is_error, false);
+    assert.deepEqual(server.failures, []);
+  };
+  await ask();
+  assert.ok(server.refused > 0);
+  assert.equal(bridge.queries(), 2);
+  // The host would take the refusal for the end of the turn.
+  const answers = bridge.output.messages
+    .filter(({ data }) => data?.type === "assistant")
+    .map(({ data }) => data.message);
+  assert.deepEqual(
+    answers.map(({ content }) => content[0].text),
+    ["complete"],
+  );
+
+  const { refused } = server;
+  await ask();
+  assert.equal(server.refused, refused, "the next turn must not ask for titles again");
+  assert.deepEqual(
+    server.requests.map(({ thinking }) => thinking.display),
+    ["summarized", "summarized"],
+  );
 });
 
 /** The bridge moves to a new window after the tool call, with nine facts pending: one more than a page of them holds. */

@@ -2,6 +2,7 @@ import { onMount, Show } from "solid-js";
 import { DraftPending } from "../../../components/LoadError.tsx";
 import { SettingsRow } from "../../../components/SettingsCard.tsx";
 import { Toggle } from "../../../components/Toggle.tsx";
+import { t } from "../../../i18n/translate.ts";
 import type { createQuotaDraft } from "../drafts/createQuotaDraft.ts";
 
 export function QuotaAutomationCard(props: { state: ReturnType<typeof createQuotaDraft>; saving: boolean }) {
@@ -12,40 +13,47 @@ export function QuotaAutomationCard(props: { state: ReturnType<typeof createQuot
 
   return (
     <section>
-      <h3 class="group-h">额度收尾与自动唤醒</h3>
+      <h3 class="group-h">{t("Quota: wrap up and wake up")}</h3>
       <Show when={config()} fallback={<DraftPending state={s} />}>
         {(draft) => (
           <div class="settings-group">
             <SettingsRow
-              title="开启额度自动化"
-              desc="5 小时额度达到阈值时安排收尾，周额度达到阈值时请求交接；收尾或额度被拒后，在重置 90 秒后恢复。供应商故障暂停时不唤醒。"
+              title={t("Use the quota automation")}
+              desc={t(
+                "At the limit of the 5-hour quota the work is wrapped up, at the limit of the weekly quota a handover is asked for. After wrapping up or a refusal, work goes on 90 seconds after the reset. After a failure of the provider nothing wakes up.",
+              )}
             >
               <Toggle
-                label="开启额度自动化"
+                label={t("Use the quota automation")}
                 checked={draft().enabled}
                 disabled={disabled()}
                 onChange={(enabled) => s.edit({ enabled })}
               />
             </SettingsRow>
-            <SettingsRow title="额度使用阈值（%）" desc="默认 90%，同时适用于 5 小时和周额度。">
+            <SettingsRow
+              title={t("Limit for the used quota (%)")}
+              desc={t("90% by default, for the 5-hour and the weekly quota alike.")}
+            >
               <input
                 type="number"
                 min="1"
                 max="100"
                 step="1"
                 class="num"
-                aria-label="额度使用阈值（%）"
+                aria-label={t("Limit for the used quota (%)")}
                 value={draft().threshold}
                 disabled={disabled()}
                 onInput={(e) => s.edit({ threshold: e.currentTarget.value })}
               />
             </SettingsRow>
             <SettingsRow
-              title="订阅额度用尽时使用积分"
-              desc="所有账号订阅额度都用完时，改用有积分的账号继续（会消耗积分）；订阅额度恢复后自动切回。默认关闭。"
+              title={t("Use credits when the quota of the subscription is used up")}
+              desc={t(
+                "When the quota of all accounts is used up, work goes on with an account that has credits, and uses them. Once there is quota again, it switches back. Off by default.",
+              )}
             >
               <Toggle
-                label="订阅额度用尽时使用积分"
+                label={t("Use credits when the quota of the subscription is used up")}
                 checked={draft().creditsFallback}
                 disabled={disabled()}
                 onChange={(creditsFallback) => s.edit({ creditsFallback })}

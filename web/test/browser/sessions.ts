@@ -45,17 +45,20 @@ test("what a person does with sessions", { timeout: SCENARIO_MS }, async (t) => 
     await t.test("a new session takes its title from the form and the text from the start page", async () => {
       await tab.resize(1440, 900);
       await start(SERVER);
-      const message = "document.querySelector('[aria-label=消息输入框]')";
+      const message = "document.querySelector('[aria-label=\"Message box\"]')";
       await write(message, "Look around");
       await press("document.querySelector('.new-session')", "the button for a new session");
       await write(`${dialog}?.querySelector("input[type=text]")`, "Plan");
       await evaluate(`
         create = backend.replies["session.create"];
         backend.replies["session.create"] = () => { throw new Error("WORKSPACE_PATH_INVALID"); }; undefined`);
-      await answer("确认创建");
-      await seen(`${dialog}?.querySelector("[role=alert]")?.innerText.includes("工作目录不存在")`, "what went wrong");
+      await answer("Create");
+      await seen(
+        `${dialog}?.querySelector("[role=alert]")?.innerText.includes("The working directory does not exist")`,
+        "what went wrong",
+      );
       await evaluate('backend.replies["session.create"] = create; undefined');
-      await answer("确认创建");
+      await answer("Create");
       await seen(`${open} === "new" && !${dialog}`, "the new session");
       const [refused, created] = await asked("session.create");
       assert.deepEqual(created, refused, "the form was kept");
@@ -68,11 +71,11 @@ test("what a person does with sessions", { timeout: SCENARIO_MS }, async (t) => 
     await t.test("a session gets another title", async () => {
       await start(`${SERVER} backend.addSession("one", "First title")`);
       await menu("one");
-      await choose("重命名");
+      await choose("Rename");
       const field = `${dialog}?.querySelector("input[type=text]")`;
       await seen(`${field}?.value === "First title"`, "the title of now");
       await write(field, " ");
-      assert.equal(await evaluate(`${named(dialog, "button", "保存")}.disabled`), true, "a title needs a letter");
+      assert.equal(await evaluate(`${named(dialog, "button", "Save")}.disabled`), true, "a title needs a letter");
       await write(field, "Second title");
       await keyboard.press("Enter");
       await seen(`!${dialog}`, "the closed dialog");
@@ -85,14 +88,14 @@ test("what a person does with sessions", { timeout: SCENARIO_MS }, async (t) => 
       await start(`${SERVER} backend.addSession("one", "Older"); backend.addSession("two", "Newer")`);
       await seen(`${open} === "two"`, "the newer session");
       await menu("two");
-      await choose("归档");
+      await choose("Archive");
       await seen(`${open} === "one"`, "the next session");
-      await says("会话已归档");
+      await says("Archived. The filter “Archived” shows it");
       assert.deepEqual(await evaluate(listed), ["one"]);
       await press("document.querySelector('.archived-toggle')", "the archive");
       await seen(`${listed}.join() === "two"`, "the archived session");
       await menu("two");
-      await choose("取消归档");
+      await choose("Take out of the archive");
       await seen(`${open} === "two" && ${listed}.length === 2`, "both sessions, the one from the archive open");
       assert.deepEqual(
         (await asked("session.update")).map((request: { patch: object }) => request.patch),
@@ -103,29 +106,29 @@ test("what a person does with sessions", { timeout: SCENARIO_MS }, async (t) => 
     await t.test("a session is deleted only after a yes", async () => {
       await start(`${SERVER} backend.addSession("one", "Other"); backend.addSession("two", "Not needed")`);
       await menu("two");
-      await choose("删除…");
+      await choose("Delete…");
       await seen(`${dialog}?.innerText.includes("Not needed")`, "the question names the session");
-      await answer("取消");
+      await answer("Cancel");
       await seen(`!${dialog}`, "the closed question");
       assert.deepEqual(await asked("session.delete"), []);
       await menu("two");
-      await choose("删除…");
-      await answer("永久删除");
+      await choose("Delete…");
+      await answer("Delete permanently");
       await seen(`${open} === "one" && ${listed}.join() === "one"`, "the session that is left");
       assert.deepEqual(await asked("session.delete"), [{ session_id: "two", expected_seq: "1" }]);
-      await says("会话已永久删除");
+      await says("The session was deleted");
     });
 
     await t.test("a branch opens under a title of its own", async () => {
       await start(`${SERVER} backend.addSession("one", "Session")`);
       await press(named("document", ".top-pill", "Fork"), "the button for a branch");
       await seen(`${open} === "branch"`, "the branch");
-      const title = "⑂ 分支：Session (当前节点)";
+      const title = "⑂ Fork: Session (this point)";
       assert.deepEqual(await asked("session.fork"), [{ session_id: "one", title }]);
       await press(named("document", ".top-pill", "Fork"), "the button for a branch of the branch");
       await seen("backend.calls.filter((call) => call.method === 'session.fork').length === 2", "the second request");
       const [, second] = await asked("session.fork");
-      assert.equal(second.title, "⑂ 分支：Session (当前节点) (当前节点)", "the mark in front is there once");
+      assert.equal(second.title, "⑂ Fork: Session (this point) (this point)", "the mark in front is there once");
     });
 
     await t.test("a running session stays, and a device without the right cannot delete", async () => {
@@ -142,8 +145,8 @@ test("what a person does with sessions", { timeout: SCENARIO_MS }, async (t) => 
           "[...document.querySelectorAll('[role=menuitem]')].map((item) => [item.querySelector('span').innerText, item.disabled])",
         ),
         [
-          ["重命名", false],
-          ["归档", true],
+          ["Rename", false],
+          ["Archive", true],
         ],
       );
     });

@@ -1,3 +1,4 @@
+import { t } from "../i18n/translate.ts";
 import type { AuthSessionInfo } from "../types.ts";
 
 export type AuthProbeResult = "valid" | "invalid" | "unknown";
@@ -60,15 +61,19 @@ export async function pairConsume(
     const body = await res.json().catch(() => null);
     if (body?.error?.message === "MASTER_KEY_LOOPBACK_ONLY") {
       throw new Error(
-        "主密钥只能在电脑本机使用，手机请扫电脑上的配对二维码 / Master key is local-only; scan the PC pairing QR on your phone",
+        t("The master key works only on the computer itself. On the phone, scan the QR code that the computer shows"),
       );
     }
     throw new Error(
       local
-        ? "本机登录链接已过期或已使用，请重启服务或用主密钥登录 / Local link expired or used; restart or use the master key"
+        ? t("This sign-in link has expired or was used already. Restart the service, or sign in with the master key")
         : res.status === 401
-          ? "配对码无效、已使用或已过期，请在已登录电脑重新生成配对码后重试 / Pair code invalid, used or expired; generate a fresh code on the paired desktop"
-          : `配对失败，请检查网络或服务地址后重试 / Pair failed; check connectivity and server address (${res.status})`,
+          ? t(
+              "This pairing code is wrong, was used already or has expired. Create a new one on a computer that is signed in",
+            )
+          : t("Pairing failed (HTTP {status}). Check the network and the address of the server", {
+              status: res.status,
+            }),
     );
   }
   return await res.json();

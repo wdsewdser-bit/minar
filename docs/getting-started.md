@@ -111,33 +111,33 @@ Minar keeps its data in `~/.harness`: configuration, database, keys and logs. Se
 
 ## Connect a model
 
-Open the settings (`设置`) and choose `供应商与账户` (providers and accounts).
+Open `Settings` and choose `Providers and accounts`.
 
-- **API key.** Choose `添加原生 API 供应商` (add an API provider): give it a name, the address and the protocol. Under `密钥来源` (source of the key) enter the key
+- **API key.** Choose `Add a provider with a native API`: give it a name, the address and the protocol. Under `Where the key comes from` enter the key
   itself or the name of an environment variable that holds it. On Windows the credential manager keeps the keys that you enter, on Linux and macOS a file
   that only your user can read.
 - **Claude.** Install the official Claude Code CLI and sign in there. Minar uses that sign-in through the Claude SDK.
 - **ChatGPT.** Sign in on the same page, or run `harness chatgpt login`.
 - **AGY.** Install the official AGY CLI and sign in there.
 
-Then open `模型与档位` (models and tiers) and choose a model for each of the four tiers `low`, `med`, `high` and `xhigh`. A session runs on one tier, and
+Then open `Models and tiers` and choose a model for each of the four tiers `low`, `med`, `high` and `xhigh`. A session runs on one tier, and
 helpers can use another one. [Features](features.md#tiers) explains when to use which.
 
 ## Your first session
 
-1. Choose `新建会话` (new session).
-2. Under `工作目录` (working directory) pick a known project or type a path. Minar works inside this directory.
-3. Confirm with `确认创建` and write what you want done.
+1. Choose `New session`.
+2. Under `Working directory` pick a known project or type a path. Minar works inside this directory.
+3. Confirm with `Create` and write what you want done.
 
 Before an action that needs permission, Minar asks. The tag below the input box sets how often:
 
 | Setting | Meaning |
 |---|---|
-| `每次询问` | Ask every time. The default |
-| `自动允许编辑` | Allow file edits, ask for everything else |
-| `全部允许` | Allow everything without asking. Use it only for projects and models you trust |
+| `Ask every time` | Ask before each of these actions. The default |
+| `Allow edits` | Change files without asking, ask for everything else |
+| `Allow everything` | Never ask. Use it only for projects and models you trust |
 
-You can write while Minar works: `排队` (queue) delivers your message after the current tool has finished, `插话` (interrupt) stops the current output and
+You can write while Minar works: `Queue` delivers your message after the current tool has finished, `Interrupt` stops the current output and
 delivers it at once.
 
 If something went wrong, stop the turn and go back to an earlier message. You choose whether that affects the conversation, the files or both, and see a
@@ -147,7 +147,7 @@ preview first.
 
 1. Start the server with `harness serve --lan`. It then also listens on the private addresses of your computer (such as 192.168.x.x). With `--save-lan` it
    remembers these addresses and listens on them at every start.
-2. On the computer open `设备与配对` (devices and pairing) in the settings and choose `生成配对码` (create a pairing code).
+2. On the computer open `Devices and pairing` in the settings and choose `Create a pairing code`.
 3. Scan the QR code with the phone. Phone and computer must be in the same network or VPN.
 
 If your router gives the computer another address later, run `harness serve --lan --save-lan` once more. It looks for the address again.

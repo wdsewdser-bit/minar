@@ -1,12 +1,19 @@
+import { t } from "../i18n/translate.ts";
+
 declare const __HARNESS_WEB_COMMIT__: string;
 export const webCommit = typeof __HARNESS_WEB_COMMIT__ === "undefined" ? "unknown" : __HARNESS_WEB_COMMIT__;
 export function buildWarning(web: string, backend: unknown): string {
   if (web === "dev") return "";
-  if (typeof backend !== "string" || backend === "unknown" || web === "unknown") return "网页版本无法核对，请刷新确认";
-  if (web.includes("-dirty") || backend.includes("-dirty")) return "网页或部署版本含未提交构建，无法确认版本一致";
+  if (typeof backend !== "string" || backend === "unknown" || web === "unknown")
+    return t("The version of this page cannot be checked. Reload it to be sure");
+  if (web.includes("-dirty") || backend.includes("-dirty"))
+    return t("The page or the server has changes that are not committed, so their versions cannot be compared");
   return web === backend
     ? ""
-    : "网页版本不一致：当前 " + web.slice(0, 8) + "，已发布 " + backend.slice(0, 8) + "。请刷新网页";
+    : t("This page is {page}, but the server is {server}. Reload the page", {
+        page: web.slice(0, 8),
+        server: backend.slice(0, 8),
+      });
 }
 
 /** Reload only for two identified, clean builds; unknown/dirty warnings stay manual. */
@@ -81,7 +88,8 @@ export function createBuildVersionCheck(
           onResult(buildWarning(web, deployed), reloadTarget(web, deployed));
         }
       } catch {
-        if (pending === own) onResult("构建版本检查失败，重连后会重新检查");
+        if (pending === own)
+          onResult(t("The version could not be checked. It is checked again after the next connection"));
       } finally {
         if (pending === own) pending = undefined;
       }
