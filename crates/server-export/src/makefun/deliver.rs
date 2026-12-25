@@ -25,14 +25,11 @@ pub(super) const SESSION_MSG: &str = "会话记录检查未通过，已记录并
 const STRICT_MSG: &str = "本场需要录制，已转人工";
 const MAX_FIX_CHARS: usize = 1500;
 
-/// 会话记录类失败写入 meta makefun:last_failure（与 auto_makefun 的 makefun_failure 同一个键，设置页可见）。
+/// Keeps a failure of the session records where the settings page shows it: next to the state of the automation that makes entries.
 pub fn record_failure(store: &harness_store::Store, reason: &str) {
     eprintln!("make.fun: {reason}");
-    let raw = json!(reason).to_string();
-    if let Err(err) = store.write_with(move |tx, _| {
-        tx.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES('makefun:last_failure',?1)", [raw])?;
-        Ok(())
-    }) {
+    let reason = reason.to_owned();
+    if let Err(err) = store.write_with(move |tx, _| harness_store::meta::set(tx, "makefun:last_failure", &reason)) {
         eprintln!("make.fun status: {err}");
     }
 }
