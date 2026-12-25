@@ -51,3 +51,45 @@ fn a_large_file_is_read_with_both_ends_and_the_revision_of_all_of_it() {
     assert_eq!(value["blake3"], compute_blake3(text.as_bytes()).0);
     assert_eq!(value["total_lines"], 3);
 }
+
+/// Lines are counted the same way whatever the encoding, also those below the part that was asked for.
+#[test]
+fn a_part_of_a_file_comes_with_the_number_of_all_its_lines() {
+    let fx = TestFixture::new();
+    fx.seed_file("utf8.txt", "中1\n中2\n中3\n中4".as_bytes());
+    fx.seed_file("gbk.txt", b"\xd6\xd01\n\xd6\xd02\n\xd6\xd03\n\xd6\xd04");
+    let gw = fx.gateway();
+    for path in ["utf8.txt", "gbk.txt"] {
+        let read = |start, end| gw.read(path, ReadOptions { start, end, outline_only: false });
+        for (start, end, text, last) in [
+            (None, Some(1), "1: 中1", 1),
+            (Some(2), Some(3), "2: 中2\n3: 中3", 3),
+            (Some(4), None, "4: 中4", 4),
+            (Some(3), Some(9), "3: 中3\n4: 中4", 4),
+        ] {
+            let part = read(start, end).unwrap();
+            assert_eq!((part.numbered_content.as_str(), part.end_line, part.total_lines), (text, last, 4), "{path}");
+        }
+        for (start, end, reason) in [
+            (Some(0), None, "start line must be >= 1".to_owned()),
+            (Some(3), Some(2), "end line (2) must be >= start line (3)".to_owned()),
+            (Some(5), None, format!("start line (5) is past EOF ({path} has 4 lines)")),
+        ] {
+            let error = read(start, end).unwrap_err().to_string();
+            assert!(error.contains(&reason), "{path}: {error}");
+        }
+    }
+}
+
+/// An outline that lacks lines looks like a complete one, so there is none for a file with too much of it.
+#[test]
+fn an_outline_too_long_for_the_answer_is_left_out() {
+    let fx = TestFixture::new();
+    let long = format!("pub fn a() {{}}\npub fn b() {{ /* {} */ }}\npub fn c() {{}}\n", "b".repeat(1 << 20));
+    fx.seed_file("long.rs", long.as_bytes());
+    let read = fx.gateway().read("long.rs", ReadOptions { outline_only: true, ..Default::default() }).unwrap();
+    assert_eq!((read.outline.len(), read.total_lines), (0, 3));
+    assert!(
+        read.numbered_content.starts_with("1: pub fn a() {}\n") && read.numbered_content.ends_with("3: pub fn c() {}")
+    );
+}

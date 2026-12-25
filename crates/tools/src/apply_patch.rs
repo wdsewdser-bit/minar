@@ -289,9 +289,6 @@ fn find_all(lines: &[String], pat: &[String], from: usize, eof: bool, level: u8)
 }
 
 fn find_header_in_range(lines: &[String], header: &str, start: usize, end: usize) -> Option<usize> {
-    if start >= end || end > lines.len() {
-        return None;
-    }
     (0..=3).find_map(|level| (start..end).find(|&i| line_eq(&lines[i], header, level)))
 }
 
