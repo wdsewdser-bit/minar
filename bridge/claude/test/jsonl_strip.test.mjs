@@ -361,11 +361,12 @@ test("jsonl_strip_verification_failure_auto_restores_from_backup_and_warns", asy
       if (ev.event === "warning") warnings.push(ev);
     },
     selfCheckFn: OK_SELFCHECK,
+    fsOps: corruptedFs,
   });
   await session.initialize();
 
   await assert.rejects(
-    () => session.stripTail({ fsOps: corruptedFs }),
+    () => session.stripTail(),
     (err) => err instanceof StripVerificationError && err.details.restored === true,
   );
   assert.equal(fs.readFileSync(file, "utf8"), originalRaw);
@@ -806,18 +807,21 @@ test("jsonl_strip_concurrent_append_during_verify_skips_restore_and_preserves_ba
       if (ev.event === "warning") warnings.push(ev);
     },
     selfCheckFn: OK_SELFCHECK,
+    stripTailFn: (transcript, options) =>
+      stripTailFile(transcript, {
+        ...options,
+        verifyHook: () => {
+          // Another process adds a message after the rename, and the verification fails.
+          fs.appendFileSync(file, appended, "utf8");
+          throw new Error("Injected verify failure after concurrent append");
+        },
+      }),
   });
   await session.initialize();
 
   let caughtErr;
   try {
-    await session.stripTail({
-      verifyHook: () => {
-        // 模拟 rename 之后、校验完成之前外部进程并发追加了新消息，并触发校验失败
-        fs.appendFileSync(file, appended, "utf8");
-        throw new Error("Injected verify failure after concurrent append");
-      },
-    });
+    await session.stripTail();
   } catch (err) {
     caughtErr = err;
   }

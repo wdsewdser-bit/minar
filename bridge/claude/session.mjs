@@ -226,7 +226,6 @@ export function buildSdkOptions(overrides = {}) {
     maxThinkingTokens,
     resume,
     resumeSessionAt,
-    resumeDropsTurn,
     pathToClaudeCodeExecutable,
     abortController,
     stderr,
@@ -296,7 +295,6 @@ export function buildSdkOptions(overrides = {}) {
   if (maxThinkingTokens !== 0) opts.extraArgs["thinking-display"] = "summarized";
   if (resume) opts.resume = resume;
   if (resumeSessionAt) opts.resumeSessionAt = resumeSessionAt;
-  if (resumeDropsTurn !== undefined && resumeDropsTurn !== null) opts.resumeDropsTurn = resumeDropsTurn;
   if (pathToClaudeCodeExecutable) opts.pathToClaudeCodeExecutable = pathToClaudeCodeExecutable;
   if (abortController) opts.abortController = abortController;
   if (stderr) opts.stderr = stderr;
@@ -313,7 +311,6 @@ export function buildCliArgs(overrides = {}) {
     maxThinkingTokens,
     resume,
     resumeSessionAt,
-    resumeDropsTurn,
     allowedTools,
     streamingInput = true,
     interactive = false,
@@ -325,9 +322,6 @@ export function buildCliArgs(overrides = {}) {
   if (resume !== undefined && resume !== null) assertSafeCliToken("resume", String(resume));
   if (resumeSessionAt !== undefined && resumeSessionAt !== null) {
     assertSafeCliToken("resumeSessionAt", String(resumeSessionAt));
-  }
-  if (resumeDropsTurn !== undefined && resumeDropsTurn !== null) {
-    assertSafeCliToken("resumeDropsTurn", String(resumeDropsTurn));
   }
   if (mcpConfigPath !== undefined && mcpConfigPath !== null) {
     if (typeof mcpConfigPath !== "string" || mcpConfigPath.length === 0 || mcpConfigPath.startsWith("-")) {
@@ -376,9 +370,6 @@ export function buildCliArgs(overrides = {}) {
   }
   if (resume) args.push("--resume", resume);
   if (resumeSessionAt) args.push("--resume-session-at", resumeSessionAt);
-  if (resumeDropsTurn !== undefined && resumeDropsTurn !== null) {
-    args.push("--resume-drops-turn", resumeDropsTurn);
-  }
   if (Array.isArray(extraArgs) && extraArgs.length > 0) {
     for (const item of extraArgs) {
       const s = String(item);
@@ -538,7 +529,6 @@ export class ClaudeBridgeSession {
     this.#activeInputQueue = null;
     this.#activeAbortController = null;
     this.#pendingStripCacheCheck = null;
-    this.#idleWaiters = [];
     // 单一单调代际计数器：stop() 与 #runTurnLoop() 共享同一变量
     this.#turnGeneration = 0;
     this.#initGeneration = 0;
@@ -822,7 +812,6 @@ export class ClaudeBridgeSession {
   #pendingStripCacheCheck;
   #lastCacheRequest;
   #tailStripGuard = { strikes: 0, cooldown_turns_remaining: 0 };
-  #idleWaiters;
   #turnGeneration;
   #initGeneration;
   #stopPromise = null;
@@ -1029,33 +1018,7 @@ export class ClaudeBridgeSession {
     }
     this.state = to;
     this.emit("state_changed", { from, to, reason });
-    if (to === SessionState.IDLE) {
-      const waiters = this.#idleWaiters.splice(0);
-      for (const resolve of waiters) resolve();
-    }
     return this.state;
-  }
-
-  waitForIdle() {
-    if (this.state === SessionState.IDLE) return Promise.resolve();
-    if (
-      this.state === SessionState.CLOSED ||
-      this.state === SessionState.FAILED ||
-      this.state === SessionState.UNCERTAIN
-    ) {
-      return Promise.reject(new BridgeError("SESSION_NOT_ACTIVE", `Session entered terminal state: ${this.state}`));
-    }
-    return new Promise((resolve, reject) => {
-      this.#idleWaiters.push((err) => {
-        if (err) reject(err);
-        else resolve();
-      });
-    });
-  }
-
-  #rejectIdleWaiters(err) {
-    const waiters = this.#idleWaiters.splice(0);
-    for (const resolve of waiters) resolve(err);
   }
 
   /**
@@ -1338,7 +1301,6 @@ export class ClaudeBridgeSession {
         ...this.#lastSdkOptions,
         resume: this.sessionId,
         resumeSessionAt: undefined,
-        resumeDropsTurn: undefined,
         ...(catalog && { mcpServers: catalog.mcpServers }),
         forkSession: true,
         persistSession: false,
@@ -1444,13 +1406,7 @@ export class ClaudeBridgeSession {
           "PTY_NO_SDK_FALLBACK",
           "The interactive Claude channel does not allow SDK or print-mode fallback",
         );
-      if (
-        params.use_safe_anchor ||
-        params.resume_session_at ||
-        params.resumeSessionAt ||
-        params.resume_drops_turn ||
-        params.resumeDropsTurn
-      )
+      if (params.resume_session_at)
         throw new BridgeError("PTY_REWIND_UNAVAILABLE", "Interactive CLI has no verified rewind support");
       if (params.context_handoff)
         throw new BridgeError("PTY_HANDOFF_UNAVAILABLE", "Interactive CLI does not support in-turn context handoff");
@@ -1465,17 +1421,8 @@ export class ClaudeBridgeSession {
       throw new BridgeError("INVALID_ARGUMENT", "sendTurn requires non-empty text or image content blocks");
     }
 
-    const useSafeAnchor = Boolean(params.use_safe_anchor);
-    const explicitAnchor = params.resume_session_at ?? params.resumeSessionAt;
-    const resumeSessionAt = explicitAnchor ?? (useSafeAnchor ? this.lastTurnSummary?.safe_rewind_anchor : null);
-    const resumeDropsTurn = params.resume_drops_turn || params.resumeDropsTurn || undefined;
-    const targetSessionId = params.session_id || params.sessionId || this.sessionId;
-
-    if (useSafeAnchor && !resumeSessionAt) {
-      throw new BridgeError("UNSAFE_REWIND_ANCHOR", "No tool-closed safe_rewind_anchor is available for rewind", {
-        last_assistant_uuid: this.lastTurnSummary?.last_assistant_uuid ?? null,
-      });
-    }
+    const resumeSessionAt = params.resume_session_at ?? null;
+    const targetSessionId = params.session_id || this.sessionId;
 
     if (resumeSessionAt) {
       if (!targetSessionId) {
@@ -1497,7 +1444,6 @@ export class ClaudeBridgeSession {
       // Recheck membership here so a rebuilt bridge or a removed anchor fails safely.
       const transcript =
         params.transcript_path ??
-        params.transcriptPath ??
         this.transcriptResolver?.(targetSessionId, this.cwd) ??
         (targetSessionId === this.sessionId ? this.transcriptPath : null);
       if (
@@ -1594,10 +1540,9 @@ export class ClaudeBridgeSession {
       prompt,
       sessionId: targetSessionId,
       resumeSessionAt,
-      resumeDropsTurn,
       model: params.model ?? this.model,
       effort: params.effort,
-      maxThinkingTokens: params.max_thinking_tokens ?? params.maxThinkingTokens,
+      maxThinkingTokens: params.max_thinking_tokens,
       systemPrompt: params.system_prompt ?? this.systemPrompt,
       mcpServers,
       mcpConfigPath: params.mcp_config_path ?? this.mcpConfigPath,
@@ -1729,7 +1674,6 @@ export class ClaudeBridgeSession {
             ...(err.details?.reason && { reason: err.details.reason }),
           },
         });
-        this.#rejectIdleWaiters(err);
       }
       throw err;
     } finally {
@@ -1773,7 +1717,6 @@ export class ClaudeBridgeSession {
         mcpServers: window.servers,
         sessionId: null,
         resumeSessionAt: null,
-        resumeDropsTurn: null,
         prompt,
         streamingInput: true,
       };
@@ -2049,7 +1992,6 @@ export class ClaudeBridgeSession {
               mcpServers: window.servers,
               sessionId: candidate.old,
               resumeSessionAt: null,
-              resumeDropsTurn: null,
               prompt:
                 "Harness could not open a new context window. Continue the previous task in this window from the completed tool results. Do not repeat those calls.",
             };
@@ -2171,7 +2113,6 @@ export class ClaudeBridgeSession {
       maxThinkingTokens: p.maxThinkingTokens,
       resume: p.sessionId || undefined,
       resumeSessionAt: p.resumeSessionAt || undefined,
-      resumeDropsTurn: p.resumeDropsTurn,
       pathToClaudeCodeExecutable: resolvedCli,
       allowedTools: p.allowedTools,
       env: queryEnv(this.env, p.env, control),
@@ -2402,7 +2343,6 @@ export class ClaudeBridgeSession {
       maxThinkingTokens: p.maxThinkingTokens,
       resume: p.sessionId || undefined,
       resumeSessionAt: p.resumeSessionAt || undefined,
-      resumeDropsTurn: p.resumeDropsTurn,
       allowedTools: p.allowedTools,
       streamingInput: p.streamingInput,
       prompt: p.prompt,
@@ -2875,8 +2815,7 @@ export class ClaudeBridgeSession {
     // The old query may still be draining quota/tail frames on this transcript.
     // Wait up to a bounded timeout for pending drains to complete instead of immediately skipping.
     if (this.#quotaDrains.size) {
-      const drainTimeoutMs = params.drain_timeout_ms ?? params.drainTimeoutMs ?? 2500;
-      await this.#awaitQuotaDrains(drainTimeoutMs);
+      await this.#awaitQuotaDrains(params.drain_timeout_ms ?? 2500);
       assertStripIdle();
       if (!this.capabilities.can_tail_strip_thinking || !this.enableThinkingTailStrip) {
         throw new BridgeError("TAIL_STRIP_DISABLED", "Tail thinking strip is disabled or degraded for this session", {
@@ -2887,7 +2826,6 @@ export class ClaudeBridgeSession {
     }
     const targetPath =
       params.transcript_path ||
-      params.transcriptPath ||
       this.transcriptPath ||
       (this.transcriptResolver ? this.transcriptResolver(params.session_id || this.sessionId, this.cwd) : null);
 
@@ -2912,9 +2850,7 @@ export class ClaudeBridgeSession {
         },
         backupDir: params.backup_dir ?? this.backupDir,
         dryRun: Boolean(params.dry_run),
-        fsOps: params.fsOps || this.#fsOps,
-        verifyHook: params.verifyHook || null,
-        beforeRenameHook: params.beforeRenameHook || null,
+        fsOps: this.#fsOps,
         protectedUuids,
         maxBackups: params.max_backups,
       });
@@ -3008,7 +2944,6 @@ export class ClaudeBridgeSession {
           "CHILD_FORCE_KILL_UNCONFIRMED",
           "Child exit not confirmed; process handle retained",
         );
-        this.#rejectIdleWaiters(err);
         this.pendingRequests.rejectAll(err);
         throw err;
       }
@@ -3021,7 +2956,6 @@ export class ClaudeBridgeSession {
     this.pendingTools.clear();
     const err = new BridgeError("SESSION_STOPPED", "Session stopped: " + reason);
     this.pendingRequests.rejectAll(err);
-    this.#rejectIdleWaiters(err);
     // Release before Closed observers can synchronously restart the session.
     if (this.#stopPromise === promise) this.#stopPromise = null;
     this.transition(SessionState.CLOSED, reason);

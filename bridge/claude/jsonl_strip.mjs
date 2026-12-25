@@ -332,22 +332,6 @@ function statEquals(a, b) {
   return Boolean(a && b && a.mtimeMs === b.mtimeMs && a.size === b.size);
 }
 
-/**
- * 检查磁盘当前原文件是否已被并发追加/修改；仅当仍与 expectedRaw 完全一致时才安全。
- * Verify whether on-disk file was concurrently appended/modified vs expectedRaw.
- */
-function isUnmodifiedOnDisk(filePath, expectedStat, expectedRaw, fsOps) {
-  try {
-    if (!fsOps.existsSync(filePath)) return false;
-    const st = fsOps.statSync(filePath);
-    if (!statEquals(st, expectedStat)) return false;
-    const diskRaw = fsOps.readFileSync(filePath, "utf8");
-    return diskRaw === expectedRaw;
-  } catch {
-    return false;
-  }
-}
-
 function isDeadStripOwner(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
@@ -595,11 +579,9 @@ export function stripTailFile(filePath, options = {}) {
         throw writeErr;
       }
 
-      // 写入/rename 错误后：仅当原文件未发生并发追加且确实受损时才还原，否则保留原文件与备份并告警
+      // The transcript itself is only ever replaced by the rename. If something was appended meanwhile, the caller
+      // must know that the file is newer than the backup.
       const diskNow = fsOps.existsSync(filePath) ? fsOps.readFileSync(filePath, "utf8") : null;
-      if (diskNow === originalRaw) {
-        throw writeErr;
-      }
       const concurrentlyAppended =
         typeof diskNow === "string" && diskNow.length > originalRaw.length && diskNow.startsWith(originalRaw);
       if (concurrentlyAppended) {
@@ -607,9 +589,6 @@ export function stripTailFile(filePath, options = {}) {
           `Write error occurred alongside concurrent append; keeping disk file intact and preserving backup (${writeErr.message})`,
           { backupPath, skippedRestoreDueToConcurrentAppend: true, cause: writeErr.message },
         );
-      }
-      if (isUnmodifiedOnDisk(filePath, initialStat, originalRaw, fsOps)) {
-        throw writeErr;
       }
       throw writeErr;
     }

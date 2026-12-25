@@ -255,12 +255,7 @@ export function createInteractiveQuery({
       try {
         if (signal?.aborted || stop.signal.aborted) return;
         const text = preparePtyPrompt(prompt);
-        if (
-          options.resumeSessionAt ||
-          options.resumeDropsTurn ||
-          options.forkSession ||
-          options.persistSession === false
-        )
+        if (options.resumeSessionAt || options.forkSession || options.persistSession === false)
           throw ptyError(
             "PTY_REWIND_UNAVAILABLE",
             "Interactive Claude CLI does not support verified rewind, fork or ephemeral conversations.",

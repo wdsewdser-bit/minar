@@ -48,7 +48,7 @@ function taskkill(c, release) {
   return tk;
 }
 
-test("rewind_explicit_unknown_unsafe_cross_session_and_safe_flag_override_are_rejected", async (t) => {
+test("rewind_explicit_unknown_unsafe_and_cross_session_anchors_are_rejected", async (t) => {
   let calls = 0;
   const s = new ClaudeBridgeSession({
     selfCheckFn,
@@ -74,8 +74,7 @@ test("rewind_explicit_unknown_unsafe_cross_session_and_safe_flag_override_are_re
   await (await s.sendTurn({ prompt: "seed" })).completion;
   for (const params of [
     { resume_session_at: "unsafe" },
-    { resume_session_at: "unsafe", use_safe_anchor: true },
-    { resumeSessionAt: "unobserved" },
+    { resume_session_at: "unobserved" },
     { resume_session_at: "safe", session_id: "different-session", transcript_path: transcript },
   ]) {
     await assert.rejects(s.sendTurn({ prompt: "rewind", ...params }), { code: "UNSAFE_REWIND_ANCHOR" });
@@ -127,7 +126,7 @@ test("protocol_rewind_without_safe_anchor_is_rejected_instead_of_starting_normal
   }
 });
 
-test("rewind_no_safe_anchor_rejects_without_last_assistant_uuid_fallback", async () => {
+test("rewind_to_the_last_assistant_message_is_rejected_when_its_tool_is_open", async () => {
   const s = new ClaudeBridgeSession({
     selfCheckFn,
     sdkQuery: () =>
@@ -141,9 +140,9 @@ test("rewind_no_safe_anchor_rejects_without_last_assistant_uuid_fallback", async
   const summary = await (await s.sendTurn({ prompt: "seed" })).completion;
   assert.equal(summary.safe_rewind_anchor, null);
   assert.equal(summary.last_assistant_uuid, "last-but-unsafe");
-  for (const params of [{ use_safe_anchor: true }, { resume_session_at: summary.last_assistant_uuid }]) {
-    await assert.rejects(s.sendTurn({ prompt: "rewind", ...params }), { code: "UNSAFE_REWIND_ANCHOR" });
-  }
+  await assert.rejects(s.sendTurn({ prompt: "rewind", resume_session_at: summary.last_assistant_uuid }), {
+    code: "UNSAFE_REWIND_ANCHOR",
+  });
   await s.stop();
 });
 

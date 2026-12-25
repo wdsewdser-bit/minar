@@ -85,7 +85,6 @@ test("rewind_primary_path_uses_agent_sdk_resumeSessionAt_and_forwards_cli_exe", 
     session_id: safe.session_id,
     resume_session_at: safe.safe_rewind_anchor,
     transcript_path: writeRewindFixture(t, safe.session_id, fixtureEvents),
-    resume_drops_turn: "drop-turn-t2",
   });
   const summary = await turn.completion;
 
@@ -95,7 +94,6 @@ test("rewind_primary_path_uses_agent_sdk_resumeSessionAt_and_forwards_cli_exe", 
   assert.equal(cliSpawnCalls.length, 0);
   assert.equal(sdkCalls[0].options.resume, safe.session_id);
   assert.equal(sdkCalls[0].options.resumeSessionAt, safe.safe_rewind_anchor);
-  assert.equal(sdkCalls[0].options.resumeDropsTurn, "drop-turn-t2");
   assert.equal(sdkCalls[0].options.pathToClaudeCodeExecutable, "C:/fake/claude.exe");
   assert.equal(summary.is_error, false);
   assert.equal(session.state, SessionState.IDLE);
@@ -292,9 +290,12 @@ test("rewind_anchor_tool_use_tool_result_pure_thinking_tail_and_unsafe_rejection
     (err) => err.code === "UNSAFE_REWIND_ANCHOR",
   );
 
-  // use_safe_anchor 自动选取经过工具闭合检查的 T0-closed
   scenario = 1;
-  const t3 = await session.sendTurn({ prompt: "safe rewind", session_id: "s-anchor-1", use_safe_anchor: true });
+  const t3 = await session.sendTurn({
+    prompt: "safe rewind",
+    session_id: "s-anchor-1",
+    resume_session_at: s2.safe_rewind_anchor,
+  });
   await t3.completion;
   assert.equal(sdkCalls.at(-1).options.resumeSessionAt, "T0-closed");
   await session.stop();

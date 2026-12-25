@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { isMain } from "../is-main.mjs";
-import { ClaudeBridgeSession } from "./session.mjs";
+import { BridgeError, ClaudeBridgeSession } from "./session.mjs";
 import { sweepTokenFiles } from "./temp-files.mjs";
 
 const protocol = JSON.parse(readFileSync(new URL("./protocol.json", import.meta.url), "utf8"));
@@ -185,7 +185,10 @@ export function createBridgeServer({
 
         case "send_turn":
         case "rewind": {
-          const turnHandle = await session.sendTurn(op === "rewind" ? { ...params, use_safe_anchor: true } : params);
+          if (op === "rewind" && !params.resume_session_at) {
+            throw new BridgeError("UNSAFE_REWIND_ANCHOR", "A rewind names its anchor in resume_session_at");
+          }
+          const turnHandle = await session.sendTurn(params);
           turnHandle.completion.catch(() => {});
           await sendResponse(id, {
             accepted: turnHandle.accepted,
