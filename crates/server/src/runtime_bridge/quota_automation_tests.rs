@@ -798,14 +798,13 @@ async fn chatgpt_quota_wrap_is_ignored_after_account_switch_but_resume_runs() {
             })
             .unwrap();
     }
-    let started = f.model.requests.lock().unwrap();
+    let started = f.model.requests.lock().unwrap().clone();
     assert_eq!(started.len(), 2);
     assert!(started[0].messages.iter().all(|m| m.native_items.iter().all(|i| i.kind != "job_notification")));
     let switched = serde_json::to_string(&started[0].messages).unwrap();
     assert!(switched.contains("已切换 ChatGPT 订阅账号"));
     assert!(!switched.contains("quota recovery test"));
     assert!(started[1].messages.iter().any(|m| m.native_items.iter().any(|i| i.kind == "job_notification")));
-    drop(started);
     f.shutdown().await;
 }
 

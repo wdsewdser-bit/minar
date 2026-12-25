@@ -90,11 +90,10 @@ async fn image_only_turn_preserves_blocks_text_and_restart() {
         .unwrap();
     assert!(response["input_id"].is_string());
     f.runs_finish(&sid, 1).await;
-    let requests = f.model.requests.lock().unwrap();
+    let requests = f.model.requests.lock().unwrap().clone();
     let user = requests.last().unwrap().messages.iter().find(|m| m.role == Role::User).unwrap();
     assert!(user.blocks.iter().any(|b| matches!(b,Block::Image{blob,..}if blob==&a.blob)));
     let id = user.id.clone();
-    drop(requests);
     let event = f.events(&sid, "input.enqueued").pop().unwrap();
     assert_eq!(event["text"], "");
     assert_eq!(event["attachments"][0]["id"], a.id);

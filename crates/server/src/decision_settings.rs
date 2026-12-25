@@ -171,7 +171,7 @@ impl ProviderRegistry {
             .ok()?;
         let summary = crate::prefetch_outcome::summarize_recent_outcomes(&payloads);
         // 样本太少时一两轮未命中就会误关，至少攒够 min(窗口, 20) 轮再判断。
-        let min_samples = current.prefetch_auto_off_window.min(20).max(1);
+        let min_samples = current.prefetch_auto_off_window.clamp(1, 20);
         if summary.samples < min_samples || summary.net >= 0 {
             return None;
         }

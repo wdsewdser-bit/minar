@@ -55,7 +55,7 @@ impl Chat {
     }
 
     /// In a new session, on a connection that said hello.
-    pub async fn create(mut ws: WsConn, name: &str, tier: &str) -> Self {
+    pub async fn create(ws: WsConn, name: &str, tier: &str) -> Self {
         let session = json!({
             "workspace_id": name,
             "title": name,
@@ -63,6 +63,11 @@ impl Chat {
             "policy_id": "default",
             "command": command(),
         });
+        Self::create_with(ws, session).await
+    }
+
+    /// In a new session with these parameters of session.create.
+    pub async fn create_with(mut ws: WsConn, session: Value) -> Self {
         let created = rpc_result(&mut ws, "create", "session.create", session).await;
         Self::follow(ws, created["session_id"].as_str().unwrap(), None).await
     }
@@ -192,7 +197,8 @@ impl Chat {
             "decision": decision,
             "command": command(),
         });
-        self.call("permission.reply", reply).await;
+        let decided = self.call("permission.reply", reply).await;
+        assert_eq!(decided["status"], "applied", "{decided}");
     }
 
     /// Reads to the end of the turn. All permissions that it asks for get this decision.

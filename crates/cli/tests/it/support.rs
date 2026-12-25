@@ -15,9 +15,7 @@ pub use fake_model::FakeModel;
 pub use free_port::free_port;
 pub use http_model::http_model;
 pub use program::Program;
-pub use rpc::{
-    cmd_env, command, connect_token, connect_ws, hello, http_raw, local, pair_web, rpc_call, rpc_result, WsConn,
-};
+pub use rpc::{command, connect_token, connect_ws, hello, http_raw, local, pair_web, rpc_call, rpc_result, WsConn};
 pub use server::TestServer;
 
 /// Ends the program and what it started with the test, also when an assertion fails.

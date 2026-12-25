@@ -81,15 +81,11 @@ pub async fn hello(ws: &mut WsConn, name: &str) -> Value {
     rpc_result(ws, "hello", "initialize", client).await
 }
 
-/// The field "command" of a call that changes something. The server runs a command with the same id only once.
-pub fn cmd_env(id: &str) -> Value {
-    json!({"id": id, "created_at_ms": now_ms()})
-}
-
-/// A command that no test sent before.
+/// The field "command" of a call that changes something. The server runs a command with the same id only once, so each
+/// one has a new id.
 pub fn command() -> Value {
     static SENT: AtomicU32 = AtomicU32::new(0);
-    cmd_env(&format!("command-{}", SENT.fetch_add(1, Ordering::Relaxed)))
+    json!({"id": format!("command-{}", SENT.fetch_add(1, Ordering::Relaxed)), "created_at_ms": now_ms()})
 }
 
 /// The reply to a call, and the notifications that came before it.
