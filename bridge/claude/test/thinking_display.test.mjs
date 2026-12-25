@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildCliArgs, buildSdkOptions } from "../session.mjs";
+import { buildCliArgs, buildSdkOptions } from "../launch-options.mjs";
 
 for (const budget of [1024, 4096, 8192, 16384])
   test("public summaries on both transports with budget " + budget, () => {

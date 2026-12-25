@@ -11,9 +11,10 @@ import { HANG_MS } from "../../test/child.mjs";
 import { INTERACTIVE } from "../channel.mjs";
 import { samePtyPrompt, statusQuota, stopTextHash } from "../interactive-hook.mjs";
 import { createInteractiveQuery, preparePtyPrompt } from "../interactive-query.mjs";
+import { buildCliArgs, LEAN_ENV } from "../launch-options.mjs";
 import { supportedModels } from "../models.mjs";
 import { checkInteractiveCli, runSelfCheck } from "../selfcheck.mjs";
-import { buildCliArgs, ClaudeBridgeSession, LEAN_ENV } from "../session.mjs";
+import { ClaudeBridgeSession } from "../session.mjs";
 
 function fixture(t, scenario, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-pty-test-"));

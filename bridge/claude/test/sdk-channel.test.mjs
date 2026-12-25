@@ -8,8 +8,9 @@ import { query } from "@anthropic-ai/claude-agent-sdk";
 import { HANG_MS } from "../../test/child.mjs";
 import { listen } from "../../test/listen.mjs";
 import { claudeProcessEnv, SDK, SDK_HARNESS } from "../channel.mjs";
+import { buildSdkOptions } from "../launch-options.mjs";
 import { checkCliAvailability } from "../selfcheck.mjs";
-import { buildSdkOptions, ClaudeBridgeSession } from "../session.mjs";
+import { ClaudeBridgeSession } from "../session.mjs";
 
 test("custom SDK channel replaces inherited and per-call values without changing default mode", async () => {
   const input = { Claude_Code_Entrypoint: "other", CLAUDE_CODE_ENTRYPOINT: "inherited", PATH: "p" };

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildSdkOptions, ClaudeBridgeSession } from "../session.mjs";
+import { buildSdkOptions } from "../launch-options.mjs";
+import { ClaudeBridgeSession } from "../session.mjs";
 
 const check = async () => ({
   sdk: { available: true, version: "0.3.325", resume_session_at_supported: true },

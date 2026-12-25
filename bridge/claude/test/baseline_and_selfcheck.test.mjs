@@ -5,6 +5,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { DEFAULT_CALL_TIMEOUT_MS } from "../../mcp/harness-tools.mjs";
 import {
+  buildCliArgs,
+  buildDefaultCapabilities,
+  buildSdkOptions,
+  CLAUDE_FIXED_OVERHEAD,
+  LEAN_CLI_BASELINE,
+  LEAN_ENV,
+  LEAN_SDK_BASELINE,
+} from "../launch-options.mjs";
+import {
   assertDirectExecutable,
   checkCliAvailability,
   checkSdkAvailability,
@@ -12,16 +21,7 @@ import {
   runSelfCheck,
   SELFCHECK_LEAN_ENV,
 } from "../selfcheck.mjs";
-import {
-  buildCliArgs,
-  buildDefaultCapabilities,
-  buildSdkOptions,
-  CLAUDE_FIXED_OVERHEAD,
-  ClaudeBridgeSession,
-  LEAN_CLI_BASELINE,
-  LEAN_ENV,
-  LEAN_SDK_BASELINE,
-} from "../session.mjs";
+import { ClaudeBridgeSession } from "../session.mjs";
 import { SessionState } from "../states.mjs";
 
 test("an inherited MCP_TOOL_TIMEOUT cannot cut a Harness tool call short", (t) => {
