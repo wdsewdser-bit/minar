@@ -2,8 +2,8 @@
 
 # Channels
 
-A channel is the way Minar reaches a model. You can use several at the same time: each tier has a main model and a fallback, and every session can choose
-its own model. Set up channels in the settings under `供应商与账户` (providers and accounts).
+A channel is the way Minar reaches a model. You can use several at the same time: each tier has a main model and, if you like, a second one, and every
+session can choose its own model. Set up channels in the settings under `供应商与账户` (providers and accounts).
 
 | Channel | You sign in with | You pay | Systems |
 |---|---|---|---|

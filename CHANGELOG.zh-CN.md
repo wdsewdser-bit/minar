@@ -1,4 +1,4 @@
-<!-- source: CHANGELOG.md b5dccadfd6cd -->
+<!-- source: CHANGELOG.md 8a96b6ed3a69 -->
 
 [English](CHANGELOG.md)
 
@@ -13,7 +13,7 @@
 ### 新增
 
 - 一个程序，支持 Windows、Linux 和 macOS，有网页界面、终端界面和命令行。安装脚本会下载适合你系统的安装包。
-- 通过 Claude 和 ChatGPT 订阅、AGY 命令行，以及 Anthropic、OpenAI、DeepSeek 和兼容服务的 API 密钥使用模型。从快到强分四个档位，每档还有一个备用模型。
+- 通过 Claude 和 ChatGPT 订阅、AGY 命令行，以及 Anthropic、OpenAI、DeepSeek 和兼容服务的 API 密钥使用模型。从快到强分四个档位，每档还可以有一个备选模型。
 - 长任务：有账本，新的上下文窗口会带着你的原话、进展和下一步开始。
 - 处理文件、命令、后台服务、浏览器、图片和 MCP 服务的工具。助手可以把很多步放进一次调用。
 - 子代理和团队，同时处理任务的不同部分。

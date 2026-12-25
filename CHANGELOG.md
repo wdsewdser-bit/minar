@@ -11,7 +11,7 @@ The first public release. [Getting started](https://github.com/wdsewdser-bit/min
 ### Added
 
 - One program for Windows, Linux and macOS with a web interface, a terminal interface and a command line. An install script downloads the archive for your system.
-- Models through Claude and ChatGPT subscriptions, the AGY command line, and API keys for Anthropic, OpenAI, DeepSeek and compatible services. Four tiers from fast to strong, each with a second model.
+- Models through Claude and ChatGPT subscriptions, the AGY command line, and API keys for Anthropic, OpenAI, DeepSeek and compatible services. Four tiers from fast to strong, each with an optional second model.
 - Long tasks: a ledger, and new context windows that start with your words, the progress and the next step.
 - Tools for files, commands, background services, a browser, images and MCP servers. The assistant can combine many steps in one call.
 - Subagents and teams that work on parts of a task at the same time.
