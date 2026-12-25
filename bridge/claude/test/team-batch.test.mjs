@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { test } from "node:test";
+import { listen } from "../../test/listen.mjs";
 import { ClaudeBridgeSession } from "../session.mjs";
-import { listen } from "./listen.mjs";
 
 const native = "synthetic-child";
 const marker = "[Team updates]\nproducer: cursor contracts are opaque";

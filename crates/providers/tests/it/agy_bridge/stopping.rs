@@ -199,7 +199,7 @@ async fn shutdown_kills_live_child_processes() {
             Ok("1.5.9-long".to_owned())
         }
         fn usage(&self, _agy_bin: &Path) -> Result<String, ProviderError> {
-            Ok(read_fixture("w14p/usage.json"))
+            Ok(read_fixture("usage.json"))
         }
         fn mcp_add(&self, _agy_bin: &Path, _script_path: &str) -> Result<(), ProviderError> {
             Ok(())
@@ -454,7 +454,7 @@ async fn a_stop_does_not_wait_for_the_quota() {
 async fn a_stop_ends_the_wait_before_the_next_try() {
     let tmp = TempDir::new();
     let runner = Arc::new(ScriptedAgy::new());
-    runner.usage_responses.lock().unwrap().push_back(read_fixture("w14p/usage.json"));
+    runner.usage_responses.lock().unwrap().push_back(read_fixture("usage.json"));
     runner.spawns.lock().unwrap().extend([ScriptedSpawn::exits(&[RATE_LIMITED], 1), ScriptedSpawn::hangs(&[])]);
     let backoff = Duration::from_secs(600);
     let config =

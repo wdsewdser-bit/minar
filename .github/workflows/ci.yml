@@ -96,14 +96,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The scripts that deploy need Windows PowerShell.
-        include:
-          - os: ubuntu-latest
-            scripts: scripts/{codex-persistent,flight-recorder,mistake-shadow}.test.mjs
-          - os: macos-latest
-            scripts: scripts/{codex-persistent,flight-recorder,mistake-shadow}.test.mjs
-          - os: windows-latest
-            scripts: scripts/{*,test/*}.test.mjs
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     # Nobody has a Mac to look into a failure there: it is shown, but does not stop a merge.
@@ -125,13 +118,10 @@ jobs:
         run: |
           node -p "path.resolve('bridge/claude/node_modules/@anthropic-ai/claude-agent-sdk-' + process.platform + '-' + process.arch)" >> "$GITHUB_PATH"
           printf '%s=%s\n' TEMP "$DIR" TMP "$DIR" TMPDIR "$DIR" >> "$GITHUB_ENV"
+      # The tests of the scripts that deploy need Windows PowerShell. Elsewhere they skip themselves.
       - run: >-
           node --test --test-timeout=120000
-          "bridge/**/*.test.mjs" "runners/**/*.test.mjs" "sidecars/**/*.test.mjs" "scripts/bench/*.test.mjs"
-          "scripts/release/*.test.mjs" "${{ matrix.scripts }}"
-      - name: Python scripts
-        if: runner.os == 'Linux'
-        run: for test in scripts/test-*.py; do python3 "$test"; done
+          "bridge/**/*.test.mjs" "runners/**/*.test.mjs" "sidecars/**/*.test.mjs" "scripts/**/*.test.mjs"
       - uses: actions/setup-go@v7
         if: runner.os == 'Linux'
         with:

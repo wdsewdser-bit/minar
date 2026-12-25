@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { HANG_MS } from "../../test/child.mjs";
 import { finishBridgeOnEof } from "../main.mjs";
 import { ClaudeBridgeSession } from "../session.mjs";
 
 for (const scenario of ["release", "timeout", "early", "terminate", "early-terminal"]) {
-  test("keeper gate: " + scenario, { timeout: 30_000 }, async () => {
+  test("keeper gate: " + scenario, { timeout: HANG_MS }, async () => {
     const events = [];
     const nextBatch = Promise.withResolvers();
     const atNested = Promise.withResolvers();
@@ -46,20 +47,20 @@ for (const scenario of ["release", "timeout", "early", "terminate", "early-termi
       await session.initialize();
       const turn = await session.sendTurn({ turn_id: "run-one", prompt: "Fixture", poll_quota: false });
       const params = { deploy_id: 9, turn_id: "run-one" };
-      assert.deepEqual(session.hotArm({ ...params, turn_id: "stale-turn" }), { armed: false });
-      assert.deepEqual(session.hotArm(params), { armed: true, turn_id: "run-one" });
-      assert.throws(() => session.hotCanFence(params), { code: "HOT_NOT_PARKED" });
+      assert.deepEqual(session.hot.arm({ ...params, turn_id: "stale-turn" }), { armed: false });
+      assert.deepEqual(session.hot.arm(params), { armed: true, turn_id: "run-one" });
+      assert.throws(() => session.hot.canFence(params), { code: "HOT_NOT_PARKED" });
       const early = scenario.startsWith("early");
       const terminal = scenario.includes("terminat") || scenario === "early-terminal";
       const line = scenario === "release" ? undefined : terminal ? "recovery failed" : "not switched: still old";
-      if (early) session.hotRelease({ ...params, line }, terminal);
+      if (early) session.hot.release({ ...params, line }, terminal);
       nextBatch.resolve();
       await atNested.promise;
       if (!early) {
         assert.equal((await parked.promise).turn_id, "run-one");
         assert.equal(decision, undefined, "the model cannot continue while parked");
-        session.hotCanFence(params);
-        assert.deepEqual(session.hotRelease({ ...params, line }, terminal), { released: true });
+        session.hot.canFence(params);
+        assert.deepEqual(session.hot.release({ ...params, line }, terminal), { released: true });
       }
       await turn.completion;
       assert.equal(queries, 1);
@@ -72,7 +73,7 @@ for (const scenario of ["release", "timeout", "early", "terminate", "early-termi
             ? { hookSpecificOutput: { hookEventName: "PostToolBatch", additionalContext: line } }
             : {},
       );
-      assert.deepEqual(session.hotRelease(params), { released: false });
+      assert.deepEqual(session.hot.release(params), { released: false });
     } finally {
       nextBatch.resolve();
       await session.stop();
@@ -81,7 +82,7 @@ for (const scenario of ["release", "timeout", "early", "terminate", "early-termi
 }
 
 for (const scenario of ["unparked abort", "lost release", "overlapping hooks"]) {
-  test("background run_code continues after " + scenario, { timeout: 30_000 }, async (t) => {
+  test("background run_code continues after " + scenario, { timeout: HANG_MS }, async (t) => {
     const start = Promise.withResolvers(),
       parked = Promise.withResolvers();
     const events = [];
@@ -122,9 +123,9 @@ for (const scenario of ["unparked abort", "lost release", "overlapping hooks"]) 
       const turn = await session.sendTurn({ turn_id: "run", prompt: "fixture", poll_quota: false });
       if (scenario === "lost release") t.mock.timers.enable({ apis: ["setTimeout"] });
       const params = { deploy_id: 42, turn_id: "run" };
-      assert.ok(session.hotArm(params).armed);
+      assert.ok(session.hot.arm(params).armed);
       if (scenario === "unparked abort") {
-        assert.ok(session.hotRelease({ ...params, line: "batch rendezvous deadline" }).released);
+        assert.ok(session.hot.release({ ...params, line: "batch rendezvous deadline" }).released);
         assert.equal(session.activeTurn.hotGate, undefined);
       }
       start.resolve();
@@ -132,7 +133,7 @@ for (const scenario of ["unparked abort", "lost release", "overlapping hooks"]) 
         await parked.promise;
         await new Promise((resolve) => setImmediate(resolve));
         if (scenario === "lost release") t.mock.timers.tick(300_000);
-        else assert.ok(session.hotRelease(params).released);
+        else assert.ok(session.hot.release(params).released);
       }
       await turn.completion;
       assert.equal(events.filter((e) => e.event === "hot_parked").length, scenario === "unparked abort" ? 0 : 1);
@@ -145,7 +146,7 @@ for (const scenario of ["unparked abort", "lost release", "overlapping hooks"]) 
 }
 
 test("keeper EOF unblocks the host fence and parked batch before draining dispatches", {
-  timeout: 30_000,
+  timeout: HANG_MS,
 }, async () => {
   const armed = Promise.withResolvers(),
     parked = Promise.withResolvers();
@@ -167,10 +168,10 @@ test("keeper EOF unblocks the host fence and parked batch before draining dispat
   try {
     await session.initialize();
     const turn = await session.sendTurn({ prompt: "fixture", poll_quota: false });
-    assert.ok(session.hotArm({ deploy_id: 43 }).armed);
+    assert.ok(session.hot.arm({ deploy_id: 43 }).armed);
     armed.resolve();
     await parked.promise;
-    await session.hotFreeze({ deploy_id: 43 });
+    await session.hot.freeze({ deploy_id: 43 });
     const fence = session.activeTurn.hotGate.hostRelease.promise;
     let code;
     await finishBridgeOnEof(
@@ -197,7 +198,7 @@ test("keeper EOF unblocks the host fence and parked batch before draining dispat
 });
 
 test("the fence drains a late window.observe and defers the next buffered observe until release", {
-  timeout: 30_000,
+  timeout: HANG_MS,
 }, async (t) => {
   const armed = Promise.withResolvers(),
     parked = Promise.withResolvers();
@@ -269,11 +270,11 @@ test("the fence drains a late window.observe and defers the next buffered observ
         catalog_id: "fixture",
       },
     });
-    assert.ok(session.hotArm(params).armed);
+    assert.ok(session.hot.arm(params).armed);
     armed.resolve();
     await started.promise;
     let fenced = false;
-    const fence = session.hotFreeze(params).then(() => {
+    const fence = session.hot.freeze(params).then(() => {
       fenced = true;
     });
     yieldSecond.resolve();
@@ -283,7 +284,7 @@ test("the fence drains a late window.observe and defers the next buffered observ
     await fence;
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(observed, ["first"], "late callback stays local without touching the old endpoint");
-    session.hotRelease(params);
+    session.hot.release(params);
     await turn.completion;
     assert.deepEqual(observed, ["first", "late"]);
   } finally {
@@ -294,7 +295,7 @@ test("the fence drains a late window.observe and defers the next buffered observ
   }
 });
 
-test("waiting batch parks only after message_stop and exact SDK wait ID coverage", { timeout: 30_000 }, async () => {
+test("waiting batch parks only after message_stop and exact SDK wait ID coverage", { timeout: HANG_MS }, async () => {
   const armed = Promise.withResolvers(),
     tools = Promise.withResolvers(),
     stop = Promise.withResolvers(),
@@ -332,10 +333,10 @@ test("waiting batch parks only after message_stop and exact SDK wait ID coverage
   try {
     await session.initialize();
     const turn = await session.sendTurn({ turn_id: "fixture-run", prompt: "Fixture", poll_quota: false });
-    assert.ok(session.hotArm(params).armed);
+    assert.ok(session.hot.arm(params).armed);
     armed.resolve();
     await tools.promise;
-    const park = (ids) => session.hotParkWait({ ...params, tool_use_ids: ids }).parked;
+    const park = (ids) => session.hot.parkWait({ ...params, tool_use_ids: ids }).parked;
     assert.equal(park(["left", "right"]), false, "model stream still open");
     stop.resolve();
     await stopped.promise;
@@ -343,8 +344,8 @@ test("waiting batch parks only after message_stop and exact SDK wait ID coverage
     assert.equal(park(["left", "wrong"]), false, "count is not identity");
     assert.equal(park(["right", "left"]), true);
     assert.equal(events.filter((e) => e.event === "hot_parked").length, 1);
-    await session.hotFreeze(params);
-    session.hotRelease(params);
+    await session.hot.freeze(params);
+    session.hot.release(params);
     release.resolve();
     await turn.completion;
   } finally {
@@ -355,7 +356,7 @@ test("waiting batch parks only after message_stop and exact SDK wait ID coverage
   }
 });
 
-test("a turn inside one model stream can be cut once, and only with nothing open", { timeout: 30_000 }, async () => {
+test("a turn inside one model stream can be cut once, and only with nothing open", { timeout: HANG_MS }, async () => {
   const armed = Promise.withResolvers(),
     streaming = Promise.withResolvers(),
     tool = Promise.withResolvers(),
@@ -390,24 +391,24 @@ test("a turn inside one model stream can be cut once, and only with nothing open
   try {
     await session.initialize();
     const turn = await session.sendTurn({ turn_id: "stream-run", prompt: "Fixture", poll_quota: false });
-    assert.deepEqual(session.hotParkStream(params), { parked: false, reason: "not armed" }, "not armed yet");
-    assert.ok(session.hotArm(params).armed);
+    assert.deepEqual(session.hot.parkStream(params), { parked: false, reason: "not armed" }, "not armed yet");
+    assert.ok(session.hot.arm(params).armed);
     armed.resolve();
     await streaming.promise;
     assert.deepEqual(
-      session.hotParkStream({ ...params, deploy_id: 12 }),
+      session.hot.parkStream({ ...params, deploy_id: 12 }),
       { parked: false, reason: "not armed" },
       "another deployment",
     );
-    assert.deepEqual(session.hotParkStream(params), { parked: true });
-    assert.deepEqual(session.hotParkStream(params), { parked: false, reason: "already parked" }, "cut only once");
+    assert.deepEqual(session.hot.parkStream(params), { parked: true });
+    assert.deepEqual(session.hot.parkStream(params), { parked: false, reason: "already parked" }, "cut only once");
     assert.equal(events.filter((e) => e.event === "hot_parked").length, 1);
-    session.hotCanFence(params);
-    await session.hotFreeze(params);
+    session.hot.canFence(params);
+    await session.hot.freeze(params);
     tool.resolve();
     await toolSeen.promise;
     assert.equal(events.filter((e) => e.event === "hot_parked").length, 1, "later tool events stay behind the fence");
-    session.hotRelease(params);
+    session.hot.release(params);
     release.resolve();
     await turn.completion;
   } finally {
@@ -418,7 +419,7 @@ test("a turn inside one model stream can be cut once, and only with nothing open
   }
 });
 
-test("a stream with an open tool cannot be cut", { timeout: 30_000 }, async () => {
+test("a stream with an open tool cannot be cut", { timeout: HANG_MS }, async () => {
   const armed = Promise.withResolvers(),
     opened = Promise.withResolvers(),
     release = Promise.withResolvers();
@@ -444,12 +445,12 @@ test("a stream with an open tool cannot be cut", { timeout: 30_000 }, async () =
   try {
     await session.initialize();
     const turn = await session.sendTurn({ turn_id: "open-tool-run", prompt: "Fixture", poll_quota: false });
-    assert.ok(session.hotArm(params).armed);
+    assert.ok(session.hot.arm(params).armed);
     armed.resolve();
     await opened.promise;
-    assert.deepEqual(session.hotParkStream(params), { parked: false, reason: "open tools" });
-    assert.throws(() => session.hotCanFence(params), { code: "HOT_NOT_PARKED" });
-    session.hotRelease(params);
+    assert.deepEqual(session.hot.parkStream(params), { parked: false, reason: "open tools" });
+    assert.throws(() => session.hot.canFence(params), { code: "HOT_NOT_PARKED" });
+    session.hot.release(params);
     release.resolve();
     await turn.completion;
   } finally {
@@ -459,7 +460,7 @@ test("a stream with an open tool cannot be cut", { timeout: 30_000 }, async () =
   }
 });
 
-test("a long tool heartbeat is not nested SDK work", { timeout: 30_000 }, async () => {
+test("a long tool heartbeat is not nested SDK work", { timeout: HANG_MS }, async () => {
   for (const nested of [false, true]) {
     const armed = Promise.withResolvers(),
       streaming = Promise.withResolvers(),
@@ -501,14 +502,14 @@ test("a long tool heartbeat is not nested SDK work", { timeout: 30_000 }, async 
     try {
       await session.initialize();
       const turn = await session.sendTurn({ turn_id: "heartbeat-run", prompt: "Fixture", poll_quota: false });
-      assert.ok(session.hotArm(params).armed);
+      assert.ok(session.hot.arm(params).armed);
       armed.resolve();
       await streaming.promise;
       assert.deepEqual(
-        session.hotParkStream(params),
+        session.hot.parkStream(params),
         nested ? { parked: false, reason: "nested SDK work" } : { parked: true },
       );
-      session.hotRelease(params);
+      session.hot.release(params);
       release.resolve();
       await turn.completion;
     } finally {
@@ -519,7 +520,7 @@ test("a long tool heartbeat is not nested SDK work", { timeout: 30_000 }, async 
   }
 });
 
-test("hot replacement waits for the SDK result tail and background work", { timeout: 30_000 }, async () => {
+test("hot replacement waits for the SDK result tail and background work", { timeout: HANG_MS }, async () => {
   const sessionId = "native-fixture";
   const finishTurn = Promise.withResolvers();
   const finishTail = Promise.withResolvers();

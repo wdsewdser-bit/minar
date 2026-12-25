@@ -61,11 +61,11 @@ fn log_turns(release: &Path, version: &str, log: &Path) {
     );
     if version == OLD {
         // The bridge of a release before 1.0 does not say whether it can be replaced.
-        let answer = "await sendResponse(id, session.getStatus());";
-        assert!(code.contains(answer), "bridge/claude/main.mjs has no {answer}");
-        code = code.replace(
-            answer,
-            "const status = session.getStatus(); delete status.hot_replace_ready; await sendResponse(id, status);",
+        code = format!(
+            "import {{ OPERATIONS as operations }} from './operations.mjs';\n\
+             const {{ status }} = operations;\n\
+             operations.status = (session) => ({{ ...status(session), hot_replace_ready: undefined }});\n\
+             {code}"
         );
     }
     // The file is a link to the one of the source tree.

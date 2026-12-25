@@ -343,6 +343,6 @@ async fn native_and_claude_windows_give_the_same_reminders_once_per_level() {
             assert_eq!(a.len(), repeat, "{a:?}");
         }
     }
-    let need = include_str!("../../../../../../bridge/claude/session.mjs");
+    let need = include_str!("../../../../../../bridge/claude/window-switch.mjs");
     assert!(need.contains(NEED_LEDGER));
 }

@@ -6,7 +6,8 @@
 
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { isMain } from "../../bridge/is-main.mjs";
 
 const CHANGE_LOGS = ["CHANGELOG.md", "CHANGELOG.zh-CN.md"];
 
@@ -33,6 +34,6 @@ export function notes(root, tag) {
   return texts.join("\n\n---\n\n");
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (isMain(import.meta.url)) {
   console.log(notes(resolve(dirname(fileURLToPath(import.meta.url)), "../.."), process.argv[2]));
 }

@@ -7,17 +7,207 @@ import path from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { HANG_MS } from "../../test/child.mjs";
 import { INTERACTIVE } from "../channel.mjs";
 import { samePtyPrompt, statusQuota, stopTextHash } from "../interactive-hook.mjs";
 import { createInteractiveQuery, preparePtyPrompt } from "../interactive-query.mjs";
+import { buildCliArgs, LEAN_ENV } from "../launch-options.mjs";
 import { supportedModels } from "../models.mjs";
 import { checkInteractiveCli, runSelfCheck } from "../selfcheck.mjs";
-import { buildCliArgs, ClaudeBridgeSession, LEAN_ENV } from "../session.mjs";
+import { ClaudeBridgeSession } from "../session.mjs";
+
+/** What the terminal shows when the CLI asks something instead of starting. */
+const SCREENS = {
+  trust: "Quick safety check: Is this a project you created or one you trust?",
+  login: "\x1b[1mSelect login method:\x1b[0m",
+};
+/** What the PTY host says when something is wrong with it. */
+const HOST_FAILURES = {
+  "not-started": '{"event":"not_started"}\n',
+  garbage: "Traceback (most recent call last):\n",
+};
+
+const transcriptOf = ({ cfg, cwd }, sid) =>
+  path.join(cfg, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"), sid + ".jsonl");
+
+/** The files that the CLI and its hooks write to. */
+function cliFiles(args, env, dirs) {
+  const value = (name) => args[args.indexOf(name) + 1];
+  const sid = value(args.includes("--resume") ? "--resume" : "--session-id");
+  const transcript = transcriptOf(dirs, sid);
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  return {
+    value,
+    sid,
+    transcript,
+    event: (event, extra = {}) =>
+      fs.appendFileSync(
+        env.HARNESS_PTY_EVENTS,
+        JSON.stringify({ event, session_id: sid, prompt_id: "p1", ...extra }) + "\n",
+      ),
+    append: (...rows) => fs.appendFileSync(transcript, rows.map((row) => JSON.stringify(row) + "\n").join("")),
+  };
+}
+
+/** The start of the CLI: it names its transcript, unless it has a question. */
+function start(scenario, { value, sid, transcript, event }, { cfg }) {
+  if (scenario === "startup-timeout") return;
+  if (SCREENS[scenario]) return fs.writeFileSync(value("--screen"), SCREENS[scenario]);
+  event("start", { session_id: "another", transcript_path: "elsewhere" });
+  let transcript_path = transcript;
+  if (scenario === "outside") transcript_path = path.join(cfg, sid + ".jsonl");
+  if (scenario === "other-project") transcript_path = path.join(cfg, "projects", "other", sid + ".jsonl");
+  if (scenario === "link") {
+    fs.rmdirSync(path.dirname(transcript));
+    fs.symlinkSync(cfg, path.dirname(transcript), "junction");
+  }
+  event("start", { transcript_path, model: "claude-haiku-5-5" });
+}
+
+/** The answer of the CLI to the prompt. */
+function answer(scenario, { value, sid, transcript, event, append }) {
+  event("prompt", { matches: scenario !== "mismatch" });
+  if (scenario === "twice") return event("prompt", { matches: true });
+  if (scenario === "error") return event("failure", { kind: "overloaded" });
+  if (scenario === "rate") return event("failure", { kind: "rate_limit" });
+  if (scenario === "interrupt") return;
+  const usage = {
+    input_tokens: 42,
+    output_tokens: 4,
+    cache_read_input_tokens: 17,
+    cache_creation_input_tokens: 160,
+    cache_creation: { ephemeral_5m_input_tokens: 30, ephemeral_1h_input_tokens: 130 },
+  };
+  const noThinking = { ...usage, output_tokens_details: { thinking_tokens: 0 } };
+  const row = (uuid, content, extra = {}) => ({
+    type: "assistant",
+    uuid,
+    sessionId: sid,
+    message: { role: "assistant", id: "request-1", model: "claude-haiku-5-5", content, usage, ...extra },
+  });
+  const text = (value, extra) => row("text", [{ type: "text", text: value }], extra);
+  const tool = (name) =>
+    row(
+      "tool",
+      [
+        { type: "text", text: "I look. " },
+        { type: "tool_use", id: "tool", name },
+      ],
+      { usage: noThinking },
+    );
+  const toolResult = {
+    type: "user",
+    uuid: "result",
+    sessionId: sid,
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tool", content: "ran" }] },
+  };
+  const useTool = (extra) => {
+    append(tool("mcp__harness__run_code"));
+    setTimeout(() => append(toolResult, text("DONE", { id: "request-2", ...extra })), 15);
+    return "DONE";
+  };
+  const apiError = (error) => {
+    append({ ...text("API error"), isApiErrorMessage: true, error });
+    return "";
+  };
+  // Each one writes to the transcript and returns the last text, which the Stop hook reports.
+  const transcripts = {
+    late() {
+      const line = JSON.stringify(text("OK"));
+      fs.appendFileSync(transcript, line.slice(0, -4));
+      setTimeout(() => fs.appendFileSync(transcript, line.slice(-4) + "\n"), 700);
+      return "OK";
+    },
+    "slow-tool"() {
+      append(tool("mcp__harness__run_code"));
+      setTimeout(() => {
+        append(toolResult, text("DONE", { id: "request-2" }));
+        event("stop", { text_hash: stopTextHash("DONE") });
+      }, 400);
+    },
+    "empty-terminal"() {
+      append(row("end", [], { stop_reason: "end_turn" }));
+      return "";
+    },
+    missing: () => "OK",
+    "legacy-incomplete": () => undefined,
+    "wrong-text"() {
+      append(text("other", { stop_reason: "end_turn" }));
+      return "OK";
+    },
+    tool() {
+      append(tool("Bash"));
+      return "OK";
+    },
+    "tool-only"() {
+      append(tool("mcp__harness__run_code"), toolResult);
+      return "";
+    },
+    mcp: useTool,
+    "mixed-thinking": useTool,
+    "missing-usage": () => useTool({ usage: undefined }),
+    "known-zero"() {
+      append(text("", { usage: noThinking }), text("OK")); // The last row of the answer does not repeat it.
+      return "OK";
+    },
+    "row-rate": () => apiError("rate_limit"),
+    "row-login": () => apiError("authentication_failed"),
+    ok() {
+      // None of this is about the turn.
+      fs.writeFileSync(value("--screen"), SCREENS.login);
+      event("failure", { prompt_id: "p0", kind: "overloaded" });
+      append({ ...text("of a subagent"), isSidechain: true }, { ...text("elsewhere"), sessionId: "another" });
+      append(text("OK"));
+      return "OK";
+    },
+  };
+  append(row("thinking", [{ type: "thinking", thinking: "brief" }]));
+  const expected = (transcripts[scenario] ?? transcripts.ok)();
+  if (scenario === "slow-tool") return;
+  if (scenario !== "no-quota")
+    event("status", { usage: statusQuota({ five_hour: { used_percentage: 12, resets_at: 1_800_000_000 } }) });
+  event("stop", expected === undefined ? {} : { text_hash: stopTextHash(expected) });
+}
+
+/** A PTY host with a CLI that follows the scenario. */
+function fakeHost(scenario, files, { inputs, prompted, dirs }) {
+  const host = new EventEmitter();
+  host.stdout = new PassThrough();
+  host.stderr = new PassThrough();
+  const end = () => {
+    if (scenario !== "stuck") queueMicrotask(() => host.emit("close", 0));
+  };
+  host.kill = () => {
+    host.killed = true;
+    end();
+  };
+  host.stdin = new Writable({
+    write(chunk, _, done) {
+      for (const input of String(chunk).trim().split("\n").map(JSON.parse)) {
+        inputs.push(input);
+        if (input.type === "kill") end();
+        else {
+          if (scenario === "crash") {
+            host.stdout.write('{"event":"exit","code":1}\n');
+            end();
+          } else if (scenario !== "input-timeout") answer(scenario, files);
+          prompted.resolve();
+        }
+      }
+      done();
+    },
+  });
+  queueMicrotask(() => {
+    host.stdout.write(HOST_FAILURES[scenario] ?? '{"event":"started","pid":123}\n');
+    start(scenario, files, dirs);
+  });
+  return host;
+}
 
 function fixture(t, scenario, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-pty-test-"));
-  const cwd = fs.realpathSync(root);
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 70 }));
+  const dirs = { cwd: fs.realpathSync(root), cfg: path.join(root, ".harness", "claude-cli") };
   const env = {
     USERPROFILE: root,
     PATH: "fake",
@@ -28,145 +218,19 @@ function fixture(t, scenario, options = {}) {
   };
   const calls = [];
   const inputs = [];
-  const cfg = path.join(root, ".harness", "claude-cli");
-  function spawn(bin, args, spawnOpts) {
-    const value = (k) => args[args.indexOf(k) + 1];
-    const sid = value(args.includes("--resume") ? "--resume" : "--session-id");
-    const transcript = path.join(cfg, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"), sid + ".jsonl");
-    const events = spawnOpts.env.HARNESS_PTY_EVENTS;
-    const event = (event, extra = {}) =>
-      fs.appendFileSync(events, JSON.stringify({ event, session_id: sid, prompt_id: "p1", ...extra }) + "\n");
-    fs.mkdirSync(path.dirname(transcript), { recursive: true });
-    calls.push({
-      bin,
-      args,
-      env: spawnOpts.env,
-      settings: JSON.parse(fs.readFileSync(value("--settings"), "utf8")),
-      mcp: JSON.parse(fs.readFileSync(value("--mcp-config"), "utf8")),
-    });
-    const fake = new EventEmitter();
-    fake.stdout = new PassThrough();
-    fake.stderr = new PassThrough();
-    let closed = false;
-    const close = () => {
-      if (!closed) {
-        closed = true;
-        queueMicrotask(() => fake.emit("close", 0));
-      }
-    };
-    fake.kill = close;
-    fake.stdin = new Writable({
-      write(chunk, _, cb) {
-        for (const line of String(chunk).trim().split("\n")) {
-          const input = JSON.parse(line);
-          inputs.push(input);
-          if (input.type === "kill") {
-            close();
-            continue;
-          }
-          if (scenario === "input-timeout") continue;
-          event("prompt", { matches: scenario !== "mismatch" });
-          if (scenario === "error" || scenario === "rate") {
-            event("failure", { kind: scenario === "rate" ? "rate_limit" : "overloaded" });
-            continue;
-          }
-          if (scenario === "interrupt") continue;
-          if (scenario === "crash") {
-            fake.stdout.write('{"event":"exit","code":1}\n');
-            close();
-            continue;
-          }
-          const usage = {
-            input_tokens: 42,
-            output_tokens: 4,
-            cache_read_input_tokens: 17,
-            cache_creation_input_tokens: 160,
-            cache_creation: { ephemeral_5m_input_tokens: 30, ephemeral_1h_input_tokens: 130 },
-          };
-          const row = (uuid, content, extra = {}) => ({
-            type: "assistant",
-            uuid,
-            sessionId: sid,
-            message: { role: "assistant", id: "request-1", model: "claude-haiku-5-5", content, usage, ...extra },
-          });
-          const append = (...rows) => fs.appendFileSync(transcript, rows.map((r) => JSON.stringify(r) + "\n").join(""));
-          const tool = () => ({
-            type: "tool_use",
-            id: "tool",
-            name: scenario === "tool" ? "Bash" : "mcp__harness__run_code",
-          });
-          const result = {
-            type: "user",
-            uuid: "result",
-            sessionId: sid,
-            message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tool", content: "ran" }] },
-          };
-          const text = (s, extra) => row("text", [{ type: "text", text: s }], extra);
-          append(row("thinking", [{ type: "thinking", thinking: "brief" }]));
-          if (scenario === "slow-tool") {
-            append(row("tool", [tool()]));
-            setTimeout(() => {
-              append(result, text("DONE", { id: "request-2" }));
-              event("stop", { text_hash: stopTextHash("DONE") });
-            }, 400);
-            continue;
-          }
-          let expected = "OK";
-          if (scenario === "late") {
-            const line = JSON.stringify(text("OK"));
-            fs.appendFileSync(transcript, line.slice(0, -4));
-            setTimeout(() => fs.appendFileSync(transcript, line.slice(-4) + "\n"), 700);
-          } else if (scenario === "empty-terminal") {
-            append(row("end", [], { stop_reason: "end_turn" }));
-            expected = "";
-          } else if (["missing", "wrong-text", "legacy-incomplete"].includes(scenario)) {
-            if (scenario === "wrong-text") append(text("other", { stop_reason: "end_turn" }));
-          } else if (["tool", "mcp", "tool-only", "mixed-thinking", "missing-usage"].includes(scenario)) {
-            append(row("tool", [tool()], { usage: { ...usage, output_tokens_details: { thinking_tokens: 0 } } }));
-            if (scenario === "tool-only") {
-              append(result);
-              expected = "";
-            } else if (scenario !== "tool") {
-              expected = "DONE";
-              setTimeout(
-                () =>
-                  append(
-                    result,
-                    text("DONE", { id: "request-2", ...(scenario === "missing-usage" ? { usage: undefined } : {}) }),
-                  ),
-                15,
-              );
-            }
-          } else {
-            append(
-              text(
-                "OK",
-                scenario === "known-zero" ? { usage: { ...usage, output_tokens_details: { thinking_tokens: 0 } } } : {},
-              ),
-            );
-          }
-          if (scenario !== "no-quota")
-            event("status", { usage: statusQuota({ five_hour: { used_percentage: 12, resets_at: 1_800_000_000 } }) });
-          event("stop", scenario === "legacy-incomplete" ? {} : { text_hash: stopTextHash(expected) });
-        }
-        cb();
-      },
-    });
-    queueMicrotask(() => {
-      fake.stdout.write('{"event":"started","pid":123}\n');
-      if (scenario === "trust")
-        fs.writeFileSync(value("--screen"), "Quick safety check: Is this a project you created or one you trust?");
-      if (!["trust", "startup-timeout"].includes(scenario))
-        event("start", { transcript_path: transcript, model: "claude-haiku-5-5" });
-    });
-    return fake;
-  }
+  const prompted = Promise.withResolvers();
   const query = createInteractiveQuery({
     buildCliArgs,
     leanEnv: LEAN_ENV,
     env,
-    spawn,
     python: "fake-python",
+    spawn(bin, args, { env }) {
+      const files = cliFiles(args, env, dirs);
+      const json = (name) => JSON.parse(fs.readFileSync(files.value(name), "utf8"));
+      const host = fakeHost(scenario, files, { inputs, prompted, dirs });
+      calls.push({ bin, args, env, host, settings: json("--settings"), mcp: json("--mcp-config") });
+      return host;
+    },
     // Only the test of a limit makes that limit short.
     bootMs: 60_000,
     promptMs: 60_000,
@@ -178,13 +242,14 @@ function fixture(t, scenario, options = {}) {
     ...options,
   });
   return {
+    ...dirs,
     calls,
     inputs,
+    /** Settled once the CLI has the prompt. */
+    prompted: prompted.promise,
     query,
-    cwd,
-    cfg,
     options: {
-      cwd,
+      cwd: dirs.cwd,
       pathToClaudeCodeExecutable: "fake-claude.exe",
       model: "claude-haiku-5-5",
       effort: "low",
@@ -239,10 +304,9 @@ test("spawns only interactive CLI, derives SDK-shaped frames and quota, then clo
   assert.deepEqual(f.inputs, [{ type: "input", text: "hello", paste: true }, { type: "kill" }]);
   const { args, env, mcp } = f.calls[0];
   // The startup sweep finds a crashed bridge's token directory by this pid.
-  assert.match(
-    path.basename(path.dirname(args[args.indexOf("--mcp-config") + 1])),
-    new RegExp("^harness-claude-pty-" + process.pid + "-"),
-  );
+  const launchFiles = path.dirname(args[args.indexOf("--mcp-config") + 1]);
+  assert.match(path.basename(launchFiles), new RegExp("^harness-claude-pty-" + process.pid + "-"));
+  assert.equal(fs.existsSync(launchFiles), false);
   for (const key of ["-p", "--input-format", "--output-format"]) assert.ok(!args.includes(key), key);
   assert.equal(args[args.indexOf("--tools") + 1], "");
   assert.equal(args[args.indexOf("--allowedTools") + 1], "mcp__harness__*");
@@ -276,7 +340,7 @@ for (const scenario of ["missing", "wrong-text", "legacy-incomplete"]) {
 }
 
 test("an immediate complete record does not wait for the transcript deadline or quota", {
-  timeout: 30_000,
+  timeout: HANG_MS,
 }, async (t) => {
   const f = fixture(t, "no-quota");
   const frames = await collect(f.query({ prompt: "hello", options: f.options }));
@@ -377,7 +441,7 @@ test("resumes only the isolated transcript and does not replay old assistant row
   const options = { ...f.options, resume: sid };
   await assert.rejects(collect(f.query({ prompt: "hello", options })), { code: "PTY_RESUME_NOT_FOUND" });
   assert.equal(f.calls.length, 0);
-  const transcript = path.join(f.cfg, "projects", f.cwd.replace(/[^a-zA-Z0-9]/g, "-"), sid + ".jsonl");
+  const transcript = transcriptOf(f, sid);
   fs.mkdirSync(path.dirname(transcript), { recursive: true });
   fs.writeFileSync(
     transcript,
@@ -390,31 +454,93 @@ test("resumes only the isolated transcript and does not replay old assistant row
   assert.equal(frames.at(-1).result, "OK");
   assert.equal(f.calls[0].args[f.calls[0].args.indexOf("--resume") + 1], sid);
   assert.ok(!f.calls[0].args.includes("--session-id"));
+
+  const other = fixture(t, "other-project");
+  fs.mkdirSync(path.dirname(transcriptOf(other, sid)), { recursive: true });
+  fs.writeFileSync(transcriptOf(other, sid), "");
+  await assert.rejects(collect(other.query({ prompt: "hello", options: { ...other.options, resume: sid } })), {
+    code: "PTY_RESUME_NOT_FOUND",
+  });
+  assert.equal(other.inputs.length, 1, "the prompt does not go to another conversation");
 });
 
+const BEFORE_THE_PROMPT = ["trust", "login", "startup-timeout", "not-started", "garbage", "outside", "link"];
 for (const [scenario, code, limit] of [
   ["trust", "PTY_WORKSPACE_UNTRUSTED"],
+  ["login", "PTY_LOGIN_REQUIRED"],
   ["startup-timeout", "PTY_START_TIMEOUT", { bootMs: 50 }],
+  ["not-started", "PTY_SPAWN_FAILED"],
+  ["garbage", "PTY_PROTOCOL_ERROR"],
+  ["outside", "PTY_TRANSCRIPT_UNSAFE"],
+  ["link", "PTY_TRANSCRIPT_UNSAFE"],
   ["input-timeout", "PTY_PROMPT_TIMEOUT", { promptMs: 50 }],
   ["mismatch", "PTY_PROMPT_MISMATCH"],
+  ["twice", "PTY_PROMPT_MISMATCH"],
   ["crash", "PTY_CLI_EXIT"],
   ["error", "PTY_API_FAILED"],
   ["rate", "PTY_RATE_LIMIT"],
   ["tool", "PTY_UNEXPECTED_TOOL"],
+  ["row-rate", "PTY_RATE_LIMIT"],
+  ["row-login", "PTY_LOGIN_REQUIRED"],
 ]) {
   test("PTY terminates and fails explicitly: " + scenario, async (t) => {
     const f = fixture(t, scenario, limit);
     await assert.rejects(collect(f.query({ prompt: "hello", options: f.options })), { code });
     assert.equal(f.inputs.at(-1).type, "kill");
-    if (scenario === "trust" || scenario === "startup-timeout") assert.equal(f.inputs.length, 1);
+    if (BEFORE_THE_PROMPT.includes(scenario)) assert.equal(f.inputs.length, 1);
   });
 }
+
+test("what the interactive CLI cannot do is refused before anything starts", async (t) => {
+  for (const [change, code] of [
+    [{ resumeSessionAt: "a1" }, "PTY_REWIND_UNAVAILABLE"],
+    [{ forkSession: true }, "PTY_REWIND_UNAVAILABLE"],
+    [{ persistSession: false }, "PTY_REWIND_UNAVAILABLE"],
+    [{ hooks: {} }, "PTY_HANDOFF_UNAVAILABLE"],
+    [{ pathToClaudeCodeExecutable: undefined }, "PTY_CLI_MISSING"],
+    [{ resume: "../elsewhere" }, "PTY_INVALID_SESSION"],
+  ]) {
+    const f = fixture(t, "ok");
+    await assert.rejects(collect(f.query({ prompt: "hello", options: { ...f.options, ...change } })), { code });
+    assert.equal(f.calls.length, 0);
+  }
+});
+
+test("a query that someone closes fails, and one that its caller stops just ends", async (t) => {
+  const closed = fixture(t, "interrupt");
+  const query = closed.query({ prompt: "hello", options: closed.options });
+  const failure = assert.rejects(collect(query), { code: "PTY_QUERY_CLOSED" });
+  await closed.prompted;
+  await query.close();
+  await failure;
+
+  const stopped = fixture(t, "interrupt");
+  const abortController = new AbortController();
+  const frames = collect(stopped.query({ prompt: "hello", options: { ...stopped.options, abortController } }));
+  await stopped.prompted;
+  abortController.abort();
+  assert.deepEqual(await frames, []);
+
+  const unused = fixture(t, "ok");
+  await unused.query({ prompt: "hello", options: unused.options }).close();
+  assert.equal(unused.calls.length, 0);
+  for (const { inputs } of [closed, stopped]) assert.equal(inputs.at(-1).type, "kill");
+});
+
+test("a PTY host that does not end is an error, for the turn and for everyone who closes it", async (t) => {
+  const f = fixture(t, "stuck", { killMs: 20 });
+  const query = f.query({ prompt: "hello", options: f.options });
+  await assert.rejects(collect(query), { code: "PTY_EXIT_UNCONFIRMED" });
+  await assert.rejects(query.close(), { code: "PTY_EXIT_UNCONFIRMED" });
+  assert.equal(f.calls[0].host.killed, true);
+});
 
 test("self-check no-login is explicit and does not load SDK", async (t) => {
   const f = fixture(t, "ok");
   let count = 0;
   const options = {
     platform: "win32",
+    cliExecutable: "C:/fake/claude.exe",
     inherited: { USERPROFILE: path.dirname(path.dirname(f.cfg)), CLAUDE_CODE_ENTRYPOINT: "inherited" },
     pythonCheck: async () => true,
     cliRunner: async (_exe, args, opts) => {
@@ -455,8 +581,8 @@ test("session rejects unsupported modes, tools, forks, and steer; interrupt conf
   await s.initialize({ cwd: f.cwd, model: "claude-haiku-5-5" });
   await assert.rejects(s.sendTurn({ prompt: "hi", transport: "sdk" }), { code: "PTY_NO_SDK_FALLBACK" });
   await assert.rejects(s.sendTurn({ prompt: "hi", context_handoff: {} }), { code: "PTY_HANDOFF_UNAVAILABLE" });
-  await assert.rejects(s.sendTurn({ prompt: "hi", use_safe_anchor: true }), { code: "PTY_REWIND_UNAVAILABLE" });
-  await assert.rejects(s.cacheKeepalive(), { code: "PTY_KEEPALIVE_UNAVAILABLE" });
+  await assert.rejects(s.sendTurn({ prompt: "hi", resume_session_at: "a1" }), { code: "PTY_REWIND_UNAVAILABLE" });
+  await assert.rejects(s.cache.keepalive(), { code: "PTY_KEEPALIVE_UNAVAILABLE" });
   await assert.rejects(s.sampleUsage(), { code: "PTY_FRESH_QUOTA_UNAVAILABLE" });
   const turn = await s.sendTurn({ prompt: "hi" });
   await assert.rejects(s.steer("new input"), { code: "PTY_STEER_UNAVAILABLE" });

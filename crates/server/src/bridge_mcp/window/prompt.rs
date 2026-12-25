@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Same words the Claude host gives for `need_ledger` (bridge/claude/session.mjs).
+/// Same words the Claude host gives for `need_ledger` (bridge/claude/window-switch.mjs).
 pub(super) const NEED_LEDGER: &str = "Ledger is stale. Call ledger_append with the latest progress, next_step and edit anchors, then immediately call context(action:new) yourself. Do not leave the switch for the user to confirm.";
 pub(super) const CALL_NEW: &str = "Call context(action:new) yourself; do not leave the switch to the user for confirmation. Call it immediately after writing the ledger.";
 pub(super) const LEDGER_BYTES: usize = 24 * 1024;
