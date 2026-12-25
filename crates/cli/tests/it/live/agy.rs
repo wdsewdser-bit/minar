@@ -3,10 +3,7 @@
 //! 运行方式：
 //!   cargo test -p harness-cli --test agy_live -- --ignored --nocapture
 
-#[path = "support/free_port.rs"]
-mod free_port;
-
-use free_port::free_port;
+use crate::support::free_port;
 use std::{
     collections::HashSet,
     io::{Read, Write},

@@ -1,8 +1,6 @@
 //! Real keeper + two brain processes + locked SDK, but a loopback scripted provider.
-#[path = "support/free_port.rs"]
-mod free_port;
 
-use free_port::free_port;
+use crate::support::free_port;
 use futures_util::{SinkExt, StreamExt};
 use harness_cli::config::{AppConfig, ProviderConfig};
 use harness_store::{Store, StoreConfig};

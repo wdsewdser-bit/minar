@@ -1,9 +1,7 @@
 //! The ChatGPT logins in the key store.
 use super::auth::{AuthError, TokenSet};
-use crate::{
-    key_store::{KeyStoreError, Slot},
-    quota_reset::Cooldown,
-};
+use crate::key_store::{KeyStoreError, Slot};
+use crate::quota_reset::Cooldown;
 
 pub trait TokenKeyring: Send + Sync + 'static {
     fn load(&self) -> Result<Option<TokenSet>, AuthError>;

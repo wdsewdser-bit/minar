@@ -1,51 +1,31 @@
-// Shared fixture from client.rs; this file is included, not an independent test target.
+//! What one client does shows up in the others: the command line and a browser beside it.
+
+use super::*;
+
 impl TestRpc {
-    async fn browser(f: &Fixture) -> Self {
+    pub(super) async fn browser(f: &Fixture) -> Self {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let response = reqwest::Client::new()
             .post(format!("{}/auth/pair/consume", f.url))
             .header("Origin", &f.url)
             .header("Content-Type", "application/json")
-            .body(
-                json!({"code_or_token":f.code(),"label":"web fixture","client_kind":"web"})
-                    .to_string(),
-            )
+            .body(json!({"code_or_token":f.code(),"label":"web fixture","client_kind":"web"}).to_string())
             .send()
             .await
             .unwrap();
         assert!(response.status().is_success());
-        let cookie = response
-            .headers()
-            .get("set-cookie")
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
-        let mut request = format!("{}/rpc", f.url.replacen("http", "ws", 1))
-            .into_client_request()
-            .unwrap();
-        request
-            .headers_mut()
-            .insert("Origin", f.url.parse().unwrap());
-        request
-            .headers_mut()
-            .insert("Cookie", cookie.parse().unwrap());
-        request
-            .headers_mut()
-            .insert("Sec-WebSocket-Protocol", "harness.rpc.v1".parse().unwrap());
+        let cookie =
+            response.headers().get("set-cookie").unwrap().to_str().unwrap().split(';').next().unwrap().to_owned();
+        let mut request = format!("{}/rpc", f.url.replacen("http", "ws", 1)).into_client_request().unwrap();
+        request.headers_mut().insert("Origin", f.url.parse().unwrap());
+        request.headers_mut().insert("Cookie", cookie.parse().unwrap());
+        request.headers_mut().insert("Sec-WebSocket-Protocol", "harness.rpc.v1".parse().unwrap());
         let (ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-        let mut rpc = Self {
-            ws,
-            id: 0,
-            notifications: Default::default(),
-        };
+        let mut rpc = Self { ws, id: 0, notifications: Default::default() };
         rpc.call("initialize",json!({"client":{"name":"web","version":"fixture"},"protocol":{"major":1,"min_minor":0,"max_minor":0},"features":["ephemeral_blocks_v1"],"client_instance_id":"web-sync-test"})).await;
         rpc
     }
-    async fn notification(&mut self) -> Value {
+    pub(super) async fn notification(&mut self) -> Value {
         if let Some(value) = self.notifications.pop_front() {
             return value;
         }
@@ -60,7 +40,7 @@ impl TestRpc {
         .await
         .expect("web notification timeout")
     }
-    async fn until(&mut self, method: &str, kind: Option<&str>) -> Value {
+    pub(super) async fn until(&mut self, method: &str, kind: Option<&str>) -> Value {
         loop {
             let v = self.notification().await;
             if v["method"] == method && kind.is_none_or(|k| v["params"]["type"] == k) {
@@ -68,12 +48,8 @@ impl TestRpc {
             }
         }
     }
-    async fn baseline(&mut self, ids: &[&str], global: bool) -> Vec<Value> {
-        self.call(
-            "event.subscribe",
-            json!({"session_ids":ids,"include_global":global,"mode":"baseline"}),
-        )
-        .await;
+    pub(super) async fn baseline(&mut self, ids: &[&str], global: bool) -> Vec<Value> {
+        self.call("event.subscribe", json!({"session_ids":ids,"include_global":global,"mode":"baseline"})).await;
         let mut events = vec![];
         loop {
             let event = self.notification().await;
@@ -84,7 +60,7 @@ impl TestRpc {
             }
         }
     }
-    async fn send(&mut self, sid: &str, text: &str) -> Value {
+    pub(super) async fn send(&mut self, sid: &str, text: &str) -> Value {
         let summary = self.call("session.get", json!({"session_id":sid})).await;
         self.call("turn.send",json!({"session_id":sid,"expected_seq":summary["view_revision"],"content":[{"type":"text","text":text}],"delivery":"queue"})).await
     }
@@ -115,13 +91,7 @@ impl Interactive {
         Self { process, out, err }
     }
     fn write(&mut self, text: &str) {
-        self.process
-            .0
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(text.as_bytes())
-            .unwrap();
+        self.process.0.stdin.as_mut().unwrap().write_all(text.as_bytes()).unwrap();
     }
     async fn wait_text(&mut self, text: &str, stderr: bool) {
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -143,12 +113,7 @@ impl Interactive {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(status) = self.process.0.try_wait().unwrap() {
-                assert_eq!(
-                    status.code(),
-                    Some(expected),
-                    "{}",
-                    std::fs::read_to_string(&self.err).unwrap()
-                );
+                assert_eq!(status.code(), Some(expected), "{}", std::fs::read_to_string(&self.err).unwrap());
                 return;
             }
             assert!(Instant::now() < deadline);
@@ -167,52 +132,27 @@ async fn bidirectional_web_cli_synchronization() {
     // CLI-created session arrives on global without a list refresh, then full history is replayable.
     let mut cli = Interactive::start(&f, &["run", "SLOW_TEST"], "cli-created");
     let listed = web.until("event", Some("session.listed")).await;
-    let sid = listed["params"]["data"]["session_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let sid = listed["params"]["data"]["session_id"].as_str().unwrap().to_owned();
     let baseline = web.baseline(&[&sid], true).await;
-    let mut timeline: Vec<Value> = baseline
-        .iter()
-        .flat_map(|v| {
-            v["params"]["timeline"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .cloned()
-        })
-        .collect();
+    let mut timeline: Vec<Value> =
+        baseline.iter().flat_map(|v| v["params"]["timeline"].as_array().into_iter().flatten().cloned()).collect();
     let mut running = timeline.iter().any(|v| v["type"] == "run.started");
     let mut streamed = baseline
         .iter()
         .flat_map(|v| v["params"]["live_blocks"].as_array().into_iter().flatten())
-        .any(|b| {
-            b["text"]
-                .as_str()
-                .is_some_and(|t| t.contains("slow prefix"))
-        });
+        .any(|b| b["text"].as_str().is_some_and(|t| t.contains("slow prefix")));
     while !running || !streamed {
         let v = web.notification().await;
         running |= v["params"]["type"] == "run.started";
-        streamed |= v["method"] == "stream.snapshot"
-            && v["params"]["text"]
-                .as_str()
-                .is_some_and(|t| t.contains("slow prefix"));
+        streamed |=
+            v["method"] == "stream.snapshot" && v["params"]["text"].as_str().is_some_and(|t| t.contains("slow prefix"));
         if v["method"] == "event" {
             timeline.push(v["params"].clone());
         }
     }
-    assert_eq!(
-        web.call("session.get", json!({"session_id":sid})).await["summary"]["state"],
-        "running"
-    );
-    let run = timeline
-        .iter()
-        .find(|v| v["type"] == "run.started")
-        .unwrap()["data"]["run_id"]
-        .clone();
-    web.call("turn.interrupt", json!({"session_id":sid,"run_id":run}))
-        .await;
+    assert_eq!(web.call("session.get", json!({"session_id":sid})).await["summary"]["state"], "running");
+    let run = timeline.iter().find(|v| v["type"] == "run.started").unwrap()["data"]["run_id"].clone();
+    web.call("turn.interrupt", json!({"session_id":sid,"run_id":run})).await;
     cli.finish(130).await;
     let history = web.baseline(&[&sid], true).await;
     assert!(history
@@ -226,9 +166,7 @@ async fn bidirectional_web_cli_synchronization() {
     fresh_chat.write("/exit\n");
     fresh_chat.finish(0).await;
     web.baseline(&[&sid], true).await;
-    println!(
-        "sync 1: CLI run/chat --new -> web global directory, history, live state and web stop: OK"
-    );
+    println!("sync 1: CLI run/chat --new -> web global directory, history, live state and web stop: OK");
 
     // Web-originated ongoing run: attach CLI after prefix, recover previous history and partial output.
     let mut follower = Interactive::start(&f, &["chat", "--session", &sid], "idle-follow");
@@ -238,11 +176,7 @@ async fn bidirectional_web_cli_synchronization() {
     follower.wait_text("slow prefix", false).await;
     follower.wait_text("[running:", true).await;
     let current = web.until("event", Some("run.started")).await;
-    web.call(
-        "turn.interrupt",
-        json!({"session_id":sid,"run_id":current["params"]["data"]["run_id"]}),
-    )
-    .await;
+    web.call("turn.interrupt", json!({"session_id":sid,"run_id":current["params"]["data"]["run_id"]})).await;
     follower.wait_text("[run cancelled:", true).await;
     follower.write("/exit\n");
     follower.finish(0).await;
@@ -251,10 +185,7 @@ async fn bidirectional_web_cli_synchronization() {
     web.send(&sid, "SLOW_TEST MIDSTREAM").await;
     loop {
         let v = web.until("stream.snapshot", None).await;
-        if v["params"]["text"]
-            .as_str()
-            .is_some_and(|s| s.contains("slow prefix"))
-        {
+        if v["params"]["text"].as_str().is_some_and(|s| s.contains("slow prefix")) {
             break;
         }
     }
@@ -271,10 +202,7 @@ async fn bidirectional_web_cli_synchronization() {
 
     // Attach during pending approval: replay must show only the unresolved request.
     for terminal_answers in [false, true] {
-        let ws = f
-            .dir
-            .path()
-            .join(format!("sync-approval-{terminal_answers}"));
+        let ws = f.dir.path().join(format!("sync-approval-{terminal_answers}"));
         std::fs::create_dir(&ws).unwrap();
         let approval_sid = f.session(&ws).await;
         web.baseline(&[&approval_sid], true).await;
@@ -283,18 +211,18 @@ async fn bidirectional_web_cli_synchronization() {
         let mut terminal = Interactive::start(
             &f,
             &["chat", "--session", &approval_sid],
-            if terminal_answers {
-                "terminal-answer"
-            } else {
-                "web-answer"
-            },
+            if terminal_answers { "terminal-answer" } else { "web-answer" },
         );
         terminal.wait_text("[approval:", true).await;
         terminal.wait_text("[tool:", true).await;
         if terminal_answers {
             terminal.write("/approve once\n");
         } else {
-            web.call("permission.reply",json!({"permission_id":approval["params"]["data"]["permission_id"],"decision":"once"})).await;
+            web.call(
+                "permission.reply",
+                json!({"permission_id":approval["params"]["data"]["permission_id"],"decision":"once"}),
+            )
+            .await;
             terminal.wait_text("[approval resolved:", true).await;
             terminal.write("/approve reject\n");
         }
@@ -305,22 +233,11 @@ async fn bidirectional_web_cli_synchronization() {
         terminal.finish(0).await;
         assert!(ws.join("approved.txt").exists());
         let replay = web.baseline(&[&approval_sid], true).await;
-        let events: Vec<_> = replay
-            .iter()
-            .flat_map(|v| v["params"]["timeline"].as_array().into_iter().flatten())
-            .collect();
+        let events: Vec<_> =
+            replay.iter().flat_map(|v| v["params"]["timeline"].as_array().into_iter().flatten()).collect();
+        assert_eq!(events.iter().filter(|e| e["type"] == "permission.resolved").count(), 1);
         assert_eq!(
-            events
-                .iter()
-                .filter(|e| e["type"] == "permission.resolved")
-                .count(),
-            1
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| e["type"] == "input.enqueued")
-                .count(),
+            events.iter().filter(|e| e["type"] == "input.enqueued").count(),
             1,
             "late approval answer must not send a prompt"
         );
@@ -329,18 +246,11 @@ async fn bidirectional_web_cli_synchronization() {
     std::fs::create_dir(&cli_ws).unwrap();
     let cli_sid = f.session(&cli_ws).await;
     web.baseline(&[&cli_sid], true).await;
-    let mut cli_run = Interactive::start(
-        &f,
-        &["run", "APPROVE_TEST", "--session", &cli_sid],
-        "run-web-approval",
-    );
+    let mut cli_run = Interactive::start(&f, &["run", "APPROVE_TEST", "--session", &cli_sid], "run-web-approval");
     let request = web.until("event", Some("permission.requested")).await;
     cli_run.wait_text("[approval:", true).await;
-    web.call(
-        "permission.reply",
-        json!({"permission_id":request["params"]["data"]["permission_id"],"decision":"once"}),
-    )
-    .await;
+    web.call("permission.reply", json!({"permission_id":request["params"]["data"]["permission_id"],"decision":"once"}))
+        .await;
     cli_run.finish(0).await;
     assert!(cli_ws.join("approved.txt").exists());
     println!("sync 3: web/CLI approval answers broadcast, resolved requests removed, late answer ignored: OK");
@@ -353,12 +263,7 @@ async fn bidirectional_web_cli_synchronization() {
     let web_list = web.call("session.list", json!({"limit":500})).await;
     let cli_list = f.cli(&["sessions"], "");
     assert_eq!(cli_list.0, 0);
-    let rows: Vec<Vec<_>> = cli_list
-        .1
-        .lines()
-        .skip(1)
-        .map(|l| l.split('\t').collect())
-        .collect();
+    let rows: Vec<Vec<_>> = cli_list.1.lines().skip(1).map(|l| l.split('\t').collect()).collect();
     let web_items = web_list["items"].as_array().unwrap();
     assert_eq!(rows.len(), web_items.len());
     for (row, item) in rows.iter().zip(web_items) {

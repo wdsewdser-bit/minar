@@ -16,7 +16,7 @@ workspace = true
 [dependencies]
 harness-context.workspace = true
 harness-process.workspace = true
-harness-providers = { workspace = true, features = ["chatgpt-experimental"] }
+harness-providers.workspace = true
 harness-runtime.workspace = true
 harness-server-core.workspace = true
 harness-store.workspace = true

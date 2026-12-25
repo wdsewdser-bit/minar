@@ -298,7 +298,7 @@ async fn hot_late_confirmation_allows_next_deployment() {
     .unwrap();
 }
 
-#[path = "../../tests/support/free_port.rs"]
+#[path = "../../tests/it/support/free_port.rs"]
 mod free_port;
 
 /// Nothing listens: connections are refused, like a brain that never bound its port.

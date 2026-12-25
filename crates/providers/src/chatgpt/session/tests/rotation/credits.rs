@@ -1,6 +1,7 @@
 //! Paid credits, used once every subscription is used up.
 
 use super::*;
+use crate::chatgpt::quota::QuotaSnapshot;
 
 fn sample_credits(account: &Account, credits: Value) {
     account.quota.lock().unwrap().observe_usage(&json!({"credits": credits}), quota_now_ms());

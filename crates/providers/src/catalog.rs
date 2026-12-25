@@ -1019,6 +1019,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::user_env;
     #[tokio::test]
     async fn r2_workbuddy_unlistening_bridge_has_specific_reason() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

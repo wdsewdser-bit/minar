@@ -22,7 +22,6 @@ use tokio_util::sync::CancellationToken;
 use super::auth::AuthError;
 use super::keyring::{AccountVault, OsAccountVault};
 use super::native::NativeOAuth;
-use super::quota::QuotaSnapshot;
 use super::{persistent, TokenSet};
 
 pub use super::keyring::FastMode;
@@ -48,7 +47,7 @@ pub struct ChatGptSession {
     persistent_runs: Mutex<std::collections::HashMap<String, (String, chrono::DateTime<chrono::Utc>)>>,
     prepared: Arc<Mutex<PreparedAdapters>>,
     #[cfg(feature = "test-support")]
-    test_quota: Arc<Mutex<QuotaSnapshot>>,
+    test_quota: Arc<Mutex<super::quota::QuotaSnapshot>>,
     stream_client: OnceLock<reqwest::Client>,
     /// Account key -> when its image quota is back. Images are metered separately from chat.
     image_cooldowns: Mutex<std::collections::HashMap<String, i64>>,
