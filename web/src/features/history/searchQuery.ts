@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
 import type { TextChunk } from "../../rpc/methods.ts";
 import type { HistorySearchHit, HistorySearchResult } from "../../rpc/wire.ts";
@@ -26,7 +27,7 @@ export function searchSessionHistory(
   cursor?: string,
 ): Promise<HistorySearchResult> {
   const query = historyQuery(raw);
-  if (!query) return Promise.reject(new Error("请输入 2–128 个字符"));
+  if (!query) return Promise.reject(new Error(t("Enter 2 to 128 characters")));
   return client.call("history.search", {
     session_id: sessionId,
     query,
@@ -51,7 +52,7 @@ export async function readHistoryText(
     typeof result.text !== "string" ||
     (result.next_offset !== null && (!Number.isSafeInteger(result.next_offset) || result.next_offset <= offset))
   ) {
-    throw new Error("正文分页无效");
+    throw new Error(t("This part of the text does not exist"));
   }
   return result;
 }
@@ -61,7 +62,7 @@ export async function readHistoryAnchor(
   sessionId: string,
   hit: HistorySearchHit,
 ): Promise<TextChunk> {
-  if (!/^[1-9]\d*$/.test(hit.seq)) throw new Error("历史位置无效");
+  if (!/^[1-9]\d*$/.test(hit.seq)) throw new Error(t("This place in the history does not exist"));
   const seq = BigInt(hit.seq);
   const page = await client.call("session.events", {
     session_id: sessionId,
@@ -80,7 +81,7 @@ export async function readHistoryAnchor(
         (e.type === "message.finalized" && e.data.role === hit.role)),
   );
   // Do not turn a stale/deleted hit into a read of whichever message is nearby.
-  if (!found) throw new Error("找不到这条历史消息，可能已被删除。请重新搜索。");
+  if (!found) throw new Error(t("The message was not found, it may be deleted. Search again."));
   if (typeof found.data.text !== "string" || found.data.content_deferred === true) {
     return readHistoryText(client, sessionId, hit, 0);
   }
@@ -116,7 +117,8 @@ export async function searchHistoryBatch(
     try {
       const page = await searchSessionHistory(client, target.session_id, text, target.cursor);
       if (!current()) return;
-      if (target.cursor && page.next_cursor === target.cursor) throw new Error("搜索游标没有前进，请重新搜索。");
+      if (target.cursor && page.next_cursor === target.cursor)
+        throw new Error(t("The search does not get any further. Search again."));
       skipped += page.skipped_messages;
       for (const hit of page.hits) hits.push({ ...hit, target });
       if (page.next_cursor) remaining.push({ ...target, cursor: page.next_cursor });

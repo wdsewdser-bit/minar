@@ -27,6 +27,7 @@ import { type InputWithdrawal, withdrawInput } from "../features/timeline/withdr
 import { createPromptCache } from "../features/usage/createPromptCache.ts";
 import { createSystemHealth } from "../features/usage/createSystemHealth.ts";
 import { createUsagePolling } from "../features/usage/createUsagePolling.ts";
+import { t } from "../i18n/translate.ts";
 import { hasActiveModal } from "../lib/modalStack.ts";
 import { inspectorOpenPref, inspectorTabPref } from "../lib/prefs.ts";
 import { createSafeRpc } from "../rpc/safeRpc.ts";
@@ -126,7 +127,7 @@ export function createApp() {
       },
       onLoginRevoked: () => {
         auth.setAuthSession(null);
-        dispatch({ type: "notice.push", message: "设备已被撤销或已过期，请重新配对" });
+        dispatch({ type: "notice.push", message: t("This device was removed or has expired. Pair it again") });
       },
       later: () => ({
         client,

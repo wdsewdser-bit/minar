@@ -1,4 +1,5 @@
 import { For, Show } from "solid-js";
+import { count, t } from "../../i18n/translate.ts";
 import type { HistorySearch } from "./createHistorySearch.ts";
 import { HitSnippet, HitSource } from "./HistoryHit.tsx";
 import type { ScopedHit } from "./searchQuery.ts";
@@ -15,7 +16,7 @@ function SearchState(props: { search: HistorySearch }) {
   return (
     <>
       <Show when={props.search.busy()}>
-        <p role="status">正在搜索…</p>
+        <p role="status">{t("Searching…")}</p>
       </Show>
       <Show when={props.search.error()}>
         <p class="warn-text" role="alert">
@@ -23,15 +24,21 @@ function SearchState(props: { search: HistorySearch }) {
         </p>
       </Show>
       <Show when={nothing()}>
-        <p role="status">没有找到匹配的消息。</p>
+        <p role="status">{t("No message found.")}</p>
       </Show>
       <Show when={props.search.failed().length}>
         <p class="warn-text" role="status">
-          {props.search.failed().length} 个会话搜索失败，结果不完整，请重新搜索。
+          {count(
+            props.search.failed().length,
+            "{n} session could not be searched, so the results are not complete. Search again.",
+            "{n} sessions could not be searched, so the results are not complete. Search again.",
+          )}
         </p>
       </Show>
       <Show when={props.search.skipped() > 0}>
-        <p class="muted">有 {props.search.skipped()} 条消息正文未能纳入搜索。</p>
+        <p class="muted">
+          {count(props.search.skipped(), "{n} message could not be searched.", "{n} messages could not be searched.")}
+        </p>
       </Show>
     </>
   );
@@ -40,10 +47,10 @@ function SearchState(props: { search: HistorySearch }) {
 export function SearchResults(props: { search: HistorySearch; onOpen: (hit: ScopedHit) => void }) {
   const moreLabel = () =>
     props.search.cross()
-      ? `继续查找（还有 ${props.search.remaining().length} 个会话未查完）`
+      ? count(props.search.remaining().length, "Search on ({n} session left)", "Search on ({n} sessions left)")
       : props.search.hits().length
-        ? "查看更早的结果"
-        : "本批无匹配，继续搜索";
+        ? t("Show older results")
+        : t("Nothing in this part, search on");
   return (
     <>
       <SearchState search={props.search} />
@@ -53,7 +60,7 @@ export function SearchResults(props: { search: HistorySearch; onOpen: (hit: Scop
             <button class="btn-secondary history-hit" type="button" onClick={() => props.onOpen(hit)}>
               <span class="history-hit-meta">
                 <HitSource hit={hit} withSession={props.search.cross()} />
-                <Show when={hit.archived}> · 曾折叠或回退</Show>
+                <Show when={hit.archived}>{t(" · folded or undone")}</Show>
               </span>
               <HitSnippet hit={hit} />
             </button>

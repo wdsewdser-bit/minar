@@ -1,16 +1,17 @@
 import { Show } from "solid-js";
 import { Tabs } from "../../components/Choices.tsx";
 import { Icon } from "../../components/Icon.tsx";
+import { t } from "../../i18n/translate.ts";
 import { shortcut } from "../../lib/shortcut.ts";
 import type { WorkbenchTab } from "./types.ts";
 
 const TABS: Record<WorkbenchTab, string> = {
-  diff: "变更",
-  context: "上下文",
-  jobs: "作业",
-  agents: "子代理",
-  ledger: "账本",
-  auto: "自动化",
+  diff: t("Changes"),
+  context: t("Context"),
+  jobs: t("Jobs"),
+  agents: t("Subagents"),
+  ledger: t("Ledger"),
+  auto: t("Automation"),
 };
 const TAB_IDS = Object.keys(TABS) as WorkbenchTab[];
 
@@ -28,7 +29,7 @@ export function InspectorTabs(props: InspectorTabsProps) {
   return (
     <div class="insp-head">
       <Tabs
-        label="检查器标签"
+        label={t("Inspector tabs")}
         class="insp-tabs"
         optionClass="insp-tab"
         onClass="active"
@@ -54,8 +55,8 @@ export function InspectorTabs(props: InspectorTabsProps) {
       <button
         type="button"
         class="icon-btn insp-close"
-        aria-label="收起检查器"
-        title={`收起检查器 (${shortcut("Ctrl+J")})`}
+        aria-label={t("Close the inspector")}
+        title={t("Close the inspector ({key})", { key: shortcut("Ctrl+J") })}
         onClick={props.onClose}
       >
         <Icon name="close" size={15} />

@@ -1,16 +1,17 @@
+import { t } from "../i18n/translate.ts";
 import { setThemePref, shownTheme } from "../lib/prefs.ts";
 import { Choices } from "./Choices.tsx";
 
 const STUDIO_THEMES = {
-  dark: { label: "曜石暗 (Obsidian)", bg: "#0f1117", dot: "#2dd4bf" },
-  charcoal: { label: "暖炭暗 (Charcoal)", bg: "#1c1b19", dot: "#e88b5a" },
-  light: { label: "纸白亮 (Ivory)", bg: "#f5f5f4", dot: "#0f766e" },
+  dark: { label: t("Obsidian (dark)"), bg: "#0f1117", dot: "#2dd4bf" },
+  charcoal: { label: t("Charcoal (dark)"), bg: "#1c1b19", dot: "#e88b5a" },
+  light: { label: t("Ivory (light)"), bg: "#f5f5f4", dot: "#0f766e" },
 };
 
 export function ThemeSwitcher() {
   return (
     <Choices
-      label="切换配色主题"
+      label={t("Change the theme")}
       class="theme-switch"
       optionClass="theme-dot"
       onClass="active"

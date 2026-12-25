@@ -3,6 +3,7 @@ import { ErrorText } from "../components/ErrorNote.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { QuotaBanners } from "../features/usage/QuotaBanners.tsx";
 import { quotaWarnings } from "../features/usage/quotaWarning.ts";
+import { t } from "../i18n/translate.ts";
 import { zhOnly } from "../lib/text.ts";
 import { useApp } from "./context.ts";
 
@@ -33,14 +34,18 @@ export function Banners() {
           <Icon name="alert" size={15} />
           <span>{zhOnly(build.mismatch())}</span>
           <button type="button" onClick={() => window.location.reload()}>
-            刷新网页
+            {t("Reload the page")}
           </button>
         </div>
       </Show>
       <Show when={authSession() && (recoveryPaused() || (ready() && bootstrap.timelineFailed()))}>
         <div class="banner warn" role="alert">
           <span>
-            {recoveryPaused() ? "多次读取历史失败，自动重连已暂停。" : "未能同步历史。"}重试只会重新连接，不会重发消息。
+            {t("{reason} Trying again only connects again, no message is sent twice.", {
+              reason: recoveryPaused()
+                ? t("The history could not be read several times, so automatic reconnecting is paused.")
+                : t("The history is not up to date."),
+            })}
           </span>
           <button
             type="button"
@@ -49,7 +54,7 @@ export function Banners() {
               void connectAndBootstrap();
             }}
           >
-            重新连接
+            {t("Connect again")}
           </button>
         </div>
       </Show>
@@ -57,7 +62,9 @@ export function Banners() {
         <div class="banner thin conn" role="status">
           <span class={`status-dot status-${state().connection.status}`} aria-hidden="true" />
           <span>
-            {state().connection.status === "connecting" ? "正在连接…" : "连接已断开，正在自动重连；恢复后自动补齐消息"}
+            {state().connection.status === "connecting"
+              ? t("Connecting…")
+              : t("Connection lost. Connecting again; missing messages are fetched afterwards")}
           </span>
         </div>
       </Show>
@@ -65,14 +72,14 @@ export function Banners() {
       <Show when={!authSession() && !showLogin()}>
         <div class="banner info" role="status">
           <Icon name="info" size={15} />
-          <span>尚未登录：先配对；已配对请等待重新连接</span>
+          <span>{t("Not signed in. Pair this device first; if it is paired, wait for the connection")}</span>
         </div>
       </Show>
       <Show when={view() !== "chat" && actionFeedback() && !showLogin()}>
         <div class="banner info" role="status">
           <Icon name="info" size={15} />
           <span>{zhOnly(actionFeedback())}</span>
-          <button type="button" class="icon-btn" aria-label="关闭" onClick={() => setActionFeedback("")}>
+          <button type="button" class="icon-btn" aria-label={t("Close")} onClick={() => setActionFeedback("")}>
             <Icon name="close" size={14} />
           </button>
         </div>
@@ -81,7 +88,7 @@ export function Banners() {
         <div role="alert" class="banner warn">
           <Icon name="alert" size={15} />
           <span>{zhOnly(pairError())}</span>
-          <button type="button" class="icon-btn" aria-label="关闭" onClick={() => setPairError("")}>
+          <button type="button" class="icon-btn" aria-label={t("Close")} onClick={() => setPairError("")}>
             <Icon name="close" size={14} />
           </button>
         </div>
@@ -96,7 +103,7 @@ export function Banners() {
             <button
               type="button"
               class="icon-btn"
-              aria-label="关闭此提示"
+              aria-label={t("Close this notice")}
               onClick={() => dispatch({ type: "notice.clear", index: idx() })}
             >
               <Icon name="close" size={14} />

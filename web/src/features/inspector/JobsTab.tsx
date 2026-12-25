@@ -1,5 +1,6 @@
 import { Show } from "solid-js";
 import { KeyedFor } from "../../components/KeyedFor.tsx";
+import { rich, t } from "../../i18n/translate.ts";
 import { stateLabel } from "../../lib/labels.ts";
 import type { DaemonRecord, JobRecord } from "../../rpc/wire.ts";
 import { isActiveJob } from "./jobs.ts";
@@ -24,15 +25,15 @@ export function JobsTab(props: {
   return (
     <>
       <div class="sec-head">
-        <span>后台作业 & 守护进程</span>
+        <span>{t("Background jobs and services")}</span>
         <button type="button" class="usage-link" disabled={props.loading || !props.ready} onClick={props.onRefresh}>
-          {props.loading ? "刷新中…" : "刷新"}
+          {props.loading ? t("Refreshing…") : t("Refresh")}
         </button>
       </div>
 
       <Show when={props.error}>
         <p class="inline-note" role="alert">
-          作业列表读取失败：{props.error}
+          {rich("The list of jobs could not be read: {error}", { error: props.error })}
         </p>
       </Show>
       <Show
@@ -41,7 +42,7 @@ export function JobsTab(props: {
           <Show when={!props.error}>
             <div class="panel-card">
               <div class="muted" style={{ "font-size": "12px" }}>
-                当前没有运行中或托管的后台作业与守护进程。
+                {t("No background job or service is running.")}
               </div>
             </div>
           </Show>
@@ -75,7 +76,7 @@ export function JobsTab(props: {
                       disabled={props.busyAction === `job:${job().job_id}`}
                       onClick={() => props.onCancelJob?.(job().job_id)}
                     >
-                      停止
+                      {t("Stop")}
                     </button>
                   </Show>
                 </div>
@@ -101,17 +102,17 @@ export function JobsTab(props: {
               <Show when={props.onControlDaemon}>
                 <div class="daemon-ops">
                   <button type="button" class="op-link" onClick={() => props.onControlDaemon?.(dm(), "logs")}>
-                    日志
+                    {t("Log")}
                   </button>
                   <button type="button" class="op-link" onClick={() => props.onControlDaemon?.(dm(), "restart")}>
-                    重启
+                    {t("Restart")}
                   </button>
                   <button
                     type="button"
                     class="op-link danger"
                     onClick={() => props.onControlDaemon?.(dm(), dm().state === "running" ? "stop" : "start")}
                   >
-                    {dm().state === "running" ? "停止" : "启动"}
+                    {dm().state === "running" ? t("Stop") : t("Start")}
                   </button>
                 </div>
               </Show>
@@ -124,12 +125,12 @@ export function JobsTab(props: {
         {(logs) => (
           <div class="panel-card">
             <div class="sec-head">
-              <span class="mono">日志 · {logs().id}</span>
+              <span class="mono">{t("Log · {id}", { id: logs().id })}</span>
               <button type="button" class="op-link" onClick={() => props.onCloseDaemonLogs()}>
-                关闭
+                {t("Close")}
               </button>
             </div>
-            <pre class="trace-pre mono">{logs().lines.join("\n") || "(无输出)"}</pre>
+            <pre class="trace-pre mono">{logs().lines.join("\n") || t("(no output)")}</pre>
           </div>
         )}
       </Show>

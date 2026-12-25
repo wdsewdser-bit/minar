@@ -3,6 +3,7 @@ import type { createComposerSubmit } from "../features/composer/createComposerSu
 import { restartChildPollOnDispatch } from "../features/subagents/childView.ts";
 import type { createSubagentSync } from "../features/subagents/createSubagentSync.ts";
 import { boardChanged } from "../features/subagents/subagentPoll.ts";
+import { t } from "../i18n/translate.ts";
 import { notifyPref } from "../lib/prefs.ts";
 import type { HarnessRpcClient, RpcNotification } from "../rpc/client.ts";
 import type { SafeRpc } from "../rpc/safeRpc.ts";
@@ -79,8 +80,8 @@ export function createNotificationHandler(deps: {
         setActionFeedback((prev) =>
           /正在停止|正在收尾|等待同步|finalizing/.test(prev)
             ? event.data.status === "cancelled"
-              ? "已停止"
-              : "回合已结束"
+              ? t("Stopped")
+              : t("The turn has ended")
             : prev,
         );
     }

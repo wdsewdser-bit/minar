@@ -1,5 +1,6 @@
 import { Show } from "solid-js";
 import { Icon } from "../components/Icon.tsx";
+import { t } from "../i18n/translate.ts";
 import { inspectorOpenPref, inspectorTabPref } from "../lib/prefs.ts";
 import { useApp } from "./context.ts";
 
@@ -18,7 +19,7 @@ export function BottomNav() {
     view,
   } = useApp();
   return (
-    <nav class="bottom-nav" aria-label="主导航">
+    <nav class="bottom-nav" aria-label={t("Main navigation")}>
       <button
         type="button"
         class="bottom-nav-item"
@@ -31,7 +32,7 @@ export function BottomNav() {
         }
       >
         <Icon name="chat" size={19} />
-        <span>对话</span>
+        <span>{t("Chat")}</span>
       </button>
       <button
         type="button"
@@ -40,7 +41,7 @@ export function BottomNav() {
         onClick={() => setSheet(sheet() === "sessions" ? null : "sessions")}
       >
         <Icon name="menu" size={19} />
-        <span>会话</span>
+        <span>{t("Sessions")}</span>
       </button>
       <Show
         when={subagents.subagentCount() > 0}
@@ -56,7 +57,7 @@ export function BottomNav() {
             }}
           >
             <Icon name="ledger" size={19} />
-            <span>检查器</span>
+            <span>{t("Inspector")}</span>
             <Show when={ledgerCount() > 0}>
               <span class="bottom-nav-count">{ledgerCount()}</span>
             </Show>
@@ -74,7 +75,7 @@ export function BottomNav() {
           }}
         >
           <Icon name="agents" size={19} />
-          <span>子代理</span>
+          <span>{t("Subagents")}</span>
           <Show when={subagents.runningSubagents() > 0}>
             <span class="bottom-nav-count is-live">{subagents.runningSubagents()}</span>
           </Show>
@@ -87,7 +88,7 @@ export function BottomNav() {
         onClick={() => (view() === "settings" ? leaveSettings() : openSettings())}
       >
         <Icon name="gear" size={19} />
-        <span>设置</span>
+        <span>{t("Settings")}</span>
       </button>
     </nav>
   );

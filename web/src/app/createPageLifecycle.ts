@@ -2,6 +2,7 @@ import { onCleanup, onMount } from "solid-js";
 import type { createAuth } from "../features/auth/createAuth.ts";
 import { watchLoginFragments } from "../features/auth/pairing.ts";
 import type { ComposerDrafts } from "../features/composer/composerDrafts.ts";
+import { t } from "../i18n/translate.ts";
 import { applyTheme } from "../lib/prefs.ts";
 import { visibleTimer } from "../lib/visibility.ts";
 import type { HarnessRpcClient } from "../rpc/client.ts";
@@ -33,7 +34,7 @@ export function createPageLifecycle(deps: {
     window.addEventListener("beforeunload", beforeUnload);
 
     const fragments = watchLoginFragments(window, auth.pairWith, async () => {
-      auth.setPairError("链接已失效：配对链接已过期或已被使用");
+      auth.setPairError(t("This pairing link has expired or was used already"));
       return auth.readLogin();
     });
     const stopLoginTimer = visibleTimer(() => void auth.refreshLogin(), LOGIN_REFRESH_MS);

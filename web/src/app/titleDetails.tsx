@@ -1,6 +1,7 @@
 import type { JSX } from "solid-js";
 import { policyLabel } from "../features/approvals/approvals.ts";
 import { thinkingLabel } from "../features/models/modelLabels.ts";
+import { t } from "../i18n/translate.ts";
 import type { AppModel } from "./context.ts";
 
 /** What the title of the open session unfolds to. */
@@ -8,20 +9,20 @@ export function titleDetails(app: AppModel): Array<[string, JSX.Element]> {
   const { activeSession, currentTarget, running } = app;
   const s = activeSession();
   if (!s) return [];
-  const t = currentTarget();
+  const target = currentTarget();
   return [
-    ["工作区", <span class="mono">{s.workspacePath ?? s.workspaceId ?? "default"}</span>],
-    ["会话 ID", <span class="mono">{s.session_id}</span>],
-    ["基准档位", s.baselineTier],
-    ["当前档位", s.activeTier],
+    [t("Workspace"), <span class="mono">{s.workspacePath ?? s.workspaceId ?? "default"}</span>],
+    [t("Session ID"), <span class="mono">{s.session_id}</span>],
+    [t("Tier of the session"), s.baselineTier],
+    [t("Tier now"), s.activeTier],
     [
-      "生效模型",
+      t("Model now"),
       <span class="mono">
-        {t.provider_id || "—"} / {t.model_id || "—"}
+        {target.provider_id || "—"} / {target.model_id || "—"}
       </span>,
     ],
-    ["思考", thinkingLabel(t.default_thinking)],
-    ["权限", policyLabel(s.policyId)],
-    ["状态", running() ? "运行中" : "空闲"],
+    [t("Effort"), thinkingLabel(target.default_thinking)],
+    [t("Permissions"), policyLabel(s.policyId)],
+    [t("State"), running() ? t("Running") : t("Idle")],
   ];
 }

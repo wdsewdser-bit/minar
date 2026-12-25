@@ -4,6 +4,7 @@ import { ROUTE_CHECKING_HINT } from "../features/composer/createSendChecks.ts";
 import { UNCONFIRMED_SEND_HINT } from "../features/composer/createSendState.ts";
 import { providerAvailability } from "../features/providers/providerStatus.ts";
 import { liveThinkingProgress, runActivity, waitingSinceMs } from "../features/runs/runStatus.ts";
+import { t } from "../i18n/translate.ts";
 import { formatElapsed } from "../lib/format/time.ts";
 import { zhOnly } from "../lib/text.ts";
 import { latestLiveBlockSeq, runPhaseLabel } from "../state/selectors.ts";
@@ -89,28 +90,31 @@ export function createRunStatus(deps: {
 
   const statusLine = (elapsed = true) => {
     if (actionFeedback()) return zhOnly(actionFeedback());
-    if (composer.sending()) return "正在发送消息，等待服务端确认…";
+    if (composer.sending()) return t("Sending the message, waiting for the server…");
     if (composer.currentUnconfirmedSend()) return UNCONFIRMED_SEND_HINT;
     if (!ready()) {
-      if (recoveryPaused()) return "历史同步失败，自动重连已暂停";
+      if (recoveryPaused()) return t("The history is not up to date, automatic reconnecting is paused");
       return state().connection.status === "connecting"
-        ? "正在连接服务，连接就绪前无法发送"
-        : "连接已断开，正在自动重连，重连前无法发送";
+        ? t("Connecting. You can send as soon as the connection is there")
+        : t("Connection lost. You can send again as soon as it is back");
     }
-    if (pendingPermissions().length > 0) return `等你批准 ${pendingPermissions().length} 项`;
+    if (pendingPermissions().length > 0) return t("Waiting for your approval: {n}", { n: pendingPermissions().length });
     if (!running()) {
       if (composer.routeChecking()) return ROUTE_CHECKING_HINT;
       if (
         bootstrap.checkWaitExpired() &&
         providerAvailability(bootstrap.providerStatus(currentTarget().provider_id)) === "checking"
       ) {
-        return "登录检查超时，发送时由服务端验证";
+        return t("The sign-in check took too long. The server checks it when you send");
       }
-      return activeSession() ? "空闲" : "";
+      return activeSession() ? t("Idle") : "";
     }
-    if (!elapsed) return "运行中";
+    if (!elapsed) return t("Running");
     const w = waiting();
-    return `运行中${w ? ` ${formatElapsed(w.seconds)}` : ""}${w?.activity ? ` · ${w.activity}` : ""}`;
+    return t("Running{time}{activity}", {
+      time: w ? ` ${formatElapsed(w.seconds)}` : "",
+      activity: w?.activity ? ` · ${w.activity}` : "",
+    });
   };
   const announcedStatus = createMemo(() => statusLine(false));
   const statusTone = () =>

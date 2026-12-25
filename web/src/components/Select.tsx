@@ -1,4 +1,5 @@
 import { For, Show } from "solid-js";
+import { t } from "../i18n/translate.ts";
 import { Icon } from "./Icon.tsx";
 import { type Placement, Popover } from "./Popover.tsx";
 
@@ -28,7 +29,7 @@ export function Select(props: {
   title?: string;
 }) {
   const current = () => props.options.find((o) => o.value === props.value);
-  const shown = () => current()?.label ?? props.placeholder ?? "请选择";
+  const shown = () => current()?.label ?? props.placeholder ?? t("Choose…");
   const groups = () => {
     const out: Array<{ name?: string; items: SelectOption[] }> = [];
     for (const o of props.options) {

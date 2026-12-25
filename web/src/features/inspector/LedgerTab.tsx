@@ -1,4 +1,5 @@
 import { type JSX, Show } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 
 /** The form for a new note. */
 export interface NoteDraft {
@@ -20,10 +21,10 @@ export function LedgerTab(props: {
   return (
     <>
       <div class="sec-head">
-        <span>记忆账本 & Pin（跨换窗）</span>
+        <span>{t("Ledger and pins (kept in every window)")}</span>
         <Show when={props.onSave}>
           <button type="button" class="usage-link" onClick={() => props.onDraft({ open: !props.draft.open })}>
-            {props.draft.open ? "收起" : "+ 新增约束"}
+            {props.draft.open ? t("Hide") : t("+ Add a rule")}
           </button>
         </Show>
       </div>
@@ -38,14 +39,14 @@ export function LedgerTab(props: {
         >
           <div class="insp-form-row">
             <select
-              aria-label="记录类型"
+              aria-label={t("Kind of entry")}
               value={props.draft.kind}
               onChange={(e) => props.onDraft({ kind: e.currentTarget.value })}
             >
-              <option value="constraint">约束 (constraint)</option>
-              <option value="progress">进展 (progress)</option>
-              <option value="decision">决策 (decision)</option>
-              <option value="reasoning">推理 (reasoning)</option>
+              <option value="constraint">{t("Rule (constraint)")}</option>
+              <option value="progress">{t("Progress")}</option>
+              <option value="decision">{t("Decision")}</option>
+              <option value="reasoning">{t("Reason (reasoning)")}</option>
             </select>
             <label class="inline-check">
               <input
@@ -53,21 +54,21 @@ export function LedgerTab(props: {
                 checked={props.draft.pinned}
                 onChange={(e) => props.onDraft({ pinned: e.currentTarget.checked })}
               />
-              <span>钉住</span>
+              <span>{t("Pin")}</span>
             </label>
           </div>
           <textarea
             rows={2}
-            placeholder="输入需要跨上下文换窗保留的约束、目标或结论…"
+            placeholder={t("A rule, a goal or a result that every new window must know…")}
             value={props.draft.text}
             onInput={(e) => props.onDraft({ text: e.currentTarget.value })}
           />
           <div class="insp-form-actions">
             <button type="button" class="btn-secondary btn-sm" onClick={() => props.onDraft({ open: false })}>
-              取消
+              {t("Cancel")}
             </button>
             <button type="submit" class="btn-primary btn-sm" disabled={!props.draft.text.trim() || props.saving}>
-              保存记录
+              {t("Save entry")}
             </button>
           </div>
         </form>

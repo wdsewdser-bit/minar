@@ -1,5 +1,6 @@
 import { createSignal, onCleanup } from "solid-js";
 import type { createUsagePolling } from "../features/usage/createUsagePolling.ts";
+import { t } from "../i18n/translate.ts";
 import { errorText } from "../lib/errors.ts";
 import { compareSeq, laterSeq } from "../lib/seq.ts";
 import { visibleTimer } from "../lib/visibility.ts";
@@ -158,7 +159,7 @@ export function createConnection(deps: {
       await safeRpc(() => later().usage.readUsage());
     } catch (err) {
       if (client.isConnected) later().bootstrap.setTimelineFailed(true);
-      dispatch({ type: "notice.push", message: `连接失败：${errorText(err)}` });
+      dispatch({ type: "notice.push", message: t("Could not connect: {error}", { error: errorText(err) }) });
     }
   }
 

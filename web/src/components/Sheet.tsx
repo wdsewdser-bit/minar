@@ -1,4 +1,5 @@
 import { type JSX, onCleanup, Show } from "solid-js";
+import { t } from "../i18n/translate.ts";
 import { registerModal } from "../lib/modalStack.ts";
 import { Backdrop } from "./Backdrop.tsx";
 import { Icon } from "./Icon.tsx";
@@ -20,12 +21,12 @@ export function Sheet(props: { title: string; onClose: () => void; onBack?: () =
         <div class="grab" aria-hidden="true" />
         <div class="sheet-head">
           <Show when={props.onBack} fallback={<span class="sheet-spacer" />}>
-            <button type="button" class="icon-btn touch" aria-label="返回" onClick={() => props.onBack?.()}>
+            <button type="button" class="icon-btn touch" aria-label={t("Back")} onClick={() => props.onBack?.()}>
               <Icon name="back" size={18} />
             </button>
           </Show>
           <strong>{props.title}</strong>
-          <button type="button" class="icon-btn touch" aria-label="关闭" onClick={() => props.onClose()}>
+          <button type="button" class="icon-btn touch" aria-label={t("Close")} onClick={() => props.onClose()}>
             <Icon name="close" size={18} />
           </button>
         </div>

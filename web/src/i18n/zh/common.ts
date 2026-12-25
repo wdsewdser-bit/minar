@@ -1,0 +1,46 @@
+export const common = {
+  Jobs: "作业",
+  Subagents: "子代理",
+  Ledger: "账本",
+  "Background jobs and services": "后台作业 & 守护进程",
+  Refresh: "刷新",
+  Stop: "停止",
+  Close: "关闭",
+  Cancel: "取消",
+  "Untitled session": "未命名会话",
+  "Original message": "原始信息",
+  "Loading {page}…": "正在加载{page}…",
+  "{page} did not load": "{page}没有加载出来",
+  "The network may be down, or the server was just updated. Try again first. If that does not help, reload the page.":
+    "可能是网络断了，或服务刚更新过。先重试，不行再刷新页面。",
+  "Try again": "重试",
+  "Reload this page": "刷新页面",
+  "Reading the settings…": "正在读取服务端设置…",
+  "Could not be read: {error}": "读取失败：{error}",
+  Code: "代码",
+  Copied: "已复制",
+  "Not copied": "复制失败",
+  Copy: "复制",
+  "{name}: {value}": "{name}：{value}",
+  "Choose…": "请选择",
+  Back: "返回",
+  "Obsidian (dark)": "曜石暗 (Obsidian)",
+  "Charcoal (dark)": "暖炭暗 (Charcoal)",
+  "Ivory (light)": "纸白亮 (Ivory)",
+  "Change the theme": "切换配色主题",
+  "The page cannot be shown right now": "页面暂时无法显示",
+  "Restoring the page sends no message again. Look at the history before you send something again.":
+    "恢复页面不会重发消息。请先核对历史记录，再决定是否重试发送。",
+  "Restore the page": "恢复页面",
+  "Load again": "重新加载",
+  "The master key works only on the computer itself. On the phone, scan the QR code that the computer shows":
+    "主密钥只能在电脑本机使用，手机请扫电脑上的配对二维码 / Master key is local-only; scan the PC pairing QR on your phone",
+  "This sign-in link has expired or was used already. Restart the service, or sign in with the master key":
+    "本机登录链接已过期或已使用，请重启服务或用主密钥登录 / Local link expired or used; restart or use the master key",
+  "This pairing code is wrong, was used already or has expired. Create a new one on a computer that is signed in":
+    "配对码无效、已使用或已过期，请在已登录电脑重新生成配对码后重试 / Pair code invalid, used or expired; generate a fresh code on the paired desktop",
+  "Pairing failed (HTTP {status}). Check the network and the address of the server":
+    "配对失败，请检查网络或服务地址后重试 / Pair failed; check connectivity and server address ({status})",
+  "The server is being updated. It is tried again by itself": "服务更新中，稍后自动重试",
+  "The turn could not be stopped (HTTP {status})": "停止请求失败（HTTP {status}）",
+};

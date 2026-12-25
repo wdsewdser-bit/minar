@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { Backdrop } from "../components/Backdrop.tsx";
 import { Icon } from "../components/Icon.tsx";
+import { t } from "../i18n/translate.ts";
 import { registerModal } from "../lib/modalStack.ts";
 import type { CommandPaletteItem } from "./commands.ts";
 
@@ -73,7 +74,7 @@ export function CommandPalette(props: { items: CommandPaletteItem[]; onClose: ()
         class="cmd-dialog"
         role="dialog"
         aria-modal="true"
-        aria-label="全局命令面板"
+        aria-label={t("Command palette")}
         onKeyDown={onKeyDown}
       >
         <div class="cmd-top">
@@ -81,8 +82,8 @@ export function CommandPalette(props: { items: CommandPaletteItem[]; onClose: ()
           <input
             ref={inputEl}
             type="text"
-            aria-label="搜索命令或会话"
-            placeholder="搜索命令、切换会话、检查器视图、Fork 分支或切主题…"
+            aria-label={t("Search commands and sessions")}
+            placeholder={t("Search commands, sessions, inspector tabs, forks or themes…")}
             value={query()}
             onInput={(e) => {
               setQuery(e.currentTarget.value);
@@ -91,8 +92,8 @@ export function CommandPalette(props: { items: CommandPaletteItem[]; onClose: ()
           />
           <span class="kbd mono">ESC</span>
         </div>
-        <div ref={listEl} class="cmd-list" role="listbox" aria-label="命令列表">
-          <For each={filtered()} fallback={<div class="cmd-empty">没有匹配的命令或会话</div>}>
+        <div ref={listEl} class="cmd-list" role="listbox" aria-label={t("List of commands")}>
+          <For each={filtered()} fallback={<div class="cmd-empty">{t("No command or session matches")}</div>}>
             {(item, idx) => (
               <button
                 type="button"

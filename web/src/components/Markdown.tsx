@@ -1,5 +1,6 @@
 import type { JSX } from "solid-js";
 import { createEffect, createMemo, createSignal, For, Index, onCleanup, Show } from "solid-js";
+import { t } from "../i18n/translate.ts";
 import { copyText } from "../lib/clipboard.ts";
 import { createHighlighter, fenceLanguage } from "../lib/highlight.ts";
 import { sameList } from "../lib/sameList.ts";
@@ -277,9 +278,9 @@ function CodeBlock(props: { block: Block; streaming?: boolean }) {
   return (
     <div class="md-code">
       <div class="md-code-head">
-        <span class="md-code-lang">{props.block.lang || "代码"}</span>
+        <span class="md-code-lang">{props.block.lang || t("Code")}</span>
         <button type="button" class="md-code-copy" aria-live="polite" onClick={() => void copy()}>
-          {copied() === "ok" ? "已复制" : copied() === "failed" ? "复制失败" : "复制"}
+          {copied() === "ok" ? t("Copied") : copied() === "failed" ? t("Not copied") : t("Copy")}
         </button>
       </div>
       <pre>

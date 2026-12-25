@@ -1,7 +1,8 @@
+import { t } from "../i18n/translate.ts";
 /** Backoff retry while a hot deploy drains ingress. */
 export const HOT_RETRY_MAX_MS = 180_000;
 export const HOT_DRAINING_CODE = "HOT_DEPLOY_DRAINING";
-export const DRAINING_NOTICE = "服务更新中，稍后自动重试";
+export const DRAINING_NOTICE = t("The server is being updated. It is tried again by itself");
 
 export class HotDrainingError extends Error {
   readonly draining = true;
