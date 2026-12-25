@@ -216,7 +216,7 @@ impl BridgeMcpServer {
                 && reg.tool_runner.readonly_tool_access().is_none()
                 && self.inner.hot_deployer.lock().expect("hot deployer").is_some()
             {
-                tools.push(hot::deploy_tool_definition());
+                tools.push(mcp_definition(&deploy_hot_tool_schema()));
             }
         }
         if reg.access.team_root || reg.access.team_lead {

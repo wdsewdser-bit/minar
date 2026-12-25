@@ -36,6 +36,24 @@ pub fn effort_tool_schema() -> Value {
     })
 }
 
+/// Only for a main session, and only on an instance that can be updated in place.
+pub fn deploy_hot_tool_schema() -> Value {
+    json!({
+        "name": "deploy_hot",
+        "description": "Queue an already staged Minar release for hot deploy. Queued is not switched: this turn receives the verdict before its next step.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "release_dir": {
+                    "type": "string"
+                }
+            },
+            "required": ["release_dir"],
+            "additionalProperties": false
+        }
+    })
+}
+
 /// Feature-aware schema: validation remains authoritative for non-whitespace length.
 pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
     let mut surface = tool_surface(features.tool_surface_mode);

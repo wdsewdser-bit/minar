@@ -265,13 +265,7 @@ impl ToolRunner for SessionToolRunner {
     }
 
     fn hot_deploy_tool_schema(&self) -> Option<Value> {
-        self.hot_native_deployer()?;
-        Some(json!({
-            "name": "deploy_hot",
-            "description": "Queue an already staged Minar release. Queued is not switched; this turn receives the verdict before its next request.",
-            "parameters": {"type":"object","properties":{"release_dir":{"type":"string"}},
-                "required":["release_dir"],"additionalProperties":false}
-        }))
+        self.hot_native_deployer().map(|_| harness_types::features::deploy_hot_tool_schema())
     }
     fn mcp_tools_schema(&self) -> Vec<Value> {
         self.mcp_host.as_ref().map(|h| h.tools_schema_values()).unwrap_or_default()

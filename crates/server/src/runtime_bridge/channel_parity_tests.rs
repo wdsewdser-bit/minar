@@ -85,12 +85,6 @@ const ALLOWED: &[Allowed] = &[
     Allowed {
         channels: API,
         when: Case::any,
-        differences: &["deploy_hot: description differs"],
-        reason: "the tool is defined twice",
-    },
-    Allowed {
-        channels: API,
-        when: Case::any,
         differences: &["effort: /properties/duration/default is missing", "effort: description differs"],
         reason: "the bridges rewrite the definition",
     },
