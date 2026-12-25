@@ -103,7 +103,7 @@ async fn unsupported_routes_skip_before_session_creation_and_explain_why() {
         ("haiku", json!({"main_model":"anthropic/claude-haiku-5-5","main_effort":"xhigh"}), "xhigh"),
         ("persistent", json!({"main_effort":"persistent"}), "persistent"),
         ("missing", json!({"main_model":"test/not-in-pool"}), "test/not-in-pool"),
-        ("child", json!({"subagent_model":"test/two","subagent_effort":"persistent"}), "子代理"),
+        ("child", json!({"subagent_model":"test/two","subagent_effort":"persistent"}), "Subagent: "),
     ] {
         let mut cfg = json!({"enabled":true,"limit":2,"root":dir.path()});
         cfg.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
