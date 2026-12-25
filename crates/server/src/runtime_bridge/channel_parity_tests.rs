@@ -82,16 +82,6 @@ const ALLOWED: &[Allowed] = &[
     Allowed {
         channels: NOT_CLAUDE,
         when: Case::switches_inside_a_turn,
-        differences: &[
-            "context: /properties/action/type is added",
-            "history: /properties/action/type is added",
-            "ledger_append: /properties/status/type is added",
-        ],
-        reason: "some services refuse an enum without a type, and only the copies for them have it",
-    },
-    Allowed {
-        channels: NOT_CLAUDE,
-        when: Case::switches_inside_a_turn,
         differences: &["ledger_append: /properties/continue_after_turn is missing"],
         reason: "only the Claude SDK starts another turn by itself after a turn with a high context",
     },
