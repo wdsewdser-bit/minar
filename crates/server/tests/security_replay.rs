@@ -1533,7 +1533,7 @@ async fn websocket_parallel_read_cap_backpressures_without_disconnect() {
     let mut ws = running.connect(Some(&f.token), None, true).await.unwrap();
     initialize(&mut ws).await;
     let mut expected = std::collections::BTreeSet::new();
-    // 多于 rpc.rs 的 PARALLEL_READ_CAP（16）/ More than PARALLEL_READ_CAP in rpc.rs.
+    // More than PARALLEL_READ_CAP in rpc/connection.rs.
     for i in 0..20 {
         let id = format!("read-{i}");
         ws.feed(parallel_read_request(&id, "usage.get", json!({}))).await.unwrap();
@@ -2862,7 +2862,6 @@ async fn websocket_bootstrap_payload_for_45_sessions() {
             .as_str()
             .unwrap()
             .to_owned();
-        f.server.dispatcher.publish_session_listed(&id, &format!("Slow link session {i}"), auth::now_ms()).unwrap();
         history(&f, &id, 3, 11_500);
         if i >= 35 {
             f.server
@@ -3550,33 +3549,29 @@ fn exact_row_limit_with_later_unrelated_event_still_marks_final_baseline_chunk_c
 }
 
 #[test]
-fn session_directory_event_is_mirrored_to_global_exactly_once() {
+fn a_listed_session_reaches_the_subscriptions_that_follow_the_global_stream() {
     let f = Fixture::new();
-    let baseline = f
-        .server
-        .dispatcher
-        .begin(&f.admin, Subscribe { session_ids: vec![], include_global: true, mode: "baseline".into(), cursor: None })
-        .unwrap();
-    let mut sub = baseline.subscription;
+    let global = Subscribe { session_ids: vec![], include_global: true, mode: "baseline".into(), cursor: None };
+    let mut sub = f.server.dispatcher.begin(&f.admin, global).unwrap().subscription;
     assert!(f.server.dispatcher.poll(&mut sub).unwrap().is_empty());
-    // 同一会话重复发布只留一条 / Repeated publishes for one session collapse into one event.
-    f.server.dispatcher.publish_session_listed("ses_new", "desktop session", 1000).unwrap();
-    f.server.dispatcher.publish_session_listed("ses_new", "desktop session again", 1001).unwrap();
+
+    let store = &f.server.auth.store;
+    store
+        .write_with(|tx, _| {
+            harness_server::replay::list_session_in_tx(tx, "listed", "ses_new", "desktop session", 1000)
+        })
+        .unwrap();
+
     let updates = f.server.dispatcher.poll(&mut sub).unwrap();
     let listed: Vec<_> =
         updates.iter().filter(|m| m["method"] == "event" && m["params"]["type"] == "session.listed").collect();
     assert_eq!(listed.len(), 1, "{updates:?}");
     assert_eq!(listed[0]["params"]["stream_id"], "global");
-    assert_eq!(listed[0]["params"]["data"]["session_id"], "ses_new");
-    assert_eq!(listed[0]["params"]["data"]["title"], "desktop session");
+    assert_eq!(listed[0]["params"]["data"], json!({"session_id": "ses_new", "title": "desktop session"}));
     assert!(f.server.dispatcher.poll(&mut sub).unwrap().is_empty());
 
-    // 不含 global 的会话订阅看不到目录事件 / A session-only subscription never receives it.
     let only_session = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap();
     assert!(only_session.notifications.iter().all(|m| m["params"]["type"] != "session.listed"));
-    // 非法 id 直接拒绝 / Invalid ids are rejected.
-    assert_eq!(err_code(f.server.dispatcher.publish_session_listed("global", "x", 1000)), -32602);
-    assert_eq!(err_code(f.server.dispatcher.publish_session_listed("", "x", 1000)), -32602);
 }
 
 #[test]

@@ -3,8 +3,7 @@
 use harness_types::{DeviceScope::*, RpcMethod::*};
 
 use super::registry::Route;
-use crate::{auth, Error};
-use serde_json::Value;
+use crate::Error;
 
 const SESSION_REVERT: super::registry::Handler =
     handler!(async |server, device, method, params| match &server.runtime {
@@ -17,16 +16,7 @@ pub(super) const ROUTES: &[Route] = &[
         SessionCreate,
         Send,
         handler!(|server, device, _, params| match &server.runtime {
-            Some(rt) => {
-                let title = params.get("title").and_then(Value::as_str).unwrap_or("New Session").to_owned();
-                let result = rt.session_create(device, params)?;
-                if let Some(sid) = result.get("session_id").and_then(Value::as_str) {
-                    // 目录事件写失败不影响建会话；重连后的 session.list 仍能补齐
-                    // A failed directory event never fails the create; reconnect reconciliation still covers it.
-                    let _ = server.dispatcher.publish_session_listed(sid, &title, auth::now_ms());
-                }
-                Ok(result)
-            }
+            Some(rt) => rt.session_create(device, params),
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         }),
     ),
