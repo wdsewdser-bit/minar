@@ -5,8 +5,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { ActiveRun } from "./active-run.mjs";
 import { CacheKeepalive } from "./cache-keepalive.mjs";
-import { claudeChannel, claudeProcessEnv, INTERACTIVE } from "./channel.mjs";
-import { spawnHidden, terminateChild } from "./child-process.mjs";
+import { claudeChannel, INTERACTIVE } from "./channel.mjs";
+import { terminateChild } from "./child-process.mjs";
+import { runCliTurn, spawnCli } from "./cli-turn.mjs";
 import { BridgeError } from "./errors.mjs";
 import {
   addUsage,
@@ -32,7 +33,7 @@ import {
 import { AsyncInputQueue, BackgroundTasks, PendingRequestTracker, ToolGateTracker, TurnTracker } from "./pending.mjs";
 import { quotaSampleOrder, usageWindows } from "./quota.mjs";
 import { QuotaSampler, UNKNOWN_QUOTA } from "./quota-sampler.mjs";
-import { assertDirectExecutable, runSelfCheck, safeResolveClaudeExecutable } from "./selfcheck.mjs";
+import { runSelfCheck, safeResolveClaudeExecutable } from "./selfcheck.mjs";
 import { ALLOWED_TRANSITIONS, InvalidStateTransitionError, SessionState } from "./states.mjs";
 import { StreamEvents } from "./stream-events.mjs";
 import { TailStrip } from "./tail-strip.mjs";
@@ -46,14 +47,6 @@ function declinedSwitch(code, message, plan) {
   const reason = declineReason(plan);
   const shown = reason?.replace(/-?[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/gi, "") ?? "not reported by the Harness";
   return new BridgeError(code, `${message} Reason: ${shown}.`, { reason });
-}
-
-function defaultCliSpawn(executable, args, options = {}) {
-  assertDirectExecutable(executable);
-  return spawnHidden(executable, args, {
-    ...options,
-    shell: false,
-  });
 }
 
 async function defaultSdkQueryLoader() {
@@ -146,7 +139,7 @@ export class ClaudeBridgeSession {
     this.#sdkModuleLoader = options.sdkModuleLoader || null;
     this.#sdkInspector = options.sdkInspector || null;
     this.#cliRunner = options.cliRunner || null;
-    this.#cliSpawn = options.cliSpawn || defaultCliSpawn;
+    this.#cliSpawn = options.cliSpawn || spawnCli;
     this.#taskkillSpawn = options.taskkillSpawn;
     this.#selfCheckFn = options.selfCheckFn || runSelfCheck;
     this.#fsOps = options.fsOps || fs;
@@ -551,7 +544,13 @@ export class ClaudeBridgeSession {
           await window.call("degraded").catch(() => {});
           this.emitWarning("IN_TURN_HANDOFF_UNAVAILABLE", "Claude CLI transport: in-turn handoff is not enabled.");
         }
-        if (isCurrent() && !this.activeTurn?.interrupted) await this.#executeCliTurn(turnParams, isCurrent);
+        if (isCurrent() && !this.activeTurn?.interrupted)
+          await runCliTurn(this, turnParams, {
+            run: this.#run,
+            isCurrent,
+            spawn: this.#cliSpawn,
+            onMessage: (msg) => this.#events.take(msg),
+          });
       } else {
         throw new BridgeError("NO_TRANSPORT_AVAILABLE", `Unsupported transport: ${turnParams.transport}`);
       }
@@ -1246,146 +1245,6 @@ export class ClaudeBridgeSession {
       this.transcriptResolver?.(batch?.session_id || this.sessionId, this.cwd);
     const ids = (batch?.tool_calls ?? []).map((call) => call?.tool_use_id).filter(Boolean);
     return waitForToolResults(file, ids, this.batchTranscriptTimeoutMs);
-  }
-
-  async #executeCliTurn(p, isCurrent) {
-    const args = buildCliArgs({
-      model: p.model,
-      systemPrompt: p.systemPrompt,
-      mcpConfigPath: p.mcpConfigPath,
-      effort: p.effort,
-      maxThinkingTokens: p.maxThinkingTokens,
-      resume: p.sessionId || undefined,
-      resumeSessionAt: p.resumeSessionAt || undefined,
-      allowedTools: p.allowedTools,
-      streamingInput: p.streamingInput,
-      prompt: p.prompt,
-    });
-
-    const child = this.#cliSpawn(this.cliExecutable, args, {
-      cwd: this.cwd,
-      env: claudeProcessEnv({ ...process.env, ...LEAN_ENV, ...this.env, ...(p.env || {}) }, this.channel),
-    });
-    if (!isCurrent()) {
-      try {
-        child.kill?.();
-      } catch {
-        /* ignore */
-      }
-      return;
-    }
-    child._bridgeExited = false;
-    this.#run.child = child;
-
-    child.stdout?.setEncoding?.("utf8");
-    child.stderr?.setEncoding?.("utf8");
-
-    await new Promise((resolve, reject) => {
-      let stdoutBuf = "";
-      let stderrBuf = "";
-      let settled = false;
-      const settleReject = (err) => {
-        if (settled) return;
-        settled = true;
-        reject(err);
-      };
-      const settleResolve = () => {
-        if (settled) return;
-        settled = true;
-        resolve();
-      };
-
-      const processLine = (line) => {
-        if (!isCurrent()) return;
-        let msg;
-        try {
-          msg = JSON.parse(line);
-        } catch (parseErr) {
-          this.emitWarning("CLI_NON_JSON_STDOUT", `Ignored non-JSON stdout line: ${parseErr.message}`, {
-            line: line.slice(0, 200),
-          });
-          return;
-        }
-        this.#events.take(msg);
-        if (msg?.type === "result" && child.stdin && !child.stdin.writableEnded) {
-          child.stdin.end();
-        }
-      };
-
-      if (child.stdout) {
-        child.stdout.on("data", (chunk) => {
-          if (settled) return;
-          stdoutBuf += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
-          let nl;
-          while ((nl = stdoutBuf.indexOf("\n")) >= 0) {
-            const line = stdoutBuf.slice(0, nl).trim();
-            stdoutBuf = stdoutBuf.slice(nl + 1);
-            if (!line) continue;
-            try {
-              processLine(line);
-            } catch (streamErr) {
-              settleReject(streamErr);
-              return;
-            }
-          }
-        });
-      }
-
-      if (child.stderr) {
-        child.stderr.on("data", (chunk) => {
-          stderrBuf += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
-        });
-      }
-
-      if (p.streamingInput && child.stdin) {
-        const initMsg = {
-          type: "user",
-          message: { role: "user", content: p.prompt },
-          parent_tool_use_id: null,
-          session_id: p.sessionId || "",
-        };
-        child.stdin.write(JSON.stringify(initMsg) + "\n");
-      } else if (child.stdin && !child.stdin.writableEnded) {
-        child.stdin.end();
-      }
-
-      child.on("error", (err) => settleReject(err));
-      child.on("close", (code, signal) => {
-        child._bridgeExited = true;
-        if (settled) return;
-        if (!isCurrent()) {
-          settleResolve();
-          return;
-        }
-        if (stdoutBuf.trim()) {
-          try {
-            processLine(stdoutBuf.trim());
-          } catch (streamErr) {
-            settleReject(streamErr);
-            return;
-          }
-        }
-        if (this.state === SessionState.STOPPING || this.activeTurn?.interrupted) {
-          settleResolve();
-          return;
-        }
-        if (code !== 0 && !this.activeTurn?.resultEvent) {
-          settleReject(
-            new BridgeError(
-              "CLI_EXITED_NONZERO",
-              `Claude CLI exited with code=${code} signal=${signal}: ${stderrBuf.slice(-300)}`,
-              { code, signal, stderr: stderrBuf.slice(-400) },
-            ),
-          );
-          return;
-        }
-        if (!this.activeTurn?.resultEvent) {
-          settleReject(new BridgeError("CLI_EOF_WITHOUT_RESULT", "Claude CLI exited without a result event"));
-          return;
-        }
-        settleResolve();
-      });
-    });
   }
 
   async steer(content) {
