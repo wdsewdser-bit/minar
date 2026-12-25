@@ -14,9 +14,6 @@ use crate::trace_bundling::project_trace_bundle;
 /// Drop duplicate text only when the value proves it is safe. Borrow the exact
 /// original on an unrecognized tool, unexpected shape or incomplete result.
 pub fn project_tool_result<'a>(tool_name: &str, raw_value: &'a Value) -> Cow<'a, Value> {
-    if matches!(tool_name, "evidence_slice" | "h.evidence_slice") {
-        return Cow::Borrowed(raw_value);
-    }
     let Some(raw) = raw_value.as_object() else {
         return Cow::Borrowed(raw_value);
     };
@@ -201,9 +198,6 @@ pub fn project_tool_result_with_context<'a>(
     features: &HarnessFeatures,
     workspace_root: Option<&Path>,
 ) -> Cow<'a, Value> {
-    if matches!(tool_name, "evidence_slice" | "h.evidence_slice") {
-        return Cow::Borrowed(raw_value);
-    }
     let compact = if features.compact_edit_ack {
         project_file_mutation_ack(tool_name, raw_value)
     } else {
@@ -283,9 +277,6 @@ pub fn project_tool_result_js_additive<'a>(
     features: &HarnessFeatures,
     workspace_root: Option<&Path>,
 ) -> Cow<'a, Value> {
-    if matches!(tool_name, "evidence_slice" | "h.evidence_slice") {
-        return Cow::Borrowed(raw_value);
-    }
     let after_bundle = if features.trace_bundling {
         project_trace_bundle(tool_name, raw_value, Cow::Borrowed(raw_value), workspace_root)
     } else {

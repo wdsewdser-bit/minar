@@ -75,12 +75,7 @@ pub(crate) fn strip_ansi(text: &str) -> String {
 }
 
 fn parse_pytest_footer_line(line: &str) -> Option<SummaryCounts> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let inner = trimmed.trim_matches('=').trim();
-    let (before_in, after_in) = inner.rsplit_once(" in ")?;
+    let (before_in, after_in) = line.trim().trim_matches('=').trim().rsplit_once(" in ")?;
     let time_part = after_in.trim();
     // Validate "<float>s" or "<float>s (H:MM:SS)" or "<float> seconds"
     let secs_str =
@@ -97,13 +92,8 @@ fn parse_pytest_footer_line(line: &str) -> Option<SummaryCounts> {
     let mut counts = SummaryCounts::default();
     let mut matched_core = false;
     for raw_clause in clauses_str.split(',') {
-        let clause = raw_clause.trim();
-        if clause.is_empty() {
-            return None;
-        }
-        let mut parts = clause.split_whitespace();
-        let num_str = parts.next()?;
-        let num: usize = num_str.parse().ok()?;
+        let mut parts = raw_clause.split_whitespace();
+        let num: usize = parts.next()?.parse().ok()?;
         let label = parts.collect::<Vec<_>>().join(" ").to_ascii_lowercase();
         match label.as_str() {
             "passed" => {
@@ -358,12 +348,7 @@ impl Scan {
             // The title of a block may lack the file or the class.
             let same = |a: &str, b: &str| a == b || a.strip_suffix(b).is_some_and(|rest| rest.ends_with("::"));
             match failures.iter_mut().find(|failure| same(id, &failure.id) || same(&failure.id, id)) {
-                Some(failure) => {
-                    failure.id = id.clone();
-                    if let Some(text) = text.as_ref().filter(|_| failure.snippet.is_empty()) {
-                        failure.snippet = clamp_snippet(text);
-                    }
-                }
+                Some(failure) => failure.id = id.clone(),
                 None => {
                     let unknown = if *is_error { "collection/setup error" } else { "test failed" };
                     failures.push(named(id, text.as_deref().unwrap_or(unknown)));
@@ -565,6 +550,61 @@ ERROR tests/test_broken.py - ImportError: no module named nowhere
         // The log ends before its last line, so the counts are what the parts show.
         assert_eq!(parsed.counts, SummaryCounts { failed: 1, errors: 1, ..Default::default() });
         assert!(!parsed.exact.unwrap().has_clean_footer);
+    }
+
+    #[test]
+    fn a_block_belongs_to_the_test_and_the_error_that_its_lines_name() {
+        let verbose = "tests/test_a.py::test_more FAILED\ntests/test_b.py::TestA::test_x FAILED\n\
+                       tests/test_c.py::TestA::test_x FAILED\n";
+        for (title, lines, id, line, snippet) in [
+            // What a test writes may look like a heading, and a step on the way to the error is not the error.
+            (
+                "test_a",
+                "errors\nboom\ntests/test_a.py:3: in test_a",
+                "tests/test_a.py::test_a",
+                Some(3),
+                "errors; boom",
+            ),
+            // Without a place it is the first failed test with this name.
+            ("TestA.test_x", "boom", "tests/test_b.py::TestA::test_x", None, "boom"),
+            ("TestA.test_x", "tests/test_c.py:5: ValueError", "tests/test_c.py::TestA::test_x", Some(5), "ValueError"),
+            (r"ERROR collecting tests\test_d.py", "", "tests/test_d.py", None, "ERROR collecting tests/test_d.py"),
+        ] {
+            let text = format!(
+                "{verbose}=== FAILURES ===\n___ {title} ___\n{lines}\n!!! Interrupted: stopping after 1 failures !!!\nbye\n"
+            );
+            let failure = parse_pytest_detailed(&text, Some(1), false).unwrap().failures.swap_remove(0);
+            assert_eq!((failure.id.as_str(), failure.line, failure.snippet.as_str()), (id, line, snippet));
+        }
+    }
+
+    #[test]
+    fn the_last_line_counts_every_kind_of_result() {
+        let counts = |passed, failed, skipped, errors| Some(SummaryCounts { passed, failed, skipped, errors });
+        for (line, expected) in [
+            ("=== 2 failed, 1 passed, 3 skipped, 1 error in 61.02s (0:01:01) ===", counts(1, 2, 3, 1)),
+            ("=== 1 passed, 2 warnings, 4 deselected, 1 rerun in 0.1s ===", counts(1, 0, 0, 0)),
+            ("2 errors in 0.50 seconds", counts(0, 0, 0, 2)),
+            ("1 xfailed in 0.02s", counts(0, 0, 0, 0)),
+            ("=== 3 warnings in 0.1s ===", None),
+            ("1 passed, in 0.1s", None),
+            ("1 broken in 0.1s", None),
+            ("1 passed in files", None),
+        ] {
+            assert_eq!(parse_pytest_footer_line(line), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_path_is_told_from_the_root_only_if_it_is_below_it() {
+        for (path, root, expected) in [
+            (r".\.\tests\test_a.py", None, "tests/test_a.py"),
+            (r"D:\Work\app\test_a.py", Some(r"d:\work\APP\"), "test_a.py"),
+            ("/work/app2/test_a.py", Some("/work/app"), "/work/app2/test_a.py"),
+            ("/test_a.py", Some("/"), "/test_a.py"),
+        ] {
+            assert_eq!(normalize_summary_path(path, root), expected);
+        }
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use harness_types::BlobRef;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::exec::combine_streams;
 use crate::files::{compute_blake3, resolve_workspace_path};
@@ -336,17 +336,11 @@ pub(crate) fn project_trace_bundle<'a>(
         return base;
     };
 
-    let mut obj: Map<String, Value> = match base {
-        Cow::Borrowed(v) => v.as_object().cloned().unwrap_or_default(),
-        Cow::Owned(Value::Object(map)) => map,
-        Cow::Owned(other) => {
-            let mut map = Map::new();
-            map.insert("value".to_owned(), other);
-            map
-        }
-    };
-    obj.insert("trace_bundle".to_owned(), bundle_val);
-    Cow::Owned(Value::Object(obj))
+    let mut view = base.into_owned();
+    if let Some(result) = view.as_object_mut() {
+        result.insert("trace_bundle".to_owned(), bundle_val);
+    }
+    Cow::Owned(view)
 }
 
 #[cfg(test)]
@@ -385,6 +379,10 @@ mod tests {
         assert_eq!(frame.rev_short, compute_blake3(&fs::read(root.path().join("src/app.py")).unwrap()).1);
         assert_eq!(frame.lines, (4..=10).map(|i| format!("{i}: line {i}")).collect::<Vec<_>>());
         assert!(!view.to_string().replace(raw["stderr"].as_str().unwrap(), "").contains("do-not-leak"));
+
+        // What a command that succeeded writes about errors is no error of its own.
+        let fine = json!({"status": "succeeded", "exit_code": 0, "stdout": "", "stderr": raw["stderr"]});
+        assert_eq!(project_trace_bundle("bash", &fine, Cow::Borrowed(&fine), Some(root.path())).as_ref(), &fine);
     }
 
     #[test]
@@ -411,10 +409,16 @@ mod tests {
             trace.push_str(&format!("  File \"big.py\", line {i}, in fn_{i}\n"));
         }
         fs::write(root.path().join("big.py"), source).unwrap();
-        let limits = TraceBundleOptions { max_frames: 2, context_radius: 2, max_total_lines: 6, max_total_bytes: 512 };
-        let bundle = bundle_frames(root.path(), extract_trace_frames(&trace), None, &limits).unwrap();
-        assert!(bundle.truncated);
-        assert!(bundle.frames.len() <= 2 && bundle.total_lines <= 6 && bundle.total_bytes <= 512);
+        // Every line has 132 bytes with its number.
+        for ((max_frames, context_radius, max_total_lines, max_total_bytes), frames, lines) in
+            [((2, 0, 99, 9999), 2, 2), ((9, 2, 6, 9999), 2, 6), ((9, 0, 99, 512), 3, 3), ((99, 0, 99, 9999), 20, 20)]
+        {
+            let limits = TraceBundleOptions { max_frames, context_radius, max_total_lines, max_total_bytes };
+            let bundle = bundle_frames(root.path(), extract_trace_frames(&trace), None, &limits).unwrap();
+            assert_eq!((bundle.frames.len(), bundle.total_lines), (frames, lines), "{limits:?}");
+            assert!(bundle.total_bytes <= max_total_bytes, "{limits:?}: {}", bundle.total_bytes);
+            assert_eq!(bundle.truncated, frames < 20, "{limits:?}");
+        }
     }
 
     #[test]

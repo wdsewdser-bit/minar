@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 
 use super::checker::SyntaxPreflightChecker;
 use super::command::{run_command_until, CommandExecOutcome};
-use super::compile::{parse_cargo_short_diagnostics, parse_tsc_diagnostics};
+use super::compile::{compile_touched, parse_cargo_short_diagnostics, parse_tsc_diagnostics};
 use super::syntax::{SyntaxCheck, SyntaxToolOutcome, SyntaxToolRunner};
 use super::{
-    run_preflight_gate, FileResults, PreflightChecker, PreflightStatus, TierCheckResult, TierLimit, TouchedFile,
+    broken_json_since, run_preflight_gate, FileResults, PreflightChecker, PreflightStatus, TierCheckResult, TierLimit,
+    TouchedFile,
 };
 use crate::jobs::CancelToken;
 use crate::journal::ChangeOperation;
@@ -22,10 +23,12 @@ fn half_a_minute() -> std::process::Command {
 }
 
 #[test]
-fn a_command_that_takes_too_long_is_reported_as_out_of_time() {
-    let deadline = Instant::now() + Duration::from_millis(80);
-    let outcome = run_command_until(half_a_minute(), None, deadline, &CancelToken::new());
-    assert!(matches!(outcome, CommandExecOutcome::TimedOut), "{outcome:?}");
+fn a_command_without_a_result_says_whether_it_was_missing_or_too_slow() {
+    let run = |command, limit| run_command_until(command, None, Instant::now() + limit, &CancelToken::new());
+    let slow = run(half_a_minute(), Duration::from_millis(80));
+    assert!(matches!(slow, CommandExecOutcome::TimedOut), "{slow:?}");
+    let missing = run(harness_process::command("no-program-has-this-name"), Duration::from_secs(60));
+    assert!(matches!(missing, CommandExecOutcome::NotFound), "{missing:?}");
 }
 
 #[test]
@@ -202,4 +205,71 @@ fn the_checker_of_a_batch_compiles_only_if_the_batch_or_the_checker_asks_for_it(
     assert!(!has_tier2(false, false));
     assert!(has_tier2(false, true));
     assert!(has_tier2(true, false));
+}
+
+#[test]
+fn a_typescript_project_is_checked_by_its_own_compiler() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("web");
+    let bin = project.join("node_modules/.bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(project.join("tsconfig.json"), "{}").unwrap();
+    // It finds one error, which names its arguments, and fails only in the directory of the project.
+    if cfg!(windows) {
+        let script = "@echo src/a.ts(3,5): error TS2322: %*\r\n@if exist tsconfig.json exit /b 2\r\n";
+        std::fs::write(bin.join("tsc.cmd"), script).unwrap();
+    } else {
+        // Written by another process: a file that this one still has open for writing cannot be run.
+        let write = r#"printf '#!/bin/sh\necho "src/a.ts(3,5): error TS2322: $*"\n[ ! -f tsconfig.json ]\n' > "$0" && chmod 755 "$0""#;
+        let status = harness_process::command("sh").args(["-c", write]).arg(bin.join("tsc")).status().unwrap();
+        assert!(status.success());
+    }
+    let touched = |name: &str| TouchedFile {
+        path_display: name.into(),
+        abs_path: project.join(name),
+        operation: ChangeOperation::Create,
+    };
+    let limit = TierLimit::new(Duration::from_secs(60));
+    let checked = compile_touched(root.path(), &[touched("src/a.ts"), touched("src/b.tsx")], &limit, None);
+    let TierCheckResult::Failed { diagnostics } = checked else { panic!("{checked:?}") };
+    let [found] = &diagnostics[..] else { panic!("{diagnostics:?}") };
+    assert_eq!((found.path.as_deref(), found.line), (Some("src/a.ts"), Some(3)));
+    assert!(found.message.ends_with("TS2322: --noEmit --pretty false"), "{found:?}");
+}
+
+#[test]
+fn json_that_a_command_left_broken_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let an_hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    // The search ends after half a second, so on a busy machine it may take more than one.
+    let found = |at_least: usize| {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let found = broken_json_since(dir.path(), an_hour_ago);
+            if found.len() >= at_least || Instant::now() >= end {
+                return found;
+            }
+        }
+    };
+    write("fine.json", "{\n\"a\": 1, // with a comment\n}");
+    write(".gitignore", "ignored.json\n");
+    for name in ["ignored.json", "node_modules/a/package.json", "notes.txt", "old.json"] {
+        write(name, "{");
+    }
+    write("large.json", &"[".repeat(4 * 1024 * 1024 + 1));
+    let old = std::fs::File::options().write(true).open(dir.path().join("old.json")).unwrap();
+    old.set_modified(an_hour_ago - Duration::from_secs(60)).unwrap();
+    write("data/broken.JSON", "\u{feff}{\n\"a\" 1}");
+    let first = found(1);
+    let [broken] = &first[..] else { panic!("{first:?}") };
+    assert_eq!((broken.path.as_deref(), broken.line), (Some("data/broken.JSON"), Some(2)));
+    for index in 0..9 {
+        write(&format!("data/{index}.json"), "[");
+    }
+    assert_eq!(found(5).len(), 5);
 }

@@ -48,7 +48,7 @@ fn a_result_lists_every_failure_but_only_the_first_passed_tests() {
     let result = checked(json!({"targets": ["tests/test_a.py"]}), json!({"stdout": out, "exit_code": 1}));
     assert_eq!((result.counts.passed, result.counts.failed), (70, 70));
     assert_eq!((result.passed_targets.len(), result.omitted_targets), (MAX_LISTED_TARGETS, Some(6)));
-    assert_eq!(result.failed_targets, failed);
+    assert_eq!((result.failed_targets, result.failure_snippets.len()), (failed, MAX_FAILURE_ITEMS));
 }
 
 #[test]
@@ -115,13 +115,14 @@ fn a_check_by_selector_passes_with_skipped_tests() {
 
 #[test]
 fn a_selector_without_a_test_is_no_pass() {
-    for (out, exit_code) in [
-        ("collected 0 items\n\n=== no tests ran in 0.01s ===\n", 5),
-        ("collected 0 items\n", 0),
-        ("ERROR: not found: tests/test_a.py::test_one\n", 4),
+    for (out, exit_code, status, parsed_ok) in [
+        ("collected 0 items\n\n=== no tests ran in 0.01s ===\n", 5, "no_match", true),
+        ("collected 0 items\n", 0, "no_match", true),
+        ("ERROR: not found: tests/test_a.py::test_one\n", 4, "no_match", false),
+        ("collected 0 items / 1 error\n\n=== 1 error in 0.01s ===\n", 2, "failed", true),
     ] {
         let result = checked(json!({"targets": [ONE]}), json!({"stdout": out, "exit_code": exit_code}));
-        assert_eq!(result.status, "no_match", "{out}");
+        assert_eq!((result.status.as_str(), result.parsed_ok), (status, parsed_ok), "{out}");
     }
 }
 
@@ -187,6 +188,8 @@ fn a_check_refuses_what_is_no_test_and_every_other_pytest() {
     for (args, reason) in [
         (json!({"targets": []}), "non-empty 'targets'"),
         (json!({"targets": [ONE], "pytest_bin": "other"}), "host's pytest executable"),
+        (json!({"targets": [ONE], "timeout_ms": 0}), "timeout_ms must be >= 1"),
+        (json!({"targets": [ONE, " "]}), "entries must be non-empty"),
         (json!({"targets": ["tests & del x"]}), "disallowed shell characters"),
         (json!({"targets": ["tests/test_a.py"], "require_exact": true}), "require_exact expects pytest node IDs"),
         (json!({"targets": [ONE, format!("./{ONE}")], "require_exact": true}), "duplicate require_exact test node"),
@@ -195,4 +198,14 @@ fn a_check_refuses_what_is_no_test_and_every_other_pytest() {
         let error = options.and_then(|options| prepare_verify_targets(root.path(), options)).err().unwrap();
         assert!(error.to_string().contains(reason), "{args}: {error}");
     }
+}
+
+#[test]
+fn pytest_is_asked_to_name_every_test() {
+    let root = tempfile::tempdir().unwrap();
+    let command =
+        |args: Value| prepare_verify_targets(root.path(), parse_verify_targets_args(&args, None).unwrap()).unwrap().0;
+    let quoted = if cfg!(windows) { format!("\"{ONE}\"") } else { format!("'{ONE}'") };
+    assert_eq!(command(json!({"targets": [format!(" {ONE} ")]})), format!("pytest -v {quoted}"));
+    assert_eq!(command(json!({"targets": [ONE], "require_exact": true})), format!("pytest -v -- {quoted}"));
 }

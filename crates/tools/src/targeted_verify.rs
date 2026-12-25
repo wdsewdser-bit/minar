@@ -292,10 +292,6 @@ pub(crate) fn prepare_verify_targets(
     workspace_root: &Path,
     opts: VerifyTargetsOptions,
 ) -> Result<(String, BashOptions, VerifyPlan), ToolsError> {
-    if opts.targets.is_empty() {
-        return Err(ToolsError::InvalidArgument("verify_targets requires at least one target selector".to_owned()));
-    }
-
     let mut validated_targets = Vec::with_capacity(opts.targets.len());
     for raw_t in &opts.targets {
         validated_targets.push(validate_selector_token(raw_t, "targets")?);
@@ -399,9 +395,7 @@ pub(crate) fn finish_verify_targets(
         Some(d) => (true, d.passed_tests, d.failed_tests, d.skipped_tests, d.counts, d.failures, d.no_tests_ran),
         None => (false, Vec::new(), Vec::new(), Vec::new(), SummaryCounts::default(), Vec::new(), false),
     };
-    if failure_snippets.len() > MAX_FAILURE_ITEMS {
-        failure_snippets.truncate(MAX_FAILURE_ITEMS);
-    }
+    failure_snippets.truncate(MAX_FAILURE_ITEMS);
 
     if features.trace_bundling {
         // Limit path resolution to the bounded set that is actually emitted.
