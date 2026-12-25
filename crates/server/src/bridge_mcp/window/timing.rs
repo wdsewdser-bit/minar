@@ -20,7 +20,7 @@ pub(super) fn economic_handoff_enabled() -> bool {
     if let Some(v) = ECONOMIC_OVERRIDE.with(|c| c.get()) {
         return v;
     }
-    economic_flag(std::env::var("HARNESS_CLAUDE_ECONOMIC_HANDOFF").ok().as_deref())
+    economic_flag(setting("HARNESS_ECONOMIC_HANDOFF").as_deref())
 }
 
 pub(super) fn cheaper_to_rebuild(tokens: u64, prompt: &str) -> bool {

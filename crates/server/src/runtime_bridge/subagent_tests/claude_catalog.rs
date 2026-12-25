@@ -151,7 +151,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
                     "workspace_id":"isolated","baseline_tier":"low","policy_id":"auto_approve",
                     "features_override":{
                         "tool_surface_mode":"compact_2","enable_prefetch":false,"enable_rationale":false,
-                        "enable_skeletal_handoff":true,"enable_claude_in_turn_handoff":true
+                        "enable_skeletal_handoff":true,"enable_in_turn_handoff":true
                     }
                 }),
             ),

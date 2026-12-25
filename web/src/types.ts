@@ -27,7 +27,7 @@ export interface HarnessFeatures {
   enable_silent_preflight: boolean;
   enable_tier2_preflight: boolean;
   enable_skeletal_handoff: boolean;
-  enable_claude_in_turn_handoff: boolean;
+  enable_in_turn_handoff: boolean;
   enable_inline_notes: boolean;
   enable_anti_slump: boolean;
   anti_slump_mode: AntiSlumpMode;

@@ -200,7 +200,7 @@ impl Channels {
     /// A new session that lets its window change inside a turn, or only between two.
     async fn open_with(&self, channel: Channel, name: &str, in_turn: bool) -> String {
         let sid = self.open(channel, name, false).await;
-        let switch = json!({"scope": "session", "id": sid, "patch": {"enable_claude_in_turn_handoff": in_turn}});
+        let switch = json!({"scope": "session", "id": sid, "patch": {"enable_in_turn_handoff": in_turn}});
         self.f.service.features_set(&self.f.admin, command(&format!("{sid}-switch"), switch)).await.unwrap();
         sid
     }
@@ -271,7 +271,7 @@ fn cases(mode: ToolSurfaceMode) -> Vec<Case> {
         ("edit by string", |f| f.edit_by_string = true),
         ("no subagents", |f| f.enable_subagents = false),
         ("no handoff", |f| f.enable_skeletal_handoff = false),
-        ("no handoff in a turn", |f| f.enable_claude_in_turn_handoff = false),
+        ("no handoff in a turn", |f| f.enable_in_turn_handoff = false),
         ("mistake notes", |f| f.enable_mistake_notes = true),
     ];
     let mut cases = Vec::from(switches.map(|(name, switch)| {

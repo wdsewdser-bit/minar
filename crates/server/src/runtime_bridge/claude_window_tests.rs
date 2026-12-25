@@ -167,7 +167,7 @@ text = 'Ran HANDOFF_ONLY_TESTS once from the ledger.';
         provider: None,
     });
     let sid = f.service.session_create(&f.admin, command("auto-handoff-session", json!({
-        "workspace_id":"isolated", "features_override":{"enable_claude_in_turn_handoff":true,"enable_skeletal_handoff":true}
+        "workspace_id":"isolated", "features_override":{"enable_in_turn_handoff":true,"enable_skeletal_handoff":true}
     }))).unwrap()["session_id"].as_str().unwrap().to_owned();
     f.service.turn_send(&f.admin, command("auto-handoff-turn", json!({
         "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Implement handoff and run HANDOFF_ONLY_TESTS."}]
@@ -249,7 +249,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         provider: None,
     });
     let sid = f.service.session_create(&f.admin, command("notified-window-session", json!({
-        "workspace_id":"isolated", "features_override":{"enable_claude_in_turn_handoff":true,"enable_skeletal_handoff":true}
+        "workspace_id":"isolated", "features_override":{"enable_in_turn_handoff":true,"enable_skeletal_handoff":true}
     }))).unwrap()["session_id"].as_str().unwrap().to_owned();
     f.service.ensure_session(&sid).unwrap();
     let jobs = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.gateway.lock().unwrap().jobs().clone();
@@ -334,7 +334,7 @@ return reply;
         provider: None,
     });
     let sid = f.service.session_create(&f.admin, command("auto-handoff-session", json!({
-        "workspace_id":"isolated", "features_override":{"enable_claude_in_turn_handoff":true,"enable_skeletal_handoff":true}
+        "workspace_id":"isolated", "features_override":{"enable_in_turn_handoff":true,"enable_skeletal_handoff":true}
     }))).unwrap()["session_id"].as_str().unwrap().to_owned();
     f.service
         .turn_send(

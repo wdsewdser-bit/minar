@@ -212,8 +212,7 @@ async fn a_refused_request_goes_on_in_a_new_conversation() {
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_turn_stays_in_its_window_where_the_session_says_so() {
     let s = Session::new().await;
-    let patch =
-        json!({"enable_claude_in_turn_handoff":false, "handoff_soft_remind_percent":60, "handoff_force_percent":80});
+    let patch = json!({"enable_in_turn_handoff":false, "handoff_soft_remind_percent":60, "handoff_force_percent":80});
     let switches = json!({"scope":"session", "id":s.sid, "patch":patch});
     s.f.service.features_set(&s.f.admin, command("switches", switches)).await.unwrap();
     let limit = s.f.service.registry.resolve_context_window("agy", "gemini-4-hydrogen").tokens;

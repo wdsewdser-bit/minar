@@ -211,6 +211,15 @@ async fn economic_handoff_is_off_by_default_and_never_emits_its_event() {
 }
 
 #[test]
+fn a_variable_works_by_the_name_it_had_for_claude_code_too() {
+    let old = |name: &str| (name == "HARNESS_CLAUDE_HANDOFF_LIMIT_TOKENS").then(|| "1000".to_owned());
+    assert_eq!(setting_from("HARNESS_HANDOFF_LIMIT_TOKENS", old).as_deref(), Some("1000"));
+    let both = |name: &str| Some(if name.contains("CLAUDE") { "1000" } else { "2000" }.to_owned());
+    assert_eq!(setting_from("HARNESS_HANDOFF_LIMIT_TOKENS", both).as_deref(), Some("2000"));
+    assert_eq!(setting_from("HARNESS_HANDOFF_LIMIT_TOKENS", |_| None), None);
+}
+
+#[test]
 fn economic_flag_only_accepts_explicit_opt_in() {
     assert!(!economic_flag(None));
     assert!(!economic_flag(Some("0")));

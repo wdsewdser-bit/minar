@@ -100,10 +100,10 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
     category: "context",
   },
   {
-    key: "enable_claude_in_turn_handoff",
-    name: t("New windows inside a Claude turn"),
+    key: "enable_in_turn_handoff",
+    name: t("New windows inside a turn"),
     about: t(
-      "A long task can get its new window between two tool calls and go on without a break. Needs the setting above and a Claude channel that supports it.",
+      "A long task can get its new window between two tool calls and go on without a break. Needs the setting above.",
     ),
     group: "core",
     category: "context",

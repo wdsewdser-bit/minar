@@ -503,9 +503,9 @@ export const settings = {
   "New windows for long conversations": "长对话自动换窗与历史压缩",
   "When the context limit comes near, the early history is summed up into chapters and the ledger, and the work goes on in a new window.":
     "对话接近上下文上限时，自动将早期历史压缩为章节摘要与记忆账本，在全新上下文窗口中继续工作。",
-  "New windows inside a Claude turn": "Claude 回合内自动换窗",
-  "A long task can get its new window between two tool calls and go on without a break. Needs the setting above and a Claude channel that supports it.":
-    "在启用历史压缩且当前 Claude 通道支持时，长任务可在工具调用间隙完成换窗并无缝续跑。",
+  "New windows inside a turn": "回合内自动换窗",
+  "A long task can get its new window between two tool calls and go on without a break. Needs the setting above.":
+    "启用历史压缩后，长任务可在工具调用间隙完成换窗并无缝续跑。",
   "Fold the steps between checkpoints": "检查点回退与中间步骤折叠",
   "Where the channel supports it, the attempts between the checkpoints of finished tasks become a short summary. That saves context.":
     "在后端支持时，将已完成任务检查点之间的试错过程折叠为精简摘要，节省上下文空间。",

@@ -182,7 +182,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     }
     let sid = f.service.session_create(&f.admin, command("claude-window-create", json!({
         "workspace_id":"isolated","baseline_tier":"low","policy_id":"auto_approve",
-        "features_override":{"enable_claude_in_turn_handoff":true,"enable_skeletal_handoff":true,"enable_rationale":false,"tool_surface_mode":"classic_tools"}
+        "features_override":{"enable_in_turn_handoff":true,"enable_skeletal_handoff":true,"enable_rationale":false,"tool_surface_mode":"classic_tools"}
     }))).unwrap()["session_id"].as_str().unwrap().to_owned();
     f.service
         .turn_send(

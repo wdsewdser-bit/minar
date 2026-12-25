@@ -216,9 +216,8 @@ fn default_growth_tokens() -> u64 {
 
 fn configured_thresholds() -> ContextThresholds {
     let mut limits = harness_types::features::ContextLimits::default();
-    if let Some(thresholds) = std::env::var("HARNESS_CLAUDE_HANDOFF_THRESHOLDS")
-        .ok()
-        .and_then(|v| serde_json::from_str::<ContextThresholds>(&v).ok())
+    if let Some(thresholds) =
+        setting("HARNESS_HANDOFF_THRESHOLDS").and_then(|v| serde_json::from_str::<ContextThresholds>(&v).ok())
     {
         let mut proposed = limits.clone();
         proposed.thresholds = thresholds;
@@ -229,8 +228,18 @@ fn configured_thresholds() -> ContextThresholds {
     limits.thresholds
 }
 
-fn number(key: &str, default: u64) -> u64 {
-    std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+/// A variable of the environment that steers the windows of every channel.
+fn setting(name: &str) -> Option<String> {
+    setting_from(name, |name| std::env::var(name).ok())
+}
+
+/// The names began with HARNESS_CLAUDE_ while only Claude Code changed its windows this way. They still work.
+fn setting_from(name: &str, read: impl Fn(&str) -> Option<String>) -> Option<String> {
+    read(name).or_else(|| read(&name.replacen("HARNESS_", "HARNESS_CLAUDE_", 1)))
+}
+
+fn number(name: &str, default: u64) -> u64 {
+    setting(name).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 impl WindowTurn {
@@ -298,7 +307,7 @@ impl WindowTurn {
         dispatcher: Dispatcher,
         limit: Option<u64>,
     ) -> Result<Self, String> {
-        let limit = number("HARNESS_CLAUDE_HANDOFF_LIMIT_TOKENS", limit.unwrap_or(FALLBACK_LIMIT)).max(1);
+        let limit = number("HARNESS_HANDOFF_LIMIT_TOKENS", limit.unwrap_or(FALLBACK_LIMIT)).max(1);
         let nonce = auth::random_secret().map_err(|e| e.to_string())?;
         let key = format!("claude_window:{session}");
         let mut window: Window = store
@@ -328,10 +337,10 @@ impl WindowTurn {
             thresholds: configured_thresholds(),
             in_turn: false,
             child: false,
-            cooldown: number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_REQUESTS", 30),
-            cooldown_tokens: number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_TOKENS", DEFAULT_GROWTH_TOKENS),
+            cooldown: number("HARNESS_HANDOFF_COOLDOWN_REQUESTS", 30),
+            cooldown_tokens: number("HARNESS_HANDOFF_COOLDOWN_TOKENS", DEFAULT_GROWTH_TOKENS),
             // Opt-in experiment, independent of the mandatory context safety limits.
-            cost_hint_tokens: number("HARNESS_CLAUDE_HANDOFF_COST_HINT_TOKENS", 0),
+            cost_hint_tokens: number("HARNESS_HANDOFF_COST_HINT_TOKENS", 0),
             rollover_budget: None,
             budget_exhausted: Arc::new(false.into()),
             exhausted_rollovers: Arc::new(0.into()),
@@ -346,9 +355,9 @@ impl WindowTurn {
         if let Some(features) = features {
             self = self.with_features(features);
         }
-        self.cooldown = number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_REQUESTS", 30);
-        self.cooldown_tokens = number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_TOKENS", DEFAULT_GROWTH_TOKENS);
-        self.cost_hint_tokens = number("HARNESS_CLAUDE_HANDOFF_COST_HINT_TOKENS", 0);
+        self.cooldown = number("HARNESS_HANDOFF_COOLDOWN_REQUESTS", 30);
+        self.cooldown_tokens = number("HARNESS_HANDOFF_COOLDOWN_TOKENS", DEFAULT_GROWTH_TOKENS);
+        self.cost_hint_tokens = number("HARNESS_HANDOFF_COST_HINT_TOKENS", 0);
         // A rebuilt controller must not treat the first window's ledger as fresh.
         if let Ok(Some(native)) = self.store.read_with(|c| Ok(c.query_row(
             "SELECT json_extract(payload_json,'$.new_native_session') FROM event WHERE stream_id=?1 AND run_id=?2 AND type=?3 ORDER BY seq DESC LIMIT 1",
