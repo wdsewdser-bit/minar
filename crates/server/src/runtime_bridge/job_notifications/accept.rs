@@ -61,7 +61,7 @@ fn render(rows: &[JobNotificationRecord]) -> Result<Notice> {
         let summary = payload
             .summary
             .clone()
-            .unwrap_or_else(|| format!("后台作业 {} 已结束，状态：{}。", payload.job_id, payload.status));
+            .unwrap_or_else(|| format!("Background job {} ended, status: {}.", payload.job_id, payload.status));
         push_completion(&mut prompt, &completion.kind, &payload, &summary, &raw);
         summaries.push(summary);
         payloads.push(raw);

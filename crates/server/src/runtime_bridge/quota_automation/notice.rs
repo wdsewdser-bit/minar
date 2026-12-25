@@ -64,7 +64,7 @@ pub(super) fn warning_payload(
 
 /// The warning that a quota is nearly used up. `message` starts with the reading.
 pub(super) fn high_warning(target: &Target, window: Window, message: &str) -> Value {
-    warning_payload("QUOTA_HIGH", &target.provider, &target.account, window, &format!("订阅额度提醒：{message}。"))
+    warning_payload("QUOTA_HIGH", &target.provider, &target.account, window, &format!("Subscription: {message}."))
 }
 
 pub(super) fn append_warning(
@@ -135,7 +135,8 @@ pub(super) fn warn_about_pool(runtime: &RuntimeService, target: &Target, window:
     if runtime.store.read_with(|c| Ok(has_event(c, &event_id)?))? {
         return Ok(());
     }
-    let warning = high_warning(target, window, &format!("{}，有备用账号，任务不暂停", window.reading()));
+    let warning =
+        high_warning(target, window, &format!("{}; another account is ready, the work goes on", window.reading()));
     runtime.dispatcher.commit(|store| {
         Ok(store.write_with(move |tx, _| {
             if enabled(tx)? && !has_event(tx, &event_id)? {
@@ -164,11 +165,11 @@ pub(super) fn record_notice(
         return Ok(());
     }
     let plan = match period {
-        _ if switch => "收尾当前一步后切换账号并继续",
-        Period::FiveHour => "收尾，重置后将自动唤醒",
-        Period::Week => "写交接文档",
+        _ if switch => "the current step is finished, then the work goes on with another account",
+        Period::FiveHour => "the work wraps up now and wakes by itself after the reset",
+        Period::Week => "a handoff document is written",
     };
-    let warning = high_warning(target, window, &format!("{}，已安排{plan}", window.reading()));
+    let warning = high_warning(target, window, &format!("{}; {plan}", window.reading()));
     let text =
         if switch { persistent::SWITCH_NOTICE.to_owned() } else { quota_text(window, now, period.instructions()) };
     let (id, payload) = notification(target, period.notice(), reset, &text);

@@ -123,7 +123,7 @@ where
                     // cleanly via ProviderWarning, harness_note advisory, rejections, and slump_escalations.
                     turn.events.push(PersistentEvent::ProviderWarning {
                         code: "SLUMP_GUARD_SUBAGENT".into(),
-                        message: "连续工具失败：当前处于子代理防滑坡模式，已触发排查升级建议 / Consecutive failures in Subagent anti-slump mode; subagent diagnosis escalation triggered".into(),
+                        message: "Several tools failed in a row: a subagent keeps its model, so a diagnosis by another subagent was suggested".into(),
                     });
                     if !res.harness_notes.iter().any(|(src, _)| {
                         src == "harness_runtime" || src == "slump_guard_subagent" || src == "anti_slump_subagent"
@@ -136,7 +136,12 @@ where
                 } else {
                     if !self.pending_slump {
                         self.set_pending_slump(true);
-                        turn.events.push(PersistentEvent::ProviderWarning { code:"SLUMP_GUARD_QUEUED".into(), message:"连续工具失败：已安排下一完整回合使用 med，本回合保持原模型 / Consecutive failures; med scheduled for the next complete turn".into() });
+                        turn.events.push(PersistentEvent::ProviderWarning {
+                            code: "SLUMP_GUARD_QUEUED".into(),
+                            message:
+                                "Several tools failed in a row: the next full turn uses med, this turn keeps its model"
+                                    .into(),
+                        });
                     }
                     res.output = SlumpGuard::inject_header(&esc.header, &res.output);
                 }

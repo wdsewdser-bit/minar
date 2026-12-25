@@ -51,14 +51,17 @@ async fn all_waits_for_headers_share_one_limit() {
 #[test]
 fn a_retry_notice_names_the_status_and_not_digits_from_elsewhere() {
     for (message, reason) in [
-        ("HTTP 529 overloaded_error: busy", "上游过载 (529)"),
-        ("HTTP 502 upstream error: bad gateway", "上游网关 502"),
-        ("HTTP 500 upstream error: request req_503502 failed", "上游内部错误 (500)"),
-        ("HTTP 520 upstream error: unknown", "上游错误 (520)"),
-        ("Gemini gateway HTTP 503 UNAVAILABLE: try later", "上游暂不可用 (503)"),
-        ("Gemini gateway HTTP 504 [AGY_TIMEOUT]: Timed out waiting for Gemini", "上游响应超时"),
-        ("Overloaded (overloaded_error)", "上游过载"),
-        ("error sending request for url (http://127.0.0.1:50234/v1): connection reset", "上游连接中断"),
+        ("HTTP 529 overloaded_error: busy", "The provider is overloaded (529)"),
+        ("HTTP 502 upstream error: bad gateway", "The gateway of the provider failed (502)"),
+        ("HTTP 500 upstream error: request req_503502 failed", "The provider has an internal error (500)"),
+        ("HTTP 520 upstream error: unknown", "The provider has an error (520)"),
+        ("Gemini gateway HTTP 503 UNAVAILABLE: try later", "The provider is not available now (503)"),
+        ("Gemini gateway HTTP 504 [AGY_TIMEOUT]: Timed out waiting for Gemini", "The provider did not answer in time"),
+        ("Overloaded (overloaded_error)", "The provider is overloaded"),
+        (
+            "error sending request for url (http://127.0.0.1:50234/v1): connection reset",
+            "The connection to the provider was cut",
+        ),
     ] {
         assert_eq!(retry_reason(&transport_error(message)), reason, "{message}");
     }

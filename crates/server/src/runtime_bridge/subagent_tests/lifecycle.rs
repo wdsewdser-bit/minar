@@ -62,7 +62,7 @@ async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
     let sub_states: Vec<_> = f.events(&sid, "tool.state").into_iter().filter(|e| e["name"] == "subagent").collect();
     assert!(sub_states.iter().any(|e| e["call_id"] == "to-1"
         && e["state"] == "failed"
-        && e["error"].as_str().unwrap().contains("deadline exceeded")));
+        && e["error"].as_str().unwrap().contains("timed out")));
     assert!(sub_states.iter().any(|e| e["call_id"] == "hi-1"
         && e["state"] == "completed"
         && e["tier"] == "high"

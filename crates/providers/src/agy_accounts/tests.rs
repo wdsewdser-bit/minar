@@ -472,7 +472,7 @@ setTimeout(() => { process.stderr.write(reason.subarray(8)); process.exitCode = 
     let session = Arc::new(AgyAccountSession::with_root(root.to_path_buf(), Some(agy)));
     let _ = session.manual_begin().await;
     let status = wait_for_login(&session, |state| state.starts_with("failed:")).await;
-    assert_eq!(status["login_state"], "failed: agy login 失败: Error: 登录已过期");
+    assert_eq!(status["login_state"], "failed: agy login failed: Error: 登录已过期");
     let left: Vec<_> = fs::read_dir(&*root).unwrap().flatten().filter(|entry| entry.path().is_dir()).collect();
     assert!(left.is_empty(), "{left:?}");
 }

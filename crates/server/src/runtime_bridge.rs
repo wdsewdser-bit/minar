@@ -414,7 +414,7 @@ impl RuntimeService {
         let svc = Self::assemble_pre_resume(store, dispatcher, registry, default_bindings);
         let _ = std::fs::create_dir_all(&svc.workspaces_base_dir);
         svc.seed_tiers_if_empty()?;
-        svc.recover_interrupted(None, "宿主重启中断，可重试")?;
+        svc.recover_interrupted(None, "Interrupted by a restart of the server; it can be tried again")?;
         // Each call below releases the writer transaction and dispatcher gate before the next run.
         for (sid, run) in svc.store.read_with(harness_store::part_packing::pending_runs)? {
             if let Err(error) = persistence::pack_turn_parts(&svc.dispatcher, &sid, &run) {

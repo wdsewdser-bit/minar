@@ -94,15 +94,17 @@ pub(in crate::runtime_bridge) async fn deliver(
     text: String,
 ) -> Outcome {
     if registry.channel(provider, None).is_some_and(harness_types::ChannelKind::is_claude) {
-        let Some(bridge) = registry.claude_bridge() else { return Outcome::Failed("Claude 桥接不可用".into()) };
+        let Some(bridge) = registry.claude_bridge() else {
+            return Outcome::Failed("the Claude bridge is not available".into());
+        };
         return match bridge.signal_session_steer(child, text).await {
             Ok(true) => Outcome::Told,
-            Ok(false) => Outcome::Failed("它当前没有可以插话的回合".into()),
+            Ok(false) => Outcome::Failed("it has no turn that takes a message now".into()),
             Err(error) => Outcome::Failed(error.to_string()),
         };
     }
     let Some(actor) = registry.bridge_mcp().session_actor(child) else {
-        return Outcome::Failed("它当前没有可以插话的回合".into());
+        return Outcome::Failed("it has no turn that takes a message now".into());
     };
     let admitted = actor.admit_turn(TurnRequest::new(text), InputPolicy::Queue).await;
     // Waiting can take as long as a tool call; it must not keep a finished child's actor alive.
@@ -116,6 +118,6 @@ pub(in crate::runtime_bridge) async fn deliver(
         // Dropping the prepare channel withdraws the input: a finished child gets no extra run.
         Ok(InputDisposition::Prepare) | Err(_) => Outcome::Ended,
         // The request failed on its way, and the child's history does not contain the text.
-        Ok(InputDisposition::Uncertain) => Outcome::Failed("带着这条消息的请求没有得到确认".into()),
+        Ok(InputDisposition::Uncertain) => Outcome::Failed("the request with this message was not confirmed".into()),
     }
 }

@@ -222,7 +222,10 @@ async fn anti_slump_subagent_failure_persists_reason_and_main_continues() {
         .collect();
     assert_eq!(sub_states.len(), 1);
     assert!(sub_states[0]["error"].as_str().unwrap().contains("reasoning_extraction"));
-    assert!(sub_states[0]["output"].as_str().unwrap().contains("子代理失败，主会话保持原模型继续"));
+    assert!(sub_states[0]["output"]
+        .as_str()
+        .unwrap()
+        .contains("The subagent failed; the main session goes on with its model"));
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -278,21 +281,21 @@ async fn anti_slump_subagent_timeout_persists_reason_and_main_continues() {
         .await;
     assert!(r2.is_error);
     assert!(!r2.output.contains("ANTI-SLUMP SUBAGENT"), "{}", r2.output);
-    assert!(!r2.output.contains("deadline exceeded"), "{}", r2.output);
+    assert!(!r2.output.contains("timed out"), "{}", r2.output);
     assert_eq!(r2.harness_notes.len(), 1);
     assert_eq!(r2.harness_notes[0].0, "harness_runtime");
     assert!(r2.harness_notes[0].1.contains("Harness 运行时"), "{}", r2.harness_notes[0].1);
-    assert!(r2.harness_notes[0].1.contains("deadline exceeded"), "{}", r2.harness_notes[0].1);
+    assert!(r2.harness_notes[0].1.contains("timed out"), "{}", r2.harness_notes[0].1);
     let failed = f.events(&sid, "subagent.failed");
     assert_eq!(failed.len(), 1);
-    assert!(failed[0]["error"].as_str().unwrap().contains("deadline exceeded"));
+    assert!(failed[0]["error"].as_str().unwrap().contains("timed out"));
     let sub_states: Vec<_> = f
         .events(&sid, "tool.state")
         .into_iter()
         .filter(|e| e["name"] == "subagent" && e["state"] == "failed")
         .collect();
     assert_eq!(sub_states.len(), 1);
-    assert!(sub_states[0]["error"].as_str().unwrap().contains("deadline exceeded"));
+    assert!(sub_states[0]["error"].as_str().unwrap().contains("timed out"));
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -351,7 +354,7 @@ async fn subagent_timeout_evidence_uses_the_projected_classic_read() {
     assert_eq!(event["timed_out"], true);
     assert_eq!(event["partial"], true);
     let output = event["output"].as_str().unwrap();
-    let (_, evidence) = output.split_once("已收集只读工具证据：\n").unwrap();
+    let (_, evidence) = output.split_once("Evidence from read-only tools:\n").unwrap();
     let (call, excerpt) = evidence.split_once('\n').unwrap();
     assert!(call.starts_with("[read("));
     assert_eq!(excerpt, sent, "the timeout excerpt must use the same projected text as the child request");

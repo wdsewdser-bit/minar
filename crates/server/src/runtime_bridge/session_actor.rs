@@ -142,7 +142,10 @@ impl RuntimeService {
             if self.pending_submissions.lock().expect("pending").contains_key(session_id) {
                 return Err(Error::rpc(-32006, "SESSION_BUSY"));
             }
-            self.recover_interrupted(Some(session_id), "会话意外中断，可重试")?;
+            self.recover_interrupted(
+                Some(session_id),
+                "The session was interrupted unexpectedly; it can be tried again",
+            )?;
             queued = self.pending_inputs(Some(session_id))?;
         }
         let handle = self.start_session(session_id)?;
@@ -388,7 +391,9 @@ fn api_child_settings(settings_json: &str) -> Result<subagent::api::ChildSetting
 fn initial_provider(cfg: &SessionActorConfig) -> Result<String> {
     let mut route = TierRouter::new(cfg.router_config.clone()).map_err(|_| Error::internal())?;
     if let Some(selector) = cfg.initial_baseline.clone() {
-        route.update_baseline(selector).map_err(|_| Error::rpc(-32019, "指定模型不可用，请重新选择模型"))?;
+        route
+            .update_baseline(selector)
+            .map_err(|_| Error::rpc(-32019, "The model is not available; choose another one"))?;
     }
     Ok(route.baseline().provider_id.to_string())
 }

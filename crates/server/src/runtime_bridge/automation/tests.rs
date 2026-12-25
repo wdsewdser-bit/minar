@@ -103,7 +103,7 @@ async fn automation_rpc_crud_run_and_makefun_migration() {
     let migrated_list = migrated["automations"].as_array().unwrap();
     let legacy_entry =
         migrated_list.iter().find(|a| a["id"] == AUTO_MAKEFUN_ID).expect("migrated legacy automation should appear");
-    assert_eq!(legacy_entry["name"], "定时自动任务");
+    assert_eq!(legacy_entry["name"], "Scheduled task");
     assert_eq!(legacy_entry["concurrency_limit"], 4);
     assert!(legacy_entry["effective_root"].as_str().is_some());
 

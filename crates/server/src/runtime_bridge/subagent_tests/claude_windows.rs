@@ -84,7 +84,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     // Only the persisted restore ID is available when no keeper owns a process.
     assert.equal(live, 'child-native-5');
     fs.writeFileSync(new URL('./resume-window-options', import.meta.url), JSON.stringify({tokens:config.resume_input_tokens}));
-    assert.match(String(p.prompt), /上次是被换窗上限中断的/);
+    assert.match(String(p.prompt), /Last time it was stopped by the limit of windows/);
     native = live;
     // The exhausted window is far past the force line: it must switch before the first request.
     const early = await control('prepare_resume', {native});
@@ -224,7 +224,10 @@ async fn a_child_whose_new_window_never_came_is_paused_and_its_parent_reads_why(
     let (bridge, sid) = start_claude_child_window_fixture(&f, "unanswered").await;
     let reply = f.finalized(&sid).await;
     let text = reply["text"].as_str().unwrap();
-    assert!(text.contains("窗口没有换成") && text.contains("任务未完成") && text.contains("HALF_DONE"), "{text}");
+    assert!(
+        text.contains("the window did not come") && text.contains("not finished") && text.contains("HALF_DONE"),
+        "{text}"
+    );
     let ended = f.events(&sid, "subagent.completed");
     assert_eq!(json!([ended.len(), ended[0]["status"]]), json!([1, "paused"]), "{ended:?}");
     bridge.shutdown(Duration::from_secs(2)).await;
@@ -238,7 +241,7 @@ async fn subagent_claude_sdk_fork_rollovers_keep_private_ledger_and_resume_lates
     let reply = f.finalized(&sid).await;
     let text = reply["text"].as_str().unwrap();
     assert!(
-        text.contains("子代理换窗预算已用尽（4 次）")
+        text.contains("the subagent has used up its windows (4)")
             && text.contains("LATEST_WINDOW_TEXT")
             && text.contains("CHILD_LEDGER_5"),
         "{text}"

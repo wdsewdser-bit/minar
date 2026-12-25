@@ -106,7 +106,10 @@ fn configurable(specs: &BTreeMap<String, ProviderConfig>) -> impl Iterator<Item 
 
 fn keyring_error(error: KeyStoreError) -> Error {
     eprintln!("[providers] a key is not available: {error}");
-    Error::rpc(-32000, "本机无法读取或保存密钥，原因见服务端日志；也可以改用环境变量")
+    Error::rpc(
+        -32000,
+        "This computer cannot read or store the key; the log of the server says why. An environment variable works too",
+    )
 }
 
 impl ProviderRegistry {
@@ -265,7 +268,7 @@ impl ProviderRegistry {
                         "key_set": self.get_provider(&p.id).is_some_and(|entry| entry.has_key),
                         "available": false, "connectivity": "unchecked",
                         "conversation_status": if checking { "checking" } else { "unknown" },
-                        "reason": if checking { "检测中 / Checking" } else { "尚未确认 / Unconfirmed" },
+                        "reason": if checking { "Checking" } else { "Not confirmed yet" },
                         "checked_at_ms": null, "models_source": "fallback",
                         "models_supplemental": p.models.iter().filter(|id|
                             p.kind.starts_with("claude") &&
@@ -499,11 +502,11 @@ impl ProviderRegistry {
         if !p.discover_models && p.custom_models.is_empty() && p.models.is_empty() {
             return Err(Error::rpc(
                 -32602,
-                "已关闭自动获取模型列表，请至少手动添加一个模型 ID，否则该渠道没有可用模型",
+                "Models are not listed automatically. Add at least one model ID by hand, otherwise this provider has no model",
             ));
         }
         if p.custom_models.len() > 200 || p.model_extra_body.len() > 200 || !p.validate_custom() {
-            return Err(Error::rpc(-32602, "自定义模型 ID 或请求参数无效：参数必须是 JSON 对象，且不能含 model/messages/input/tools/stream/stream_options/tool_choice 等受保护键"));
+            return Err(Error::rpc(-32602, "The ID of a custom model or its request parameters are not valid: the parameters must be a JSON object without protected keys such as model/messages/input/tools/stream/stream_options/tool_choice"));
         }
         let (registry, id) = (Arc::clone(self), p.id.clone());
         crate::blocking(move || registry.store_provider(p, supplied)).await?;
@@ -527,10 +530,13 @@ impl ProviderRegistry {
             let previous = slot.load().map_err(keyring_error)?;
             if direct(&p) && supplied.is_none() {
                 if !was_direct || previous.is_none() {
-                    return Err(Error::rpc(-32602, "请填写密钥或环境变量名"));
+                    return Err(Error::rpc(-32602, "Enter a key or the name of an environment variable"));
                 }
                 if old.is_some_and(|old| !old.same_origin(&p)) {
-                    return Err(Error::rpc(-32602, "更换供应商主机或端口时请重新填写密钥"));
+                    return Err(Error::rpc(
+                        -32602,
+                        "Enter the key again when the host or the port of a provider changes",
+                    ));
                 }
                 None // Blank on edit: do not rotate or rewrite the credential.
             } else {
@@ -681,9 +687,13 @@ impl Catalog {
             // no new sign-in would ever clear that one.
             if signs_in(&p) {
                 let notice = if p.kind == "chatgpt" {
-                    "本次请求使用的 ChatGPT 账号需要重新登录，请在账号列表中检查。未切换账号重试。".to_owned()
+                    "The ChatGPT account of this request must log in again; see the list of accounts. The request was not repeated with another account.".to_owned()
                 } else {
-                    format!("{} 登录已失效，请重新登录后再试：{}", p.id, message.chars().take(600).collect::<String>())
+                    format!(
+                        "The login of {} has expired; log in again and retry: {}",
+                        p.id,
+                        message.chars().take(600).collect::<String>()
+                    )
                 };
                 crate::runtime_bridge::observe_event(
                     dispatcher,
@@ -702,9 +712,9 @@ impl Catalog {
                 .take(600)
                 .collect();
             let reason = if direct(&p) {
-                format!("不可用：{} 密钥无效或过期，请编辑供应商并替换密钥后重新检测", p.id)
+                format!("Not available: the key of {} is not valid or has expired; edit the provider, replace the key and check again", p.id)
             } else {
-                format!("不可用：{} 密钥无效或过期，请到供应商控制台重新生成密钥，更新用户级环境变量后点重新检测 / Invalid or expired key: regenerate it, update the user environment variable and recheck",p.id)
+                format!("Not available: the key of {} is not valid or has expired; create a new one at the provider, update the user environment variable and check again",p.id)
             };
             let failure = json!({"fingerprint":fingerprint,"reason":reason,"detail":detail});
             self.auth_failures.lock().unwrap().insert(id.into(), failure.clone());
@@ -732,7 +742,7 @@ impl Catalog {
             if let Some(state) = self.states.lock().unwrap().get_mut(id) {
                 if state["conversation_status"] != "auth_invalid" {
                     state["conversation_status"] = json!("ready");
-                    state["reason"] = json!("可连通，真实对话已验证 / Reachable; actual conversation verified");
+                    state["reason"] = json!("Reachable; a real conversation has worked");
                 }
             }
         }

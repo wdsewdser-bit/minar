@@ -214,7 +214,7 @@ async fn rate_limit_after_tool_step_does_not_replay_the_original_task() {
     assert!(!replayed, "original task was replayed after a side effect");
     match err.expect("rate limited error") {
         ProviderError::RateLimited { message, .. } => {
-            assert!(message.contains("未自动重放"), "msg={message}");
+            assert!(message.contains("not sent again by itself"), "msg={message}");
             assert!(message.contains("bash"), "msg={message}");
         }
         other => panic!("expected RateLimited, got {other:?}"),
@@ -299,7 +299,7 @@ async fn a_tool_that_only_the_host_saw_rules_out_another_try() {
     let events = rest(&mut stream).await;
     let error = events.last().unwrap().as_ref().unwrap_err();
     assert!(
-        matches!(error, ProviderError::RateLimited { message, .. } if message.contains("未自动重放原任务")),
+        matches!(error, ProviderError::RateLimited { message, .. } if message.contains("the task is not sent again by itself")),
         "{error:?}"
     );
     assert_eq!(runner.recorded_calls.lock().unwrap().len(), 1, "no second process");
@@ -326,7 +326,7 @@ async fn a_crash_after_the_model_went_on_is_not_the_rate_limit_of_a_tool() {
     let events = rest(&mut stream).await;
     let error = events.last().unwrap().as_ref().unwrap_err();
     assert!(
-        matches!(error, ProviderError::RateLimited { message, .. } if message.contains("最后活跃工具 bash")),
+        matches!(error, ProviderError::RateLimited { message, .. } if message.contains("(last: bash)")),
         "{error:?}"
     );
 }

@@ -17,7 +17,7 @@ pub(super) async fn start(
     // Each turn passes the level-expanded model ID; resumed conversations honor it (verified 2026-11-18).
     request.model_id = step.plan.expanded_model.clone();
     if request.messages.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, Block::Image { .. })) {
-        step.warn(json!({"code":"AGY_IMAGES_SKIPPED", "message":"图片未送达：AGY 已跳过图片以保护本地会话上限 / Images skipped to protect AGY local data limit"})).await;
+        step.warn(json!({"code":"AGY_IMAGES_SKIPPED", "message":"The images were not sent: AGY skipped them because of the size limit of its local session"})).await;
     }
     let agy = step
         .plan
@@ -39,7 +39,7 @@ pub(super) async fn start(
         step.ids.run, step.ids.step, request.model_id
     );
     if !resident || !agy.has_resident_process(&sid) {
-        step.warn(json!({"code":"AGY_STARTING","message":"AGY 回合已提交；启动或输出超时将失败，可重试 / AGY request submitted; bounded startup and output waits"})).await;
+        step.warn(json!({"code":"AGY_STARTING","message":"The turn was handed to AGY; if it does not start or answer in time it fails and can be tried again"})).await;
     }
     // The prompt of this turn holds the inputs of a child; no other turn has any, see `Step::place_inputs`.
     if let Some(dispatch) = dispatch.filter(|_| step.child.is_some()) {
@@ -207,7 +207,7 @@ async fn go_on(
         step.warn(json!({
             "code": "AGY_ROUTE_SWITCH",
             "direction": "on_to_off",
-            "message": "AGY 路由切换（网关→原生）：已新建 CLI 会话并附带网关阶段对话摘要 / Switched back to native AGY CLI; started new conversation with gateway summary"
+            "message": "Switched from the AGY gateway to the AGY CLI: a new conversation starts with a summary of the earlier one"
         })).await;
     }
     last_route.persist(step.store(), sid, "agy_native").await;
@@ -217,7 +217,7 @@ async fn go_on(
     if let Some((_, spec)) = &activation {
         agy.close_session(sid);
         request.system_layers.push(conversation_text(spec.active_messages.iter(), step.context_window()));
-        step.warn(json!({"code":"AGY_HANDOFF_REBUILD","message":"AGY 不支持闪回：新建 conversation 并带上下文前缀 / AGY rebuilds a new conversation with context prefix"})).await;
+        step.warn(json!({"code":"AGY_HANDOFF_REBUILD","message":"AGY cannot rewind: a new conversation starts with the context so far"})).await;
     }
     // The summary of the gateway turns already covers every earlier turn.
     if !from_gateway {
@@ -241,7 +241,7 @@ async fn go_on(
     if let Some(stored) = &resume_ref {
         if !agy.restore_conversation(sid, stored) {
             step.warn(json!({
-                "message": format!("AGY_RESUME_IGNORED: 内存中已有另一个 AGY conversation，本回合沿用内存值而非持久化值 {stored}"),
+                "message": format!("AGY_RESUME_IGNORED: another AGY conversation is in memory; this turn uses it, not the stored one {stored}"),
                 "persisted_session_ref": stored,
             })).await;
         }

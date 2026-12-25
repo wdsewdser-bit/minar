@@ -94,7 +94,7 @@ impl SessionToolRunner {
             text: text.to_owned(),
         };
         let excerpt: String = text.chars().take(200).collect();
-        let summary = format!("子代理 {} 上报（它在继续工作）：{excerpt}", message.name);
+        let summary = format!("Subagent {} reports (it goes on working): {excerpt}", message.name);
         message.notify_parent(&self.store, &registry, "reported", summary).map_err(|error| error.to_string())?;
         message.record(&self.dispatcher, "to_parent", "delivered", None);
         Ok(())

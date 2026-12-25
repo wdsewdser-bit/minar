@@ -197,15 +197,12 @@ where
     fn return_borrowed_tier(&mut self, turn: &mut ActiveTurn, ran_tools: bool, error: &str) -> bool {
         let safe_to_retry =
             !ran_tools && turn.tool_outputs.is_empty() && turn.applied_file_changes == 0 && turn.steps_executed == 1;
-        let next = if safe_to_retry {
-            "并继续本次请求"
+        let message = if safe_to_retry {
+            format!("The borrowed middle tier failed; the request goes on with the tier from before. Reason: {error}")
         } else {
-            "；已有工具执行，不自动重放，请继续对话"
+            format!("The borrowed middle tier failed; back on the tier from before. Tools have run, so nothing is repeated by itself: go on with the conversation. Reason: {error}")
         };
-        turn.events.push(PersistentEvent::ProviderWarning {
-            code: "SLUMP_GUARD_FALLBACK".into(),
-            message: format!("中档借调失败，已恢复原档{next}；原因：{error}"),
-        });
+        turn.events.push(PersistentEvent::ProviderWarning { code: "SLUMP_GUARD_FALLBACK".into(), message });
         if !safe_to_retry || turn.slump_fallback_used {
             return false;
         }

@@ -32,7 +32,7 @@ use request::{dispatch_task, Request};
 use route::{Halt, Route};
 use settle::Terminal;
 
-const CHILD_TIMED_OUT: &str = "未完成：子代理超时 / deadline exceeded";
+const CHILD_TIMED_OUT: &str = "The subagent timed out before it finished";
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct SubagentRunMeta {
@@ -83,7 +83,7 @@ fn answered(answer: std::result::Result<(Value, usize), String>) -> ToolExecResu
 
 /// The result of a delegation that did not work, for the model that asked for it.
 fn delegation_failed(reason: impl std::fmt::Display) -> String {
-    format!("子代理失败，主会话保持原模型继续；原因：{reason}")
+    format!("The subagent failed; the main session goes on with its model. Reason: {reason}")
 }
 
 fn bounded(s: &str, n: usize) -> String {
@@ -122,8 +122,8 @@ impl BackgroundDispatch {
     fn admit(&mut self, name: &str, task_summary: &str, route: String) {
         if let (Some(job), Some(reply)) = (&self.job, self.admission.take()) {
             let identity = dispatch_identity(name, &job.child, task_summary);
-            let who = if self.by_lead { "成员" } else { "子代理" };
-            let delivery = format!("{who}已在后台派发。结果会在你结束当前回合之后送达；若没有别的事可做就直接结束回合，不要睡眠等待。如需在回合内拿到结果，请用 subagent 的 wait 动作。");
+            let who = if self.by_lead { "member" } else { "subagent" };
+            let delivery = format!("The {who} runs in the background. Its result arrives after you end this turn; if you have nothing else to do, end the turn now and do not sleep or poll. If you need the result within this turn, use action: wait of the subagent tool.");
             let _ = reply.send(ToolExecResult::ok_readonly(format!(
                 "{delivery}{route}\n{identity}\n\n[subagent_id: {}]",
                 job.child
@@ -142,7 +142,7 @@ impl SessionToolRunner {
         };
         let mut out = String::new();
         if stored("subagent_paused").is_some() {
-            out.push_str("[上次是被换窗上限中断的，不是做完了；之前的结论不代表验收通过。先对照完成条件和账本里未结束的任务继续。]\n\n");
+            out.push_str("[Last time it was stopped by the limit of windows. It was not finished, and its earlier conclusions do not mean that the work was accepted. First compare the completion criteria and the open tasks of the ledger, then go on.]\n\n");
         }
         out.push_str(&brief);
         if let Some(done) = done_when
@@ -151,7 +151,7 @@ impl SessionToolRunner {
             .map(str::to_owned)
             .or_else(|| stored("subagent_done_when"))
         {
-            out.push_str(&format!("\n\n完成条件（done_when）：{done}\n结束时对每一条回答：达成 / 未达成 / 还能优化。"));
+            out.push_str(&format!("\n\nCompletion criteria (done_when): {done}\nAt the end answer for each one: met / unmet / improvable."));
         }
         out
     }
@@ -192,8 +192,8 @@ impl SessionToolRunner {
     fn makefun_receipt(&self, context: &str) -> String {
         self.child_override.as_ref().map(|ov| {
             let t = &ov.target;
-            let label = ov.label.as_deref().unwrap_or("自动化");
-            format!("\n{label} 使用固定路线，忽略 model/thinking/tier/preset 参数。实际模型 {}/{}，thinking={}，context={context}{}。",t.provider_id,t.model_id,thinking_to_str(t.default_thinking), if context=="fresh" {"（未沿用 fork 上下文）"} else {""})
+            let label = ov.label.as_deref().unwrap_or("Automation");
+            format!("\n{label} uses a fixed route and ignores model/thinking/tier/preset. Model {}/{}, thinking={}, context={context}{}.",t.provider_id,t.model_id,thinking_to_str(t.default_thinking), if context=="fresh" {" (the fork context was not used)"} else {""})
         }).unwrap_or_default()
     }
 
@@ -242,7 +242,7 @@ impl SessionToolRunner {
             return subagent_error("CANCELLED");
         }
         let Some(origin_run) = origin.map(|run| run.to_string()) else {
-            return subagent_error("后台子代理只能从活跃回合派发");
+            return subagent_error("A background subagent can only be started from a running turn");
         };
         let runner = self.clone();
         let (send, receive) = oneshot::channel();
@@ -259,7 +259,7 @@ impl SessionToolRunner {
                 let _ = reply.send(result);
             }
         });
-        receive.await.unwrap_or_else(|_| subagent_error("后台子代理派发中断"))
+        receive.await.unwrap_or_else(|_| subagent_error("The start of the background subagent was interrupted"))
     }
 
     pub(super) async fn execute_subagent(

@@ -6,7 +6,7 @@ use serde_json::Value;
 const MAX_DISPLAY_BODY_CHARS: usize = 16_000;
 
 fn clip_body(text: &str) -> String {
-    clip_chars(text, MAX_DISPLAY_BODY_CHARS, "\n…（输出已截断）")
+    clip_chars(text, MAX_DISPLAY_BODY_CHARS, "\n…(output cut short)")
 }
 
 fn normalize_lines(text: &str) -> String {
@@ -54,9 +54,9 @@ fn build_read_display(obj: &serde_json::Map<String, Value>) -> Option<ToolResult
     let start_line = obj.get("start_line").and_then(Value::as_u64);
     let end_line = obj.get("end_line").and_then(Value::as_u64);
     let line_part = match (start_line, end_line) {
-        (Some(a), Some(b)) => format!("第 {a}–{b} 行"),
-        (Some(a), None) => format!("第 {a}–? 行"),
-        (None, Some(b)) => format!("第 1–{b} 行"),
+        (Some(a), Some(b)) => format!("lines {a}–{b}"),
+        (Some(a), None) => format!("from line {a}"),
+        (None, Some(b)) => format!("lines 1–{b}"),
         (None, None) => String::new(),
     };
     let summary = [path, line_part.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
@@ -72,15 +72,15 @@ fn build_bash_display(obj: &serde_json::Map<String, Value>) -> ToolResultDisplay
     let exit_code = obj.get("exit_code").and_then(Value::as_i64);
     let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
     let summary = if timed_out {
-        "执行超时".to_owned()
+        "timed out".to_owned()
     } else if cancelled {
-        "已取消".to_owned()
+        "cancelled".to_owned()
     } else if let Some(code) = exit_code {
-        format!("退出码 {code}")
+        format!("exit code {code}")
     } else if !status.is_empty() {
         status.to_owned()
     } else {
-        "命令输出".to_owned()
+        "output of the command".to_owned()
     };
 
     // The provider-facing output can be compressed; keep captured diagnostics in the card.
@@ -95,7 +95,7 @@ fn build_bash_display(obj: &serde_json::Map<String, Value>) -> ToolResultDisplay
         (false, true) => stdout.to_owned(),
         (true, false) => stderr.to_owned(),
         (true, true) if !output.is_empty() => output.to_owned(),
-        (true, true) => "(无输出)".to_owned(),
+        (true, true) => "(no output)".to_owned(),
     };
     if let Some(warnings) = obj.get("warnings").and_then(Value::as_array) {
         for warning in warnings.iter().filter_map(Value::as_str) {
@@ -117,22 +117,22 @@ fn build_grep_display(obj: &serde_json::Map<String, Value>) -> ToolResultDisplay
         .unwrap_or(matches.len() as u64);
     let truncated = obj.get("truncated").and_then(Value::as_bool).unwrap_or(false);
     let mut summary = if total_matches == 0 {
-        "未命中".to_owned()
+        "none found".to_owned()
     } else if truncated {
-        format!("命中 {total_matches} 处（已截断）")
+        format!("{total_matches} found (list cut short)")
     } else {
-        format!("命中 {total_matches} 处")
+        format!("{total_matches} found")
     };
 
     let skipped = obj.get("skipped").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
     if !skipped.is_empty() {
-        summary.push_str(&format!("（跳过 {} 个文件）", skipped.len()));
+        summary.push_str(&format!(", skipped files: {}", skipped.len()));
     }
     let mut sections = Vec::with_capacity(matches.len() + skipped.len());
     for file in skipped {
         let path = file["path"].as_str().unwrap_or("");
         let reason = file["reason"].as_str().unwrap_or("");
-        sections.push(format!("跳过 {path}: {reason}"));
+        sections.push(format!("skipped {path}: {reason}"));
     }
     for m in matches {
         let path = m.get("path").and_then(Value::as_str).unwrap_or("");
@@ -169,7 +169,7 @@ fn build_grep_display(obj: &serde_json::Map<String, Value>) -> ToolResultDisplay
             sections.push(lines.join("\n"));
         }
     }
-    let body = if sections.is_empty() { "(无匹配结果)".to_owned() } else { clip_body(&sections.join("\n\n")) };
+    let body = if sections.is_empty() { "(nothing found)".to_owned() } else { clip_body(&sections.join("\n\n")) };
     ToolResultDisplay { summary, body, kind: "grep".to_owned() }
 }
 
@@ -201,7 +201,7 @@ pub(crate) fn build_tool_display(name: &str, value: &Value) -> ToolResultDisplay
         let body = clip_body(&normalize_lines(s));
         let summary = first_line_preview(&body);
         return ToolResultDisplay {
-            summary: if summary.is_empty() { "完成".to_owned() } else { summary },
+            summary: if summary.is_empty() { "done".to_owned() } else { summary },
             body,
             kind: "text".to_owned(),
         };
@@ -212,7 +212,7 @@ pub(crate) fn build_tool_display(name: &str, value: &Value) -> ToolResultDisplay
     let body = clip_body(&pretty);
     let summary = first_line_preview(&body);
     ToolResultDisplay {
-        summary: if summary.is_empty() { "完成".to_owned() } else { summary },
+        summary: if summary.is_empty() { "done".to_owned() } else { summary },
         body,
         kind: "json".to_owned(),
     }
@@ -223,7 +223,7 @@ pub(crate) fn build_tool_error_display(_name: &str, err: &str) -> ToolResultDisp
     let body = clip_body(&normalize_lines(err));
     let summary = first_line_preview(&body);
     ToolResultDisplay {
-        summary: if summary.is_empty() { "执行失败".to_owned() } else { summary },
+        summary: if summary.is_empty() { "failed".to_owned() } else { summary },
         body,
         kind: "text".to_owned(),
     }
@@ -248,7 +248,7 @@ mod tests {
             "numbered_content": "1: a\r\n2: b"
         });
         let d = build_tool_display("read", &val);
-        assert_eq!(d.summary, "src/rpc.rs · 第 1–2 行");
+        assert_eq!(d.summary, "src/rpc.rs · lines 1–2");
         assert_eq!(d.body, "1: a\n2: b");
         assert_eq!(d.kind, "rust");
         assert!(!d.body.contains("blake3"));
@@ -270,7 +270,7 @@ mod tests {
             "output": "line1\r\nline2\r\n"
         });
         let d = build_tool_display("bash", &val);
-        assert_eq!(d.summary, "退出码 0");
+        assert_eq!(d.summary, "exit code 0");
         assert_eq!(d.body, "line1\nline2\n");
         assert_eq!(d.kind, "bash");
         assert!(!d.body.contains("job-1"));
@@ -284,7 +284,7 @@ mod tests {
             "warnings": ["output capture truncated"]
         });
         let d = build_tool_display("bash", &val);
-        assert_eq!(d.summary, "退出码 1");
+        assert_eq!(d.summary, "exit code 1");
         assert_eq!(d.body, "before\nfailed\noutput capture truncated");
     }
 
@@ -303,7 +303,7 @@ mod tests {
             "truncated": false
         });
         let d = build_tool_display("grep", &val);
-        assert_eq!(d.summary, "命中 1 处");
+        assert_eq!(d.summary, "1 found");
         assert_eq!(d.kind, "grep");
         assert!(d.body.contains("src/scheduler.rs:480"));
         assert!(d.body.contains("  479: // comment"));

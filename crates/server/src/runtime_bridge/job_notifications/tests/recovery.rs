@@ -235,7 +235,10 @@ async fn sending_to_a_session_whose_actor_exited_rebuilds_it_and_loses_nothing()
     }
     let ended: Vec<_> = f.events(&sid, "run.finished").into_iter().filter(|e| e["run_id"] == lost.as_str()).collect();
     assert_eq!(ended.len(), 1);
-    assert_eq!((&ended[0]["status"], &ended[0]["reason"]), (&json!("cancelled"), &json!("会话意外中断，可重试")));
+    assert_eq!(
+        (&ended[0]["status"], &ended[0]["reason"]),
+        (&json!("cancelled"), &json!("The session was interrupted unexpectedly; it can be tried again"))
+    );
     f.shutdown().await;
 }
 

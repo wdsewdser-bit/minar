@@ -439,7 +439,7 @@ async fn a_rate_limited_turn_says_whether_a_tool_has_run() {
         let Some(Err(ProviderError::RateLimited { message, .. })) = events.last() else {
             panic!("not a rate limit: {events:?}");
         };
-        assert_eq!(message.contains("未自动重放原任务"), has_run, "{message}");
+        assert_eq!(message.contains("the task is not sent again by itself"), has_run, "{message}");
         assert!(!t.bridge.has_resident_process("s"));
         t.agy.answers(Answer::Whole);
         assert_finished(&t.run("s", "next").await);

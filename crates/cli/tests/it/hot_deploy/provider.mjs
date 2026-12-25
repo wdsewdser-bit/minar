@@ -110,7 +110,7 @@ function sawSwitch(body) {
   assert.deepEqual([queued.ok, queued.status, Number.isSafeInteger(queued.deploy_id)], [true, "queued", true]);
   const answered = ({ content }) => Array.isArray(content) && content.some((block) => block.tool_use_id === deploy.id);
   const later = body.messages.slice(body.messages.findIndex(answered) + 1).map((message) => textOf(message.content));
-  const said = later.join("\n").split(`[部署 ${queued.deploy_id}] 已切换到 `).length - 1;
+  const said = later.join("\n").split(`[Deployment ${queued.deploy_id}] Switched to `).length - 1;
   assert.equal(said, 1, `the model heard ${said} times of the switch: ${later}`);
 }
 

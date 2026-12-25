@@ -149,7 +149,7 @@ impl Attempt<'_> {
                 _ = async { sleep_until(grace.expect("checked by the guard")).await }, if grace.is_some() => Break(()),
                 _ = activity.idle_until(deadline, patience), if grace.is_none() => {
                     self.kill().await;
-                    self.run.events.fail(timed_out("no output or turn deadline exceeded，回合失败"));
+                    self.run.events.fail(timed_out("no output, or the time limit of the turn was reached"));
                     let _ = timeout(REAP_LIMIT, self.process.exited()).await;
                     return End::Silent;
                 }

@@ -56,7 +56,7 @@ impl StepPlan {
         }
         if registry.provider_deleted(request.provider_id.as_str()) {
             return Err(ProviderError::Transport {
-                message: "供应商已删除，请重新选择 / PROVIDER_DELETED_RESELECT".into(),
+                message: "The provider was deleted; choose another one (PROVIDER_DELETED_RESELECT)".into(),
                 retryable: false,
             });
         }
@@ -168,7 +168,9 @@ fn delivers_quota_notice(registry: &ProviderRegistry, request: &PreparedRequest)
             || (payload["kind"] != "quota.resume" && payload["provider_id"] != request.provider_id.as_str())
     }) {
         return Err(ProviderError::AuthRequired {
-            message: "未投递额度通知：订阅账号或会话路由已变化".into()
+            message:
+                "The quota notice was not delivered: the subscription account or the route of the session has changed"
+                    .into(),
         });
     }
     Ok(notice.is_some())
@@ -209,7 +211,7 @@ fn take_fallback(registry: &ProviderRegistry, request: &mut PreparedRequest) -> 
         .unwrap_or(true);
     if explicit {
         let message = format!(
-            "显式指定的模型 {}/{} 不可用，请检查供应商状态或重新选择模型",
+            "The chosen model {}/{} is not available; check the provider or choose another model",
             request.provider_id, request.model_id
         );
         return Err(ProviderError::Transport { message, retryable: false });
@@ -234,7 +236,7 @@ fn take_fallback(registry: &ProviderRegistry, request: &mut PreparedRequest) -> 
     {
         return Ok(None);
     }
-    let reason = format!("主供应商 {primary} 检测不可用，本回合由备用 {provider} / {alternative} 回答 / Primary unavailable; using configured fallback");
+    let reason = format!("The main provider {primary} is not available; {provider} / {alternative} answers this turn");
     request.provider_id = ProviderId::new(provider);
     request.model_id = alternative;
     if let Ok(level) = parse_thinking(&thinking) {

@@ -34,8 +34,8 @@ pub fn discovered_claude_models(raw: &Value) -> Vec<String> {
 
 /// The script of the Claude bridge that answers questions about models and login.
 pub(super) fn claude_models_command(channel: crate::ClaudeChannel) -> Result<std::process::Command, String> {
-    let script =
-        harness_process::resource("bridge/claude/models.mjs").ok_or("安装目录里没有 bridge/claude/models.mjs")?;
+    let script = harness_process::resource("bridge/claude/models.mjs")
+        .ok_or("bridge/claude/models.mjs is missing from the installation")?;
     let mut command = harness_process::command(harness_process::node_bin());
     command.arg(script).env("HARNESS_CLAUDE_CHANNEL", channel.as_str());
     Ok(command)
@@ -59,9 +59,10 @@ pub(super) async fn claude_models(channel: crate::ClaudeChannel) -> Result<(Vec<
     }
     let output = probe_cli(command, Duration::from_secs(15)).await?;
     if !output.status.success() {
-        return Err("SDK模型发现失败".into());
+        return Err("The SDK could not list its models".into());
     }
-    let raw: Value = serde_json::from_slice(&output.stdout).map_err(|_| "SDK模型列表格式错误")?;
+    let raw: Value =
+        serde_json::from_slice(&output.stdout).map_err(|_| "The model list of the SDK has a wrong format")?;
     let models = discovered_claude_models(&raw);
     let mut capabilities = serde_json::Map::new();
     for entry in raw.as_array().into_iter().flatten() {
@@ -70,7 +71,7 @@ pub(super) async fn claude_models(channel: crate::ClaudeChannel) -> Result<(Vec<
         }
     }
     if models.is_empty() {
-        Err("SDK模型列表为空".into())
+        Err("The model list of the SDK is empty".into())
     } else {
         Ok((models, Value::Object(capabilities)))
     }

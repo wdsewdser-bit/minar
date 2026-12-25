@@ -164,12 +164,12 @@ fn the_end_of_a_program_in_the_background_wakes_the_session_and_says_what_has_en
         [
             json!({
                 "version": 1, "job_id": "web", "job_kind": "daemon", "daemon_id": "web", "status": "failed", "exit_code": 1,
-                "command": "exit 1", "summary": "后台守护命令 web 已结束，状态：failed，退出码 1。",
+                "command": "exit 1", "summary": "Background process web ended, status: failed, exit code 1.",
                 "error": "daemon 'web' exited with code 1", "origin_started_at_ms": started,
             }),
             json!({
                 "version": 1, "job_id": job, "job_kind": "exec", "status": "failed", "exit_code": 1, "command": "make",
-                "summary": format!("后台作业 {} (exec) 已结束，状态：failed，退出码 1。", job.as_str()),
+                "summary": format!("Background job {} (exec) ended, status: failed, exit code 1.", job.as_str()),
                 "error": "no target", "origin_started_at_ms": created,
             }),
         ],

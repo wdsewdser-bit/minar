@@ -357,7 +357,7 @@ fn a_handle_of_a_changed_or_deleted_blob_file_is_unavailable() {
     assert!(!changed.available);
     assert!(!changed.has_more);
     assert_eq!(changed.error_code.as_deref(), Some("EVIDENCE_UNAVAILABLE"));
-    assert!(changed.message.as_deref().unwrap().contains("证据缺失"));
+    assert!(changed.message.as_deref().unwrap().contains("The evidence is missing"));
 
     std::fs::remove_file(&file).expect("delete the blob file");
     let deleted = read();

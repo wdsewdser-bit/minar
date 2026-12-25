@@ -67,9 +67,9 @@ impl ProviderRegistry {
             && matches!(discovery, Err(AuthError::Temporary | AuthError::KeyringUnavailable));
         let available = logged_in && (discovery.is_ok() || stale);
         let reason = if stale {
-            "ChatGPT 模型目录暂时无法刷新，沿用当前账号上次确认的能力".into()
+            "The ChatGPT model catalogue cannot be read now; what was last confirmed for this account is used".into()
         } else if available {
-            "ChatGPT 已登录，模型已从订阅端点获取".into()
+            "Signed in to ChatGPT; the models come from the subscription".into()
         } else {
             discovery
                 .err()

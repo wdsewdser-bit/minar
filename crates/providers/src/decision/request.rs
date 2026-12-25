@@ -12,7 +12,7 @@ use super::{now_ms, DecisionBackend, DecisionConfig, DecisionResult, KeyState};
 /// Why there is no answer, as the settings page shows it.
 type Reason = std::borrow::Cow<'static, str>;
 
-const TIMED_OUT: &str = "调用超时 / deadline exceeded";
+const TIMED_OUT: &str = "The call timed out";
 
 /// A larger answer is not read.
 const ANSWER_LIMIT: usize = 2 * 1024 * 1024;
@@ -127,12 +127,13 @@ fn meaning(question: &Value, answer: &Value) -> Option<Value> {
 
 /// The answers, if every question has one that fits it.
 pub(super) fn answers_to(questions: &Value, answer: &[u8]) -> Result<Value, &'static str> {
-    const INVALID: &str = "决策响应格式无效";
+    const INVALID: &str = "The response of the decision API has a wrong format";
     let value: Value = serde_json::from_slice(answer).map_err(|_| INVALID)?;
     if value["prompt_feedback"]["block_reason"].is_string() {
-        return Err("决策输入被服务拒绝");
+        return Err("The decision API refused the input");
     }
-    let answers = value.get("answers").filter(|v| v.is_object()).ok_or("决策响应缺少答案")?;
+    let answers =
+        value.get("answers").filter(|v| v.is_object()).ok_or("The response of the decision API has no answers")?;
     for (id, question) in questions.as_object().into_iter().flatten() {
         if answers[id]["type"] != question["type"] || meaning(question, &answers[id]).is_none() {
             return Err(INVALID);
@@ -142,7 +143,7 @@ pub(super) fn answers_to(questions: &Value, answer: &[u8]) -> Result<Value, &'st
 }
 
 fn key_header(key: &str) -> Result<reqwest::header::HeaderValue, &'static str> {
-    let mut header = reqwest::header::HeaderValue::from_str(key.trim()).map_err(|_| "key 无效")?;
+    let mut header = reqwest::header::HeaderValue::from_str(key.trim()).map_err(|_| "The key is not valid")?;
     header.set_sensitive(true);
     Ok(header)
 }
@@ -153,7 +154,7 @@ async fn send(request: reqwest::RequestBuilder, guard: &mut AuditGuard) -> Resul
     let response = match request.send().await {
         Ok(response) => response,
         Err(e) => {
-            let reason = if e.is_timeout() { TIMED_OUT } else { "决策连接失败" };
+            let reason = if e.is_timeout() { TIMED_OUT } else { "The connection to the decision API failed" };
             drop(guard.attempt(start, json!({"status":"unavailable"}), Some(reason.into()), true));
             return Err(reason);
         }
@@ -165,11 +166,17 @@ async fn send(request: reqwest::RequestBuilder, guard: &mut AuditGuard) -> Resul
 }
 
 async fn read_answer(mut response: reqwest::Response) -> Result<Vec<u8>, &'static str> {
-    const TOO_LARGE: &str = "决策响应超出上限";
+    const TOO_LARGE: &str = "The response of the decision API is too large";
     if response.content_length().is_some_and(|n| n > ANSWER_LIMIT as u64) {
         return Err(TOO_LARGE);
     }
-    let broken = |e: reqwest::Error| if e.is_timeout() { TIMED_OUT } else { "决策响应读取失败" };
+    let broken = |e: reqwest::Error| {
+        if e.is_timeout() {
+            TIMED_OUT
+        } else {
+            "The response of the decision API could not be read"
+        }
+    };
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(broken)? {
         if bytes.len() + chunk.len() > ANSWER_LIMIT {
@@ -217,7 +224,7 @@ impl DecisionBackend {
                 http_ms: 0,
                 result: json!({"status":"unavailable"}),
                 fallback: true,
-                reason: Some("调用取消或超时 / deadline exceeded".into()),
+                reason: Some("The call was cancelled or timed out".into()),
                 key_index: None,
                 key_suffix: None,
                 rotated: false,
@@ -258,19 +265,19 @@ impl DecisionBackend {
     ) -> Result<Value, Reason> {
         let config = self.stored_config();
         if !config.valid() {
-            return Err("决策 API 配置无效".into());
+            return Err("The settings of the decision API are not valid".into());
         }
         if input.len() > 65536 || questions.as_object().is_none_or(|q| q.is_empty() || q.len() > 1000) {
-            return Err("决策请求超出上限".into());
+            return Err("The request to the decision API is too large".into());
         }
         let limit = self.limit_or(Duration::from_millis(timeout_ms.unwrap_or(config.timeout_ms)));
         let key_start = Instant::now();
         let keys = self.usable_keys(&config).await;
         guard.audit.key_lookup_ms = key_start.elapsed().as_millis() as u64;
         if keys.is_empty() {
-            return Err("未配置 key / 决策 API 未配置".into());
+            return Err("No key: the decision API is not set up".into());
         }
-        let client = self.http_client().ok_or("决策连接不可用")?;
+        let client = self.http_client().ok_or("The decision API cannot be reached")?;
         let body = json!({"model":config.model,"input":input,"questions":questions}).to_string();
         let mut refused = None;
         for (index, key) in keys.iter().enumerate() {
@@ -295,16 +302,16 @@ impl DecisionBackend {
                     refused = Some(status);
                     KeyState { exhausted_until_ms: 0, cooldown_until_ms: now_ms().saturating_add(600_000) }
                 }
-                _ => return Err(format!("决策 API 请求失败（{status}）").into()),
+                _ => return Err(format!("The decision API failed ({status})").into()),
             };
             // No waiting: the next key gets the same questions at once.
             if self.remember_key_state(fingerprint, rest).is_err() {
-                return Err("决策 key 状态保存失败，已回退".into());
+                return Err("The state of the decision API keys could not be saved; it is not used this time".into());
             }
         }
         Err(match refused {
-            Some(status) => format!("key 无效（{status}）").into(),
-            None => "所有 key 均在冷却中或今日已用完，已回退".into(),
+            Some(status) => format!("The key is not valid ({status})").into(),
+            None => "All keys are cooling down or used up for today; the decision API is not used this time".into(),
         })
     }
 

@@ -119,7 +119,10 @@ async fn decide_turn_and_audit_record_normalized_unit_scores_and_reject_out_of_r
         .decide_turn("s1".into(), "inspect".into(), [("file_3".into(), "f3".into())].into(), BTreeMap::new())
         .await;
     api.requests().await;
-    assert!(matches!(&bad, DecisionResult::Unavailable(reason) if reason == "决策响应格式无效"), "{bad:?}");
+    assert!(
+        matches!(&bad, DecisionResult::Unavailable(reason) if reason == "The response of the decision API has a wrong format"),
+        "{bad:?}"
+    );
 }
 
 /// Repeated calls send one request; a disabled backend (low, the default) sends none.
@@ -265,10 +268,10 @@ async fn a_question_goes_to_the_next_key_until_all_rest() {
         DecisionResult::Unavailable(reason) => reason,
         DecisionResult::Available(answers) => panic!("no key can answer: {answers}"),
     };
-    assert_eq!(reason(backend.request("text".into(), question()).await), "key 无效（403）");
+    assert_eq!(reason(backend.request("text".into(), question()).await), "The key is not valid (403)");
     assert_eq!(api.requests().await.len(), 2);
     let rest = reason(backend.request("text".into(), question()).await);
-    assert_eq!(rest, "所有 key 均在冷却中或今日已用完，已回退");
+    assert_eq!(rest, "All keys are cooling down or used up for today; the decision API is not used this time");
 
     let seen = std::mem::take(&mut *audits.lock().unwrap());
     let seen: Vec<_> =
@@ -301,9 +304,16 @@ fn an_answer_that_does_not_fit_its_question_is_refused() {
     ] {
         let mut answers = good.clone();
         *answers.pointer_mut(path).unwrap() = wrong;
-        assert_eq!(check(json!({"answers": answers})), Err("决策响应格式无效"), "{path}");
+        assert_eq!(
+            check(json!({"answers": answers})),
+            Err("The response of the decision API has a wrong format"),
+            "{path}"
+        );
     }
-    assert_eq!(check(json!({"answers": []})), Err("决策响应缺少答案"));
-    assert_eq!(check(json!({"prompt_feedback": {"block_reason": "SAFETY"}})), Err("决策输入被服务拒绝"));
-    assert_eq!(answers_to(&questions, b"{"), Err("决策响应格式无效"));
+    assert_eq!(check(json!({"answers": []})), Err("The response of the decision API has no answers"));
+    assert_eq!(
+        check(json!({"prompt_feedback": {"block_reason": "SAFETY"}})),
+        Err("The decision API refused the input")
+    );
+    assert_eq!(answers_to(&questions, b"{"), Err("The response of the decision API has a wrong format"));
 }

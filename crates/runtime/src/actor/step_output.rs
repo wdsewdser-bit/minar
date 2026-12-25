@@ -26,7 +26,7 @@ where
             return;
         }
         if output.safety_blocked {
-            self.finish_turn(turn, RunStatus::Failed, Some("safety_block: 回复被拦截".into())).await;
+            self.finish_turn(turn, RunStatus::Failed, Some("safety_block: the reply was blocked".into())).await;
             return;
         }
         if output.tool_calls.is_empty() {
@@ -74,7 +74,7 @@ where
             self.push_synthetic(
                 &mut turn,
                 Block::Text {
-                    text: "上一条回复因输出长度上限被截断，请从中断处继续，不要重复已写内容。".into()
+                    text: "The last reply was cut off at the output limit. Continue from there and do not repeat what is written.".into()
                 },
             );
             self.go_on(turn).await;
@@ -130,7 +130,7 @@ where
             return Some(turn);
         }
         if !rolled_over && turn.note_only_without_rollover {
-            let reason = "子代理连续两次只记录笔记，任务未完成，已交回主代理";
+            let reason = "The subagent only wrote notes twice in a row; its task is not finished and goes back to the main agent";
             self.finish_turn(turn, RunStatus::Failed, Some(reason.into())).await;
             return None;
         }
@@ -139,7 +139,7 @@ where
         self.push_synthetic(
             &mut turn,
             Block::Text {
-                text: "请继续原任务；任务未完成时继续用工具执行，不要写交接稿。完成后给出不含笔记的公开报告。".into(),
+                text: "Continue the original task. While it is not finished, keep working with tools and do not write a handoff. When it is done, give a public report without notes.".into(),
             },
         );
         self.go_on(turn).await;

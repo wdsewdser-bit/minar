@@ -100,9 +100,9 @@ pub(super) fn with_unseen_history(user_prompt: String, unseen: &str) -> String {
 
 pub(super) async fn note_context_rebuilt(dispatcher: &Dispatcher, session_id: &str, run_id: &str, continues: bool) {
     let message = if continues {
-        "切换模型：已把其他模型回答的内容补给原来的会话 / Model switched; added the turns other models answered"
+        "Model changed: the session now has the turns that other models answered"
     } else {
-        "切换模型：已使用公开正文重建独立原生会话，不转交前一模型的 thinking / Model switched with public text only"
+        "Model changed: a separate native session was built from the public text; the thinking of the earlier model is not passed on"
     };
     warn(dispatcher, session_id, run_id, json!({"code":"MODEL_SWITCH_CONTEXT_REBUILT","message":message})).await;
 }
@@ -133,7 +133,7 @@ pub(super) fn conversation_text<'a>(
         left = left.saturating_sub(tokens);
     }
     if omitted > 0 {
-        lines.push(format!("[更早的 {omitted} 条消息因长度省略 / {omitted} earlier messages omitted for length]"));
+        lines.push(format!("[{omitted} earlier messages omitted for length]"));
     }
     lines.reverse();
     lines.join("\n")

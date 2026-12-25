@@ -13,21 +13,21 @@ pub(super) fn failure_reason(raw: &str, model: Option<&str>, timed_out: bool, in
         let tag = if lower.contains("reasoning_extraction") {
             "reasoning_extraction"
         } else {
-            harness_types::StopClass::safety_category(&lower).unwrap_or(if aup { "AUP" } else { "未提供" })
+            harness_types::StopClass::safety_category(&lower).unwrap_or(if aup { "AUP" } else { "none" })
         };
-        let model = model.filter(|s| !s.trim().is_empty()).unwrap_or("未知");
-        return format!("上游安全过滤误报（模型 {model} 拦截，细节标签 {tag}，与任务内容不一定相关）：{excerpt}");
+        let model = model.filter(|s| !s.trim().is_empty()).unwrap_or("unknown");
+        return format!("False alarm of the safety filter at the provider (model {model}, label {tag}; not necessarily about the task): {excerpt}");
     }
     let category = if interrupted {
-        "被中断"
+        "Interrupted"
     } else if timed_out {
-        "超时"
+        "Timed out"
     } else if has(&["cancelled", "canceled", "interrupted", "已取消", "中断"]) {
-        "被中断"
+        "Interrupted"
     } else if has(&["timeout", "timed out", "deadline exceeded", "超时"]) {
-        "超时"
+        "Timed out"
     } else if has(&["connection refused", "connection reset", "econnrefused", "econnreset", "broken pipe"]) {
-        "传输错误"
+        "Connection failed"
     } else if has(&[
         "denied",
         "forbidden",
@@ -43,13 +43,13 @@ pub(super) fn failure_reason(raw: &str, model: Option<&str>, timed_out: bool, in
         "被拒",
         "权限",
     ]) {
-        "被拒"
+        "Refused"
     } else if has(&["transport", "connection", "broken pipe", "socket", "network", "eof", "传输", "连接"]) {
-        "传输错误"
+        "Connection failed"
     } else {
-        "模型报错"
+        "Model error"
     };
-    format!("{category}：{}", if excerpt.trim().is_empty() { "无更多错误详情" } else { &excerpt })
+    format!("{category}: {}", if excerpt.trim().is_empty() { "no more details" } else { &excerpt })
 }
 
 /// The call that answers a child.
@@ -60,19 +60,19 @@ pub(super) fn how_to_reply(child: &str) -> String {
 fn notification(job: &Job, event: &Value, output: &str, changes: usize) -> Value {
     let name =
         event["subagent_name"].as_str().map(str::to_owned).unwrap_or_else(|| sessions::legacy_child_name(&job.child));
-    let task = event["task_summary"].as_str().filter(|s| !s.is_empty()).unwrap_or("未记录任务摘要");
+    let task = event["task_summary"].as_str().filter(|s| !s.is_empty()).unwrap_or("no summary of the task");
     let status = event["status"].as_str().unwrap_or("failed");
     let error = event["failure_reason"].as_str();
     let (label, detail) = match status {
-        "succeeded" => ("成功", output.trim().chars().take(200).collect::<String>()),
-        "waiting" => ("在等你的回复", output.trim().chars().take(200).collect()),
-        "interrupted" => ("已中断", error.unwrap_or("被中断：未记录具体原因").to_owned()),
-        "paused" => ("被中断（未完成）", error.unwrap_or("换窗上限中断").to_owned()),
-        _ => ("失败", error.unwrap_or("模型报错：未记录具体原因").to_owned()),
+        "succeeded" => ("succeeded", output.trim().chars().take(200).collect::<String>()),
+        "waiting" => ("is waiting for your answer", output.trim().chars().take(200).collect()),
+        "interrupted" => ("was interrupted", error.unwrap_or("Interrupted: no reason was recorded").to_owned()),
+        "paused" => ("was stopped before it finished", error.unwrap_or("the limit of windows was reached").to_owned()),
+        _ => ("failed", error.unwrap_or("Model error: no reason was recorded").to_owned()),
     };
     json!({
         "version":1, "job_id":job.child, "job_kind":"subagent", "status":status,
-        "origin_run_id":job.origin_run, "summary":format!("子代理 {name}（{task}）{label}：{detail}"),
+        "origin_run_id":job.origin_run, "summary":format!("Subagent {name} ({task}) {label}: {detail}"),
         "name":name, "child_id":job.child, "task_summary":task, "error":error,
         "output":output, "output_truncated":event["output_truncated"], "report_handle":event["report_handle"],
         "applied_file_changes":changes,
@@ -131,7 +131,7 @@ pub(super) fn recover(dispatcher: &Dispatcher) -> Result<()> {
             let settings: Value = settings.as_deref().and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or(Value::Null);
             let task = settings["task_summary"].as_str().map(str::to_owned)
                 .unwrap_or_else(|| subagent::task_summary(settings["brief"].as_str().unwrap_or("")));
-            let reason = "宿主重启中断了后台子代理；可用名称或 ID 续接。";
+            let reason = "A restart of the server interrupted the background subagent; resume it by its name or ID.";
             let event = json!({"call_id":job.call,"usage_request_key":usage_request_key,"status":"interrupted","error":reason,
                 "provider":provider,"model":model,"tier":tier,
                 "subagent_name":settings["subagent_name"],"task_summary":task,"failure_reason":failure_reason(reason, None, false, true)});

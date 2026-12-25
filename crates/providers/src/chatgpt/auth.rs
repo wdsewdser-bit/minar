@@ -38,7 +38,7 @@ pub enum AuthError {
     LoginRequired,
     #[error("OAuth identity mismatch; refusing account switch")]
     IdentityMismatch,
-    #[error("此 ChatGPT 账号已添加。请使用无痕窗口或设备码登录另一个账号。")]
+    #[error("This ChatGPT account was added already. Use a private window or a device code to add another one.")]
     DuplicateAccount,
     #[error("ChatGPT discovery superseded by an account change or a newer refresh")]
     DiscoverySuperseded,

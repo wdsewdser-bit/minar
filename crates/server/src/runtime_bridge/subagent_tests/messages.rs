@@ -166,7 +166,7 @@ async fn a_message_that_a_child_never_read_comes_back_to_the_parent() {
     both_show(&f, &sid, &child, "ended");
     let returned = |request: &PreparedRequest| {
         let text = format!("{:?}", request.messages);
-        text.contains(MESSAGE) && text.contains("它先结束了")
+        text.contains(MESSAGE) && text.contains("it ended first")
     };
     f.until("the turn of the parent", || requests(&provider, &sid).iter().any(returned)).await;
     f.shutdown().await;
@@ -322,7 +322,7 @@ async fn a_hot_switch_waits_for_a_child_that_is_just_ending() {
     let blocker = f.service.transient_hot_blocker(&was_live).await.unwrap();
     assert!(blocker.as_ref().is_some_and(|why| why.contains(&child)), "{blocker:?}");
     f.service.hot_abort(65, None, "").await.unwrap();
-    f.service.hot_resume_native(65, None, Some("[部署 65] 已切换到 new")).await.unwrap();
+    f.service.hot_resume_native(65, None, Some("[Deployment 65] Switched to new")).await.unwrap();
     runs().remove(&child);
     f.shutdown().await;
 }

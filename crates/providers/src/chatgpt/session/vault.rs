@@ -153,7 +153,7 @@ impl ChatGptSession {
                 let account = match tokens.and_then(|t| self.account(&t, record.clone()).ok()) {
                     Some(account) => account,
                     None => {
-                        eprintln!("[chatgpt] 有一个账号的登录信息读不出，已标记为需要重新登录，其他账号照常使用");
+                        eprintln!("[chatgpt] The login of an account cannot be read; it must log in again. The other accounts still work");
                         self.unreadable(record)?
                     }
                 };

@@ -140,8 +140,15 @@ impl AgyAccountSession {
     async fn verify_slot_credentials(&self, dir: &Path) -> Result<Option<String>, AgyAccountError> {
         let (status, output) = self.login_status(dir, tokio::time::sleep(Duration::from_secs(20))).await?;
         if !status.success() {
-            let detail = output.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("凭证无效或已过期");
-            return Err(AgyAccountError::LoginFailed(format!("AGY 凭证校验失败: {}", truncate_error(detail))));
+            let detail = output
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("The credentials are not valid or have expired");
+            return Err(AgyAccountError::LoginFailed(format!(
+                "AGY did not accept the credentials: {}",
+                truncate_error(detail)
+            )));
         }
         Ok(output.lines().find_map(extract_logged_in_email))
     }
@@ -173,7 +180,7 @@ impl AgyAccountSession {
             Some(result) => result,
             None => {
                 terminate_child(&mut child, pid).await;
-                Err(AgyAccountError::LoginFailed("校验 AGY 凭证超时".into()))
+                Err(AgyAccountError::LoginFailed("The check of the AGY credentials timed out".into()))
             }
         }
     }
@@ -191,10 +198,9 @@ impl AgyAccountSession {
     }
 
     pub(super) fn start(&self, command: std::process::Command) -> Result<Child, AgyAccountError> {
-        tokio::process::Command::from(command)
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| AgyAccountError::LoginFailed(format!("无法启动 agy ({}): {e}", self.resolve_bin().display())))
+        tokio::process::Command::from(command).kill_on_drop(true).spawn().map_err(|e| {
+            AgyAccountError::LoginFailed(format!("agy could not be started ({}): {e}", self.resolve_bin().display()))
+        })
     }
 
     pub async fn submit_code(&self, code: &str) -> Result<Value, AgyAccountError> {
@@ -391,13 +397,13 @@ impl AgyAccountSession {
         };
         let result = match ended {
             None => Err("cancelled".to_owned()),
-            Some(Err(_)) => Err("登录超时（5 分钟）".to_owned()),
-            Some(Ok(Err(e))) => Err(format!("等待 agy login 失败: {e}")),
+            Some(Err(_)) => Err("The login timed out (5 minutes)".to_owned()),
+            Some(Ok(Err(e))) => Err(format!("Waiting for agy login failed: {e}")),
             Some(Ok(Ok(status))) if status.success() => {
                 self.finalize_staging_login(login_id, &staging_dir, email).await.map_err(|e| e.to_string())
             }
-            Some(Ok(Ok(status))) if reason.is_empty() => Err(format!("agy login 退出异常 ({status})")),
-            Some(Ok(Ok(_))) => Err(format!("agy login 失败: {}", truncate_error(&reason))),
+            Some(Ok(Ok(status))) if reason.is_empty() => Err(format!("agy login ended with an error ({status})")),
+            Some(Ok(Ok(_))) => Err(format!("agy login failed: {}", truncate_error(&reason))),
         };
         if let Err(reason) = result {
             let _ = fs::remove_dir_all(&staging_dir);
@@ -421,7 +427,9 @@ impl AgyAccountSession {
         hint_email: Option<String>,
     ) -> Result<(), AgyAccountError> {
         let token_info = read_slot_token_info(staging_dir).ok_or_else(|| {
-            AgyAccountError::LoginFailed("未在隔离目录中找到 AGY OAuth 凭据文件（antigravity-oauth-token）".into())
+            AgyAccountError::LoginFailed(
+                "No AGY OAuth credentials were found in the separate directory (antigravity-oauth-token)".into(),
+            )
         })?;
         let mut email = token_info.email.or(hint_email);
         if email.is_none() {

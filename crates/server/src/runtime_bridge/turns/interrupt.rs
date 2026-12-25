@@ -134,7 +134,7 @@ impl RuntimeService {
         }
         let (service, sid) = (self.clone(), sid.to_owned());
         crate::blocking(move || {
-            service.recover_interrupted(Some(&sid), "用户停止")?;
+            service.recover_interrupted(Some(&sid), "Stopped by the user")?;
             Ok(gate)
         })
         .await

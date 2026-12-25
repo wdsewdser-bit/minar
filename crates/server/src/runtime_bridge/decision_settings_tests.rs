@@ -192,8 +192,8 @@ async fn decision_body_errors_keep_one_sanitized_http_attempt_and_one_completion
     const PRIVATE_BODY: &str = "synthetic-private-body";
     for (status, partial, expected) in [
         (StatusCode::FORBIDDEN, false, "403"),
-        (StatusCode::OK, false, "决策响应格式无效"),
-        (StatusCode::OK, true, "调用超时"),
+        (StatusCode::OK, false, "The response of the decision API has a wrong format"),
+        (StatusCode::OK, true, "The call timed out"),
     ] {
         let app = axum::Router::new().route(
             "/v1beta/decisions",
@@ -244,9 +244,9 @@ async fn unavailable_missing_key_auth_failure_timeout_and_safe_audit() {
     backend
         .configure(DecisionConfig { api_key_env: "HARNESS_DECISION_MISSING_KEY_UNSET".into(), ..Default::default() });
     assert!(
-        matches!(backend.yes_no("hello".into(),"need?".into()).await,DecisionResult::Unavailable(reason) if reason.contains("未配置"))
+        matches!(backend.yes_no("hello".into(),"need?".into()).await,DecisionResult::Unavailable(reason) if reason.contains("is not set up"))
     );
-    for (code, delay, reason) in [(401, 0, "401"), (403, 0, "403"), (200, NEVER, "超时")] {
+    for (code, delay, reason) in [(401, 0, "401"), (403, 0, "403"), (200, NEVER, "timed out")] {
         let (url, hits, _, task) = mock(code, delay, 0.9).await;
         backend.configure(config(url));
         let audits = Arc::new(Mutex::new(Vec::new()));
@@ -368,7 +368,7 @@ async fn settings_persist_key_reference_require_manage_and_do_not_echo_plaintext
     assert!(f.service.registry.decision_set(&guest, json!({"config":{"prefetch_backend":"gemini"}})).is_err());
     let state=f.service.registry.decision_set(&f.admin,json!({"config":{"prefetch_backend":"gemini","api_key_env":"HARNESS_DECISION_MISSING_KEY_UNSET","prefetch_threshold":0.7,"early_stop":true,"early_stop_threshold":0.95,"early_stop_timeout_ms":7000}})).unwrap();
     assert_eq!(state["configured"], false);
-    assert!(state["reason"].as_str().unwrap().contains("未配置"));
+    assert!(state["reason"].as_str().unwrap().contains("is not set up"));
     let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved["decision_api"]["early_stop_threshold"], 0.95);
     assert_eq!(state["early_stop_timeout_ms"], 7000);
@@ -422,7 +422,7 @@ async fn quota_rotation_daily_minute_all_exhausted_and_restart_state() {
         f.service.registry.configure_decision(cfg.clone());
         let result = f.service.registry.decision.yes_no("read file".into(), "need?".into()).await;
         if kind == "all" {
-            assert!(matches!(result,DecisionResult::Unavailable(r) if r.contains("所有 key")));
+            assert!(matches!(result,DecisionResult::Unavailable(r) if r.contains("All keys")));
         } else {
             assert_eq!(result, DecisionResult::Available(0.8));
         }
@@ -434,10 +434,10 @@ async fn quota_rotation_daily_minute_all_exhausted_and_restart_state() {
         assert_eq!(keys.len(), 2);
         assert_eq!(keys[0]["suffix"], "1111");
         if kind == "PerMinute" {
-            assert_eq!(keys[0]["status"], "冷却中");
+            assert_eq!(keys[0]["status"], "cooling down");
             assert!(keys[0]["cooldown_until_ms"].as_i64().unwrap() > auth::now_ms() + 110000);
         } else {
-            assert_eq!(keys[0]["status"], "今日已用完");
+            assert_eq!(keys[0]["status"], "used up for today");
             assert_eq!(keys[0]["exhausted_until_ms"], next_pacific_midnight_ms(auth::now_ms()));
         }
         let raw = f

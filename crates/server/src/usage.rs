@@ -28,16 +28,16 @@ pub fn get(registry: &ProviderRegistry, refresh: bool) -> Value {
         json!(claude.as_ref().is_none_or(|c| c["windows"].as_array().is_none_or(|a| a.is_empty())));
     let quota = registry.chatgpt.quota_snapshot();
     let stale = quota.observed_at_ms.is_none_or(|at| crate::auth::now_ms().saturating_sub(at) > 300_000);
-    result["quota_buckets"].as_array_mut().unwrap().push(json!({"quota_bucket_id":"gpt:subscription","provider_id":"chatgpt","provider_class":"gpt","label":"GPT 订阅","windows":quota.windows,"observed_at_ms":quota.observed_at_ms,"stale":stale,"unavailable_reason":if quota.windows.is_empty(){Some("暂无数据")}else{None}}));
+    result["quota_buckets"].as_array_mut().unwrap().push(json!({"quota_bucket_id":"gpt:subscription","provider_id":"chatgpt","provider_class":"gpt","label":"GPT subscription","windows":quota.windows,"observed_at_ms":quota.observed_at_ms,"stale":stale,"unavailable_reason":if quota.windows.is_empty(){Some("No data yet")}else{None}}));
     let reason = unavailable_reason(cache.as_ref().and_then(|c| c.error.as_deref()));
     for bucket in result["quota_buckets"].as_array_mut().into_iter().flatten() {
         if bucket["windows"].as_array().is_none_or(|w| w.is_empty()) {
             bucket["unavailable_reason"] = json!(if bucket["provider_id"] == "agy" {
                 reason
             } else if bucket["provider_id"] == "chatgpt" {
-                "暂无数据"
+                "No data yet"
             } else {
-                "尚未取得订阅额度，请在 Claude 会话后刷新"
+                "The quota of the subscription is not known yet; it is read after a Claude turn"
             });
         }
     }
@@ -87,11 +87,15 @@ pub(crate) fn provider_class(kind: &str) -> &'static str {
 }
 fn unavailable_reason(error: Option<&str>) -> &'static str {
     match error.map(str::to_lowercase) {
-        Some(e) if e.contains("timeout") || e.contains("timed out") || e.contains("deadline") => "额度查询超时",
-        Some(e) if e.contains("auth required") => "AGY 未登录",
-        Some(e) if e.contains("auth") || e.contains("401") || e.contains("login") => "额度查询登录失败",
-        Some(_) => "额度查询失败",
-        None => "尚未取得额度数据",
+        Some(e) if e.contains("timeout") || e.contains("timed out") || e.contains("deadline") => {
+            "The quota query timed out"
+        }
+        Some(e) if e.contains("auth required") => "AGY is not signed in",
+        Some(e) if e.contains("auth") || e.contains("401") || e.contains("login") => {
+            "The login for the quota query failed"
+        }
+        Some(_) => "The quota query failed",
+        None => "The quota is not known yet",
     }
 }
 fn report(snapshot: Option<&AgyQuotaSnapshot>) -> Value {
@@ -221,15 +225,15 @@ pub(crate) mod tests {
 
     #[test]
     fn e_usage_timeout_is_not_auth_failure() {
-        assert_eq!(unavailable_reason(Some("agy usage deadline exceeded")), "额度查询超时");
-        assert_eq!(unavailable_reason(Some("HTTP 401 unauthorized")), "额度查询登录失败");
+        assert_eq!(unavailable_reason(Some("agy usage deadline exceeded")), "The quota query timed out");
+        assert_eq!(unavailable_reason(Some("HTTP 401 unauthorized")), "The login for the quota query failed");
         assert_eq!(
             unavailable_reason(Some(
                 "provider auth required: agy usage failed: Error: Please sign in to view account usage."
             )),
-            "AGY 未登录"
+            "AGY is not signed in"
         );
-        assert_eq!(unavailable_reason(None), "尚未取得额度数据");
+        assert_eq!(unavailable_reason(None), "The quota is not known yet");
     }
     #[tokio::test]
     async fn usage_missing_cli_is_unknown_without_error() {

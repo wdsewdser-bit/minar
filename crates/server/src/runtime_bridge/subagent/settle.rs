@@ -243,11 +243,19 @@ impl SessionToolRunner {
             .err()
             .map(String::as_str)
             .or(raw)
-            .or_else(|| quota_checkpoint.then_some("额度暂停：已保留未完成事项，重置后由负责人续做。"))
+            .or_else(|| {
+                quota_checkpoint
+                    .then_some("Paused for the quota: the open work is kept, its owner goes on after the reset.")
+            })
             .or_else(|| report.timed_out.then_some(CHILD_TIMED_OUT));
         let failure_reason = (status != "succeeded").then(|| {
             let model = report.actual_model.as_deref().or(model);
-            subagent_background::failure_reason(error.unwrap_or("子代理未完成"), model, report.timed_out, stopped)
+            subagent_background::failure_reason(
+                error.unwrap_or("The subagent did not finish"),
+                model,
+                report.timed_out,
+                stopped,
+            )
         });
         Verdict { status, paused, error: error.map(str::to_owned), failure_reason }
     }

@@ -148,8 +148,12 @@ async fn deferred_results_are_bounded_and_the_paused_backlog_stays_parked() {
     let first = latest_deferred_notes(&f);
     assert_eq!(first.len(), 2);
     assert!(first.iter().map(|s| s.len()).sum::<usize>() <= 8 * 1024);
-    assert!(first[0].contains("结果已截断") && first[0].contains("子代理 big-child 的会话记录"));
-    assert!(first[1].contains("结果已截断") && first[1].contains("job(action: wait, job_id: big-command)"));
+    assert!(
+        first[0].contains("The result was cut short") && first[0].contains("the conversation of subagent big-child")
+    );
+    assert!(
+        first[1].contains("The result was cut short") && first[1].contains("job(action: wait, job_id: big-command)")
+    );
     let row = |id| store.get_job_notification(id).unwrap().unwrap();
     for id in ["big-child", "big-command"] {
         let receipt = row(id);

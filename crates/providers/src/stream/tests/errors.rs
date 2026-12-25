@@ -15,7 +15,7 @@ fn a_full_context_is_not_blamed_on_the_output_cap() {
             assert!(!retryable);
             for error in [rejected, classify_inband_error(&Value::Null, upstream.into())] {
                 let ProviderError::Protocol { message } = error else { panic!("{error:?}") };
-                assert!(message.contains("上下文窗口") && !message.contains("输出上限"), "{message}");
+                assert!(message.contains("context window") && !message.contains("output limit"), "{message}");
                 assert!(message.contains(&upstream[..40]), "{message}");
             }
         }
@@ -30,7 +30,7 @@ fn a_too_large_output_cap_names_the_setting_to_change() {
     });
     assert!(!retryable);
     assert!(
-        matches!(error, ProviderError::Protocol { message } if message.contains("输出上限") && message.contains("131072"))
+        matches!(error, ProviderError::Protocol { message } if message.contains("output limit") && message.contains("131072"))
     );
     let (plain, _, _) =
         classify_http_failure(HttpStatusFailure { status: 400, retry_after_ms: None, body: "bad tools".into() });

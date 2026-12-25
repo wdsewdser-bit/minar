@@ -298,7 +298,7 @@ impl AgyAccountSession {
         let plan_max = guard.pending.as_ref().and_then(|p| p.plan_max);
         let login_state = match unusable {
             Some(e) if guard.pending.is_none() => {
-                format!("failed: 账号列表读取失败，原文件没有改动：{e}")
+                format!("failed: the list of accounts could not be read; the file was not changed: {e}")
             }
             _ => guard.login_state.clone(),
         };

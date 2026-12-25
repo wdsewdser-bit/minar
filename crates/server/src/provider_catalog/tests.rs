@@ -19,10 +19,13 @@ fn transient_check_failure_is_not_a_definite_outage() {
     let dir = tempfile::tempdir().unwrap();
     let store = harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
     let registry = ProviderRegistry::new(crate::replay::Dispatcher::new(store).unwrap());
-    registry.catalog.set_test_state("agy", json!({"available":false,"transient":true,"reason":"AGY 版本检测超时"}));
+    registry.catalog.set_test_state(
+        "agy",
+        json!({"available":false,"transient":true,"reason":"The version check of AGY timed out"}),
+    );
     assert_eq!(registry.catalog_available("agy"), Some(false));
     assert!(!registry.catalog_definitely_unavailable("agy"));
-    registry.catalog.set_test_state("agy", json!({"available":false,"reason":"AGY 登录凭证不存在"}));
+    registry.catalog.set_test_state("agy", json!({"available":false,"reason":"AGY has no credentials"}));
     assert!(registry.catalog_definitely_unavailable("agy"));
     registry.catalog.set_test_state("agy", json!({"available":true}));
     assert!(!registry.catalog_definitely_unavailable("agy"));

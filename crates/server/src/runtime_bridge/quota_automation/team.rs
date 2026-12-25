@@ -154,7 +154,7 @@ fn notice(runtime: &RuntimeService, branch: &Branch<'_>, ancestors: &[&str], win
                     (&producer, if own { &own_text } else { &branch_text }, sid),
                 )?;
                 let fact = tx.last_insert_rowid();
-                let whose = if own { "" } else { "一个直属分支的" };
+                let whose = if own { "" } else { "a direct branch: " };
                 let mut warning = high_warning(&target, window, &format!("{whose}{}", window.reading()));
                 if producer.is_none() && own && waits {
                     // Capture the actual recipient and cursor; a pending (unread)
