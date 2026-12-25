@@ -119,20 +119,7 @@ impl RuntimeService {
             .get(call)
             .filter(|(s, _)| s == sid)
             .map(|(_, c)| c.clone());
-        let response = json!({"skipped":token.is_some()});
-        let acceptance = response.clone();
-        let encoded = serde_json::to_string(&response)?;
-        let saved = self.store.write_with(move |tx, _| {
-            if let Some(previous) = query_dedupe_in_tx(tx, &cmd)? {
-                return Ok(previous);
-            }
-            let gseq: u64 =
-                tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)", [], |r| {
-                    r.get(0)
-                })?;
-            insert_dedupe_in_tx(tx, &cmd, gseq, &encoded)?;
-            Ok(acceptance)
-        })?;
+        let saved = persistence::accept(&self.dispatcher, &cmd, json!({ "skipped": token.is_some() }))?;
         if saved["skipped"] == true {
             if let Some(token) = token {
                 token.cancel();

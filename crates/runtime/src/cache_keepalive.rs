@@ -433,6 +433,61 @@ impl Keeper {
         Some(interval.max(backoff))
     }
 
+    /// What the page shows of this keeper: whether the cache is kept, why not, and until when it lasts.
+    /// `last_activity_ms` is the last use of the cache, for a keeper that has no baseline.
+    pub fn status(
+        &self,
+        clock: &dyn harness_types::Clock,
+        p: &Policy,
+        running: bool,
+        quota: Option<f64>,
+        last_activity_ms: Option<i64>,
+    ) -> serde_json::Value {
+        let elapsed = |at| crate::clock_util::elapsed(clock, at);
+        let now_ms = clock.now_ms();
+        let ttl_ms = (p.ttl_secs as i64).saturating_mul(1000);
+        let started_ms = self.started.map(|at| now_ms.saturating_sub(elapsed(at).as_millis() as i64));
+        // During a turn, a lifetime that ended before it says nothing: no time until the turn has used the cache.
+        let expires_at_ms = started_ms
+            .filter(|_| ttl_ms > 0)
+            .map(|at| at.saturating_add(ttl_ms))
+            .filter(|expires_at| !running || *expires_at > now_ms);
+        let remaining_ms = expires_at_ms.map(|expires_at| (expires_at - now_ms).max(0));
+        let cache_status = match remaining_ms {
+            _ if running => "active_turn",
+            Some(ms) if ms > 0 => "warm",
+            Some(_) => "expired",
+            None => "unknown",
+        };
+        let reason = self.reason_with(p, running, quota, elapsed);
+        let next_at_ms = self
+            .next_probe_in_ms(p, elapsed)
+            .filter(|_| reason.is_none())
+            .map(|ms| now_ms.saturating_add(i64::try_from(ms).unwrap_or(i64::MAX)));
+        serde_json::json!({
+            "state": if reason.is_none() { "keeping_alive" } else { "stopped" },
+            "reason": reason,
+            "turn_running": running,
+            "cache_status": cache_status,
+            "last_activity_ms": started_ms.or(last_activity_ms),
+            "ttl_ms": ttl_ms,
+            "expires_at_ms": expires_at_ms,
+            "remaining_ms": remaining_ms,
+            "next_at_ms": next_at_ms,
+            "ttl_secs": p.ttl_secs,
+            "ttl_source": p.ttl_source,
+            "interval_secs": p.effective_interval_secs(),
+            "interval_source": p.interval_source,
+            "max_idle_keepalives": p.max_idle,
+            "max_idle_source": p.max_idle_source,
+            "cache_metrics_note": p.cache_metrics_note,
+            "count": self.count,
+            "failures": self.failures,
+            "background_active": self.background_active,
+            "quota_wake_in_secs": self.quota_wake_in_secs,
+        })
+    }
+
     pub fn due(&self, p: &Policy, running: bool, quota: Option<f64>) -> bool {
         self.due_with(p, running, quota, |t| t.elapsed())
     }
