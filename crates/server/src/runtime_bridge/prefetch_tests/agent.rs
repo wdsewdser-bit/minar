@@ -209,7 +209,7 @@ async fn prefetch_agent_mode_invokes_readonly_low_subagent_and_extracts_outcome_
             tool_inputs: "",
         },
     );
-    let payload = report.payload_with_meta(
+    let payload = report.payload(
         "inp_agent",
         "run_1",
         "succeeded",

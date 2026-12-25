@@ -26,11 +26,6 @@ pub fn visible_with_table(
             .unwrap_or(entry.kind == "claude" || entry.kind == "claude-bridge")
     })
 }
-#[allow(dead_code)]
-pub fn visible(entry: &ProviderEntry, model: &str) -> bool {
-    let table = harness_providers::capabilities::CapabilityTable::default();
-    visible_with_table(&table, entry, model, false)
-}
 pub fn downgrade(request: &mut PreparedRequest) {
     for message in &mut request.messages {
         for block in &mut message.blocks {
