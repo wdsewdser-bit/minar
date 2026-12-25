@@ -860,6 +860,8 @@ fn page_up_clamps_scroll_debt_and_page_down_responds_immediately() {
     }
     let top_scroll = tall.scroll;
     assert!(top_scroll > 0 && top_scroll < 200, "unexpected clamped top_scroll={top_scroll}");
+    let top = snapshot(&tall, 100, 24);
+    assert!(top.contains("Question 0") && top.contains("Answer 0"), "the start cannot be reached:\n{top}");
 
     // Another 20 PageUp presses must NOT add any scroll debt beyond top_scroll.
     for _ in 0..20 {

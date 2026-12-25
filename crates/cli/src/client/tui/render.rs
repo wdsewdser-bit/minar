@@ -118,14 +118,14 @@ pub fn draw(frame: &mut Frame, state: &State) {
     // far enough to fill the viewport plus its scroll offset before wrapping.
     let budget = chat_height as usize + state.scroll as usize;
     let lines = build_chat_lines(state, budget);
-    let paragraph = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .block(Block::default().borders(Borders::ALL).title(" Harness [F2 thinking | PgUp/PgDn] "));
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
     // Ratatui's Unicode-aware wrapping computes visual rows (including CJK width and wrapped lines).
+    // Without the block: line_count adds its border, and the first two rows could never be reached.
     let visual_rows = paragraph.line_count(chat_width);
     let max_scroll = visual_rows.saturating_sub(chat_height as usize).min(u16::MAX as usize) as u16;
     let effective_scroll = state.scroll.min(max_scroll);
-    frame.render_widget(paragraph.scroll((max_scroll.saturating_sub(effective_scroll), 0)), columns[1]);
+    let block = Block::default().borders(Borders::ALL).title(" Harness [F2 thinking | PgUp/PgDn] ");
+    frame.render_widget(paragraph.block(block).scroll((max_scroll.saturating_sub(effective_scroll), 0)), columns[1]);
 
     let input = safe(&state.input);
     let prefix = safe(&state.input[..state.input_cursor]);
