@@ -1,4 +1,4 @@
-<!-- source: docs/getting-started.md 70fba5d8a623 -->
+<!-- source: docs/getting-started.md 09ae9c49aa95 -->
 
 [English](../getting-started.md)
 
@@ -63,7 +63,7 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc      # 使用 bash 的 
 curl -fsSL https://github.com/wdsewdser-bit/minar/releases/latest/download/install.sh | sh -s -- --service
 ```
 
-这样启动的 Minar 不会打开浏览器：请自己打开 `http://127.0.0.1:8787` 并[登录](#登录网页)。文件放在哪里、服务在各系统上怎么工作，见[支持的系统](platforms.md)。
+这样启动的 Minar 不会打开浏览器：请自己打开 `http://127.0.0.1:8787`。文件放在哪里、服务在各系统上怎么工作，见[支持的系统](platforms.md)。
 
 ### 手动安装
 
@@ -98,15 +98,11 @@ harness serve
 
 如果是手动安装或自己构建的，这里和其他命令里的 `harness` 都要换成程序的路径。
 
-服务在 `http://127.0.0.1:8787` 上监听，只有这台电脑能访问；它会在浏览器里打开网页界面，并自动登录。在这个终端里按 Ctrl+C 停止服务。
+服务在 `http://127.0.0.1:8787` 上监听，只有这台电脑能访问；它会在浏览器里打开网页界面。这台电脑上的浏览器都会自动登录，所以随时可以自己打开这个地址。在这个终端里按 Ctrl+C 停止服务。
 
 喜欢用终端的话，在项目目录里直接运行 `harness`，不带参数。没有服务在运行时，它会在后台启动一个，关掉终端以后服务仍会继续运行。全部命令，以及[怎样停止这个服务](cli.md#停止后台的服务)，见[命令行](cli.md)。
 
 Minar 的数据都在 `~/.harness`：配置、数据库、密钥和日志。想放到别处，设置 `HARNESS_HOME`。
-
-### 登录网页
-
-由 Minar 自己打开的网页会自动登录。换了浏览器，或者服务在后台运行时，网页会要求输入 `电脑主密钥或配对码`。把文件 `~/.harness/auth.key` 里的文字粘贴进去，点 `配对并连接`。每个浏览器只需要做一次。这个密钥有全部权限，不要给别人。它只在这台电脑上有效，其他设备请用[配对码](#在手机上使用)。
 
 ## 接入模型
 

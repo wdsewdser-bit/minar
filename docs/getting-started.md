@@ -64,8 +64,8 @@ Options need a slightly longer command. For example, to start Minar at sign-in:
 curl -fsSL https://github.com/wdsewdser-bit/minar/releases/latest/download/install.sh | sh -s -- --service
 ```
 
-Minar then starts without opening the browser: go to `http://127.0.0.1:8787` yourself and [sign in](#sign-in-to-the-page). [Platforms](platforms.md) says
-where the files are and how the service works on each system.
+Minar then starts without opening the browser: go to `http://127.0.0.1:8787` yourself. [Platforms](platforms.md) says where the files are and how the
+service works on each system.
 
 ### By hand
 
@@ -101,19 +101,13 @@ harness serve
 
 If you installed Minar by hand or built it yourself, write the path of the program in place of `harness`, here and in all other commands.
 
-The server listens on `http://127.0.0.1:8787`, reachable only from this computer, and opens the web interface in your browser. You are signed in
-automatically. Press Ctrl+C in this terminal to stop the server.
+The server listens on `http://127.0.0.1:8787`, reachable only from this computer, and opens the web interface in your browser. Every browser on this
+computer is signed in by itself, so you can open this address at any time. Press Ctrl+C in this terminal to stop the server.
 
 If you prefer the terminal, run `harness` without arguments in your project directory. When no server is running, this starts one in the background, and it
 goes on after you close the terminal. [Command line](cli.md) describes all commands and [how to stop this server](cli.md#stop-a-server-in-the-background).
 
 Minar keeps its data in `~/.harness`: configuration, database, keys and logs. Set `HARNESS_HOME` to use another folder.
-
-### Sign in to the page
-
-When Minar opens the page itself, you are signed in. In another browser, or when the server runs as a service, the page asks for `电脑主密钥或配对码` (main key of
-the computer or pairing code). Paste the text from the file `~/.harness/auth.key` and choose `配对并连接` (connect). Each browser needs this once. Keep the key
-to yourself: it has all rights. It works only on this computer; other devices use a [pairing code](#use-it-from-your-phone).
 
 ## Connect a model
 
