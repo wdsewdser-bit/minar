@@ -1,8 +1,6 @@
 //! Real CLI + real temporary serve + local HTTP/SSE provider. Never touches port 8787.
-#[path = "support/free_port.rs"]
-mod free_port;
 
-use free_port::free_port;
+use crate::support::free_port;
 use futures_util::{SinkExt, StreamExt};
 use harness_cli::config::AppConfig;
 use harness_server::auth::{now_ms, Auth};
@@ -346,9 +344,9 @@ impl TestRpc {
         }
     }
 }
-include!("support/client_sync.rs");
-include!("support/local_cli.rs");
-include!("support/tui_sync.rs");
+mod local;
+mod sync;
+mod tui;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_resumes_after_disconnect_and_persists_reported_usage() {

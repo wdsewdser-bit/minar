@@ -5,12 +5,7 @@
 //!   cargo test -p harness-cli --test w14_shutdown_repro -- --ignored --nocapture
 //!   W14_REPRO_PROVIDER=claude cargo test -p harness-cli --test w14_shutdown_repro -- --ignored --nocapture
 
-#![cfg(windows)]
-
-#[path = "support/free_port.rs"]
-mod free_port;
-
-use free_port::free_port;
+use crate::support::free_port;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},

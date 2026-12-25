@@ -7,10 +7,7 @@
 //! - tier.set 改绑档位后，下一回合确实走新档位/模型
 //! - 静态 web/dist 托管与缺失降级
 
-#[path = "support/free_port.rs"]
-mod free_port;
-
-use free_port::free_port;
+use crate::support::free_port;
 use std::{
     collections::{BTreeSet, VecDeque},
     future::Future,

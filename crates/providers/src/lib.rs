@@ -22,7 +22,7 @@ extern crate self as harness_providers;
 #[path = "../tests/it/support/fake_transport.rs"]
 mod fake_transport;
 #[cfg(test)]
-#[path = "../../cli/tests/support/free_port.rs"]
+#[path = "../../cli/tests/it/support/free_port.rs"]
 mod free_port;
 pub mod gemini_native;
 pub mod keeper_http;

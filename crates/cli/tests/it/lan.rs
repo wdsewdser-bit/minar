@@ -2,10 +2,7 @@
 //!
 //! 运行 / Run: cargo test -p harness-cli --test lan_link -- --ignored --nocapture
 
-#[path = "support/free_port.rs"]
-mod free_port;
-
-use free_port::free_port;
+use crate::support::free_port;
 use futures_util::{SinkExt, StreamExt};
 use harness_server::lan;
 use serde_json::{json, Value};

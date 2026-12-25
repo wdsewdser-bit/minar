@@ -1,10 +1,7 @@
 //! 真实链路验收测试（需要本机现有 Claude 登录与网络额度）：
 //!   cargo test -p harness-cli --test claude_live -- --ignored --nocapture
 
-#[path = "support/free_port.rs"]
-mod free_port;
-
-use free_port::free_port;
+use crate::support::free_port;
 use std::{
     io::{Read, Write},
     net::TcpStream,

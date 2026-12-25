@@ -1,10 +1,7 @@
 //! W16b 个人 P1 验收；默认仅本机替身，不访问外网。
 //! Personal P1 acceptance; default tests use loopback fakes, never external networks.
 
-#[path = "support/free_port.rs"]
-mod free_port;
-
-use free_port::free_port;
+use crate::support::free_port;
 use std::{
     collections::{BTreeSet, VecDeque},
     future::Future,

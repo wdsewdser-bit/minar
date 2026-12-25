@@ -1,5 +1,3 @@
-#![cfg(windows)]
-
 // No real server, token, API calls, or user working tree.
 use serde_json::{json, Value};
 use std::{io, time::Duration};
