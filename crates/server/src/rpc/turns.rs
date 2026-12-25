@@ -1,57 +1,18 @@
-//! Turn submission, interruption, and approval routes.
+//! Turns: input, stop, and what a turn asks the user.
 
 use harness_types::{DeviceScope::*, RpcMethod::*};
 
 use super::registry::Route;
-use crate::Error;
 
 pub(super) const ROUTES: &[Route] = &[
-    Route::runtime(
-        TurnSend,
-        Send,
-        handler!(async |server, device, _, params| match &server.runtime {
-            Some(rt) => rt.turn_send(device, params).await,
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
-    ),
+    Route::runtime(TurnSend, Send, handler!(async |rt, device, _, params| rt.turn_send(device, params).await)),
     Route::runtime(
         TurnInterrupt,
         Send,
-        handler!(async |server, device, _, params| match &server.runtime {
-            Some(rt) => rt.turn_interrupt(device, params).await,
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
+        handler!(async |rt, device, _, params| rt.turn_interrupt(device, params).await),
     ),
-    Route::runtime(
-        InputCancel,
-        Send,
-        handler!(async |server, device, _, params| match &server.runtime {
-            Some(rt) => rt.input_cancel(device, params).await,
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
-    ),
-    Route::runtime(
-        PrefetchSkip,
-        Send,
-        handler!(|server, device, _, params| match &server.runtime {
-            Some(rt) => rt.prefetch_skip(device, params),
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
-    ),
-    Route::runtime(
-        PermissionInbox,
-        Approve,
-        handler!(|server, device, _, _| match &server.runtime {
-            Some(rt) => rt.permission_inbox(device),
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
-    ),
-    Route::runtime(
-        PermissionReply,
-        Approve,
-        handler!(|server, device, _, params| match &server.runtime {
-            Some(rt) => rt.permission_reply(device, params),
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
-    ),
+    Route::runtime(InputCancel, Send, handler!(async |rt, device, _, params| rt.input_cancel(device, params).await)),
+    Route::runtime(PrefetchSkip, Send, handler!(|rt, device, _, params| rt.prefetch_skip(device, params))),
+    Route::runtime(PermissionInbox, Approve, handler!(|rt, device, _, _| rt.permission_inbox(device))).parallel(),
+    Route::runtime(PermissionReply, Approve, handler!(|rt, device, _, params| rt.permission_reply(device, params))),
 ];

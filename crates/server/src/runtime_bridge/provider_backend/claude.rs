@@ -1,0 +1,439 @@
+//! A step over the Claude bridge: the Agent SDK, or the interactive CLI on the subscription of the user.
+
+use super::*;
+use crate::bridge_mcp::CatalogOptions;
+use crate::bridge_mcp::{window::WindowTurn, PinnedBridgeCatalog};
+use harness_providers::{claude_bridge::ClaudeContextHandoff, ClaudeChannel};
+use harness_runtime::{ContextSpecPayload, TurnInputControl};
+use harness_types::{events::ContextActivationReason, UsageBillingProfile};
+use std::path::{Path, PathBuf};
+
+pub(super) async fn start(
+    mut step: Step,
+    mut request: PreparedRequest,
+    input_control: Arc<TurnInputControl>,
+    cancel: CancellationToken,
+) -> StepResult<ModelStream> {
+    // A host tool can stop the native provider without cancelling the actor step that drains it.
+    let cancel = cancel.child_token();
+    let claude = step
+        .plan
+        .claude_bridge
+        .clone()
+        .ok_or_else(|| ProviderError::CapabilityUnsupported { capability: "claude_bridge".to_owned() })?;
+    step.identity.route = format!("claude_{}", claude.channel().as_str());
+    // An API key is not the subscription. Do not assume its terms, and do not guess the invoice.
+    step.identity.billing_profile = if harness_providers::claude_bridge::claude_api_key_mode() {
+        UsageBillingProfile::Unknown
+    } else {
+        UsageBillingProfile::ClaudeSubscription
+    };
+    let by_user = |message: &Message| matches!(message.source, Provenance::User { .. });
+    let origin =
+        request.messages.iter().rev().find(|message| {
+            by_user(message) || message.native_items.iter().any(|item| item.kind == "job_notification")
+        });
+    // The turn of a notification runs long too and needs the window controller.
+    let (user_turn, agent_turn) = (origin.is_some_and(by_user), origin.is_some());
+    if let Some(store) = step.store().filter(|_| user_turn) {
+        turn_quota::on_claude_route(&step.plan.dispatcher, store, &step.ids.session, &step.ids.run, &claude).await;
+    }
+
+    let interactive = claude.channel() == ClaudeChannel::InteractiveCli;
+    let tools = TurnTools::pin(&step, &mut request, interactive, agent_turn)?;
+    let offered = tools.window_catalog.clone().unwrap_or_else(|| tools.catalog.clone());
+    step.remember_parent(&request, interactive.then_some("claude_interactive_cli_unsupported"), Some(offered));
+    let access = tools.access(&step, &claude, input_control, &cancel)?;
+    let course = Course::settle(&step, &claude, &mut request, &tools.workspace).await?;
+    let options = turn_options(&step, &claude, &request, &tools, access, &course).await?;
+
+    let events = claude
+        .run_turn_with_options(
+            &step.ids.session,
+            &step.ids.run,
+            &step.plan.expanded_model,
+            tools.workspace.to_string_lossy().into_owned(),
+            request.system_layers,
+            &course.conversation.prompt,
+            options,
+            cancel,
+        )
+        .await?;
+    let resume_ref_of: backend_streams::ResumeRefOf = {
+        let sid = step.ids.session.clone();
+        Arc::new(move |_raw: &str| claude.claude_session_id(&sid))
+    };
+    let resumed = course.resumed().map(str::to_owned);
+    let answer = step.cli_events(events, resumed, resume_ref_of, course.conversation.activation);
+    let window = tools.window;
+    let events = step.into_events(answer).map(move |event| {
+        // Let the bridge capture the last prefix before the delegation is reported as incomplete.
+        if matches!(event, Ok(ModelEvent::Finished { .. })) {
+            if let Some(window) = window.as_ref().filter(|window| window.budget_exhausted()) {
+                return Err(ProviderError::Protocol { message: window.budget_message() });
+            }
+        }
+        event
+    });
+    Ok(Box::pin(events))
+}
+
+/// The tools of one Claude turn: what the bridge offers, who may use the team, and the window it can hand over.
+struct TurnTools {
+    endpoint: String,
+    token: String,
+    workspace: PathBuf,
+    catalog: PinnedBridgeCatalog,
+    features: Option<HarnessFeatures>,
+    window: Option<Arc<WindowTurn>>,
+    /// The catalog together with the tools of the window.
+    window_catalog: Option<PinnedBridgeCatalog>,
+    team_root: bool,
+    team_member: bool,
+    team_lead: bool,
+}
+
+impl TurnTools {
+    fn pin(step: &Step, request: &mut PreparedRequest, interactive: bool, agent_turn: bool) -> StepResult<Self> {
+        let protocol_error = |message| ProviderError::Protocol { message };
+        let (plan, sid, bridge_mcp) = (&step.plan, &step.ids.session, &step.plan.bridge_mcp);
+        let (endpoint, token, workspace) = bridge_mcp.session_env(sid).map_err(protocol_error)?;
+        let child = step.child.as_ref().and_then(|child| child.claude.as_ref());
+        let team_member = !interactive && child.is_some_and(|child| child.team);
+        let team_lead = !interactive && step.child.as_ref().is_some_and(|child| child.team_lead);
+        let team_root = !interactive && step.ultra_root;
+        bridge_mcp.update_access(sid, |access| {
+            access.team_root = team_root;
+            access.team_child = team_member;
+            access.team_lead = team_lead;
+        });
+        if team_root || team_member {
+            bridge_mcp.set_team_dispatcher(sid, &plan.dispatcher);
+        }
+
+        let fork = child.and_then(|child| child.fork_catalog.as_ref());
+        let schema = &request.tools_schema;
+        let catalog = match (fork, child) {
+            (Some(parent), _) => bridge_mcp.adopt_catalog(sid, parent).map(|()| parent.clone()),
+            (None, Some(_)) => bridge_mcp.pin_tools(sid, schema),
+            (None, None) => {
+                let effort = plan.claude_supports_effort;
+                bridge_mcp.pin_catalog(sid, schema, CatalogOptions { effort, jobs: true, claude_sdk: !interactive })
+            }
+        }
+        .map_err(protocol_error)?;
+
+        let features = match step.store() {
+            Some(store) => session_features(store, sid).map_err(checkpoints::store_error)?,
+            None => None,
+        };
+        let mistake_notes = step.store().is_some_and(machine_mistake_notes_enabled);
+        let hands_over = features.as_ref().filter(|features| {
+            !interactive
+                && features.enable_claude_in_turn_handoff
+                && features.enable_skeletal_handoff
+                && (agent_turn || plan.auto_handoff.is_some())
+        });
+        let pinned = hands_over.and_then(|features| {
+            bridge_mcp.pin_claude_window(sid, &catalog, mistake_notes).map(|(id, trial)| (features, id, trial))
+        });
+        let mut window_catalog = None;
+        let window = match pinned {
+            Some((features, id, mistake_trial)) => {
+                window_catalog = bridge_mcp.pinned_catalog(sid, &id);
+                let turn = WindowTurn::new(
+                    id,
+                    sid.clone(),
+                    step.ids.run.clone(),
+                    plan.entry.kind.clone(),
+                    step.store().expect("features require store").clone(),
+                    plan.dispatcher.clone(),
+                    step.context_window(),
+                )
+                .and_then(|turn| {
+                    let (provider, model) = (request.provider_id.0.clone(), request.model_id.clone());
+                    turn.with_route(provider, model, plan.auto_handoff.clone())
+                        .with_features(features)
+                        .with_mistake_trial(mistake_trial)
+                        .with_rollover_budget(child.map(|child| child.max_rollovers))
+                });
+                Some(Arc::new(turn.map_err(protocol_error)?))
+            }
+            None if plan.auto_handoff.is_some() => {
+                return Err(protocol_error("Automatic handoff requires an enabled Claude SDK window".into()));
+            }
+            None => None,
+        };
+        if fork.is_none() {
+            harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
+        }
+        Ok(Self {
+            endpoint,
+            token,
+            workspace,
+            catalog,
+            features,
+            window,
+            window_catalog,
+            team_root,
+            team_member,
+            team_lead,
+        })
+    }
+
+    /// How the bridge reaches these tools, and where it asks for new inputs at a tool boundary.
+    fn access(
+        &self,
+        step: &Step,
+        claude: &ClaudeBridge,
+        input_control: Arc<TurnInputControl>,
+        cancel: &CancellationToken,
+    ) -> StepResult<(ClaudeMcpSessionEnv, Option<String>)> {
+        let bridge_mcp = Arc::clone(&step.plan.bridge_mcp);
+        let child = step.child.as_ref().and_then(|child| child.claude.as_ref());
+        let interactive = claude.channel() == ClaudeChannel::InteractiveCli;
+        // A managed child needs the same short-lived call identity as its parent, so that an Ultra lead that waits for
+        // a member can attach again after a hot switch. It still has no input boundary of its own.
+        let managed_child = child.is_some() && claude.supports_hot_attach() && bridge_mcp.hot_managed_callbacks();
+        let scope = if interactive || (step.child.is_some() && !managed_child) {
+            None
+        } else {
+            let secret = auth::random_secret()
+                .map_err(|_| ProviderError::Protocol { message: "could not create Claude run credential".into() })?;
+            Some((secret, input_control))
+        };
+        let base = self.endpoint.strip_suffix("/mcp/tool").filter(|_| scope.is_some() && step.child.is_none());
+        let input_boundary = base.map(|base| format!("{base}/mcp/input-boundary"));
+
+        let forked = child.is_some_and(|child| child.fork_catalog.is_some());
+        let readonly = child.is_some_and(|child| child.readonly && !forked);
+        let (sid, run, cancel, window) =
+            (step.ids.session.clone(), step.ids.run.clone(), cancel.clone(), self.window.clone());
+        let env = ClaudeMcpSessionEnv {
+            readonly,
+            allow_session_logs: readonly,
+            disable_subagent: child.is_some() && !forked && !self.team_lead,
+            disable_browser: child.is_some_and(|child| !child.parent_browser_enabled || readonly),
+            catalog_id: Some(self.catalog.id.clone()),
+            catalog_tools: self
+                .catalog
+                .tools
+                .iter()
+                .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+                .collect(),
+            endpoint: self.endpoint.clone(),
+            token: scope.as_ref().map_or_else(|| self.token.clone(), |(secret, _)| secret.clone()),
+            tool_activity: bridge_mcp.tool_activity(&sid),
+            on_turn_tool_cancel: Some(Arc::new(move |tool_cancel| {
+                bridge_mcp.bind_bridge_turn(&sid, run.clone(), &cancel, tool_cancel, scope.clone());
+                bridge_mcp.set_bridge_window(&sid, window.clone());
+            })),
+        };
+        Ok((env, input_boundary))
+    }
+}
+
+/// The course this turn takes with the native conversation of the session.
+struct Course {
+    conversation: Conversation,
+    /// The old native conversation is closed; this turn opens a new one.
+    reset: bool,
+    /// Go back to this message of the native conversation first, and add this text there.
+    rewind: Option<(String, String)>,
+    /// The first message that the native conversation has not seen.
+    first_unseen: Option<usize>,
+}
+
+impl Course {
+    /// The native conversation this turn goes on with.
+    fn resumed(&self) -> Option<&str> {
+        self.conversation.resume_ref.as_deref().filter(|_| !self.reset)
+    }
+
+    async fn settle(
+        step: &Step,
+        claude: &ClaudeBridge,
+        request: &mut PreparedRequest,
+        workspace: &Path,
+    ) -> StepResult<Self> {
+        let (plan, sid) = (&step.plan, &step.ids.session);
+        let mut prompt = native_user_text(&request.messages);
+        let resume_ref = step.load_resume_ref()?;
+        let activation = step.load_activation()?;
+        let mut reset = false;
+        let mut rewind = None;
+        let mut handed_over: &[Message] = &[];
+        if let Some((_, spec)) = &activation {
+            handed_over = &spec.active_messages;
+            let goes_back =
+                matches!(spec.reason, ContextActivationReason::Revert | ContextActivationReason::RewindSquash);
+            if !goes_back || !claude.capabilities().rewind_available {
+                claude.close_session(sid);
+                reset = true;
+                request.system_layers.push(conversation_text(spec.active_messages.iter(), step.context_window()));
+                step.warn(json!({"code":"BACKEND_CONTEXT_RESET","message":"闪回不可用或抽骨换窗：新建 Claude 会话并带上下文前缀 / New Claude conversation with context prefix"})).await;
+            } else {
+                match prepare_rewind(step, claude, spec, resume_ref.as_deref(), workspace) {
+                    Ok(prepared) => rewind = Some(prepared),
+                    Err(reason) => {
+                        // Only an accepted activation is recovered like this; the RPC still checks its anchor.
+                        claude.close_session(sid);
+                        reset = true;
+                        let earlier = conversation_text(spec.active_messages.iter(), step.context_window());
+                        prompt = format!("[Rewind-Squash Summary]\n{earlier}\n\n{prompt}");
+                        step.warn(json!({"code":"REWIND_RECOVERED","message":format!("已用 Squash 上下文新开 Claude 会话 / Rebuilt Claude conversation with Squash context: {reason}"),"reason":reason})).await;
+                    }
+                }
+            }
+        }
+
+        // A native resume carries the thinking and the signatures of the previous model. Never reuse it for another.
+        let recorded = match step.store() {
+            Some(store) => checkpoints::native_model(store, sid).map_err(checkpoints::store_error)?,
+            None => None,
+        };
+        let claimed = recorded.as_ref() == Some(&request.model_id);
+        let previous = recorded.or_else(|| last_model(request));
+        let switched = previous.is_some_and(|previous| previous != request.model_id);
+        if switched {
+            claude.close_session(sid);
+            reset = true;
+            // The dropped rewind was going to carry the accepted context.
+            if rewind.take().is_some() {
+                handed_over = &[];
+            }
+        }
+        // Earlier turns travel as ordinary prompt text, not as a system layer: the system prefix stays stable, and
+        // they become normal, cacheable history of the session.
+        let continues = !reset && (resume_ref.is_some() || claude.claude_session_id(sid).is_some());
+        let handed_over = activation.is_some().then_some(handed_over);
+        let (first_unseen, unseen) =
+            unseen_history(&request.messages, handed_over, continues, &plan.entry.kind, step.context_window());
+        prompt = with_unseen_history(prompt, &unseen);
+        // An activation was reported above; this notice is about other models.
+        if switched || (activation.is_none() && !unseen.is_empty()) {
+            note_context_rebuilt(&plan.dispatcher, sid, &step.ids.run, continues).await;
+        }
+        if let Some(store) = step.store().filter(|_| !claimed) {
+            checkpoints::claim_native_model(store, &plan.entry.kind, sid, &request.model_id, switched)
+                .await
+                .map_err(checkpoints::store_error)?;
+        }
+        if !reset {
+            keep_opening_prompt(step, claude, request, resume_ref.as_deref())?;
+        }
+        let activation = activation.map(|(seq, _)| seq);
+        Ok(Self { conversation: Conversation { prompt, resume_ref, activation }, reset, rewind, first_unseen })
+    }
+}
+
+/// The model that wrote the last answer of this provider.
+fn last_model(request: &PreparedRequest) -> Option<String> {
+    request.messages.iter().rev().find_map(|m| match &m.source {
+        Provenance::Model { provider_id, model_id, .. } if provider_id == &request.provider_id => {
+            Some(model_id.clone())
+        }
+        _ => None,
+    })
+}
+
+/// The message to go back to and the text to add there, or why this native conversation cannot go back.
+fn prepare_rewind(
+    step: &Step,
+    claude: &ClaudeBridge,
+    spec: &ContextSpecPayload,
+    resume_ref: Option<&str>,
+    workspace: &Path,
+) -> std::result::Result<(String, String), String> {
+    let sid = &step.ids.session;
+    let checkpoint = spec.rewound_to_checkpoint_id.as_ref().zip(step.store());
+    let (anchor, cut) = checkpoint
+        .and_then(|(checkpoint, store)| checkpoint_native_ref(store, sid, checkpoint.as_str()))
+        .ok_or("no deliverable sealed native checkpoint")?;
+    let native = resume_ref.ok_or("no persisted native Claude session")?;
+    if claude.claude_session_id(sid).is_some_and(|live| live != native) {
+        return Err("the live and persisted native Claude sessions differ".to_owned());
+    }
+    claude.validate_transcript_rewind(native, workspace, &anchor).map_err(|error| error.to_string())?;
+    let added = spec.active_messages.iter().filter(|m| m.role == Role::System || m.seq > cut);
+    Ok((anchor, added.map(message_text).collect::<Vec<_>>().join("\n")))
+}
+
+/// A window that was handed over keeps the system prompt it was opened with, whatever Harness would write now.
+fn keep_opening_prompt(
+    step: &Step,
+    claude: &ClaudeBridge,
+    request: &mut PreparedRequest,
+    resume_ref: Option<&str>,
+) -> StepResult<()> {
+    let (Some(store), Some(native_ref)) = (step.store(), resume_ref) else {
+        return Ok(());
+    };
+    let sid = &step.ids.session;
+    if claude.claude_session_id(sid).is_some_and(|live| live != native_ref) {
+        return Ok(());
+    }
+    let opened = checkpoints::load_claude_resume_system_prompt(store, &step.plan.entry.kind, sid, native_ref)
+        .map_err(checkpoints::store_error)?;
+    if let Some(prompt) = opened {
+        request.system_layers = vec![prompt];
+        if step.child.is_none() {
+            place_ultra_rules(request, step.ultra_root);
+        }
+    }
+    Ok(())
+}
+
+async fn turn_options(
+    step: &Step,
+    claude: &ClaudeBridge,
+    request: &PreparedRequest,
+    tools: &TurnTools,
+    (mcp_env, input_boundary_endpoint): (ClaudeMcpSessionEnv, Option<String>),
+    course: &Course,
+) -> StepResult<ClaudeTurnOptions> {
+    let (plan, sid) = (&step.plan, &step.ids.session);
+    let child = step.child.as_ref().and_then(|child| child.claude.as_ref());
+    let mut options = ClaudeTurnOptions::with_thinking(request.thinking);
+    options.poll_quota = step.store().is_some_and(|store| turn_quota::enabled(store, Some(sid)));
+    options.effort_levels = plan
+        .cap_table
+        .resolve(&plan.entry.id, &plan.entry.kind, &plan.expanded_model)
+        .map(|model| model.supported_thinking_levels.clone());
+    options.capture_cache_baseline = plan.keeper_policy.enabled && plan.keeper_policy.blocked_reason.is_none();
+    options.cache_ttl_secs = Some(plan.keeper_policy.ttl_secs).filter(|ttl| matches!(ttl, 300 | 3600));
+    let unseen = &request.messages[course.first_unseen.unwrap_or(0)..];
+    options.image_content = native_user_prompt(step.store(), unseen, course.first_unseen.is_some())?;
+    // Idle transcript stripping must not rewrite a window owned by handoff or squash.
+    options.enable_thinking_tail_strip = tools.features.as_ref().map(|features| {
+        features.enable_thinking_tail_strip && !features.enable_skeletal_handoff && !features.enable_rewind_squash
+    });
+
+    let live = claude.claude_session_id(sid);
+    let native = live.as_deref().or(course.resumed()).filter(|_| !course.reset && course.rewind.is_none());
+    // Never fall back to sending a safety retry in the blocked native window.
+    if plan.safety_switch && (tools.window.is_none() || native.is_none()) {
+        return Err(ProviderError::Protocol {
+            message: "安全拦截后无法切换新窗口，已停止重试 / Safety handoff unavailable; retry stopped".into(),
+        });
+    }
+    if let Some(window) = &tools.window {
+        let mut handoff = window.bridge_options(&tools.endpoint, native).await;
+        if plan.safety_switch {
+            handoff["safety_switch"] = json!(true);
+        }
+        options.context_handoff = Some(ClaudeContextHandoff(handoff));
+    }
+    options.input_boundary_endpoint = input_boundary_endpoint;
+    options.team_updates_endpoint =
+        (tools.team_member || tools.team_root).then(|| tools.endpoint.replace("/mcp/tool", "/mcp/team-updates"));
+    options.team_resume = child.is_some_and(|child| child.team_resume);
+    options.team_root = tools.team_root;
+    if let Some((anchor, added)) = &course.rewind {
+        options.resume_session_at = Some(anchor.clone());
+        options.system_squash = Some(added.clone());
+    }
+    options.mcp_env = Some(mcp_env);
+    options.restore_session_id = course.resumed().map(str::to_owned);
+    Ok(options)
+}

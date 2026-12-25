@@ -1,5 +1,6 @@
 //! Automatic local login or remote native pairing; persist an origin-bound credential, never read the master key.
 use super::{Error, Input, Result};
+use harness_process::Access;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -8,11 +9,13 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+
 #[derive(Serialize, Deserialize)]
 struct Credential {
     url: String,
     token: String,
 }
+
 pub fn token_path() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("HARNESS_CLI_TOKEN_FILE") {
         return Ok(path.into());
@@ -48,18 +51,9 @@ pub async fn credential(url: &str, input: &mut Input, renew: bool) -> Result<Str
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     // Serialize first pairing, so concurrent CLI invocations cannot create duplicate devices.
-    let lock_path = path.with_extension("pair-lock");
-    let _lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path)?;
-    // A persistent lock file avoids unlink/recreate races. The OS unlocks it on exit.
-    loop {
-        match _lock.try_lock() {
-            Ok(()) => break,
-            Err(fs::TryLockError::WouldBlock) => tokio::time::sleep(Duration::from_millis(100)).await,
-            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
-        }
-    }
+    let _lock = pairing_lock(&path.with_extension("pair-lock")).await?;
     if path.exists() {
-        secure_path(&path, false)?;
+        restrict(&path)?;
         match serde_json::from_str::<Credential>(&fs::read_to_string(&path)?) {
             Ok(saved) => {
                 if saved.url != url && !is_loopback(url) {
@@ -141,7 +135,7 @@ pub async fn credential(url: &str, input: &mut Input, renew: bool) -> Result<Str
         options.open(&path)?
     };
     // Protect the empty file before writing any secret (also on Windows).
-    secure_path(&path, false)?;
+    restrict(&path)?;
     file.write_all(
         serde_json::to_string(&Credential { url: url.to_owned(), token: token.clone() }).unwrap().as_bytes(),
     )?;
@@ -149,61 +143,50 @@ pub async fn credential(url: &str, input: &mut Input, renew: bool) -> Result<Str
     eprintln!("{}; saved CLI credential for reuse.", if local { "Logged in locally" } else { "Paired as CLI" });
     Ok(token)
 }
-#[cfg(unix)]
-fn secure_path(path: &Path, _directory: bool) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    Ok(())
+
+/// Wait until no other command is signing in. One that asks for a pairing code holds the lock until it gets the code.
+async fn pairing_lock(path: &Path) -> Result<fs::File> {
+    use tokio::time::Instant;
+    // A persistent lock file avoids unlink/recreate races. The OS unlocks it on exit.
+    let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    let start = Instant::now();
+    let mut told = false;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            Err(fs::TryLockError::WouldBlock) if start.elapsed() >= Duration::from_secs(60) => {
+                return Err(Error::client("Another harness command is still waiting for its pairing code"));
+            }
+            Err(fs::TryLockError::WouldBlock) => {}
+        }
+        // A local sign-in takes a moment only.
+        if !told && start.elapsed() >= Duration::from_secs(2) {
+            told = true;
+            eprintln!("Waiting for another harness command that is signing in...");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
-#[cfg(windows)]
-fn secure_path(path: &Path, directory: bool) -> Result<()> {
-    use std::{os::windows::ffi::OsStrExt, ptr};
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, LocalFree},
-        Security::{
-            Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW},
-            GetTokenInformation, SetFileSecurityW, TokenUser, DACL_SECURITY_INFORMATION,
-            PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
-        },
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
-    };
-    // 所有权限定的受保护 DACL，移除继承 / Protected owner-only DACL, no inherited grants.
-    unsafe {
-        let mut token = ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return Err(Error::client("Cannot protect credential ACL"));
-        }
-        let mut needed = 0;
-        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
-        let mut data = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
-        let ok = GetTokenInformation(token, TokenUser, data.as_mut_ptr().cast(), needed, &mut needed);
-        CloseHandle(token);
-        if ok == 0 {
-            return Err(Error::client("Cannot protect credential ACL"));
-        }
-        let user = &*(data.as_ptr().cast::<TOKEN_USER>());
-        let mut sid = ptr::null_mut();
-        if ConvertSidToStringSidW(user.User.Sid, &mut sid) == 0 {
-            return Err(Error::client("Cannot protect credential ACL"));
-        }
-        let mut len = 0;
-        while *sid.add(len) != 0 {
-            len += 1;
-        }
-        let sid_text = String::from_utf16_lossy(std::slice::from_raw_parts(sid, len));
-        LocalFree(sid.cast());
-        let rights = if directory { "OICI;FA" } else { ";FR" };
-        let sddl: Vec<u16> = format!("D:P(A;{rights};;;{sid_text})").encode_utf16().chain(Some(0)).collect();
-        let mut sd = ptr::null_mut();
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, ptr::null_mut()) == 0 {
-            return Err(Error::client("Cannot protect credential ACL"));
-        }
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let ok = SetFileSecurityW(wide.as_ptr(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd);
-        LocalFree(sd);
-        if ok == 0 {
-            return Err(Error::client("Cannot protect credential ACL"));
-        }
-        Ok(())
+
+fn restrict(credential: &Path) -> Result<()> {
+    harness_process::restrict_to_user(credential, Access::Read)
+        .map_err(|e| Error::client(format!("Cannot protect {}: {e}", credential.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_command_does_not_wait_for_ever_for_the_pairing_of_another_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("cli-token.pair-lock");
+        let first = pairing_lock(&path).await.unwrap();
+        let start = tokio::time::Instant::now();
+        assert!(pairing_lock(&path).await.unwrap_err().to_string().contains("pairing code"));
+        assert!(start.elapsed() < Duration::from_secs(61));
+        drop(first);
+        pairing_lock(&path).await.unwrap();
     }
 }

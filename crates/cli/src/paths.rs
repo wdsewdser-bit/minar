@@ -1,5 +1,11 @@
 //! Shared home/port defaults for serve and its auto-starting local client.
-pub use harness_server::harness_home;
+use std::{io, path::PathBuf};
+
+/// The folder of this instance, for the server and its local client; `--data` does not change it.
+pub fn harness_home() -> io::Result<PathBuf> {
+    harness_process::harness_home()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Home unavailable; set HARNESS_HOME"))
+}
 pub fn default_port() -> Result<u16, String> {
     std::env::var("HARNESS_PORT")
         .unwrap_or_else(|_| "8787".into())

@@ -1,9 +1,8 @@
 //! P3.1 TargetedVerify: controlled post-write targeted pytest verification.
 //! Reuses exec.rs process-tree execution with timeout and output budget,
 //! parses pytest results via output_summary.rs, compares against known
-//! baseline failures without discarding baseline state changes, and
-//! explicitly marks scope="targeted" so subset results are never mistaken
-//! for full-suite 0-regression.
+//! baseline failures without discarding baseline state changes. The tool
+//! description says that a targeted pass is not a full-suite pass.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -22,13 +21,12 @@ use crate::output_summary::{
 };
 use crate::ToolsError;
 
-pub const DEFAULT_VERIFY_TARGETS_TIMEOUT_MS: u64 = 30_000;
-pub const MAX_VERIFY_TARGETS_TIMEOUT_MS: u64 = 600_000;
-pub const DEFAULT_VERIFY_MAX_CAPTURE_BYTES: usize = 512 * 1024;
+pub(crate) const DEFAULT_VERIFY_TARGETS_TIMEOUT_MS: u64 = 30_000;
+pub(crate) const MAX_VERIFY_TARGETS_TIMEOUT_MS: u64 = 600_000;
+pub(crate) const DEFAULT_VERIFY_MAX_CAPTURE_BYTES: usize = 512 * 1024;
 pub(crate) const MAX_EXACT_TARGETS: usize = 64;
-pub const TARGETED_VERIFY_SCOPE: &str = "targeted";
-pub const TARGETED_VERIFY_SCOPE_NOTE: &str =
-    "子集结果，不代表全量 0 回归 / Targeted subset result only; does not represent full-suite 0 regression.";
+/// Most passed and most skipped tests that a result lists; enough for every exact target.
+const MAX_LISTED_TARGETS: usize = MAX_EXACT_TARGETS;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct VerifyTargetsOptions {
@@ -101,13 +99,13 @@ pub struct VerificationRevision {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyTargetsResult {
     pub status: String,
-    pub scope: String,
-    pub is_full_suite: bool,
-    pub scope_note: String,
     pub targets: Vec<String>,
     pub passed_targets: Vec<String>,
     pub failed_targets: Vec<String>,
     pub skipped_targets: Vec<String>,
+    /// Passed and skipped tests that the two lists leave out; `counts` has them all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_targets: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact: Option<ExactVerification>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -127,8 +125,6 @@ pub struct VerifyTargetsResult {
     pub exit_code: Option<i32>,
     pub duration_ms: u64,
     pub output_truncated: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evidence_ref: Option<BlobRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_handle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -249,99 +245,38 @@ fn check_exact_evidence(
     ExactVerification { missing_targets, nonpassing_targets, incomplete_reason }
 }
 
+/// An argument of the call; `None` if it is absent or null.
+fn argument<'a, T: Deserialize<'a>>(args: &'a Value, name: &str, expected: &str) -> Result<Option<T>, ToolsError> {
+    Option::deserialize(&args[name])
+        .map_err(|_| ToolsError::InvalidArgument(format!("verify_targets '{name}' must be {expected}")))
+}
+
 pub(crate) fn parse_verify_targets_args(
     args: &Value,
     cancel: Option<CancelToken>,
 ) -> Result<VerifyTargetsOptions, ToolsError> {
-    let obj = args
-        .as_object()
-        .ok_or_else(|| ToolsError::InvalidArgument("verify_targets requires an object argument".to_owned()))?;
-    let targets_arr = obj.get("targets").and_then(Value::as_array).ok_or_else(|| {
-        ToolsError::InvalidArgument("verify_targets requires a non-empty 'targets' string array".to_owned())
-    })?;
-    if targets_arr.is_empty() {
-        return Err(ToolsError::InvalidArgument("verify_targets 'targets' array must not be empty".to_owned()));
+    let targets: Vec<String> = argument(args, "targets", "a string array")?.unwrap_or_default();
+    if targets.is_empty() {
+        let message = "verify_targets requires a non-empty 'targets' string array";
+        return Err(ToolsError::InvalidArgument(message.to_owned()));
     }
-    let mut targets = Vec::with_capacity(targets_arr.len());
-    for item in targets_arr {
-        let s = item.as_str().ok_or_else(|| {
-            ToolsError::InvalidArgument("verify_targets 'targets' entries must be strings".to_owned())
-        })?;
-        targets.push(s.to_owned());
+    if args.get("pytest_bin").is_some() {
+        let message = "verify_targets uses the host's pytest executable; omit pytest_bin";
+        return Err(ToolsError::InvalidArgument(message.to_owned()));
     }
-
-    let require_exact = match obj.get("require_exact") {
-        None => false,
-        Some(Value::Bool(value)) => *value,
-        Some(_) => {
-            return Err(ToolsError::InvalidArgument("verify_targets 'require_exact' must be a boolean".to_owned()))
-        }
-    };
-    let proof_paths = match obj.get("proof_paths") {
-        None => None,
-        Some(value) => Some(serde_json::from_value::<Vec<String>>(value.clone()).map_err(|_| {
-            ToolsError::InvalidArgument("verify_targets 'proof_paths' must be a string array".to_owned())
-        })?),
-    };
-
-    let cwd = match obj.get("cwd") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(_) => return Err(ToolsError::InvalidArgument("verify_targets 'cwd' must be a string".to_owned())),
-    };
-
-    let timeout_ms = match obj.get("timeout_ms") {
-        None | Some(Value::Null) => None,
-        Some(Value::Number(n)) => {
-            let v = n.as_u64().ok_or_else(|| {
-                ToolsError::InvalidArgument("verify_targets 'timeout_ms' must be a positive integer".to_owned())
-            })?;
-            Some(v)
-        }
-        Some(_) => {
-            return Err(ToolsError::InvalidArgument("verify_targets 'timeout_ms' must be an integer".to_owned()))
-        }
-    };
-
-    let baseline_failures = match obj.get("baseline_failures") {
-        None | Some(Value::Null) => None,
-        Some(Value::Array(arr)) => {
-            let mut list = Vec::with_capacity(arr.len());
-            for item in arr {
-                let s = item.as_str().ok_or_else(|| {
-                    ToolsError::InvalidArgument("verify_targets 'baseline_failures' entries must be strings".to_owned())
-                })?;
-                list.push(s.to_owned());
-            }
-            Some(list)
-        }
-        Some(_) => {
-            return Err(ToolsError::InvalidArgument(
-                "verify_targets 'baseline_failures' must be a string array".to_owned(),
-            ))
-        }
-    };
-
-    if obj.contains_key("pytest_bin") {
-        return Err(ToolsError::InvalidArgument(
-            "verify_targets uses the host's pytest executable; omit pytest_bin".to_owned(),
-        ));
-    }
-
     Ok(VerifyTargetsOptions {
         targets,
-        require_exact,
-        proof_paths,
-        cwd,
-        timeout_ms,
-        max_capture_bytes: None,
-        baseline_failures,
+        require_exact: argument(args, "require_exact", "a boolean")?.unwrap_or_default(),
+        proof_paths: argument(args, "proof_paths", "a string array")?,
+        cwd: argument(args, "cwd", "a string")?,
+        timeout_ms: argument(args, "timeout_ms", "a positive integer")?,
+        baseline_failures: argument(args, "baseline_failures", "a string array")?,
         cancel,
-        pytest_bin: None,
+        ..Default::default()
     })
 }
 
-pub fn execute_verify_targets(
+pub(crate) fn execute_verify_targets(
     workspace_root: &Path,
     opts: VerifyTargetsOptions,
     features: &HarnessFeatures,
@@ -461,11 +396,18 @@ pub(crate) fn finish_verify_targets(
         .as_ref()
         .map(|expected| check_exact_evidence(workspace_root, &cwd, expected, detailed.as_ref(), &bash_res));
 
-    let (parsed_ok, passed_targets, failed_targets, skipped_targets, counts, mut failure_snippets, parsed_no_tests) =
-        match detailed {
-            Some(d) => (true, d.passed_tests, d.failed_tests, d.skipped_tests, d.counts, d.failures, d.no_tests_ran),
-            None => (false, Vec::new(), Vec::new(), Vec::new(), SummaryCounts::default(), Vec::new(), false),
-        };
+    let (
+        parsed_ok,
+        mut passed_targets,
+        failed_targets,
+        mut skipped_targets,
+        counts,
+        mut failure_snippets,
+        parsed_no_tests,
+    ) = match detailed {
+        Some(d) => (true, d.passed_tests, d.failed_tests, d.skipped_tests, d.counts, d.failures, d.no_tests_ran),
+        None => (false, Vec::new(), Vec::new(), Vec::new(), SummaryCounts::default(), Vec::new(), false),
+    };
     if failure_snippets.len() > MAX_FAILURE_ITEMS {
         failure_snippets.truncate(MAX_FAILURE_ITEMS);
     }
@@ -554,16 +496,21 @@ pub(crate) fn finish_verify_targets(
         }
     };
 
-    let evidence_ref = bash_res.output_ref.clone();
+    let omitted: usize = [&mut passed_targets, &mut skipped_targets]
+        .into_iter()
+        .map(|list| {
+            let all = list.len();
+            list.truncate(MAX_LISTED_TARGETS);
+            all - list.len()
+        })
+        .sum();
     Ok(VerifyTargetsResult {
         status: status.to_owned(),
-        scope: TARGETED_VERIFY_SCOPE.to_owned(),
-        is_full_suite: false,
-        scope_note: TARGETED_VERIFY_SCOPE_NOTE.to_owned(),
         targets: normalized_targets,
         passed_targets,
         failed_targets,
         skipped_targets,
+        omitted_targets: (omitted > 0).then_some(omitted),
         exact,
         revision: None,
         counts,
@@ -577,10 +524,12 @@ pub(crate) fn finish_verify_targets(
         exit_code: bash_res.exit_code,
         duration_ms: bash_res.duration_ms,
         output_truncated: capture_truncated,
-        evidence_ref,
         evidence_handle: bash_res.evidence_handle,
         output_ref: bash_res.output_ref,
         output_meta_ref: bash_res.output_meta_ref,
         warnings: bash_res.warnings,
     })
 }
+
+#[cfg(test)]
+mod tests;

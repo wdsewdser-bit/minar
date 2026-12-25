@@ -3,18 +3,9 @@
 use harness_types::PERSISTENT_EVENT_TYPES;
 use rusqlite::Connection;
 
-// The frozen SPEC 1.4 list has 37 kinds. Four additional struct variants
-// appear in PersistentEvent, and live parts/session directory use raw objects.
-// Other extensions and new event versions retain their own payload contracts.
-const EXTRA_OBJECTS: &[&str] = &[
-    "context.handoff_advised",
-    "input.dispatching",
-    "input.uncertain",
-    "provider.warning",
-    "message.part",
-    "session.listed",
-    "session.deleted",
-];
+// Kinds without a PersistentEvent variant whose payload is an object as well. Other extensions and
+// newer event versions keep their own payload contracts.
+const EXTRA_OBJECTS: &[&str] = &["message.part", "session.listed", "session.deleted"];
 
 pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
     // Only compile-time type names enter this DDL, never an event or user value.

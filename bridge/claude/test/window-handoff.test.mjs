@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { ClaudeBridgeSession } from "../session.mjs";
+import { listen } from "./listen.mjs";
 
 const selfCheckFn = async () => ({
   checked_at: 1,
@@ -51,8 +52,7 @@ test("queued SDK input stops only at the completed batch and resumes after resul
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ waiting }));
   });
-  await new Promise((resolve) => endpoint.listen(0, "127.0.0.1", resolve));
-  const input_boundary_endpoint = "http://127.0.0.1:" + endpoint.address().port;
+  const input_boundary_endpoint = await listen(endpoint);
   const native = "e4dbb679-0634-429c-97b1-a27c65df2607";
   const bridge = new ClaudeBridgeSession({
     selfCheckFn,
@@ -168,7 +168,7 @@ test("an unconfirmed stopped batch is reported explicitly instead of resuming si
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ waiting: true }));
   });
-  await new Promise((resolve) => endpoint.listen(0, "127.0.0.1", resolve));
+  const hostUrl = await listen(endpoint);
   const events = [];
   const native = "5b0c4a52-7a43-4a55-9f53-6b0e2a0c6f11";
   const bridge = new ClaudeBridgeSession({
@@ -211,7 +211,7 @@ test("an unconfirmed stopped batch is reported explicitly instead of resuming si
       turn_id: "only",
       prompt: "p",
       poll_quota: false,
-      input_boundary_endpoint: "http://127.0.0.1:" + endpoint.address().port,
+      input_boundary_endpoint: hostUrl,
       mcp_servers: server("base"),
     });
     assert.equal((await turn.completion).batch_boundary_end, true);
@@ -262,7 +262,7 @@ for (const quota_run_id of [undefined, "quota-run"])
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ waiting: true }));
       });
-      await new Promise((resolve) => endpoint.listen(0, "127.0.0.1", resolve));
+      const hostUrl = await listen(endpoint);
       const events = [];
       const native = "0d6c7a0e-2f0b-4d0e-8f3b-7f6f5a3c9d21";
       const bridge = new ClaudeBridgeSession({
@@ -304,7 +304,7 @@ for (const quota_run_id of [undefined, "quota-run"])
           prompt: "p",
           poll_quota: Boolean(quota_run_id),
           quota_run_id,
-          input_boundary_endpoint: "http://127.0.0.1:" + endpoint.address().port,
+          input_boundary_endpoint: hostUrl,
           mcp_servers: server("base"),
         });
         const summary = await turn.completion;
@@ -412,7 +412,7 @@ async function exercise({
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify(data));
   });
-  await new Promise((resolve) => endpoint.listen(0, "127.0.0.1", resolve));
+  const hostUrl = await listen(endpoint);
   const bridge = new ClaudeBridgeSession({
     selfCheckFn,
     batchTranscriptTimeoutMs: 1,
@@ -543,14 +543,12 @@ async function exercise({
       system_prompt: systemPrompt,
       poll_quota: false,
       mcp_servers: server("base"),
-      ...(teamText === undefined
-        ? {}
-        : { team_updates_endpoint: "http://127.0.0.1:" + endpoint.address().port + "/team" }),
+      ...(teamText === undefined ? {} : { team_updates_endpoint: hostUrl + "/team" }),
       ...(resumed ? { env: { CLAUDE_CONFIG_DIR: config } } : {}),
       ...(enabled
         ? {
             context_handoff: {
-              endpoint: "http://127.0.0.1:" + endpoint.address().port,
+              endpoint: hostUrl,
               nonce: "private",
               catalog_id: "sdk",
               after_turn: automatic,
@@ -834,7 +832,7 @@ test("CLI fallback records degradation without switching or updating the CLI cat
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end('{"ok":true}');
   });
-  await new Promise((resolve) => endpoint.listen(0, "127.0.0.1", resolve));
+  const hostUrl = await listen(endpoint);
   const bridge = new ClaudeBridgeSession({
     emitEvent: (e) => events.push(e),
     selfCheckFn: async () => ({
@@ -876,7 +874,7 @@ test("CLI fallback records degradation without switching or updating the CLI cat
       prompt: "Test",
       mcp_servers: server("base"),
       mcp_config_path: "/base-catalog.json",
-      context_handoff: { endpoint: "http://127.0.0.1:" + endpoint.address().port, nonce: "private", catalog_id: "sdk" },
+      context_handoff: { endpoint: hostUrl, nonce: "private", catalog_id: "sdk" },
     });
     assert.equal((await turn.completion).result_text, "CLI DONE");
     assert(args.includes("/base-catalog.json"));
@@ -889,7 +887,7 @@ test("CLI fallback records degradation without switching or updating the CLI cat
         prompt: "Automatic continuation",
         mcp_servers: server("base"),
         context_handoff: {
-          endpoint: "http://127.0.0.1:" + endpoint.address().port,
+          endpoint: hostUrl,
           nonce: "private",
           catalog_id: "sdk",
           after_turn: true,

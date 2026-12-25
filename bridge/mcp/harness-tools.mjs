@@ -15,6 +15,8 @@ export const DEFAULT_CATALOG_TIMEOUT_MS = 3_000;
 // A lost connection, a cancel or a closed pipe still ends the request at once.
 export const DEFAULT_CALL_TIMEOUT_MS = 24 * 3_600_000;
 export const DEFAULT_HANDOFF_TIMEOUT_MS = 60_000;
+// Nobody listens for a moment while one brain hands the port to the next.
+const CONNECT_RETRY_MS = 10_000;
 const PROGRESS_INTERVAL_MS = 30_000;
 
 function parseTimeoutMs(raw, fallback) {
@@ -65,6 +67,9 @@ function requestHarness(endpoint, token, { payload, list = false, catalog, key, 
       parsedUrl,
       {
         signal,
+        // A connection of its own for each request: a pooled one may lead to a brain that has just handed over. It is
+        // closed then, and the request breaks off although no brain has read it.
+        agent: false,
         method: list ? "GET" : "POST",
         headers: {
           "X-Harness-Mcp-Token": token,
@@ -114,7 +119,7 @@ function requestHarness(endpoint, token, { payload, list = false, catalog, key, 
     }, effectiveTimeoutMs);
     timer.unref?.();
 
-    req.on("error", (err) => finish(reject, new Error(`MCP_TRANSPORT_ERROR: ${err.message}`)));
+    req.on("error", (err) => finish(reject, new Error(`MCP_TRANSPORT_ERROR: ${err.message}`, { cause: err })));
     req.end(body);
   });
 }
@@ -146,7 +151,7 @@ function keeperStatus(endpoint, id, signal, timeoutMs = 2_000) {
     socket.setEncoding("utf8");
     const socketTimeout = Math.max(1, Math.min(2_000, timeoutMs));
     socket.setTimeout(socketTimeout, () => {
-      const err = new Error("keeper status timed out");
+      const err = Object.assign(new Error("keeper status timed out"), { code: "ETIMEDOUT" });
       finish(reject, err);
       socket.destroy(err);
     });
@@ -171,7 +176,6 @@ export async function waitForHandoff(handoff, signal, timeoutMs = DEFAULT_HANDOF
   const effectiveTimeoutMs = parseTimeoutMs(timeoutMs, DEFAULT_HANDOFF_TIMEOUT_MS);
   const deadline = Date.now() + effectiveTimeoutMs;
   // Queued includes old brain rendezvous and the bounded single rollback attempt.
-  let busySince;
   for (;;) {
     signal?.throwIfAborted();
     const remaining = deadline - Date.now();
@@ -183,16 +187,11 @@ export async function waitForHandoff(handoff, signal, timeoutMs = DEFAULT_HANDOF
       reply = await keeperStatus(handoff.keeper, handoff.deploy_id, signal, remaining);
     } catch (error) {
       signal?.throwIfAborted();
-      busySince ??= Date.now();
-      if (error.code !== "EBUSY" || Date.now() - busySince >= 2_000) throw error; // Windows pipe instance is between accepts.
-      const left = deadline - Date.now();
-      if (left <= 0) {
-        throw new Error(`HOT_HANDOFF_TIMEOUT: timed out waiting for hot deploy verdict after ${effectiveTimeoutMs}ms`);
-      }
-      await delay(Math.min(100, left), undefined, signal ? { signal } : undefined);
+      // A keeper that is slow, or whose pipe is taken, has given no verdict yet. A keeper that is gone never will.
+      if (!["ETIMEDOUT", "EBUSY", "EAGAIN"].includes(error.code)) throw error;
+      await delay(100, undefined, signal ? { signal } : undefined);
       continue;
     }
-    busySince = undefined;
     switch (reply.status?.status) {
       case "queued": {
         const left = deadline - Date.now();
@@ -231,16 +230,27 @@ export async function forwardToolCall(endpoint, token, payload, catalog, sdkId, 
     let reattach = false;
     let data;
     let handoffDeadline = null;
+    let refusedSince;
     for (;;) {
-      data = await requestHarness(endpoint, token, {
-        payload,
-        catalog,
-        key,
-        reattach,
-        sdkId,
-        signal,
-        timeoutMs: callTimeoutMs,
-      });
+      try {
+        data = await requestHarness(endpoint, token, {
+          payload,
+          catalog,
+          key,
+          reattach,
+          sdkId,
+          signal,
+          timeoutMs: callTimeoutMs,
+        });
+      } catch (err) {
+        // Only a refused connection proves that no brain has seen the call.
+        if (err.cause?.code !== "ECONNREFUSED") throw err;
+        refusedSince ??= Date.now();
+        if (Date.now() - refusedSince >= Math.min(CONNECT_RETRY_MS, handoffTimeoutMs)) throw err;
+        await delay(100, undefined, signal ? { signal } : undefined);
+        continue;
+      }
+      refusedSince = undefined;
       const h = data.handoff;
       if (!h || !["not_started", "reattach"].includes(h.resend)) break;
       reattach ||= h.resend === "reattach";

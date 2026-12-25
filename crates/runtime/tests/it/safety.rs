@@ -1,0 +1,389 @@
+//! Refusals by the safety filter of a provider.
+
+use std::fs;
+use std::sync::Arc;
+
+use harness_runtime::{SessionActorConfig, SessionActorHandle, ToolExecResult, TurnRequest};
+use harness_types::events::{PersistentEvent, RunStatus};
+use harness_types::features::ContextLimits;
+use harness_types::{
+    CallId, HarnessFeatures, ModelEvent, ProviderError, RequestCapabilities, SessionId, Tier, WorkspaceId,
+};
+use serde_json::json;
+use tempfile::TempDir;
+
+use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
+use crate::support::config::{agy_claude_router, one_provider_router, test_context_config};
+use crate::support::scripted::spawn_actor;
+use crate::support::{open_store_with_session, stored_config};
+
+fn safeguards_error() -> FakeStepScript {
+    FakeStepScript::error(ProviderError::Transport {
+        message: "API Error: Opus 5.5's safeguards flagged this message (https://www.anthropic.com/legal/aup).".into(),
+        retryable: false,
+    })
+}
+
+/// Plays the Claude bridge: when the retried step starts, preview and commit the window switch.
+async fn simulate_bridge_switch(handle: &SessionActorHandle, run: &str, old: &str, new: &str) {
+    use harness_runtime::rewind::NativeHandoffCommit;
+    let preview = handle.bridge_handoff(run.into(), None, None).await.unwrap();
+    let epoch = preview["epoch_id"].as_str().unwrap().to_owned();
+    handle
+        .bridge_handoff(
+            run.into(),
+            Some(epoch),
+            Some(NativeHandoffCommit {
+                backend_kind: "claude-bridge".into(),
+                run_id: run.into(),
+                old_ref: old.into(),
+                new_ref: new.into(),
+                token: format!("tok-{new}"),
+                input_tokens: 10_000,
+                forced: true,
+                system_prompt: None,
+                first_sdk_request: None,
+            }),
+        )
+        .await
+        .unwrap();
+}
+
+async fn safety_handoff_fixture(
+    sid: &str,
+    scripts: Vec<FakeStepScript>,
+) -> (TempDir, Arc<FakeBackend>, Arc<FakeToolRunner>, SessionActorHandle) {
+    use crate::fake::FakeBackend;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new(sid);
+    let wid = WorkspaceId::new("ws-safety");
+    let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
+    let mut caps = RequestCapabilities::claude_subscription();
+    caps.rewind_available = true;
+    let backend = Arc::new(FakeBackend::new(caps));
+    backend.push_scripts(scripts);
+    let mut cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), one_provider_router(&sid))
+        .with_store(store)
+        .with_workspace(wid, root)
+        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    cfg.auto_retry_safety_block = true;
+    let tools = Arc::new(FakeToolRunner::new());
+    let handle = SessionActorHandle::spawn(cfg, backend.clone(), tools.clone()).unwrap();
+    (tmp, backend, tools, handle)
+}
+
+fn warning_codes_of(events: &[PersistentEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            PersistentEvent::ProviderWarning { code, .. } => Some(code.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn bridge_safety_block_switches_to_a_new_window_then_retry_succeeds() {
+    use crate::fake::FakeStepScript;
+    use tokio::sync::Notify;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (_tmp, backend, tools, handle) = safety_handoff_fixture(
+        "safety-switch",
+        vec![
+            FakeStepScript::tool_calls(vec![(CallId::new("first"), "read".into(), serde_json::json!({"path":"x"}))]),
+            safeguards_error(),
+            FakeStepScript::text("continued").with_barriers(started.clone(), release.clone()),
+        ],
+    )
+    .await;
+    tools.push_results([ToolExecResult::ok_readonly("first result")]);
+    let listener = started.notified();
+    let turn = handle.submit_turn_channel(TurnRequest::new("do it")).await.unwrap();
+    listener.await;
+    assert_eq!(tools.executed_calls().len(), 1);
+    assert_eq!(backend.safety_window_arms(), 1, "the retry must be preceded by a window switch request");
+    simulate_bridge_switch(&handle, "safety-switch-run-1", "old-native", "new-native").await;
+    release.notify_one();
+    let out = turn.await.unwrap().unwrap();
+    assert_eq!(out.status, RunStatus::Succeeded);
+    assert_eq!(out.assistant_text, "continued");
+    assert_eq!(warning_codes_of(&out.events), vec!["SAFETY_BLOCK_RETRY"]);
+    assert!(out.events.iter().any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. }
+        if message.contains("已切换新窗口后重试（第 1 次）"))));
+    assert_eq!(backend.recorded_requests().len(), 3);
+    assert_eq!(tools.executed_calls().len(), 1);
+    assert_eq!(out.tool_outputs[0].output, "first result");
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_step_after_a_handoff_does_not_report_the_old_window_size() {
+    use crate::fake::FakeStepScript;
+    use tokio::sync::Notify;
+    const OLD_WINDOW_TOKENS: u64 = 150_000;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let mut measured = FakeStepScript::tool_calls(vec![(CallId::new("first"), "read".into(), json!({"path":"x"}))]);
+    measured.events.insert(0, Ok(ModelEvent::ContextSnapshot { input_tokens: OLD_WINDOW_TOKENS }));
+    let mut failing =
+        FakeStepScript::error(ProviderError::Transport { message: "connection reset".into(), retryable: false });
+    // The bridge commits its new window while the second step is in flight.
+    failing.on_start = Some(started.clone());
+    failing.wait_for_release = Some(release.clone());
+    let (_tmp, _backend, tools, handle) = safety_handoff_fixture("stale-size", vec![measured, failing]).await;
+    tools.push_results([ToolExecResult::ok_readonly("first result")]);
+    let listener = started.notified();
+    let turn = handle.submit_turn_channel(TurnRequest::new("do it")).await.unwrap();
+    listener.await;
+    simulate_bridge_switch(&handle, "stale-size-run-1", "old-native", "new-native").await;
+    release.notify_one();
+    let out = turn.await.unwrap().unwrap();
+    assert_eq!(out.status, RunStatus::Failed);
+    let after = handle.context_snapshot().await.unwrap();
+    assert!(
+        after.effective_window_tokens < OLD_WINDOW_TOKENS,
+        "the new window was reported with the old window's {} tokens",
+        after.effective_window_tokens
+    );
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn bridge_safety_block_in_the_new_window_stops_without_switching_again() {
+    assert_safety_retry_stops_in_new_window(safeguards_error()).await;
+    let mut refusal = FakeStepScript::text("");
+    refusal.events = vec![Ok(ModelEvent::Finished { finish_reason: "refusal".into(), native_finish_reason: None })];
+    assert_safety_retry_stops_in_new_window(refusal).await;
+}
+
+async fn assert_safety_retry_stops_in_new_window(mut blocked: FakeStepScript) {
+    use crate::fake::FakeStepScript;
+    use tokio::sync::Notify;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    // Wait for the simulated bridge to commit before delivering the second block.
+    blocked.on_start = Some(started.clone());
+    blocked.wait_for_release = Some(release.clone());
+    let (_tmp, backend, _tools, handle) =
+        safety_handoff_fixture("safety-twice", vec![safeguards_error(), blocked, FakeStepScript::text("must not run")])
+            .await;
+    let listener = started.notified();
+    let turn = handle.submit_turn_channel(TurnRequest::new("do it")).await.unwrap();
+    listener.await;
+    simulate_bridge_switch(&handle, "safety-twice-run-1", "old-native", "new-native").await;
+    release.notify_one();
+    let out = turn.await.unwrap().unwrap();
+    assert_eq!(out.status, RunStatus::Failed);
+    assert_eq!(backend.safety_window_arms(), 1, "only one window switch per user message");
+    assert_eq!(backend.recorded_requests().len(), 2);
+    assert_eq!(warning_codes_of(&out.events), vec!["SAFETY_BLOCK_RETRY", "SAFETY_BLOCK_RETRY_EXHAUSTED"]);
+    assert!(out.events.iter().any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. }
+        if message.contains("新窗口仍被拦截，已停止"))));
+    handle.shutdown().await.unwrap();
+}
+
+fn refusal_script(text: &str, native: &str, call: Option<&str>) -> FakeStepScript {
+    let mut events = vec![Ok(ModelEvent::TextDelta { text: text.to_string() })];
+    if let Some(name) = call {
+        events.push(Ok(ModelEvent::ToolCall {
+            call_id: CallId::new("blocked-call"),
+            name: name.into(),
+            input: json!({"path": "x"}),
+        }));
+    }
+    events.push(Ok(ModelEvent::Finished {
+        finish_reason: native.to_string(),
+        native_finish_reason: Some(native.to_string()),
+    }));
+    FakeStepScript::from_events(events)
+}
+
+fn warning_codes(events: &[PersistentEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            PersistentEvent::ProviderWarning { code, .. } => Some(code.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn safety_block_without_retry_warns_and_fails() {
+    let backend = Arc::new(FakeBackend::default());
+    backend.push_script(refusal_script("", "refusal", None));
+    let cfg = stored_config(SessionId("child".into()), HarnessFeatures::default(), agy_claude_router(Tier::Med));
+    let actor = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new())).unwrap();
+    let out = actor.submit_turn(TurnRequest::new("work")).await.unwrap();
+    assert_eq!(out.status, RunStatus::Failed);
+    assert_eq!(warning_codes(&out.events), vec!["SAFETY_BLOCK_STOPPED"]);
+}
+
+#[tokio::test]
+async fn safety_block_retries_without_running_blocked_tools_and_the_model_continues() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+    backend.push_scripts([refusal_script("partial ", "refusal", Some("read")), FakeStepScript::text("continued")]);
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools.clone());
+    let outcome = actor.submit_turn(TurnRequest::new("do it")).await.unwrap();
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+    assert!(outcome.assistant_text.contains("continued"), "{}", outcome.assistant_text);
+    assert!(tools.executed_calls().is_empty(), "blocked tool call must not run");
+    assert_eq!(backend.recorded_requests().len(), 2);
+    assert_eq!(warning_codes(&outcome.events), vec!["SAFETY_BLOCK_RETRY"]);
+    assert!(outcome
+        .events
+        .iter()
+        .any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. } if message.contains("第 1 次"))));
+    let second = &backend.recorded_requests()[1];
+    let blocks: Vec<&harness_types::Block> = second.messages.iter().flat_map(|m| m.blocks.iter()).collect();
+    assert!(blocks.iter().any(|b| matches!(b, harness_types::Block::HarnessNote { source, text } if source == "safety_block" && text.contains("report_safety_block"))), "retry notice must reach the model");
+    assert!(
+        !blocks.iter().any(|b| matches!(b, harness_types::Block::ToolUse { .. })),
+        "blocked tool call must not enter history"
+    );
+}
+
+#[tokio::test]
+async fn safety_block_then_report_safety_block_stops_retrying() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+    let reason = "The request asks for credential theft.";
+    backend.push_scripts([
+        refusal_script("", "content_filter", None),
+        FakeStepScript::tool_calls(vec![(CallId::new("sb"), "report_safety_block".into(), json!({"reason": reason}))]),
+        FakeStepScript::text("must not run"),
+    ]);
+    tools.push_results([ToolExecResult::ok_readonly("ok").with_harness_note("report_safety_block", reason)]);
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools.clone());
+    let outcome = actor.submit_turn(TurnRequest::new("do it")).await.unwrap();
+    assert_eq!(outcome.status, RunStatus::Failed);
+    let expected = format!("safety_block: {reason}");
+    assert!(outcome
+        .events
+        .iter()
+        .any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == &expected)));
+    assert_eq!(backend.recorded_requests().len(), 2);
+    assert_eq!(warning_codes(&outcome.events), vec!["SAFETY_BLOCK_RETRY"]);
+}
+
+#[tokio::test]
+async fn consecutive_safety_blocks_stop_after_the_retry_limit_and_reset_on_a_new_message() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+    let limit = harness_runtime::MAX_SAFETY_RETRIES as usize;
+    let mut scripts: Vec<FakeStepScript> = (0..=limit).map(|_| refusal_script("", "refusal", Some("read"))).collect();
+    scripts.push(refusal_script("", "refusal", None)); // first block of the next user message
+    scripts.push(FakeStepScript::text("fresh"));
+    backend.push_scripts(scripts);
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools.clone());
+    let outcome = actor.submit_turn(TurnRequest::new("do it")).await.unwrap();
+    assert_eq!(backend.recorded_requests().len(), limit + 1);
+    let codes = warning_codes(&outcome.events);
+    assert_eq!(codes.iter().filter(|c| *c == "SAFETY_BLOCK_RETRY").count(), limit);
+    assert_eq!(codes.last().map(String::as_str), Some("SAFETY_BLOCK_RETRY_EXHAUSTED"));
+    assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. } if message.contains(&format!("连续被拦截 {} 次，已停止自动重试", limit + 1)))));
+    assert!(tools.executed_calls().is_empty());
+    let next = actor.submit_turn(TurnRequest::new("again")).await.unwrap();
+    assert_eq!(next.assistant_text, "fresh");
+    assert_eq!(warning_codes(&next.events), vec!["SAFETY_BLOCK_RETRY"]);
+}
+
+fn bridge_safeguards_error() -> FakeStepScript {
+    FakeStepScript::error(ProviderError::Transport {
+        message: "API Error: Opus 5.5's safeguards flagged this message (https://www.anthropic.com/legal/aup).\n\nIt looked like a request for Claude's internal reasoning.".into(),
+        retryable: false,
+    })
+}
+
+#[tokio::test]
+async fn safety_block_after_tool_is_not_replayed() {
+    use harness_types::Block;
+    let backend = Arc::new(FakeBackend::default());
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![(CallId::new("first"), "read".into(), json!({"path":"x"}))]),
+        refusal_script("blocked partial", "refusal", Some("read")),
+        FakeStepScript::text("continued"),
+    ]);
+    let tools = Arc::new(FakeToolRunner::new());
+    tools.push_results([ToolExecResult::ok_readonly("first result")]);
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::default(), backend.clone(), tools.clone());
+    let out = actor.submit_turn(TurnRequest::new("work")).await.unwrap();
+    assert_eq!(out.status, RunStatus::Succeeded);
+    assert_eq!(out.assistant_text, "continued");
+    assert_eq!(tools.executed_calls().len(), 1);
+    assert_eq!(backend.safety_window_arms(), 0);
+    assert_eq!(warning_codes(&out.events), vec!["SAFETY_BLOCK_RETRY"]);
+    let requests = backend.recorded_requests();
+    assert_eq!(requests.len(), 3);
+    let blocks = requests[2].messages.iter().flat_map(|m| &m.blocks);
+    let calls: Vec<_> = blocks
+        .clone()
+        .filter_map(|b| match b {
+            Block::ToolUse { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, ["first"]);
+    assert!(blocks.clone().any(|b| matches!(b, Block::ToolResult { call_id, content, .. }
+        if call_id.as_str() == "first" && content == "first result")));
+}
+
+#[tokio::test]
+async fn bridge_safeguards_error_without_window_support_stops_with_reason() {
+    // Vanilla features have no in-turn window switch: retrying in the same native window cannot help, so stop.
+    let backend = Arc::new(FakeBackend::default());
+    backend.push_scripts([bridge_safeguards_error(), FakeStepScript::text("must not run")]);
+    let actor =
+        spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), Arc::new(FakeToolRunner::new()));
+    let outcome = actor.submit_turn(TurnRequest::new("do it")).await.unwrap();
+    assert_eq!(outcome.status, RunStatus::Failed);
+    assert_eq!(backend.recorded_requests().len(), 1);
+    assert_eq!(backend.safety_window_arms(), 0);
+    assert_eq!(warning_codes(&outcome.events), vec!["SAFETY_BLOCK_RETRY_EXHAUSTED"]);
+    assert!(outcome
+        .events
+        .iter()
+        .any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. } if message.contains("无法切换新窗口"))));
+}
+
+#[tokio::test]
+async fn api_refusal_retry_drops_the_blocked_step_from_the_next_request() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+    backend.push_scripts([
+        refusal_script("PARTIAL-BLOCKED-TEXT ", "refusal", Some("read")),
+        FakeStepScript::text("continued"),
+    ]);
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools.clone());
+    let outcome = actor.submit_turn(TurnRequest::new("do it")).await.unwrap();
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+    assert!(!outcome.assistant_text.contains("PARTIAL-BLOCKED-TEXT"), "{}", outcome.assistant_text);
+    assert_eq!(backend.safety_window_arms(), 0, "API channel has no native window to switch");
+    let second = &backend.recorded_requests()[1];
+    let texts: Vec<String> = second.messages.iter().flat_map(|m| m.blocks.iter()).map(|b| format!("{b:?}")).collect();
+    assert!(
+        !texts.iter().any(|t| t.contains("PARTIAL-BLOCKED-TEXT")),
+        "blocked reply leaked into the retry: {texts:?}"
+    );
+    assert!(
+        !second.messages.iter().any(|m| m.role == harness_types::Role::Assistant),
+        "blocked step must not be resent"
+    );
+    let notes: Vec<String> = second
+        .messages
+        .iter()
+        .flat_map(|m| m.blocks.iter())
+        .filter_map(|b| match b {
+            harness_types::Block::HarnessNote { source, text } if source == "safety_block" => Some(text.to_lowercase()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notes.len(), 1);
+    for word in ["thinking", "reasoning", "思考", "推理", "转写", "会话记录", "transcript"] {
+        assert!(!notes[0].contains(word), "notice must not contain {word}");
+    }
+}

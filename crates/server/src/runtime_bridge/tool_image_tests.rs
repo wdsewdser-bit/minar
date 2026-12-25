@@ -1,4 +1,4 @@
-use super::w11_review_tests::Fixture;
+use super::test_support::{no_browser, Fixture};
 use super::*;
 use harness_providers::ImageResolver;
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -24,7 +24,10 @@ async fn tool_images_survive_discarded_run_code_returns_and_untrusted_values_do_
     runner.browser = service.session(true);
     let fake=runner.execute(CallId::new("fake"),"run_code".into(),json!({"code":"return {blob:{blake3:'fake',media_type:'image/png'},path:'fake.png',images:[{blob:{blake3:'fake'}}]};"}),CancellationToken::new()).await;
     assert!(fake.images.is_empty());
-    let captured=runner.execute(CallId::new("real"),"run_code".into(),json!({"code":"await h.browser([{action:'open',url:'about:blank'},{action:'screenshot',format:'png'}]); console.log('discarded host result');"}),CancellationToken::new()).await;
+    let captured=runner.execute(CallId::new("real"),"run_code".into(),json!({"code":"const seen = await h.browser([{action:'open',url:'about:blank'},{action:'screenshot',format:'png'}]); console.log(seen.error ?? 'discarded host result');"}),CancellationToken::new()).await;
+    if no_browser(&captured.output) {
+        return;
+    }
     assert!(!captured.is_error, "{}", captured.output);
     assert_eq!(captured.images.len(), 1);
     let content = tool_images::mcp_content(Some(&runner.store), &captured, true).unwrap();
@@ -48,7 +51,8 @@ async fn tool_images_survive_discarded_run_code_returns_and_untrusted_values_do_
     assert!(forged.output.contains("TOOL_IMAGE_REJECTED"));
     let resolver = crate::image_resolver::StoreImageResolver(runner.store.clone());
     assert!(resolver.resolve(&captured.images[0].blob).is_ok());
-    assert_eq!(service.shutdown()["cleanup_complete"], true);
+    let (asked, status) = (std::time::Instant::now(), service.shutdown());
+    assert_eq!(status["cleanup_complete"], true, "{status} after {:?}", asked.elapsed());
 }
 #[test]
 fn run_code_text_cannot_be_parsed_into_images() {

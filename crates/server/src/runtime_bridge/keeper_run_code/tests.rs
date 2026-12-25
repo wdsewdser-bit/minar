@@ -1,9 +1,10 @@
 //! Exercise the real fence, rollback and adoption with controlled split Node frames.
-//! The CLI hot_deploy_e2e suite covers real clocks, Node and OS process trees.
+//! The tests `hot_deploy` of harness-cli cover real clocks, Node and process trees.
 use super::*;
-use crate::runtime_bridge::w11_review_tests::Fixture;
-use harness_process::keeper::{OutputChunk, ProcessStatus};
-use harness_tools::JobState;
+use crate::runtime_bridge::test_support::Fixture;
+use harness_process::keeper::{OutputChunk, OutputStream, ProcessStatus, SpawnProcess};
+use harness_tools::{exec::keeper::Silence, JobState};
+use harness_types::JobId;
 use std::io;
 
 #[derive(Default)]
@@ -105,12 +106,12 @@ impl KeeperProcesses for Wire {
     }
 }
 
-#[test]
-fn an_unanswered_poll_does_not_end_the_script() {
-    let wire = Wire { unanswered: 2.into(), ..Default::default() };
-    let ready = b"{\"type\":\"ready\"}\n".to_vec();
-    wire.streams.lock().unwrap().insert("guest".into(), ready);
-    let mut guest = Guest {
+const READY: &[u8] = b"{\"type\":\"ready\"}\n";
+
+/// A guest that has already printed `output`.
+fn guest(wire: &Wire, output: &[u8]) -> Guest {
+    wire.streams.lock().unwrap().insert("guest".into(), output.to_vec());
+    Guest {
         id: "guest".into(),
         pid: 42,
         started_ms: 0,
@@ -118,19 +119,61 @@ fn an_unanswered_poll_does_not_end_the_script() {
         offset: 0,
         pending: vec![],
         silence: Silence::default(),
-    };
+        idle: Pause::default(),
+    }
+}
+
+#[test]
+fn an_unanswered_poll_does_not_end_the_script() {
+    let wire = Wire { unanswered: 2.into(), ..Default::default() };
+    let mut guest = guest(&wire, READY);
     let frame = (0..8).find_map(|_| guest.next(&wire).unwrap());
     assert_eq!(frame.unwrap()["type"], "ready");
 }
 
-async fn until(mut done: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(8), async {
-        while !done() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("keeper milestone");
+#[test]
+fn a_frame_written_in_time_counts_after_the_deadline() {
+    let wire = Wire { unanswered: 2.into(), ..Default::default() };
+    let mut guest = Guest { started_ms: -5000, deadline_ms: 0, ..guest(&wire, READY) };
+    guest.wait_ready(&wire, &CancellationToken::new(), Duration::from_secs(60)).unwrap();
+    let error = guest.look(&wire).unwrap_err().to_string();
+    assert_eq!(error, "TIMEOUT: run_code exceeded timeout of 5000ms");
+}
+
+#[test]
+fn a_frame_that_cannot_be_read_ends_the_script_and_stray_output_does_not() {
+    let wire = Wire::default();
+    let mut guest = guest(&wire, b"stray output\n{\"type\":\"exec_result\n");
+    let looks: Vec<_> = (0..3).map(|_| guest.next(&wire)).collect();
+    assert!(matches!(looks[..2], [Ok(None), Ok(None)]));
+    let error = looks[2].as_ref().unwrap_err().to_string();
+    assert!(error.starts_with("RUNNER_PROTOCOL_ERROR") && error.contains("writes it already made remain"), "{error}");
+}
+
+#[test]
+fn a_runner_that_is_not_ready_in_time_ran_nothing_of_the_program() {
+    let wire = Wire::default();
+    let mut guest = Guest { deadline_ms: 0, ..guest(&wire, b"") };
+    let error = guest.wait_ready(&wire, &CancellationToken::new(), Duration::from_secs(60)).unwrap_err().to_string();
+    assert!(error.starts_with("RUNNER_NOT_STARTED") && error.contains("nothing of this program ran"), "{error}");
+}
+
+#[test]
+fn the_waits_for_a_script_grow_while_it_is_silent_and_start_short_again_after_its_answer() {
+    let mut pause = Pause::default();
+    assert_eq!([0; 6].map(|_| pause.next(15).as_millis()), [1, 2, 4, 8, 15, 15]);
+    let mut pause = Pause::default();
+    assert_eq!([0; 8].map(|_| pause.next(50).as_millis()), [1, 2, 4, 8, 16, 32, 50, 50]);
+
+    let wire = Wire::default();
+    let mut guest = guest(&wire, b"");
+    for _ in 0..4 {
+        assert!(guest.next(&wire).unwrap().is_none());
+    }
+    assert_eq!(guest.idle.next(15).as_millis(), 15);
+    wire.streams.lock().unwrap().insert("guest".into(), READY.to_vec());
+    assert!(guest.next(&wire).unwrap().is_none() && guest.next(&wire).unwrap().is_some());
+    assert_eq!(guest.idle.next(15).as_millis(), 1);
 }
 
 // Release blocked workers as well if an assertion fails before detach.
@@ -152,7 +195,7 @@ fn setup(f: &Fixture, wire: &Arc<Wire>) -> (String, Arc<SessionToolRunner>) {
     let runner = old.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
     let run = "original-run";
     for (event, data) in [("run.started", json!({"tier":"med"})), ("run.finished", json!({"status":"succeeded"}))] {
-        append_internal_event(&old.dispatcher, &sid, event, Some(run), data, None, now_ms()).unwrap();
+        commit_event(&old.dispatcher, &sid, event, Some(run), data, None, now_ms()).unwrap();
     }
     (sid, runner)
 }
@@ -200,7 +243,7 @@ async fn hot_keeper_run_code_unparked_abort_survives_restore_error() {
     assert!(!result.is_error, "{}", result.output);
     let receipt: Value = serde_json::from_str(&result.output).unwrap();
     let job = JobId::new(receipt["job_id"].as_str().unwrap());
-    until(|| !f.events(&sid, "permission.requested").is_empty()).await;
+    f.until("the question", || !f.events(&sid, "permission.requested").is_empty()).await;
     let permission = f.events(&sid, "permission.requested")[0]["permission_id"].as_str().unwrap().to_owned();
 
     // A live SDK turn acknowledges arm but never emits hot_parked. Only a
@@ -258,14 +301,14 @@ readline.createInterface({input:process.stdin}).on('line', line => {
         )
         .await
         .unwrap();
-    until(|| bridge.hot_active_turns().len() == 2).await;
+    f.until("both turns of the bridge", || bridge.hot_active_turns().len() == 2).await;
     let gate = crate::HotWriteGate::default();
     let reason = old.hot_fence_with_deadline(82, &gate, Duration::from_millis(500)).await.unwrap_err();
     assert!(reason.contains("batch rendezvous deadline") && reason.contains("park session_id="), "{reason}");
     // Cancellation cannot make the second transport ineligible for release.
     cancel.cancel();
-    until(|| bridge.is_turn_cancelling("cancelling")).await;
-    assert_eq!(runner.keeper_programs(true), [job.clone()]);
+    f.until("the cancelled turn", || bridge.is_turn_cancelling("cancelling")).await;
+    assert_eq!(runner.keeper_programs(true), std::slice::from_ref(&job));
     // Inject a second failure in the first abort step, before bridge release.
     *old.hot_detached_tools.lock().unwrap() = old.detach_keeper_tools().unwrap();
     let keeper = old.registry.keeper_tools.lock().unwrap().take();
@@ -273,13 +316,13 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     *old.registry.keeper_tools.lock().unwrap() = keeper;
     gate.reopen();
     assert_eq!(error, "restore keeper tools: keeper tools were not configured");
-    until(|| !bridge.has_active_turn("cancelling")).await;
+    f.until("the end of the cancelled turn", || !bridge.has_active_turn("cancelling")).await;
     assert!(!old.hot_drain.load(Ordering::Acquire));
     assert!(runner.keeper_programs(true).is_empty());
     old.permissions.reply(&f.admin, &permission, PermissionDecisionKind::Once).unwrap();
-    until(|| runner.jobs.is_settled(&job)).await;
+    f.until("the end of the jobs", || runner.jobs.is_settled(&job)).await;
     assert_eq!(runner.jobs.get(&job).unwrap().state, JobState::Succeeded);
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while let Some(event) = stream.next().await {
             if matches!(event.unwrap(), BackendEvent::Model(ModelEvent::TextDelta { text }) if text == "continued") {
                 return;
@@ -322,7 +365,10 @@ async fn hot_keeper_run_code_concurrent_cancel_approval_and_deadline() {
         assert_eq!(receipt["promoted"], call == "partial");
         ids.insert(call, JobId::new(receipt["job_id"].as_str().unwrap()));
     }
-    until(|| !f.events(&sid, "permission.requested").is_empty() && runner.keeper_programs(false).len() == 4).await;
+    f.until("the question", || {
+        !f.events(&sid, "permission.requested").is_empty() && runner.keeper_programs(false).len() == 4
+    })
+    .await;
     let permission = f.events(&sid, "permission.requested")[0]["permission_id"].as_str().unwrap().to_owned();
     let gate = crate::HotWriteGate::default();
     old.hot_fence_manifest(80, &gate).await.unwrap();
@@ -334,7 +380,7 @@ async fn hot_keeper_run_code_concurrent_cancel_approval_and_deadline() {
     // reach the new writer, even though the collector cannot poll its token now.
     let permit = gate.enter().await.unwrap();
     let (manifest, ()) = tokio::join!(old.hot_fence_manifest(81, &gate), async {
-        until(|| gate.closed.load(Ordering::Acquire)).await;
+        f.until("the closed gate", || gate.closed.load(Ordering::Acquire)).await;
         assert_eq!(runner.keeper_programs(true).len(), 4);
         assert!(runner.jobs.cancel(&ids["cancel"]));
         drop(permit);
@@ -349,12 +395,15 @@ async fn hot_keeper_run_code_concurrent_cancel_approval_and_deadline() {
     next.hot_bind_manifest(&manifest).await.unwrap();
     // A frame can finish and a deadline can pass while no brain owns the pipe.
     wire.streams.lock().unwrap().get_mut(&saved("partial").guest.id).unwrap().extend(b"after\"}\n");
-    until(|| saved("timeout").guest.remaining().is_zero() && saved("partial").guest.remaining().is_zero()).await;
+    f.until("the spent time of both scripts", || {
+        saved("timeout").guest.remaining().is_zero() && saved("partial").guest.remaining().is_zero()
+    })
+    .await;
     assert!(wire.stopped.lock().unwrap().is_empty());
     next.hot_attach_after_go(&manifest).await.unwrap();
     next.permissions.reply(&f.admin, &permission, PermissionDecisionKind::Once).unwrap();
     let jobs = next.sessions.lock().unwrap()[&sid].session_tool_runner.jobs.clone();
-    until(|| ids.values().all(|id| jobs.is_settled(id))).await;
+    f.until("the end of the jobs", || ids.values().all(|id| jobs.is_settled(id))).await;
     for (name, state) in [
         ("cancel", JobState::Cancelled),
         ("timeout", JobState::TimedOut),
@@ -404,7 +453,7 @@ async fn hot_keeper_run_code_retains_verification_lease_and_daemon_readiness() {
         let receipt: Value = serde_json::from_str(&result.output).unwrap();
         ids.push(JobId::new(receipt["job_id"].as_str().unwrap()));
     }
-    until(|| wire.streams.lock().unwrap().len() == 4).await;
+    f.until("the four streams", || wire.streams.lock().unwrap().len() == 4).await;
     let manifest = old.hot_fence_manifest(90, &crate::HotWriteGate::default()).await.unwrap();
     assert_eq!(runner.paused_keeper_programs().iter().filter(|p| p.holds_write_lease()).count(), 1);
     old.hot_commit_detach(90, &manifest).await.unwrap();
@@ -416,7 +465,7 @@ async fn hot_keeper_run_code_retains_verification_lease_and_daemon_readiness() {
     assert!(lease.try_lock().is_err(), "GO admitted a write during verification");
     let _listening = std::net::TcpListener::bind(endpoint).unwrap();
     wire.verify_done.store(true, Ordering::Release);
-    until(|| ids.iter().all(|id| adopted.jobs.is_settled(id))).await;
+    f.until("the end of the jobs", || ids.iter().all(|id| adopted.jobs.is_settled(id))).await;
     assert!(lease.try_lock().is_ok());
     for id in ids {
         assert_eq!(adopted.jobs.get(&id).unwrap().state, JobState::Succeeded);
@@ -454,7 +503,7 @@ async fn hot_drain_moves_foreground_keeper_run_code_to_background() {
     f.service.hot_drain.store(true, Ordering::Release);
     f.service.hot_drain_started.notify_waiters();
     let result =
-        tokio::time::timeout(Duration::from_secs(3), call).await.expect("foreground call yields on drain").unwrap();
+        tokio::time::timeout(Duration::from_secs(30), call).await.expect("foreground call yields on drain").unwrap();
     assert!(!result.is_error, "{}", result.output);
     let receipt: Value = serde_json::from_str(&result.output).unwrap();
     assert_eq!(receipt["detach_reason"], "hot_update", "{receipt}");

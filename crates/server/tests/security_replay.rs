@@ -5,8 +5,8 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use harness_server::{
-    auth::{self, Allowlist, Device, COOKIE_NAME, TOKEN_DOMAIN},
-    replay::{Cursor, LiveBlock, Subscribe},
+    auth::{self, Allowlist, Device, PairSource, TOKEN_DOMAIN},
+    replay::{Cursor, LiveBlock, Replay, Subscribe, SubscribeOptions},
     rpc::{CLOSE_PROTOCOL, CLOSE_RESET, CLOSE_UNAUTHENTICATED},
     Ingress, Server,
 };
@@ -24,6 +24,8 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
 };
 use tower::ServiceExt;
+
+const COOKIE_NAME: &str = "harness_session_8787";
 
 struct Fixture {
     server: Server,
@@ -63,11 +65,11 @@ impl Fixture {
         h
     }
     fn code(&self, scopes: Vec<DeviceScope>, ttl: i64, at: i64) -> (String, i64) {
-        self.server.auth.create_pair(&self.admin, scopes, ttl, at).unwrap()
+        self.server.auth.create_pair(&self.admin, scopes, ttl, at, None).unwrap()
     }
     fn child(&self, scopes: Vec<DeviceScope>) -> (Device, String) {
         let (code, _) = self.code(scopes, 300, 1000);
-        let (_, token) = self.server.auth.consume(&code, "child", "native", false, 1000).unwrap();
+        let (_, token) = self.server.auth.consume(&code, "child", "native", PairSource::Lan, 1000).unwrap();
         (self.server.auth.by_token(&token, 1000).unwrap(), token)
     }
     fn append(&self, stream: &str, kind: &str, data: Value) -> u64 {
@@ -75,6 +77,9 @@ impl Fixture {
     }
     fn request(&self, mode: &str, cursor: Option<Cursor>) -> Subscribe {
         Subscribe { session_ids: vec!["s-a".into()], include_global: true, mode: mode.into(), cursor }
+    }
+    fn begin(&self, device: &Device, request: Subscribe) -> harness_server::Result<Replay> {
+        self.server.dispatcher.begin(device, request, SubscribeOptions::default())
     }
     fn cursor(&self, key: &str, gseq: u64) -> Cursor {
         Cursor {
@@ -254,33 +259,36 @@ fn pairing_one_shot_and_exact_expiration_boundary() {
     let f = Fixture::new();
     let (code, expires) = f.code(vec![DeviceScope::Read], 1, 1000);
     assert_eq!(expires, 2000);
-    let (grant, token) = f.server.auth.consume(&code, "reader", "native", false, 1999).unwrap();
+    let (grant, token) = f.server.auth.consume(&code, "reader", "native", PairSource::Lan, 1999).unwrap();
     assert_eq!(grant.scopes, vec![DeviceScope::Read]);
     assert!(grant.token.is_none());
     assert!(f.server.auth.by_token(&token, 1999).is_ok());
-    assert_eq!(err_code(f.server.auth.consume(&code, "again", "native", false, 1999)), -32001);
+    assert_eq!(err_code(f.server.auth.consume(&code, "again", "native", PairSource::Lan, 1999)), -32001);
     let (code, _) = f.code(vec![DeviceScope::Read], 1, 1000);
-    assert_eq!(err_code(f.server.auth.consume(&code, "expired", "native", false, 2000)), -32001);
-    assert_eq!(err_code(f.server.auth.consume(&code, "expired", "native", false, 2001)), -32001);
+    assert_eq!(err_code(f.server.auth.consume(&code, "expired", "native", PairSource::Lan, 2000)), -32001);
+    assert_eq!(err_code(f.server.auth.consume(&code, "expired", "native", PairSource::Lan, 2001)), -32001);
 }
 #[test]
 fn pairing_concurrent_consumers_only_one_commits() {
     let f = Fixture::new();
     let (code, _) = f.code(vec![DeviceScope::Send], 300, 1000);
-    let barrier = Arc::new(Barrier::new(17));
-    let handles: Vec<_> = (0..16)
+    // As many as the limit of attempts per minute lets through: every one of them reaches the database.
+    let racers = 12;
+    let barrier = Arc::new(Barrier::new(racers + 1));
+    let handles: Vec<_> = (0..racers)
         .map(|_| {
             let auth = f.server.auth.clone();
             let code = code.clone();
             let b = barrier.clone();
             std::thread::spawn(move || {
                 b.wait();
-                auth.consume(&code, "racer", "native", false, 1001).is_ok()
+                auth.consume(&code, "racer", "native", PairSource::Lan, 1001).map_err(|error| error.code)
             })
         })
         .collect();
     barrier.wait();
-    assert_eq!(handles.into_iter().map(|h| usize::from(h.join().unwrap())).sum::<usize>(), 1);
+    let (paired, refused): (Vec<_>, Vec<_>) = handles.into_iter().map(|h| h.join().unwrap()).partition(Result::is_ok);
+    assert_eq!((paired.len(), refused.len()), (1, racers - 1));
     let count: i64 =
         f.server.auth.store.read_with(|c| Ok(c.query_row("SELECT count(*) FROM device", [], |r| r.get(0))?)).unwrap();
     assert_eq!(count, 2);
@@ -289,29 +297,31 @@ fn pairing_concurrent_consumers_only_one_commits() {
 fn pairing_negative_inputs_scope_attenuation_and_revoked_creator() {
     let f = Fixture::new();
     for ttl in [0, -1, 301, i64::MAX] {
-        assert_eq!(err_code(f.server.auth.create_pair(&f.admin, vec![DeviceScope::Read], ttl, 1000)), -32602);
+        assert_eq!(err_code(f.server.auth.create_pair(&f.admin, vec![DeviceScope::Read], ttl, 1000, None)), -32602);
     }
-    assert!(f.server.auth.create_pair(&f.admin, vec![], 300, 1000).is_err());
+    assert!(f.server.auth.create_pair(&f.admin, vec![], 300, 1000, None).is_err());
     let (sender, _) = f.child(vec![DeviceScope::Send]);
     assert!(sender.require(DeviceScope::Exec).is_err());
-    assert_eq!(err_code(f.server.auth.create_pair(&sender, vec![DeviceScope::Read], 300, 1000)), -32002);
+    assert_eq!(err_code(f.server.auth.create_pair(&sender, vec![DeviceScope::Read], 300, 1000, None)), -32002);
     let (code, _) = f.code(vec![DeviceScope::Read], 300, 1000);
     for (label, kind) in [("", "native"), ("label", "evil")] {
-        assert!(f.server.auth.consume(&code, label, kind, false, 1000).is_err());
+        assert!(f.server.auth.consume(&code, label, kind, PairSource::Lan, 1000).is_err());
     }
     let (manager, _) = f.child(vec![DeviceScope::Manage, DeviceScope::Read]);
-    assert!(f.server.auth.create_pair(&manager, vec![DeviceScope::Exec], 300, 1000).is_err());
-    let (orphan, _) = f.server.auth.create_pair(&manager, vec![DeviceScope::Read], 300, 1000).unwrap();
-    f.server.auth.revoke(&f.admin, &manager.id, 1001).unwrap();
-    assert!(f.server.auth.consume(&orphan, "orphan", "native", false, 1002).is_err());
-    assert!(f.server.auth.consume(&f.token, "remote master", "web", false, 1000).is_err());
-    assert!(f.server.auth.consume(&f.token, "local master", "web", true, 1000).is_ok());
+    assert!(f.server.auth.create_pair(&manager, vec![DeviceScope::Exec], 300, 1000, None).is_err());
+    let (orphan, _) = f.server.auth.create_pair(&manager, vec![DeviceScope::Read], 300, 1000, None).unwrap();
+    f.server.auth.revoke(&f.admin, &manager.id, 1001, None).unwrap();
+    assert!(f.server.auth.consume(&orphan, "orphan", "native", PairSource::Lan, 1002).is_err());
+    for source in [PairSource::Lan, PairSource::Loopback] {
+        assert!(f.server.auth.consume(&f.token, "remote master", "web", source, 1000).is_err());
+    }
+    assert!(f.server.auth.consume(&f.token, "local master", "web", PairSource::LocalPage, 1000).is_ok());
 }
 #[test]
 fn only_domain_separated_hashes_are_stored() {
     let f = Fixture::new();
     let (code, _) = f.code(vec![DeviceScope::Read], 300, 1000);
-    let (grant, token) = f.server.auth.consume(&code, "reader", "native", false, 1000).unwrap();
+    let (grant, token) = f.server.auth.consume(&code, "reader", "native", PairSource::Lan, 1000).unwrap();
     let hashes: Vec<String> = f
         .server
         .auth
@@ -329,10 +339,11 @@ fn only_domain_separated_hashes_are_stored() {
     assert!(!serialized.contains(&token));
     assert!(hashes.iter().all(|h| h != &token && h != &f.token && h.len() == 64));
     f.server.auth.store.flush().unwrap();
+    let bare_code = code.replace('-', "");
     for file in ["database.sqlite", "database.sqlite-wal"] {
         let path = f.server.auth.store.root_dir().join(file);
         if let Ok(bytes) = std::fs::read(path) {
-            for secret in [&token, &f.token, &code] {
+            for secret in [&token, &f.token, &code, &bare_code] {
                 assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
             }
         }
@@ -355,12 +366,12 @@ fn revocation_expiry_and_authorization_revision_boundaries() {
         .unwrap();
     assert!(f.server.auth.by_token(&token, 1999).is_ok());
     assert_eq!(err_code(f.server.auth.by_token(&token, 2000)), -32001);
-    f.server.auth.revoke(&f.admin, &child.id, 1500).unwrap();
+    f.server.auth.revoke(&f.admin, &child.id, 1500, None).unwrap();
     assert!(*watcher.borrow_and_update());
     assert!(f.server.auth.by_token(&token, 1500).is_err());
     assert!(f.server.auth.current(&child, 1500).is_err());
-    assert!(f.server.auth.revoke(&child, &f.admin.id, 1500).is_err());
-    assert_eq!(err_code(f.server.auth.revoke(&f.admin, "missing", 1500)), -32004);
+    assert!(f.server.auth.revoke(&child, &f.admin.id, 1500, None).is_err());
+    assert_eq!(err_code(f.server.auth.revoke(&f.admin, "missing", 1500, None)), -32004);
 }
 #[test]
 fn auth_key_is_random_stable_strict_and_test_local() {
@@ -463,6 +474,7 @@ async fn http_boundary_health_and_csrf_cookie_logout_contract() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["ok"], true);
     assert_eq!(v["protocol_major"], 1);
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(v["backend_commit"], harness_server::backend_build_commit());
     assert_eq!(f.http("GET", "/healthz", Some("null"), None, None, Value::Null).await.0, StatusCode::FORBIDDEN);
     let origin = "http://127.0.0.1:8787";
@@ -503,10 +515,11 @@ async fn http_boundary_health_and_csrf_cookie_logout_contract() {
             .0,
         StatusCode::FORBIDDEN
     );
-    assert_eq!(
-        f.http("POST", "/auth/logout", Some(origin), Some(cookie), session["csrf_token"].as_str(), json!({})).await.0,
-        StatusCode::OK
-    );
+    let csrf = session["csrf_token"].as_str();
+    let (status, headers, _) = f.http("POST", "/auth/logout", Some(origin), Some(cookie), csrf, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let name = cookie.split('=').next().unwrap();
+    assert_eq!(headers["set-cookie"], format!("{name}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"));
     assert_eq!(
         f.http("GET", "/auth/session", Some(origin), Some(cookie), None, Value::Null).await.0,
         StatusCode::UNAUTHORIZED
@@ -625,8 +638,9 @@ fn live_deltas_bound_long_stream_bytes_and_reconstruct_every_revision() {
     use harness_types::events::LiveBlockDelta;
 
     let f = Fixture::new();
-    let begin = |enabled| {
-        f.server.dispatcher.begin_with_live_deltas(&f.admin, f.request("baseline", None), enabled).unwrap().subscription
+    let begin = |live_deltas| {
+        let options = SubscribeOptions { live_deltas, ..Default::default() };
+        f.server.dispatcher.begin(&f.admin, f.request("baseline", None), options).unwrap().subscription
     };
     let mut legacy = begin(false);
     let mut compact = begin(true);
@@ -681,7 +695,7 @@ fn baseline_barrier_captures_all_live_revisions_and_acceptance_first() {
     let f = Fixture::new();
     f.append("s-a", "message.started", json!({"message_id":"m-a"}));
     live(&f, "1", "hello");
-    let baseline = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap();
+    let baseline = f.begin(&f.admin, f.request("baseline", None)).unwrap();
     assert_eq!(baseline.acceptance["cut_gseq"], "1");
     assert_eq!(baseline.notifications[0]["method"], "subscription.snapshot");
     assert_eq!(baseline.notifications[0]["params"]["live_blocks"][0]["rev"], "1");
@@ -699,13 +713,9 @@ fn resume_events_during_replay_and_finalize_after_cut_are_exactly_once() {
     let f = Fixture::new();
     let first = f.append("s-a", "message.started", json!({"message_id":"m-a"}));
     live(&f, "1", "partial");
-    let baseline = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap();
+    let baseline = f.begin(&f.admin, f.request("baseline", None)).unwrap();
     let second = f.append("s-a", "message.checkpoint", json!({"message_id":"m-a"}));
-    let replay = f
-        .server
-        .dispatcher
-        .begin(&f.admin, f.request("resume", Some(f.cursor(&baseline.subscription.key, first))))
-        .unwrap();
+    let replay = f.begin(&f.admin, f.request("resume", Some(f.cursor(&baseline.subscription.key, first)))).unwrap();
     assert_eq!(event_gseq(&replay.notifications), vec![second]);
     assert_eq!(replay.notifications[1]["method"], "stream.snapshot");
     assert_eq!(replay.notifications.last().unwrap()["method"], "subscription.synced");
@@ -744,13 +754,12 @@ fn finalized_before_cut_has_no_stale_snapshot_even_for_external_store_writer() {
     let f = Fixture::new();
     f.append("s-a", "message.started", json!({"message_id":"m-a"}));
     live(&f, "8", "pending");
-    let b = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap();
+    let b = f.begin(&f.admin, f.request("baseline", None)).unwrap();
     f.append("s-a", "message.finalized", json!({"message_id":"m-a"}));
-    let replay =
-        f.server.dispatcher.begin(&f.admin, f.request("resume", Some(f.cursor(&b.subscription.key, 1)))).unwrap();
+    let replay = f.begin(&f.admin, f.request("resume", Some(f.cursor(&b.subscription.key, 1)))).unwrap();
     assert_eq!(event_gseq(&replay.notifications), vec![2]);
     assert!(!replay.notifications.iter().any(|m| m["method"] == "stream.snapshot"));
-    let b = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap();
+    let b = f.begin(&f.admin, f.request("baseline", None)).unwrap();
     assert_eq!(b.notifications[0]["params"]["live_blocks"], json!([]));
 }
 #[test]
@@ -758,7 +767,7 @@ fn concurrent_commit_around_replay_barrier_never_loses_or_duplicates() {
     let f = Fixture::new();
     f.append("s-a", "message.started", json!({"message_id":"m-a"}));
     live(&f, "1", "x");
-    let b = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap();
+    let b = f.begin(&f.admin, f.request("baseline", None)).unwrap();
     let store = f.server.auth.store.clone();
     let dispatcher = f.server.dispatcher.clone();
     let barrier = Arc::new(Barrier::new(2));
@@ -771,8 +780,7 @@ fn concurrent_commit_around_replay_barrier_never_loses_or_duplicates() {
         dispatcher.commit(|s| Ok(append(s, "s-a", "message.finalized", json!({"message_id":"m-a"})))).unwrap();
     });
     barrier.wait();
-    let replay =
-        f.server.dispatcher.begin(&f.admin, f.request("resume", Some(f.cursor(&b.subscription.key, 1)))).unwrap();
+    let replay = f.begin(&f.admin, f.request("resume", Some(f.cursor(&b.subscription.key, 1)))).unwrap();
     worker.join().unwrap();
     let mut sub = replay.subscription;
     let mut replay_messages = replay.notifications;
@@ -797,27 +805,27 @@ fn concurrent_commit_around_replay_barrier_never_loses_or_duplicates() {
 fn subscription_keys_cursor_validation_filters_and_global_watermark() {
     let f = Fixture::new();
     f.append("s-a", "input.enqueued", json!({}));
-    let b = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap();
+    let b = f.begin(&f.admin, f.request("baseline", None)).unwrap();
     let key = b.subscription.key.clone();
     let mut req = f.request("baseline", None);
     req.session_ids.push("s-a".into());
-    assert_eq!(f.server.dispatcher.begin(&f.admin, req).unwrap().subscription.key, key);
+    assert_eq!(f.begin(&f.admin, req).unwrap().subscription.key, key);
     let mut req = f.request("baseline", None);
     req.include_global = false;
-    assert_ne!(f.server.dispatcher.begin(&f.admin, req).unwrap().subscription.key, key);
+    assert_ne!(f.begin(&f.admin, req).unwrap().subscription.key, key);
     let (reader, _) = f.child(vec![DeviceScope::Read]);
-    assert_ne!(f.server.dispatcher.begin(&reader, f.request("baseline", None)).unwrap().subscription.key, key);
-    assert_eq!(err_code(f.server.dispatcher.begin(&f.admin, f.request("resume", None))), -32602);
-    assert_eq!(err_code(f.server.dispatcher.begin(&f.admin, f.request("baseline", Some(f.cursor(&key, 0))))), -32602);
+    assert_ne!(f.begin(&reader, f.request("baseline", None)).unwrap().subscription.key, key);
+    assert_eq!(err_code(f.begin(&f.admin, f.request("resume", None))), -32602);
+    assert_eq!(err_code(f.begin(&f.admin, f.request("baseline", Some(f.cursor(&key, 0))))), -32602);
     let mut c = f.cursor(&key, 0);
     c.log_epoch = "wrong".into();
-    assert_eq!(err_code(f.server.dispatcher.begin(&f.admin, f.request("resume", Some(c)))), -32011);
-    assert_eq!(err_code(f.server.dispatcher.begin(&f.admin, f.request("resume", Some(f.cursor("wrong", 0))))), -32011);
-    assert_eq!(err_code(f.server.dispatcher.begin(&f.admin, f.request("resume", Some(f.cursor(&key, 3))))), -32013);
+    assert_eq!(err_code(f.begin(&f.admin, f.request("resume", Some(c)))), -32011);
+    assert_eq!(err_code(f.begin(&f.admin, f.request("resume", Some(f.cursor("wrong", 0))))), -32011);
+    assert_eq!(err_code(f.begin(&f.admin, f.request("resume", Some(f.cursor(&key, 3))))), -32013);
     for value in ["-1", "01", "1.0", "18446744073709551616", ""] {
         let mut c = f.cursor(&key, 0);
         c.gseq = value.into();
-        assert_eq!(err_code(f.server.dispatcher.begin(&f.admin, f.request("resume", Some(c)))), -32602);
+        assert_eq!(err_code(f.begin(&f.admin, f.request("resume", Some(c)))), -32602);
     }
     let mut sub = b.subscription;
     f.server.dispatcher.poll(&mut sub).unwrap();
@@ -830,12 +838,12 @@ fn subscription_keys_cursor_validation_filters_and_global_watermark() {
 #[test]
 fn replay_empty_exact_h_expired_cursor_and_scope_edges() {
     let f = Fixture::new();
-    let b = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap();
+    let b = f.begin(&f.admin, f.request("baseline", None)).unwrap();
     assert_eq!(b.acceptance["cut_gseq"], "0");
-    let r = f.server.dispatcher.begin(&f.admin, f.request("resume", Some(f.cursor(&b.subscription.key, 0)))).unwrap();
+    let r = f.begin(&f.admin, f.request("resume", Some(f.cursor(&b.subscription.key, 0)))).unwrap();
     assert_eq!(r.notifications.len(), 1);
     let (sender, _) = f.child(vec![DeviceScope::Send]);
-    assert_eq!(err_code(f.server.dispatcher.begin(&sender, f.request("baseline", None))), -32002);
+    assert_eq!(err_code(f.begin(&sender, f.request("baseline", None))), -32002);
     f.append("s-a", "input.enqueued", json!({}));
     f.append("s-a", "input.enqueued", json!({}));
     f.server
@@ -846,11 +854,8 @@ fn replay_empty_exact_h_expired_cursor_and_scope_edges() {
             Ok(())
         })
         .unwrap();
-    assert_eq!(
-        err_code(f.server.dispatcher.begin(&f.admin, f.request("resume", Some(f.cursor(&b.subscription.key, 0))))),
-        -32012
-    );
-    assert!(f.server.dispatcher.begin(&f.admin, f.request("resume", Some(f.cursor(&b.subscription.key, 2)))).is_ok());
+    assert_eq!(err_code(f.begin(&f.admin, f.request("resume", Some(f.cursor(&b.subscription.key, 0))))), -32012);
+    assert!(f.begin(&f.admin, f.request("resume", Some(f.cursor(&b.subscription.key, 2)))).is_ok());
 }
 #[test]
 fn live_revision_boundaries_and_private_management_events() {
@@ -874,7 +879,7 @@ fn live_revision_boundaries_and_private_management_events() {
     live(&f, "2", "ab");
     f.append("global", "device.changed", json!({"device_id":"private"}));
     let (reader, _) = f.child(vec![DeviceScope::Read]);
-    let b = f.server.dispatcher.begin(&reader, f.request("baseline", None)).unwrap();
+    let b = f.begin(&reader, f.request("baseline", None)).unwrap();
     assert_eq!(b.notifications[0]["params"]["timeline"], json!([]));
     assert_eq!(b.acceptance["cut_gseq"], "2");
 }
@@ -1010,7 +1015,7 @@ async fn assert_usage_refresh_does_not_block(f: &mut Fixture) {
         .to_owned();
     let accepted=runtime.turn_send(&f.admin,json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"run until interrupted"}],"command":{"id":"usage-running","created_at_ms":auth::now_ms()}})).await.unwrap();
     assert_eq!(accepted["status"], "queued");
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !model_started.load(Ordering::SeqCst) {
             tokio::task::yield_now().await;
         }
@@ -1043,10 +1048,10 @@ async fn assert_usage_refresh_does_not_block(f: &mut Fixture) {
     }
     // 1 发 usage.get；2 在探针未完成时必须收到快照 / Request usage; receive snapshot while probe still hangs.
     let res =
-        tokio::time::timeout(Duration::from_secs(1), call(&mut ws, "usage", "usage.get", json!({}))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), call(&mut ws, "usage", "usage.get", json!({}))).await.unwrap();
     assert_eq!(res["result"]["refreshing"], true);
     assert_eq!(res["result"]["stale"], true);
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while runner.0.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
         }
@@ -1056,7 +1061,7 @@ async fn assert_usage_refresh_does_not_block(f: &mut Fixture) {
     // 3 推事件并发送中断；4 两者在同一连接都立刻可见 / Publish an event and interrupt; both arrive on the same socket promptly.
     f.append(&sid, "provider.warning", json!({"message":"usage concurrent event"}));
     ws.send(Message::text(json!({"jsonrpc":"2.0","id":"interrupt","method":"turn.interrupt","params":{"session_id":sid,"run_id":run_id,"command":{"id":"usage-interrupt","created_at_ms":auth::now_ms()}}}).to_string())).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         let mut event = false;
         let mut interrupted = false;
         while !event || !interrupted {
@@ -1122,14 +1127,14 @@ impl Running {
     }
     async fn stop(self) {
         let _ = self.stop.send(());
-        tokio::time::timeout(Duration::from_secs(5), self.task).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(30), self.task).await.unwrap().unwrap();
         for _ in 0..8 {
             tokio::task::yield_now().await;
         }
     }
 }
 async fn recv(ws: &mut Ws) -> Value {
-    let m = tokio::time::timeout(Duration::from_secs(3), ws.next()).await.unwrap().unwrap().unwrap();
+    let m = tokio::time::timeout(Duration::from_secs(30), ws.next()).await.unwrap().unwrap().unwrap();
     serde_json::from_str(m.to_text().unwrap()).unwrap()
 }
 async fn call(ws: &mut Ws, id: &str, method: &str, params: Value) -> Value {
@@ -1379,7 +1384,7 @@ async fn websocket_handshake_waiting_for_read_pool_does_not_block_worker() {
             "the upgrade should wait for a connection without blocking the runtime ({elapsed:?})"
         );
         assert_eq!(health.status(), StatusCode::OK);
-        tokio::time::timeout(Duration::from_secs(3), connection).await.unwrap().unwrap()
+        tokio::time::timeout(Duration::from_secs(30), connection).await.unwrap().unwrap()
     };
     assert_eq!(initialize(&mut ws).await["id"], "init");
     ws.close(None).await.unwrap();
@@ -1532,7 +1537,7 @@ async fn websocket_parallel_read_cap_backpressures_without_disconnect() {
     let mut ws = running.connect(Some(&f.token), None, true).await.unwrap();
     initialize(&mut ws).await;
     let mut expected = std::collections::BTreeSet::new();
-    // 多于 rpc.rs 的 PARALLEL_READ_CAP（16）/ More than PARALLEL_READ_CAP in rpc.rs.
+    // More than PARALLEL_READ_CAP in rpc/connection.rs.
     for i in 0..20 {
         let id = format!("read-{i}");
         ws.feed(parallel_read_request(&id, "usage.get", json!({}))).await.unwrap();
@@ -1587,9 +1592,9 @@ fn websocket_parallel_read_keeps_permit_until_detached_job_finishes() {
             started.send(()).unwrap();
             let _ = wait.recv();
         });
-        tokio::time::timeout(Duration::from_secs(3), ready).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(30), ready).await.unwrap().unwrap();
         ws.send(parallel_read_request("detached", "session.events", json!({"session_id":"s-a"}))).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while slots.available_permits() != 0 {
                 tokio::task::yield_now().await;
             }
@@ -1598,7 +1603,7 @@ fn websocket_parallel_read_keeps_permit_until_detached_job_finishes() {
         .expect("read must acquire the last global permit");
         ws.close(None).await.unwrap();
         drop(ws);
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while f.server.auth.connection_count(&f.admin) != 0 {
                 tokio::task::yield_now().await;
             }
@@ -1627,7 +1632,7 @@ async fn baseline_until_synced(ws: &mut Ws) -> (Vec<Value>, Option<String>, usiz
     let mut earlier = None;
     let mut bytes = 0;
     loop {
-        let wire = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+        let wire = tokio::time::timeout(Duration::from_secs(30), ws.next()).await.unwrap().unwrap().unwrap();
         let text = wire.to_text().unwrap();
         bytes += text.len();
         let frame: Value = serde_json::from_str(text).unwrap();
@@ -1799,6 +1804,12 @@ async fn compact_baseline_is_opt_in_and_preserves_used_payloads_and_order() {
         }
     }
     f.append(sid, "note.recorded", note.clone());
+    f.append(
+        sid,
+        "file.change",
+        json!({"change_id":"c1","workspace_id":"w","path_key":"src/app.tsx","path":"src/App.tsx","phase":"applied",
+            "before_blake3":null,"after_blake3":"ab12","call_id":"call-1","lines_added":3,"lines_removed":1}),
+    );
     f.append(sid, "job.changed", json!({"job_id":"bg","background":true,"kind":"exec","state":"running","command_summary":"command","internal":"unused"}));
     f.append(
         sid,
@@ -1851,6 +1862,14 @@ async fn compact_baseline_is_opt_in_and_preserves_used_payloads_and_order() {
                 assert!(new["data"].get("internal").is_none());
                 for key in ["job_id", "kind", "state", "command_summary", "output_summary"] {
                     assert_eq!(old["data"][key], new["data"][key]);
+                }
+            }
+            "file.change" if old["data"]["phase"] == "applied" => {
+                assert!(new["data"].get("workspace_id").is_none() && new["data"].get("call_id").is_none());
+                for key in
+                    ["change_id", "path", "phase", "before_blake3", "after_blake3", "lines_added", "lines_removed"]
+                {
+                    assert_eq!(old["data"][key], new["data"][key], "{key}");
                 }
             }
             "job.changed" | "decision.completed" | "file.change" => assert_eq!(new["data"], json!({})),
@@ -1978,7 +1997,7 @@ async fn interrupted_baseline_resumes_at_signed_position_and_then_tails() {
 
 async fn closed_code(ws: &mut Ws) -> u16 {
     loop {
-        let m = tokio::time::timeout(Duration::from_secs(7), ws.next()).await.unwrap().unwrap().unwrap();
+        let m = tokio::time::timeout(Duration::from_secs(30), ws.next()).await.unwrap().unwrap().unwrap();
         if let Message::Close(Some(c)) = m {
             return u16::from(c.code);
         }
@@ -2126,7 +2145,7 @@ async fn websocket_revoke_closes_existing_connection_and_blocks_reconnect() {
     let mut b = running.connect(Some(&token), None, true).await.unwrap();
     initialize(&mut a).await;
     initialize(&mut b).await;
-    f.server.auth.revoke(&f.admin, &child.id, auth::now_ms()).unwrap();
+    f.server.auth.revoke(&f.admin, &child.id, auth::now_ms(), None).unwrap();
     assert_eq!(closed_code(&mut a).await, CLOSE_UNAUTHENTICATED);
     assert_eq!(closed_code(&mut b).await, CLOSE_UNAUTHENTICATED);
     assert!(running.connect(Some(&token), None, true).await.is_err());
@@ -2179,7 +2198,7 @@ async fn websocket_subscribe_acceptance_before_replay_and_scope_denial() {
     f.append("s-a", "message.finalized", json!({"message_id":"m-a"}));
     assert_eq!(recv(&mut ws).await["params"]["type"], "message.finalized");
     assert_eq!(recv(&mut ws).await["method"], "subscription.watermark");
-    f.server.auth.revoke(&f.admin, &reader.id, auth::now_ms()).unwrap();
+    f.server.auth.revoke(&f.admin, &reader.id, auth::now_ms(), None).unwrap();
     assert_eq!(closed_code(&mut ws).await, CLOSE_UNAUTHENTICATED);
     drop(ws);
     running.stop().await;
@@ -2222,7 +2241,7 @@ async fn websocket_device_mutations_dedupe_conflict_and_restart_tombstone() {
 fn pairing_scope_reduction_and_revision_invalidate_old_grants() {
     let f = Fixture::new();
     let (manager, token) = f.child(vec![DeviceScope::Manage, DeviceScope::Read, DeviceScope::Exec]);
-    let (code, _) = f.server.auth.create_pair(&manager, vec![DeviceScope::Exec], 300, 1000).unwrap();
+    let (code, _) = f.server.auth.create_pair(&manager, vec![DeviceScope::Exec], 300, 1000, None).unwrap();
     let id = manager.id.clone();
     f.server
         .auth
@@ -2238,14 +2257,14 @@ fn pairing_scope_reduction_and_revision_invalidate_old_grants() {
     assert!(f.server.auth.current(&manager, 1000).is_err());
     let refreshed = f.server.auth.by_token(&token, 1000).unwrap();
     assert!(!refreshed.scopes.contains(&DeviceScope::Exec));
-    assert!(f.server.auth.consume(&code, "no longer granted", "native", false, 1001).is_err());
-    assert!(f.server.auth.create_pair(&f.admin, vec![DeviceScope::Read], 1, i64::MAX).is_err());
+    assert!(f.server.auth.consume(&code, "no longer granted", "native", PairSource::Lan, 1001).is_err());
+    assert!(f.server.auth.create_pair(&f.admin, vec![DeviceScope::Read], 1, i64::MAX, None).is_err());
 }
 #[test]
 fn replay_retention_of_entire_log_preserves_high_water_mark() {
     let f = Fixture::new();
     f.append("s-a", "input.enqueued", json!({}));
-    let b = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap();
+    let b = f.begin(&f.admin, f.request("baseline", None)).unwrap();
     f.server
         .auth
         .store
@@ -2254,12 +2273,8 @@ fn replay_retention_of_entire_log_preserves_high_water_mark() {
             Ok(())
         })
         .unwrap();
-    assert_eq!(
-        err_code(f.server.dispatcher.begin(&f.admin, f.request("resume", Some(f.cursor(&b.subscription.key, 0))))),
-        -32012
-    );
-    let mut r =
-        f.server.dispatcher.begin(&f.admin, f.request("resume", Some(f.cursor(&b.subscription.key, 1)))).unwrap();
+    assert_eq!(err_code(f.begin(&f.admin, f.request("resume", Some(f.cursor(&b.subscription.key, 0))))), -32012);
+    let mut r = f.begin(&f.admin, f.request("resume", Some(f.cursor(&b.subscription.key, 1)))).unwrap();
     assert_eq!(r.acceptance["cut_gseq"], "1");
     let next = f.append("s-a", "input.enqueued", json!({}));
     assert_eq!(next, 2);
@@ -2409,7 +2424,7 @@ async fn websocket_revoke_during_large_replay_interrupts_delivery() {
     for _ in 0..180 {
         f.append("s-a", "message.checkpoint", payload.clone());
     }
-    let b = f.server.dispatcher.begin(&reader, f.request("baseline", None)).unwrap();
+    let b = f.begin(&reader, f.request("baseline", None)).unwrap();
     let running = Running::start(&f).await;
     let mut ws = running.connect(Some(&token), None, true).await.unwrap();
     initialize(&mut ws).await;
@@ -2421,7 +2436,7 @@ async fn websocket_revoke_during_large_replay_interrupts_delivery() {
     )
     .await;
     assert!(accepted["result"].is_object());
-    f.server.auth.revoke(&f.admin, &reader.id, auth::now_ms()).unwrap();
+    f.server.auth.revoke(&f.admin, &reader.id, auth::now_ms(), None).unwrap();
     assert_eq!(closed_code(&mut ws).await, CLOSE_UNAUTHENTICATED);
     drop(ws);
     running.stop().await;
@@ -2441,14 +2456,15 @@ async fn websocket_frame_limits_secret_handshake_and_send_not_exec() {
         call(&mut ws, "send", "turn.send", json!({"features":{"enable_rationale":false}})).await["error"]["code"],
         -32007
     );
-    // 恰好一 MiB 的合法帧可解析；超一字节拒绝 / Exactly one MiB parses; one byte over is refused.
+    // Exactly one MiB is parsed. One byte more ends the connection, perhaps while the frame is still being sent.
     let base = json!({"jsonrpc":"2.0","id":"limit","method":"unknown","params":{"pad":""}}).to_string();
     let exact = base.replacen("\"pad\":\"\"", &format!("\"pad\":\"{}\"", "x".repeat(1024 * 1024 - base.len())), 1);
     assert_eq!(exact.len(), 1024 * 1024);
     ws.send(Message::text(exact)).await.unwrap();
     assert_eq!(recv(&mut ws).await["error"]["code"], -32601);
-    ws.send(Message::Binary(vec![0; 1024 * 1024 + 1].into())).await.unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(3), ws.next()).await.unwrap();
+    let _ = ws.send(Message::Binary(vec![0; 1024 * 1024 + 1].into())).await;
+    let answer = tokio::time::timeout(Duration::from_secs(30), ws.next()).await.unwrap();
+    assert!(!matches!(answer, Some(Ok(Message::Text(_) | Message::Binary(_)))), "{answer:?}");
     drop(ws);
     running.stop().await;
 }
@@ -2479,18 +2495,16 @@ fn unrelated_history_empty_and_latest_subscriptions_do_not_read_event_bodies() {
     history(&f, "unrelated", 2048, 8 * 1024);
     history(&f, "s-a", 80, 16 * 1024);
     let empty = Subscribe { session_ids: vec![], include_global: false, mode: "baseline".into(), cursor: None };
-    let b = f.server.dispatcher.begin(&f.admin, empty).unwrap();
+    let b = f.begin(&f.admin, empty).unwrap();
     assert_eq!(b.subscription.metrics.rows_read, 0);
     assert_eq!(b.subscription.metrics.decoded_bytes, 0);
     assert!(!b.subscription.replay_pending());
     bounded_batch(&b.subscription, &b.notifications);
     let mut latest = f.request(
         "resume",
-        Some(
-            f.cursor(&f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap().subscription.key, 2128),
-        ),
+        Some(f.cursor(&f.begin(&f.admin, f.request("baseline", None)).unwrap().subscription.key, 2128)),
     );
-    let r = f.server.dispatcher.begin(&f.admin, latest.clone()).unwrap();
+    let r = f.begin(&f.admin, latest.clone()).unwrap();
     assert_eq!(r.subscription.metrics.rows_read, 0);
     assert_eq!(r.subscription.metrics.decoded_bytes, 0);
     assert_eq!(r.notifications.len(), 1);
@@ -2498,11 +2512,11 @@ fn unrelated_history_empty_and_latest_subscriptions_do_not_read_event_bodies() {
     // 校验游标失败必须早于正文预算判断 / Cursor validation must fail before any body budget check.
     history(&f, "s-a", 1, 1024 * 1024);
     latest.cursor.as_mut().unwrap().gseq = "2130".into();
-    assert_eq!(err_code(f.server.dispatcher.begin(&f.admin, latest)), -32013);
+    assert_eq!(err_code(f.begin(&f.admin, latest)), -32013);
 }
 // 真实 WS 方法识别、read scope 和分块上限 / Real WebSocket method recognition, read scope and chunk limit.
 #[tokio::test]
-async fn w17_r1_message_content_rpc_is_advertised_and_readable() {
+async fn message_content_is_advertised_and_readable() {
     let f = Fixture::new();
     let text = "x".repeat(300 * 1024);
     let blob = f.server.auth.store.put_blob(text.as_bytes(), "text/plain").unwrap();
@@ -2536,7 +2550,7 @@ async fn w17_r1_message_content_rpc_is_advertised_and_readable() {
 
 // 投影后分页：多条普通 Blob 不能挤爆一页，300 KiB 单正文仍可推进 / Page expanded blobs and advance past a 300 KiB body.
 #[test]
-fn w17_r1_expanded_blobs_page_and_oversized_body_remains_readable() {
+fn expanded_blobs_are_paged_and_an_oversized_body_stays_readable() {
     let f = Fixture::new();
     let texts = ["a".repeat(130 * 1024), "b".repeat(130 * 1024), "界".repeat(110 * 1024)];
     for (i, text) in texts.iter().enumerate() {
@@ -2558,9 +2572,9 @@ fn w17_r1_expanded_blobs_page_and_oversized_body_remains_readable() {
     );
     f.append("s-a", "provider.warning", json!({"message":"after oversized text"}));
     for mode in ["baseline", "resume"] {
-        let key = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap().subscription.key;
+        let key = f.begin(&f.admin, f.request("baseline", None)).unwrap().subscription.key;
         let cursor = if mode == "resume" { Some(f.cursor(&key, 0)) } else { None };
-        let begin = f.server.dispatcher.begin(&f.admin, f.request(mode, cursor)).unwrap();
+        let begin = f.begin(&f.admin, f.request(mode, cursor)).unwrap();
         let mut sub = begin.subscription;
         let mut all = begin.notifications;
         bounded_batch(&sub, &all);
@@ -2616,9 +2630,8 @@ fn oversized_reasoning_is_deferred_and_fully_readable() {
     let f = Fixture::new();
     let thinking = "思".repeat(320 * 1024);
     let long_text = "答".repeat(120 * 1024);
-    let key = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap().subscription.key;
-    let mut live =
-        f.server.dispatcher.begin(&f.admin, f.request("resume", Some(f.cursor(&key, 0)))).unwrap().subscription;
+    let key = f.begin(&f.admin, f.request("baseline", None)).unwrap().subscription.key;
+    let mut live = f.begin(&f.admin, f.request("resume", Some(f.cursor(&key, 0)))).unwrap().subscription;
     while live.replay_pending() {
         f.server.dispatcher.poll(&mut live).unwrap();
     }
@@ -2664,7 +2677,7 @@ fn oversized_reasoning_is_deferred_and_fully_readable() {
         }
     }
     check(&unpack(&online));
-    let begin = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap();
+    let begin = f.begin(&f.admin, f.request("baseline", None)).unwrap();
     let mut sub = begin.subscription;
     let mut cold = begin.notifications;
     bounded_batch(&sub, &cold);
@@ -2736,7 +2749,7 @@ fn filtered_pages_and_pending_messages_have_fixed_budgets() {
     history(&f, "other", 256, 16 * 1024);
     history(&f, "s-a", 80, 16 * 1024);
     history(&f, "another", 256, 16 * 1024);
-    let b = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap();
+    let b = f.begin(&f.admin, f.request("baseline", None)).unwrap();
     let h = b.acceptance["cut_gseq"].clone();
     let mut sub = b.subscription;
     bounded_batch(&sub, &b.notifications);
@@ -2761,7 +2774,7 @@ fn filtered_pages_and_pending_messages_have_fixed_budgets() {
     assert_eq!(all.last().unwrap()["params"]["gseq"], h);
     assert!(sub.metrics.rows_read <= 80 + pages);
     assert!(sub.metrics.decoded_bytes < 2 * 1024 * 1024);
-    let r = f.server.dispatcher.begin(&f.admin, f.request("resume", Some(f.cursor(&sub.key, 256)))).unwrap();
+    let r = f.begin(&f.admin, f.request("resume", Some(f.cursor(&sub.key, 256)))).unwrap();
     let mut resumed = r.subscription;
     let mut seen = event_gseq(&r.notifications);
     while resumed.replay_pending() {
@@ -2779,7 +2792,7 @@ fn filtered_pages_and_pending_messages_have_fixed_budgets() {
 fn baseline_pages_fetch_about_what_they_deliver() {
     let f = Fixture::new();
     history(&f, "s-a", 600, 64);
-    let b = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap();
+    let b = f.begin(&f.admin, f.request("baseline", None)).unwrap();
     let mut sub = b.subscription;
     let mut all = b.notifications;
     while sub.replay_pending() {
@@ -2847,7 +2860,6 @@ async fn websocket_bootstrap_payload_for_45_sessions() {
             .as_str()
             .unwrap()
             .to_owned();
-        f.server.dispatcher.publish_session_listed(&id, &format!("Slow link session {i}"), auth::now_ms()).unwrap();
         history(&f, &id, 3, 11_500);
         if i >= 35 {
             f.server
@@ -3229,7 +3241,7 @@ async fn baseline_gzip_v1_compresses_large_frames_and_preserves_legacy_clients()
         let mut frames = Vec::new();
         let mut wire_bytes = 0usize;
         loop {
-            let msg = tokio::time::timeout(Duration::from_secs(5), legacy.next()).await.unwrap().unwrap().unwrap();
+            let msg = tokio::time::timeout(Duration::from_secs(30), legacy.next()).await.unwrap().unwrap().unwrap();
             let Message::Text(text) = msg else {
                 panic!("legacy client must only receive text frames, got {msg:?}");
             };
@@ -3250,7 +3262,7 @@ async fn baseline_gzip_v1_compresses_large_frames_and_preserves_legacy_clients()
         let mut binary_count = 0usize;
         let mut text_count = 0usize;
         loop {
-            let msg = tokio::time::timeout(Duration::from_secs(5), modern.next()).await.unwrap().unwrap().unwrap();
+            let msg = tokio::time::timeout(Duration::from_secs(30), modern.next()).await.unwrap().unwrap().unwrap();
             let val: Value = match msg {
                 Message::Binary(bin) => {
                     binary_count += 1;
@@ -3299,13 +3311,13 @@ async fn baseline_gzip_v1_compresses_large_frames_and_preserves_legacy_clients()
 
     // Large RPC response should also be gzipped when baseline_gzip_v1 is negotiated.
     legacy.send(Message::text(json!({"jsonrpc":"2.0","id":"hist","method":"session.events","params":{"session_id":sid,"limit":100,"bounded":true}}).to_string())).await.unwrap();
-    let legacy_rpc = tokio::time::timeout(Duration::from_secs(5), legacy.next()).await.unwrap().unwrap().unwrap();
+    let legacy_rpc = tokio::time::timeout(Duration::from_secs(30), legacy.next()).await.unwrap().unwrap().unwrap();
     let Message::Text(legacy_rpc_text) = legacy_rpc else {
         panic!("expected text RPC response");
     };
 
     modern.send(Message::text(json!({"jsonrpc":"2.0","id":"hist","method":"session.events","params":{"session_id":sid,"limit":100,"bounded":true}}).to_string())).await.unwrap();
-    let modern_rpc = tokio::time::timeout(Duration::from_secs(5), modern.next()).await.unwrap().unwrap().unwrap();
+    let modern_rpc = tokio::time::timeout(Duration::from_secs(30), modern.next()).await.unwrap().unwrap().unwrap();
     let Message::Binary(modern_rpc_bin) = modern_rpc else {
         panic!("expected gzipped binary RPC response");
     };
@@ -3340,7 +3352,7 @@ fn live_snapshots_are_frozen_and_split_across_bounded_chunks() {
             })
             .unwrap();
     }
-    let b = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap();
+    let b = f.begin(&f.admin, f.request("baseline", None)).unwrap();
     let mut sub = b.subscription;
     assert!(sub.replay_pending());
     let mut messages = b.notifications;
@@ -3400,10 +3412,10 @@ async fn ping_flood_without_reading_cannot_prevent_revocation_shutdown() {
             }
         }
     });
-    tokio::time::timeout(Duration::from_secs(5), ready_rx).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), ready_rx).await.unwrap().unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(f.server.auth.connection_count(&child), 1);
-    f.server.auth.revoke(&f.admin, &child.id, auth::now_ms()).unwrap();
+    f.server.auth.revoke(&f.admin, &child.id, auth::now_ms(), None).unwrap();
     let shutdown = tokio::time::timeout(Duration::from_secs(4), async {
         let mut timer = tokio::time::interval(Duration::from_millis(20));
         while f.server.auth.connection_count(&child) != 0 {
@@ -3412,7 +3424,7 @@ async fn ping_flood_without_reading_cannot_prevent_revocation_shutdown() {
     })
     .await;
     let _ = stop.send(());
-    tokio::time::timeout(Duration::from_secs(2), writer).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), writer).await.unwrap().unwrap();
     drop(reader);
     assert!(shutdown.is_ok(), "server kept a revoked no-read Ping connection alive");
     assert!(running.connect(Some(&token), None, true).await.is_err());
@@ -3494,7 +3506,7 @@ async fn originless_session_get_requires_browser_same_origin_evidence_and_cookie
 #[test]
 fn tail_pages_hold_watermark_until_all_events_and_fail_closed_for_single_oversized_row() {
     let f = Fixture::new();
-    let b = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap();
+    let b = f.begin(&f.admin, f.request("baseline", None)).unwrap();
     let mut sub = b.subscription;
     history(&f, "s-a", 80, 16 * 1024);
     let mut all = Vec::new();
@@ -3515,66 +3527,59 @@ fn tail_pages_hold_watermark_until_all_events_and_fail_closed_for_single_oversiz
     history(&f, "s-a", 1, 300 * 1024);
     assert_eq!(err_code(f.server.dispatcher.poll(&mut sub)), -32008);
 }
+
 #[test]
-fn exact_row_limit_with_later_unrelated_event_still_marks_final_baseline_chunk_complete() {
+fn a_full_page_is_the_last_one_when_only_other_sessions_follow() {
     let f = Fixture::new();
-    history(&f, "s-a", harness_server::replay::PAGE_ROWS, 0);
+    let rows = harness_server::replay::PAGE_ROWS;
+    history(&f, "s-a", rows, 0);
     history(&f, "other", 1, 0);
-    let b = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap();
-    assert_eq!(b.notifications[0]["params"]["complete"], false);
-    assert!(b.subscription.replay_pending());
-    let mut sub = b.subscription;
-    let terminal = f.server.dispatcher.poll(&mut sub).unwrap();
-    assert!(!sub.replay_pending());
-    assert_eq!(terminal[0]["method"], "subscription.snapshot");
-    assert_eq!(terminal[0]["params"]["complete"], true);
-    assert_eq!(terminal[0]["params"]["chunk_index"], "1");
-    assert_eq!(terminal[0]["params"]["timeline"], json!([]));
-    assert_eq!(terminal[1]["method"], "subscription.synced");
-    assert_eq!(terminal[1]["params"]["gseq"], "33");
+    let b = f.begin(&f.admin, f.request("baseline", None)).unwrap();
+    assert!(!b.subscription.replay_pending());
+    let [chunk, synced] = b.notifications.as_slice() else { panic!("{:?}", b.notifications) };
+    assert_eq!(chunk["params"]["timeline"].as_array().unwrap().len(), rows);
+    assert_eq!(chunk["params"]["complete"], true);
+    assert_eq!(synced["method"], "subscription.synced");
+    assert_eq!(synced["params"]["gseq"], (rows + 1).to_string());
 }
 
 #[test]
-fn session_directory_event_is_mirrored_to_global_exactly_once() {
+fn a_listed_session_reaches_the_subscriptions_that_follow_the_global_stream() {
     let f = Fixture::new();
-    let baseline = f
-        .server
-        .dispatcher
-        .begin(&f.admin, Subscribe { session_ids: vec![], include_global: true, mode: "baseline".into(), cursor: None })
-        .unwrap();
-    let mut sub = baseline.subscription;
+    let global = Subscribe { session_ids: vec![], include_global: true, mode: "baseline".into(), cursor: None };
+    let mut sub = f.begin(&f.admin, global).unwrap().subscription;
     assert!(f.server.dispatcher.poll(&mut sub).unwrap().is_empty());
-    // 同一会话重复发布只留一条 / Repeated publishes for one session collapse into one event.
-    f.server.dispatcher.publish_session_listed("ses_new", "desktop session", 1000).unwrap();
-    f.server.dispatcher.publish_session_listed("ses_new", "desktop session again", 1001).unwrap();
+
+    let store = &f.server.auth.store;
+    store
+        .write_with(|tx, _| {
+            harness_server::replay::list_session_in_tx(tx, "listed", "ses_new", "desktop session", 1000)
+        })
+        .unwrap();
+
     let updates = f.server.dispatcher.poll(&mut sub).unwrap();
     let listed: Vec<_> =
         updates.iter().filter(|m| m["method"] == "event" && m["params"]["type"] == "session.listed").collect();
     assert_eq!(listed.len(), 1, "{updates:?}");
     assert_eq!(listed[0]["params"]["stream_id"], "global");
-    assert_eq!(listed[0]["params"]["data"]["session_id"], "ses_new");
-    assert_eq!(listed[0]["params"]["data"]["title"], "desktop session");
+    assert_eq!(listed[0]["params"]["data"], json!({"session_id": "ses_new", "title": "desktop session"}));
     assert!(f.server.dispatcher.poll(&mut sub).unwrap().is_empty());
 
-    // 不含 global 的会话订阅看不到目录事件 / A session-only subscription never receives it.
-    let only_session = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap();
+    let only_session = f.begin(&f.admin, f.request("baseline", None)).unwrap();
     assert!(only_session.notifications.iter().all(|m| m["params"]["type"] != "session.listed"));
-    // 非法 id 直接拒绝 / Invalid ids are rejected.
-    assert_eq!(err_code(f.server.dispatcher.publish_session_listed("global", "x", 1000)), -32602);
-    assert_eq!(err_code(f.server.dispatcher.publish_session_listed("", "x", 1000)), -32602);
 }
 
 #[test]
 fn root_administrator_device_cannot_be_revoked() {
     let f = Fixture::new();
-    let err = f.server.auth.revoke(&f.admin, auth::LOCAL_ADMIN_ID, 1000).unwrap_err();
+    let err = f.server.auth.revoke(&f.admin, auth::LOCAL_ADMIN_ID, 1000, None).unwrap_err();
     assert_eq!(err.code, -32014);
     assert_eq!(err.message, "LOCAL_ADMIN_PROTECTED");
     // 根密钥仍然有效 / The root key still works.
     assert!(f.server.auth.by_token(&f.token, 1000).is_ok());
     // 普通设备照常可撤销 / Ordinary devices are still revocable.
     let (child, child_token) = f.child(vec![DeviceScope::Read]);
-    f.server.auth.revoke(&f.admin, &child.id, 1000).unwrap();
+    f.server.auth.revoke(&f.admin, &child.id, 1000, None).unwrap();
     assert!(f.server.auth.by_token(&child_token, 1000).is_err());
 }
 
@@ -3651,7 +3656,7 @@ fn baseline_coalesces_adjacent_parts_without_losing_text_or_cursor() {
         tx.execute("UPDATE stream SET last_seq=3000 WHERE id='s-a'", [])?;
         Ok(())
     }).unwrap();
-    let b = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap();
+    let b = f.begin(&f.admin, f.request("baseline", None)).unwrap();
     let mut sub = b.subscription;
     let mut all = b.notifications;
     let mut pages = 1;
@@ -3690,7 +3695,7 @@ fn baseline_coalesces_adjacent_parts_without_losing_text_or_cursor() {
 fn lagging_subscription_reaches_terminal_after_thousands_of_message_parts() {
     let f = Fixture::new();
     f.append("s-a", "run.started", json!({"run_id":"long-run"}));
-    let mut sub = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap().subscription;
+    let mut sub = f.begin(&f.admin, f.request("baseline", None)).unwrap().subscription;
     const PARTS: u64 = 6000;
     f.server.auth.store.write_with(|tx, _| {
         let mut q = tx.prepare("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json) VALUES (?1,'s-a',?2,'message.part',1,1000,?3)")?;

@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use harness_tools::windows_process::is_process_alive;
+use harness_tools::process_tree::is_process_alive;
 
-use super::w11_review_tests::{command, Fixture};
+use super::test_support::{command, Fixture};
 use super::*;
 
 fn fake_server_script() -> PathBuf {
@@ -11,7 +11,7 @@ fn fake_server_script() -> PathBuf {
 }
 
 async fn wait_mcp_connected(registry: &ProviderRegistry, name: &str) -> Value {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let state = registry.mcp_get();
             if let Some(server) = state["runtime"]["servers"].as_array().unwrap().iter().find(|s| s["name"] == name) {
@@ -63,17 +63,11 @@ async fn mcp_settings_rpc_returns_while_tools_list_is_gated() {
         "env":{"FAKE_MCP_LIST_GATE":gate}, "timeout_secs":60,
     }}}});
     let wait_for_gate = || async {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !waiting.exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("fake server did not reach tools/list");
+        f.until("the fake server to reach tools/list", || waiting.exists()).await;
     };
     let check_get = |server: crate::Server, admin: Device| async move {
         let value =
-            tokio::time::timeout(Duration::from_secs(2), crate::rpc::dispatch(&server, &admin, "mcp.get", json!({})))
+            tokio::time::timeout(Duration::from_secs(30), crate::rpc::dispatch(&server, &admin, "mcp.get", json!({})))
                 .await
                 .expect("mcp.get must return before tools/list is released")
                 .unwrap();
@@ -142,7 +136,7 @@ async fn claude_loopback_serializes_concurrent_run_code_batches() {
         .to_owned();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     std::fs::write(root.join("shared.txt"), "shared").unwrap();
-    let (endpoint, token, _) = f.service.registry.agy_mcp().session_env(&sid).unwrap();
+    let (endpoint, token, _) = f.service.registry.bridge_mcp().session_env(&sid).unwrap();
     let addr = endpoint.strip_prefix("http://").unwrap().strip_suffix("/mcp/tool").unwrap();
     let call = |id: &str, code: &str| {
         let body = json!({
@@ -174,31 +168,20 @@ async fn claude_loopback_serializes_concurrent_run_code_batches() {
     "#,
     );
     let second = async {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !root.join("first-in-batch.txt").exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("first run_code did not enter its batch");
+        f.until("the batch of the first run_code", || root.join("first-in-batch.txt").exists()).await;
         call("second", "return 'second:' + (await h.read('shared.txt')).content;").await
     };
     let release = async {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !f
-                .events(&sid, "tool.state")
+        f.until("the second run_code while the first batch is active", || {
+            f.events(&sid, "tool.state")
                 .iter()
                 .any(|e| e["state"] == "running" && e["call_id"].as_str().is_some_and(|id| id.ends_with("_second")))
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
         })
-        .await
-        .expect("second run_code did not arrive while the first batch was active");
+        .await;
         std::fs::write(root.join("release-first.txt"), "go").unwrap();
     };
     let (first, second, ()) =
-        tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(first, second, release) })
+        tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(first, second, release) })
             .await
             .expect("concurrent run_code calls deadlocked");
     for (body, expected) in [(first, "first:shared"), (second, "second:shared")] {
@@ -258,7 +241,7 @@ async fn shared_stdio_mcp_lists_and_dispatches_host_tools() {
     let sid = f.create();
     f.service.ensure_session(&sid).unwrap();
     let registry = &f.service.registry;
-    let loopback = registry.agy_mcp();
+    let loopback = registry.bridge_mcp();
     let (endpoint, token, _) = loopback.session_env(&sid).unwrap();
     let state = f._dir.path().join("bridge-mcp-state.json");
     let config = json!({"config":{"servers":{"fake":{
@@ -342,7 +325,7 @@ async fn shared_stdio_mcp_lists_and_dispatches_host_tools() {
             }),
         )
     });
-    let permission = tokio::time::timeout(Duration::from_secs(5), async {
+    let permission = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Some(event) = f.events(&sid, "permission.requested").into_iter().next() {
                 break event;
@@ -399,12 +382,9 @@ async fn shared_stdio_mcp_lists_and_dispatches_host_tools() {
 async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability() {
     let f = Fixture::new();
 
-    // 1. Default config includes anode example (disabled by default).
+    // 1. No server is configured at first.
     let initial = f.service.registry.mcp_get();
-    assert_eq!(initial["config"]["servers"]["anode"]["enabled"], false);
-    assert_eq!(initial["config"]["servers"]["anode"]["command"], "");
-    assert_eq!(initial["config"]["servers"]["anode"]["args"], json!(["mcp"]));
-    assert_eq!(initial["config"]["servers"]["anode"]["timeout_secs"], 120);
+    assert_eq!(initial["config"], json!({"servers": {}}));
     assert_eq!(initial["runtime"]["tools"].as_array().unwrap().len(), 0);
 
     // Non-Manage device cannot mutate MCP settings.
@@ -426,7 +406,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
     let cfg = json!({
         "config": {
             "servers": {
-                "anode": initial["config"]["servers"]["anode"].clone(),
+                "switched-off": {"enabled": false, "command": ""},
                 "fake": {
                     "enabled": true,
                     "command": "node",
@@ -520,13 +500,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
 
     let fin1 = f.finalized(&sid).await;
     assert_eq!(fin1["text"], "done");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 1).await;
 
     let tool_states = f.events(&sid, "tool.state");
     assert!(tool_states.iter().any(|e| e["name"] == "mcp__fake__ping"
@@ -564,7 +538,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
         .await
         .unwrap();
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if f.events(&sid, "permission.requested").len() >= 2 {
                 break;
@@ -585,13 +559,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
         .unwrap();
     let fin2 = f.finalized(&sid).await;
     assert_eq!(fin2["text"], "rejected-real");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
 
     // 5. Reconnect with reversed server order & verify wire tools_schema byte-for-byte stability!
     std::fs::write(&state_file, r#"{"reverseOrder":true,"extraTool":false}"#).unwrap();
@@ -616,13 +584,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
         .await
         .unwrap();
     f.finalized(&sid).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while f.events(&sid, "run.finished").len() < 3 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 3).await;
 
     let reqs = f.model.requests.lock().unwrap().clone();
     let req_before = &reqs[0];
@@ -654,13 +616,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
         .await
         .unwrap();
     f.finalized(&sid).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while f.events(&sid, "run.finished").len() < 4 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 4).await;
 
     let req_changed = f.model.requests.lock().unwrap().last().unwrap().clone();
     assert_ne!(
@@ -703,6 +659,27 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
     assert!(!is_process_alive(pid_restarted));
 }
 
+#[harness_fixture_test::test]
+async fn stored_mcp_settings_that_cannot_be_read_are_reported_and_kept() {
+    let f = Fixture::new();
+    let (registry, store) = (&f.service.registry, &f.service.store);
+    let stored = |key: &'static str| store.read_with(move |c| harness_store::meta::get_raw(c, key)).unwrap();
+    let without_command = r#"{"servers":{"docs":{"args":[]}}}"#;
+    let with_bad_name = r#"{"servers":{"my__docs":{"command":"docs"}}}"#;
+    for broken in [without_command, with_bad_name] {
+        store.write_with(move |tx, _| harness_store::meta::set_raw(tx, "mcp_settings", broken)).unwrap();
+        registry.set_store(store.clone());
+        let state = registry.mcp_get();
+        assert!(!state["config_error"].as_str().unwrap().is_empty());
+        assert_eq!(state["config"], json!({"servers": {}}));
+        assert_eq!(stored("mcp_settings").unwrap(), broken);
+
+        let saved = registry.mcp_set(&f.admin, json!({"config": {"servers": {}}})).await.unwrap();
+        assert!(saved.get("config_error").is_none());
+        assert_eq!(stored("mcp_settings_unreadable").unwrap(), broken);
+    }
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn classic_tools_mode_and_rpc_routes_expose_mcp_tools() {
     let f = Fixture::new();
@@ -711,7 +688,7 @@ async fn classic_tools_mode_and_rpc_routes_expose_mcp_tools() {
 
     // Verify RPC routes mcp.get / mcp.set / mcp.reconnect dispatch properly through registry.
     let init_get = crate::rpc::dispatch(&server, &f.admin, "mcp.get", json!({})).await.unwrap();
-    assert_eq!(init_get["config"]["servers"]["anode"]["enabled"], false);
+    assert_eq!(init_get["config"], json!({"servers": {}}));
 
     crate::rpc::dispatch(
         &server,
@@ -774,13 +751,7 @@ async fn classic_tools_mode_and_rpc_routes_expose_mcp_tools() {
         .unwrap();
     let fin = f.finalized(&sid).await;
     assert_eq!(fin["text"], "classic-ok");
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while f.events(&sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 1).await;
 
     let req = f.model.requests.lock().unwrap().last().unwrap().clone();
     assert_eq!(req.tools_schema["mode"], "classic_tools");

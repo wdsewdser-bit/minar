@@ -56,14 +56,18 @@ pub fn sleep_for(clock: &dyn Clock, duration: Duration) -> impl Future<Output = 
     sleep_until(clock, now(clock) + duration)
 }
 
-pub async fn timeout_at<F: Future>(clock: &dyn Clock, deadline: Instant, work: F) -> Result<F::Output, ()> {
+/// The deadline passed before the work was done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimedOut;
+
+pub async fn timeout_at<F: Future>(clock: &dyn Clock, deadline: Instant, work: F) -> Result<F::Output, TimedOut> {
     if !clock.is_manual() {
-        return tokio::time::timeout_at(deadline, work).await.map_err(|_| ());
+        return tokio::time::timeout_at(deadline, work).await.map_err(|_| TimedOut);
     }
     // Match Tokio's preference for a ready result when both branches are ready.
     tokio::select! {
         biased;
         result = work => Ok(result),
-        _ = sleep_until(clock, deadline) => Err(()),
+        _ = sleep_until(clock, deadline) => Err(TimedOut),
     }
 }

@@ -621,11 +621,11 @@ dependencies = [
 
 [[package]]
 name = "harness-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "crossterm",
- "futures-core",
  "futures-util",
  "harness-context",
  "harness-process",
@@ -649,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "harness-context"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "harness-types",
@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "harness-fixture-test"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "quote",
  "syn 2.0.119",
@@ -668,15 +668,17 @@ dependencies = [
 
 [[package]]
 name = "harness-process"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
+ "rustix 1.1.6",
  "serde",
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "harness-providers"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -690,6 +692,7 @@ dependencies = [
  "harness-types",
  "keyring",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -697,11 +700,12 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "harness-runtime"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "futures-core",
@@ -717,12 +721,11 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
- "tracing",
 ]
 
 [[package]]
 name = "harness-server"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -754,13 +757,14 @@ dependencies = [
 
 [[package]]
 name = "harness-server-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "axum",
  "blake3",
  "getrandom 0.2.17",
  "harness-store",
  "harness-types",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",
@@ -771,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "harness-server-export"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "harness-context",
@@ -791,9 +795,11 @@ dependencies = [
 
 [[package]]
 name = "harness-store"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
+ "flate2",
+ "harness-process",
  "harness-types",
  "libc",
  "rusqlite",
@@ -801,12 +807,11 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "harness-tools"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -831,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "harness-types"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "serde",

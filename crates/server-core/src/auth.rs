@@ -3,14 +3,20 @@ use crate::{Error, Ingress, Result};
 use axum::http::{HeaderMap, Uri};
 use harness_store::{Store, StoreError};
 use harness_types::DeviceScope;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    path::Path,
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::watch;
+
+mod key_file;
+mod pair_code;
+pub use key_file::load_or_create_key;
+use pair_code::pair_hash;
+pub use pair_code::{canonical_pair_code, format_pair_code, random_pair_code, PAIR_CODE_ALPHABET};
 
 /// 只为网页导航协商 HTML，API 永远返回 JSON / HTML only for page navigation; APIs remain JSON.
 pub fn rejection_response(
@@ -36,10 +42,8 @@ pub fn rejection_response(
 }
 
 pub const TOKEN_DOMAIN: &[u8] = b"harness.device-token.v1\0";
-const PAIR_DOMAIN: &[u8] = b"harness.pair-code.v1\0";
 /// auth.key 对应的根设备 id / Root device id bound to auth.key.
 pub const LOCAL_ADMIN_ID: &str = "local-admin";
-pub const COOKIE_NAME: &str = "harness_session_8787";
 pub fn cookie_name(headers: &HeaderMap) -> Result<String> {
     let host = single(headers, "host")?.unwrap_or("127.0.0.1:8787");
     let authority: axum::http::uri::Authority = host.parse().map_err(|_| Error::forbidden())?;
@@ -80,51 +84,6 @@ pub fn constant_time_eq_opt(actual: Option<&str>, expected: &str) -> bool {
 }
 fn valid_secret(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
-/// 短配对码字母表：Crockford base32，去掉易混的 I/L/O/U，32 个符号 / Crockford base32 without the confusable I/L/O/U.
-pub const PAIR_CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-/// 手输短码：8 位、40 bit 熵、一次性、短期 / Typed short code: 8 chars, 40 bits, one-shot, short-lived.
-pub fn random_pair_code() -> Result<String> {
-    let mut raw = [0u8; 8];
-    getrandom::getrandom(&mut raw).map_err(|_| Error::internal())?;
-    Ok(raw.iter().map(|b| PAIR_CODE_ALPHABET[(b & 31) as usize] as char).collect())
-}
-/// 规范化手输短码：忽略分隔符与大小写，O 视作 0、I/L 视作 1 / Normalize a typed short code, ignoring dashes and case; O reads as 0, I/L as 1.
-pub fn canonical_pair_code(input: &str) -> Option<String> {
-    let mut out = String::with_capacity(8);
-    for ch in input.chars() {
-        if ch == '-' || ch == ' ' {
-            continue;
-        }
-        if !ch.is_ascii() {
-            return None;
-        }
-        let up = match ch.to_ascii_uppercase() {
-            'O' => '0',
-            'I' | 'L' => '1',
-            up => up,
-        };
-        if !PAIR_CODE_ALPHABET.contains(&(up as u8)) {
-            return None;
-        }
-        out.push(up);
-    }
-    if out.len() == 8 {
-        Some(out)
-    } else {
-        None
-    }
-}
-/// 展示形式 XXXX-XXXX / Display form XXXX-XXXX.
-pub fn format_pair_code(code: &str) -> String {
-    match canonical_pair_code(code) {
-        Some(c) => format!("{}-{}", &c[..4], &c[4..]),
-        None => code.to_owned(),
-    }
-}
-/// 短码按规范化形式哈希，长短码共用 pair_code 表 / Short codes hash over their canonical form.
-fn pair_hash(code: &str) -> String {
-    canonical_pair_code(code).map_or_else(|| digest(PAIR_DOMAIN, code), |c| digest(PAIR_DOMAIN, &c))
 }
 /// 只认回环 Origin 的本机主密钥通道 / Master key channel is loopback-origin only.
 pub fn is_loopback_origin(origin: &str) -> bool {
@@ -315,6 +274,17 @@ fn reject_root_revoke(id: &str) -> Result<()> {
     }
 }
 
+/// Where a pairing request comes from. The listener decides it; a header, which a client can forge, only narrows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairSource {
+    /// The listener of the local network: pair codes only.
+    Lan,
+    /// The loopback listener, but no page of this computer (a native client, a tunnel): pair codes only.
+    Loopback,
+    /// A page of this computer: the master key works too.
+    LocalPage,
+}
+
 // Bound short-code checks without keeping credentials or an unbounded client
 // map in memory. Separate local and remote budgets; normal device traffic,
 // explicit admin login and existing device-token lifetimes are not affected.
@@ -331,6 +301,13 @@ impl PairAttempts {
         self.0.push_back(at);
         true
     }
+}
+
+/// Whether a device still holds the authorization it was admitted with: not revoked, not expired, no newer token.
+fn is_current(c: &Connection, device: &Device, at: i64) -> std::result::Result<bool, StoreError> {
+    let sql = "SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND auth_revision=?2 AND revoked_at_ms IS NULL
+        AND (expires_at_ms IS NULL OR expires_at_ms>?3))";
+    Ok(c.query_row(sql, (&device.id, device.auth_revision, at), |r| r.get(0))?)
 }
 
 #[derive(Clone)]
@@ -418,8 +395,7 @@ impl Auth {
         let token_hash = digest(TOKEN_DOMAIN, &token);
         let event_id = random_secret()?;
         let (id, browser, reused) = self.store.write_with(move |tx, _| {
-            let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND auth_revision=?2 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?3))", (&actor.id, actor.auth_revision, at), |r| r.get(0))?;
-            if !valid { return Err(StoreError::InvalidArgument("administrator authorization changed".into())); }
+            if !is_current(tx, &actor, at)? { return Err(StoreError::InvalidArgument("administrator authorization changed".into())); }
             let id = digest(b"harness.local-browser.v1\0", &browser);
             // 撤销/过期只允许新建身份，绝不清除原记录的撤销标记 / Never resurrect a revoked or expired identity.
             let reusable: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?2))", (&id, at), |r| r.get(0))?;
@@ -458,8 +434,7 @@ impl Auth {
         let hash = digest(TOKEN_DOMAIN, &token);
         let event_id = random_secret()?;
         let (id, reused) = self.store.write_with(move |tx, _| {
-            let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND auth_revision=?2 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?3))", (&actor.id, actor.auth_revision, at), |r| r.get(0))?;
-            if !valid { return Err(StoreError::InvalidArgument("administrator authorization changed".into())); }
+            if !is_current(tx, &actor, at)? { return Err(StoreError::InvalidArgument("administrator authorization changed".into())); }
             let mut q = tx.prepare("SELECT d.id FROM meta m JOIN device d ON d.id=json_extract(m.value_json,'$') WHERE m.key='local_cli_device' AND d.client_kind='native' AND d.revoked_at_ms IS NULL AND (d.expires_at_ms IS NULL OR d.expires_at_ms>?1)")?;
             let mut rows = q.query([at])?;
             let existing = if let Some(row) = rows.next()? { Some(row.get::<_, String>(0)?) } else { None };
@@ -568,8 +543,7 @@ impl Auth {
         Ok(device)
     }
     pub fn current(&self, device: &Device, at: i64) -> Result<()> {
-        let valid: bool = self.store.read_with(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND auth_revision=?2 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?3))",(&device.id,device.auth_revision,at),|r|r.get(0))?))?;
-        if valid {
+        if self.store.read_with(|c| is_current(c, device, at))? {
             Ok(())
         } else {
             Err(Error::unauthenticated())
@@ -590,10 +564,7 @@ impl Auth {
             guard.remove(device_id);
         }
     }
-    pub fn revoke(&self, actor: &Device, id: &str, at: i64) -> Result<()> {
-        self.revoke_recorded(actor, id, at, None)
-    }
-    pub fn revoke_recorded(&self, actor: &Device, id: &str, at: i64, command: Option<RecordedCommand>) -> Result<()> {
+    pub fn revoke(&self, actor: &Device, id: &str, at: i64, command: Option<RecordedCommand>) -> Result<()> {
         actor.require(DeviceScope::Manage)?;
         self.current(actor, at)?;
         reject_root_revoke(id)?;
@@ -607,9 +578,8 @@ impl Auth {
         let id_owned = id.to_owned();
         let event_id = random_secret()?;
         let status=self.store.write_with(move |tx,_| {
-            if let Some(a)=actor {
-                let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND auth_revision=?2 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?3))",(&a.id,a.auth_revision,at),|r|r.get(0))?;
-                if !valid {return Ok(-1);}
+            if let Some(actor) = actor {
+                if !is_current(tx, &actor, at)? { return Ok(-1); }
             }
             let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1)",[&id_owned],|r|r.get(0))?;
             if !exists {return Ok(0);}
@@ -628,32 +598,8 @@ impl Auth {
         }
         Ok(())
     }
-    pub fn create_pair(&self, actor: &Device, scopes: Vec<DeviceScope>, ttl: i64, at: i64) -> Result<(String, i64)> {
-        self.create_pair_recorded(actor, scopes, ttl, at, None)
-    }
-    /// 手输短码配对（手机输入或扫码）/ Short typed code pairing for phones.
-    pub fn create_pair_short(
-        &self,
-        actor: &Device,
-        scopes: Vec<DeviceScope>,
-        ttl: i64,
-        at: i64,
-    ) -> Result<(String, i64)> {
-        let code = format_pair_code(&random_pair_code()?);
-        self.create_pair_code_recorded(actor, scopes, ttl, at, code, None)
-    }
-    pub fn create_pair_recorded(
-        &self,
-        actor: &Device,
-        scopes: Vec<DeviceScope>,
-        ttl: i64,
-        at: i64,
-        command: Option<RecordedCommand>,
-    ) -> Result<(String, i64)> {
-        let code = random_secret()?;
-        self.create_pair_code_recorded(actor, scopes, ttl, at, code, command)
-    }
-    pub fn create_pair_short_recorded(
+    /// A code that pairs one device, short enough to type on a phone, and when it expires.
+    pub fn create_pair(
         &self,
         actor: &Device,
         scopes: Vec<DeviceScope>,
@@ -662,17 +608,6 @@ impl Auth {
         command: Option<RecordedCommand>,
     ) -> Result<(String, i64)> {
         let code = format_pair_code(&random_pair_code()?);
-        self.create_pair_code_recorded(actor, scopes, ttl, at, code, command)
-    }
-    fn create_pair_code_recorded(
-        &self,
-        actor: &Device,
-        scopes: Vec<DeviceScope>,
-        ttl: i64,
-        at: i64,
-        code: String,
-        command: Option<RecordedCommand>,
-    ) -> Result<(String, i64)> {
         actor.require(DeviceScope::Manage)?;
         self.current(actor, at)?;
         if scopes.is_empty() || scopes.iter().any(|s| !actor.scopes.contains(s)) || !(1..=300).contains(&ttl) {
@@ -681,45 +616,43 @@ impl Auth {
         let hash = pair_hash(&code);
         let actor = actor.clone();
         let expires = at.checked_add(ttl * 1000).ok_or_else(Error::invalid)?;
-        let created=self.store.write_with(move |tx,_| {
-            let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND auth_revision=?2 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?3))",(&actor.id,actor.auth_revision,at),|r|r.get(0))?;
-            if !valid {return Ok(false);}
+        let created = self.store.write_with(move |tx, _| {
+            if !is_current(tx, &actor, at)? {
+                return Ok(false);
+            }
             // Purge in small batches on infrequent pairing, not on every RPC.
             // Active devices keep their idempotency receipts indefinitely.
-            tx.execute("DELETE FROM pair_code WHERE rowid IN (
-                SELECT rowid FROM pair_code WHERE expires_at_ms<=?1 OR consumed_at_ms IS NOT NULL LIMIT 128)", [at])?;
-            tx.execute("DELETE FROM command_dedupe WHERE rowid IN (
+            tx.execute(
+                "DELETE FROM pair_code WHERE rowid IN (
+                SELECT rowid FROM pair_code WHERE expires_at_ms<=?1 OR consumed_at_ms IS NOT NULL LIMIT 128)",
+                [at],
+            )?;
+            tx.execute(
+                "DELETE FROM command_dedupe WHERE rowid IN (
                 SELECT c.rowid FROM device d CROSS JOIN command_dedupe c
                 WHERE d.revoked_at_ms IS NOT NULL AND d.revoked_at_ms<?1 AND c.device_id=d.id LIMIT 128)",
-                [at.saturating_sub(30 * 86_400_000)])?;
-            tx.execute("INSERT INTO pair_code(code_hash,created_by_device_id,scopes_json,expires_at_ms) VALUES (?1,?2,?3,?4)",(hash,actor.id,serde_json::to_string(&scopes)?,expires))?;
-            let gseq:i64=tx.query_row("SELECT COALESCE(MAX(gseq),0) FROM event",[],|r|r.get(0))?;
-            record_command!(tx,command,"{\"secret_result_expired\":true}",gseq);Ok(true)
+                [at.saturating_sub(30 * 86_400_000)],
+            )?;
+            tx.execute(
+                "INSERT INTO pair_code(code_hash,created_by_device_id,scopes_json,expires_at_ms) VALUES (?1,?2,?3,?4)",
+                (hash, actor.id, serde_json::to_string(&scopes)?, expires),
+            )?;
+            let gseq: i64 = tx.query_row("SELECT COALESCE(MAX(gseq),0) FROM event", [], |r| r.get(0))?;
+            record_command!(tx, command, "{\"secret_result_expired\":true}", gseq);
+            Ok(true)
         })?;
         if !created {
             return Err(Error::unauthenticated());
         }
         Ok((code, expires))
     }
-    /// `loopback` 必须来自真实回环链路，不能只看可伪造的 Origin 头 / `loopback` must come from the real ingress, never a client header.
+    /// Turn a pair code, or the master key of a page on this computer, into a device and its token.
     pub fn consume(
         &self,
         secret: &str,
         label: &str,
         kind: &str,
-        loopback: bool,
-        at: i64,
-    ) -> Result<(PairGrant, String)> {
-        self.consume_at_ingress(secret, label, kind, loopback, loopback, at)
-    }
-    /// `loopback_ingress` 只按真实入口选择短码限流预算 / `loopback_ingress` picks the short-code budget from the real ingress only.
-    pub fn consume_at_ingress(
-        &self,
-        secret: &str,
-        label: &str,
-        kind: &str,
-        loopback: bool,
-        loopback_ingress: bool,
+        source: PairSource,
         at: i64,
     ) -> Result<(PairGrant, String)> {
         let short = canonical_pair_code(secret).is_some();
@@ -730,11 +663,12 @@ impl Auth {
         {
             return Err(Error::invalid());
         }
-        if short && !self.pair_attempts.lock().map_err(|_| Error::internal())?[usize::from(loopback_ingress)].admit(at)
-        {
+        let budget = usize::from(source != PairSource::Lan);
+        if short && !self.pair_attempts.lock().map_err(|_| Error::internal())?[budget].admit(at) {
             return Err(Error::rpc(-32001, "PAIR_CODE_RATE_LIMITED"));
         }
-        if !loopback && !short && self.by_token(secret, at).is_ok_and(|d| d.id == LOCAL_ADMIN_ID) {
+        let local_page = source == PairSource::LocalPage;
+        if !local_page && !short && self.by_token(secret, at).is_ok_and(|d| d.id == LOCAL_ADMIN_ID) {
             return Err(Error::rpc(-32001, "MASTER_KEY_LOOPBACK_ONLY"));
         }
         let code_hash = pair_hash(secret);
@@ -756,8 +690,8 @@ impl Auth {
             let is_pair=scopes.is_some();
             let scopes=match scopes {Some(s)=>s,None=> {
                 let valid: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id='local-admin' AND token_hash=?1 AND revoked_at_ms IS NULL)",[master_hash],|r|r.get(0))?;
-                // 主密钥只在真实回环链路上生效；局域网请求即使伪造回环 Origin 也拿不到管理员 / Master key only on a real loopback ingress.
-                if short || !loopback || !valid {return Ok(None);} serde_json::to_string(&ALL_SCOPES)?
+                // A request over the network never becomes an administrator, whatever Origin it claims.
+                if short || !local_page || !valid {return Ok(None);} serde_json::to_string(&ALL_SCOPES)?
             }};
             tx.execute("INSERT INTO device(id,label,client_kind,token_hash,scopes_json,created_at_ms,last_seen_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?6)",(&id2,label,kind,token_hash,&scopes,at))?;
             if is_pair {tx.execute("UPDATE pair_code SET consumed_at_ms=?2,consumed_by_device_id=?3 WHERE code_hash=?1",(code_hash,at,&id2))?;}
@@ -805,110 +739,5 @@ mod csrf_seed_tests {
     }
 }
 
-/// 仅在调用者指定的目录操作，测试不访问真实家目录 / Only touch the supplied directory, never the real home in tests.
-pub fn load_or_create_key(directory: &Path) -> Result<String> {
-    use std::{fs, io::Write};
-    fs::create_dir_all(directory).map_err(|_| Error::internal())?;
-    secure_path(directory, true)?;
-    let path = directory.join("auth.key");
-    if path.exists() {
-        secure_path(&path, false)?;
-        let key = fs::read_to_string(&path).map_err(|_| Error::internal())?;
-        if !valid_secret(&key) {
-            return Err(Error::invalid());
-        }
-        return Ok(key);
-    }
-    let key = random_secret()?;
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&path).map_err(|_| Error::internal())?;
-    file.write_all(key.as_bytes()).map_err(|_| Error::internal())?;
-    file.sync_all().map_err(|_| Error::internal())?;
-    drop(file);
-    secure_path(&path, false)?;
-    Ok(key)
-}
-#[cfg(unix)]
-fn secure_path(path: &Path, directory: bool) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(if directory { 0o700 } else { 0o400 }))
-        .map_err(|_| Error::internal())
-}
-#[cfg(windows)]
-fn secure_path(path: &Path, directory: bool) -> Result<()> {
-    use std::{os::windows::ffi::OsStrExt, ptr};
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, LocalFree},
-        Security::{
-            Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW},
-            GetTokenInformation, SetFileSecurityW, TokenUser, DACL_SECURITY_INFORMATION,
-            PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
-        },
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
-    };
-    // 所有权限定的受保护 DACL，移除继承 / Protected owner-only DACL, no inherited grants.
-    unsafe {
-        let mut token = ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return Err(Error::internal());
-        }
-        let mut needed = 0;
-        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
-        let mut data = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
-        let ok = GetTokenInformation(token, TokenUser, data.as_mut_ptr().cast(), needed, &mut needed);
-        CloseHandle(token);
-        if ok == 0 {
-            return Err(Error::internal());
-        }
-        let user = &*(data.as_ptr().cast::<TOKEN_USER>());
-        let mut sid = ptr::null_mut();
-        if ConvertSidToStringSidW(user.User.Sid, &mut sid) == 0 {
-            return Err(Error::internal());
-        }
-        let mut len = 0;
-        while *sid.add(len) != 0 {
-            len += 1;
-        }
-        let sid_text = String::from_utf16_lossy(std::slice::from_raw_parts(sid, len));
-        LocalFree(sid.cast());
-        let rights = if directory { "OICI;FA" } else { ";FR" };
-        let sddl: Vec<u16> = format!("D:P(A;{rights};;;{sid_text})").encode_utf16().chain(Some(0)).collect();
-        let mut sd = ptr::null_mut();
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, ptr::null_mut()) == 0 {
-            return Err(Error::internal());
-        }
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let ok = SetFileSecurityW(wide.as_ptr(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd);
-        LocalFree(sd);
-        if ok == 0 {
-            return Err(Error::internal());
-        }
-        Ok(())
-    }
-}
-
-#[test]
-fn pairing_window_is_bounded_and_reopens_without_timers() {
-    let mut attempts = PairAttempts::default();
-    for now in 0..12 {
-        assert!(attempts.admit(now));
-    }
-    assert!(!attempts.admit(59_999));
-    assert!(attempts.admit(60_000));
-    assert!(!attempts.admit(60_000));
-    assert!(attempts.admit(60_001));
-    assert_eq!(attempts.0.len(), 12);
-}
-
-#[test]
-fn typed_pair_codes_map_confusable_letters_to_digits() {
-    assert_eq!(canonical_pair_code("IOAO-BLCO").as_deref(), Some("10A0B1C0"));
-    assert_eq!(canonical_pair_code("ioao blco").as_deref(), Some("10A0B1C0"));
-    assert_eq!(canonical_pair_code("UUUU-UUUU"), None);
-}
+#[cfg(test)]
+mod tests;

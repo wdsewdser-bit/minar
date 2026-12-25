@@ -1,0 +1,14 @@
+/*
+ * What only one of the two layouts shows. Loaded last: at the same weight it wins over the display of any part.
+ */
+@media (min-width: 768px) {
+  .mobile-only {
+    display: none;
+  }
+}
+
+@media (max-width: 767px) {
+  .desktop-only {
+    display: none;
+  }
+}

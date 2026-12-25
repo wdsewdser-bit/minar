@@ -1,5 +1,5 @@
 //! Direct Codex/OpenCode-compatible OAuth. Pinned endpoints, client id and catalog version follow.
-use super::{auth::unix_now, AuthError, CodeExchange, OAuthConfig, OAuthTransport, TokenSet};
+use super::{auth::unix_now, AuthError, AuthManager, CodeExchange, OAuthConfig, OAuthTransport, TokenSet};
 use crate::BoxFuture;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
@@ -13,6 +13,25 @@ pub const QUOTA_BUCKET: &str = "chatgpt:subscription";
 /// Catalog compatibility version, not our User-Agent. Audited release rust-v0.177.1.
 pub const CATALOG_VERSION: &str = "0.177.1";
 pub const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+
+/// Reads a JSON document of the backend as the account of `auth`.
+pub(super) async fn get_json(auth: &AuthManager, url: &str) -> Result<Value, AuthError> {
+    let client = client();
+    let send = |token: String| {
+        let request = client.get(url).bearer_auth(token);
+        request.header("chatgpt-account-id", auth.account_id()).header("originator", "harness").send()
+    };
+    let refused = |answer: &Result<reqwest::Response, _>| {
+        answer.as_ref().is_ok_and(|response| response.status() == reqwest::StatusCode::UNAUTHORIZED)
+    };
+    let response = auth.with_token(send, refused).await?.map_err(|_| AuthError::Temporary)?;
+    match response.status().as_u16() {
+        200..=299 => response.json().await.map_err(|_| AuthError::Temporary),
+        401 | 403 => Err(AuthError::LoginRequired),
+        _ => Err(AuthError::Temporary),
+    }
+}
+
 #[derive(Clone)]
 pub struct NativeOAuth {
     client: reqwest::Client,
@@ -40,12 +59,12 @@ impl NativeOAuth {
         let status = response.status();
         if !status.is_success() {
             // Deliberately never propagate the provider's raw body, URLs or credentials.
-            return Err(if status.as_u16() == 400 || status.as_u16() == 401 || status.as_u16() == 403 {
-                AuthError::Permanent
-            } else if previous.is_some() {
-                AuthError::RefreshUncertain
-            } else {
-                AuthError::Temporary
+            return Err(match status.as_u16() {
+                400 | 401 | 403 => AuthError::Permanent,
+                // Turned away before the request was worked on: the refresh token is still good.
+                429 | 503 => AuthError::Temporary,
+                _ if previous.is_some() => AuthError::RefreshUncertain,
+                _ => AuthError::Temporary,
             });
         }
         let value: Value = response.json().await.map_err(|_| AuthError::InvalidTokens)?;
@@ -60,9 +79,20 @@ impl NativeOAuth {
             .await
             .map_err(|_| AuthError::Temporary)?;
         if !response.status().is_success() {
-            return Err(AuthError::AuthorizationDenied);
+            return Err(refused(response.status()));
         }
         response.json().await.map_err(|_| AuthError::InvalidTokens)
+    }
+    /// Asks until the user has confirmed the code. A passing network or server error costs one round, not the login.
+    pub async fn device_approval(&self, id: &str, code: &str, interval: Duration) -> Result<TokenSet, AuthError> {
+        loop {
+            tokio::time::sleep(interval).await;
+            match self.device_poll(id, code).await {
+                Ok(Some(tokens)) => return Ok(tokens),
+                Ok(None) | Err(AuthError::Temporary) => {}
+                Err(error) => return Err(error),
+            }
+        }
     }
     pub async fn device_poll(&self, id: &str, code: &str) -> Result<Option<TokenSet>, AuthError> {
         let response = self
@@ -76,7 +106,7 @@ impl NativeOAuth {
             return Ok(None);
         }
         if !response.status().is_success() {
-            return Err(AuthError::AuthorizationDenied);
+            return Err(refused(response.status()));
         }
         let value: Value = response.json().await.map_err(|_| AuthError::InvalidTokens)?;
         self.exchange(CodeExchange {
@@ -152,6 +182,13 @@ pub fn browser_url(url: &str) -> Result<String, AuthError> {
         .append_pair("codex_cli_simplified_flow", "true")
         .append_pair("originator", "harness");
     Ok(url.into())
+}
+fn refused(status: reqwest::StatusCode) -> AuthError {
+    if status.as_u16() == 429 || status.is_server_error() {
+        AuthError::Temporary
+    } else {
+        AuthError::AuthorizationDenied
+    }
 }
 fn required(v: &Value, key: &str) -> Result<String, AuthError> {
     v[key]

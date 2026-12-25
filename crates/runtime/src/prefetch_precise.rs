@@ -1,10 +1,9 @@
 //! High-confidence local evidence: no fuzzy grep, ledger anchors or head fallback.
-use crate::prefetch::{HotFile, SliceCoordinate};
+use crate::prefetch::{HotFile, SliceCoordinate, MAX_FILE_BYTES};
 use harness_tools::files::{compute_blake3, resolve_workspace_path};
 use regex::{Captures, Regex};
 use std::{collections::BTreeSet, path::Path, sync::OnceLock};
 
-const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SLICES: usize = 8;
 
 fn file_requests(user: &str) -> impl Iterator<Item = Captures<'_>> {

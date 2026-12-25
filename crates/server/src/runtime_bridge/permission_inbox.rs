@@ -19,11 +19,7 @@ impl RuntimeService {
             // This live broker is authoritative: an old request event or a stale
             // client's materialized timeline cannot make a closed gate actionable.
             let all = self.permissions.entries.lock().expect("permissions");
-            for entry in all.values().filter(|entry| {
-                entry.resolved_decision.is_none()
-                    && entry.expires_at_ms > now
-                    && entry.waiter.as_ref().is_none_or(|waiter| !waiter.is_closed())
-            }) {
+            for entry in all.values().filter(|entry| entry.expires_at_ms > now && entry.awaits_answer()) {
                 let group = groups
                     .entry(entry.session_id.clone())
                     .or_insert(Waiting { count: 0, next_expires_at_ms: entry.expires_at_ms });
@@ -63,7 +59,7 @@ impl RuntimeService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime_bridge::w11_review_tests::{command, Fixture};
+    use crate::runtime_bridge::test_support::{command, Fixture};
     use harness_types::DeviceScope::{Approve, Read};
 
     fn session(f: &Fixture, label: &str) -> String {

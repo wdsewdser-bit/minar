@@ -8,7 +8,7 @@ fn fixture() -> (tempfile::TempDir, Server) {
     let store = Store::open(config).unwrap();
     let allowlist = Allowlist::new(vec!["127.0.0.1:8787".into()], vec!["http://127.0.0.1:8787".into()]).unwrap();
     let server = Server::new(store, allowlist).unwrap();
-    *server.lan_entries.write().unwrap() = vec![None, None];
+    *server.lan_entries.write().unwrap() = vec![LanEntry::default(); 2];
     (dir, server)
 }
 
@@ -46,7 +46,22 @@ async fn both_unavailable_pair_entry_is_explicitly_not_ready() {
 }
 
 #[tokio::test]
-async fn r2_loopback_browser_login_requires_listener_origin_host_and_post() {
+async fn a_port_in_use_is_named_but_a_network_that_is_not_up_yet_is_not() {
+    let (_dir, server) = fixture();
+    let addr = "192.168.1.6:8787".parse().unwrap();
+    let reason = || server.phone_pair_info("ABCD-EFGH", 123)["phone_entry_reason"].as_str().unwrap().to_owned();
+    server.report_lan_problem(0, addr, &std::io::ErrorKind::AddrNotAvailable.into());
+    assert!(!reason().contains("192.168.1.6"), "{}", reason());
+    server.report_lan_problem(1, addr, &std::io::ErrorKind::AddrInUse.into());
+    assert!(reason().contains("192.168.1.6:8787") && reason().contains("in use"), "{}", reason());
+    // The other address works, or this one does later.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    server.register_lan_listener(1, &listener).unwrap();
+    assert!(!reason().contains("192.168.1.6"), "{}", reason());
+}
+
+#[tokio::test]
+async fn loopback_browser_login_requires_the_origin_and_host_of_the_listener_and_a_post() {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
     let (_dir, mut server) = fixture();
@@ -81,7 +96,7 @@ async fn r2_loopback_browser_login_requires_listener_origin_host_and_post() {
 }
 
 #[tokio::test]
-async fn r2_browser_cookie_names_isolate_two_ports_even_in_same_store() {
+async fn browser_cookie_names_isolate_two_ports_even_in_the_same_store() {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
     let (_dir, server) = fixture();
@@ -188,7 +203,8 @@ async fn local_browser_reuses_persisted_identity_rotates_credentials_and_preserv
     let at = auth::now_ms();
     let master = auth::random_secret().unwrap();
     server.auth.bootstrap(&master, at).unwrap();
-    let (legacy, legacy_token) = server.auth.consume(&master, "Local browser", "web", true, at).unwrap();
+    let (legacy, legacy_token) =
+        server.auth.consume(&master, "Local browser", "web", PairSource::LocalPage, at).unwrap();
     let (first, mut session, mut browser) =
         browser_grant(browser_login(&server, "/auth/local/browser", None, json!({}), false).await).await;
     for _ in 0..26 {
@@ -319,7 +335,7 @@ async fn local_cli_login_reuses_device_rotates_token_and_rejects_lan_and_cross_s
         assert!(!request(&server, lan, origin, site).await.status().is_success());
     }
     // A revoked identity is not resurrected; the next local login establishes one new active identity.
-    server.auth.revoke(&server.auth.local_admin().unwrap(), device.id.as_str(), auth::now_ms()).unwrap();
+    server.auth.revoke(&server.auth.local_admin().unwrap(), device.id.as_str(), auth::now_ms(), None).unwrap();
     let (replacement, _) = server.auth.login_local_cli(auth::now_ms()).unwrap();
     assert_ne!(replacement.device_id, device.id);
 }

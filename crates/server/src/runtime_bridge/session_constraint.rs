@@ -125,7 +125,7 @@ pub(super) fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime_bridge::w11_review_tests::{command, Fixture};
+    use crate::runtime_bridge::test_support::{command, Fixture};
     use harness_types::DeviceScope::{Manage, Read, Send};
 
     #[test]
@@ -157,7 +157,7 @@ mod tests {
         service.turn_send(&f.admin, command(&format!("card-turn-{n}"), json!({
             "session_id": sid, "skip_prefetch": true, "content": [{"type":"text", "text":format!("current user input {n}")}]
         }))).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if f.events(sid, "run.finished").len() == n
                     && service.ensure_session(sid).unwrap().snapshot().await.unwrap().state

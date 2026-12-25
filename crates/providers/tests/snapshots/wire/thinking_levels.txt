@@ -1,0 +1,329 @@
+anthropic anthropic/claude-fable-5-2 Off {"max_tokens":32000,"model":"claude-fable-5-2","output_config":{"effort":"low"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-fable-5-2 Low {"max_tokens":32000,"model":"claude-fable-5-2","output_config":{"effort":"low"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-fable-5-2 Medium {"max_tokens":32000,"model":"claude-fable-5-2","output_config":{"effort":"medium"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-fable-5-2 High {"max_tokens":32000,"model":"claude-fable-5-2","output_config":{"effort":"high"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-fable-5-2 XHigh {"max_tokens":32000,"model":"claude-fable-5-2","output_config":{"effort":"xhigh"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-fable-5-2 Max {"max_tokens":32000,"model":"claude-fable-5-2","output_config":{"effort":"max"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-fable-5-2 Persistent {"max_tokens":32000,"model":"claude-fable-5-2","output_config":{"effort":"max"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-haiku-5-5 Off {"max_tokens":32000,"model":"claude-haiku-5-5","stream":true,"thinking":{"type":"disabled"}}
+anthropic anthropic/claude-haiku-5-5 Low {"max_tokens":32000,"model":"claude-haiku-5-5","output_config":{"effort":"low"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-haiku-5-5 Medium {"max_tokens":32000,"model":"claude-haiku-5-5","output_config":{"effort":"medium"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-haiku-5-5 High {"max_tokens":32000,"model":"claude-haiku-5-5","output_config":{"effort":"high"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-haiku-5-5 XHigh {"max_tokens":32000,"model":"claude-haiku-5-5","output_config":{"effort":"high"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-haiku-5-5 Max {"max_tokens":32000,"model":"claude-haiku-5-5","output_config":{"effort":"high"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-haiku-5-5 Persistent {"max_tokens":32000,"model":"claude-haiku-5-5","output_config":{"effort":"high"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-opus-5-6 Off {"max_tokens":32000,"model":"claude-opus-5-6","output_config":{"effort":"low"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-opus-5-6 Low {"max_tokens":32000,"model":"claude-opus-5-6","output_config":{"effort":"low"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-opus-5-6 Medium {"max_tokens":32000,"model":"claude-opus-5-6","output_config":{"effort":"medium"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-opus-5-6 High {"max_tokens":32000,"model":"claude-opus-5-6","output_config":{"effort":"high"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-opus-5-6 XHigh {"max_tokens":32000,"model":"claude-opus-5-6","output_config":{"effort":"xhigh"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-opus-5-6 Max {"max_tokens":32000,"model":"claude-opus-5-6","output_config":{"effort":"max"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-opus-5-6 Persistent {"max_tokens":32000,"model":"claude-opus-5-6","output_config":{"effort":"max"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-sonnet-5-6 Off {"max_tokens":32000,"model":"claude-sonnet-5-6","output_config":{"effort":"low"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-sonnet-5-6 Low {"max_tokens":32000,"model":"claude-sonnet-5-6","output_config":{"effort":"low"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-sonnet-5-6 Medium {"max_tokens":32000,"model":"claude-sonnet-5-6","output_config":{"effort":"medium"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-sonnet-5-6 High {"max_tokens":32000,"model":"claude-sonnet-5-6","output_config":{"effort":"high"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-sonnet-5-6 XHigh {"max_tokens":32000,"model":"claude-sonnet-5-6","output_config":{"effort":"xhigh"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-sonnet-5-6 Max {"max_tokens":32000,"model":"claude-sonnet-5-6","output_config":{"effort":"max"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/claude-sonnet-5-6 Persistent {"max_tokens":32000,"model":"claude-sonnet-5-6","output_config":{"effort":"max"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/vendor-model-without-an-entry Off {"max_tokens":32000,"model":"vendor-model-without-an-entry","stream":true,"thinking":{"type":"disabled"}}
+anthropic anthropic/vendor-model-without-an-entry Low {"max_tokens":32000,"model":"vendor-model-without-an-entry","output_config":{"effort":"low"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/vendor-model-without-an-entry Medium {"max_tokens":32000,"model":"vendor-model-without-an-entry","output_config":{"effort":"medium"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/vendor-model-without-an-entry High {"max_tokens":32000,"model":"vendor-model-without-an-entry","output_config":{"effort":"high"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/vendor-model-without-an-entry XHigh {"max_tokens":32000,"model":"vendor-model-without-an-entry","output_config":{"effort":"xhigh"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/vendor-model-without-an-entry Max {"max_tokens":32000,"model":"vendor-model-without-an-entry","output_config":{"effort":"max"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+anthropic anthropic/vendor-model-without-an-entry Persistent {"max_tokens":32000,"model":"vendor-model-without-an-entry","output_config":{"effort":"max"},"stream":true,"thinking":{"display":"summarized","type":"adaptive"}}
+responses deepseek/deepseek-chat Off {"max_output_tokens":32000,"model":"deepseek-chat","reasoning":{"effort":"none"},"stream":true}
+responses deepseek/deepseek-chat Low {"max_output_tokens":32000,"model":"deepseek-chat","reasoning":{"effort":"low"},"stream":true}
+responses deepseek/deepseek-chat Medium {"max_output_tokens":32000,"model":"deepseek-chat","reasoning":{"effort":"medium"},"stream":true}
+responses deepseek/deepseek-chat High {"max_output_tokens":32000,"model":"deepseek-chat","reasoning":{"effort":"high"},"stream":true}
+responses deepseek/deepseek-chat XHigh {"max_output_tokens":32000,"model":"deepseek-chat","reasoning":{"effort":"max"},"stream":true}
+responses deepseek/deepseek-chat Max {"max_output_tokens":32000,"model":"deepseek-chat","reasoning":{"effort":"max"},"stream":true}
+responses deepseek/deepseek-chat Persistent {"max_output_tokens":32000,"model":"deepseek-chat","reasoning":{"effort":"max"},"stream":true}
+responses deepseek/deepseek-flash Off {"max_output_tokens":32000,"model":"deepseek-flash","reasoning":{"effort":"none"},"stream":true}
+responses deepseek/deepseek-flash Low {"max_output_tokens":32000,"model":"deepseek-flash","reasoning":{"effort":"low"},"stream":true}
+responses deepseek/deepseek-flash Medium {"max_output_tokens":32000,"model":"deepseek-flash","reasoning":{"effort":"medium"},"stream":true}
+responses deepseek/deepseek-flash High {"max_output_tokens":32000,"model":"deepseek-flash","reasoning":{"effort":"high"},"stream":true}
+responses deepseek/deepseek-flash XHigh {"max_output_tokens":32000,"model":"deepseek-flash","reasoning":{"effort":"max"},"stream":true}
+responses deepseek/deepseek-flash Max {"max_output_tokens":32000,"model":"deepseek-flash","reasoning":{"effort":"max"},"stream":true}
+responses deepseek/deepseek-flash Persistent {"max_output_tokens":32000,"model":"deepseek-flash","reasoning":{"effort":"max"},"stream":true}
+responses deepseek/deepseek-reasoner Off {"max_output_tokens":32000,"model":"deepseek-reasoner","stream":true}
+responses deepseek/deepseek-reasoner Low {"max_output_tokens":32000,"model":"deepseek-reasoner","stream":true}
+responses deepseek/deepseek-reasoner Medium {"max_output_tokens":32000,"model":"deepseek-reasoner","stream":true}
+responses deepseek/deepseek-reasoner High {"max_output_tokens":32000,"model":"deepseek-reasoner","reasoning":{"effort":"high"},"stream":true}
+responses deepseek/deepseek-reasoner XHigh {"max_output_tokens":32000,"model":"deepseek-reasoner","reasoning":{"effort":"high"},"stream":true}
+responses deepseek/deepseek-reasoner Max {"max_output_tokens":32000,"model":"deepseek-reasoner","reasoning":{"effort":"high"},"stream":true}
+responses deepseek/deepseek-reasoner Persistent {"max_output_tokens":32000,"model":"deepseek-reasoner","reasoning":{"effort":"high"},"stream":true}
+responses deepseek/deepseek-v4-pro Off {"max_output_tokens":32000,"model":"deepseek-v4-pro","reasoning":{"effort":"none"},"stream":true}
+responses deepseek/deepseek-v4-pro Low {"max_output_tokens":32000,"model":"deepseek-v4-pro","reasoning":{"effort":"low"},"stream":true}
+responses deepseek/deepseek-v4-pro Medium {"max_output_tokens":32000,"model":"deepseek-v4-pro","reasoning":{"effort":"medium"},"stream":true}
+responses deepseek/deepseek-v4-pro High {"max_output_tokens":32000,"model":"deepseek-v4-pro","reasoning":{"effort":"high"},"stream":true}
+responses deepseek/deepseek-v4-pro XHigh {"max_output_tokens":32000,"model":"deepseek-v4-pro","reasoning":{"effort":"max"},"stream":true}
+responses deepseek/deepseek-v4-pro Max {"max_output_tokens":32000,"model":"deepseek-v4-pro","reasoning":{"effort":"max"},"stream":true}
+responses deepseek/deepseek-v4-pro Persistent {"max_output_tokens":32000,"model":"deepseek-v4-pro","reasoning":{"effort":"max"},"stream":true}
+responses deepseek/ds4.1-flash Off {"max_output_tokens":32000,"model":"ds4.1-flash","reasoning":{"effort":"none"},"stream":true}
+responses deepseek/ds4.1-flash Low {"max_output_tokens":32000,"model":"ds4.1-flash","reasoning":{"effort":"low"},"stream":true}
+responses deepseek/ds4.1-flash Medium {"max_output_tokens":32000,"model":"ds4.1-flash","reasoning":{"effort":"medium"},"stream":true}
+responses deepseek/ds4.1-flash High {"max_output_tokens":32000,"model":"ds4.1-flash","reasoning":{"effort":"high"},"stream":true}
+responses deepseek/ds4.1-flash XHigh {"max_output_tokens":32000,"model":"ds4.1-flash","reasoning":{"effort":"max"},"stream":true}
+responses deepseek/ds4.1-flash Max {"max_output_tokens":32000,"model":"ds4.1-flash","reasoning":{"effort":"max"},"stream":true}
+responses deepseek/ds4.1-flash Persistent {"max_output_tokens":32000,"model":"ds4.1-flash","reasoning":{"effort":"max"},"stream":true}
+responses deepseek/ds4.1f Off {"max_output_tokens":32000,"model":"ds4.1f","reasoning":{"effort":"none"},"stream":true}
+responses deepseek/ds4.1f Low {"max_output_tokens":32000,"model":"ds4.1f","reasoning":{"effort":"low"},"stream":true}
+responses deepseek/ds4.1f Medium {"max_output_tokens":32000,"model":"ds4.1f","reasoning":{"effort":"medium"},"stream":true}
+responses deepseek/ds4.1f High {"max_output_tokens":32000,"model":"ds4.1f","reasoning":{"effort":"high"},"stream":true}
+responses deepseek/ds4.1f XHigh {"max_output_tokens":32000,"model":"ds4.1f","reasoning":{"effort":"max"},"stream":true}
+responses deepseek/ds4.1f Max {"max_output_tokens":32000,"model":"ds4.1f","reasoning":{"effort":"max"},"stream":true}
+responses deepseek/ds4.1f Persistent {"max_output_tokens":32000,"model":"ds4.1f","reasoning":{"effort":"max"},"stream":true}
+responses openai/gpt-4.1 Off {"max_output_tokens":32000,"model":"gpt-4.1","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","stream":true}
+responses openai/gpt-4.1 Low {"refused":"capability unsupported: reasoning=Low on non-reasoning model gpt-4.1"}
+responses openai/gpt-4.1 Medium {"refused":"capability unsupported: reasoning=Medium on non-reasoning model gpt-4.1"}
+responses openai/gpt-4.1 High {"refused":"capability unsupported: reasoning=High on non-reasoning model gpt-4.1"}
+responses openai/gpt-4.1 XHigh {"refused":"capability unsupported: reasoning=XHigh on non-reasoning model gpt-4.1"}
+responses openai/gpt-4.1 Max {"max_output_tokens":32000,"model":"gpt-4.1","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","stream":true}
+responses openai/gpt-4.1 Persistent {"refused":"capability unsupported: reasoning=Persistent on non-reasoning model gpt-4.1"}
+responses openai/gpt-5 Off {"refused":"capability unsupported: thinking=off on reasoning-only model gpt-5"}
+responses openai/gpt-5 Low {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-5","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"low","summary":"auto"},"stream":true}
+responses openai/gpt-5 Medium {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-5","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"medium","summary":"auto"},"stream":true}
+responses openai/gpt-5 High {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-5","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"high","summary":"auto"},"stream":true}
+responses openai/gpt-5 XHigh {"refused":"capability unsupported: thinking=xhigh on model gpt-5"}
+responses openai/gpt-5 Max {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-5","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"high","summary":"auto"},"stream":true}
+responses openai/gpt-5 Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent is not a standard effort"}
+responses openai/gpt-5-mini Off {"refused":"capability unsupported: thinking=off on reasoning-only model gpt-5-mini"}
+responses openai/gpt-5-mini Low {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-5-mini","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"low","summary":"auto"},"stream":true}
+responses openai/gpt-5-mini Medium {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-5-mini","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"medium","summary":"auto"},"stream":true}
+responses openai/gpt-5-mini High {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-5-mini","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"high","summary":"auto"},"stream":true}
+responses openai/gpt-5-mini XHigh {"refused":"capability unsupported: thinking=xhigh on model gpt-5-mini"}
+responses openai/gpt-5-mini Max {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-5-mini","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"high","summary":"auto"},"stream":true}
+responses openai/gpt-5-mini Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent is not a standard effort"}
+responses openai/gpt-5.6-sol Off {"max_output_tokens":32000,"model":"gpt-5.6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"none"},"stream":true}
+responses openai/gpt-5.6-sol Low {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-5.6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"low","summary":"auto"},"stream":true}
+responses openai/gpt-5.6-sol Medium {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-5.6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"medium","summary":"auto"},"stream":true}
+responses openai/gpt-5.6-sol High {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-5.6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"high","summary":"auto"},"stream":true}
+responses openai/gpt-5.6-sol XHigh {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-5.6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"xhigh","summary":"auto"},"stream":true}
+responses openai/gpt-5.6-sol Max {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-5.6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"max","summary":"auto"},"stream":true}
+responses openai/gpt-5.6-sol Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent is not a standard effort"}
+responses openai/gpt-6-astra Off {"max_output_tokens":32000,"model":"gpt-6-astra","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"none"},"stream":true}
+responses openai/gpt-6-astra Low {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-6-astra","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"low","summary":"auto"},"stream":true}
+responses openai/gpt-6-astra Medium {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-6-astra","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"medium","summary":"auto"},"stream":true}
+responses openai/gpt-6-astra High {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-6-astra","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"high","summary":"auto"},"stream":true}
+responses openai/gpt-6-astra XHigh {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-6-astra","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"xhigh","summary":"auto"},"stream":true}
+responses openai/gpt-6-astra Max {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-6-astra","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"max","summary":"auto"},"stream":true}
+responses openai/gpt-6-astra Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent is not a standard effort"}
+responses openai/gpt-6-sol Off {"max_output_tokens":32000,"model":"gpt-6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"none"},"stream":true}
+responses openai/gpt-6-sol Low {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"low","summary":"auto"},"stream":true}
+responses openai/gpt-6-sol Medium {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"medium","summary":"auto"},"stream":true}
+responses openai/gpt-6-sol High {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"high","summary":"auto"},"stream":true}
+responses openai/gpt-6-sol XHigh {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"xhigh","summary":"auto"},"stream":true}
+responses openai/gpt-6-sol Max {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"max","summary":"auto"},"stream":true}
+responses openai/gpt-6-sol Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent is not a standard effort"}
+responses openai/gpt-6.1-sol Off {"max_output_tokens":32000,"model":"gpt-6.1-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"none"},"stream":true}
+responses openai/gpt-6.1-sol Low {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-6.1-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"low","summary":"auto"},"stream":true}
+responses openai/gpt-6.1-sol Medium {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-6.1-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"medium","summary":"auto"},"stream":true}
+responses openai/gpt-6.1-sol High {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-6.1-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"high","summary":"auto"},"stream":true}
+responses openai/gpt-6.1-sol XHigh {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-6.1-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"xhigh","summary":"auto"},"stream":true}
+responses openai/gpt-6.1-sol Max {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"gpt-6.1-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"max","summary":"auto"},"stream":true}
+responses openai/gpt-6.1-sol Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent is not a standard effort"}
+responses openai/o3 Off {"refused":"capability unsupported: thinking=off on reasoning-only model o3"}
+responses openai/o3 Low {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"o3","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"low","summary":"auto"},"stream":true}
+responses openai/o3 Medium {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"o3","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"medium","summary":"auto"},"stream":true}
+responses openai/o3 High {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"o3","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"high","summary":"auto"},"stream":true}
+responses openai/o3 XHigh {"refused":"capability unsupported: thinking=xhigh on model o3"}
+responses openai/o3 Max {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"o3","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"high","summary":"auto"},"stream":true}
+responses openai/o3 Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent is not a standard effort"}
+responses openai/vendor-model-without-an-entry Off {"max_output_tokens":32000,"model":"vendor-model-without-an-entry","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"none"},"stream":true}
+responses openai/vendor-model-without-an-entry Low {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"vendor-model-without-an-entry","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"low","summary":"auto"},"stream":true}
+responses openai/vendor-model-without-an-entry Medium {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"vendor-model-without-an-entry","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"medium","summary":"auto"},"stream":true}
+responses openai/vendor-model-without-an-entry High {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"vendor-model-without-an-entry","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"high","summary":"auto"},"stream":true}
+responses openai/vendor-model-without-an-entry XHigh {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"vendor-model-without-an-entry","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"xhigh","summary":"auto"},"stream":true}
+responses openai/vendor-model-without-an-entry Max {"include":["reasoning.encrypted_content"],"max_output_tokens":32000,"model":"vendor-model-without-an-entry","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning":{"effort":"xhigh","summary":"auto"},"stream":true}
+responses openai/vendor-model-without-an-entry Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent is not a standard effort"}
+chat-openai deepseek/deepseek-chat Off {"refused":"capability unsupported: non-OpenAI model deepseek-chat on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-chat Low {"refused":"capability unsupported: non-OpenAI model deepseek-chat on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-chat Medium {"refused":"capability unsupported: non-OpenAI model deepseek-chat on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-chat High {"refused":"capability unsupported: non-OpenAI model deepseek-chat on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-chat XHigh {"refused":"capability unsupported: non-OpenAI model deepseek-chat on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-chat Max {"refused":"capability unsupported: non-OpenAI model deepseek-chat on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-chat Persistent {"refused":"capability unsupported: non-OpenAI model deepseek-chat on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-flash Off {"refused":"capability unsupported: non-OpenAI model deepseek-flash on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-flash Low {"refused":"capability unsupported: non-OpenAI model deepseek-flash on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-flash Medium {"refused":"capability unsupported: non-OpenAI model deepseek-flash on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-flash High {"refused":"capability unsupported: non-OpenAI model deepseek-flash on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-flash XHigh {"refused":"capability unsupported: non-OpenAI model deepseek-flash on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-flash Max {"refused":"capability unsupported: non-OpenAI model deepseek-flash on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-flash Persistent {"refused":"capability unsupported: non-OpenAI model deepseek-flash on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-reasoner Off {"refused":"capability unsupported: non-OpenAI model deepseek-reasoner on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-reasoner Low {"refused":"capability unsupported: non-OpenAI model deepseek-reasoner on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-reasoner Medium {"refused":"capability unsupported: non-OpenAI model deepseek-reasoner on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-reasoner High {"refused":"capability unsupported: non-OpenAI model deepseek-reasoner on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-reasoner XHigh {"refused":"capability unsupported: non-OpenAI model deepseek-reasoner on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-reasoner Max {"refused":"capability unsupported: non-OpenAI model deepseek-reasoner on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-reasoner Persistent {"refused":"capability unsupported: non-OpenAI model deepseek-reasoner on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-v4-pro Off {"refused":"capability unsupported: non-OpenAI model deepseek-v4-pro on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-v4-pro Low {"refused":"capability unsupported: non-OpenAI model deepseek-v4-pro on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-v4-pro Medium {"refused":"capability unsupported: non-OpenAI model deepseek-v4-pro on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-v4-pro High {"refused":"capability unsupported: non-OpenAI model deepseek-v4-pro on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-v4-pro XHigh {"refused":"capability unsupported: non-OpenAI model deepseek-v4-pro on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-v4-pro Max {"refused":"capability unsupported: non-OpenAI model deepseek-v4-pro on OpenAI Chat adapter"}
+chat-openai deepseek/deepseek-v4-pro Persistent {"refused":"capability unsupported: non-OpenAI model deepseek-v4-pro on OpenAI Chat adapter"}
+chat-openai deepseek/ds4.1-flash Off {"refused":"capability unsupported: non-OpenAI model ds4.1-flash on OpenAI Chat adapter"}
+chat-openai deepseek/ds4.1-flash Low {"refused":"capability unsupported: non-OpenAI model ds4.1-flash on OpenAI Chat adapter"}
+chat-openai deepseek/ds4.1-flash Medium {"refused":"capability unsupported: non-OpenAI model ds4.1-flash on OpenAI Chat adapter"}
+chat-openai deepseek/ds4.1-flash High {"refused":"capability unsupported: non-OpenAI model ds4.1-flash on OpenAI Chat adapter"}
+chat-openai deepseek/ds4.1-flash XHigh {"refused":"capability unsupported: non-OpenAI model ds4.1-flash on OpenAI Chat adapter"}
+chat-openai deepseek/ds4.1-flash Max {"refused":"capability unsupported: non-OpenAI model ds4.1-flash on OpenAI Chat adapter"}
+chat-openai deepseek/ds4.1-flash Persistent {"refused":"capability unsupported: non-OpenAI model ds4.1-flash on OpenAI Chat adapter"}
+chat-openai deepseek/ds4.1f Off {"refused":"capability unsupported: non-OpenAI model ds4.1f on OpenAI Chat adapter"}
+chat-openai deepseek/ds4.1f Low {"refused":"capability unsupported: non-OpenAI model ds4.1f on OpenAI Chat adapter"}
+chat-openai deepseek/ds4.1f Medium {"refused":"capability unsupported: non-OpenAI model ds4.1f on OpenAI Chat adapter"}
+chat-openai deepseek/ds4.1f High {"refused":"capability unsupported: non-OpenAI model ds4.1f on OpenAI Chat adapter"}
+chat-openai deepseek/ds4.1f XHigh {"refused":"capability unsupported: non-OpenAI model ds4.1f on OpenAI Chat adapter"}
+chat-openai deepseek/ds4.1f Max {"refused":"capability unsupported: non-OpenAI model ds4.1f on OpenAI Chat adapter"}
+chat-openai deepseek/ds4.1f Persistent {"refused":"capability unsupported: non-OpenAI model ds4.1f on OpenAI Chat adapter"}
+chat-openai openai/gpt-4.1 Off {"max_completion_tokens":32000,"model":"gpt-4.1","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-4.1 Low {"refused":"capability unsupported: reasoning=Low on non-reasoning model gpt-4.1"}
+chat-openai openai/gpt-4.1 Medium {"refused":"capability unsupported: reasoning=Medium on non-reasoning model gpt-4.1"}
+chat-openai openai/gpt-4.1 High {"refused":"capability unsupported: reasoning=High on non-reasoning model gpt-4.1"}
+chat-openai openai/gpt-4.1 XHigh {"refused":"capability unsupported: reasoning=XHigh on non-reasoning model gpt-4.1"}
+chat-openai openai/gpt-4.1 Max {"max_completion_tokens":32000,"model":"gpt-4.1","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-4.1 Persistent {"refused":"capability unsupported: reasoning=Persistent on non-reasoning model gpt-4.1"}
+chat-openai openai/gpt-5 Off {"refused":"capability unsupported: thinking=off on reasoning-only model gpt-5"}
+chat-openai openai/gpt-5 Low {"max_completion_tokens":32000,"model":"gpt-5","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"low","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-5 Medium {"max_completion_tokens":32000,"model":"gpt-5","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"medium","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-5 High {"max_completion_tokens":32000,"model":"gpt-5","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"high","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-5 XHigh {"refused":"capability unsupported: thinking=xhigh on model gpt-5"}
+chat-openai openai/gpt-5 Max {"max_completion_tokens":32000,"model":"gpt-5","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"high","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-5 Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent is not a standard effort"}
+chat-openai openai/gpt-5-mini Off {"refused":"capability unsupported: thinking=off on reasoning-only model gpt-5-mini"}
+chat-openai openai/gpt-5-mini Low {"max_completion_tokens":32000,"model":"gpt-5-mini","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"low","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-5-mini Medium {"max_completion_tokens":32000,"model":"gpt-5-mini","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"medium","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-5-mini High {"max_completion_tokens":32000,"model":"gpt-5-mini","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"high","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-5-mini XHigh {"refused":"capability unsupported: thinking=xhigh on model gpt-5-mini"}
+chat-openai openai/gpt-5-mini Max {"max_completion_tokens":32000,"model":"gpt-5-mini","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"high","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-5-mini Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent is not a standard effort"}
+chat-openai openai/gpt-5.6-sol Off {"max_completion_tokens":32000,"model":"gpt-5.6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"none","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-5.6-sol Low {"max_completion_tokens":32000,"model":"gpt-5.6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"low","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-5.6-sol Medium {"max_completion_tokens":32000,"model":"gpt-5.6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"medium","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-5.6-sol High {"max_completion_tokens":32000,"model":"gpt-5.6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"high","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-5.6-sol XHigh {"max_completion_tokens":32000,"model":"gpt-5.6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"xhigh","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-5.6-sol Max {"max_completion_tokens":32000,"model":"gpt-5.6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"max","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-5.6-sol Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent is not a standard effort"}
+chat-openai openai/gpt-6-astra Off {"max_completion_tokens":32000,"model":"gpt-6-astra","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"none","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-6-astra Low {"max_completion_tokens":32000,"model":"gpt-6-astra","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"low","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-6-astra Medium {"max_completion_tokens":32000,"model":"gpt-6-astra","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"medium","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-6-astra High {"max_completion_tokens":32000,"model":"gpt-6-astra","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"high","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-6-astra XHigh {"max_completion_tokens":32000,"model":"gpt-6-astra","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"xhigh","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-6-astra Max {"max_completion_tokens":32000,"model":"gpt-6-astra","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"max","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-6-astra Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent is not a standard effort"}
+chat-openai openai/gpt-6-sol Off {"max_completion_tokens":32000,"model":"gpt-6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"none","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-6-sol Low {"max_completion_tokens":32000,"model":"gpt-6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"low","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-6-sol Medium {"max_completion_tokens":32000,"model":"gpt-6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"medium","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-6-sol High {"max_completion_tokens":32000,"model":"gpt-6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"high","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-6-sol XHigh {"max_completion_tokens":32000,"model":"gpt-6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"xhigh","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-6-sol Max {"max_completion_tokens":32000,"model":"gpt-6-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"max","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-6-sol Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent is not a standard effort"}
+chat-openai openai/gpt-6.1-sol Off {"max_completion_tokens":32000,"model":"gpt-6.1-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"none","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-6.1-sol Low {"max_completion_tokens":32000,"model":"gpt-6.1-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"low","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-6.1-sol Medium {"max_completion_tokens":32000,"model":"gpt-6.1-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"medium","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-6.1-sol High {"max_completion_tokens":32000,"model":"gpt-6.1-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"high","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-6.1-sol XHigh {"max_completion_tokens":32000,"model":"gpt-6.1-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"xhigh","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-6.1-sol Max {"max_completion_tokens":32000,"model":"gpt-6.1-sol","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"max","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/gpt-6.1-sol Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent is not a standard effort"}
+chat-openai openai/o3 Off {"refused":"capability unsupported: thinking=off on reasoning-only model o3"}
+chat-openai openai/o3 Low {"max_completion_tokens":32000,"model":"o3","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"low","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/o3 Medium {"max_completion_tokens":32000,"model":"o3","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"medium","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/o3 High {"max_completion_tokens":32000,"model":"o3","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"high","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/o3 XHigh {"refused":"capability unsupported: thinking=xhigh on model o3"}
+chat-openai openai/o3 Max {"max_completion_tokens":32000,"model":"o3","prompt_cache_key":"minar-20972630e1f614a83f2ad4dd273f7707","reasoning_effort":"high","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/o3 Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent is not a standard effort"}
+chat-openai openai/vendor-model-without-an-entry Off {"max_completion_tokens":32000,"model":"vendor-model-without-an-entry","reasoning_effort":"none","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/vendor-model-without-an-entry Low {"max_completion_tokens":32000,"model":"vendor-model-without-an-entry","reasoning_effort":"low","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/vendor-model-without-an-entry Medium {"max_completion_tokens":32000,"model":"vendor-model-without-an-entry","reasoning_effort":"medium","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/vendor-model-without-an-entry High {"max_completion_tokens":32000,"model":"vendor-model-without-an-entry","reasoning_effort":"high","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/vendor-model-without-an-entry XHigh {"max_completion_tokens":32000,"model":"vendor-model-without-an-entry","reasoning_effort":"xhigh","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/vendor-model-without-an-entry Max {"max_completion_tokens":32000,"model":"vendor-model-without-an-entry","reasoning_effort":"xhigh","stream":true,"stream_options":{"include_usage":true}}
+chat-openai openai/vendor-model-without-an-entry Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent is not a standard effort"}
+chat-deepseek deepseek/deepseek-chat Off {"max_tokens":32000,"model":"deepseek-chat","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"disabled"}}
+chat-deepseek deepseek/deepseek-chat Low {"max_tokens":32000,"model":"deepseek-chat","reasoning_effort":"low","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/deepseek-chat Medium {"max_tokens":32000,"model":"deepseek-chat","reasoning_effort":"medium","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/deepseek-chat High {"max_tokens":32000,"model":"deepseek-chat","reasoning_effort":"high","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/deepseek-chat XHigh {"max_tokens":32000,"model":"deepseek-chat","reasoning_effort":"xhigh","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/deepseek-chat Max {"max_tokens":32000,"model":"deepseek-chat","reasoning_effort":"max","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/deepseek-chat Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent"}
+chat-deepseek deepseek/deepseek-flash Off {"max_tokens":32000,"model":"deepseek-flash","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"disabled"}}
+chat-deepseek deepseek/deepseek-flash Low {"max_tokens":32000,"model":"deepseek-flash","reasoning_effort":"low","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/deepseek-flash Medium {"max_tokens":32000,"model":"deepseek-flash","reasoning_effort":"medium","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/deepseek-flash High {"max_tokens":32000,"model":"deepseek-flash","reasoning_effort":"high","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/deepseek-flash XHigh {"max_tokens":32000,"model":"deepseek-flash","reasoning_effort":"xhigh","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/deepseek-flash Max {"max_tokens":32000,"model":"deepseek-flash","reasoning_effort":"max","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/deepseek-flash Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent"}
+chat-deepseek deepseek/deepseek-reasoner Off {"refused":"capability unsupported: thinking=off is not supported by always-on DeepSeek model deepseek-reasoner"}
+chat-deepseek deepseek/deepseek-reasoner Low {"max_tokens":32000,"model":"deepseek-reasoner","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/deepseek-reasoner Medium {"max_tokens":32000,"model":"deepseek-reasoner","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/deepseek-reasoner High {"max_tokens":32000,"model":"deepseek-reasoner","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/deepseek-reasoner XHigh {"max_tokens":32000,"model":"deepseek-reasoner","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/deepseek-reasoner Max {"max_tokens":32000,"model":"deepseek-reasoner","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/deepseek-reasoner Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent"}
+chat-deepseek deepseek/deepseek-v4-pro Off {"max_tokens":32000,"model":"deepseek-v4-pro","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"disabled"}}
+chat-deepseek deepseek/deepseek-v4-pro Low {"max_tokens":32000,"model":"deepseek-v4-pro","reasoning_effort":"low","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/deepseek-v4-pro Medium {"max_tokens":32000,"model":"deepseek-v4-pro","reasoning_effort":"medium","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/deepseek-v4-pro High {"max_tokens":32000,"model":"deepseek-v4-pro","reasoning_effort":"high","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/deepseek-v4-pro XHigh {"max_tokens":32000,"model":"deepseek-v4-pro","reasoning_effort":"xhigh","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/deepseek-v4-pro Max {"max_tokens":32000,"model":"deepseek-v4-pro","reasoning_effort":"max","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/deepseek-v4-pro Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent"}
+chat-deepseek deepseek/ds4.1-flash Off {"max_tokens":32000,"model":"ds4.1-flash","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"disabled"}}
+chat-deepseek deepseek/ds4.1-flash Low {"max_tokens":32000,"model":"ds4.1-flash","reasoning_effort":"low","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/ds4.1-flash Medium {"max_tokens":32000,"model":"ds4.1-flash","reasoning_effort":"medium","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/ds4.1-flash High {"max_tokens":32000,"model":"ds4.1-flash","reasoning_effort":"high","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/ds4.1-flash XHigh {"max_tokens":32000,"model":"ds4.1-flash","reasoning_effort":"xhigh","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/ds4.1-flash Max {"max_tokens":32000,"model":"ds4.1-flash","reasoning_effort":"max","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/ds4.1-flash Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent"}
+chat-deepseek deepseek/ds4.1f Off {"max_tokens":32000,"model":"ds4.1f","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"disabled"}}
+chat-deepseek deepseek/ds4.1f Low {"max_tokens":32000,"model":"ds4.1f","reasoning_effort":"low","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/ds4.1f Medium {"max_tokens":32000,"model":"ds4.1f","reasoning_effort":"medium","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/ds4.1f High {"max_tokens":32000,"model":"ds4.1f","reasoning_effort":"high","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/ds4.1f XHigh {"max_tokens":32000,"model":"ds4.1f","reasoning_effort":"xhigh","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/ds4.1f Max {"max_tokens":32000,"model":"ds4.1f","reasoning_effort":"max","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/ds4.1f Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent"}
+chat-deepseek deepseek/vendor-model-without-an-entry Off {"max_tokens":32000,"model":"vendor-model-without-an-entry","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"disabled"}}
+chat-deepseek deepseek/vendor-model-without-an-entry Low {"max_tokens":32000,"model":"vendor-model-without-an-entry","reasoning_effort":"low","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/vendor-model-without-an-entry Medium {"max_tokens":32000,"model":"vendor-model-without-an-entry","reasoning_effort":"medium","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/vendor-model-without-an-entry High {"max_tokens":32000,"model":"vendor-model-without-an-entry","reasoning_effort":"high","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/vendor-model-without-an-entry XHigh {"max_tokens":32000,"model":"vendor-model-without-an-entry","reasoning_effort":"xhigh","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/vendor-model-without-an-entry Max {"max_tokens":32000,"model":"vendor-model-without-an-entry","reasoning_effort":"max","stream":true,"stream_options":{"include_usage":true},"thinking":{"type":"enabled"}}
+chat-deepseek deepseek/vendor-model-without-an-entry Persistent {"refused":"capability unsupported: native ChatGPT 6.3 Persistent"}
+gemini agy/gemini-4-carbon Off {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"MINIMAL"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-4-carbon Low {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"LOW"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-4-carbon Medium {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"MEDIUM"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-4-carbon High {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-4-carbon XHigh {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-4-carbon Max {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-4-carbon Persistent {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"MINIMAL"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-4-hydrogen Off {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"MINIMAL"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-4-hydrogen Low {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"LOW"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-4-hydrogen Medium {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"MEDIUM"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-4-hydrogen High {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-4-hydrogen XHigh {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-4-hydrogen Max {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-4-hydrogen Persistent {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"MINIMAL"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-4-neon Off {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"MINIMAL"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-4-neon Low {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"LOW"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-4-neon Medium {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"MEDIUM"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-4-neon High {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-4-neon XHigh {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-4-neon Max {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-4-neon Persistent {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"MINIMAL"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-helium Off {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"MINIMAL"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-helium Low {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"LOW"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-helium Medium {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"MEDIUM"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-helium High {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-helium XHigh {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-helium Max {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/gemini-helium Persistent {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"MINIMAL"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/vendor-model-without-an-entry Off {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"MINIMAL"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/vendor-model-without-an-entry Low {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"LOW"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/vendor-model-without-an-entry Medium {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"MEDIUM"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/vendor-model-without-an-entry High {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/vendor-model-without-an-entry XHigh {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/vendor-model-without-an-entry Max {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"HIGH"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}
+gemini agy/vendor-model-without-an-entry Persistent {"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingLevel":"MINIMAL"}},"toolConfig":{"functionCallingConfig":{"mode":"AUTO"}}}

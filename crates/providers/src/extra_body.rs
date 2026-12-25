@@ -1,4 +1,4 @@
-//! 自定义请求参数：渠道级与模型级 JSON 深度合并 / Channel- and model-level custom request JSON, deep-merged.
+//! Channel- and model-level custom request JSON, deep-merged.
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 

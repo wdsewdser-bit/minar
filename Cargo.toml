@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.91"
 license = "MIT"
@@ -43,6 +43,8 @@ quote = "1"
 ratatui = { version = "0.29", default-features = false, features = ["crossterm", "unstable-rendered-line-info"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+# The TLS library of reqwest uses it too.
+ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
@@ -56,7 +58,6 @@ tokio = "1"
 tokio-tungstenite = "0.29"
 tokio-util = { version = "0.7", default-features = false }
 tower = { version = "0.5", features = ["util"] }
-tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 url = "2"
 windows-sys = "0.61"
 
@@ -94,6 +95,13 @@ debug = 0
 strip = "debuginfo"
 incremental = false
 codegen-units = 16
+
+# The program in a release archive: smaller and faster, but slow to build. Deployments use the profile above.
+[profile.dist]
+inherits = "release"
+lto = "thin"
+strip = "symbols"
+codegen-units = 1
 
 [profile.hot]
 inherits = "dev"

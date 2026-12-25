@@ -1,0 +1,225 @@
+.approval-inbox-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  min-height: 52px;
+  width: 100%;
+  padding: var(--s2) 0;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+}
+
+.approval-inbox-row > span {
+  min-width: 0;
+  display: grid;
+  overflow-wrap: anywhere;
+}
+
+.approval-inbox-row:hover {
+  background: var(--hover);
+}
+
+.approval-inbox-row .icon {
+  flex: none;
+}
+
+/* Approval card docked on the composer. */
+.approvals {
+  max-height: 42vh;
+  overflow-y: auto;
+  background: var(--attn-soft);
+  border-bottom: 1px solid var(--attn-line);
+  border-radius: calc(var(--r3) - 1px) calc(var(--r3) - 1px) 0 0;
+}
+
+.approvals:focus-visible {
+  outline: 2px solid var(--attn);
+  outline-offset: -2px;
+  border-radius: calc(var(--r3) - 1px) calc(var(--r3) - 1px) 0 0;
+}
+
+.approval {
+  padding: 12px 14px;
+  animation: arrive 0.25s ease-out;
+}
+
+.approval-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  color: var(--attn);
+  min-width: 0;
+}
+
+.approval-head strong {
+  font-weight: 600;
+  flex: none;
+}
+
+.approval-kind {
+  color: var(--text);
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.approval-kind::before {
+  content: "· ";
+  color: var(--attn);
+}
+
+.approval-timer,
+.approval-count {
+  flex: none;
+  font-size: var(--fs-xs);
+  color: var(--sub);
+}
+
+.approval-what {
+  margin-top: var(--s2);
+  font-size: var(--fs-sm);
+  color: var(--text);
+  min-width: 0;
+}
+
+/* Reading the change comes first: the preview fills the card and the buttons stay in view. */
+.approval-preview {
+  max-height: max(160px, calc(42vh - 140px));
+  margin: var(--s2) 0 0;
+  padding: 8px 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r1);
+}
+
+.approval-actions {
+  display: flex;
+  gap: var(--s2);
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+
+/* A rule can be a whole command; the tooltip has all of it. */
+.approval-rule {
+  max-width: min(100%, 320px);
+}
+
+.approval-rule span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 767px) {
+  .approval-actions button {
+    min-height: 44px;
+    flex: 1;
+  }
+
+  .approvals {
+    max-height: 180px;
+  }
+
+  /* At most one whole approval card on the phone; the rest scrolls, so the messages keep more than half of the screen. */
+  .approvals:has(.approval-preview) {
+    max-height: 40dvh;
+  }
+
+  /* Taller when there is a change to read. */
+  .approval {
+    padding: var(--s2) 10px;
+  }
+
+  .approval-what {
+    margin: 2px 0;
+  }
+
+  .approval-preview {
+    max-height: max(64px, calc(40dvh - 118px));
+    margin: 4px 0;
+    padding: 6px 10px;
+  }
+
+  .approval:has(.approval-rule) .approval-preview {
+    max-height: max(64px, calc(40dvh - 170px));
+  }
+}
+
+/* Permission tag */
+.perm-tag {
+  display: inline-flex;
+  flex: none;
+  white-space: nowrap;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: var(--r1);
+  font-size: var(--fs-sm);
+  color: var(--sub);
+}
+
+.perm-tag:hover:not(:disabled),
+.perm-tag[aria-expanded="true"] {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.perm-tag.danger {
+  color: var(--attn);
+}
+
+.perm-item {
+  align-items: flex-start;
+}
+
+.perm-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+}
+
+.perm-text small {
+  color: var(--mute);
+  font-size: var(--fs-xs);
+}
+
+.perm-item.danger b {
+  color: var(--danger);
+}
+
+.perm-item.on {
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+}
+
+@media (max-width: 767px) {
+  .perm-tag {
+    width: 32px;
+    height: 36px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .perm-tag > span,
+  .perm-tag .select-caret {
+    display: none;
+  }
+}
+
+@keyframes arrive {
+  from {
+    transform: translateY(6px);
+    opacity: 0;
+  }
+  to {
+    transform: none;
+    opacity: 1;
+  }
+}

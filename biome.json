@@ -35,6 +35,10 @@
     {
       "includes": ["**/test/**", "**/*.test.*"],
       "linter": { "rules": { "suspicious": { "noExplicitAny": "off" } } }
+    },
+    {
+      "includes": ["runners/run-code/guest/**"],
+      "linter": { "rules": { "correctness": { "noUnusedVariables": "off" } } }
     }
   ]
 }

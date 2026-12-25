@@ -1,7 +1,6 @@
 import { render } from "solid-js/web";
-import { InspectorTabs } from "../../src/InspectorTabs.tsx";
-import "../../src/styles.css";
-import "../../src/styles/studio-v2.css";
+import { InspectorTabs } from "../../src/features/inspector/InspectorTabs.tsx";
+import "../../src/styles/index.css";
 
 /** Clicks both ends and the middle of every label the way a pointer would and reports the targets something else covers. */
 Object.assign(window, {

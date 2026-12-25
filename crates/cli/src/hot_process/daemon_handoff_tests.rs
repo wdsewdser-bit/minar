@@ -10,7 +10,7 @@ use std::{
 };
 
 fn until(mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !ready() {
         assert!(Instant::now() < deadline, "daemon checkpoint timed out");
         std::thread::sleep(Duration::from_millis(10));

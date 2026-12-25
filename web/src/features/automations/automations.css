@@ -1,0 +1,82 @@
+.settings-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.auto-item,
+.auto-editor {
+  padding: 14px 16px;
+  border-radius: var(--r2);
+  background: var(--sunken);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.auto-editor {
+  border-color: var(--ac-border);
+  gap: 12px;
+}
+
+.auto-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.auto-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+}
+
+.auto-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: var(--fs-xs);
+  color: var(--sub);
+}
+
+.auto-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+
+/* The inspector is narrow on a wide screen: the columns follow the form, not the page. */
+.auto-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
+  gap: 12px;
+}
+
+.auto-editor textarea {
+  resize: vertical;
+  line-height: 1.55;
+}
+
+.auto-editor-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.auto-empty {
+  padding: 18px 14px;
+  border-radius: var(--r2);
+  background: var(--sunken);
+  border: 1px dashed var(--line-strong);
+  color: var(--sub);
+  font-size: var(--fs-sm);
+  text-align: center;
+}

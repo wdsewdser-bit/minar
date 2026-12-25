@@ -1,0 +1,116 @@
+.chatgpt-quota-windows {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 0.75em;
+}
+
+.chatgpt-quota-windows > span {
+  white-space: nowrap;
+}
+
+.settings-entry {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.settings-entry > input {
+  flex: 1;
+  min-width: 0;
+}
+
+.provider-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+  margin-bottom: var(--s4);
+}
+
+.provider-card {
+  padding: var(--s3) var(--s4);
+  margin: 0;
+}
+
+.provider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  flex-wrap: wrap;
+}
+
+.provider-name {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+}
+
+.provider-ops {
+  display: flex;
+  gap: var(--s1);
+}
+
+.provider-reason {
+  margin: 6px 0;
+  color: var(--sub);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+
+.tag.ac {
+  color: var(--ac-text);
+  background: var(--ac-soft);
+}
+
+/* Editing and deleting inside a provider card */
+.provider-card.editing {
+  border-color: var(--line-strong);
+}
+
+.provider-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px var(--s3);
+  margin: var(--s2) 0 var(--s3);
+  padding: var(--s3);
+  border-radius: var(--r1);
+  background: var(--sunken);
+}
+
+.provider-form .form-actions,
+.provider-form .form-msg,
+.provider-form .inline-alert {
+  grid-column: 1 / -1;
+}
+
+.form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--s2);
+}
+
+.form-msg {
+  margin: 0;
+  font-size: var(--fs-sm);
+}
+
+.form-msg.ok {
+  color: var(--ok);
+}
+
+.add-provider {
+  margin-bottom: var(--s4);
+}
+
+.ref-list {
+  margin: 0;
+  padding-left: 1.2em;
+  font-size: var(--fs-sm);
+  color: var(--sub);
+}
+
+@media (max-width: 767px) {
+  .provider-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

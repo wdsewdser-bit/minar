@@ -24,7 +24,7 @@ impl TokenPrices {
     }
 }
 pub fn default_prices() -> BTreeMap<String, TokenPrices> {
-    crate::capabilities::CapabilityTable::default().default_prices()
+    crate::capabilities::CapabilityTable::shared().default_prices()
 }
 #[derive(Debug, Serialize)]
 pub struct NetEstimate {

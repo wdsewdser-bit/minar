@@ -2,7 +2,7 @@
 
 use harness_types::{DeviceScope::*, RpcMethod::*};
 
-use super::registry::Route;
+use super::registry::{Handler, Route};
 use crate::{
     auth::{self, Device},
     Error, Result, Server,
@@ -10,11 +10,11 @@ use crate::{
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Mutex};
 
-const DEVICE_PAIR_CREATE: super::registry::Handler =
-    handler!(|server, device, method, params| { server.rpc.device_commands.mutation(server, device, method, params) });
+const COMMAND: Handler<Server> =
+    handler!(|server, device, method, params| server.rpc.device_commands.mutation(server, device, method, params));
 
 pub(super) const ROUTES: &[Route] = &[
-    Route::core(DevicePairCreate, Manage, DEVICE_PAIR_CREATE),
+    Route::core(DevicePairCreate, Manage, COMMAND),
     Route::core(
         DeviceList,
         Manage,
@@ -45,7 +45,7 @@ pub(super) const ROUTES: &[Route] = &[
             Ok(json!({"items":items}))
         }),
     ),
-    Route::core(DeviceRevoke, Manage, DEVICE_PAIR_CREATE),
+    Route::core(DeviceRevoke, Manage, COMMAND),
 ];
 
 struct Cached {
@@ -118,16 +118,16 @@ impl CommandCache {
             "device.pair.create" => {
                 let scopes = serde_json::from_value(params.get("scopes").cloned().ok_or_else(Error::invalid)?)?;
                 let ttl = params.get("ttl_seconds").and_then(Value::as_i64).ok_or_else(Error::invalid)?;
-                let (code, expires) = server.auth.create_pair_short_recorded(device, scopes, ttl, now, Some(record))?;
+                let (code, expires) = server.auth.create_pair(device, scopes, ttl, now, Some(record))?;
                 // 手输短码 8 位 40 bit，一次性且短期；URL 片段不进请求行与日志 / 8-char one-shot code; the URL fragment never reaches the request line or logs.
                 server.phone_pair_info(&code, expires)
             }
             "device.revoke" => {
                 let id = params.get("device_id").and_then(Value::as_str).ok_or_else(Error::invalid)?;
-                server.auth.revoke_recorded(device, id, now, Some(record))?;
+                server.auth.revoke(device, id, now, Some(record))?;
                 json!({"revoked":true})
             }
-            _ => return Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+            _ => return Err(Error::internal()),
         };
         cache.retain(|_, c| now.saturating_sub(c.at) < 300_000);
         if cache.len() >= 4096 {

@@ -1,0 +1,466 @@
+//! The switch of a window: prepare, commit, refusal and failure.
+
+use super::*;
+
+#[tokio::test]
+async fn failed_ledger_vetoes_only_this_batch_but_not_the_hard_limit() {
+    ECONOMIC_OVERRIDE.with(|c| c.set(Some(true)));
+    let (_dir, turn, reg, finish) = active_window_fixture().await;
+    let request = || json!({"action":"new"});
+    let boundary = |native| json!({"op":"prepare","native":native});
+    let commit = |native, plan: &Value| json!({"op":"commit","native":native,"token":plan["token"]});
+    let good = || json!({"task_id":"t","title":"Work","status":"in_progress","text":"checkpoint","next_step":"verify"});
+    let bad =
+        || json!({"task_id":"t","title":"Work","status":"in_progress","text":"字".repeat(601),"next_step":"retry"});
+    // A fresh durable checkpoint must not mask a failed update, in either tool ordering.
+    turn.observe(&json!({"native":"old","request":"m0","tokens":50})).await.unwrap();
+    assert_eq!(turn.execute_tool(&reg, "ledger_append", good()).await.unwrap()["recorded"], true);
+    let error = turn.execute_tool(&reg, "ledger_append", bad()).await.unwrap_err();
+    assert_eq!(error, "text is 1803 UTF-8 bytes; maximum is 1800 bytes");
+    assert_eq!(turn.execute_tool(&reg, "context", request()).await.unwrap_err(), LEDGER_BATCH_FAILED);
+    assert_eq!(turn.control(&reg, boundary("old")).await.unwrap()["switch"], false);
+
+    // Already above the force reminder line, but one token short of the actual hard limit.
+    turn.observe(&json!({"native":"old","request":"m1","tokens":99})).await.unwrap();
+    assert_eq!(turn.execute_tool(&reg, "context", request()).await.unwrap()["requested"], true);
+    assert!(turn.execute_tool(&reg, "ledger_append", bad()).await.is_err());
+    assert_eq!(turn.execute_tool(&reg, "context", request()).await.unwrap_err(), LEDGER_BATCH_FAILED);
+    let rejected = turn.control(&reg, boundary("old")).await.unwrap();
+    assert_eq!(rejected["switch"], false);
+    assert_eq!(rejected["ledger_rejected"], LEDGER_BATCH_FAILED);
+    assert!(rejected.get("token").is_none());
+    assert!(!turn.was_switched("old").unwrap());
+    let entries = turn.entries(Some("t")).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["text"], "checkpoint");
+
+    // Do not replay the rejected switch. Only a new explicit request should commit.
+    turn.observe(&json!({"native":"old","request":"m2","tokens":99})).await.unwrap();
+    assert_eq!(turn.control(&reg, boundary("old")).await.unwrap()["switch"], false);
+    assert_eq!(turn.execute_tool(&reg, "context", request()).await.unwrap()["requested"], true);
+    let retry = turn.control(&reg, boundary("old")).await.unwrap();
+    assert_eq!(retry["switch"], true);
+    assert_eq!(turn.control(&reg, commit("next", &retry)).await.unwrap()["committed"], true);
+
+    // Even a vetoed pending request cannot prevent the hard-limit guard at exactly 100%.
+    turn.observe(&json!({"native":"next","request":"m3","tokens":100})).await.unwrap();
+    assert_eq!(turn.execute_tool(&reg, "ledger_append", good()).await.unwrap()["recorded"], true);
+    assert_eq!(turn.execute_tool(&reg, "context", request()).await.unwrap()["requested"], true);
+    assert!(turn.execute_tool(&reg, "ledger_append", bad()).await.is_err());
+    assert_eq!(turn.execute_tool(&reg, "context", request()).await.unwrap_err(), LEDGER_BATCH_FAILED);
+    let forced = turn.control(&reg, boundary("next")).await.unwrap();
+    assert_eq!(forced["switch"], true);
+    assert_eq!(turn.control(&reg, commit("final", &forced)).await.unwrap()["committed"], true);
+    let reasons = turn
+        .store
+        .read_with(|db| {
+            let mut q = db.prepare(
+                "SELECT json_extract(payload_json,'$.reason') FROM event
+            WHERE stream_id=?1 AND type=?2 ORDER BY seq",
+            )?;
+            let rows = q.query_map((&turn.session, SWITCH), |row| row.get::<_, String>(0))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(reasons, ["requested", "force"]);
+    finish.await;
+}
+
+#[tokio::test]
+async fn review_fresh_request_precedes_prompt_to_refresh_ledger() {
+    ECONOMIC_OVERRIDE.with(|c| c.set(Some(true)));
+    let (_dir, turn) = fixture();
+    let reg = review_registration();
+    turn.observe(&json!({"native":"old","request":"m","tokens":95})).await.unwrap();
+    turn.event("context.bridge_ledger", json!({"native":"old"})).unwrap();
+    assert_eq!(turn.prepare(&reg, &json!({"native":"old"})).await.unwrap(), json!({"switch":false}));
+    let approved = turn.execute_tool(&reg, "context", json!({"action":"new"})).await.unwrap();
+    assert_eq!(approved["requested"], true);
+    // No actor in this fixture: hitting the preview is proof we selected the switch, not a nudge.
+    assert_eq!(turn.prepare(&reg, &json!({"native":"old"})).await.unwrap_err(), "No session actor");
+}
+
+#[tokio::test]
+async fn review_failed_voluntary_attempt_does_not_disable_hard_limit() {
+    let (_dir, turn) = fixture();
+    let reg = review_registration();
+    let failed = |forced| Pending {
+        token: "t".into(),
+        epoch: "epoch-1".into(),
+        old: "old".into(),
+        forced,
+        resume: false,
+        tokens: 100,
+        first_sdk_request: None,
+    };
+    turn.observe(&json!({"native":"old","request":"m","tokens":101})).await.unwrap();
+    turn.state.lock().await.pending = Some(failed(false));
+    turn.control(&reg, json!({"op":"failed","message":"candidate startup failed"})).await.unwrap();
+    assert_eq!(turn.prepare(&reg, &json!({"native":"old"})).await.unwrap_err(), "No session actor");
+    turn.state.lock().await.pending = Some(failed(true));
+    turn.control(&reg, json!({"op":"failed","message":"hard attempt failed"})).await.unwrap();
+    assert_eq!(turn.prepare(&reg, &json!({"native":"old"})).await.unwrap()["switch"], false);
+}
+
+#[test]
+fn atomic_native_commit_is_visible_in_restart_replay() {
+    let (_dir, turn) = fixture();
+    let sid = SessionId::new("s");
+    let mut tower = TowerEngine::new(ContextAssemblyConfig::default());
+    let note = LedgerNoteEntry {
+        id: "bridge-ledger-one".into(),
+        kind: "progress".into(),
+        task_key: Some("a".into()),
+        status: Some("active".into()),
+        content: "Work continues at the anchor".into(),
+        evidence_seq: None,
+        is_pinned: false,
+    };
+    harness_runtime::rewind::execute_store_record_note(&turn.store, &sid, &note).unwrap();
+    tower.upsert_note(note.clone());
+    let features = HarnessFeatures::default();
+    assert!(features.enable_skeletal_handoff);
+    let out = harness_runtime::rewind::execute_store_bridge_handoff(
+        &turn.store,
+        &sid,
+        &mut tower,
+        &features,
+        &[],
+        0,
+        serde_json::from_value::<NativeHandoffCommit>(json!({
+            "backend_kind":"claude-bridge","run_id":"r","old_ref":"old","new_ref":"new",
+            "token":"token","input_tokens":256_000,"forced":true,"system_prompt":"Pinned prefix\n\n原文",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let restored = reconstruct_session_context_from_events(&turn.store, &sid).unwrap();
+    assert_eq!(restored.tower_state.epoch_id, out.handoff.new_epoch_id);
+    assert!(restored.tower_state.notes.iter().any(|n| n == &note));
+    turn.store.read_with(|c| {
+        let native: String=c.query_row("SELECT json_extract(value_json,'$.native_ref') FROM meta WHERE key='provider_resume:claude-bridge:s'",[],|r|r.get(0))?;
+        let ack_matches: bool=c.query_row("SELECT CAST(m.value_json AS INTEGER)=e.gseq FROM meta m JOIN event e ON e.stream_id='s' AND e.type='context.activated' WHERE m.key='context_ack:claude-bridge:s'",[],|r|r.get(0))?;
+        assert_eq!(native,"new");
+        let prefix: Option<String> = c.query_row("SELECT json_extract(value_json,'$.system_prompt') FROM meta WHERE key='provider_resume:claude-bridge:s'",[],|r|r.get(0))?;
+        assert_eq!(prefix.as_deref(), Some("Pinned prefix\n\n原文"));
+        assert!(ack_matches);
+        Ok(())
+    }).unwrap();
+}
+
+#[tokio::test]
+async fn resumed_child_switches_before_its_first_request_only_past_the_force_line() {
+    let (_dir, mut turn) = fixture();
+    let reg = review_registration();
+    let resume = json!({"op":"prepare_resume","native":"old"});
+    // A session from before rollover existed has nothing recorded here: only the bridge's transcript reading.
+    turn.rollover_budget = Some(4);
+    assert!(turn.bridge_options("http://localhost/mcp/tool", Some("old")).await.get("resume_input_tokens").is_none());
+    assert_eq!(turn.control(&reg, resume.clone()).await.unwrap(), json!({"switch":false}), "unknown size");
+    let legacy = json!({"op":"prepare_resume","native":"older","tokens":95});
+    assert_eq!(turn.control(&reg, legacy).await.unwrap_err(), "No session actor");
+    turn.rollover_budget = None;
+    // A window without observed state falls back to its recorded usage.
+    turn.event("context.usage", json!({"context_tokens":95})).unwrap();
+    assert_eq!(turn.control(&reg, resume.clone()).await.unwrap(), json!({"switch":false}), "main session");
+    turn.rollover_budget = Some(0);
+    assert_eq!(turn.control(&reg, resume.clone()).await.unwrap(), json!({"switch":false}), "no budget");
+    assert!(!turn.budget_exhausted());
+    turn.rollover_budget = Some(4);
+    // No actor in this fixture: reaching the preview proves the switch was selected.
+    assert_eq!(turn.control(&reg, resume.clone()).await.unwrap_err(), "No session actor");
+    turn.observe(&json!({"native":"old","request":"small","tokens":50})).await.unwrap();
+    assert_eq!(turn.bridge_options("http://localhost/mcp/tool", Some("old")).await["resume_input_tokens"], 50);
+    assert!(turn
+        .bridge_options("http://localhost/mcp/tool", Some("different"))
+        .await
+        .get("resume_input_tokens")
+        .is_none());
+    assert_eq!(turn.control(&reg, resume.clone()).await.unwrap(), json!({"switch":false}), "observed window wins");
+    turn.observe(&json!({"native":"old","request":"large","tokens":400})).await.unwrap();
+    assert_eq!(turn.control(&reg, resume).await.unwrap_err(), "No session actor");
+}
+
+#[test]
+fn first_sdk_request_counts_framing_and_ignores_bad_measurements() {
+    let user = "继续 🧪\n\nCurrent disk anchors:\nnot a section";
+    let tower = "中文";
+    let history = "旧对话";
+    let (prompt, metrics) = prepare_prompt([user, tower, "[]", "", "[]"], Some(history), 3);
+    let text = &*HANDOFF_PROMPT;
+    let expected = [
+        &text.intro,
+        &text.request,
+        user,
+        &text.tower,
+        tower,
+        &text.ledger,
+        "[]",
+        &text.anchors,
+        &text.actions,
+        "[]",
+        &text.resume_history,
+        history,
+        HANDOFF_NEXT,
+    ]
+    .concat();
+    assert_eq!(prompt, expected);
+    let submitted = json!({"text_utf8_bytes":prompt.len(), "image_count":2, "ignored":"do not copy"});
+    let public = serde_json::to_value(confirm_first_sdk_request(metrics.clone(), &submitted).unwrap()).unwrap();
+    assert_eq!(public["text_utf8_bytes"], prompt.len());
+    assert_eq!(public["request_bytes"], user.len() + "\n\nContinuation request:\n".len());
+    assert_eq!(public["tower_bytes"], tower.len() + "\n\nMemory tower and prior decisions:\n".len());
+    assert_eq!(public["image_count"], 2);
+    assert_eq!(public["switch_mode"], 3);
+    assert!(public.get("team_bytes").is_none());
+    let tail_bytes = "\n\n[Team updates]\n决定".len();
+    let wit = json!({"text_utf8_bytes": prompt.len() + tail_bytes, "team_bytes":tail_bytes,"image_count":2});
+    let witnessed = confirm_first_sdk_request(metrics.clone(), &wit).unwrap();
+    assert_eq!(witnessed.text_utf8_bytes, (prompt.len() + tail_bytes) as u64);
+    assert_eq!(witnessed.image_count, 2);
+    let labels = "[来源：甲.png][Original image #1][Original image #2: same bytes as #1]".len();
+    let total = prompt.len() + tail_bytes + labels;
+    let mut images = json!({"text_utf8_bytes": total, "team_bytes":tail_bytes, "image_count":1,
+        "image_reference_bytes":labels});
+    let confirmed = confirm_first_sdk_request(metrics.clone(), &images).unwrap();
+    assert_eq!(confirmed.text_utf8_bytes, total as u64);
+    assert_eq!(confirmed.image_count, 1);
+    assert!(serde_json::to_value(confirmed).unwrap().get("image_reference_bytes").is_none());
+    images["image_count"] = json!(0);
+    assert!(confirm_first_sdk_request(metrics.clone(), &images).is_none());
+    images["image_count"] = json!(1);
+    for invalid in [json!(labels - 1), json!(-1), json!("path"), json!(null)] {
+        images["image_reference_bytes"] = invalid;
+        assert!(confirm_first_sdk_request(metrics.clone(), &images).is_none());
+    }
+    let oversized = 2 * 1024 * 1024 + 1;
+    images["image_reference_bytes"] = json!(oversized);
+    images["text_utf8_bytes"] = json!(prompt.len() + tail_bytes + oversized);
+    assert!(confirm_first_sdk_request(metrics.clone(), &images).is_none());
+    assert!(public.as_object().unwrap().values().all(Value::is_u64));
+    assert!(confirm_first_sdk_request(metrics.clone(), &json!({})).is_none());
+    assert!(
+        confirm_first_sdk_request(metrics.clone(), &json!({"text_utf8_bytes":prompt.len(),"image_count":-1})).is_none()
+    );
+    assert!(confirm_first_sdk_request(metrics, &json!({"text_utf8_bytes":prompt.chars().count(),"image_count":0}))
+        .is_none());
+    let (_, ordinary) = prepare_prompt(["", "", "[]", "", "[]"], None, 0);
+    assert_eq!(ordinary.unwrap().resume_history_bytes, 0);
+}
+
+#[tokio::test]
+async fn boundary_rejection_is_explained_once_and_does_not_switch_a_later_batch() {
+    ECONOMIC_OVERRIDE.with(|c| c.set(Some(true)));
+    let (_dir, turn) = fixture();
+    let reg = review_registration();
+    turn.observe(&json!({"native":"old","request":"m","tokens":70})).await.unwrap();
+    turn.event("context.bridge_ledger", json!({"native":"old"})).unwrap();
+    turn.execute_tool(&reg, "context", json!({"action":"new"})).await.unwrap();
+    turn.event(ACTION, json!({"mutated":true})).unwrap();
+    let veto = turn.prepare(&reg, &json!({"native":"old"})).await.unwrap();
+    assert_eq!(veto["switch"], false);
+    assert!(veto["switch_rejected"].as_str().unwrap().contains("stale"));
+    turn.event("context.bridge_ledger", json!({"native":"old"})).unwrap();
+    assert_eq!(turn.prepare(&reg, &json!({"native":"old"})).await.unwrap(), json!({"switch":false}));
+}
+
+#[tokio::test]
+async fn failed_handoff_retries_only_once_after_a_changed_ledger_and_resets_on_commit() {
+    use harness_runtime::{
+        FakeBackend, FakeStepScript, FakeToolRunner, SessionActorConfig, SessionActorHandle, TierRouterConfig,
+        TurnRequest,
+    };
+    use harness_types::{ProviderId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget};
+    use tokio::sync::Notify;
+
+    let (_dir, mut turn) = fixture();
+    let sid = SessionId::new(&turn.session);
+    let router = TierRouterConfig {
+        session_id: sid.clone(),
+        baseline_tier: Tier::Low,
+        tier_bindings: vec![TierBindingInfo {
+            tier: Tier::Low,
+            primary: TierBindingTarget {
+                provider_id: ProviderId::new("fixture"),
+                model_id: "fixture".into(),
+                default_thinking: ThinkingLevel::Off,
+            },
+            fallback: None,
+        }],
+        enabled_pool: vec![],
+    };
+    let config = SessionActorConfig::new(sid, HarnessFeatures::default(), router)
+        .with_store(Arc::new(turn.store.clone()))
+        .with_context_config(ContextAssemblyConfig::default());
+    let backend = Arc::new(FakeBackend::default());
+    let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let ready = started.notified();
+    backend.push_script(FakeStepScript::text("done").with_barriers(started.clone(), release.clone()));
+    let actor = SessionActorHandle::spawn(config, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
+    let done = actor.submit_turn_channel(TurnRequest::new("Keep working")).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), ready).await.expect("fake turn started");
+    turn.run = backend.recorded_requests()[0].run_id.to_string();
+    let mut reg = review_registration();
+    reg.actor = Some(actor.downgrade());
+
+    let request = || json!({"action":"new"});
+    let ledger = |next_step| {
+        json!({"task_id":"task","title":"Work","status":"in_progress",
+        "text":"A real checkpoint","next_step":next_step})
+    };
+    turn.observe(&json!({"native":"old","request":"m1","tokens":75})).await.unwrap();
+    turn.execute_tool(&reg, "ledger_append", ledger("Run tests")).await.unwrap();
+    for (step, rejected) in [("Run tests", "new progress"), ("Report test results", "no more voluntary retries")] {
+        turn.execute_tool(&reg, "context", request()).await.unwrap();
+        assert_eq!(turn.prepare(&reg, &json!({"native":"old"})).await.unwrap()["switch"], true);
+        turn.control(&reg, json!({"op":"failed","message":"candidate failed"})).await.unwrap();
+        assert!(!turn.state.lock().await.model_requested);
+        turn.execute_tool(&reg, "ledger_append", ledger(step)).await.unwrap();
+        assert!(turn.execute_tool(&reg, "context", request()).await.unwrap_err().contains(rejected));
+        turn.execute_tool(&reg, "ledger_append", ledger("Inspect test results")).await.unwrap();
+    }
+    turn.observe(&json!({"native":"old","request":"m2","tokens":101})).await.unwrap();
+    let forced = turn.prepare(&reg, &json!({"native":"old"})).await.unwrap();
+    turn.commit(&reg, &json!({"token":forced["token"],"native":"new"})).await.unwrap();
+    {
+        let state = turn.state.lock().await;
+        assert_eq!(state.rollovers, 1);
+        assert!(!state.model_requested && !state.voluntary_retry_used && !state.observed);
+        assert!(state.failed_requested_native.is_none() && state.failed_hard_native.is_none());
+    }
+    release.notify_one();
+    done.await.unwrap().unwrap();
+    actor.shutdown().await.unwrap();
+}
+
+/// The page shows the advice of an API window and hides the one of a Claude window, which the bridge shows itself.
+#[tokio::test]
+async fn the_events_of_a_window_name_the_channel_they_come_from() {
+    for (in_turn, source) in [(true, "api"), (false, "claude_sdk")] {
+        let (_dir, mut turn) = fixture();
+        turn.in_turn = in_turn;
+        turn.limit = 256_000;
+        turn.cost_hint_tokens = 100_000;
+        let window = Window { native: "new".into(), tokens: 130_000, requests: 1, ..Window::default() };
+        let mut state = State { window: window.clone(), ..State::default() };
+        turn.cost_advice(&mut state).unwrap();
+        turn.event(SWITCH, json!({"new_native_session":"new"})).unwrap();
+        turn.event("context.bridge_ledger", json!({"native":"new"})).unwrap();
+        assert!(turn.voluntary(&window, true).unwrap().unwrap().contains("cooldown"));
+        let sources = turn
+            .store
+            .read_with(|c| {
+                let mut rows = c.prepare("SELECT type,json_extract(payload_json,'$.source') FROM event WHERE type LIKE 'context.handoff_%' ORDER BY seq")?;
+                let rows = rows.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap();
+        let expected =
+            ["context.handoff_advised", "context.handoff_rejected"].map(|kind| (kind.to_owned(), source.to_owned()));
+        assert_eq!(sources, expected);
+    }
+}
+
+/// The limit of the model can change within a turn while a tool call is still busy with the old controller.
+#[tokio::test]
+async fn a_rebuilt_controller_keeps_the_counters_that_a_tool_call_holds() {
+    let (_dir, previous) = fixture();
+    let (_other_dir, next) = fixture();
+    let mut held = previous.state.lock().await;
+    held.window.requests = 7;
+    let next = next.inherit(&previous);
+    held.rollovers = 2;
+    drop(held);
+    let state = next.state.lock().await;
+    assert_eq!((state.window.requests, state.rollovers), (7, 2));
+}
+
+#[tokio::test]
+async fn a_declined_safety_or_automatic_switch_says_why() {
+    let (_dir, turn) = fixture();
+    let mut turn = turn.with_route("test".into(), "model".into(), None);
+    let reg = review_registration();
+    turn.observe(&json!({"native":"old","request":"m","tokens":75})).await.unwrap();
+    let pending = Pending {
+        token: "t".into(),
+        epoch: "e".into(),
+        old: "old".into(),
+        forced: false,
+        resume: false,
+        tokens: 75,
+        first_sdk_request: None,
+    };
+    turn.state.lock().await.pending = Some(pending);
+    let safety = json!({"op":"prepare_safety","native":"old"});
+    let plan = turn.control(&reg, safety.clone()).await.unwrap();
+    assert_eq!(
+        (&plan["switch"], plan["reason"].as_str().unwrap().contains("already")),
+        (&json!(false), true),
+        "{plan}"
+    );
+    turn.state.lock().await.pending = None;
+
+    turn.after_turn = Some(AutoHandoff {
+        native: "old".into(),
+        depth: 1,
+        origin_run: "r".into(),
+        input_seq: 0,
+        finished_seq: 0,
+        provider_id: "test".into(),
+        model_id: "model".into(),
+    });
+    turn.event("input.enqueued", json!({"input_id":"later","role":"user"})).unwrap();
+    let plan = turn.control(&reg, json!({"op":"prepare_auto"})).await.unwrap();
+    assert_eq!(plan["switch"], false);
+    assert!(plan["reason"].as_str().unwrap().contains("new message"), "{plan}");
+
+    reg.turn_cancel.lock().unwrap().cancel();
+    let plan = turn.control(&reg, safety).await.unwrap();
+    assert_eq!(plan, json!({"switch":false,"reason":"the run was cancelled"}));
+}
+
+#[tokio::test]
+async fn native_and_claude_handoffs_carry_the_same_ledger_standing_actions_and_next_step() {
+    let (_dir, claude, reg, finish) = active_window_fixture().await;
+    claude.observe(&json!({"native":"old","request":"m","tokens":10})).await.unwrap();
+    claude.finish_tool("run_code", json!({"code":"one"}), &ToolExecResult::ok_readonly("done one"), false).await;
+    claude.execute_tool(&reg, "ledger_append", progress_entry()).await.unwrap();
+    claude.execute_tool(&reg, "context", json!({"action":"new"})).await.unwrap();
+    let plan = claude.control(&reg, json!({"op":"prepare","native":"old"})).await.unwrap();
+    let expected = plan["prompt"].as_str().unwrap();
+    let native = api_turn(&claude);
+    let prompt = native.switched(&reg, &[]).await;
+    let tail = |text: &str| text.split_once("\n\nStanding requirements").unwrap().1.to_owned();
+    assert_eq!(tail(&prompt), tail(expected));
+    let intro = |text: &str| text.split_once("\n\nContinuation request:").unwrap().0.to_owned();
+    assert_eq!(intro(&prompt), intro(expected));
+    assert_eq!(prompt.matches("Always run the self check.").count(), 1);
+    assert!(prompt.contains("done one") && prompt.ends_with(HANDOFF_NEXT), "{prompt}");
+    finish.await;
+}
+
+#[tokio::test]
+async fn native_context_new_uses_the_claude_checks_and_the_next_window_needs_its_own_ledger() {
+    let (_dir, claude, reg, finish) = active_window_fixture().await;
+    let turn = api_turn(&claude);
+    let batch = |tokens| WindowBoundary { input_tokens: tokens, ..Default::default() };
+    let new = json!({"action":"new"});
+    assert!(turn.execute_tool(&reg, "context", new.clone()).await.unwrap_err().contains("Ledger is stale"));
+    assert_eq!(turn.boundary(&reg, &batch(10)).await, WindowVerdict::Stay(None));
+    turn.execute_tool(&reg, "ledger_append", progress_entry()).await.unwrap();
+    turn.execute_tool(&reg, "ledger_append", json!({"task_id":"bad"})).await.unwrap_err();
+    assert_eq!(turn.execute_tool(&reg, "context", new.clone()).await.unwrap_err(), LEDGER_BATCH_FAILED);
+    assert_eq!(turn.boundary(&reg, &batch(10)).await, WindowVerdict::Stay(None));
+    assert_eq!(turn.execute_tool(&reg, "context", new.clone()).await.unwrap()["requested"], true);
+    assert_eq!(turn.boundary(&reg, &batch(10)).await, WindowVerdict::Switch);
+    turn.switched(&reg, &[]).await;
+    let status = turn.execute_tool(&reg, "context", json!({"action":"status"})).await.unwrap();
+    assert_eq!(
+        (status["ledger_fresh"].as_bool(), status["requests_in_window"].as_u64(), status["input_tokens"].as_u64()),
+        (Some(false), Some(0), Some(0))
+    );
+    assert!(turn.execute_tool(&reg, "context", new).await.unwrap_err().contains("Ledger is stale"));
+    // A rebuilt controller still knows that this is the second window.
+    assert_eq!(api_turn(&claude).state.lock().await.window.native, turn.state.lock().await.window.native);
+    finish.await;
+}

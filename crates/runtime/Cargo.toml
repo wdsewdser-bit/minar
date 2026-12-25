@@ -7,8 +7,15 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[lib]
+doctest = false
+
 [lints]
 workspace = true
+
+[features]
+# The fake backend and tool runner, for the tests of other crates.
+test-support = []
 
 [dependencies]
 harness-context.workspace = true
@@ -23,7 +30,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
 harness-process.workspace = true

@@ -1,11 +1,5 @@
-//! 运行时与供应商桥接层（W11）/ Runtime & provider bridge for harness-server (W11).
-//!
-//! 负责将 P1a 业务 RPC 连接到 SessionActorHandle、TierRouter、SmartSlicePrefetcher、
-//! ToolGateway、crates/context 笔记/rationale 校验与 RequestProvider，
-//! 并将流式活块与持久事件写入 harness-store 并经 Dispatcher 下发。
-//! Bridges P1a business RPCs to SessionActorHandle, TierRouter, SmartSlicePrefetcher,
-//! ToolGateway, crates/context extractors, and RequestProvider, persisting events and
-//! streaming live/finalized updates via Dispatcher.
+//! The sessions behind the RPC: it connects the business methods to the session actors, the providers, the tools and the
+//! context, stores what a turn does and sends it to the clients through the dispatcher.
 
 #[path = "tool_images.rs"]
 pub(crate) mod tool_images;
@@ -46,7 +40,6 @@ use harness_tools::{
 };
 use harness_types::{
     events::{Block, PreflightCompileStatus, RunStatus},
-    features::FeaturePreset,
     ids::{CallId, CommandId, DeviceId, InputId, ProviderId, QuotaBucketId, RunId, SessionId, StepId, WorkspaceId},
     tiers::{ModelPoolItem, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget},
     BackendEvent, HarnessFeatures, HarnessFeaturesPatch, Message, ModelEvent, PersistentEvent, PreparedRequest,
@@ -63,12 +56,13 @@ use crate::{
 };
 
 mod backend_streams;
+use backend_streams::{BackendStreamAdapter, LiveBridgeStream, StepIdentity, StepIds, StepWindow, TurnLiveState};
 mod checkpoints;
 mod ready_deltas;
-use checkpoints::acknowledge_backend_context;
 use checkpoints::checkpoint_native_ref;
 use checkpoints::load_backend_resume;
 use checkpoints::pending_backend_context;
+use checkpoints::BackendCheckpointSink;
 mod provider_backend;
 use provider_backend::message_text;
 mod keeper_run_code;
@@ -87,32 +81,32 @@ use prefetch_model::NoopPrefetchEvents;
 mod prefetch_context;
 use prefetch_context::collect_prefetch_bounded;
 #[cfg(test)]
-pub(crate) use prefetch_context::collect_prefetch_candidates;
+use prefetch_context::collect_prefetch_candidates;
 #[cfg(test)]
 use prefetch_context::collect_prefetch_context;
 use prefetch_context::normalize_candidate_path;
 #[cfg(test)]
 use prefetch_context::prefetch_output_excerpt;
 use prefetch_context::query_session_logs;
-#[cfg(test)]
-use prefetch_context::write_prefetch_outcome;
 use prefetch_context::write_prefetch_outcome_with_meta;
 mod permission_inbox;
 mod permissions;
+use permissions::tool_permission_preview;
 mod tool_dispatch;
 
-pub(crate) const HIGH_CONTEXT_STALL_MESSAGE: &str = "上下文占用较高，连续多轮没有新增读取得到的证据或文件修改。若在重复探索，请收敛范围或验证已有结论；不要为了提示而改文件。";
 use tool_dispatch::canonical_permission_action;
 use tool_dispatch::gateway_slump_signal;
 use tool_dispatch::is_file_write_tool;
 use tool_dispatch::is_mutating_tool;
 use tool_dispatch::is_supported_gateway_tool;
-use tool_dispatch::tool_permission_preview;
+use tool_dispatch::off_worker;
+pub(crate) use tool_dispatch::HIGH_CONTEXT_STALL_MESSAGE;
 mod image_gen;
 mod run_code_host;
-use harness_server_export::{makefun_atif, makefun_deliver};
+use harness_server_export::makefun::deliver as makefun_deliver;
 mod team_receipts;
 use run_code_host::format_run_code_failure_json;
+use run_code_host::SessionRunCodeHost;
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod background_tests;
 #[cfg(test)]
@@ -122,7 +116,9 @@ mod sessions;
 use sessions::derive_session_title;
 use sessions::is_placeholder_session_title;
 mod session_constraint;
+mod session_runtime;
 mod session_settings;
+mod stored_settings;
 use session_settings::parse_session_selector;
 use session_settings::parse_thinking;
 use session_settings::parse_tier;
@@ -137,11 +133,11 @@ mod usage_receipt;
 #[cfg(test)]
 use turns::cancel_with_agy_fallback;
 mod persistence;
-pub(crate) use persistence::append_internal_event;
-pub(crate) use persistence::append_observed_event;
+pub(crate) use persistence::commit_event;
 use persistence::commit_persistent_event;
 use persistence::insert_dedupe_in_tx;
 use persistence::lookup_dedupe;
+pub(crate) use persistence::observe_event;
 use persistence::parse_idempotent_command;
 use persistence::query_dedupe_in_tx;
 use persistence::record_runtime_error;
@@ -158,77 +154,12 @@ pub struct ProviderEntry {
     pub provider: Option<Arc<dyn RequestProvider>>,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct TurnLiveState {
-    session_id: String,
-    agy_gateway_route: Option<bool>,
-    message_id: String,
-    last_step_id: String,
-    step_has_emitted: bool,
-    run_started_emitted: bool,
-    #[serde(default)]
-    hot_persist_failed: bool,
-    rev: u64,
-    text: String,
-    reasoning: String,
-    #[serde(default)]
-    thinking_tokens: Option<u64>,
-}
-
-/// 包装 ModelStream，整回合共用同一 message_id 与单调 revision 推送 LiveBlock，确保回合结束时一次性退役。
-/// Wraps ModelStream using one message_id and monotonic rev per turn so turn finalization retires all live state.
-struct LiveBridgeStream {
-    inner: ModelStream,
-    dispatcher: Dispatcher,
-    session_id: String,
-    step_id: String,
-    live_state: Arc<Mutex<TurnLiveState>>,
-    provider_id: String,
-    model_id: String,
-    context_window: Option<u64>,
-    context_window_source: Option<String>,
-    physical_window: Option<u64>,
-    clamped: bool,
-    run_id: String,
-    has_context_snapshot: bool,
-    hot_durable: bool,
-    part_failure: Option<Arc<Mutex<Option<String>>>>,
-    pending_event: Option<tokio::task::JoinHandle<(ModelEvent, bool)>>,
-    stream_open: Arc<AtomicBool>,
-}
-
-/// 把后端原生会话引用写回 store，供重启后按会话续接。
-/// Sink persisting backend-native resume refs so a restarted process resumes the same conversation.
-#[derive(Clone)]
-struct BackendCheckpointSink {
-    store: Store,
-    session_id: String,
-    backend_kind: String,
-}
-
-/// 多供应商运行时后端 / Multi-provider RuntimeBackend backed by RequestProviders.
-struct AgyModelStreamAdapter {
-    inner: BackendStream,
-    dispatcher: Dispatcher,
-    session_id: String,
-    run_id: String,
-    /// 重启后期望续接的原生引用；用于检测后端静默另起新会话。
-    expected_resume_ref: Option<String>,
-    /// 事件中的 checkpoint 引用 -> 可用于续接的原生会话引用
-    /// （agy: conversation_id；claude: claude_session_id）。
-    resume_ref_of: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
-    checkpoint_sink: Option<BackendCheckpointSink>,
-    persisted_ref: Option<String>,
-    warned_divergence: bool,
-    checkpoints_committed: bool,
-    pending_context_ack: Option<u64>,
-}
-
 struct RegisteredProvider {
     entry: ProviderEntry,
     keeper: Arc<crate::cache_keepalive::ProviderRegistration>,
 }
 
+/// The runtime backend: every provider channel behind one `RuntimeBackend`.
 pub struct ProviderRegistry {
     pub(crate) chatgpt: Arc<harness_providers::chatgpt::session::ChatGptSession>,
     pub(crate) agy_accounts: Arc<harness_providers::agy_accounts::AgyAccountSession>,
@@ -248,12 +179,13 @@ pub struct ProviderRegistry {
     native_stream_tracker: Arc<harness_providers::keeper_http::NativeStreamTracker>,
     claude_bridge: Mutex<Option<Arc<ClaudeBridge>>>,
     claude_channel_write: Mutex<()>,
-    agy_mcp: Arc<crate::agy_mcp::AgyMcpServer>,
+    bridge_mcp: Arc<crate::bridge_mcp::BridgeMcpServer>,
     pub(crate) mcp_host: Arc<harness_tools::mcp::McpHost>,
     keeper_tools: Mutex<Option<keeper_tools::KeeperToolServices>>,
     background_on_session_end: Mutex<harness_tools::BackgroundOnSessionEnd>,
     background_breakaway: AtomicBool,
-    pub(crate) mcp_settings_write: Mutex<()>,
+    /// Why the stored MCP settings cannot be used. Locked while the settings change.
+    pub(crate) mcp_settings_error: Mutex<Option<String>>,
     /// 由 RuntimeService 注入，用于持久化后端原生会话引用。
     /// Injected by RuntimeService to persist backend-native resume refs.
     store: Mutex<Option<Store>>,
@@ -261,7 +193,7 @@ pub struct ProviderRegistry {
     prefetch_controls: Arc<Mutex<HashMap<String, (String, CancellationToken)>>>,
     makefun: automation::AutomationEngine,
     subagent_runs: Mutex<HashMap<String, subagent_background::LiveRun>>,
-    subagent_projections: Mutex<HashMap<String, sessions::SubagentEventProjection>>,
+    subagent_projections: Mutex<HashMap<String, Arc<Mutex<sessions::SubagentEventProjection>>>>,
     pending_submissions: Mutex<std::sync::Weak<Mutex<HashMap<String, usize>>>>,
     pub clock: Arc<dyn harness_types::Clock>,
 }
@@ -273,8 +205,10 @@ struct SessionBackend {
     session_id: String,
     provider: Mutex<String>,
     api_child: Option<Arc<subagent::api::Execution>>,
+    observations: crate::prefetch_outcome::TurnObservations,
 }
-/// Real prefetch decision adapter calling the low-tier RequestProvider and parsing JSON slice decisions.
+
+/// How long each stage of a turn's prefetch took, and what the prefetch decided.
 #[derive(Default, Clone, Debug, serde::Serialize)]
 struct PrefetchStageTimings {
     collect_fs_ms: u64,
@@ -338,21 +272,11 @@ pub enum PermissionDecisionKind {
     Reject,
 }
 
-struct PendingPermission {
-    call_id: String,
-    session_id: String,
-    background_child: Option<String>,
-    action: String,
-    waiter: Option<oneshot::Sender<PermissionDecisionKind>>,
-    resolved_decision: Option<PermissionDecisionKind>,
-    expires_at_ms: i64,
-    seq: u64,
-}
-
 /// 权限门禁管理器 / In-flight permission request manager backed by Dispatcher.
+#[derive(Clone)]
 pub struct PermissionManager {
     dispatcher: Dispatcher,
-    entries: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    entries: Arc<Mutex<HashMap<String, Arc<permissions::PendingPermission>>>>,
     // Populated only for detached executions. Regular tools must not scan historical approvals.
     hot_resends: Arc<Mutex<HashMap<String, String>>>,
     always_rules: Arc<Mutex<BTreeSet<(String, String)>>>,
@@ -381,6 +305,7 @@ pub struct SessionToolRunner {
     keeper_bash_enabled: Arc<AtomicBool>,
     script_lane: tool_dispatch::ToolLane,
     keeper_run_code: keeper_run_code::RunCodeSlot,
+    kept_calls: tool_dispatch::KeptCalls,
     run_code_runner: Arc<Mutex<RunCodeRunner>>,
     readonly_tool_access: Option<bool>,
     is_subagent: bool,
@@ -388,9 +313,7 @@ pub struct SessionToolRunner {
     team_job: Option<String>,
     api_child: Option<Arc<subagent::api::Execution>>,
     child_event_session_id: Option<String>,
-    /// 仅子代理：待随工具结果送达的额度收尾通知 / Subagents only: quota notices to hand over with a tool result.
-    quota_notes: Option<Arc<Mutex<HashMap<String, String>>>>,
-    window_server: std::sync::Weak<crate::agy_mcp::AgyMcpServer>,
+    window_server: std::sync::Weak<crate::bridge_mcp::BridgeMcpServer>,
     subagent_registry: Option<std::sync::Weak<ProviderRegistry>>,
     child_slots: Option<Arc<tokio::sync::Semaphore>>,
     child_override: Option<automation::ChildRouteOverride>,
@@ -414,46 +337,12 @@ pub struct SessionToolRunner {
     subagent_timeout_override_ms: Arc<Mutex<Option<u64>>>,
 }
 
-struct SessionRunCodeHost {
-    child_runner: Option<SessionToolRunner>,
-    /// Accounts for h.image_gen.
-    chatgpt: Option<Arc<harness_providers::chatgpt::session::ChatGptSession>>,
-    job_execution: Option<harness_tools::jobs::JobExecution>,
-    pinned_policy: Option<String>,
-    readonly_tool_access: Option<bool>,
-    managed_timeout_ms: Option<u64>,
-    images: Vec<harness_types::ToolImage>,
-    session_id: String,
-    /// 审批挂靠的会话：API 子代理是父会话，其余同 session_id / Session approvals belong to: the parent for an API child, otherwise session_id.
-    permission_session: String,
-    call_id: String,
-    policy: Arc<Mutex<String>>,
-    permissions: Arc<PermissionManager>,
-    gateway: Arc<Mutex<ToolGateway>>,
-    browser: harness_tools::browser::BrowserSession,
-    store: Store,
-    tokio_handle: tokio::runtime::Handle,
-    async_cancel: CancellationToken,
-    tracked_op_succeeded: bool,
-    slump_outcomes: Vec<Option<harness_runtime::SlumpSignal>>,
-    observations: crate::prefetch_outcome::TurnObservations,
-    pub(super) h_summary: run_code_host::HSummaryTracker,
-}
-
-struct RpcCancelHookGuard {
-    cancel: Option<CancelToken>,
-    hook_id: Option<u64>,
-}
-
 struct ActiveSessionState {
     handle: SessionActorHandle,
     workspace_id: String,
     workspace_root: PathBuf,
     features: Arc<Mutex<HarnessFeatures>>,
     policy_id: Arc<Mutex<String>>,
-    /// 保留工具执行器，取消归档时可原样重新注册 MCP 凭证。
-    /// Kept so un-archiving can re-register the MCP credentials for this session.
-    tool_runner: Arc<dyn ToolRunner>,
     session_tool_runner: Arc<SessionToolRunner>,
     /// 与执行器共享的观察缓冲，回合结束时被取走统计。
     /// Observation buffers shared with the runner; drained at turn end for the outcome event.
@@ -496,7 +385,7 @@ pub struct RuntimeService {
 }
 
 mod hot;
-pub use hot::HOT_HANDOFF_VERSION;
+pub use hot::{HotDetachError, HOT_HANDOFF_VERSION};
 mod config_tiers;
 mod context_usage;
 mod data_controls;
@@ -518,12 +407,11 @@ impl RuntimeService {
         let svc = Self::assemble_pre_resume(store, dispatcher, registry, default_bindings);
         let _ = std::fs::create_dir_all(&svc.workspaces_base_dir);
         svc.seed_tiers_if_empty()?;
-        svc.backfill_legacy_session_titles()?;
         svc.recover_interrupted(None, "宿主重启中断，可重试")?;
         // Each call below releases the writer transaction and dispatcher gate before the next run.
-        for (sid, run) in svc.store.read_with(harness_store::part_compaction::pending_runs)? {
-            if let Err(error) = persistence::compact_turn_parts(&svc.dispatcher, &sid, &run) {
-                eprintln!("startup part compaction failed for {sid}/{run}: {error}");
+        for (sid, run) in svc.store.read_with(harness_store::part_packing::pending_runs)? {
+            if let Err(error) = persistence::pack_turn_parts(&svc.dispatcher, &sid, &run) {
+                eprintln!("startup part packing failed for {sid}/{run}: {error}");
             }
         }
         job_notifications::recover_bridge_jobs(&svc.store, &svc.dispatcher)?;
@@ -600,9 +488,6 @@ impl RuntimeService {
         svc
     }
 
-    /// 服务退出时关闭 AGY / Claude 两个桥接的全部会话与子进程，并等待清理完成（带超时）。
-    /// 返回 (agy 会话数, claude 会话数)。
-    /// Shut down both backend bridges and their child processes on service exit, bounded by timeout.
     pub fn startup_warnings(&self) -> &[String] {
         &self.startup_warnings
     }
@@ -624,7 +509,6 @@ impl RuntimeService {
 
     fn delete_background_session(&self, session: &str) {
         self.close_background_session(session);
-        #[cfg(target_os = "linux")]
         if let Err(error) = self.background_owner(session).delete_session_daemons() {
             eprintln!("deleted session daemon cleanup failed: {error}");
         }
@@ -642,6 +526,7 @@ impl RuntimeService {
     }
 
     pub async fn shutdown(&self) {
+        self.resume_frozen_commands();
         self.registry.stop_child_keepers();
         let sessions: Vec<_> = {
             let mut map = self.sessions.lock().expect("sessions");
@@ -661,11 +546,16 @@ impl RuntimeService {
         if let Err(error) = job_notifications::recover_bridge_jobs(&self.store, &self.dispatcher) {
             eprintln!("bridge job shutdown recovery failed: {error}");
         }
-        self.registry.agy_mcp.shutdown();
+        self.registry.bridge_mcp.shutdown();
         self.registry.mcp_host.shutdown();
     }
 
+    /// Shut down both backend bridges and their child processes when the service ends, bounded by the timeout.
+    /// Returns how many sessions of AGY and of Claude it closed.
     pub async fn shutdown_backends(&self, timeout: Duration) -> (usize, usize) {
+        // The keeper may be gone in the middle of a switch. A command that waits for its verdict would keep
+        // the process alive for ever.
+        self.resume_frozen_commands();
         if let Some(sidecar) = &self.registry.agy_gateway_sidecar {
             sidecar.shutdown(timeout).await;
         }
@@ -700,29 +590,34 @@ mod review_feature_signal_tests {
     }
 }
 #[cfg(test)]
-#[path = "runtime_bridge/attachment_tests.rs"]
+mod agy_tests;
+#[cfg(test)]
+mod approval_tests;
+#[cfg(test)]
 mod attachment_tests;
-#[path = "runtime_bridge/browser.rs"]
 mod browser;
 #[cfg(test)]
-#[path = "runtime_bridge/cache_keepalive_off_tests.rs"]
 mod cache_keepalive_off_tests;
 #[cfg(test)]
-#[path = "runtime_bridge/cache_keepalive_tests.rs"]
 mod cache_keepalive_tests;
 #[cfg(test)]
 mod chatgpt_tests;
-#[path = "runtime_bridge/tool_display.rs"]
 pub(crate) mod tool_display;
 
 #[cfg(test)]
-#[path = "runtime_bridge/claude_channel_tests.rs"]
+mod behavior_gate_tests;
+#[cfg(test)]
 mod claude_channel_tests;
 #[cfg(test)]
-mod d4_behavior_gate_tests;
+mod claude_rewind_tests;
 #[cfg(test)]
-#[path = "decision_settings_tests.rs"]
+mod claude_window_tests;
+#[cfg(test)]
+mod context_advice_tests;
+#[cfg(test)]
 mod decision_settings_tests;
+#[cfg(test)]
+mod finalization_tests;
 #[cfg(test)]
 mod history_search_tests;
 #[cfg(test)]
@@ -744,6 +639,8 @@ mod prefetch_next_tests;
 #[cfg(test)]
 mod prefetch_tests;
 #[cfg(test)]
+mod provider_settings_tests;
+#[cfg(test)]
 mod provider_switch_tests;
 #[cfg(test)]
 mod recovery_tests;
@@ -752,19 +649,27 @@ mod revert_preview_tests;
 #[cfg(test)]
 mod revert_target_tests;
 #[cfg(test)]
+mod run_code_tests;
+#[cfg(test)]
 mod session_list_tests;
-#[path = "runtime_bridge/subagent.rs"]
+#[cfg(test)]
+mod session_restore_tests;
+#[cfg(test)]
+mod session_selection_tests;
 mod subagent;
 #[cfg(test)]
 mod subagent_tests;
 #[cfg(test)]
+pub(crate) mod test_support;
+#[cfg(test)]
 mod thinking_tests;
 #[cfg(test)]
-#[path = "runtime_bridge/tool_image_tests.rs"]
 mod tool_image_tests;
 #[cfg(test)]
-pub(crate) mod w11_review_tests;
+mod tool_surface_tests;
 #[cfg(test)]
-mod w16d_tests;
+mod turn_input_tests;
 #[cfg(test)]
-mod workbuddy_migration_tests;
+mod turn_stop_tests;
+#[cfg(test)]
+mod ultra_rules_tests;

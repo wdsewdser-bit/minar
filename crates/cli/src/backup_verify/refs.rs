@@ -3,14 +3,10 @@
 use super::{is_link, Check, Counts, Stop, MIB};
 use harness_context::ChapterCard;
 use harness_runtime::ContextSpecPayload;
-use harness_store::{is_bare_blake3_hex, BlobStorageKind, Store};
+use harness_store::{is_bare_blake3_hex, read_blob_file, BlobStorageKind, Store};
 use harness_types::{BlobRef, Block, Message, PersistentEvent};
 use serde_json::{json, Value};
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::{self, Read},
-};
+use std::{collections::BTreeMap, fs, io};
 
 const MAX_REFS: usize = 131_072;
 const MAX_BLOB: u64 = 16 * MIB;
@@ -22,17 +18,11 @@ const MAX_REPLAY_BYTES: u64 = 128 * MIB;
 const ROOTS: &str = "
     SELECT body_hash FROM message WHERE session_id=?1
     UNION ALL SELECT canonical_bytes_hash FROM message WHERE session_id=?1 AND canonical_bytes_hash IS NOT NULL
-    UNION ALL SELECT body_hash FROM artifact WHERE session_id=?1
     UNION ALL SELECT context_spec_hash FROM checkpoint WHERE session_id=?1
     UNION ALL SELECT b.blob_hash FROM checkpoint c JOIN checkpoint_blob b ON b.checkpoint_id=c.id WHERE c.session_id=?1
-    UNION ALL SELECT b.binding_hash FROM checkpoint c JOIN backend_checkpoint b ON b.checkpoint_id=c.id WHERE c.session_id=?1
     UNION ALL SELECT b.blob_hash FROM event e JOIN event_blob b ON b.event_id=e.event_id WHERE e.stream_id=?1
     UNION ALL SELECT blob_hash FROM attachment WHERE session_id=?1
-    UNION ALL SELECT content_hash FROM inbox WHERE session_id=?1
     UNION ALL SELECT blob_hash FROM evidence_handle WHERE session_id=?1
-    UNION ALL SELECT state_hash FROM projection_checkpoint WHERE stream_id=?1
-    UNION ALL SELECT t.args_hash FROM run r JOIN tool_call t ON t.run_id=r.id WHERE r.session_id=?1
-    UNION ALL SELECT t.result_hash FROM run r JOIN tool_call t ON t.run_id=r.id WHERE r.session_id=?1 AND t.result_hash IS NOT NULL
     UNION ALL SELECT f.before_blob_hash FROM event e JOIN file_change f ON f.prepared_gseq=e.gseq
         WHERE e.stream_id=?1 AND f.before_blob_hash IS NOT NULL
     UNION ALL SELECT f.after_blob_hash FROM event e JOIN file_change f ON f.prepared_gseq=e.gseq
@@ -227,12 +217,10 @@ fn blob(
         BlobStorageKind::File => {
             let dir = store.root_dir().join("blobs");
             let path = dir.join(hash);
-            let classify = |e: io::Error| {
-                if e.kind() == io::ErrorKind::NotFound {
-                    Missing
-                } else {
-                    Unreadable
-                }
+            let classify = |e: io::Error| match e.kind() {
+                io::ErrorKind::NotFound => Missing,
+                io::ErrorKind::InvalidData => Corrupt,
+                _ => Unreadable,
             };
             if meta.relpath.as_deref() != Some(format!("blobs/{hash}").as_str()) {
                 return Err(Corrupt);
@@ -245,12 +233,7 @@ fn blob(
             if !m.is_file() || is_link(&m) {
                 return Err(Unreadable);
             }
-            if m.len() != size {
-                return Err(Corrupt);
-            }
-            let mut bytes = Vec::new();
-            fs::File::open(path).map_err(classify)?.take(size + 1).read_to_end(&mut bytes).map_err(classify)?;
-            bytes
+            read_blob_file(&path, size).map_err(classify)?
         }
         BlobStorageKind::Evicted => return Err(Evicted),
     };

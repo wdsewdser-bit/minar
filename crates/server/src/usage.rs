@@ -124,8 +124,7 @@ fn report(snapshot: Option<&AgyQuotaSnapshot>) -> Value {
     buckets.push(
         json!({"quota_bucket_id":"claude:weekly", "provider_id":"claude-bridge", "label":"Claude", "windows":[]}),
     );
-    json!({"reported":{}, "estimated":{}, "saved_by_squash":0, "saved_by_prefetch":0,
-        "quota_buckets":buckets, "unknown_fields":{"agy":snapshot.is_none_or(|s| s.gemini.five_hour.is_none() && s.gemini.weekly.is_none()), "claude":true}})
+    json!({"quota_buckets":buckets, "unknown_fields":{"agy":snapshot.is_none_or(|s| s.gemini.five_hour.is_none() && s.gemini.weekly.is_none()), "claude":true}})
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-use super::w11_review_tests::{command, Fixture};
+use super::test_support::{command, Fixture};
 use super::*;
 use harness_providers::ImageResolver;
 fn png() -> Vec<u8> {
@@ -7,15 +7,6 @@ fn png() -> Vec<u8> {
     b[19] = 1;
     b[23] = 1;
     b
-}
-async fn wait(f: &Fixture, sid: &str, n: usize) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while f.events(sid, "run.finished").len() < n {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
 }
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hard_delete_collects_admission_bodies_without_deleting_shared_content() {
@@ -36,7 +27,7 @@ async fn hard_delete_collects_admission_bodies_without_deleting_shared_content()
         f.service.turn_send(&f.admin, command(id, json!({
             "session_id":sid,"content":[{"type":"text","text":text}],"attachments":attachments,"skip_prefetch":true
         }))).await.unwrap();
-        wait(&f, sid, 1).await;
+        f.runs_finish(sid, 1).await;
     }
     let admission = |sid: &str| {
         f.service
@@ -98,12 +89,11 @@ async fn image_only_turn_preserves_blocks_text_and_restart() {
         .await
         .unwrap();
     assert!(response["input_id"].is_string());
-    wait(&f, &sid, 1).await;
-    let requests = f.model.requests.lock().unwrap();
+    f.runs_finish(&sid, 1).await;
+    let requests = f.model.requests.lock().unwrap().clone();
     let user = requests.last().unwrap().messages.iter().find(|m| m.role == Role::User).unwrap();
     assert!(user.blocks.iter().any(|b| matches!(b,Block::Image{blob,..}if blob==&a.blob)));
     let id = user.id.clone();
-    drop(requests);
     let event = f.events(&sid, "input.enqueued").pop().unwrap();
     assert_eq!(event["text"], "");
     assert_eq!(event["attachments"][0]["id"], a.id);
@@ -119,7 +109,7 @@ async fn image_only_turn_preserves_blocks_text_and_restart() {
         )
         .await
         .unwrap();
-    wait(&f, &sid, 2).await;
+    f.runs_finish(&sid, 2).await;
     f.service
         .session_context_mutate(
             &f.admin,

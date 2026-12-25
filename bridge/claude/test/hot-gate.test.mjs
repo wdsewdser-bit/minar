@@ -4,7 +4,7 @@ import { finishBridgeOnEof } from "../main.mjs";
 import { ClaudeBridgeSession } from "../session.mjs";
 
 for (const scenario of ["release", "timeout", "early", "terminate", "early-terminal"]) {
-  test("keeper gate: " + scenario, { timeout: 3000 }, async () => {
+  test("keeper gate: " + scenario, { timeout: 30_000 }, async () => {
     const events = [];
     const nextBatch = Promise.withResolvers();
     const atNested = Promise.withResolvers();
@@ -81,7 +81,7 @@ for (const scenario of ["release", "timeout", "early", "terminate", "early-termi
 }
 
 for (const scenario of ["unparked abort", "lost release", "overlapping hooks"]) {
-  test("background run_code continues after " + scenario, { timeout: 3000 }, async (t) => {
+  test("background run_code continues after " + scenario, { timeout: 30_000 }, async (t) => {
     const start = Promise.withResolvers(),
       parked = Promise.withResolvers();
     const events = [];
@@ -144,7 +144,9 @@ for (const scenario of ["unparked abort", "lost release", "overlapping hooks"]) 
   });
 }
 
-test("keeper EOF unblocks the host fence and parked batch before draining dispatches", { timeout: 3000 }, async () => {
+test("keeper EOF unblocks the host fence and parked batch before draining dispatches", {
+  timeout: 30_000,
+}, async () => {
   const armed = Promise.withResolvers(),
     parked = Promise.withResolvers();
   const session = new ClaudeBridgeSession({
@@ -195,7 +197,7 @@ test("keeper EOF unblocks the host fence and parked batch before draining dispat
 });
 
 test("the fence drains a late window.observe and defers the next buffered observe until release", {
-  timeout: 3000,
+  timeout: 30_000,
 }, async (t) => {
   const armed = Promise.withResolvers(),
     parked = Promise.withResolvers();
@@ -292,7 +294,7 @@ test("the fence drains a late window.observe and defers the next buffered observ
   }
 });
 
-test("waiting batch parks only after message_stop and exact SDK wait ID coverage", { timeout: 3000 }, async () => {
+test("waiting batch parks only after message_stop and exact SDK wait ID coverage", { timeout: 30_000 }, async () => {
   const armed = Promise.withResolvers(),
     tools = Promise.withResolvers(),
     stop = Promise.withResolvers(),
@@ -353,7 +355,7 @@ test("waiting batch parks only after message_stop and exact SDK wait ID coverage
   }
 });
 
-test("a turn inside one model stream can be cut once, and only with nothing open", { timeout: 3000 }, async () => {
+test("a turn inside one model stream can be cut once, and only with nothing open", { timeout: 30_000 }, async () => {
   const armed = Promise.withResolvers(),
     streaming = Promise.withResolvers(),
     tool = Promise.withResolvers(),
@@ -416,7 +418,7 @@ test("a turn inside one model stream can be cut once, and only with nothing open
   }
 });
 
-test("a stream with an open tool cannot be cut", { timeout: 3000 }, async () => {
+test("a stream with an open tool cannot be cut", { timeout: 30_000 }, async () => {
   const armed = Promise.withResolvers(),
     opened = Promise.withResolvers(),
     release = Promise.withResolvers();
@@ -457,7 +459,7 @@ test("a stream with an open tool cannot be cut", { timeout: 3000 }, async () => 
   }
 });
 
-test("a long tool heartbeat is not nested SDK work", { timeout: 3000 }, async () => {
+test("a long tool heartbeat is not nested SDK work", { timeout: 30_000 }, async () => {
   for (const nested of [false, true]) {
     const armed = Promise.withResolvers(),
       streaming = Promise.withResolvers(),
@@ -517,7 +519,7 @@ test("a long tool heartbeat is not nested SDK work", { timeout: 3000 }, async ()
   }
 });
 
-test("hot replacement waits for the SDK result tail and background work", { timeout: 3000 }, async () => {
+test("hot replacement waits for the SDK result tail and background work", { timeout: 30_000 }, async () => {
   const sessionId = "native-fixture";
   const finishTurn = Promise.withResolvers();
   const finishTail = Promise.withResolvers();

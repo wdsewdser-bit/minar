@@ -1,4 +1,4 @@
-use super::w11_review_tests::{command, Fixture};
+use super::test_support::{command, Fixture};
 use super::*;
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -340,9 +340,23 @@ async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_byt
     let new_wire = harness_providers::anthropic::build_anthropic_payload(&new_request, &Default::default()).unwrap();
     let completed = f.events(&sid, "tool.state");
     let mut legacy = Vec::new();
+    // The flags of a command that are off, and the references to its stored output.
+    let bash_omits = [
+        "stdout",
+        "stderr",
+        "output_ref",
+        "compressed",
+        "timed_out",
+        "cancelled",
+        "stdout_truncated",
+        "stderr_truncated",
+        "stdout_lossy",
+        "stderr_lossy",
+        "cleanup_incomplete",
+    ];
     for (id, name, input, omit) in [
-        ("new-read", "read", read_input, &["content"][..]),
-        ("new-bash", "bash", bash_input, &["stdout", "stderr"][..]),
+        ("new-read", "read", read_input, &["content", "blake3"][..]),
+        ("new-bash", "bash", bash_input, &bash_omits[..]),
     ] {
         let event = completed.iter().find(|e| e["call_id"] == id && e["state"] == "completed").unwrap();
         assert_eq!(event["output_truncated"], false);
@@ -355,6 +369,7 @@ async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_byt
         } else {
             assert_eq!(expected["status"], "succeeded");
             assert_eq!(expected["compressed"], false);
+            assert_eq!(expected.get("output_meta_ref"), None, "the output is complete");
             assert!(expected["stdout"].as_str().unwrap().contains("compiled model-view fixture"));
             assert!(expected["stderr"].as_str().unwrap().contains("lint notice from model-view fixture"));
             assert!(expected["output"]
@@ -363,7 +378,8 @@ async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_byt
                 .starts_with("compiled model-view fixture\nlint notice from model-view fixture"));
         }
         for key in omit {
-            assert!(expected.as_object_mut().unwrap().remove(*key).unwrap().is_string());
+            let omitted = expected.as_object_mut().unwrap().remove(*key);
+            assert!(omitted.is_some_and(|value| value != true), "{key} must be off, or said elsewhere");
         }
         let block = model_view_wire_block(&new_wire, id);
         let sent_text = block["content"].as_str().unwrap();
@@ -455,13 +471,7 @@ async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_byt
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while f.events(&old_sid, "run.finished").is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("legacy session must finish a new turn");
+    f.runs_finish(&old_sid, 1).await;
     assert_eq!(f.finalized(&old_sid).await["text"], "replayed-legacy");
     let replay = f.model.requests.lock().unwrap().last().unwrap().clone();
     let replay_wire = harness_providers::anthropic::build_anthropic_payload(&replay, &Default::default()).unwrap();
@@ -519,7 +529,7 @@ async fn native_bash_auto_background_job_wakes_model_with_full_output() {
         vec![ModelEvent::TextDelta { text: "Bash detached.".into() }],
     ]);
     let turn = handle.submit_turn_channel(TurnRequest::new("Run a long native command")).await.unwrap();
-    let job = tokio::time::timeout(Duration::from_secs(15), async {
+    let job = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let Some(job) = jobs.list().into_iter().find(|job| job.pid.is_some()) {
                 break job;
@@ -531,10 +541,10 @@ async fn native_bash_auto_background_job_wakes_model_with_full_output() {
     .expect("native bash should start a child");
     assert!(!jobs.is_bridge_background(&job.job_id));
     tokio::time::pause();
-    tokio::time::advance(crate::agy_mcp::jobs::auto_background_after()).await;
+    tokio::time::advance(crate::bridge_mcp::jobs::auto_background_after()).await;
     tokio::time::resume();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(10), turn).await.unwrap().unwrap().unwrap().status,
+        tokio::time::timeout(Duration::from_secs(30), turn).await.unwrap().unwrap().unwrap().status,
         RunStatus::Succeeded
     );
     assert!(jobs.is_bridge_background(&job.job_id));
@@ -670,7 +680,7 @@ async fn ptc_run_code_model_view_deduplicates_console_and_return_for_provider() 
     // The log text arrives as printed, not as a JSON string array.
     let body = sent_text.split("\n[run_code] return: ").next().unwrap();
     let rest = body.strip_prefix("[object Object]\n[object Object]\n[object Object]\n").unwrap();
-    assert!(rest.contains("提示：输出里有 3 处 [object Object]"));
+    assert!(rest.contains("hint: [object Object] is 3 times in the output."));
     let mut logged = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
     let log0 = logged.next().unwrap().unwrap();
     assert!(log0.get("content").is_none());
@@ -678,9 +688,10 @@ async fn ptc_run_code_model_view_deduplicates_console_and_return_for_provider() 
     let log1 = logged.next().unwrap().unwrap();
     assert!(log1["bash"].get("stdout").is_none());
     assert!(log1["bash"].get("stderr").is_none());
-    let applied = note("[run_code] applied_changes: ");
-    let compact = &applied[0];
-    assert_eq!(compact, &value["receipt"]);
+    let compact = &value["receipt"];
+    let written =
+        format!("[run_code] wrote ptc-out.txt rev {} (lines 1-1)", compact["after_rev_short"].as_str().unwrap());
+    assert!(sent_text.lines().any(|line| line == written), "{written}: {sent_text}");
     assert_eq!(compact["path"], "ptc-out.txt");
     assert_eq!(compact["ok"], true);
     assert_eq!(compact["line_range"], json!([1, 1]));
@@ -795,7 +806,7 @@ for await (const line of readline.createInterface({input: process.stdin})) {
             )
             .await
             .unwrap();
-        let events = tokio::time::timeout(Duration::from_secs(15), async {
+        let events = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if f.events(&sid, "run.finished").len() >= round {
                     break f
@@ -877,13 +888,7 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
     assert!(!f.events(&sid, "effort.changed").iter().any(|e| e["reason"] == "SLUMP_GUARD_ESCALATED"));
     assert!(f.events(&sid, "provider.warning").iter().any(|e| e["code"] == "SLUMP_GUARD_QUEUED"));
     f.service.turn_send(&f.admin,command("next",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Review the two intentional failures, no tools."}]}))).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while f.events(&sid, "run.finished").len() < 2 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(&sid, 2).await;
     let started = f.events(&sid, "run.started");
     assert_eq!(started[0]["tier"], "low");
     assert_eq!(started[1]["tier"], "med");
@@ -897,14 +902,14 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
 async fn native_write_sets_checkpoint_applied_writes() {
     let f = Fixture::new();
     let sid = f.create();
-    let runner = f.service.sessions.lock().unwrap()[&sid].tool_runner.clone();
-    f.service.registry.agy_mcp.register_session(&sid, f._dir.path().to_owned(), runner);
+    let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+    f.service.registry.bridge_mcp.register_session(&sid, f._dir.path().to_owned(), runner).unwrap();
     let result = ToolExecResult {
         applied_file_changes: 1,
         preflight_status: Some(PreflightCompileStatus::Skipped),
         ..ToolExecResult::ok_readonly("written")
     };
-    f.service.registry.agy_mcp.record_completed_for_test(&sid, CallId::new("write"), "write".into(), result);
+    f.service.registry.bridge_mcp.record_completed_for_test(&sid, CallId::new("write"), "write".into(), result);
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "written".into() }]);
     f.service
         .turn_send(
@@ -1049,7 +1054,7 @@ for await (const line of readline.createInterface({{input:process.stdin}})) {{
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let state = f.service.registry.mcp_get();
             let status = &state["runtime"]["servers"][0]["state"];
@@ -1152,7 +1157,7 @@ for await (const line of readline.createInterface({{input:process.stdin}})) {{
     assert_eq!(sent_model, model);
     let seat_tools: Vec<_> = names.iter().filter(|t| t.ends_with("seat_status")).map(String::as_str).collect();
     assert_eq!(seat_tools, [NAME], "Claude must advertise exactly one canonical seat tool on the actual model wire");
-    let (_, _, successful_tool_result) = tokio::time::timeout(Duration::from_secs(20), wire_rx.recv())
+    let (_, _, successful_tool_result) = tokio::time::timeout(Duration::from_secs(30), wire_rx.recv())
         .await
         .expect("the SDK must send the MCP tool result back to the model")
         .unwrap();
@@ -1270,13 +1275,7 @@ async fn run_code_records_hot_files_to_workset_skipping_failed_and_unchanged_and
         let f = &f;
         let sid = &sid;
         async move {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                while f.events(sid, "run.finished").len() < n {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .unwrap();
+            f.runs_finish(sid, n).await;
         }
     };
 

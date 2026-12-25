@@ -26,11 +26,6 @@ pub fn visible_with_table(
             .unwrap_or(entry.kind == "claude" || entry.kind == "claude-bridge")
     })
 }
-#[allow(dead_code)]
-pub fn visible(entry: &ProviderEntry, model: &str) -> bool {
-    let table = harness_providers::capabilities::CapabilityTable::default();
-    visible_with_table(&table, entry, model, false)
-}
 pub fn downgrade(request: &mut PreparedRequest) {
     for message in &mut request.messages {
         for block in &mut message.blocks {
@@ -84,7 +79,7 @@ TOOL_IMAGE_REJECTED: {error}"
         return;
     }
     let images:Vec<Value>=result.images.iter().map(|image|json!({"blob":image.blob,"path":image.path,"width":image.width,"height":image.height,"url":format!("/api/sessions/{}/attachments/{}",runner.session_id,id(&runner.session_id,image))})).collect();
-    crate::runtime_bridge::append_observed_event(
+    crate::runtime_bridge::observe_event(
         &runner.dispatcher,
         runner.tool_event_session_id(),
         "tool.state",

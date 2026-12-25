@@ -14,11 +14,12 @@ pub struct AutoSelection {
     pub tier_auto: bool,
     pub effort_auto: bool,
     pub baseline_tier: Tier,
-    pub baseline_effort: ThinkingLevel,
+    #[serde(rename = "baseline_effort")]
+    pub baseline_thinking: ThinkingLevel,
 }
 impl AutoSelection {
     pub fn manual(tier: Tier, effort: ThinkingLevel) -> Self {
-        Self { tier_auto: false, effort_auto: false, baseline_tier: tier, baseline_effort: effort }
+        Self { tier_auto: false, effort_auto: false, baseline_tier: tier, baseline_thinking: effort }
     }
     pub fn enabled(&self, mode: AutoTierMode) -> bool {
         match mode {
@@ -65,9 +66,11 @@ pub struct TierAdvice {
     pub input_id: String,
     pub mode: AutoTierMode,
     pub suggested: Option<Tier>,
-    pub suggested_effort: Option<ThinkingLevel>,
+    #[serde(rename = "suggested_effort")]
+    pub suggested_thinking: Option<ThinkingLevel>,
     pub baseline_tier: Tier,
-    pub baseline_effort: ThinkingLevel,
+    #[serde(rename = "baseline_effort")]
+    pub baseline_thinking: ThinkingLevel,
     pub score: Option<f64>,
     pub reason: String,
     pub downgrade_confirmations: u8,
@@ -201,12 +204,12 @@ impl TierHistory {
         );
         let selected = if adopted {
             mapped.unwrap()
-        } else if !explicit && advice.suggested_effort.is_none() {
-            advice.baseline_effort
+        } else if !explicit && advice.suggested_thinking.is_none() {
+            advice.baseline_thinking
         } else {
             current
         };
-        let reason = if mapped.is_none() && advice.suggested_effort.is_some() && !explicit {
+        let reason = if mapped.is_none() && advice.suggested_thinking.is_some() && !explicit {
             "unsupported_effort"
         } else {
             reason
@@ -290,9 +293,9 @@ mod tests {
             input_id: "i".into(),
             mode: AutoTierMode::Tier,
             suggested: t,
-            suggested_effort: None,
+            suggested_thinking: None,
             baseline_tier: Tier::High,
-            baseline_effort: ThinkingLevel::Medium,
+            baseline_thinking: ThinkingLevel::Medium,
             score: Some(0.5),
             reason: "test".into(),
             downgrade_confirmations: n,
@@ -425,7 +428,7 @@ mod tests {
     fn effort_explicit_cache_hysteresis_and_unavailable() {
         let mut a = advice(None, 2);
         a.mode = AutoTierMode::Effort;
-        a.suggested_effort = Some(ThinkingLevel::Low);
+        a.suggested_thinking = Some(ThinkingLevel::Low);
         let mut h = TierHistory::default();
         let d = h.decide_effort(Tier::Med, ThinkingLevel::High, Some(ThinkingLevel::Low), true, a.clone(), false);
         assert_eq!(d.selected_effort, Some(ThinkingLevel::High));
@@ -439,7 +442,7 @@ mod tests {
             let d = h.decide_effort(Tier::Med, ThinkingLevel::High, Some(ThinkingLevel::Low), false, a.clone(), cost);
             assert_eq!(d.selected_effort, Some(ThinkingLevel::Low));
         }
-        a.suggested_effort = None;
+        a.suggested_thinking = None;
         let d = h.decide_effort(Tier::Med, ThinkingLevel::High, None, false, a, true);
         assert_eq!(d.selected_effort, Some(ThinkingLevel::Medium));
         assert!(!d.adopted);
@@ -451,7 +454,15 @@ mod tests {
         assert!(!s.enabled(AutoTierMode::Effort));
         s.effort_auto = true;
         assert!(s.enabled(AutoTierMode::Effort));
-        assert_eq!(s.baseline_effort, ThinkingLevel::High);
+        assert_eq!(s.baseline_thinking, ThinkingLevel::High);
+    }
+    #[test]
+    fn stored_selections_and_advice_keep_their_field_names() {
+        let selection = serde_json::to_value(AutoSelection::manual(Tier::High, ThinkingLevel::Low)).unwrap();
+        assert_eq!(selection["baseline_effort"], "low");
+        let advice = serde_json::to_value(advice(None, 1)).unwrap();
+        assert_eq!(advice["baseline_effort"], "medium");
+        assert!(advice.as_object().unwrap().contains_key("suggested_effort"));
     }
     #[test]
     fn relative_tier_steps_down_from_xhigh() {
