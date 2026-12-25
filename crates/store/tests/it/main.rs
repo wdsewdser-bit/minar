@@ -1,6 +1,7 @@
 //! The integration tests of this crate in one program: a program per file links the whole crate again each time.
 
 mod attachments;
+mod blob_packing;
 mod blobs;
 mod events;
 mod evidence;

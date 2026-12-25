@@ -12,26 +12,8 @@ use std::{
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
-struct Dir(PathBuf);
-impl Dir {
-    fn new() -> Self {
-        // Parallel tests can read the same clock value; the first to finish would delete the others' directory.
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "agy-usage-review-{}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
-        ));
-        std::fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-}
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+
+use crate::support::temp_dir::TempDir;
 struct Hanging {
     script: PathBuf,
     marker: PathBuf,
@@ -103,9 +85,9 @@ async fn assert_reaped(pids: &[u32]) {
 }
 
 async fn lifecycle(shutdown: bool) {
-    let dir = Dir::new();
-    let script = dir.0.join("fake-agy.mjs");
-    let marker = dir.0.join("pids.json");
+    let dir = TempDir::new();
+    let script = dir.join("fake-agy.mjs");
+    let marker = dir.join("pids.json");
     // Both processes hang forever, simulating AGY and its child.
     std::fs::write(&script,"import fs from 'node:fs'; import {spawn} from 'node:child_process'; const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'inherit'});fs.writeFileSync(process.argv[2],JSON.stringify([process.pid,c.pid]));setInterval(()=>{},1000);").unwrap();
     let runner = Arc::new(Hanging { script, marker: marker.clone(), calls: AtomicUsize::new(0) });
@@ -154,9 +136,9 @@ async fn hanging_usage_shutdown_kills_and_reaps_tree() {
 }
 #[tokio::test]
 async fn orphaned_child_cannot_outlive_usage_completion() {
-    let dir = Dir::new();
-    let script = dir.0.join("fake-agy.mjs");
-    let marker = dir.0.join("child.json");
+    let dir = TempDir::new();
+    let script = dir.join("fake-agy.mjs");
+    let marker = dir.join("child.json");
     std::fs::write(&script,"import fs from 'node:fs';import {spawn} from 'node:child_process';const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'inherit'});fs.writeFileSync(process.argv[2],JSON.stringify([c.pid]));process.exit(0);").unwrap();
     let path = script.clone();
     let output = marker.clone();
@@ -184,22 +166,22 @@ async fn orphaned_child_cannot_outlive_usage_completion() {
 #[cfg(windows)]
 #[tokio::test]
 async fn a_signed_out_agy_says_so_and_cannot_open_a_browser() {
-    let dir = Dir::new();
-    let agy = dir.0.join("agy.cmd");
+    let dir = TempDir::new();
+    let agy = dir.join("agy.cmd");
     // A second process writes the mark; it stands for the browser.
     std::fs::write(&agy, "@echo off\r\necho %*>>\"%~dp0calls\"\r\ncmd /c echo opened^>\"%~dp0browser\"\r\necho Error: Please sign in to view account usage.>&2\r\nexit /b 1\r\n").unwrap();
     let bridge = AgyBridge::new(AgyBridgeConfig { agy_bin: Some(agy), ..Default::default() });
     let error = bridge.query_usage().await.unwrap_err();
-    assert!(!dir.0.join("browser").exists(), "the quota probe opened a browser");
+    assert!(!dir.join("browser").exists(), "the quota probe opened a browser");
     assert!(matches!(error, ProviderError::AuthRequired { .. }), "{error:?}");
-    assert_eq!(std::fs::read_to_string(dir.0.join("calls")).unwrap().trim(), "usage --json");
+    assert_eq!(std::fs::read_to_string(dir.join("calls")).unwrap().trim(), "usage --json");
     bridge.shutdown(Duration::from_secs(1)).await;
 }
 
 #[cfg(windows)]
 #[tokio::test]
 async fn each_account_reports_its_own_quota() {
-    let dir = Dir::new();
+    let dir = TempDir::new();
     // Quota depends on the login directory; an account query needs isolated token storage.
     // Plain batch: a quota probe may not start another process.
     let fake = r#"@echo off
@@ -214,10 +196,10 @@ if defined login for %%d in ("%login%") do set "name=%%~nxd"
 <nul set /p "=%name% ">>"%~dp0calls"
 echo {"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":%left%}]}]}}}
 "#;
-    let agy = dir.0.join("agy.cmd");
+    let agy = dir.join("agy.cmd");
     std::fs::write(&agy, fake.replace('\n', "\r\n")).unwrap();
     let account = |name: &str, left: &str| {
-        let login = dir.0.join(name);
+        let login = dir.join(name);
         std::fs::create_dir_all(&login).unwrap();
         std::fs::write(login.join("left"), left).unwrap();
         login
@@ -234,7 +216,7 @@ echo {"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","bucke
     assert_eq!(left, [0.1, 0.8, 0.5]);
     bridge.query_usage().await.unwrap();
     // One process per login; after shutdown no account probe starts either.
-    assert_eq!(std::fs::read_to_string(dir.0.join("calls")).unwrap(), "default acc-a acc-b ");
+    assert_eq!(std::fs::read_to_string(dir.join("calls")).unwrap(), "default acc-a acc-b ");
     bridge.shutdown(Duration::from_secs(1)).await;
     let late = bridge.query_usage_for(Some(&account("acc-c", "1"))).await;
     assert!(matches!(late, Err(ProviderError::Cancelled)), "{late:?}");

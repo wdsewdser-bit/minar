@@ -4,10 +4,13 @@
 //! its name, which is the hash of the content, nor its row.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
-use flate2::read::GzDecoder;
+use flate2::{read::GzDecoder, write::GzEncoder, Compression};
+
+/// Only the start of a long content is packed first, so that a video or an archive costs next to nothing.
+const SAMPLE_BYTES: usize = 64 * 1024;
 
 /// Reads the content of a blob file. It is `InvalidData` if the file does not hold content of this length.
 pub fn read_blob_file(path: &Path, content_len: u64) -> io::Result<Vec<u8>> {
@@ -32,11 +35,16 @@ pub(crate) fn is_valid_disk_blob(path: &Path, content_len: usize, blake3_hex: &s
     read_blob_file(path, content_len as u64).is_ok_and(|content| blake3::hash(&content).to_hex().as_str() == blake3_hex)
 }
 
-#[cfg(test)]
-pub(crate) fn pack(content: &[u8]) -> Vec<u8> {
-    use std::io::Write;
+/// The packed content, or nothing if packing saves less than a tenth of it.
+pub(crate) fn pack(content: &[u8]) -> Option<Vec<u8>> {
+    if content.len() > 2 * SAMPLE_BYTES {
+        gzip(&content[..SAMPLE_BYTES])?;
+    }
+    gzip(content)
+}
 
-    let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    packed.write_all(content).unwrap();
-    packed.finish().unwrap()
+fn gzip(content: &[u8]) -> Option<Vec<u8>> {
+    let mut packed = GzEncoder::new(Vec::new(), Compression::fast());
+    packed.write_all(content).ok()?;
+    packed.finish().ok().filter(|packed| packed.len() <= content.len() / 10 * 9)
 }

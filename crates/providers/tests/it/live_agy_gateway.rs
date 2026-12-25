@@ -1,6 +1,6 @@
 //! Live smoke test against local `sidecars/agy-gateway` (127.0.0.1:8790).
 //! Run manually after starting sidecar:
-//! `cargo test -p harness-providers --test agy_gateway_live -- --ignored --nocapture`
+//! `cargo test -p harness-providers --test it live_agy_gateway -- --ignored --nocapture`
 
 use std::future::poll_fn;
 

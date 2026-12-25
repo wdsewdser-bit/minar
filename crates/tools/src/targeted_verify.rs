@@ -21,9 +21,9 @@ use crate::output_summary::{
 };
 use crate::ToolsError;
 
-pub const DEFAULT_VERIFY_TARGETS_TIMEOUT_MS: u64 = 30_000;
-pub const MAX_VERIFY_TARGETS_TIMEOUT_MS: u64 = 600_000;
-pub const DEFAULT_VERIFY_MAX_CAPTURE_BYTES: usize = 512 * 1024;
+pub(crate) const DEFAULT_VERIFY_TARGETS_TIMEOUT_MS: u64 = 30_000;
+pub(crate) const MAX_VERIFY_TARGETS_TIMEOUT_MS: u64 = 600_000;
+pub(crate) const DEFAULT_VERIFY_MAX_CAPTURE_BYTES: usize = 512 * 1024;
 pub(crate) const MAX_EXACT_TARGETS: usize = 64;
 /// Most passed and most skipped tests that a result lists; enough for every exact target.
 const MAX_LISTED_TARGETS: usize = MAX_EXACT_TARGETS;
@@ -276,7 +276,7 @@ pub(crate) fn parse_verify_targets_args(
     })
 }
 
-pub fn execute_verify_targets(
+pub(crate) fn execute_verify_targets(
     workspace_root: &Path,
     opts: VerifyTargetsOptions,
     features: &HarnessFeatures,

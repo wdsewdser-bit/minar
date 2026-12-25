@@ -30,7 +30,7 @@ fn resume_process(process: HANDLE) -> io::Result<()> {
 
 /// Starts `cmd` in a job of its own. When the system refuses that (a job around this process may forbid it), the command
 /// still runs, and its tree is ended by the process list.
-pub fn spawn_tree_with_hooks(cmd: &mut Command, hooks: &ProcessControlHooks) -> io::Result<SpawnTreeOutcome> {
+pub(crate) fn spawn_tree_with_hooks(cmd: &mut Command, hooks: &ProcessControlHooks) -> io::Result<SpawnedTree> {
     spawn_tree(cmd, hooks, Arc::new(JobObject::new()?), false)
 }
 
@@ -39,7 +39,7 @@ pub(crate) fn spawn_tree(
     hooks: &ProcessControlHooks,
     job: Arc<JobObject>,
     breakaway: bool,
-) -> io::Result<SpawnTreeOutcome> {
+) -> io::Result<SpawnedTree> {
     let child = spawn_suspended(cmd, breakaway)?;
     let process = child.as_raw_handle() as usize;
     let refused = hooks.job_assigner.assign_process(&job, process, child.id()).err();
@@ -47,15 +47,10 @@ pub(crate) fn spawn_tree(
         end_suspended(child);
         return Err(error);
     }
-    Ok(match refused {
-        None => SpawnTreeOutcome::InJob { child, job },
-        Some(error) => SpawnTreeOutcome::DegradedToolHelp {
-            child,
-            warning: format!(
-                "Windows Job Object assignment failed ({error}); degraded to ToolHelp recursive PID-tree termination"
-            ),
-        },
-    })
+    let warning = refused.map(|error| {
+        format!("Windows Job Object assignment failed ({error}); degraded to ToolHelp recursive PID-tree termination")
+    });
+    Ok(SpawnedTree { child, job: warning.is_none().then_some(job), warning })
 }
 
 /// Starts `cmd` in `job`, or not at all.

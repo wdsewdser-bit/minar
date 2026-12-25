@@ -195,7 +195,7 @@ pub fn spawn_in_job(cmd: &mut Command, job: &JobObject) -> io::Result<Child> {
     Ok(child)
 }
 
-pub fn spawn_tree_with_hooks(cmd: &mut Command, hooks: &ProcessControlHooks) -> io::Result<SpawnTreeOutcome> {
+pub(crate) fn spawn_tree_with_hooks(cmd: &mut Command, hooks: &ProcessControlHooks) -> io::Result<SpawnedTree> {
     spawn_tree(cmd, hooks, Arc::new(JobObject::new()?), false)
 }
 
@@ -204,9 +204,9 @@ pub(crate) fn spawn_tree(
     _hooks: &ProcessControlHooks,
     job: Arc<JobObject>,
     _breakaway: bool,
-) -> io::Result<SpawnTreeOutcome> {
+) -> io::Result<SpawnedTree> {
     let child = spawn_in_job(cmd, &job)?;
-    Ok(SpawnTreeOutcome::InJob { child, job })
+    Ok(SpawnedTree { child, job: Some(job), warning: None })
 }
 
 pub fn terminate_process_tree_toolhelp(root_pid: u32, _exit_code: u32, deadline: Instant) -> bool {

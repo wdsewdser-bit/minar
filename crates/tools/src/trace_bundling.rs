@@ -19,14 +19,14 @@ use crate::files::{compute_blake3, resolve_workspace_path};
 use crate::output_limit::first_chars;
 use crate::output_summary::{strip_ansi, MAX_FAILURE_SNIPPET_CHARS};
 
-pub const DEFAULT_TRACE_MAX_FRAMES: usize = 5;
-pub const DEFAULT_TRACE_CONTEXT_RADIUS: usize = 3;
-pub const DEFAULT_TRACE_MAX_TOTAL_LINES: usize = 40;
-pub const DEFAULT_TRACE_MAX_TOTAL_BYTES: usize = 4096;
-pub const MAX_SOURCE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const DEFAULT_TRACE_MAX_FRAMES: usize = 5;
+pub(crate) const DEFAULT_TRACE_CONTEXT_RADIUS: usize = 3;
+pub(crate) const DEFAULT_TRACE_MAX_TOTAL_LINES: usize = 40;
+pub(crate) const DEFAULT_TRACE_MAX_TOTAL_BYTES: usize = 4096;
+pub(crate) const MAX_SOURCE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TraceBundleOptions {
+pub(crate) struct TraceBundleOptions {
     pub max_frames: usize,
     pub context_radius: usize,
     pub max_total_lines: usize,
@@ -45,7 +45,7 @@ impl Default for TraceBundleOptions {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TraceFrameSnippet {
+pub(crate) struct TraceFrameSnippet {
     pub path: String,
     pub line: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -57,7 +57,7 @@ pub struct TraceFrameSnippet {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TraceBundle {
+pub(crate) struct TraceBundle {
     pub frames: Vec<TraceFrameSnippet>,
     pub folded_external_frames: usize,
     pub rejected_outside_frames: usize,
@@ -69,7 +69,7 @@ pub struct TraceBundle {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ParsedTraceFrame {
+pub(crate) struct ParsedTraceFrame {
     pub raw_path: String,
     pub line: usize,
     pub symbol: Option<String>,
@@ -109,7 +109,7 @@ fn path_of_url(raw: &str) -> &str {
     }
 }
 
-pub fn extract_trace_frames(output: &str) -> Vec<ParsedTraceFrame> {
+pub(crate) fn extract_trace_frames(output: &str) -> Vec<ParsedTraceFrame> {
     let mut frames = Vec::new();
     let mut seen = HashSet::new();
     for text in strip_ansi(output).lines() {
@@ -267,7 +267,7 @@ fn bundle_frames(
     })
 }
 
-pub fn project_trace_bundle<'a>(
+pub(crate) fn project_trace_bundle<'a>(
     tool_name: &str,
     raw_value: &'a Value,
     base: Cow<'a, Value>,

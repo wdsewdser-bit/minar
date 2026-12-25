@@ -1,6 +1,7 @@
 //! Archiving and deleting a session.
 
 use super::*;
+use harness_store::event_log::{append_in_tx, NewEvent};
 
 impl RuntimeService {
     pub async fn session_archive(&self, device: &Device, params: Value) -> Result<Value> {
@@ -50,16 +51,18 @@ impl RuntimeService {
                         return Ok((prev, Default::default(), Vec::new()));
                     }
                     let del = harness_store::delete_session_in_tx(tx, root_dir, &sid, expected_seq)?;
-                    tx.execute("UPDATE stream SET last_seq = last_seq + 1 WHERE id = 'global'", [])?;
-                    let g_seq: i64 =
-                        tx.query_row("SELECT last_seq FROM stream WHERE id = 'global'", [], |r| r.get(0))?;
-                    let payload = json!({ "session_id": sid }).to_string();
-                    tx.execute(
-                        "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
-                         VALUES (?1,'global',?2,'session.deleted',1,?3,?4)",
-                        (&evt_id, g_seq, now, &payload),
+                    let deleted = append_in_tx(
+                        tx,
+                        &NewEvent {
+                            event_id: &evt_id,
+                            stream_id: "global",
+                            kind: "session.deleted",
+                            at_ms: now,
+                            operation_id: None,
+                            run_id: None,
+                            payload: &json!({ "session_id": sid }),
+                        },
                     )?;
-                    let gseq = tx.last_insert_rowid() as u64;
                     let acceptance = json!({
                         "session_id": sid,
                         "deleted": true,
@@ -67,7 +70,7 @@ impl RuntimeService {
                         "deleted_blobs": del.deleted_blobs,
                     });
                     let acceptance_str = serde_json::to_string(&acceptance)?;
-                    insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
+                    insert_dedupe_in_tx(tx, &cmd_clone, deleted.gseq, &acceptance_str)?;
                     Ok((acceptance, del.files_to_delete, del.deleted_children))
                 })
                 .map_err(Error::from)

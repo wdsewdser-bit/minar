@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use super::connection::{CallFailure, LiveStdioConnection, PipeThread, Wire};
 use super::{normalize_input_schema, qualify_mcp_tool_name, McpServerConfig, McpToolInfo, MCP_PROTOCOL_VERSION};
-use crate::process_tree::{spawn_tree_with_hooks, ProcessControlHooks, SpawnTreeOutcome};
+use crate::process_tree::{spawn_tree_with_hooks, ProcessControlHooks, SpawnedTree};
 
 const MAX_STDERR_LINES: usize = 64;
 const MAX_TOOLS_LIST_PAGES: usize = 32;
@@ -88,15 +88,12 @@ fn server_command(cfg: &McpServerConfig) -> Command {
 
 /// Starts the process and one thread for each of its pipes.
 fn start(server_name: &str, cfg: &McpServerConfig) -> Result<LiveStdioConnection, String> {
-    let outcome = spawn_tree_with_hooks(&mut server_command(cfg), &ProcessControlHooks::default())
+    let tree = spawn_tree_with_hooks(&mut server_command(cfg), &ProcessControlHooks::default())
         .map_err(|e| format!("failed to spawn '{}': {e}", cfg.command))?;
-    let (mut child, job) = match outcome {
-        SpawnTreeOutcome::InJob { child, job } => (child, Some(job)),
-        SpawnTreeOutcome::DegradedToolHelp { child, warning } => {
-            eprintln!("[mcp-host] {server_name}: {warning}");
-            (child, None)
-        }
-    };
+    let SpawnedTree { mut child, job, warning } = tree;
+    if let Some(warning) = warning {
+        eprintln!("[mcp-host] {server_name}: {warning}");
+    }
     let mut stdin = child.stdin.take().ok_or("missing stdin pipe")?;
     let stdout = BufReader::new(child.stdout.take().ok_or("missing stdout pipe")?);
     let stderr = BufReader::new(child.stderr.take().ok_or("missing stderr pipe")?);

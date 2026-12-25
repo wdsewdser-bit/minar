@@ -13,14 +13,14 @@ use std::{
 use tokio::sync::{mpsc, oneshot, Notify};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AttachState {
+pub(crate) enum AttachState {
     Pending,
     Ready,
     Failed(String),
 }
 
 #[derive(Default)]
-pub struct Events {
+pub(crate) struct Events {
     pub epochs: HashMap<String, u64>,
     pub attached: HashMap<String, (String, String, AttachState)>, // target -> (session, opener, state)
     pub allowed: HashMap<String, HashSet<String>>,
@@ -30,7 +30,7 @@ pub struct Events {
     pub console: HashMap<String, VecDeque<Value>>,
     pub network: HashMap<String, VecDeque<Value>>,
 }
-pub struct Cdp {
+pub(crate) struct Cdp {
     tx: mpsc::UnboundedSender<(String, Value, Option<String>, oneshot::Sender<Result<Value>>)>,
     task: tokio::task::JoinHandle<()>,
     pub events: Arc<Mutex<Events>>,
@@ -84,7 +84,7 @@ async fn lookup(name: &str) -> std::io::Result<Vec<IpAddr>> {
     Ok(if name == "private.test" { vec![public, [10, 0, 0, 5].into()] } else { vec![public] })
 }
 impl Cdp {
-    pub async fn connect(
+    pub(crate) async fn connect(
         endpoint: &str,
         known_domains: HashMap<String, HashSet<String>>,
         known_roots: HashMap<String, PathBuf>,
@@ -252,7 +252,7 @@ impl Cdp {
         });
         Self { tx, task, events, notify }
     }
-    pub async fn call(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
+    pub(crate) async fn call(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send((method.into(), params, session.map(str::to_owned), tx))
@@ -262,7 +262,7 @@ impl Cdp {
             .map_err(|_| format!("CDP timeout: {method}; execution may have happened, do not replay automatically"))?
             .map_err(|_| "CDP connection closed".to_owned())?
     }
-    pub fn epoch(&self, sid: &str) -> u64 {
+    pub(crate) fn epoch(&self, sid: &str) -> u64 {
         *self.events.lock().unwrap().epochs.get(sid).unwrap_or(&0)
     }
 }
