@@ -20,7 +20,6 @@ function stop(timer) {
 
 export function clearTimers(state) {
   for (const timer of state.timers.values()) stop(timer);
-  state.timers.clear();
 }
 
 export const timerOperations = {

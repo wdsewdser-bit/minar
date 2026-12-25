@@ -27,9 +27,6 @@ function writeMsg(obj) {
   process.stdout.write((json.includes("\\ud") ? json.replace(LONE_SURROGATE, "$1\uFFFD") : json) + "\n");
 }
 
-// The host is gone.
-process.stdout.on("error", () => process.exit(0));
-
 function spawnWorker() {
   const spawned = new Worker(WORKER_URL, { workerData: { workerGen: ++workerGen } });
   let reason;
