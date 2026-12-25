@@ -147,6 +147,7 @@ async fn pin_tools(
     let env = AgyMcpSessionEnv {
         catalog_id: Some(catalog.id),
         tool_definitions: catalog.tools,
+        signatures_only: !step.describes_tools(),
         endpoint,
         token,
         tool_cancel: None,

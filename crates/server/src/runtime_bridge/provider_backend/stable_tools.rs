@@ -27,6 +27,9 @@ struct Record {
     switches: Switches,
     /// The digest of the list.
     list: String,
+    /// Whether the agent file of AGY says what the tools do. A version that does not note it wrote only their signatures.
+    #[serde(default)]
+    described: bool,
 }
 
 /// What the user decided about the tools of a session.
@@ -69,6 +72,15 @@ impl Step {
         kept.and_then(|tools| self.plan.bridge_mcp.pin_list(&self.ids.session, tools)).unwrap_or(made)
     }
 
+    /// Whether the agent file of AGY, which is the start of every request as well, may describe the tools. Ask this after
+    /// `keep_catalog`, which puts a new window on record.
+    pub(super) fn describes_tools(&self) -> bool {
+        let Some(store) = self.store().filter(|_| self.child.is_none()) else { return true };
+        let key = record_key(&self.ids.session);
+        let record: Option<Record> = store.read_with(|db| Ok(meta::get(db, &key).ok().flatten())).ok().flatten();
+        record.is_none_or(|record| record.described)
+    }
+
     fn find_tools(&self, store: &Store, made: &[Value]) -> std::result::Result<Found, StoreError> {
         let sid = &self.ids.session;
         let switches = |features| Switches {
@@ -89,6 +101,7 @@ impl Step {
             window,
             switches: switches(features),
             list: blake3::hash(&serde_json::to_vec(made)?).to_hex().to_string(),
+            described: true,
         };
         let Some(old) = old else { return Ok(Found::New(now)) };
         if old.has_the_cache_of(&now) {
