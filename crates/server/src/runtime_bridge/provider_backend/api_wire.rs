@@ -26,9 +26,7 @@ pub(super) async fn prepare_tools(
         let features = session_features(store, sid).ok().flatten();
         bridge_mcp.bind_api_window(sid, &mut request.tools_schema, turn, features.as_ref());
     }
-    if step.plan.channel != ChannelKind::AgyGateway {
-        join_team(step, request);
-    }
+    join_team(step, request);
     let Some(made) = request.tools_schema["tools"].as_array() else { return };
     let kept = step.keep_tools(made).await;
     if let Some(tools) = kept.tools {

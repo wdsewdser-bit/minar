@@ -63,18 +63,7 @@ pub(super) async fn start(
     if let Some(wire) = baseline {
         keep(wire);
     }
-    // The answer to exactly this wire has begun. A request that was refused or never sent does not move the cursor.
-    if let Some((through, note)) = team_note {
-        input_control.record_sent_team_note(note);
-        let store = step.store().expect("team delivery store");
-        let team_session = sid.clone();
-        let advanced =
-            persistence::write_in_order(store, move |tx| harness_store::team::advance(tx, &team_session, through));
-        if let Err(error) = advanced.await {
-            // The sent response is still valid. Keep it, as on the SDK path.
-            eprintln!("Ultra team delivery cursor was not saved: {error}");
-        }
-    }
+    team_offer_arrived(&step, &input_control, team_note).await;
     let answer: ModelStream = Box::pin(crate::provider_catalog::HealthStream {
         inner: ready_deltas::model(answer),
         catalog: Arc::clone(&plan.catalog),
@@ -89,7 +78,7 @@ pub(super) async fn start(
 
 /// Gives a member of an Ultra team what the others left for it. This can be the only request after a handoff, so nothing
 /// that waits may be left behind.
-fn team_offer(step: &Step, request: &mut PreparedRequest) -> StepResult<Option<(i64, Message)>> {
+pub(super) fn team_offer(step: &Step, request: &mut PreparedRequest) -> StepResult<Option<(i64, Message)>> {
     let sid = &step.ids.session;
     let member = step.child.as_ref().is_some_and(|child| child.native_team);
     let Some(store) = step.store().filter(|_| step.ultra_root || member) else {
@@ -99,6 +88,23 @@ fn team_offer(step: &Step, request: &mut PreparedRequest) -> StepResult<Option<(
         .read_with(|db| harness_store::team::offer_window(db, sid))
         .map_err(|error| ProviderError::Protocol { message: format!("Ultra team delivery: {error}") })?;
     Ok(append_team_offer(request, offer))
+}
+
+/// The answer to exactly this request has begun, so its model has the offer. A request that was refused or never sent
+/// does not move the cursor.
+pub(super) async fn team_offer_arrived(
+    step: &Step,
+    input_control: &harness_runtime::TurnInputControl,
+    offer: Option<(i64, Message)>,
+) {
+    let Some((through, note)) = offer else { return };
+    input_control.record_sent_team_note(note);
+    let (store, session) = (step.store().expect("team delivery store"), step.ids.session.clone());
+    let advanced = persistence::write_in_order(store, move |tx| harness_store::team::advance(tx, &session, through));
+    if let Err(error) = advanced.await {
+        // The sent response is still valid. Keep it, as on the SDK path.
+        eprintln!("Ultra team delivery cursor was not saved: {error}");
+    }
 }
 
 pub(in crate::runtime_bridge) fn append_team_offer(

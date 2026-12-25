@@ -13,6 +13,7 @@ use std::path::Path;
 mod images;
 mod ledger;
 mod new_window;
+mod team;
 mod windows;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -93,7 +94,7 @@ const ALLOWED: &[Allowed] = &[
         reason: "they were added for the Claude SDK and the API only",
     },
     Allowed {
-        channels: &[ClaudeInteractive, AgyCli, AgyGateway],
+        channels: &[ClaudeInteractive, AgyCli],
         when: Case::is_ultra,
         differences: &[
             "subagent: /properties/kind is missing",

@@ -1,26 +1,6 @@
 //! Synthetic API transport. No SDK, network, credentials or paid calls.
 use super::*;
-
-fn seed_card(f: &Fixture, root: &str) {
-    let root = root.to_owned();
-    f.service.store.write_with(move |tx, _| {
-        tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1",[&root])?;
-        tx.execute("INSERT INTO stream(id,kind,last_seq) VALUES ('author','session',0)",[])?;
-        tx.execute("INSERT INTO session(id,workspace_id,parent_session_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
-          SELECT 'author',workspace_id,id,'fixture','fixture','fixture','{}','{}','{}','idle',0,0 FROM session WHERE id=?1",[&root])?;
-        harness_store::job_notifications::BackgroundSubagentJob {
-            id:"author-job".into(), parent:root, child:"author".into(), call:"dispatch".into(), origin_run:"board".into(),
-            team:Some(harness_store::team::TeamCardSpec { task:"Review synthetic interface".into(), needs:None, acceptance:None }),
-        }.insert(tx,1)?;
-        Ok(())
-    }).unwrap();
-}
-
-fn ask(f: &Fixture, root: &str, text: &str) {
-    let root = root.to_owned();
-    let text = text.to_owned();
-    f.service.store.write_with(move |tx, _| harness_store::team::ask(tx, "author", "author", &root, &text)).unwrap();
-}
+use crate::runtime_bridge::test_support::{ask, seed_card};
 
 fn team_note_count(request: &PreparedRequest, text: &str) -> usize {
     request
