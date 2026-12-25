@@ -337,7 +337,6 @@ mod routing_tests {
             .unwrap();
         assert!(managed.keeper_for_promotable_bash(&fg_id).is_some());
         assert!(managed.keeper_for_bash(&fg_id).is_some());
-        assert!(managed.keeper_for_promotable_bash(&fg_id).is_some());
         let unmanaged_fg = managed.register_foreground_job(JobKind::Exec, "local", CancelToken::new());
         assert!(managed.keeper_for_bash(&unmanaged_fg).is_none());
         assert!(!managed.keeper_for_promotable_bash(&unmanaged_fg).is_some());
@@ -507,7 +506,6 @@ mod routing_tests {
                 &CallId::new("call-fg-rc"),
             )
             .unwrap();
-        assert!(jobs.keeper_for_promotable_run_code(&rc_id).is_some());
         assert!(jobs.keeper_for_promotable_run_code(&rc_id).is_some());
         let _rc_guard = rc_exec.start_until(Instant::now() + Duration::from_secs(60));
 

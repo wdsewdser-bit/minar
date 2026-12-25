@@ -5,7 +5,7 @@ mod process;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -71,8 +71,9 @@ impl Residents {
         Self { runner, start_limit, entries: Arc::default() }
     }
 
+    /// Works after a panic too: a turn that panicked still gives up its place, and a second panic would end the program.
     fn entries(&self) -> MutexGuard<'_, Entries> {
-        self.entries.lock().expect("residents")
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn sessions(&self) -> Vec<String> {

@@ -400,8 +400,6 @@ impl Default for SystemSyntaxToolRunner {
     }
 }
 
-impl SystemSyntaxToolRunner {}
-
 impl SyntaxToolRunner for SystemSyntaxToolRunner {
     fn check_syntax(&self, workspace_root: &Path, ext_lower: &str, file_path: &Path) -> SyntaxToolOutcome {
         self.check_syntax_with_timeout(workspace_root, ext_lower, file_path, self.timeout)
