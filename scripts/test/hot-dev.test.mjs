@@ -6,8 +6,8 @@ import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { functionsOf, load, powerShellOutput, quote, runScript, windowsOnly } from "./test/powershell.mjs";
-import { tempDir } from "./test/temp-dir.mjs";
+import { functionsOf, load, powerShellOutput, quote, runScript, windowsOnly } from "./powershell.mjs";
+import { tempDir } from "./temp-dir.mjs";
 
 test("hot-dev.ps1 -DryRun plans working-tree hot deploy without creating directories", windowsOnly, async () => {
   const root = tempDir("hot-dev-dry");

@@ -7,11 +7,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { HANG_MS } from "../bridge/test/child.mjs";
-import { runCodexPersistent } from "./codex-persistent.mjs";
+import { HANG_MS } from "../../bridge/test/child.mjs";
+import { runCodexPersistent } from "../codex-persistent.mjs";
 
 const fake = fileURLToPath(new URL("./fixtures/codex-persistent-app-server.mjs", import.meta.url));
-const cli = fileURLToPath(new URL("./codex-persistent.mjs", import.meta.url));
+const cli = fileURLToPath(new URL("../codex-persistent.mjs", import.meta.url));
 const target = "gpt-6.3-astra";
 function setup(t, mode) {
   const home = mkdtempSync(join(tmpdir(), "minar-codex-profile-"));

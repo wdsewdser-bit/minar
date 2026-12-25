@@ -15,8 +15,8 @@ import {
   runScript,
   scripts,
   windowsOnly,
-} from "./test/powershell.mjs";
-import { tempDir } from "./test/temp-dir.mjs";
+} from "./powershell.mjs";
+import { tempDir } from "./temp-dir.mjs";
 
 const root = tempDir("managed");
 /** Defines functions of deploy.ps1 and the settings that they read. */

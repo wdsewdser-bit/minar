@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { freePort } from "../bridge/test/listen.mjs";
+import { freePort } from "../../bridge/test/listen.mjs";
 
 const exe = process.env.MINAR_FIXTURE_HARNESS;
 const skip = (!exe && "set MINAR_FIXTURE_HARNESS") || (process.platform === "win32" && "Unix fake executable shim");

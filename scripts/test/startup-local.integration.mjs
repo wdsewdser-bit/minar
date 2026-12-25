@@ -1,4 +1,4 @@
-// Build harness-cli, then: MINAR_FIXTURE_HARNESS=/path/to/harness node --test scripts/startup-local.integration.mjs
+// Build harness-cli, then: MINAR_FIXTURE_HARNESS=/path/to/harness node --test scripts/test/startup-local.integration.mjs
 // Synthetic loopback only. No account, real credentials, or model calls are used.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { freePort, listen } from "../bridge/test/listen.mjs";
+import { freePort, listen } from "../../bridge/test/listen.mjs";
 
 const exe = process.env.MINAR_FIXTURE_HARNESS;
 const needsBinary = !exe && "set MINAR_FIXTURE_HARNESS to the locally built binary";

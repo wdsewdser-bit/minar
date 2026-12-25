@@ -4,8 +4,8 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { functionsOf, powerShellOutput, quote, windowsOnly } from "./test/powershell.mjs";
-import { tempDir } from "./test/temp-dir.mjs";
+import { functionsOf, powerShellOutput, quote, windowsOnly } from "./powershell.mjs";
+import { tempDir } from "./temp-dir.mjs";
 
 /** A database whose writer stays open until the test ends, like the one of a live server. */
 function ledgerDb(t, path, versions) {

@@ -8,9 +8,9 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(__dirname, "..");
+const REPO_ROOT = path.resolve(__dirname, "../..");
 const MIGRATIONS_DIR = path.join(REPO_ROOT, "crates", "store", "migrations");
-const SCRIPT_PATH = path.join(__dirname, "flight-recorder.mjs");
+const SCRIPT_PATH = path.join(__dirname, "../flight-recorder.mjs");
 
 function buildTestDb(dbPath) {
   const db = new DatabaseSync(dbPath);

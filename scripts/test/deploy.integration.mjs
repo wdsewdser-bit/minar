@@ -1,5 +1,5 @@
 // Opt-in real Windows build/deploy/rollback test. Keeps all artifacts; never targets 8787.
-// node scripts/deploy.integration.mjs <commit-A> <commit-B> <absolute-test-root>
+// node scripts/test/deploy.integration.mjs <commit-A> <commit-B> <absolute-test-root>
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -14,7 +14,7 @@ const root = path.resolve(rootArg),
   home = path.join(root, "home"),
   releases = path.join(root, "releases-v2");
 assert.ok(!root.toLowerCase().startsWith(path.join(process.env.USERPROFILE, ".harness").toLowerCase()));
-const script = fileURLToPath(new URL("./deploy.ps1", import.meta.url));
+const script = fileURLToPath(new URL("../deploy.ps1", import.meta.url));
 const statePath = path.join(home, "deploy-state-18899.json");
 const summary = { time: new Date().toISOString(), root, port: 18899, steps: [] };
 function ps(command) {

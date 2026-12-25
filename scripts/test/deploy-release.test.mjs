@@ -4,10 +4,10 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { HANG_MS } from "../bridge/test/child.mjs";
-import { serve } from "../bridge/test/listen.mjs";
-import { functionsOf, load, quote, repo, runPowerShell, windowsOnly } from "./test/powershell.mjs";
-import { tempDir } from "./test/temp-dir.mjs";
+import { HANG_MS } from "../../bridge/test/child.mjs";
+import { serve } from "../../bridge/test/listen.mjs";
+import { functionsOf, load, quote, repo, runPowerShell, windowsOnly } from "./powershell.mjs";
+import { tempDir } from "./temp-dir.mjs";
 
 const one = "a".repeat(40),
   two = "b".repeat(40);

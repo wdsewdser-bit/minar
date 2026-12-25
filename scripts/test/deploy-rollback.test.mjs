@@ -5,8 +5,8 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { functionsOf, parse, powerShellOutput, quote, repo, runPowerShell, windowsOnly } from "./test/powershell.mjs";
-import { tempDir } from "./test/temp-dir.mjs";
+import { functionsOf, parse, powerShellOutput, quote, repo, runPowerShell, windowsOnly } from "./powershell.mjs";
+import { tempDir } from "./temp-dir.mjs";
 
 /** Defines functions of deploy.ps1. Its syntax tree stays in `$ast`, for the steps that are not functions. */
 const withDeploy = (...functions) =>

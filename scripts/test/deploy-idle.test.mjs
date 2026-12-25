@@ -3,8 +3,8 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { functionsOf, load, powerShellOutput, quote, windowsOnly } from "./test/powershell.mjs";
-import { tempDir } from "./test/temp-dir.mjs";
+import { functionsOf, load, powerShellOutput, quote, windowsOnly } from "./powershell.mjs";
+import { tempDir } from "./temp-dir.mjs";
 
 const setup = `
   ${functionsOf("deploy.ps1", ["Wait-DeployIdle", "InspectCurrent", "RecordedKeeper", "StopWhenIdle"])}

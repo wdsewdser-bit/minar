@@ -4,8 +4,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { createServer } from "node:net";
 import { join } from "node:path";
 import test from "node:test";
-import { functionsOf, powerShellOutput, quote, runScript, windowsOnly } from "./test/powershell.mjs";
-import { tempDir } from "./test/temp-dir.mjs";
+import { functionsOf, powerShellOutput, quote, runScript, windowsOnly } from "./powershell.mjs";
+import { tempDir } from "./temp-dir.mjs";
 
 const profile = () => tempDir("acceptance");
 const run = (home, ...args) => runScript("acceptance.ps1", args, { env: { ...process.env, USERPROFILE: home } });

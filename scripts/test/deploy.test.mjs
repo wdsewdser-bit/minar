@@ -11,8 +11,8 @@ import {
   runPowerShell,
   runScript,
   windowsOnly,
-} from "./test/powershell.mjs";
-import { tempDir } from "./test/temp-dir.mjs";
+} from "./powershell.mjs";
+import { tempDir } from "./temp-dir.mjs";
 
 const root = tempDir("deploy");
 /** Without the settings of a developer, which name the folders of the real installation. */
