@@ -25,6 +25,7 @@ function finish(state, outcome, drainedRpcs = []) {
   clearTimeout(state.timer);
   clearTimers(state);
   activeCall = null;
+  const [droppedLogCalls, droppedErrorCalls] = state.dropped;
   sendToParent({
     type: "exec_result",
     call_id: state.callId,
@@ -32,15 +33,11 @@ function finish(state, outcome, drainedRpcs = []) {
     logs: state.logs,
     duration_ms: Number((process.hrtime.bigint() - state.startNs) / 1_000_000n),
     ...(drainedRpcs.length > 0 ? { drained_rpcs: drainedRpcs } : {}),
-    // Cut short by a timeout or cancel.
+    // Cut short by its timeout.
     ...(state.isLoose ? { abandoned: true } : {}),
     ...(outcome.ok && state.warnings.length > 0 ? { warnings: state.warnings } : {}),
-    ...(state.droppedLogCalls > 0 || state.logsTruncated
-      ? {
-          logs_truncated: true,
-          dropped_log_calls: state.droppedLogCalls,
-          dropped_error_calls: state.droppedErrorCalls,
-        }
+    ...(droppedLogCalls > 0 || state.logsTruncated
+      ? { logs_truncated: true, dropped_log_calls: droppedLogCalls, dropped_error_calls: droppedErrorCalls }
       : {}),
   });
 }
@@ -153,8 +150,8 @@ function buildSandbox(state) {
   return context;
 }
 
-function handleExec({ call_id: callId, code, timeout_ms: timeoutMs }) {
-  const state = createCall(callId, code);
+function handleExec({ call_id: callId, code, timeout_ms: timeoutMs, dropped }) {
+  const state = createCall(callId, code, dropped);
   activeCall = state;
   state.timer = setTimeout(() => {
     fail(state, { code: "TIMEOUT", message: `run_code exceeded timeout of ${timeoutMs}ms` });
@@ -180,7 +177,7 @@ function handleExec({ call_id: callId, code, timeout_ms: timeoutMs }) {
   let promise;
   try {
     state.isLoose = true;
-    promise = script.runInContext(context, { timeout: timeoutMs, breakOnSigint: true });
+    promise = script.runInContext(context, { timeout: timeoutMs });
   } catch (err) {
     const error = serializeError(err, state.wrapperEnd);
     fail(state, err?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT" ? { ...error, code: "TIMEOUT" } : error);
@@ -221,10 +218,6 @@ function handleRpcResult(msg) {
   }
 }
 
-function handleCancel({ call_id: callId, code, reason }) {
-  if (callId === activeCall?.callId) fail(activeCall, { code, message: reason });
-}
-
 // Never let a dangling promise crash the warm worker; completeDrain reports those of the running script.
 process.on("unhandledRejection", (reason, promise) => {
   const call = activeCall;
@@ -237,7 +230,7 @@ process.on("rejectionHandled", (promise) => {
   activeCall?.unhandled.delete(promise);
 });
 
-const HANDLERS = { exec: handleExec, rpc_result: handleRpcResult, cancel: handleCancel };
+const HANDLERS = { exec: handleExec, rpc_result: handleRpcResult };
 
 parentPort.on("message", (msg) => HANDLERS[msg.type](msg));
 

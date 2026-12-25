@@ -5,7 +5,7 @@ import readline from "node:readline";
 import { setFlagsFromString } from "node:v8";
 import { Worker } from "node:worker_threads";
 
-/** What is left to a script to end by itself when its time is up, or when the host has cancelled it. */
+/** What is left to a script to end by itself when its time is up. */
 const GRACE_MS = 50;
 const WORKER_URL = new URL("./sandbox_worker.mjs", import.meta.url);
 
@@ -72,7 +72,8 @@ function dropWorker() {
 
 /** Ends the running call in place of its script. */
 function cutShort(code, message) {
-  const { callId, durationMs, logs, logsTruncated } = endCall();
+  const { callId, durationMs, logs, logsTruncated, dropped } = endCall();
+  const [droppedLogCalls, droppedErrorCalls] = dropped;
   dropWorker();
   writeMsg({
     type: "exec_result",
@@ -81,7 +82,9 @@ function cutShort(code, message) {
     error: { code, message },
     logs,
     duration_ms: durationMs,
-    ...(logsTruncated ? { logs_truncated: true, dropped_log_calls: 0, dropped_error_calls: 0 } : {}),
+    ...(droppedLogCalls > 0 || logsTruncated
+      ? { logs_truncated: true, dropped_log_calls: droppedLogCalls, dropped_error_calls: droppedErrorCalls }
+      : {}),
   });
 }
 
@@ -100,7 +103,7 @@ function onWorkerMessage(msg) {
       writeMsg({ type: "exec_log", call_id: activeCall.callId, text: msg.line.slice(0, 2048) });
     }
   } else if (msg.type === "rpc_call") {
-    if (!activeCall.isCancelled) writeMsg(msg);
+    writeMsg(msg);
   } else {
     const { abandoned, ...result } = msg;
     const { durationMs } = endCall();
@@ -115,21 +118,18 @@ function onExec({ call_id: callId, code, timeout_ms: timeoutMs, live_logs: liveL
     callId,
     liveLogs,
     startNs: process.hrtime.bigint(),
-    isCancelled: false,
     logs: [],
     logsTruncated: false,
+    // The worker counts here what its call drops of the logs: a script that loops for ever keeps it from sending.
+    dropped: new Int32Array(new SharedArrayBuffer(8)),
     // The worker ends the script when its time is up, except for one that loops after an await.
     timer: setTimeout(cutShort, timeoutMs + GRACE_MS, "TIMEOUT", `run_code exceeded timeout of ${timeoutMs}ms`),
   };
-  worker.postMessage({ type: "exec", call_id: callId, code, timeout_ms: timeoutMs });
+  worker.postMessage({ type: "exec", call_id: callId, code, timeout_ms: timeoutMs, dropped: activeCall.dropped });
 }
 
-function onCancel(msg) {
-  if (msg.call_id !== activeCall?.callId) return;
-  activeCall.isCancelled = true;
-  worker.postMessage(msg);
-  clearTimeout(activeCall.timer);
-  activeCall.timer = setTimeout(cutShort, GRACE_MS, msg.code, msg.reason);
+function onCancel({ call_id: callId, code, reason }) {
+  if (callId === activeCall?.callId) cutShort(code, reason);
 }
 
 const HANDLERS = {

@@ -97,12 +97,13 @@ test("an endless loop after an await ends with its timeout or a cancel, and the 
   assert.deepEqual(afterPromise.logs, ["before-spin"]);
   assert.equal(runner.child.pid, pid);
 
-  const wordy = await runner.fails(
-    "TIMEOUT",
-    'await h.read("spin.txt"); console.log("a".repeat(300_000)); while (true) {}',
-    80,
-  );
-  assert.equal(wordy.logs_truncated, true);
+  for (const [wordy, dropped] of [
+    ['console.log("a".repeat(300_000));', [0, 0]],
+    ['for (let i = 0; i < 501; i++) console.log(i); console.error("last");', [2, 1]],
+  ]) {
+    const cut = await runner.fails("TIMEOUT", `await h.read("spin.txt"); ${wordy} while (true) {}`, 80);
+    assert.deepEqual([cut.logs_truncated, cut.dropped_log_calls, cut.dropped_error_calls], [true, ...dropped], wordy);
+  }
 
   const cancelled = runner.exec("spin-cancel", 'await h.read("spin-cancel.txt"); while (true) {}');
   await spinning.promise;
@@ -125,6 +126,7 @@ test("cancel ends the call, and its timers reach no tool any more", async (t) =>
     `
       let aborted = false;
       h.signal.addEventListener("abort", () => { aborted = true; });
+      for (let i = 0; i < 502; i++) console.log(i);
       setTimeout(() => h.read("after-cancel.txt"), 30);
       try {
         await h.bash("long");
@@ -137,8 +139,8 @@ test("cancel ends the call, and its timers reach no tool any more", async (t) =>
   await started.promise;
   const calls = runner.rpcCalls.length;
   runner.cancel("cancelled", "turn cancelled");
-  const { ok, error } = await call;
-  assert.deepEqual([ok, error.code], [false, "CANCELLED"]);
+  const { ok, error, logs, dropped_log_calls: dropped } = await call;
+  assert.deepEqual([ok, error.code, logs.length, dropped], [false, "CANCELLED", 500, 2]);
   await sleep(80);
   assert.equal(runner.rpcCalls.length, calls);
 });
@@ -190,6 +192,7 @@ test("timers that never ran are reported when the script has no other output", a
   for (const quiet of [
     "return await Promise.race([7, new Promise((resolve) => setTimeout(resolve, 1000))]);",
     "await new Promise((resolve) => setTimeout(resolve, 1));",
+    "clearTimeout(setTimeout(() => {}, 1000));",
   ]) {
     assert.equal("warnings" in (await runner.run(quiet)), false, quiet);
   }

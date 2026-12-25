@@ -14,8 +14,8 @@ export const callOperations = {
     if (!isCallMutable(state)) return;
     const room = MAX_LOG_CHARS - state.logChars;
     if (state.logs.length >= MAX_LOG_LINES || room <= 0) {
-      state.droppedLogCalls += 1;
-      if (level === "error") state.droppedErrorCalls += 1;
+      state.dropped[0] += 1;
+      if (level === "error") state.dropped[1] += 1;
       return;
     }
     const whole = level === "log" ? text : `[${level}] ${text}`;

@@ -6,7 +6,7 @@ export function sendToParent(message) {
   parentPort.postMessage(message);
 }
 
-export function createCall(callId, code) {
+export function createCall(callId, code, dropped) {
   return {
     callId,
     startNs: process.hrtime.bigint(),
@@ -24,8 +24,8 @@ export function createCall(callId, code) {
     logs: [],
     logChars: 0,
     logsTruncated: false,
-    droppedLogCalls: 0,
-    droppedErrorCalls: 0,
+    /** The console calls over the limit, all and errors. */
+    dropped,
     warnings: [],
 
     timers: new Map(),
