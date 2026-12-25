@@ -39,15 +39,30 @@ process.stdout.on("error", (err) => {
   }
 });
 
-function clearCallTimers(call) {
-  if (call.watchdogTimer) {
-    clearTimeout(call.watchdogTimer);
-    call.watchdogTimer = null;
-  }
-  if (call.cancelTimer) {
-    clearTimeout(call.cancelTimer);
-    call.cancelTimer = null;
-  }
+/** Whatever still comes for this call is dropped. */
+function settle(call) {
+  call.settled = true;
+  clearTimeout(call.watchdogTimer);
+  clearTimeout(call.cancelTimer);
+}
+
+/** How long the call has run, in whole milliseconds. */
+function durationOf(call) {
+  return Number((process.hrtime.bigint() - call.startNs) / 1_000_000n);
+}
+
+/** Answers a call that its script did not finish. Without `call` the script never started. */
+function writeFailure(callId, code, message, call) {
+  writeMsg({
+    type: "exec_result",
+    call_id: callId,
+    ok: false,
+    error: { code, message },
+    logs: call?.fallbackLogs ?? [],
+    duration_ms: call ? durationOf(call) : 0,
+    revoked_late_timers: 0,
+    ...(call?.fallbackLogsTruncated ? { logs_truncated: true, dropped_log_calls: 0, dropped_error_calls: 0 } : {}),
+  });
 }
 
 function spawnWorker() {
@@ -88,26 +103,12 @@ function onWorkerFatal(worker, message) {
   }
   if (activeCall && activeCall.worker === worker && !activeCall.settled) {
     const call = activeCall;
-    call.settled = true;
-    clearCallTimers(call);
+    settle(call);
     activeCall = null;
     if (!shuttingDown) {
       spawnWorker();
     }
-    const durationMs = Number((process.hrtime.bigint() - call.startNs) / 1_000_000n);
-    writeMsg({
-      type: "exec_result",
-      call_id: call.callId,
-      ok: false,
-      error: {
-        code: "WORKER_ERROR",
-        message: message || "sandbox worker crashed",
-      },
-      logs: call.fallbackLogs,
-      duration_ms: durationMs,
-      revoked_late_timers: 0,
-      ...(call.fallbackLogsTruncated ? { logs_truncated: true, dropped_log_calls: 0, dropped_error_calls: 0 } : {}),
-    });
+    writeFailure(call.callId, "WORKER_ERROR", message || "sandbox worker crashed", call);
   } else if (!shuttingDown && !warmWorker) {
     spawnWorker();
   }
@@ -121,39 +122,17 @@ function discardWorker(worker) {
   if (!shuttingDown) {
     spawnWorker();
   }
-  void worker.terminate().catch(() => {});
+  return worker.terminate().catch(() => {});
 }
 
 async function forceTerminateCall(call, code, message) {
   if (call.settled) return;
-  call.settled = true;
-  clearCallTimers(call);
-  const worker = call.worker;
-  if (warmWorker === worker) {
-    warmWorker = null;
-  }
-  if (!shuttingDown) {
-    spawnWorker();
-  }
-  try {
-    await worker.terminate();
-  } catch {
-    // ignore terminate errors
-  }
+  settle(call);
+  await discardWorker(call.worker);
   if (activeCall === call) {
     activeCall = null;
   }
-  const durationMs = Number((process.hrtime.bigint() - call.startNs) / 1_000_000n);
-  writeMsg({
-    type: "exec_result",
-    call_id: call.callId,
-    ok: false,
-    error: { code, message },
-    logs: call.fallbackLogs,
-    duration_ms: durationMs,
-    revoked_late_timers: 0,
-    ...(call.fallbackLogsTruncated ? { logs_truncated: true, dropped_log_calls: 0, dropped_error_calls: 0 } : {}),
-  });
+  writeFailure(call.callId, code, message, call);
 }
 
 function onWorkerMessage(worker, msg) {
@@ -187,14 +166,12 @@ function onWorkerMessage(worker, msg) {
   if (msg.type === "exec_result") {
     const { abandoned, ...result } = msg;
     const call = activeCall;
-    call.settled = true;
-    clearCallTimers(call);
+    settle(call);
     activeCall = null;
-    if (abandoned) discardWorker(worker);
-    const durationMs = Number((process.hrtime.bigint() - call.startNs) / 1_000_000n);
+    if (abandoned) void discardWorker(worker);
     writeMsg({
       ...result,
-      duration_ms: durationMs,
+      duration_ms: durationOf(call),
     });
   }
 }
@@ -208,28 +185,12 @@ function handleExec(msg) {
       : DEFAULT_TIMEOUT_MS;
 
   if (!callId) {
-    writeMsg({
-      type: "exec_result",
-      call_id: callId,
-      ok: false,
-      error: { code: "INVALID_ARGUMENT", message: "missing call_id" },
-      logs: [],
-      duration_ms: 0,
-      revoked_late_timers: 0,
-    });
+    writeFailure(callId, "INVALID_ARGUMENT", "missing call_id");
     return;
   }
 
   if (activeCall) {
-    writeMsg({
-      type: "exec_result",
-      call_id: callId,
-      ok: false,
-      error: { code: "BUSY", message: `another call '${activeCall.callId}' is already active` },
-      logs: [],
-      duration_ms: 0,
-      revoked_late_timers: 0,
-    });
+    writeFailure(callId, "BUSY", `another call '${activeCall.callId}' is already active`);
     return;
   }
 
@@ -294,19 +255,9 @@ function shutdownRunner(exitCode = 0, reason = "runner shutting down") {
   shuttingDown = true;
   if (activeCall && !activeCall.settled) {
     const call = activeCall;
-    call.settled = true;
-    clearCallTimers(call);
+    settle(call);
     activeCall = null;
-    const durationMs = Number((process.hrtime.bigint() - call.startNs) / 1_000_000n);
-    writeMsg({
-      type: "exec_result",
-      call_id: call.callId,
-      ok: false,
-      error: { code: "CANCELLED", message: reason },
-      logs: call.fallbackLogs,
-      duration_ms: durationMs,
-      revoked_late_timers: 0,
-    });
+    writeFailure(call.callId, "CANCELLED", reason, call);
   }
   const worker = warmWorker;
   warmWorker = null;
