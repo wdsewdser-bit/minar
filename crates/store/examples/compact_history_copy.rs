@@ -1,7 +1,7 @@
 //! Generate a new SQLite copy and compact only that copy.
 use harness_store::{
     apply_migrations,
-    part_compaction::{compact_run, historical_runs},
+    part_packing::{historical_runs, pack_run},
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::{
@@ -30,7 +30,7 @@ fn run(source: &Path, output: &Path) -> Result<(usize, usize)> {
     let mut deleted = 0;
     for (sid, run) in &runs {
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        deleted += compact_run(&tx, sid, run)?;
+        deleted += pack_run(&tx, sid, run)?;
         tx.commit()?;
     }
     Ok((runs.len(), deleted))

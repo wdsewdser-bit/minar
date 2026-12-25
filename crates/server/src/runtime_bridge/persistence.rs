@@ -322,8 +322,7 @@ pub(super) fn compact_turn_parts(dispatcher: &Dispatcher, sid: &str, run: &str) 
         let mut after = Some(0);
         while let Some(from) = after {
             let (sid, run) = (sid.to_owned(), run.to_owned());
-            after =
-                store.write_with(move |tx, _| harness_store::part_compaction::compact_pending(tx, &sid, &run, from))?;
+            after = store.write_with(move |tx, _| harness_store::part_packing::pack_pending(tx, &sid, &run, from))?;
         }
         Ok(())
     })

@@ -319,9 +319,9 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn part_compaction_preserves_history_resume_and_startup_watermark() {
+async fn part_packing_preserves_history_resume_and_startup_watermark() {
     use crate::replay::{Cursor, HistoryRequest, Subscribe};
-    use harness_store::part_compaction as parts;
+    use harness_store::part_packing as parts;
     let f = Fixture::new();
     let sid = f.create();
     let store = &f.service.store;
@@ -533,7 +533,7 @@ async fn ordinary_terminal_survives_a_compaction_that_rolls_back_the_outer_trans
     assert_eq!(terminal.seq, before.last().unwrap().seq + 1);
     assert_eq!(terminal.payload_json["status"], "cancelled");
     assert_eq!(terminal.payload_json["reason"], "test rollback");
-    assert_eq!(store.read_with(harness_store::part_compaction::pending_runs).unwrap(), vec![(sid.clone(), run.into())]);
+    assert_eq!(store.read_with(harness_store::part_packing::pending_runs).unwrap(), vec![(sid.clone(), run.into())]);
     let physical = store
         .read_with(|c| {
             Ok(c.query_row(
@@ -549,7 +549,7 @@ async fn ordinary_terminal_survives_a_compaction_that_rolls_back_the_outer_trans
 /// A long turn is folded in several short writes, so other writes never wait for all of it.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_long_turn_is_folded_in_several_short_writes() {
-    use harness_store::part_compaction as parts;
+    use harness_store::part_packing as parts;
     let f = Fixture::new();
     let sid = f.create();
     let store = &f.service.store;

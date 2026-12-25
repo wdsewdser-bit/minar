@@ -57,9 +57,9 @@ fn rebuild_preserves_failed_preflight_on_sealed_checkpoint() {
 }
 
 #[test]
-fn part_compaction_rewind_rebuild_matches_every_original_cut() {
+fn part_packing_rewind_rebuild_matches_every_original_cut() {
     use harness_runtime::rewind::reconstruct_session_context_up_to;
-    use harness_store::part_compaction::{compact_run, gseq_at_seq};
+    use harness_store::part_packing::{gseq_at_seq, pack_run};
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("workspace");
     fs::create_dir_all(&root).unwrap();
@@ -80,7 +80,7 @@ fn part_compaction_rewind_rebuild_matches_every_original_cut() {
             (seq, gseq, reconstruct_session_context_up_to(&store, &sid, Some(seq), None).unwrap())
         })
         .collect();
-    assert_eq!(store.write_with(|tx, _| compact_run(tx, "packed-rewind", "r")).unwrap(), 2);
+    assert_eq!(store.write_with(|tx, _| pack_run(tx, "packed-rewind", "r")).unwrap(), 2);
     for (seq, gseq, before) in cuts {
         assert_eq!(before.last_seq, seq);
         assert_eq!(store.read_with(|c| gseq_at_seq(c, sid.as_str(), seq)).unwrap(), gseq);

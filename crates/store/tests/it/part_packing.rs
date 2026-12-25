@@ -1,4 +1,4 @@
-use harness_store::{apply_migrations, apply_migrations_with, part_compaction as parts, queries, MIGRATIONS};
+use harness_store::{apply_migrations, apply_migrations_with, part_packing as parts, queries, MIGRATIONS};
 use rusqlite::{Connection, Transaction};
 use serde_json::json;
 
@@ -14,7 +14,7 @@ fn append(c: &Connection, seq: u64, kind: &str, run: &str, text: &str) -> u64 {
 }
 
 fn compact(tx: &Transaction<'_>, run: &str) -> usize {
-    parts::compact_run(tx, "s", run).unwrap()
+    parts::pack_run(tx, "s", run).unwrap()
 }
 
 #[test]
@@ -35,7 +35,7 @@ fn migration_watermark_does_not_sweep_old_or_straddling_turns() {
     parts::mark_pending(&tx, "s", "old").unwrap();
     append(&tx, 4, "run.finished", "old", "");
     assert!(parts::pending_runs(&tx).unwrap().is_empty());
-    assert_eq!(parts::compact_pending(&tx, "s", "old", 0).unwrap(), None);
+    assert_eq!(parts::pack_pending(&tx, "s", "old", 0).unwrap(), None);
     assert_eq!(parts::historical_runs(&tx).unwrap(), vec![("s".into(), "old".into())]);
     assert_eq!(compact(&tx, "old"), 1);
     assert_eq!(compact(&tx, "old"), 0);
@@ -141,7 +141,7 @@ fn folding_page_by_page_ends_with_the_same_rows_as_one_pass() {
         assert_eq!(parts::pending_runs(&paged).unwrap().len(), 1);
         let before = rows(&paged).len();
         let tx = paged.transaction().unwrap();
-        after = parts::compact_pending(&tx, "s", "run", from).unwrap();
+        after = parts::pack_pending(&tx, "s", "run", from).unwrap();
         tx.commit().unwrap();
         assert!(before - rows(&paged).len() < 1024);
         pages += 1;

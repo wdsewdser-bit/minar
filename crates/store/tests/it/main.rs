@@ -8,7 +8,7 @@ mod file_changes;
 mod lifecycle;
 mod message_cleanup;
 mod migrations;
-mod part_compaction;
+mod part_packing;
 mod request_meter;
 mod session_cleanup;
 mod support;

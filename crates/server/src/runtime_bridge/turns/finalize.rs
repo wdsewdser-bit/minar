@@ -225,7 +225,7 @@ fn insert_note(
     note: &NoteTag,
 ) -> std::result::Result<(), StoreError> {
     if let Some(seq) = note.evidence_seq {
-        harness_store::part_compaction::materialize_seq(tx, scope.sid, seq)?;
+        harness_store::part_packing::materialize_seq(tx, scope.sid, seq)?;
     }
     let event_id = new_id("evt", &id);
     let payload = json!({
@@ -269,5 +269,5 @@ fn new_id(prefix: &str, fallback: &dyn std::fmt::Display) -> String {
 
 fn load_session_seqs(store: &Store, session_id: &str) -> BTreeSet<u64> {
     let sid = session_id.to_owned();
-    store.read_with(|c| harness_store::part_compaction::session_seqs(c, &sid, u64::MAX)).unwrap_or_default()
+    store.read_with(|c| harness_store::part_packing::session_seqs(c, &sid, u64::MAX)).unwrap_or_default()
 }

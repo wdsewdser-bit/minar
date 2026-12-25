@@ -50,7 +50,7 @@ pub(super) const ROUTES: &[Route] = &[
                     child_view,
                 });
             }
-            let bounds = harness_store::part_compaction::EventBounds {
+            let bounds = harness_store::part_packing::EventBounds {
                 after_seq: after,
                 through_seq: before.map(|n| n.saturating_sub(1)),
                 ..Default::default()
