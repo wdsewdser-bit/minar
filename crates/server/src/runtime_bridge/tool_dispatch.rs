@@ -428,7 +428,7 @@ impl SessionToolRunner {
                 && (self.readonly_tool_access.is_none()
                     || name == "run_code"
                     || name == "report"
-                    || harness_types::features::readonly_tool_allowed(name.strip_prefix("h.").unwrap_or(&name), true));
+                    || harness_types::features::readonly_tool_allowed(canonical_permission_action(&name), true));
             if !allowed {
                 return Box::pin(async {
                     ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly("subagent tool not allowed") }

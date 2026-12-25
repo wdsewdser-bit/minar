@@ -1,3 +1,4 @@
+use super::canonical_permission_action;
 use harness_types::ToolResultDisplay;
 use serde_json::Value;
 
@@ -51,10 +52,6 @@ fn infer_language(path: &str) -> &'static str {
         Some("cpp" | "cc" | "cxx" | "hpp") => "cpp",
         _ => "text",
     }
-}
-
-fn canonical_tool_name(name: &str) -> &str {
-    name.strip_prefix("h.").unwrap_or(name)
 }
 
 fn build_read_display(obj: &serde_json::Map<String, Value>) -> Option<ToolResultDisplay> {
@@ -193,7 +190,7 @@ fn build_grep_display(obj: &serde_json::Map<String, Value>) -> ToolResultDisplay
 
 /// Build a server-formatted ToolResultDisplay from a structured tool output value.
 pub(crate) fn build_tool_display(name: &str, value: &Value) -> ToolResultDisplay {
-    let tool = canonical_tool_name(name);
+    let tool = canonical_permission_action(name);
     if let Some(obj) = value.as_object() {
         match tool {
             "read" => {

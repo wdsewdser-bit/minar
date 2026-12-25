@@ -133,6 +133,7 @@ mod usage_receipt;
 #[cfg(test)]
 use turns::cancel_with_agy_fallback;
 mod persistence;
+pub(crate) use persistence::check_command_age;
 pub(crate) use persistence::commit_event;
 use persistence::commit_persistent_event;
 use persistence::insert_dedupe_in_tx;

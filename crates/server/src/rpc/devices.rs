@@ -78,9 +78,7 @@ impl CommandCache {
             .ok_or_else(Error::invalid)?;
         let at = command.get("created_at_ms").and_then(Value::as_i64).ok_or_else(Error::invalid)?;
         let now = auth::now_ms();
-        if at > now + 60_000 || at < now - 24 * 3600 * 1000 {
-            return Err(Error::rpc(-32010, "COMMAND_EXPIRED"));
-        }
+        crate::runtime_bridge::check_command_age(at, now)?;
         let hash =
             blake3::hash(serde_json::to_string(&canonical(&json!([method, params])))?.as_bytes()).to_hex().to_string();
         let key = (device.id.clone(), id.to_owned());
