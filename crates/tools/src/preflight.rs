@@ -25,13 +25,13 @@ use crate::windows_process::{run_command_in_job, ProcessTreeRunConfig, ProcessTr
 
 pub const DEFAULT_SYNTAX_TOOL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 预检执行状态（与 SQLite file_change.preflight_status 枚举对齐）。
 /// Whether the first tier can check the syntax of a file with this name.
 pub(crate) fn has_syntax_check(path: &str) -> bool {
     let extension = Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
     matches!(extension.as_deref(), Some("json" | "js" | "mjs" | "cjs" | "rs" | "py" | "pyi" | "ts" | "mts" | "cts"))
 }
 
+/// 预检执行状态（与 SQLite file_change.preflight_status 枚举对齐）。
 /// Preflight execution status (aligned with SQLite file_change.preflight_status).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
