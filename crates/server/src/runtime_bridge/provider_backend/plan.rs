@@ -7,6 +7,7 @@ use rusqlite::OptionalExtension;
 /// The registry as this step sees it. It is read once: a setting that changes later is for the next step.
 pub(super) struct StepPlan {
     pub(super) entry: ProviderEntry,
+    pub(super) channel: ChannelKind,
     /// Proves to the cache keeper that this very adapter prepared a request.
     pub(super) cache_registration: Arc<crate::cache_keepalive::ProviderRegistration>,
     /// The model id on the wire, which can carry the thinking level.
@@ -32,6 +33,7 @@ pub(super) struct StepPlan {
     pub(super) native_streams: Arc<harness_providers::keeper_http::NativeStreamTracker>,
     pub(super) claude_bridge: Option<Arc<ClaudeBridge>>,
     pub(super) agy_bridge: Option<Arc<AgyBridge>>,
+    /// Only for its own channel: the first use after a change of the address builds it.
     pub(super) agy_gateway: Option<Arc<harness_providers::GeminiNativeProvider>>,
 }
 
@@ -81,12 +83,13 @@ impl StepPlan {
         let window = capabilities.resolve_context_window(&entry.id, &request.model_id);
         let cap_table = capabilities.table;
         let expanded_model = cap_table.expand_model(&entry.id, &entry.kind, &request.model_id, request.thinking);
+        let channel = channel_of_step(registry, &entry.kind, request);
         Ok(Self {
             keeper_policy: registry.keeper_policy_with(&cap_table, request),
-            claude_supports_effort: claude_supports_effort(registry, &entry, &expanded_model),
-            // Its first use after a change of the address builds the gateway, so no other channel asks for it.
-            agy_gateway: is_agy_kind(&entry.kind).then(|| registry.agy_gateway()),
+            claude_supports_effort: channel.is_claude() && claude_supports_effort(registry, &entry, &expanded_model),
+            agy_gateway: (channel == ChannelKind::AgyGateway).then(|| registry.agy_gateway()),
             entry,
+            channel,
             cache_registration,
             expanded_model,
             window,
@@ -107,6 +110,24 @@ impl StepPlan {
             agy_bridge: registry.agy_bridge(),
         })
     }
+}
+
+/// The switches are read once per turn for AGY, so a loop of tools never changes its route.
+fn channel_of_step(registry: &ProviderRegistry, kind: &str, request: &PreparedRequest) -> ChannelKind {
+    let route_of_turn = || {
+        let turns = registry.run_live_states.lock().expect("run_live");
+        let turn = turns.get(request.run_id.as_str())?.lock().expect("live_state");
+        turn.agy_gateway_route
+    };
+    if !is_agy_kind(kind) {
+        return registry.channel_of(kind, None);
+    }
+    let agy_gateway = route_of_turn().unwrap_or_else(|| {
+        let store = registry.store();
+        store
+            .is_some_and(|store| provider_registry::session_agy_gateway_from_store(&store, request.session_id.as_str()))
+    });
+    ChannelKind::of(kind, harness_types::ChannelSwitches { agy_gateway, ..Default::default() })
 }
 
 /// A wrap may already be in the history when the pool changes accounts. Its order to stop is replaced in this
@@ -224,9 +245,6 @@ fn take_fallback(registry: &ProviderRegistry, request: &mut PreparedRequest) -> 
 
 /// Whether the Claude model takes an effort level: what the account reported, else what is known about the model.
 fn claude_supports_effort(registry: &ProviderRegistry, entry: &ProviderEntry, model: &str) -> bool {
-    if !is_claude_kind(&entry.kind) {
-        return false;
-    }
     match registry.thinking_capability(&entry.id, model) {
         Some(capability) => capability["supports_effort"] == true,
         None => harness_providers::auto_effort::map_effort(&entry.kind, model, ThinkingLevel::High)

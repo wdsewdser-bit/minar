@@ -898,7 +898,7 @@ async fn ultra_quota_root_then_lead_then_member_and_bills_each_real_resume() {
     rt.registry.chatgpt.set_test_account("team-offline-account");
     rt.registry.register(ProviderEntry {
         id: "quota-member".into(),
-        kind: "codex".into(),
+        kind: "chatgpt".into(),
         base_url: String::new(),
         models: vec!["member".into()],
         has_key: true,
@@ -1141,7 +1141,7 @@ async fn ultra_team_standby_and_finished_cards_make_no_keeper_requests_across_tt
     rt.registry.chatgpt.set_test_account("standby-fixture-account");
     rt.registry.register(ProviderEntry {
         id: "quota-standby".into(),
-        kind: "codex".into(),
+        kind: "chatgpt".into(),
         base_url: String::new(),
         models: vec!["standby".into()],
         has_key: true,
@@ -1302,7 +1302,7 @@ async fn check_root_quota_notice_at_next_request(with_card: bool) {
     rt.registry.chatgpt.set_test_account("root-warning-account");
     rt.registry.register(ProviderEntry {
         id: "tiered".into(),
-        kind: "codex".into(),
+        kind: "chatgpt".into(),
         base_url: String::new(),
         models: vec!["model-low".into(), "model-med".into(), "model-high".into()],
         has_key: true,

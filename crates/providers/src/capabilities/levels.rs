@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use harness_types::{ProviderError, ThinkingLevel};
+use harness_types::{is_agy_kind, ProviderError, ThinkingLevel};
 
 use super::entry::{
     AnthropicMaxEffort, AnthropicOffBehavior, AnthropicThinkingMode, DeepSeekThinkingMode, OpenAiReasoningMode,
@@ -32,7 +32,7 @@ pub fn should_fold_variants(provider_kind: &str, variants: &BTreeMap<ThinkingLev
     if variants.is_empty() {
         return false;
     }
-    if provider_kind == "agy" {
+    if is_agy_kind(provider_kind) {
         return true;
     }
     variants.len() >= 2

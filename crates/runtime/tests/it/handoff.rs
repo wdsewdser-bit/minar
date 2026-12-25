@@ -14,8 +14,8 @@ use harness_types::features::{ContextLimits, ContextThresholds};
 use harness_types::message::Block;
 use harness_types::rpc::CompactMode;
 use harness_types::{
-    CallId, HarnessFeatures, ModelEvent, PreparedRequest, ProviderError, ProviderId, RequestCapabilities, SessionId,
-    TokenUsage, WorkspaceId,
+    CallId, ChannelKind, HarnessFeatures, ModelEvent, PreparedRequest, ProviderError, ProviderId, RequestCapabilities,
+    SessionId, TokenUsage, WorkspaceId,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -364,14 +364,13 @@ fn unknown_cache_ttl_does_not_disable_token_or_byte_handoff() {
     assert_eq!(engine.evaluate_handoff(0, &features, &caps, Some(1)).action, forced);
 }
 
-/// Official ChatGPT subscription host: same in-turn window switch as the other native API kinds.
-struct ChatgptKindBackend(RecordingBackend);
-impl RuntimeBackend for ChatgptKindBackend {
+struct ChannelBackend(RecordingBackend, ChannelKind);
+impl RuntimeBackend for ChannelBackend {
     fn capabilities(&self) -> RequestCapabilities {
         self.0.capabilities()
     }
-    fn tier_cache_provider_kind(&self, _: &ProviderId) -> String {
-        "chatgpt".into()
+    fn channel(&self, _: &SessionId, _: &ProviderId) -> Option<ChannelKind> {
+        Some(self.1)
     }
     fn run_step(
         &self,
@@ -401,7 +400,7 @@ async fn chatgpt_kind_switches_window_inside_the_turn_at_the_force_line() {
             ],
         }],
     );
-    let backend = Arc::new(ChatgptKindBackend(inner));
+    let backend = Arc::new(ChannelBackend(inner, ChannelKind::ChatGpt));
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("workspace");
     fs::create_dir_all(&root).unwrap();
@@ -431,33 +430,7 @@ async fn chatgpt_kind_switches_window_inside_the_turn_at_the_force_line() {
     store.shutdown().unwrap();
 }
 
-/// Mid-turn window switch is gated by input_boundary (capability), not by provider kind.
-struct BoundaryKindBackend(RecordingBackend, &'static str, harness_runtime::InputBoundary);
-impl RuntimeBackend for BoundaryKindBackend {
-    fn capabilities(&self) -> RequestCapabilities {
-        self.0.capabilities()
-    }
-    fn tier_cache_provider_kind(&self, _: &ProviderId) -> String {
-        self.1.into()
-    }
-    fn input_boundary(
-        &self,
-        _: &SessionId,
-        _: &ProviderId,
-        _: &harness_types::RunId,
-    ) -> harness_runtime::InputBoundary {
-        self.2
-    }
-    fn run_step(
-        &self,
-        request: PreparedRequest,
-        cancel: CancellationToken,
-    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
-        self.0.run_step(request, cancel)
-    }
-}
-
-async fn midturn_epoch_for(kind: &'static str, boundary: harness_runtime::InputBoundary) -> u64 {
+async fn midturn_epoch_for(channel: ChannelKind) -> u64 {
     let steps = vec![
         ScriptedStep {
             events: vec![
@@ -481,7 +454,7 @@ async fn midturn_epoch_for(kind: &'static str, boundary: harness_runtime::InputB
         },
     ];
     let inner = RecordingBackend::new(RequestCapabilities::native_api(100_000), steps);
-    let backend = Arc::new(BoundaryKindBackend(inner, kind, boundary));
+    let backend = Arc::new(ChannelBackend(inner, channel));
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("workspace");
     fs::create_dir_all(&root).unwrap();
@@ -506,13 +479,9 @@ async fn midturn_epoch_for(kind: &'static str, boundary: harness_runtime::InputB
 }
 
 #[tokio::test]
-async fn midturn_window_switch_follows_input_boundary_not_kind() {
-    assert_eq!(midturn_epoch_for("agy", harness_runtime::InputBoundary::Api).await, 2, "agy gateway (Api) switches");
-    assert_eq!(
-        midturn_epoch_for("agy", harness_runtime::InputBoundary::NextTurn).await,
-        1,
-        "agy native (NextTurn) does not"
-    );
+async fn agy_switches_its_window_inside_a_turn_only_over_the_gateway() {
+    assert_eq!(midturn_epoch_for(ChannelKind::AgyGateway).await, 2);
+    assert_eq!(midturn_epoch_for(ChannelKind::AgyCli).await, 1);
 }
 
 // Forced turn-start handoff records its trigger.
@@ -549,12 +518,11 @@ async fn forced_turn_start_handoff_records_trigger_on_context_activated() {
 async fn effort_change_on_a_subscription_route_runs_on_the_main_line() {
     use harness_runtime::RoutingMode;
     use harness_types::{ModelSelector, OverrideDuration, ThinkingLevel};
-    for (kind, expected) in [("chatgpt", RoutingMode::InPlace), ("responses", RoutingMode::ShadowConsultAndInject)] {
-        let backend = Arc::new(BoundaryKindBackend(
-            RecordingBackend::new(RequestCapabilities::native_api(100_000), vec![]),
-            kind,
-            harness_runtime::InputBoundary::Api,
-        ));
+    for (channel, expected) in
+        [(ChannelKind::ChatGpt, RoutingMode::InPlace), (ChannelKind::Responses, RoutingMode::ShadowConsultAndInject)]
+    {
+        let backend =
+            Arc::new(ChannelBackend(RecordingBackend::new(RequestCapabilities::native_api(100_000), vec![]), channel));
         let sid = SessionId::new("subscription-effort");
         let cfg = stored_config(sid.clone(), HarnessFeatures::default(), one_provider_router(&sid))
             .with_estimated_window_tokens(12_000);
@@ -569,7 +537,7 @@ async fn effort_change_on_a_subscription_route_runs_on_the_main_line() {
             }))
             .await
             .unwrap();
-        assert_eq!(out.override_outcomes[0].routing_mode, expected, "{kind}");
+        assert_eq!(out.override_outcomes[0].routing_mode, expected, "{channel:?}");
         if expected == RoutingMode::InPlace {
             let requests = backend.0.requests();
             assert_eq!(requests.len(), 1, "no side request");

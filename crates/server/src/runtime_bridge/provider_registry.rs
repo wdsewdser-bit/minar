@@ -3,6 +3,7 @@
 use super::*;
 use harness_providers::{fold_model_id, CapabilityTable, DynamicModelCapabilities, ModelCapabilityOverride};
 use harness_store::meta;
+use harness_types::{is_agy_kind, is_claude_kind, ChannelKind, ChannelSwitches};
 use stored_settings::{machine_features, session_features, stored_setting};
 
 mod capabilities;
@@ -155,6 +156,25 @@ impl ProviderRegistry {
             return false;
         };
         session_agy_gateway_from_store(&store, session_id)
+    }
+
+    /// The channel of a provider of this kind, as the switches are now. The switch for the gateway of AGY can belong to
+    /// a session: without one, AGY counts as its command line.
+    pub(crate) fn channel_of(&self, kind: &str, session: Option<&str>) -> ChannelKind {
+        let switches = ChannelSwitches {
+            claude_interactive: is_claude_kind(kind) && self.claude_is_interactive(),
+            agy_gateway: is_agy_kind(kind) && session.is_some_and(|session| self.session_agy_gateway_enabled(session)),
+        };
+        ChannelKind::of(kind, switches)
+    }
+
+    /// The channel of a registered provider.
+    pub(crate) fn channel(&self, provider: &str, session: Option<&str>) -> Option<ChannelKind> {
+        self.get_provider(provider).map(|entry| self.channel_of(&entry.kind, session))
+    }
+
+    pub(crate) fn claude_is_interactive(&self) -> bool {
+        self.claude_bridge().is_some_and(|bridge| bridge.channel() == harness_providers::ClaudeChannel::InteractiveCli)
     }
 
     pub fn set_claude_bridge(&self, bridge: Arc<ClaudeBridge>) {

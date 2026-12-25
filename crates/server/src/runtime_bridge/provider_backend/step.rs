@@ -18,7 +18,7 @@ pub(super) struct Step {
 impl Step {
     /// Announces the step. The start of a run is stored before any request leaves.
     pub(super) async fn begin(
-        mut plan: StepPlan,
+        plan: StepPlan,
         child: Option<Arc<subagent::api::Execution>>,
         dispatch: Option<&StepDispatch>,
         request: &mut PreparedRequest,
@@ -30,7 +30,7 @@ impl Step {
             run: request.run_id.as_str().to_owned(),
             step: request.step_id.as_str().to_owned(),
         };
-        let (live_state, first_step) = join_turn(&mut plan, &ids);
+        let (live_state, first_step) = join_turn(&plan, &ids);
         let identity = identity_of(&plan, request);
         let step = Self { plan, child, ids, identity, live_state, ultra_root };
         step.place_images(request);
@@ -43,7 +43,7 @@ impl Step {
         if let Some(dispatch) = dispatch {
             step.place_inputs(dispatch, request);
         }
-        if !is_claude_kind(&step.plan.entry.kind) {
+        if !step.plan.channel.is_claude() {
             if step.plan.auto_handoff.is_some() || step.plan.safety_switch {
                 return Err(ProviderError::Protocol { message: "Automatic handoff requires Claude SDK".into() });
             }
@@ -107,8 +107,10 @@ impl Step {
     /// Images go only to a model and a channel that can see them. Elsewhere a line of text stands for each.
     fn place_images(&self, request: &mut PreparedRequest) {
         let plan = &self.plan;
-        let model_sees = (plan.agy_gateway.is_some() && plan.store.is_some())
-            || tool_images::visible_with_table(&plan.cap_table, &plan.entry, &request.model_id, false);
+        let model_sees = match plan.channel {
+            ChannelKind::AgyGateway => plan.store.is_some(),
+            channel => tool_images::visible_with_table(&plan.cap_table, &plan.entry, channel, &request.model_id),
+        };
         let bridge_sees = self.child.as_ref().is_none_or(|child| child.claude.is_none())
             || plan.claude_bridge.as_ref().is_none_or(|bridge| bridge.capabilities().supports_vision);
         let visible = model_sees && bridge_sees;
@@ -163,8 +165,7 @@ impl Step {
 
     /// Inputs that arrived at a tool boundary of this turn: an API request carries them, a CLI must not get them twice.
     fn place_inputs(&self, dispatch: &StepDispatch, request: &mut PreparedRequest) {
-        let kind = &self.plan.entry.kind;
-        if is_claude_kind(kind) || (is_agy_kind(kind) && self.plan.agy_gateway.is_none()) {
+        if self.plan.channel.calls_tools_itself() {
             dispatch.remove_planned_messages(&mut request.messages);
             return;
         }
@@ -177,23 +178,16 @@ impl Step {
     }
 }
 
-/// The live state of the turn, and whether this is its first step. That step settles the AGY route: the switch is
-/// read once per turn, so a tool loop never changes its route.
-fn join_turn(plan: &mut StepPlan, ids: &StepIds) -> (Arc<Mutex<TurnLiveState>>, bool) {
+/// The live state of the turn, and whether this is its first step. A turn over AGY keeps the route of that step.
+fn join_turn(plan: &StepPlan, ids: &StepIds) -> (Arc<Mutex<TurnLiveState>>, bool) {
     let live_state = {
         let mut turns = plan.live_states.lock().expect("run_live");
         let new = || Arc::new(Mutex::new(TurnLiveState::new(&ids.session, format!("msg_{}", ids.run))));
         Arc::clone(turns.entry(ids.run.clone()).or_insert_with(new))
     };
     let mut live = live_state.lock().expect("live_state");
-    if is_agy_kind(&plan.entry.kind) {
-        let store = plan.store.as_ref();
-        let over_gateway = *live.agy_gateway_route.get_or_insert_with(|| {
-            store.is_some_and(|store| provider_registry::session_agy_gateway_from_store(store, &ids.session))
-        });
-        if !over_gateway {
-            plan.agy_gateway = None;
-        }
+    if plan.channel.is_agy() {
+        live.agy_gateway_route = Some(plan.channel == ChannelKind::AgyGateway);
     }
     let first_step = !std::mem::replace(&mut live.run_started_emitted, true);
     drop(live);
@@ -202,7 +196,7 @@ fn join_turn(plan: &mut StepPlan, ids: &StepIds) -> (Arc<Mutex<TurnLiveState>>, 
 
 fn identity_of(plan: &StepPlan, request: &PreparedRequest) -> StepIdentity {
     let entry = &plan.entry;
-    let (route, billing_profile) = if entry.kind == "chatgpt" {
+    let (route, billing_profile) = if plan.channel == ChannelKind::ChatGpt {
         ("chatgpt_oauth", Profile::ChatGptSubscription)
     } else {
         ("api", harness_providers::direct_usage_billing_profile(&entry.kind, &entry.base_url))

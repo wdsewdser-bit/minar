@@ -33,7 +33,7 @@ where
             default_thinking: target.thinking,
         };
         harness_types::auto_tier::tier_switch_breaks_cache(
-            &self.backend.tier_cache_provider_kind(&from.provider_id),
+            self.backend.channel(&self.session_id, &from.provider_id),
             &binding(from),
             &binding(to),
         )
@@ -107,13 +107,12 @@ where
             }
         }
 
-        let route_kind = self.backend.tier_cache_provider_kind(&active.provider_id);
-        let native_api =
-            self.backend.input_boundary(&self.session_id, &active.provider_id, &turn.run_id) == InputBoundary::Api;
+        let channel = self.backend.channel(&self.session_id, &active.provider_id);
+        let native_api = channel.is_some_and(|channel| !channel.calls_tools_itself());
         let deploy_schema = native_api.then(|| self.tools.hot_deploy_tool_schema()).flatten();
         let measure_native_finalization = deploy_schema.is_some();
         let StepPrompt { system_layers, mut messages, tools_schema, stable_prefix } =
-            self.assemble_prompt(turn, &caps, &route_kind, |schema| {
+            self.assemble_prompt(turn, &caps, channel, |schema| {
                 if native_api {
                     hot::apply_deploy_catalog(schema, deploy_schema.as_ref());
                 }
@@ -164,9 +163,9 @@ where
             self.tier_router.cache_guard_mut().clear_pending();
         }
         let cache_rebuild = native_api
-            && route_kind == "chatgpt"
+            && channel == Some(ChannelKind::ChatGpt)
             && step_num == 1
-            && self.rebuilds_cache(&req, policy.as_ref(), &route_kind);
+            && self.rebuilds_cache(&req, policy.as_ref(), channel);
         // Defer invalidating/replacing the live cache baseline until this step actually produces
         // usage or succeeds, so a 429 or transient network error never destroys a live 1h cache.
         let req = Arc::new(req);
@@ -210,7 +209,7 @@ where
             && !turn.cancel.is_cancelled()
             && turn.request.job_notification_meta.is_none()
             && turn.deferred_job_receipts.as_ref().is_none_or(|(_, ids)| ids.is_empty())
-            && self.backend.input_boundary(&self.session_id, &active.provider_id, &turn.run_id) == InputBoundary::Api
+            && self.backend.input_boundary(&self.session_id, &active.provider_id) == InputBoundary::Api
             && self.tower_engine.is_some()
     }
 
@@ -218,7 +217,7 @@ where
         &mut self,
         turn: &mut ActiveTurn,
         caps: &RequestCapabilities,
-        route_kind: &str,
+        channel: Option<ChannelKind>,
         add_host_tools: impl Fn(&mut Value),
     ) -> StepPrompt {
         let mcp_tools = self.tools.mcp_tools_schema();
@@ -253,7 +252,7 @@ where
         // Only freshly assembled standing layers are classified. An inherited
         // prompt can be one flattened layer of unknown provenance.
         let stable_prefix = (engine.state().inherited_prompt_prefix.is_none()
-            && route_kind == "responses"
+            && channel == Some(ChannelKind::Responses)
             && self.in_turn_rollover_limit.is_none())
         .then(|| StableDeveloperPrefix::capture(&assembled.system_layers))
         .flatten();
@@ -306,7 +305,7 @@ where
         &self,
         req: &PreparedRequest,
         policy: Option<&crate::cache_keepalive::Policy>,
-        route_kind: &str,
+        channel: Option<ChannelKind>,
     ) -> bool {
         let binding = |r: &PreparedRequest| harness_types::TierBindingTarget {
             provider_id: r.provider_id.clone(),
@@ -316,7 +315,7 @@ where
         self.last_cache_activity_ms.is_none()
             || policy.is_some_and(|policy| self.cache_is_older_than(policy.ttl_secs))
             || self.cache_request.as_ref().is_some_and(|(prior, _)| {
-                harness_types::auto_tier::tier_switch_breaks_cache(route_kind, &binding(prior), &binding(req))
+                harness_types::auto_tier::tier_switch_breaks_cache(channel, &binding(prior), &binding(req))
             })
     }
 }

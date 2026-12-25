@@ -19,14 +19,14 @@ pub(super) async fn start(
     let constrained = attach_constraint(&mut step, &mut request)?;
     request.model_id = step.plan.expanded_model.clone();
     let plan = &step.plan;
-    let mut wire = match (plan.entry.kind.as_str(), stable_prefix) {
-        ("responses", Some(prefix)) => {
+    let mut wire = match (plan.channel, stable_prefix) {
+        (ChannelKind::Responses, Some(prefix)) => {
             provider.prepare_with_stable_developer_prefix(request, &plan.cap_table, &prefix)?
         }
         _ => provider.prepare_with_capability_table(request, &plan.cap_table)?,
     };
     let prompt = harness_providers::wire_system_prompt(&wire.payload);
-    crate::cache_keepalive::set_wire_ttl(&plan.entry.kind, &mut wire.payload, plan.keeper_policy.ttl_secs);
+    crate::cache_keepalive::set_wire_ttl(plan.channel, &mut wire.payload, plan.keeper_policy.ttl_secs);
     if wire.payload.get("max_output_tokens").is_some() {
         wire.payload["store"] = json!(false);
     }

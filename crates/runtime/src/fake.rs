@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use futures_core::Stream;
-use harness_types::{CallId, ModelEvent, PreparedRequest, ProviderError, RequestCapabilities, TokenUsage};
+use harness_types::{CallId, ChannelKind, ModelEvent, PreparedRequest, ProviderError, RequestCapabilities, TokenUsage};
 use serde_json::Value;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -78,7 +78,7 @@ pub struct FakeBackend {
     capabilities: RequestCapabilities,
     scripts: Arc<Mutex<VecDeque<FakeStepScript>>>,
     recorded_requests: Arc<Mutex<Vec<PreparedRequest>>>,
-    input_boundary: crate::InputBoundary,
+    channel: ChannelKind,
     input_controls: Arc<Mutex<Vec<Arc<crate::TurnInputControl>>>>,
     safety_window_arms: Arc<Mutex<u32>>,
 }
@@ -95,7 +95,7 @@ impl FakeBackend {
             capabilities,
             scripts: Arc::new(Mutex::new(VecDeque::new())),
             recorded_requests: Arc::new(Mutex::new(Vec::new())),
-            input_boundary: crate::InputBoundary::Api,
+            channel: ChannelKind::Chat,
             input_controls: Arc::new(Mutex::new(Vec::new())),
             safety_window_arms: Arc::new(Mutex::new(0)),
         }
@@ -106,9 +106,9 @@ impl FakeBackend {
         *self.safety_window_arms.lock().expect("arms lock")
     }
 
-    /// Chooses who runs the tool loop, and so where a message sent during a turn can enter. Default: the actor.
-    pub fn with_input_boundary(mut self, boundary: crate::InputBoundary) -> Self {
-        self.input_boundary = boundary;
+    /// Chooses who calls the tools, and so where a message sent during a turn can enter. Default: the actor.
+    pub fn with_channel(mut self, channel: ChannelKind) -> Self {
+        self.channel = channel;
         self
     }
 
@@ -141,13 +141,8 @@ impl RuntimeBackend for FakeBackend {
         true
     }
 
-    fn input_boundary(
-        &self,
-        _session: &harness_types::SessionId,
-        _provider: &harness_types::ProviderId,
-        _run: &harness_types::RunId,
-    ) -> crate::InputBoundary {
-        self.input_boundary
+    fn channel(&self, _: &harness_types::SessionId, _: &harness_types::ProviderId) -> Option<ChannelKind> {
+        Some(self.channel)
     }
 
     fn run_step_with_dispatch(

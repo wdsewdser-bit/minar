@@ -3,7 +3,7 @@
 use super::*;
 use harness_types::backend::StableDeveloperPrefix;
 use harness_types::text::clip_chars;
-use harness_types::{is_agy_kind, is_claude_kind};
+use harness_types::{is_agy_kind, is_claude_kind, ChannelKind};
 use stored_settings::{machine_features, session_features};
 
 mod agy_gateway;
@@ -280,7 +280,8 @@ impl RuntimeBackend for SessionBackend {
         (c.tier_upgrade_threshold, c.tier_downgrade_threshold, c.tier_slump_protection_turns)
     }
     fn map_auto_effort(&self, provider: &ProviderId, model: &str, effort: ThinkingLevel) -> Option<ThinkingLevel> {
-        let kind = self.tier_cache_provider_kind(provider);
+        let kind =
+            self.registry.get_provider(provider.as_str()).map_or_else(|| "unknown".to_owned(), |entry| entry.kind);
         if is_claude_kind(&kind) {
             if let Some(capability) = self.registry.thinking_capability(provider.as_str(), model) {
                 if capability["supports_effort"] != true {
@@ -315,7 +316,7 @@ impl RuntimeBackend for SessionBackend {
     }
     fn at_cache_rebuild(&self, provider: &ProviderId) -> BoxFuture<()> {
         let session = self.registry.chatgpt.clone();
-        let is_chatgpt = self.tier_cache_provider_kind(provider) == "chatgpt";
+        let is_chatgpt = self.registry.channel(provider.as_str(), None) == Some(ChannelKind::ChatGpt);
         Box::pin(async move {
             if is_chatgpt {
                 let _ = session.rotate_at_cache_boundary().await;
@@ -323,8 +324,17 @@ impl RuntimeBackend for SessionBackend {
         })
     }
 
-    fn tier_cache_provider_kind(&self, provider: &ProviderId) -> String {
-        self.registry.get_provider(provider.as_str()).map(|p| p.kind).unwrap_or_else(|| "unknown".into())
+    fn channel(&self, session: &SessionId, provider: &ProviderId) -> Option<ChannelKind> {
+        let entry = self.registry.get_provider(provider.as_str())?;
+        let channel = self.registry.channel_of(&entry.kind, Some(session.as_str()));
+        let reachable = match channel {
+            ChannelKind::ClaudeSdk | ChannelKind::ClaudeInteractive => self.registry.claude_bridge().is_some(),
+            ChannelKind::AgyCli | ChannelKind::AgyGateway => true,
+            ChannelKind::Anthropic | ChannelKind::Responses | ChannelKind::Chat | ChannelKind::ChatGpt => {
+                entry.provider.is_some()
+            }
+        };
+        reachable.then_some(channel)
     }
     fn record_tier_decision(
         &self,
@@ -467,21 +477,20 @@ impl RuntimeBackend for SessionBackend {
         self.registry.agy_bridge().map(|b| b.session_data_bytes(session.as_str())).unwrap_or(0)
     }
     fn capabilities_for(&self, provider_id: &ProviderId) -> RequestCapabilities {
-        match self.registry.get_provider(provider_id.as_str()) {
-            Some(e) if is_claude_kind(&e.kind) => self
+        let Some(entry) = self.registry.get_provider(provider_id.as_str()) else {
+            return RequestCapabilities::default();
+        };
+        match self.registry.channel_of(&entry.kind, Some(&self.session_id)) {
+            ChannelKind::ClaudeSdk | ChannelKind::ClaudeInteractive => self
                 .registry
                 .claude_bridge()
-                .map(|b| b.session_capabilities(&self.session_id))
+                .map(|bridge| bridge.session_capabilities(&self.session_id))
                 .unwrap_or_else(RequestCapabilities::claude_subscription),
-            Some(e) if is_agy_kind(&e.kind) => {
-                if self.registry.session_agy_gateway_enabled(&self.session_id) {
-                    self.registry.agy_gateway().capabilities()
-                } else {
-                    RequestCapabilities::agy_cli()
-                }
+            ChannelKind::AgyCli => RequestCapabilities::agy_cli(),
+            ChannelKind::AgyGateway => self.registry.agy_gateway().capabilities(),
+            ChannelKind::Anthropic | ChannelKind::Responses | ChannelKind::Chat | ChannelKind::ChatGpt => {
+                entry.provider.map(|provider| provider.capabilities()).unwrap_or_default()
             }
-            Some(e) => e.provider.map(|p| p.capabilities()).unwrap_or_default(),
-            None => RequestCapabilities::default(),
         }
     }
 
@@ -497,39 +506,6 @@ impl RuntimeBackend for SessionBackend {
         // The lock ends with this line: the capabilities can read the database.
         let id = ProviderId::new(self.provider.lock().expect("provider").clone());
         self.capabilities_for(&id)
-    }
-    fn input_boundary(&self, sid: &SessionId, provider: &ProviderId, run: &RunId) -> harness_runtime::InputBoundary {
-        use harness_runtime::InputBoundary;
-        match self.registry.get_provider(provider.as_str()) {
-            Some(entry) if is_claude_kind(&entry.kind) => {
-                if self
-                    .registry
-                    .claude_bridge()
-                    .is_some_and(|c| c.channel() != harness_providers::ClaudeChannel::InteractiveCli)
-                {
-                    InputBoundary::ClaudeSdk
-                } else {
-                    InputBoundary::NextTurn
-                }
-            }
-            Some(entry) if is_agy_kind(&entry.kind) => {
-                let pinned = self
-                    .registry
-                    .run_live_states
-                    .lock()
-                    .expect("run_live")
-                    .get(run.as_str())
-                    .and_then(|st| st.lock().expect("live_state").agy_gateway_route);
-                let gateway = pinned.unwrap_or_else(|| self.registry.session_agy_gateway_enabled(sid.as_str()));
-                if gateway {
-                    InputBoundary::Api
-                } else {
-                    InputBoundary::NextTurn
-                }
-            }
-            Some(entry) if entry.provider.is_some() => InputBoundary::Api,
-            _ => InputBoundary::NextTurn,
-        }
     }
 
     fn run_shadow_consult(
@@ -687,7 +663,7 @@ impl ProviderRegistry {
         }
         let provider = self.get_provider(request.provider_id.as_str()).and_then(|entry| {
             // These routes can resume a native transcript or execute tools.
-            if is_agy_kind(&entry.kind) || is_claude_kind(&entry.kind) {
+            if self.channel_of(&entry.kind, None).calls_tools_itself() {
                 return None;
             }
             let table = self.capability_table();
@@ -722,17 +698,18 @@ impl ProviderRegistry {
 
         Box::pin(async move {
             let step = Step::begin(plan, child, dispatch.as_deref(), &mut request).await?;
-            if is_claude_kind(&step.plan.entry.kind) {
-                return claude::start(step, request, input_control, cancel).await;
+            if !step.plan.channel.calls_tools_itself() {
+                api_wire::prepare_tools(&step, &mut request, &mut stable_prefix);
             }
-            let gateway = step.plan.agy_gateway.clone();
-            if is_agy_kind(&step.plan.entry.kind) && gateway.is_none() {
-                return agy_native::start(step, request, input_control, cancel).await;
-            }
-            api_wire::prepare_tools(&step, &mut request, &mut stable_prefix);
-            match gateway {
-                Some(gateway) => agy_gateway::start(step, gateway, request, dispatch, cancel).await,
-                None => native_api::start(step, request, stable_prefix, dispatch, input_control, cancel).await,
+            match step.plan.channel {
+                ChannelKind::ClaudeSdk | ChannelKind::ClaudeInteractive => {
+                    claude::start(step, request, input_control, cancel).await
+                }
+                ChannelKind::AgyCli => agy_native::start(step, request, input_control, cancel).await,
+                ChannelKind::AgyGateway => agy_gateway::start(step, request, dispatch, cancel).await,
+                ChannelKind::Anthropic | ChannelKind::Responses | ChannelKind::Chat | ChannelKind::ChatGpt => {
+                    native_api::start(step, request, stable_prefix, dispatch, input_control, cancel).await
+                }
             }
         })
     }

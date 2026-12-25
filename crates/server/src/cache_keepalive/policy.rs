@@ -49,7 +49,8 @@ impl ProviderRegistry {
     fn model_policy(&self, table: &CapabilityTable, provider_id: &str, model_id: &str) -> Policy {
         let entry = self.get_provider(provider_id);
         let kind = entry.as_ref().map(|e| e.kind.as_str()).unwrap_or("unknown");
-        let claude = is_claude_kind(kind);
+        let channel = self.channel_of(kind, None);
+        let claude = channel.is_claude();
         let breakpoints = entry
             .as_ref()
             .and_then(|e| e.provider.as_ref())
@@ -62,20 +63,20 @@ impl ProviderRegistry {
         let mut p = self.cache_keepalive.settings.lock().expect("cache settings").resolve(
             provider_id,
             model_id,
-            kind,
+            channel,
             table_ttl.or(one_hour),
         );
         if claude && harness_providers::claude_bridge::claude_api_key_mode() {
             p.ttl_secs = 300;
             p.ttl_source = "api_key".into();
         }
-        if kind == "chatgpt" {
+        if channel == ChannelKind::ChatGpt {
             p.cache_metrics_note = Some(
                 "cache_read 仅在上游返回 cached_tokens 时可验证，未返回则无法验证命中；cache_write 未提供，费用未知"
                     .into(),
             );
         }
-        if is_agy_kind(kind) {
+        if channel.is_agy() {
             p.enabled = false;
             p.blocked_reason = Some("AGY 不支持已验证的无历史续期，已停用保活；禁止向原会话追加保活问答".into());
         }
@@ -85,11 +86,7 @@ impl ProviderRegistry {
         if claude && unsupported {
             p.blocked_reason = Some("Claude SDK 仅支持 5m/1h 请求 TTL".into());
         }
-        if claude
-            && self
-                .claude_bridge()
-                .is_some_and(|bridge| bridge.channel() == harness_providers::ClaudeChannel::InteractiveCli)
-        {
+        if channel == ChannelKind::ClaudeInteractive {
             p.enabled = false;
             p.blocked_reason = Some("交互式 Claude CLI 无可验证的分叉保活，已停用".into());
         }
@@ -102,7 +99,7 @@ impl ProviderRegistry {
             p.ttl_secs = table_ttl
                 .filter(|ttl| !two_lifetimes || matches!(ttl, 300 | 3600))
                 .or(one_hour)
-                .unwrap_or_else(|| default_ttl_secs(kind));
+                .unwrap_or_else(|| channel.default_cache_ttl_secs());
             p.ttl_source = "default".into();
             if p.interval_secs < 30 || p.interval_secs >= p.ttl_secs {
                 p.interval_secs = threshold_secs(p.ttl_secs);
@@ -139,8 +136,7 @@ impl ProviderRegistry {
     }
 
     fn keeper_wake_secs(&self, provider: &str, wake: Option<i64>, grace_ms: i64) -> Option<u64> {
-        let kind = self.get_provider(provider)?.kind;
-        if !is_claude_kind(&kind) && !is_agy_kind(&kind) && !matches!(kind.as_str(), "chatgpt" | "codex") {
+        if self.channel(provider, None)?.quota_source() == QuotaSource::Metered {
             return None;
         }
         let wake = wake?;

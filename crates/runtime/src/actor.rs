@@ -27,10 +27,11 @@ use harness_types::message::PrefetchedSlice;
 use harness_types::rpc::{CompactMode, RevertMode};
 use harness_types::tool_schema::tool_surface_for_features;
 use harness_types::{
-    clock, BlobRef, Block, CallId, CheckpointId, Clock, DeviceId, EphemeralNotification, EpochId, HandoffTrigger,
-    HarnessFeatures, InputId, Message, MessageId, ModelEvent, ModelSelector, OperationId, OverrideDuration,
-    PersistentEvent, PreparedRequest, Provenance, ProviderError, ProviderId, QuotaBucketId, RejectionError,
-    RequestCapabilities, Role, RunId, SessionId, StepId, SystemClock, ThinkingLevel, Tier, TokenUsage, WorkspaceId,
+    clock, BlobRef, Block, CallId, ChannelKind, CheckpointId, Clock, DeviceId, EphemeralNotification, EpochId,
+    HandoffTrigger, HarnessFeatures, InputId, Message, MessageId, ModelEvent, ModelSelector, OperationId,
+    OverrideDuration, PersistentEvent, PreparedRequest, Provenance, ProviderError, ProviderId, QuotaBucketId,
+    RejectionError, RequestCapabilities, Role, RunId, SessionId, StepId, SystemClock, ThinkingLevel, Tier, TokenUsage,
+    WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

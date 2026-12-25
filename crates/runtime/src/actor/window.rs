@@ -324,7 +324,7 @@ where
 
     /// A turn can only be cut where the actor itself calls the tools, and not in a native run.
     pub(super) fn owns_tool_loop(&self, turn: &ActiveTurn) -> bool {
-        self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id) == InputBoundary::Api
+        self.backend.input_boundary(&self.session_id, &turn.step_provider_id) == InputBoundary::Api
     }
 
     /// What to ask the window controller after a batch of tools.

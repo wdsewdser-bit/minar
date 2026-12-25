@@ -10,8 +10,8 @@ use harness_runtime::{
 use harness_types::events::{PersistentEvent, RunStatus};
 use harness_types::message::Block;
 use harness_types::{
-    BlobRef, CallId, HarnessFeatures, ModelSelector, OverrideDuration, ProviderError, RequestCapabilities, SessionId,
-    Tier,
+    BlobRef, CallId, ChannelKind, HarnessFeatures, ModelSelector, OverrideDuration, ProviderError, RequestCapabilities,
+    SessionId, Tier,
 };
 use serde_json::json;
 use tokio::sync::Notify;
@@ -191,7 +191,6 @@ impl harness_runtime::RuntimeBackend for DropProbeBackend {
 
 #[tokio::test]
 async fn steer_waits_for_unsafe_tool_but_skips_the_unopened_batch_tail() {
-    use harness_runtime::{InputDisposition, InputPolicy};
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let tools =
@@ -229,10 +228,8 @@ async fn steer_waits_for_unsafe_tool_but_skips_the_unopened_batch_tail() {
 /// A native tool loop (Claude SDK) only yields at a tool boundary when the run is marked waiting.
 #[tokio::test]
 async fn a_notice_queued_behind_a_native_run_marks_it_waiting_for_the_tool_boundary() {
-    use harness_runtime::InputBoundary;
     let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let backend =
-        Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::ClaudeSdk));
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()).with_channel(ChannelKind::ClaudeSdk));
     backend.push_scripts([
         FakeStepScript::text("long native run").with_barriers(started.clone(), release.clone()),
         FakeStepScript::text("notice handled"),
@@ -256,10 +253,8 @@ async fn a_notice_queued_behind_a_native_run_marks_it_waiting_for_the_tool_bound
 /// While the model is only thinking or writing there is no tool boundary to wait for.
 #[tokio::test]
 async fn steer_interrupts_a_native_run_that_has_no_open_tool_call() {
-    use harness_runtime::{InputBoundary, InputDisposition, InputPolicy};
     let (started, never_released) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let backend =
-        Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::ClaudeSdk));
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()).with_channel(ChannelKind::ClaudeSdk));
     backend.push_scripts([
         FakeStepScript::text("a long answer").with_barriers(started.clone(), never_released),
         FakeStepScript::text("steered run"),
@@ -289,10 +284,8 @@ async fn steer_interrupts_a_native_run_that_has_no_open_tool_call() {
 /// An open tool call is handed to the background by the fence; cancelling the run would kill it.
 #[tokio::test]
 async fn steer_leaves_a_native_run_alone_while_a_tool_call_is_open() {
-    use harness_runtime::{InputBoundary, InputPolicy};
     let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let backend =
-        Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::ClaudeSdk));
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()).with_channel(ChannelKind::ClaudeSdk));
     backend.push_scripts([
         FakeStepScript::text("native run with a tool").with_barriers(started.clone(), release.clone()),
         FakeStepScript::text("steered run"),
@@ -318,12 +311,9 @@ async fn steer_leaves_a_native_run_alone_while_a_tool_call_is_open() {
 
 #[tokio::test]
 async fn steer_and_queue_work_on_next_turn_native_boundary() {
-    use harness_runtime::{InputBoundary, InputDisposition, InputPolicy};
-
     // 1. Steer interrupts immediately when no tool call is open.
     let (started, never_released) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let backend =
-        Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::NextTurn));
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()).with_channel(ChannelKind::AgyCli));
     backend.push_scripts([
         FakeStepScript::text("long agy turn").with_barriers(started.clone(), never_released),
         FakeStepScript::text("steered agy reply"),
@@ -352,8 +342,7 @@ async fn steer_and_queue_work_on_next_turn_native_boundary() {
 
     // 2. Queue marks input_control waiting (without steer) so native MCP tools yield cleanly.
     let (started2, release2) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let backend2 =
-        Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::NextTurn));
+    let backend2 = Arc::new(FakeBackend::new(RequestCapabilities::default()).with_channel(ChannelKind::AgyCli));
     backend2.push_scripts([
         FakeStepScript::text("first turn").with_barriers(started2.clone(), release2.clone()),
         FakeStepScript::text("queued reply"),
@@ -382,7 +371,6 @@ async fn steer_and_queue_work_on_next_turn_native_boundary() {
 
 #[tokio::test]
 async fn steer_cancels_an_api_step_that_is_still_generating() {
-    use harness_runtime::{InputDisposition, InputPolicy};
     let (started, never_released) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
     backend.push_scripts([
@@ -451,10 +439,8 @@ async fn a_notice_queued_behind_an_api_run_follows_its_current_tool_batch() {
 /// A steer-policy notice (the quota wrap-up) is not a person waiting: a native run reaches its own boundary.
 #[tokio::test]
 async fn a_steering_notice_does_not_interrupt_a_generating_native_run() {
-    use harness_runtime::{InputBoundary, InputPolicy};
     let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let backend =
-        Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::ClaudeSdk));
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()).with_channel(ChannelKind::ClaudeSdk));
     backend.push_scripts([
         FakeStepScript::text("a long answer").with_barriers(started.clone(), release.clone()),
         FakeStepScript::text("wrap-up run"),
@@ -516,11 +502,9 @@ async fn a_notice_that_follows_a_run_keeps_its_turn_scoped_tier() {
 
 #[tokio::test]
 async fn an_input_accepted_before_a_run_starts_marks_that_run_waiting() {
-    use harness_runtime::{InputBoundary, InputDisposition, InputPolicy};
     let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let (second_started, second_release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let backend =
-        Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::ClaudeSdk));
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()).with_channel(ChannelKind::ClaudeSdk));
     backend.push_scripts([
         FakeStepScript::text("first").with_barriers(started.clone(), release.clone()),
         FakeStepScript::text("second").with_barriers(second_started.clone(), second_release.clone()),
@@ -552,7 +536,6 @@ async fn an_input_accepted_before_a_run_starts_marks_that_run_waiting() {
 
 #[tokio::test]
 async fn accepted_queue_inputs_follow_the_whole_batch_in_fifo_order() {
-    use harness_runtime::{InputDisposition, InputPolicy};
     use harness_types::Block;
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());

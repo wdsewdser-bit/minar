@@ -5,11 +5,15 @@ use super::*;
 
 pub(super) async fn start(
     mut step: Step,
-    gateway: Arc<harness_providers::GeminiNativeProvider>,
     request: PreparedRequest,
     dispatch: Option<Arc<harness_runtime::StepDispatch>>,
     cancel: CancellationToken,
 ) -> StepResult<ModelStream> {
+    let gateway = step
+        .plan
+        .agy_gateway
+        .clone()
+        .ok_or_else(|| ProviderError::Protocol { message: "AGY gateway unavailable".into() })?;
     let StepIds { session: sid, run, step: step_id } = step.ids.clone();
     let last_route = load_agy_last_route(step.store(), &sid, &request.messages).map_err(checkpoints::store_error)?;
     let answered_before = request.messages.iter().any(|m| m.role == Role::Assistant);

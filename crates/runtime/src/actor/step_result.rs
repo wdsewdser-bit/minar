@@ -187,7 +187,7 @@ where
             }
             let mut activity_ms = self.clock.now_ms();
             if let (Some((request, started)), Some(usage)) = (&self.cache_request, &output.last_usage) {
-                let write = if self.backend.tier_cache_provider_kind(&request.provider_id) == "agy" {
+                let write = if self.is_agy(&request.provider_id) {
                     usage.cache_write_tokens.max(usage.input_tokens)
                 } else {
                     usage.cache_write_tokens

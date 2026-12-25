@@ -13,7 +13,7 @@ fn threshold_anchors_and_bounds() {
 async fn failed_probe_does_not_extend_expiry() {
     let mut settings = Settings::default();
     settings.max_idle_keepalives = 3;
-    let p = settings.resolve("a", "m", "anthropic", None);
+    let p = settings.resolve("a", "m", ChannelKind::Anthropic, None);
     let mut k = Keeper::default();
     let start = Instant::now();
     k.baseline(start, 8000, 0);
@@ -30,7 +30,7 @@ async fn failed_probe_does_not_extend_expiry() {
 async fn rejected_keepalive_keeps_the_default_slot_but_respects_backoff_and_failure_cap() {
     use harness_types::ProviderError;
 
-    let policy = Settings::default().resolve("p", "m", "claude", None);
+    let policy = Settings::default().resolve("p", "m", ChannelKind::ClaudeSdk, None);
     assert_eq!(policy.max_idle, 1);
     let rejection = Err(ProviderError::RateLimited { message: "HTTP 429".into(), retry_after_ms: Some(45_000) });
     let baseline = Instant::now();
@@ -66,7 +66,7 @@ fn rate_limit_backoff_survives_restore_and_honors_reported_delay_from_failure() 
     let mut settings = Settings::default();
     settings.max_idle_keepalives = 4;
     settings.max_consecutive_failures = 4;
-    let policy = settings.resolve("p", "m", "claude", None);
+    let policy = settings.resolve("p", "m", ChannelKind::ClaudeSdk, None);
     let clock = ManualClock::new(1_000_000);
     let now = || crate::clock_util::now(&clock);
     let elapsed = |at| crate::clock_util::elapsed(&clock, at);
@@ -109,7 +109,7 @@ fn rate_limit_backoff_survives_restore_and_honors_reported_delay_from_failure() 
 #[tokio::test(start_paused = true)]
 async fn child_cache_is_independent_and_one_probe_default() {
     let s = Settings::default();
-    let mut p = s.resolve("claude", "haiku", "claude", None);
+    let mut p = s.resolve("claude", "haiku", ChannelKind::ClaudeSdk, None);
     p.max_idle = s.subagent_max_idle_keepalives;
     let mut parent = Keeper::default();
     let mut child = Keeper::default();
@@ -131,20 +131,20 @@ async fn child_cache_is_independent_and_one_probe_default() {
 #[test]
 fn precedence() {
     let mut s = Settings::default();
-    assert_eq!(s.resolve("g", "m", "chatgpt", None).ttl_secs, 3600);
-    assert_eq!(s.resolve("g", "m", "chatgpt", Some(0)).ttl_secs, 3600);
+    assert_eq!(s.resolve("g", "m", ChannelKind::ChatGpt, None).ttl_secs, 3600);
+    assert_eq!(s.resolve("g", "m", ChannelKind::ChatGpt, Some(0)).ttl_secs, 3600);
     s.providers.insert("g".into(), 300);
     s.models.entry("g".into()).or_default().insert("m".into(), 0);
-    let p = s.resolve("g", "m", "chatgpt", None);
+    let p = s.resolve("g", "m", ChannelKind::ChatGpt, None);
     assert_eq!(p.ttl_source, "model");
     assert!(!p.enabled);
-    assert_eq!(s.resolve("api", "m", "anthropic", Some(3600)).ttl_secs, 3600);
+    assert_eq!(s.resolve("api", "m", ChannelKind::Anthropic, Some(3600)).ttl_secs, 3600);
 }
 #[tokio::test(start_paused = true)]
 async fn mock_timeline() {
     let mut settings = Settings::default();
     settings.max_idle_keepalives = 3;
-    let p = settings.resolve("a", "m", "anthropic", None);
+    let p = settings.resolve("a", "m", ChannelKind::Anthropic, None);
     let mut k = Keeper::default();
     k.baseline(Instant::now(), 0, 2000);
     let mut calls = 0;
@@ -176,12 +176,12 @@ async fn fixed_count_reset_zero_and_background() {
     s.max_idle_keepalives = 0;
     let mut k = Keeper::default();
     k.baseline(Instant::now(), 2000, 0);
-    let p = s.resolve("a", "m", "anthropic", None);
+    let p = s.resolve("a", "m", ChannelKind::Anthropic, None);
     tokio::time::advance(Duration::from_secs(245)).await;
     assert!(!k.due(&p, false, None));
     s.provider_max_idle_keepalives.insert("a".into(), 1);
     s.model_max_idle_keepalives.entry("a".into()).or_default().insert("m".into(), 2);
-    let p = s.resolve("a", "m", "anthropic", None);
+    let p = s.resolve("a", "m", ChannelKind::Anthropic, None);
     assert_eq!(p.max_idle, 2);
     k.background(true);
     for _ in 0..5 {
@@ -202,7 +202,7 @@ async fn hour_failures_and_small_prefix() {
     let mut s = Settings::default();
     s.max_idle_keepalives = 3;
     s.providers.insert("a".into(), 3600);
-    let p = s.resolve("a", "m", "claude", None);
+    let p = s.resolve("a", "m", ChannelKind::ClaudeSdk, None);
     let mut k = Keeper::default();
     k.baseline(Instant::now(), 100, 0);
     tokio::time::advance(Duration::from_secs(3120)).await;
@@ -237,7 +237,7 @@ fn old_json_deserializes_with_defaults() {
     assert!(s.provider_keepalive_intervals.is_empty());
     assert!(s.model_keepalive_intervals.is_empty());
     assert!(s.valid());
-    let p = s.resolve("anthropic", "m", "anthropic", None);
+    let p = s.resolve("anthropic", "m", ChannelKind::Anthropic, None);
     assert_eq!(p.interval_secs, 245);
     assert_eq!(p.interval_source, "auto");
 }
@@ -246,26 +246,26 @@ fn interval_precedence_and_runtime_fallback() {
     let mut s = Settings::default();
     s.keepalive_interval_secs = Some(400);
     // Global 400 >= anthropic default 300 -> fallback to auto 245
-    let p1 = s.resolve("a", "m", "anthropic", None);
+    let p1 = s.resolve("a", "m", ChannelKind::Anthropic, None);
     assert_eq!(p1.effective_interval_secs(), 245);
     assert_eq!(p1.interval_source, "auto");
     // Global 400 < claude default 3600 -> uses global 400
-    let p2 = s.resolve("c", "m", "claude", None);
+    let p2 = s.resolve("c", "m", ChannelKind::ClaudeSdk, None);
     assert_eq!(p2.effective_interval_secs(), 400);
     assert_eq!(p2.interval_source, "global");
     // Provider override beats global
     s.provider_keepalive_intervals.insert("c".into(), 180);
-    let p3 = s.resolve("c", "m", "claude", None);
+    let p3 = s.resolve("c", "m", ChannelKind::ClaudeSdk, None);
     assert_eq!(p3.effective_interval_secs(), 180);
     assert_eq!(p3.interval_source, "provider");
     // Model override beats provider
     s.model_keepalive_intervals.entry("c".into()).or_default().insert("m".into(), 90);
-    let p4 = s.resolve("c", "m", "claude", None);
+    let p4 = s.resolve("c", "m", ChannelKind::ClaudeSdk, None);
     assert_eq!(p4.effective_interval_secs(), 90);
     assert_eq!(p4.interval_source, "model");
     // Inherited provider interval >= model TTL -> fallback to auto
     s.models.entry("c".into()).or_default().insert("short".into(), 120);
-    let p5 = s.resolve("c", "short", "claude", None);
+    let p5 = s.resolve("c", "short", ChannelKind::ClaudeSdk, None);
     assert_eq!(p5.effective_interval_secs(), threshold_secs(120));
     assert_eq!(p5.interval_source, "auto");
 }
@@ -321,7 +321,7 @@ async fn keeper_uses_custom_interval() {
     s.max_idle_keepalives = 2;
     s.providers.insert("a".into(), 300);
     s.provider_keepalive_intervals.insert("a".into(), 60);
-    let p = s.resolve("a", "m", "anthropic", None);
+    let p = s.resolve("a", "m", ChannelKind::Anthropic, None);
     assert_eq!(p.effective_interval_secs(), 60);
     let mut k = Keeper::default();
     k.baseline(Instant::now(), 8000, 0);
@@ -339,7 +339,7 @@ async fn keeper_uses_custom_interval() {
 async fn quota_wait_keeps_alive_until_wake_and_pings_only_if_cache_expires_first() {
     let mut s = Settings::default();
     s.providers.insert("claude".into(), 3600);
-    let p = s.resolve("claude", "m", "claude", None);
+    let p = s.resolve("claude", "m", ChannelKind::ClaudeSdk, None);
     assert_eq!(p.ttl_secs, 3600);
     let mut k = Keeper::default();
     k.baseline(Instant::now(), 5000, 0);
@@ -369,7 +369,7 @@ async fn quota_wait_keeps_alive_until_wake_and_pings_only_if_cache_expires_first
 #[test]
 fn the_status_names_the_reason_and_the_time_left() {
     let clock = harness_types::ManualClock::new(1_000_000);
-    let policy = Settings::default().resolve("p", "m", "anthropic", None);
+    let policy = Settings::default().resolve("p", "m", ChannelKind::Anthropic, None);
     assert_eq!((policy.ttl_secs, policy.effective_interval_secs()), (300, 245));
     let mut keeper = Keeper::default();
     let facts = |keeper: &Keeper, running: bool| {

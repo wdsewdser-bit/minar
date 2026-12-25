@@ -473,8 +473,8 @@ impl SessionToolRunner {
         }));
         terminal.dispatched_child = Some(child.clone());
         let has_actor = registry
-            .get_provider(&route.provider_id)
-            .is_some_and(|entry| entry.kind != "agy" || registry.session_agy_gateway_enabled(&self.session_id));
+            .channel(&route.provider_id, Some(&self.session_id))
+            .is_some_and(|channel| channel != harness_types::ChannelKind::AgyCli);
         let dispatch = api::Dispatch { plan, route, run_seq, terminal: &mut *terminal, cancel, background, approvals };
         if !has_actor {
             return self.run_agy_child(dispatch).await;

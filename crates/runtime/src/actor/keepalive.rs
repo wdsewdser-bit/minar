@@ -94,7 +94,7 @@ where
         let (started, write) = match self.cache_request.as_ref() {
             Some((request, step_started)) => {
                 let at = if observation.from_step_usage { *step_started } else { observation.at };
-                let write = if self.backend.tier_cache_provider_kind(&request.provider_id) == "agy" {
+                let write = if self.is_agy(&request.provider_id) {
                     observation.write.max(observation.input_tokens)
                 } else {
                     observation.write
@@ -187,7 +187,7 @@ where
             let cancel = CancellationToken::new();
             self.cache_probe = Some(CacheProbe {
                 started: crate::clock_util::now(self.clock.as_ref()),
-                claude: self.backend.tier_cache_provider_kind(&req.provider_id).starts_with("claude"),
+                claude: self.is_claude_window(&req.provider_id),
                 invalidated: false,
                 result: self.backend.cache_keepalive(PreparedRequest::clone(req), cancel.clone()),
                 cancel,

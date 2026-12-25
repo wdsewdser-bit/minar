@@ -146,7 +146,7 @@ pub(super) async fn execute_backend_step<B: RuntimeBackend>(
         };
         if !matches!(failure.error, ProviderError::Transport { retryable: true, .. })
             || (failure.text.is_empty() && failure.reasoning_text.is_empty() && !failure.had_calls)
-            || backend.input_boundary(&req.session_id, &req.provider_id, &req.run_id) != InputBoundary::Api
+            || backend.input_boundary(&req.session_id, &req.provider_id) != InputBoundary::Api
             || req.thinking == ThinkingLevel::Persistent
             || delivery.input_control.fenced_state().is_none()
         {

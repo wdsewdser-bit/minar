@@ -1,6 +1,6 @@
 //! The model name and the context window that go out with a request.
 
-use harness_types::ThinkingLevel;
+use harness_types::{is_agy_kind, is_claude_kind, ThinkingLevel};
 
 use super::entry::ModelCapabilitySource;
 use super::levels::split_effort_variant;
@@ -22,7 +22,7 @@ impl CapabilityTable {
             if !entry.effort_variants.is_empty() {
                 // For non-AGY providers, old selections that already name a wire model
                 // retain that exact ID. AGY has historically used the requested effort.
-                if provider_kind != "agy" && entry.effort_variants.values().any(|id| id == model_id) {
+                if !is_agy_kind(provider_kind) && entry.effort_variants.values().any(|id| id == model_id) {
                     return model_id.to_owned();
                 }
                 return entry
@@ -46,10 +46,10 @@ impl CapabilityTable {
                     .expect("non-empty variants")
                     .clone();
             }
-            if matches!(provider_kind, "claude" | "claude-bridge") {
+            if is_claude_kind(provider_kind) {
                 return entry.model_id.clone();
             }
-        } else if matches!(provider_kind, "claude" | "claude-bridge") {
+        } else if is_claude_kind(provider_kind) {
             return self.normalize_claude_model(model_id);
         }
         model_id.to_owned()
@@ -77,7 +77,7 @@ impl CapabilityTable {
         if let Some(&vw) = entry.variant_context_windows.get(model_id) {
             return Some(vw);
         }
-        if provider_kind == "agy" && entry.effort_variants.values().any(|wire| wire == model_id) {
+        if is_agy_kind(provider_kind) && entry.effort_variants.values().any(|wire| wire == model_id) {
             return Some(AGY_CONTEXT_WINDOW);
         }
         (entry.context_window > 0).then_some(entry.context_window)

@@ -6,7 +6,11 @@ where
     T: ToolRunner,
 {
     pub(super) fn is_claude_window(&self, provider: &ProviderId) -> bool {
-        matches!(self.backend.tier_cache_provider_kind(provider).as_str(), "claude" | "claude-bridge")
+        self.backend.channel(&self.session_id, provider).is_some_and(ChannelKind::is_claude)
+    }
+
+    pub(super) fn is_agy(&self, provider: &ProviderId) -> bool {
+        self.backend.channel(&self.session_id, provider).is_some_and(ChannelKind::is_agy)
     }
 
     pub(super) fn handoff_blocked_by_background(&self, provider: &ProviderId) -> bool {

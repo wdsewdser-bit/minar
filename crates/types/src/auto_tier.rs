@@ -1,5 +1,5 @@
 //! Explicit per-session auto/manual selection, cache identity and turn-boundary hysteresis.
-use crate::{ThinkingLevel, Tier, TierBindingTarget};
+use crate::{ChannelKind, QuotaSource, ThinkingLevel, Tier, TierBindingTarget};
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -29,8 +29,12 @@ impl AutoSelection {
     }
 }
 /// Same provider+model and unchanged thinking is free everywhere. Thinking-only switches
-/// are free ONLY on trusted Claude/GPT subscription kinds, not look-alike API model IDs.
-pub fn tier_switch_breaks_cache(kind: &str, old: &TierBindingTarget, new: &TierBindingTarget) -> bool {
+/// are free ONLY on the subscriptions of Claude and GPT, not for look-alike API model IDs.
+pub fn tier_switch_breaks_cache(
+    channel: Option<ChannelKind>,
+    old: &TierBindingTarget,
+    new: &TierBindingTarget,
+) -> bool {
     if old.provider_id != new.provider_id || old.model_id != new.model_id {
         return true;
     }
@@ -38,11 +42,11 @@ pub fn tier_switch_breaks_cache(kind: &str, old: &TierBindingTarget, new: &TierB
         return false;
     }
     let either = |level: ThinkingLevel| old.default_thinking == level || new.default_thinking == level;
-    match kind {
+    match channel.map(ChannelKind::quota_source) {
         // Turning thinking off changes the thinking type, which no model keeps.
-        "claude" | "claude-bridge" => either(ThinkingLevel::Off) || !claude_effort_keeps_cache(&old.model_id),
+        Some(QuotaSource::Claude) => either(ThinkingLevel::Off) || !claude_effort_keeps_cache(&old.model_id),
         // Persistent uses its own request layout, so it shares no prefix with the other levels.
-        "chatgpt" => either(ThinkingLevel::Persistent),
+        Some(QuotaSource::ChatGpt) => either(ThinkingLevel::Persistent),
         _ => true,
     }
 }
@@ -373,20 +377,22 @@ mod tests {
         };
         let mut new = old.clone();
         new.default_thinking = ThinkingLevel::Low;
-        for kind in ["claude", "claude-bridge", "chatgpt"] {
-            assert!(!tier_switch_breaks_cache(kind, &old, &new));
+        for channel in [ChannelKind::ClaudeSdk, ChannelKind::ClaudeInteractive, ChannelKind::ChatGpt] {
+            assert!(!tier_switch_breaks_cache(Some(channel), &old, &new));
         }
-        for kind in ["agy", "deepseek", "responses", "anthropic", "custom", "unknown"] {
-            assert!(tier_switch_breaks_cache(kind, &old, &new));
+        use ChannelKind::{AgyCli, AgyGateway, Anthropic, Chat, Responses};
+        for channel in [AgyCli, AgyGateway, Anthropic, Chat, Responses] {
+            assert!(tier_switch_breaks_cache(Some(channel), &old, &new));
         }
-        for kind in ["claude-bridge", "chatgpt", "agy", "deepseek"] {
+        assert!(tier_switch_breaks_cache(None, &old, &new));
+        for channel in [ChannelKind::ClaudeSdk, ChannelKind::ChatGpt, AgyCli, Chat].map(Some) {
             let mut other = new.clone();
             other.model_id = "b".into();
-            assert!(tier_switch_breaks_cache(kind, &old, &other));
+            assert!(tier_switch_breaks_cache(channel, &old, &other));
             other = new.clone();
             other.provider_id = ProviderId::new("other");
-            assert!(tier_switch_breaks_cache(kind, &old, &other));
-            assert!(!tier_switch_breaks_cache(kind, &old, &old));
+            assert!(tier_switch_breaks_cache(channel, &old, &other));
+            assert!(!tier_switch_breaks_cache(channel, &old, &old));
         }
     }
     #[test]
@@ -397,11 +403,13 @@ mod tests {
             model_id: model.into(),
             default_thinking: level,
         };
-        let breaks = |kind, model, from, to| tier_switch_breaks_cache(kind, &at(model, from), &at(model, to));
+        let breaks =
+            |channel, model, from, to| tier_switch_breaks_cache(Some(channel), &at(model, from), &at(model, to));
+        use ChannelKind::{ChatGpt, ClaudeSdk};
         use ThinkingLevel::*;
         for model in ["claude-opus-5-6", "claude-opus-5-5[1m]", "claude-fable-5-1", "claude-haiku-5-5-20260901", "opus"]
         {
-            assert!(!breaks("claude-bridge", model, Medium, High), "{model}");
+            assert!(!breaks(ClaudeSdk, model, Medium, High), "{model}");
         }
         for model in [
             "claude-opus-4-6",
@@ -410,13 +418,11 @@ mod tests {
             "claude-haiku-4-5-20251001",
             "claude-3-5-sonnet-20241022",
         ] {
-            assert!(breaks("claude-bridge", model, Medium, High), "{model}");
+            assert!(breaks(ClaudeSdk, model, Medium, High), "{model}");
         }
-        assert!(breaks("claude-bridge", "claude-haiku-5-5", Off, High));
-        assert!(!breaks("chatgpt", "gpt-6.3-astra", High, Low));
-        assert!(
-            breaks("chatgpt", "gpt-6.3-astra", Max, Persistent) && breaks("chatgpt", "gpt-6.3-astra", Persistent, Max)
-        );
+        assert!(breaks(ClaudeSdk, "claude-haiku-5-5", Off, High));
+        assert!(!breaks(ChatGpt, "gpt-6.3-astra", High, Low));
+        assert!(breaks(ChatGpt, "gpt-6.3-astra", Max, Persistent) && breaks(ChatGpt, "gpt-6.3-astra", Persistent, Max));
     }
     #[test]
     fn free_tier_switch_downgrades_immediately() {

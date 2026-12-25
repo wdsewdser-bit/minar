@@ -34,7 +34,7 @@ pub(in crate::runtime_bridge) async fn deliver(
         let _ = next_turn.send(NextTurnInput { text, started });
         return confirmed.await.map_or(Outcome::Ended, |()| Outcome::Told);
     }
-    if registry.get_provider(provider).is_some_and(|entry| harness_types::is_claude_kind(&entry.kind)) {
+    if registry.channel(provider, None).is_some_and(harness_types::ChannelKind::is_claude) {
         let Some(bridge) = registry.claude_bridge() else { return Outcome::Failed("Claude 桥接不可用".into()) };
         return match bridge.signal_session_steer(child, text).await {
             Ok(true) => Outcome::Told,

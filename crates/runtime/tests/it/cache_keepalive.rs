@@ -14,7 +14,7 @@ use harness_runtime::{
 use harness_types::events::RunStatus;
 use harness_types::rpc::RevertMode;
 use harness_types::{
-    CallId, HarnessFeatures, ModelEvent, ModelSelector, OverrideDuration, PreparedRequest, ProviderError,
+    CallId, ChannelKind, HarnessFeatures, ModelEvent, ModelSelector, OverrideDuration, PreparedRequest, ProviderError,
     RequestCapabilities, SessionId, Tier, TokenUsage,
 };
 use serde_json::Value;
@@ -64,7 +64,7 @@ impl RuntimeBackend for Mock {
     fn cache_keepalive_policy(&self, _: &PreparedRequest) -> Option<Policy> {
         let mut s = Settings::default();
         s.max_idle_keepalives = self.limit;
-        Some(s.resolve("mock", "m", "anthropic", None))
+        Some(s.resolve("mock", "m", ChannelKind::Anthropic, None))
     }
     fn cache_keepalive_restore(&self, _: &SessionId) -> Option<(PreparedRequest, SavedKeeper)> {
         let (request, json) = self.persisted.lock().unwrap().clone()?;
@@ -621,7 +621,7 @@ impl RuntimeBackend for KeepaliveMock {
         s.enabled = self.enabled;
         s.max_idle_keepalives = self.max_idle;
         s.min_prefix_tokens = self.min_prefix;
-        Some(s.resolve("mock", "m", "anthropic", None))
+        Some(s.resolve("mock", "m", ChannelKind::Anthropic, None))
     }
     fn cache_keepalive_restore(&self, _: &SessionId) -> Option<(PreparedRequest, SavedKeeper)> {
         self.persisted.lock().unwrap().clone()

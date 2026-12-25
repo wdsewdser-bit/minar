@@ -9,13 +9,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use harness_runtime::{
-    ActorCompactRequest, InputBoundary, SessionActorConfig, SessionActorHandle, ToolExecResult, TurnOutcome,
-    TurnRequest,
+    ActorCompactRequest, SessionActorConfig, SessionActorHandle, ToolExecResult, TurnOutcome, TurnRequest,
 };
 use harness_types::features::ContextLimits;
 use harness_types::rpc::CompactMode;
 use harness_types::{
-    CallId, HarnessFeatures, ModelEvent, PreparedRequest, RequestCapabilities, SessionId, WorkspaceId,
+    CallId, ChannelKind, HarnessFeatures, ModelEvent, PreparedRequest, RequestCapabilities, SessionId, WorkspaceId,
 };
 use serde_json::{json, Value};
 
@@ -60,13 +59,13 @@ fn describe(request: &PreparedRequest, ids: &mut BTreeMap<String, String>) -> Va
 }
 
 /// Two turns, a handoff to a new window, and one more turn.
-async fn record_session(caps: RequestCapabilities, boundary: InputBoundary) -> Value {
+async fn record_session(caps: RequestCapabilities, channel: ChannelKind) -> Value {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("workspace");
     fs::create_dir_all(&root).unwrap();
     let (sid, wid) = (SessionId::new("pinned"), WorkspaceId::new("pinned-workspace"));
     let store = open_store_with_session(dir.path(), &root, &sid, &wid);
-    let backend = Arc::new(FakeBackend::new(caps).with_input_boundary(boundary));
+    let backend = Arc::new(FakeBackend::new(caps).with_channel(channel));
     backend.push_scripts([
         two_tool_calls(),
         FakeStepScript::text("Both read.\n<note kind=\"decision\" task=\"T1\">Keep the parser.</note>"),
@@ -121,8 +120,8 @@ fn without_system_specific_digests(mut recorded: Value) -> Value {
 #[tokio::test]
 async fn requests_keep_their_bytes() {
     let recorded = json!({
-        "api": record_session(RequestCapabilities::native_api(300), InputBoundary::Api).await,
-        "claude_bridge": record_session(RequestCapabilities::claude_subscription(), InputBoundary::ClaudeSdk).await,
+        "api": record_session(RequestCapabilities::native_api(300), ChannelKind::Chat).await,
+        "claude_bridge": record_session(RequestCapabilities::claude_subscription(), ChannelKind::ClaudeSdk).await,
     });
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/requests.json");
     if std::env::var_os("MINAR_UPDATE_FIXTURES").is_some() {

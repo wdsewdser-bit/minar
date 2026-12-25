@@ -49,8 +49,7 @@ struct Measured {
 struct CacheProbe {
     request: PreparedRequest,
     policy: Policy,
-    kind: String,
-    registered: Option<(ProviderEntry, Arc<ProviderRegistration>)>,
+    registered: Option<(ChannelKind, ProviderEntry, Arc<ProviderRegistration>)>,
     native: Option<NativeBaseline>,
     claude: Option<Arc<ClaudeBridge>>,
     /// Has the record of a Claude conversation that an earlier process began.
@@ -61,7 +60,7 @@ struct CacheProbe {
 
 impl CacheProbe {
     async fn run(mut self, measured: &mut Measured) -> std::result::Result<(), ProviderError> {
-        let (entry, registration) = self.registered.take().ok_or_else(prefix_changed)?;
+        let (channel, entry, registration) = self.registered.take().ok_or_else(prefix_changed)?;
         if registration.is_revoked() {
             return Err(prefix_changed());
         }
@@ -69,17 +68,20 @@ impl CacheProbe {
             let message = self.policy.blocked_reason.unwrap_or_else(|| "disabled".into());
             return Err(ProviderError::Protocol { message });
         }
-        if !is_claude_kind(&self.kind) {
-            return self.renew_native(entry, registration, measured).await;
+        if !channel.is_claude() {
+            return self.renew_native(channel, entry, registration, measured).await;
         }
         measured.max_output_tokens = Some(4);
-        let (usage, cost_usd, max_output_tokens) = self.renew_claude().await?;
+        let (usage, cost_usd, max_output_tokens) = self.renew_claude(&entry.kind).await?;
         *measured = Measured { usage: Some(usage), cost_usd, max_output_tokens };
         Ok(())
     }
 
     /// Asks a copy of the Claude conversation: the one this process has open, or the one the database knows.
-    async fn renew_claude(self) -> std::result::Result<(TokenUsage, Option<f64>, Option<u64>), ProviderError> {
+    async fn renew_claude(
+        self,
+        kind: &str,
+    ) -> std::result::Result<(TokenUsage, Option<f64>, Option<u64>), ProviderError> {
         let claude =
             self.claude.ok_or_else(|| ProviderError::Protocol { message: "Claude bridge unavailable".into() })?;
         let sid = self.request.session_id.as_str();
@@ -98,7 +100,7 @@ impl CacheProbe {
         };
         let session = session.ok_or_else(prefix_changed)?;
         let left = record
-            .lifetime_left(&session, &self.kind, &self.request, self.policy.ttl_secs, self.called_at_ms)
+            .lifetime_left(&session, kind, &self.request, self.policy.ttl_secs, self.called_at_ms)
             .ok_or_else(prefix_changed)?;
         let cwd = tokio::fs::canonicalize(&session.cwd).await.unwrap_or(session.cwd);
         claude.restored_cache_keepalive(sid, cwd, record.native, left, self.cancel).await
@@ -107,6 +109,7 @@ impl CacheProbe {
     /// Sends the last real request of the session again, for as short an answer as the provider allows.
     async fn renew_native(
         self,
+        channel: ChannelKind,
         entry: ProviderEntry,
         registration: Arc<ProviderRegistration>,
         measured: &mut Measured,
@@ -120,7 +123,7 @@ impl CacheProbe {
             return Err(ProviderError::Protocol { message: "Backend changed: awaiting real request".into() });
         }
         // Model, system, tools, thinking, messages and cache breakpoints stay byte for byte.
-        if self.kind == "chatgpt" {
+        if channel == ChannelKind::ChatGpt {
             wire.payload["max_output_tokens"] = json!(1);
             wire.payload["store"] = json!(false);
         } else {
@@ -157,14 +160,16 @@ impl ProviderRegistry {
     ) -> BoxFuture<std::result::Result<Probe, ProviderError>> {
         let sid = request.session_id.as_str().to_owned();
         let policy = self.keeper_policy(&request);
-        let registered = self.provider_registration(request.provider_id.as_str());
-        let kind = registered.as_ref().map(|(entry, _)| entry.kind.clone()).unwrap_or_default();
+        let registered = self
+            .provider_registration(request.provider_id.as_str())
+            .map(|(entry, registration)| (self.channel_of(&entry.kind, None), entry, registration));
+        let claude = registered.as_ref().is_some_and(|(channel, ..)| channel.is_claude());
         let parent = self.cache_keepalive.child_parents.lock().expect("child parents").get(&sid).cloned();
         let clock = self.clock.clone();
         let called_at_ms = clock.now_ms();
         // An OAuth request may have pinned an account different from the globally active one;
         // on that route trust only the error from this probe itself.
-        let known_reset = is_claude_kind(&kind)
+        let known_reset = claude
             .then(|| {
                 let provider = request.provider_id.as_str();
                 self.keeper_reported_reset_at_ms(&sid, parent.as_deref(), provider, &request.model_id, called_at_ms)
@@ -188,7 +193,6 @@ impl ProviderRegistry {
             cancel: cancel.clone(),
             request,
             policy,
-            kind,
             registered,
             called_at_ms,
         };

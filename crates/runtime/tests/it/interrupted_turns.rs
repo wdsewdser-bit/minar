@@ -117,11 +117,10 @@ async fn interrupted_api_turn_keeps_completed_tools_and_last_text_in_next_reques
 #[tokio::test(start_paused = true)]
 async fn interrupted_api_step_retries_without_repeating_tools_or_replaying_bridge() {
     use crate::fake::{FakeBackend, FakeStepScript, FakeToolRunner};
-    use harness_runtime::InputBoundary;
-    for boundary in [InputBoundary::Api, InputBoundary::ClaudeSdk, InputBoundary::NextTurn] {
+    use harness_types::ChannelKind;
+    for channel in [ChannelKind::Chat, ChannelKind::ClaudeSdk, ChannelKind::AgyCli] {
         let sid = SessionId::new("stream-retry");
-        let backend =
-            Arc::new(FakeBackend::new(RequestCapabilities::native_api(200_000)).with_input_boundary(boundary));
+        let backend = Arc::new(FakeBackend::new(RequestCapabilities::native_api(200_000)).with_channel(channel));
         backend.push_scripts([
             FakeStepScript::tool_calls(vec![(CallId::new("done"), "read".into(), json!({}))]),
             interrupted_attempt("discard this", stream_reset()),
@@ -135,7 +134,7 @@ async fn interrupted_api_step_retries_without_repeating_tools_or_replaying_bridg
         let result = actor.submit_turn(TurnRequest::new("test")).await.unwrap();
         let requests = backend.recorded_requests();
         assert_eq!(tools.executed_calls().len(), 1);
-        if boundary == InputBoundary::Api {
+        if channel == ChannelKind::Chat {
             assert_eq!(result.status, RunStatus::Succeeded);
             assert_eq!(result.assistant_text, "fresh answer");
             assert_eq!(result.steps_executed, 2);
