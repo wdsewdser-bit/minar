@@ -19,7 +19,6 @@ import {
   checkSdkAvailability,
   resolveClaudeExecutable,
   runSelfCheck,
-  SELFCHECK_LEAN_ENV,
 } from "../selfcheck.mjs";
 import { ClaudeBridgeSession } from "../session.mjs";
 import { SessionState } from "../states.mjs";
@@ -194,7 +193,7 @@ test("selfcheck_cli_probe_injects_lean_env_and_isolation_flags", async () => {
   assert.ok(probeCall.args.includes("--disable-slash-commands"));
   assert.ok(probeCall.args.includes("--no-chrome"));
   assert.equal(probeCall.args[probeCall.args.indexOf("--setting-sources") + 1], "project");
-  assert.equal(probeCall.opts.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, SELFCHECK_LEAN_ENV.CLAUDE_CODE_DISABLE_AUTO_MEMORY);
+  assert.equal(probeCall.opts.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, LEAN_ENV.CLAUDE_CODE_DISABLE_AUTO_MEMORY);
   // exit 0 且无 requires --resume 提示时不得假定支持
   assert.equal(res.resume_session_at_supported, false);
 });

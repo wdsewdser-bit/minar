@@ -1,10 +1,8 @@
 // Claude 订阅桥接会话控制器：严格 8 状态机、单一代际锁、安全异步清理、SDK 优先 + CLI 备用闪回。
 // Claude bridge session controller: strict 8-state FSM, single generation lock, awaited child-tree cleanup, SDK-first + CLI-fallback rewind.
 
-import { ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import path from "node:path";
 import {
   cacheOptionFingerprint,
   mcpScriptDigest,
@@ -15,7 +13,7 @@ import {
   systemDigest,
 } from "./cache-baseline.mjs";
 import { claudeChannel, claudeProcessEnv, INTERACTIVE } from "./channel.mjs";
-import { processesBelow, spawnHidden } from "./child-process.mjs";
+import { spawnHidden, terminateChild } from "./child-process.mjs";
 import { BridgeError } from "./errors.mjs";
 import {
   addUsage,
@@ -65,15 +63,6 @@ function defaultCliSpawn(executable, args, options = {}) {
   return spawnHidden(executable, args, {
     ...options,
     shell: false,
-  });
-}
-
-function defaultTaskkillSpawn(pid) {
-  // By its full path: Windows would look in the current directory first, which is the user's workspace.
-  const taskkill = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
-  return spawnHidden(taskkill, ["/PID", String(pid), "/T", "/F"], {
-    shell: false,
-    stdio: "ignore",
   });
 }
 
@@ -192,7 +181,7 @@ export class ClaudeBridgeSession {
     this.#sdkInspector = options.sdkInspector || null;
     this.#cliRunner = options.cliRunner || null;
     this.#cliSpawn = options.cliSpawn || defaultCliSpawn;
-    this.#taskkillSpawn = options.taskkillSpawn || defaultTaskkillSpawn;
+    this.#taskkillSpawn = options.taskkillSpawn;
     this.#selfCheckFn = options.selfCheckFn || runSelfCheck;
     this.#stripTailFn = options.stripTailFn || stripTailFile;
     this.#fsOps = options.fsOps || fs;
@@ -695,91 +684,13 @@ export class ClaudeBridgeSession {
     return this.state;
   }
 
-  /**
-   * Ends the CLI and everything it started, and waits until the CLI is really gone. On Linux and macOS it may end by
-   * itself first; after the grace period it is killed with a warning.
-   */
-  async #terminateActiveChildAndWait(child, owns = () => true) {
-    if (!child) return { exited: true, forced: false };
-    const alreadyExited = () => Boolean(child._bridgeExited || child.exitCode != null || child.signalCode != null);
-    const windowsTree = process.platform === "win32" && Number.isInteger(child.pid) && child.pid > 0;
-    if (!windowsTree && alreadyExited()) return { exited: true, forced: false };
-
-    let onExit;
-    const waitExit = new Promise((resolve) => {
-      onExit = () => resolve(true);
-      child.once?.("close", onExit);
-      child.once?.("exit", onExit);
-      if (alreadyExited()) onExit();
+  #terminateChild(child, owns) {
+    return terminateChild(child, {
+      owns,
+      taskkill: this.#taskkillSpawn,
+      graceMs: this.killGraceTimeoutMs,
+      warn: (code, message, details) => this.emitWarning(code, message, details),
     });
-    const wait = async (promise, ms) => {
-      let timer;
-      try {
-        return await Promise.race([
-          promise,
-          new Promise((resolve) => {
-            timer = setTimeout(() => resolve(false), ms);
-          }),
-        ]);
-      } finally {
-        clearTimeout(timer);
-      }
-    };
-    let endRest;
-    try {
-      if (windowsTree) {
-        // Windows 首次终止即整树清理，绝不先 kill 父进程留下孤儿。
-        // First termination is a direct, shell-free taskkill /T /F.
-        try {
-          const tk = this.#taskkillSpawn(child.pid);
-          await wait(
-            new Promise((resolve) => {
-              tk.once("close", resolve);
-              tk.once("error", resolve);
-            }),
-            1000,
-          );
-          if (!owns()) return { exited: false, stale: true };
-        } catch {
-          /* Exit confirmation below remains mandatory. */
-        }
-      } else {
-        if (child instanceof ChildProcess && child.pid) endRest = await processesBelow(child.pid);
-        if (!owns()) return { exited: false, stale: true };
-        try {
-          child.kill?.();
-        } catch {
-          /* confirm below */
-        }
-        const exited = await wait(waitExit, Math.max(10, this.killGraceTimeoutMs));
-        if (!owns()) return { exited: false, stale: true };
-        if (exited || alreadyExited()) return { exited: true, forced: false };
-        this.emitWarning(
-          "CHILD_KILL_TIMEOUT_FORCE_TREE",
-          "Child did not exit in the grace period; forcing termination",
-          { pid: child.pid ?? null },
-        );
-        try {
-          child.kill?.("SIGKILL");
-        } catch {
-          /* confirm below */
-        }
-      }
-      const exited = await wait(waitExit, 300);
-      if (!owns()) return { exited: false, stale: true };
-      if (!exited && !alreadyExited()) {
-        this.emitWarning(
-          "CHILD_FORCE_KILL_UNCONFIRMED",
-          "Child exit could not be confirmed after force kill; retaining process handle",
-          { pid: child.pid ?? null },
-        );
-      }
-      return { exited: Boolean(exited || alreadyExited()), forced: true };
-    } finally {
-      child.off?.("close", onExit);
-      child.off?.("exit", onExit);
-      await endRest?.();
-    }
   }
 
   async initialize(params = {}) {
@@ -1306,7 +1217,7 @@ export class ClaudeBridgeSession {
       if (this.#activeChild) {
         const child = this.#activeChild;
         const owns = () => this.#turnGeneration === turnGen && this.#activeChild === child;
-        const termination = await this.#terminateActiveChildAndWait(child, owns);
+        const termination = await this.#terminateChild(child, owns);
         if (!owns()) return null;
         retainChild = !termination.exited;
         if (retainChild) {
@@ -2610,7 +2521,7 @@ export class ClaudeBridgeSession {
     }
     if (!owns()) return { state: this.state };
     if (child) {
-      const result = await this.#terminateActiveChildAndWait(child, owns);
+      const result = await this.#terminateChild(child, owns);
       if (!owns()) return { state: this.state };
       if (!result.exited) {
         this.transition(SessionState.FAILED, "child_exit_unconfirmed");

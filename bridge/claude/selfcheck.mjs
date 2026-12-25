@@ -10,15 +10,9 @@ import { claudeChannel, claudeProcessEnv, INTERACTIVE } from "./channel.mjs";
 import { execFileHidden } from "./child-process.mjs";
 import { checkPtyPython, INTERACTIVE_LOGIN, interactiveEnv } from "./interactive-env.mjs";
 import { stripTailFromEntries } from "./jsonl_strip.mjs";
+import { LEAN_ENV } from "./launch-options.mjs";
 
 const require = createRequire(import.meta.url);
-
-export const SELFCHECK_LEAN_ENV = Object.freeze({
-  CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1",
-  CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
-  CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
-  CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS: "1",
-});
 
 export class UnsafeExecutableError extends Error {
   constructor(message, details = {}) {
@@ -238,7 +232,7 @@ export async function checkCliAvailability(options = {}) {
 
   const { cliRunner = defaultCliRunner, timeoutMs = 5000, cwd = os.tmpdir() } = options;
 
-  const isolatedEnv = claudeProcessEnv({ ...process.env, ...SELFCHECK_LEAN_ENV }, options.channel ?? claudeChannel());
+  const isolatedEnv = claudeProcessEnv({ ...process.env, ...LEAN_ENV }, options.channel ?? claudeChannel());
   const verRes = await cliRunner(cliExecutable, ["--version"], { timeoutMs, env: isolatedEnv, cwd });
   if (verRes.spawnError || (verRes.code !== 0 && !verRes.stdout.trim())) {
     return {
@@ -334,7 +328,7 @@ export async function checkInteractiveCli({
   if (!resolved.executable) return failure("PTY_CLI_MISSING", "Install the official Claude CLI executable");
   let env;
   try {
-    env = interactiveEnv(SELFCHECK_LEAN_ENV, inherited);
+    env = interactiveEnv(LEAN_ENV, inherited);
   } catch (error) {
     return failure(error.code, error.message);
   }
