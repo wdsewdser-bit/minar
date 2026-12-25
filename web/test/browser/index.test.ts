@@ -5,6 +5,7 @@ import "./composer.ts";
 import "./dialogs.ts";
 import "./inspector-drawer.ts";
 import "./inspector-tabs.ts";
+import "./language.ts";
 import "./long-session.ts";
 import "./number-field.ts";
 import "./open-session.ts";

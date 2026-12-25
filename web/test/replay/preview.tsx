@@ -6,15 +6,15 @@ import "../../src/styles/index.css";
 const name = new URLSearchParams(location.search).get("fixture") ?? "";
 const root = document.getElementById("root")!;
 try {
-  if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) throw new Error("缺少有效的夹具名");
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) throw new Error("The name of the fixture is missing or not valid");
   const response = await fetch(`/test/fixtures/replay/${name}.json`);
-  if (!response.ok) throw new Error(`夹具读取失败：HTTP ${response.status}`);
+  if (!response.ok) throw new Error(`The fixture cannot be read: HTTP ${response.status}`);
   const session = replaySession((await response.json()) as ReplayFixture);
   render(
     () => (
       <main style={{ height: "100%", display: "flex", "flex-direction": "column" }}>
         <header class="topbar">
-          <strong>会话回放 · {name}</strong>
+          <strong>Replay · {name}</strong>
         </header>
         <ReplayTimeline session={session} />
       </main>
