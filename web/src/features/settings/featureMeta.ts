@@ -259,7 +259,7 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
     key: "compact_edit_ack",
     zh: "精简文件写入回执",
     en: "Compact File Write Receipts",
-    descZh: "向模型返回更简短的文件写入确认信息，同时完整保留内部变更快照与三向回退能力。",
+    descZh: "向模型返回更简短的文件写入确认信息，变更记录和回退不受影响。",
     group: "experimental",
     category: "experimental",
   },

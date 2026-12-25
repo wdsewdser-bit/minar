@@ -1,9 +1,22 @@
 //! Model-managed windows force only past the limit.
+use crate::fake::{FakeBackend, FakeStepScript};
+use crate::support::{add_session, temp_store};
 use harness_context::HandoffAction;
-use harness_runtime::{ContextAssemblyConfig, TowerEngine};
-use harness_types::{HarnessFeatures, RequestCapabilities};
-
-use crate::support::stored_config;
+use harness_runtime::actor::{BoxFuture, ModelStream, ToolExecResult};
+use harness_runtime::{
+    ContextAssemblyConfig, RuntimeBackend, SessionActorConfig, SessionActorHandle, TierRouterConfig, ToolRunner,
+    TowerEngine, TurnRequest,
+};
+use harness_store::event_log::{append_in_tx, NewEvent};
+use harness_store::Store;
+use harness_types::{
+    CallId, ChannelKind, HarnessFeatures, ModelEvent, PreparedRequest, ProviderError, ProviderId, RequestCapabilities,
+    SessionId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget, WorkspaceId,
+};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 #[test]
 fn model_managed_window_forces_only_at_the_limit() {
@@ -39,48 +52,54 @@ fn review_cache_expiry_survives_force_threshold_overlap() {
     }
 }
 
-#[tokio::test]
-async fn review_running_background_work_defers_handoff_at_end_and_next_start() {
-    use crate::fake::{FakeBackend, FakeStepScript};
-    use harness_runtime::actor::{BoxFuture, ModelStream, ToolExecResult};
-    use harness_runtime::{RuntimeBackend, SessionActorHandle, TierRouterConfig, ToolRunner, TurnRequest};
-    use harness_types::{
-        CallId, ModelEvent, PreparedRequest, ProviderError, ProviderId, SessionId, ThinkingLevel, Tier,
-        TierBindingInfo, TierBindingTarget,
-    };
-    use serde_json::Value;
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    };
-    use tokio_util::sync::CancellationToken;
+struct Backend {
+    model: FakeBackend,
+    channel: ChannelKind,
+}
 
-    struct Backend(FakeBackend);
-    impl RuntimeBackend for Backend {
-        fn capabilities(&self) -> RequestCapabilities {
-            RequestCapabilities::claude_subscription()
-        }
-        fn channel(&self, _: &SessionId, _: &ProviderId) -> Option<harness_types::ChannelKind> {
-            Some(harness_types::ChannelKind::ClaudeSdk)
-        }
-        fn run_step(
-            &self,
-            req: PreparedRequest,
-            cancel: CancellationToken,
-        ) -> BoxFuture<Result<ModelStream, ProviderError>> {
-            self.0.run_step(req, cancel)
-        }
+impl Backend {
+    /// Every answer of the model fills this many tokens of its window.
+    fn new(channel: ChannelKind, input_tokens: u64) -> Arc<Self> {
+        let model = FakeBackend::new(RequestCapabilities::claude_subscription());
+        let mut answer = FakeStepScript::text("done");
+        answer.events.insert(0, Ok(ModelEvent::ContextSnapshot { input_tokens }));
+        model.push_scripts([answer.clone(), answer.clone(), answer]);
+        Arc::new(Self { model, channel })
     }
-    struct Tools(AtomicBool);
-    impl ToolRunner for Tools {
-        fn has_background_work(&self) -> bool {
-            self.0.load(Ordering::Acquire)
-        }
-        fn execute(&self, _: CallId, _: String, _: Value, _: CancellationToken) -> BoxFuture<ToolExecResult> {
-            Box::pin(async { panic!("no tool expected") })
-        }
+}
+
+impl RuntimeBackend for Backend {
+    fn capabilities(&self) -> RequestCapabilities {
+        RequestCapabilities::claude_subscription()
     }
-    let sid = SessionId::new("review-bg");
+    fn channel(&self, _: &SessionId, _: &ProviderId) -> Option<ChannelKind> {
+        Some(self.channel)
+    }
+    fn run_step(
+        &self,
+        req: PreparedRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
+        self.model.run_step(req, cancel)
+    }
+}
+
+/// Runs no tool. The flag says whether something of the session works in the background.
+struct Tools(AtomicBool);
+
+impl ToolRunner for Tools {
+    fn has_background_work(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+    fn execute(&self, _: CallId, _: String, _: Value, _: CancellationToken) -> BoxFuture<ToolExecResult> {
+        Box::pin(async { panic!("no tool expected") })
+    }
+}
+
+fn config(session: &str) -> (SessionActorConfig, Arc<Store>) {
+    let (sid, workspace) = (SessionId::new(session), WorkspaceId::new("workspace"));
+    let store = temp_store(&workspace);
+    add_session(&store, &sid, &workspace);
     let router = TierRouterConfig {
         session_id: sid.clone(),
         baseline_tier: Tier::Med,
@@ -95,19 +114,17 @@ async fn review_running_background_work_defers_handoff_at_end_and_next_start() {
         }],
         enabled_pool: vec![],
     };
-    let backend = Arc::new(Backend(FakeBackend::new(RequestCapabilities::claude_subscription())));
-    let mut high = FakeStepScript::text("high usage");
-    high.events.insert(0, Ok(ModelEvent::ContextSnapshot { input_tokens: 500_000 }));
-    for _ in 0..3 {
-        backend.0.push_scripts([high.clone()]);
-    }
+    let config = SessionActorConfig::new(sid, HarnessFeatures::default(), router)
+        .with_store(Arc::clone(&store))
+        .with_context_config(ContextAssemblyConfig::default());
+    (config, store)
+}
+
+#[tokio::test]
+async fn review_running_background_work_defers_handoff_at_end_and_next_start() {
     let tools = Arc::new(Tools(AtomicBool::new(true)));
-    let actor = SessionActorHandle::spawn(
-        stored_config(sid, HarnessFeatures::default(), router).with_context_config(ContextAssemblyConfig::default()),
-        backend,
-        tools.clone(),
-    )
-    .unwrap();
+    let backend = Backend::new(ChannelKind::ClaudeSdk, 500_000);
+    let actor = SessionActorHandle::spawn(config("review-bg").0, backend, tools.clone()).unwrap();
     let initial = actor.context_snapshot().await.unwrap().epoch_no;
     actor.submit_turn(TurnRequest::new("first")).await.unwrap();
     let end = actor.context_snapshot().await.unwrap().epoch_no;
@@ -119,4 +136,39 @@ async fn review_running_background_work_defers_handoff_at_end_and_next_start() {
     actor.shutdown().await.unwrap();
     assert_eq!((end, next), (initial, initial));
     assert!(settled > initial);
+}
+
+#[tokio::test]
+async fn only_a_run_that_can_open_a_window_itself_waits_until_its_window_is_full() {
+    let caps = RequestCapabilities::claude_subscription();
+    let engine = TowerEngine::new(ContextAssemblyConfig::default());
+    let limit = engine.evaluate_handoff(1, &HarnessFeatures::default(), &caps, None).effective_limit;
+    for (channel, waits) in [(ChannelKind::ClaudeSdk, true), (ChannelKind::ClaudeInteractive, false)] {
+        let (config, store) = config("switched");
+        // The last run went over the Claude SDK. The user has changed the channel since.
+        let enabled = json!({"enabled": true, "transport": "sdk"});
+        store
+            .write_with(move |tx, _| {
+                append_in_tx(
+                    tx,
+                    &NewEvent {
+                        event_id: "mode",
+                        stream_id: "switched",
+                        kind: "context.bridge_handoff_mode",
+                        at_ms: 1,
+                        operation_id: None,
+                        run_id: None,
+                        payload: &enabled,
+                    },
+                )
+            })
+            .unwrap();
+        let tools = Arc::new(Tools(AtomicBool::new(false)));
+        let actor = SessionActorHandle::spawn(config, Backend::new(channel, limit * 95 / 100), tools).unwrap();
+        let before = actor.context_snapshot().await.unwrap().epoch_no;
+        actor.submit_turn(TurnRequest::new("first")).await.unwrap();
+        let after = actor.context_snapshot().await.unwrap().epoch_no;
+        actor.shutdown().await.unwrap();
+        assert_eq!(after == before, waits, "{channel:?}");
+    }
 }

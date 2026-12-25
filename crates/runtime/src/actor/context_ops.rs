@@ -1,4 +1,5 @@
 use super::*;
+use harness_types::WindowMode;
 
 impl<B, T> SessionActor<B, T>
 where
@@ -17,9 +18,10 @@ where
         self.is_claude_window(provider) && self.tools.blocks_window_handoff()
     }
 
-    /// Whether the latest Claude run had in-turn handoff.
+    /// Whether a bridge of the Claude SDK opens the windows inside its turns, as in its latest run.
     pub(super) fn model_managed_window(&self, provider: &ProviderId) -> bool {
-        if !self.is_claude_window(provider) || !self.features.enable_claude_in_turn_handoff {
+        let mode = self.backend.channel(&self.session_id, provider).map(ChannelKind::window_mode);
+        if mode != Some(WindowMode::ClaudeSdk) || !self.features.enable_claude_in_turn_handoff {
             return false;
         }
         let latest_mode = self.store.read_with(|c| {

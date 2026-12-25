@@ -20,7 +20,7 @@ where
         }
         if output.safety_blocked {
             // The calls of a blocked step never run, also when it is not tried again.
-            if !self.safety_retry_or_stop(&mut turn, &output.text, &output.reasoning_text) {
+            if !self.safety_retry_or_stop(&mut turn, &output.text, &output.reasoning_text, None) {
                 self.finish_turn(turn, RunStatus::Failed, Some("safety_block: 回复被拦截".into())).await;
                 return;
             }

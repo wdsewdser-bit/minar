@@ -9,6 +9,7 @@ use harness_providers::{ClaudeBridgeConfig, ClaudeChannel};
 use harness_types::features::ToolSurfaceMode;
 use std::collections::BTreeMap;
 
+mod ledger;
 mod windows;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,7 +29,6 @@ use Channel::*;
 const OTHERS: &[Channel] = &[ClaudeInteractive, AgyCli, AgyGateway, Anthropic, Responses, Chat, ChatGpt];
 /// The channels where this service sends the requests of the model itself.
 const API: &[Channel] = &[AgyGateway, Anthropic, Responses, Chat, ChatGpt];
-const NOT_CLAUDE: &[Channel] = &[AgyCli, AgyGateway, Anthropic, Responses, Chat, ChatGpt];
 
 /// One set of switches that the sessions of a comparison share.
 struct Case {
@@ -58,10 +58,6 @@ impl Case {
         self.features.enable_skeletal_handoff && !self.features.enable_claude_in_turn_handoff
     }
 
-    fn keeps_mistake_notes(&self) -> bool {
-        self.switches_inside_a_turn() && self.features.enable_mistake_notes
-    }
-
     fn has_children(&self) -> bool {
         self.features.enable_subagents
     }
@@ -80,33 +76,22 @@ struct Allowed {
 
 const ALLOWED: &[Allowed] = &[
     Allowed {
-        channels: NOT_CLAUDE,
+        channels: OTHERS,
         when: Case::switches_inside_a_turn,
         differences: &["ledger_append: /properties/continue_after_turn is missing"],
         reason: "only the Claude SDK starts another turn by itself after a turn with a high context",
     },
     Allowed {
-        channels: NOT_CLAUDE,
+        channels: &[AgyCli, AgyGateway, Anthropic, Responses, Chat, ChatGpt],
         when: Case::switches_only_between_turns,
-        differences: &["context is added", "history is added", "ledger_append is added", "ledger_read is added"],
-        reason: "the Claude SDK has the ledger only while it may switch its window inside a turn",
+        differences: &["context: /properties/action/enum differs", "context: description differs"],
+        reason: "only the Claude SDK has a switch that keeps a turn in its window",
     },
     Allowed {
         channels: &[ClaudeInteractive],
         when: Case::switches_inside_a_turn,
-        differences: &[
-            "context is missing",
-            "history is missing",
-            "ledger_append is missing",
-            "ledger_read is missing",
-        ],
-        reason: "the interactive command line was never given the ledger",
-    },
-    Allowed {
-        channels: &[ClaudeInteractive],
-        when: Case::keeps_mistake_notes,
-        differences: &["mistake_note is missing"],
-        reason: "the interactive command line was never given the ledger",
+        differences: &["context: /properties/action/enum differs", "context: description differs"],
+        reason: "the command line of Claude cannot change its window inside a turn",
     },
     Allowed {
         channels: API,
@@ -202,6 +187,13 @@ fn differences(baseline: &Tools, other: &Tools) -> Vec<String> {
     found
 }
 
+fn claude_channel(channel: Channel) -> ClaudeChannel {
+    match channel {
+        ClaudeInteractive => ClaudeChannel::InteractiveCli,
+        _ => ClaudeChannel::Sdk,
+    }
+}
+
 /// The service with one provider for each channel. No request leaves the machine, and no bridge process starts.
 struct Channels {
     f: Fixture,
@@ -250,10 +242,7 @@ impl Channels {
             auto_strip_tail_on_idle: false,
             ..Default::default()
         });
-        bridge.set_channel(match channel {
-            ClaudeInteractive => ClaudeChannel::InteractiveCli,
-            _ => ClaudeChannel::Sdk,
-        });
+        bridge.set_channel(claude_channel(channel));
         self.f.service.registry.set_claude_bridge(Arc::new(bridge));
     }
 

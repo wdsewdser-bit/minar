@@ -19,7 +19,7 @@ use crate::support::{open_store_with_session, stored_config};
 
 fn safeguards_error() -> FakeStepScript {
     FakeStepScript::error(ProviderError::Transport {
-        message: "API Error: Opus 5.5's safeguards flagged this message (https://www.anthropic.com/legal/aup).".into(),
+        message: "API Error: Opus 5.5's safeguards flagged this message (https://www.anthropic.com/legal/aup). Details: `[cyber]`".into(),
         retryable: false,
     })
 }
@@ -120,7 +120,7 @@ async fn bridge_safety_block_switches_to_a_new_window_then_retry_succeeds() {
     assert_eq!(out.assistant_text, "continued");
     assert_eq!(warning_codes_of(&out.events), vec!["SAFETY_BLOCK_RETRY"]);
     assert!(out.events.iter().any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. }
-        if message.contains("已切换新窗口后重试（第 1 次）"))));
+        if message.contains("（分类：cyber），已切换新窗口后重试（第 1 次）") && message.contains("(category: cyber)"))));
     assert_eq!(backend.recorded_requests().len(), 3);
     assert_eq!(tools.executed_calls().len(), 1);
     assert_eq!(out.tool_outputs[0].output, "first result");
@@ -189,7 +189,7 @@ async fn assert_safety_retry_stops_in_new_window(mut blocked: FakeStepScript) {
     assert_eq!(backend.recorded_requests().len(), 2);
     assert_eq!(warning_codes_of(&out.events), vec!["SAFETY_BLOCK_RETRY", "SAFETY_BLOCK_RETRY_EXHAUSTED"]);
     assert!(out.events.iter().any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. }
-        if message.contains("新窗口仍被拦截，已停止"))));
+        if message.contains("新窗口仍被拦截") && message.contains("，已停止；"))));
     handle.shutdown().await.unwrap();
 }
 
@@ -410,7 +410,7 @@ async fn a_block_that_comes_as_an_error_only_drops_the_step_where_the_actor_owns
         "HTTP 400: The response was filtered due to the prompt triggering Azure OpenAI's content management policy.";
     const FLAGGED: &str =
         "HTTP 400: Your request was flagged as potentially violating our usage policy (code: invalid_prompt)";
-    const SAFEGUARDS: &str = "API Error: the safeguards flagged this message (https://www.anthropic.com/legal/aup).";
+    const SAFEGUARDS: &str = "API Error: the safeguards flagged this message. Details: [cyber]";
     for (channel, message) in [
         (ChannelKind::Anthropic, SAFEGUARDS),
         (ChannelKind::Responses, FLAGGED),
@@ -432,6 +432,11 @@ async fn a_block_that_comes_as_an_error_only_drops_the_step_where_the_actor_owns
         assert_eq!(out.status, RunStatus::Succeeded, "{channel:?}");
         assert_eq!(out.assistant_text, "continued", "{channel:?}");
         assert_eq!(warning_codes(&out.events), ["SAFETY_BLOCK_RETRY"], "{channel:?}");
+        let names_it = out.events.iter().any(|e| {
+            matches!(e, PersistentEvent::ProviderWarning { message, .. }
+            if message.contains("（分类：cyber），已丢弃"))
+        });
+        assert_eq!(names_it, message == SAFEGUARDS, "{channel:?}");
         assert_eq!(backend.safety_window_arms(), 0, "{channel:?} has no native window to leave");
         assert_eq!(tools.executed_calls().len(), 1, "{channel:?}");
         let requests = backend.recorded_requests();

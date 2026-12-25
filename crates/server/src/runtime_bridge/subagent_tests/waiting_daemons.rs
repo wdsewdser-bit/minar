@@ -22,6 +22,7 @@ async fn waiting_child(f: &Fixture, provider: &RecordingSubagentProvider, sid: &
     let child = dispatch(f, sid, "scan").await;
     run_ends(f, &child).await;
     f.runs_finish(sid, turns + 1).await;
+    f.at_rest(sid).await;
     let pid = left_running(&f.service, &child).expect("the service of the child");
     assert!(is_process_alive(pid));
     (child, pid)

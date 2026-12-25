@@ -19,7 +19,16 @@ const report = { requests: 0, place: null, job: null, finished: false, error: nu
 
 function save() {
   writeFileSync(directory + "/report.new", JSON.stringify(report));
-  renameSync(directory + "/report.new", directory + "/report.json");
+  // Windows does not replace a file that the test is reading at this moment.
+  for (let tries = 0; ; tries++) {
+    try {
+      renameSync(directory + "/report.new", directory + "/report.json");
+      return;
+    } catch (error) {
+      if (error.code !== "EPERM" || tries === 200) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+    }
+  }
 }
 
 /** Tells the test where the script is. */
@@ -171,7 +180,8 @@ async function* daemonAndBrowser(body) {
   assert.ok(tab);
   assert.deepEqual([last(changePage).tab, last(changePage).data], [tab, 78], "the page is another one");
 
-  // The test has stopped the dev server and says how many lines it wrote on each stream.
+  // The test has stopped the output of the dev server and says how many lines it wrote on each stream. The model ends
+  // the dev server: if it ended with the test, that would be news, and the session would start another turn.
   const lines = Number(await wait("after_switch"));
   const logs = tool(6, "run_code", {
     code: lookUntilSeen(
@@ -182,13 +192,16 @@ async function* daemonAndBrowser(body) {
           return rows.length === ${lines} && rows.every((line, index) => line.text === stream + '-hot-' + (index + 1));
         };
         const all = !logs.truncated && logs.dropped_lines === 0 && logs.total_lines === 2 * ${lines};
-        return console.log('dev server:' + logs.pid + ':' + (all && complete('stdout') && complete('stderr')));
+        const { state } = await h.daemon_stop('dev');
+        console.log('dev server:' + logs.pid + ':' + (all && complete('stdout') && complete('stderr')) + ':' + state);
+        return;
       }`,
       "the last lines of the dev server are missing",
     ),
   });
   body = yield logs;
-  assert.ok(result(body, logs).includes(`dev server:${pid}:true`), "lost lines: " + result(body, logs).slice(0, 500));
+  const end = result(body, logs);
+  assert.ok(end.includes(`dev server:${pid}:true:stopped`), "lost lines, or it goes on: " + end.slice(0, 500));
   yield done;
 }
 

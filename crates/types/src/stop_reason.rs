@@ -57,6 +57,17 @@ impl StopClass {
             || text.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "aup")
     }
 
+    /// The kind of content that a safety filter names in the text of a refused request. Claude writes it as
+    /// `Details: [cyber]`, sometimes with backticks around the brackets.
+    pub fn safety_category(message: &str) -> Option<&str> {
+        const LABEL: &str = "details:";
+        let at = message.to_ascii_lowercase().find(LABEL)? + LABEL.len();
+        let rest = message[at..].trim_start_matches(|c: char| c.is_whitespace() || c == '`');
+        let (category, _) = rest.strip_prefix('[')?.split_once(']')?;
+        let is_word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+        (!category.is_empty() && category.len() <= 40 && category.chars().all(is_word)).then_some(category)
+    }
+
     /// The word `ModelEvent::Finished` carries, the same for every provider.
     pub fn finish_reason(self, calls_tools: bool) -> &'static str {
         match self {
@@ -111,6 +122,21 @@ mod tests {
             ["HTTP 429: rate limit", "context length exceeded", "connection reset by peer", "startup failed", ""]
         {
             assert!(!StopClass::is_safety_error(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_refused_request_may_name_what_the_filter_saw() {
+        for (details, category) in [
+            ("Details: `[cyber]`", Some("cyber")),
+            ("Details: [reasoning_extraction] and more", Some("reasoning_extraction")),
+            ("", None),
+            ("Details: none", None),
+            ("Details: []", None),
+            ("Details: [see the page]", None),
+        ] {
+            let message = format!("API Error: the safeguards flagged this message. {details}");
+            assert_eq!(StopClass::safety_category(&message), category, "{details}");
         }
     }
 
