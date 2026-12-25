@@ -232,6 +232,30 @@ fn finish_log_bytes(pending: &mut Vec<u8>, stream: LogStream, ring: &LogRingBuff
     pending.clear();
 }
 
+/// Puts the end of a log file into `ring` and tells whether the file begins earlier. Only this much is read, even when a
+/// service has written a large log on its own.
+fn read_log_tail(path: &std::path::Path, ring: &LogRingBuffer) -> std::io::Result<bool> {
+    use std::io::{Seek, SeekFrom};
+    const TAIL_BYTES: u64 = 128 * 1024;
+    let mut file = std::fs::File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut bytes)?;
+    let mut window = bytes.as_slice();
+    if start > 0 {
+        // The window begins inside a line: show what comes after it, or at least whole characters of it.
+        let cut = window.iter().position(|byte| *byte == b'\n').map(|end| end + 1);
+        window = &window[cut.unwrap_or_else(|| window.iter().take(3).take_while(|b| **b & 0xC0 == 0x80).count())..];
+    }
+    let mut pending = Vec::new();
+    for chunk in window.chunks(4096) {
+        feed_log_bytes(&mut pending, chunk, LogStream::Stdout, ring, DEFAULT_DAEMON_MAX_LINE_BYTES);
+    }
+    finish_log_bytes(&mut pending, LogStream::Stdout, ring, DEFAULT_DAEMON_MAX_LINE_BYTES);
+    Ok(start > 0)
+}
+
 fn pump_stream_to_ring<R: Read>(
     mut pipe: R,
     stream: LogStream,
@@ -326,6 +350,22 @@ pub struct DaemonLogs {
     pub total_lines: u64,
     pub dropped_lines: u64,
     pub truncated: bool,
+}
+
+impl DaemonLogs {
+    fn tail(status: &DaemonStatus, ring: &LogRingBuffer, count: Option<usize>) -> Self {
+        let (lines, total_lines, dropped_lines, truncated) = ring.tail(count);
+        Self {
+            daemon_id: status.daemon_id.clone(),
+            state: status.state,
+            pid: status.pid,
+            text: lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n"),
+            lines,
+            total_lines,
+            dropped_lines,
+            truncated,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -521,7 +561,6 @@ struct DaemonManagerShared {
     default_cleanup_timeout: Duration,
     store: Option<Store>,
     session_ctx: Mutex<Option<DaemonSessionContext>>,
-    #[cfg(any(windows, target_os = "linux"))]
     watched: Mutex<HashMap<String, (String, i64)>>,
     registry: Mutex<DaemonRegistryInner>,
     wake_notify: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -616,11 +655,10 @@ impl DaemonManagerShared {
             command: Some(status.cmd.clone()),
             exit_code: status.exit_code,
             summary: Some(summary),
-            error: if status.state == DaemonState::Failed {
-                Some(format!("daemon '{}' exited with code {:?}", status.daemon_id.as_str(), status.exit_code))
-            } else {
-                None
-            },
+            error: (status.state == DaemonState::Failed).then(|| match status.exit_code {
+                Some(code) => format!("daemon '{}' exited with code {code}", status.daemon_id.as_str()),
+                None => status.warnings.last().cloned().unwrap_or_else(|| "the daemon is lost".to_owned()),
+            }),
             daemon_id: Some(status.daemon_id.as_str().to_owned()),
             port: status.port,
             output_refs: None,
@@ -652,7 +690,6 @@ impl DaemonManagerShared {
 /// Managed daemon supervisor with atomic Starting slot, active exit watcher, UTF-8-safe ring buffer,
 /// lock-free bounded teardown, and zero-orphan Drop cleanup.
 pub struct DaemonManager {
-    #[cfg(target_os = "linux")]
     starts: Mutex<std::collections::HashSet<String>>,
     keeper: std::sync::OnceLock<KeeperDaemons>,
     background_breakaway: std::sync::atomic::AtomicBool,
@@ -663,7 +700,6 @@ impl DaemonManager {
     /// 创建守护进程管理器 / Create a new DaemonManager rooted at workspace_root.
     pub fn new(workspace_root: impl Into<PathBuf>, store: Option<Store>) -> Self {
         Self {
-            #[cfg(target_os = "linux")]
             starts: Mutex::default(),
             keeper: std::sync::OnceLock::new(),
             background_breakaway: Default::default(),
@@ -673,7 +709,6 @@ impl DaemonManager {
                 default_cleanup_timeout: DEFAULT_CLEANUP_TIMEOUT,
                 store,
                 session_ctx: Mutex::new(None),
-                #[cfg(any(windows, target_os = "linux"))]
                 watched: Mutex::default(),
                 registry: Mutex::new(DaemonRegistryInner { slots: HashMap::new() }),
                 wake_notify: Mutex::new(None),
@@ -685,26 +720,15 @@ impl DaemonManager {
         self.background_breakaway.store(enabled, Ordering::Release);
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    /// Persistent services belong to a session and are found through the data directory.
     fn persistent_owner(&self) -> Option<crate::BackgroundOwner> {
-        let owner = crate::BackgroundOwner {
+        let session = self.shared.session_ctx.lock().unwrap().as_ref()?.session_id.to_string();
+        Some(crate::BackgroundOwner {
             root: self.shared.store.as_ref()?.root_dir().to_owned(),
-            session: self
-                .shared
-                .session_ctx
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|ctx| ctx.session_id.to_string())
-                .unwrap_or_default(),
+            session,
             policy: crate::BackgroundOnSessionEnd::Keep,
             breakaway: self.background_breakaway.load(Ordering::Acquire),
-        };
-        #[cfg(target_os = "linux")]
-        if owner.session.trim().is_empty() {
-            return None;
-        }
-        Some(owner)
+        })
     }
 
     /// Set before this gateway is used. The default path keeps its existing local manager.
@@ -760,7 +784,6 @@ impl DaemonManager {
         let mut ctx = self.shared.session_ctx.lock().unwrap_or_else(|e| e.into_inner());
         *ctx = Some(DaemonSessionContext { workspace_id, session_id, device_id });
         drop(ctx);
-        #[cfg(any(windows, target_os = "linux"))]
         if let Some(owner) = self.persistent_owner() {
             if let Ok(statuses) = owner.list_daemons() {
                 for status in statuses.into_iter().filter(|s| s.state == DaemonState::Running) {
@@ -770,7 +793,6 @@ impl DaemonManager {
         }
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
     fn watch_persistent(&self, owner: crate::BackgroundOwner, status: &DaemonStatus) {
         let name = status.daemon_id.as_str().to_owned();
         let key = (owner.session.clone(), status.started_at_ms);
@@ -830,7 +852,6 @@ impl DaemonManager {
         let ring = LogRingBuffer::new(capacity)?;
         // A session and an explicit persistent launch use different registries.
         // Reserve one name across both paths without locking across process I/O.
-        #[cfg(target_os = "linux")]
         let _starting = if self.shared.store.is_some() {
             struct Starting<'a>(&'a DaemonManager, &'a str);
             impl Drop for Starting<'_> {
@@ -845,13 +866,6 @@ impl DaemonManager {
         } else {
             None
         };
-        #[cfg(not(any(windows, target_os = "linux")))]
-        if opts.persist {
-            return Err(ToolsError::CapabilityUnsupported(
-                "persistent daemons require Windows Job Objects or Linux with GNU timeout".into(),
-            ));
-        }
-        #[cfg(any(windows, target_os = "linux"))]
         if let Some(owner) = self.persistent_owner() {
             if opts.persist {
                 if self.status(id).is_ok_and(|d| d.state == DaemonState::Running) {
@@ -868,12 +882,9 @@ impl DaemonManager {
                 return Err(ToolsError::DaemonAlreadyRunning { id: id.into() });
             }
         } else if opts.persist {
-            #[cfg(target_os = "linux")]
             return Err(ToolsError::CapabilityUnsupported(
                 "persistent daemons require a data store and attached session".into(),
             ));
-            #[cfg(not(target_os = "linux"))]
-            return Err(ToolsError::CapabilityUnsupported("persistent daemons require a data store".into()));
         }
         if let Some(keeper) = self.keeper.get() {
             return keeper.start(id, cmd_str, opts, ring);
@@ -1127,34 +1138,19 @@ impl DaemonManager {
             return Err(ToolsError::InvalidArgument("daemon id must not be empty".to_owned()));
         }
 
-        #[cfg(any(windows, target_os = "linux"))]
         if let Some(owner) = self.persistent_owner() {
             if let Some((status, path)) = owner.daemon(id, false)? {
-                use std::io::{Seek, SeekFrom};
-                // Only the requested tail is read, even when an offline daemon wrote a large log.
-                const TAIL_BYTES: u64 = 128 * 1024;
-                let mut file = std::fs::File::open(path)?;
-                let start = file.metadata()?.len().saturating_sub(TAIL_BYTES);
-                file.seek(SeekFrom::Start(start))?;
-                let mut bytes = Vec::new();
-                file.take(TAIL_BYTES).read_to_end(&mut bytes)?;
+                // A persistent service has one log file for both streams and no pipes to the brain.
                 let ring = LogRingBuffer::new(self.shared.default_max_log_lines)?;
-                // Persistent output is a single combined disk log, with no pipes to the brain.
-                for line in bytes.split_inclusive(|byte| *byte == b'\n') {
-                    ring.push_raw_line(LogStream::Stdout, line.strip_suffix(b"\n").unwrap_or(line));
+                let begins_earlier = read_log_tail(&path, &ring)?;
+                let mut logs = DaemonLogs::tail(&status, &ring, opts.lines);
+                if begins_earlier {
+                    // How many lines came before is not known; at least one did.
+                    logs.total_lines += 1;
+                    logs.dropped_lines += 1;
+                    logs.truncated = true;
                 }
-                let (lines, total_lines, dropped_lines, truncated) = ring.tail(opts.lines);
-                let text = lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
-                return Ok(DaemonLogs {
-                    daemon_id: status.daemon_id,
-                    state: status.state,
-                    pid: status.pid,
-                    lines,
-                    text,
-                    total_lines,
-                    dropped_lines,
-                    truncated: truncated || start > 0,
-                });
+                return Ok(logs);
             }
         }
         if let Some(keeper) = self.keeper.get() {
@@ -1171,19 +1167,7 @@ impl DaemonManager {
             }
         };
 
-        let (lines, total_lines, dropped_lines, truncated) = ring.tail(opts.lines);
-        let text = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
-
-        Ok(DaemonLogs {
-            daemon_id: status.daemon_id,
-            state: status.state,
-            pid: status.pid,
-            lines,
-            text,
-            total_lines,
-            dropped_lines,
-            truncated,
-        })
+        Ok(DaemonLogs::tail(&status, &ring, opts.lines))
     }
 
     /// h.daemon_stop：锁外有界强杀守护进程整棵进程树（父、子、孙）并更新状态。
@@ -1193,7 +1177,6 @@ impl DaemonManager {
             return Err(ToolsError::InvalidArgument("daemon id must not be empty".to_owned()));
         }
 
-        #[cfg(any(windows, target_os = "linux"))]
         if let Some(owner) = self.persistent_owner() {
             if let Some((status, _)) = owner.daemon(id, true)? {
                 self.shared.emit_daemon_changed(&status);
@@ -1271,7 +1254,6 @@ impl DaemonManager {
 
     /// 查询单个守护进程状态 / Query status of a daemon.
     pub fn status(&self, id: &str) -> Result<DaemonStatus, ToolsError> {
-        #[cfg(any(windows, target_os = "linux"))]
         if let Some(owner) = self.persistent_owner() {
             if let Some((status, _)) = owner.daemon(id, false)? {
                 return Ok(status);
@@ -1293,15 +1275,11 @@ impl DaemonManager {
     /// 列出全部已登记守护进程 / List all managed daemons ordered by start time.
     pub fn list(&self) -> Vec<DaemonStatus> {
         let mut out = self.list_session_daemons();
-        #[cfg(any(windows, target_os = "linux"))]
         if let Some(owner) = self.persistent_owner() {
             match owner.list_daemons() {
                 Ok(daemons) => {
                     // A stopped local entry may predate an explicit same-ID replacement.
-                    #[cfg(target_os = "linux")]
-                    if !daemons.is_empty() {
-                        out.retain(|entry| !daemons.iter().any(|d| d.daemon_id == entry.daemon_id));
-                    }
+                    out.retain(|entry| !daemons.iter().any(|d| d.daemon_id == entry.daemon_id));
                     out.extend(daemons);
                 }
                 Err(error) => eprintln!("persistent daemon listing failed: {error}"),

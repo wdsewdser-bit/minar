@@ -74,7 +74,7 @@ pub fn run_code_feature_notes(features: &HarnessFeatures) -> String {
         lines.push("- When a failed h.bash prints a stack trace, the result carries trace_bundle {frames, folded_external_frames, truncated, evidence_ref}: workspace source snippets around each frame, so you need not re-read those files.");
     }
     if features.receipt_facts {
-        lines.push("- h.bash results carry receipt_facts {file_changes, verified_coverage, unknowns, ...}: objective facts about what the command changed and verified; print and cite them instead of re-checking.");
+        lines.push("- h.bash results carry receipt_facts {file_changes, verified_coverage}: what the command changed and what its tests counted; print and cite them instead of re-checking.");
     }
     if features.targeted_verify {
         lines.push("- h.verify_targets(['tests/test_x.py::test_y', ...], timeout_ms?) or h.verify_targets({targets, cwd?, timeout_ms?, baseline_failures?, require_exact?}) runs targeted pytest. Set require_exact:true for exact node IDs that must each explicitly pass; skipped/missing/incomplete results are not passes. A targeted pass is not a full-suite pass.");

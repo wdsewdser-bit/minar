@@ -12,8 +12,8 @@ use futures_core::Stream;
 use harness_providers::claude_bridge::{
     compute_claude_project_slug, default_claude_bridge_script, normalize_claude_model, resolve_claude_transcript_path,
     resolve_node_bin, restore_mcp_tool_name, thinking_level_to_bridge_params, ClaudeBridge, ClaudeBridgeConfig,
-    ClaudeBridgeRunner, ClaudeContextHandoff, ClaudeMcpSessionEnv, ClaudeStreamParser, ClaudeTurnOptions,
-    SpawnedClaudeBridge, SystemClaudeBridgeRunner,
+    ClaudeBridgeRunner, ClaudeContextHandoff, ClaudeMcpSessionEnv, ClaudeRunningBatch, ClaudeStreamParser,
+    ClaudeTurnOptions, SpawnedClaudeBridge, SystemClaudeBridgeRunner,
 };
 use harness_types::{BackendEvent, ModelEvent, ProviderError, SquashStrategy, ThinkingLevel};
 use serde_json::{json, Value};
@@ -238,6 +238,33 @@ async fn switching_claude_sdk_labels_changes_selfcheck_spawn_env() {
     assert_eq!((value(0, "HARNESS_CLAUDE_CHANNEL"), value(0, "CLAUDE_CODE_ENTRYPOINT")), ("sdk", "existing"));
     assert_eq!((value(1, "HARNESS_CLAUDE_CHANNEL"), value(1, "CLAUDE_CODE_ENTRYPOINT")), ("sdk_harness", "harness"));
     assert_eq!(value(2, "CLAUDE_CODE_ENTRYPOINT"), "existing");
+}
+
+#[tokio::test]
+async fn a_self_check_that_ends_after_a_channel_switch_says_nothing_about_the_new_channel() {
+    use harness_providers::ClaudeChannel;
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = Mutex::new(wait);
+    let runner = MockClaudeBridgeRunner::new(Arc::new(move |req, emit| {
+        if req["op"] == "initialize" {
+            wait.lock().unwrap().recv().unwrap();
+        }
+        regression_init(req, emit);
+    }));
+    let config = ClaudeBridgeConfig { init_timeout: std::time::Duration::from_secs(30), ..regression_config() };
+    let bridge = ClaudeBridge::with_runner(config, Arc::new(runner));
+    let check = bridge.startup_self_check();
+    bridge.set_channel(ClaudeChannel::InteractiveCli);
+    release.send(()).unwrap();
+    assert!(check.await.rewind_available);
+    assert!(bridge.cached_self_check().is_none());
+    assert!(!bridge.capabilities().rewind_available);
+
+    bridge.set_channel(ClaudeChannel::default());
+    release.send(()).unwrap();
+    bridge.startup_self_check().await;
+    assert!(bridge.cached_self_check().is_some_and(|report| report.rewind_available));
+    assert!(bridge.capabilities().rewind_available);
 }
 
 #[tokio::test]
@@ -1480,6 +1507,153 @@ impl ClaudeBridgeRunner for HotRunner {
     ) -> Result<SpawnedClaudeBridge, ProviderError> {
         self.0.spawn(node, script, cwd, env)
     }
+    fn attach_session(&self, _: &str) -> Result<SpawnedClaudeBridge, ProviderError> {
+        self.0.spawn(Path::new(""), Path::new(""), Path::new(""), &[])
+    }
+}
+
+fn assistant_text(uuid: &str) -> Value {
+    json!({"type":"event","event":"stream_message","data":{
+        "type":"assistant","session_id":"cs-regression","uuid":uuid,"message":{"content":[{"type":"text","text":uuid}]}
+    }})
+}
+
+/// Parks the turn for one deploy and cuts its output for another one, normally the same.
+fn park(emit: &dyn Fn(Value), parked: u64, cut: u64) {
+    emit(json!({"type":"event","event":"hot_parked","data":{"deploy_id":parked}}));
+    emit(json!({"type":"event","event":"hot_fence","data":{"deploy_id":cut}}));
+}
+
+fn handed_over(event: &Result<BackendEvent, ProviderError>) -> Option<&Value> {
+    match event {
+        Ok(BackendEvent::Model(ModelEvent::NativeItemCaptured { item })) if item.kind == "keeper_fence" => {
+            Some(&item.payload)
+        }
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn a_parked_turn_goes_on_in_the_next_server_which_replaces_the_process_once_it_is_idle() {
+    let old_bridge = json!({"session_id":"cs-regression","state":"Idle","pending":{"requests":[],"open_tools":[]}});
+    let mut drained_long_ago = old_bridge.clone();
+    drained_long_ago["last_turn_summary"] = json!({"at_ms":1});
+    let cases = [
+        (json!({"session_id":"cs-regression","hot_replace_ready":true}), true),
+        (json!({"session_id":"cs-regression","hot_replace_ready":false}), false),
+        (json!({"session_id":"another","hot_replace_ready":true}), false),
+        (drained_long_ago, true),
+        (old_bridge, false),
+    ];
+    for (status, replaced) in cases {
+        let answer = status.clone();
+        let runner = Arc::new(HotRunner(MockClaudeBridgeRunner::new(Arc::new(move |req, emit| {
+            match req["op"].as_str().unwrap() {
+                "initialize" => regression_init(req, emit),
+                "status" => emit(json!({"type":"response","id":req["id"],"ok":true,"result":answer})),
+                "send_turn" => {
+                    regression_ack(req, emit);
+                    if req["params"]["prompt"] == "first" {
+                        emit(assistant_text("middle"));
+                        park(emit, 7, 7);
+                    } else {
+                        regression_complete(emit, "next");
+                    }
+                }
+                _ => regression_ack(req, emit),
+            }
+        }))));
+        let turn = |bridge: &ClaudeBridge, run: &str| {
+            let cancel = CancellationToken::new();
+            bridge.run_turn("hot", run, "haiku", ".", vec![], run, None, ThinkingLevel::Low, cancel)
+        };
+        let old = ClaudeBridge::with_runner(regression_config(), runner.clone());
+        let mut stream = turn(&old, "first").await.unwrap();
+        let fence = loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(30), next_item(&mut stream)).await;
+            if let Some(fence) = handed_over(&event.unwrap().expect("the turn goes on")) {
+                break fence.clone();
+            }
+        };
+        assert_eq!(fence["deploy_id"], 7);
+        let batch: ClaudeRunningBatch = serde_json::from_value(fence["provider"].clone()).unwrap();
+        old.hot_preserve("hot", "first").unwrap();
+        let before = runner.0.recorded_rpcs.lock().unwrap().len();
+
+        let new = ClaudeBridge::with_runner(regression_config(), runner.clone());
+        let prepared = new.prepare_running_batch("hot").unwrap();
+        let rest = new.attach_running_batch(batch, prepared, ClaudeMcpSessionEnv::default(), CancellationToken::new());
+        let rest = rest.await.unwrap();
+        assert_eq!(new.active_turn_run_id("hot").as_deref(), Some("first"));
+        let stdout = runner.0.stdout_control.lock().unwrap().clone().unwrap();
+        regression_complete(&|frame| stdout.send(format!("{frame}\n").into_bytes()).unwrap(), "last");
+        let events = regression_drain(rest).await;
+        assert!(matches!(events.last(), Some(Ok(BackendEvent::Model(ModelEvent::Finished { .. })))), "{events:?}");
+        assert_eq!(new.session_observed_anchors("hot"), ["middle", "last"]);
+        assert!(!new.has_active_turn("hot"));
+
+        let events = regression_drain(turn(&new, "second").await.unwrap()).await;
+        assert!(events.iter().all(Result::is_ok), "{status}: {events:?}");
+        assert_eq!(new.session_observed_anchors("hot"), ["middle", "last", "next"], "{status}");
+        let sent = runner.0.recorded_rpcs.lock().unwrap().clone();
+        let reused = sent[..before].iter().any(|rpc| rpc["id"] == sent[before]["id"]);
+        assert!(!reused, "a late answer to the old server must not match");
+        let ops: Vec<_> = sent[before..].iter().map(|rpc| rpc["op"].as_str().unwrap()).collect();
+        let expected: &[&str] =
+            if replaced { &["status", "initialize", "send_turn"] } else { &["status", "send_turn"] };
+        assert_eq!(ops, expected, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_turn_changes_hands_only_in_the_middle_and_for_the_deploy_that_parked_it() {
+    let result = |is_error: bool| json!({"type":"event","event":"turn_completed","data":{"session_id":"cs-regression","is_error":is_error}});
+    let fault = json!({"type":"event","event":"state_changed","data":{"to":"Failed"}});
+    let cases = [
+        ("in the middle", vec![assistant_text("a")], 7, true),
+        ("parked for another deploy", vec![assistant_text("a")], 6, false),
+        ("before the native session is known", vec![], 7, false),
+        ("after the result", vec![assistant_text("a"), result(false)], 7, false),
+        ("after an error result", vec![assistant_text("a"), result(true)], 7, false),
+        ("after a fault", vec![assistant_text("a"), fault], 7, false),
+    ];
+    for (case, frames, parked, changes_hands) in cases {
+        let runner = MockClaudeBridgeRunner::new(Arc::new(move |req, emit| match req["op"].as_str().unwrap() {
+            "initialize" => regression_init(req, emit),
+            "send_turn" => {
+                regression_ack(req, emit);
+                frames.iter().cloned().for_each(emit);
+                park(emit, parked, 7);
+                regression_complete(emit, "end");
+            }
+            _ => regression_ack(req, emit),
+        }));
+        let bridge = ClaudeBridge::with_runner(regression_config(), Arc::new(HotRunner(runner)));
+        let cancel = CancellationToken::new();
+        let turn = bridge.run_turn("cut", "run", "haiku", ".", vec![], "go", None, ThinkingLevel::Low, cancel);
+        let events = regression_drain(turn.await.unwrap()).await;
+        assert_eq!(events.iter().any(|event| handed_over(event).is_some()), changes_hands, "{case}: {events:?}");
+    }
+
+    let runner = MockClaudeBridgeRunner::new(Arc::new(|req, emit| match req["op"].as_str().unwrap() {
+        "initialize" => regression_init(req, emit),
+        "interrupt" => {
+            park(emit, 7, 7);
+            regression_complete(emit, "end");
+        }
+        _ => {
+            regression_ack(req, emit);
+            emit(assistant_text("a"));
+        }
+    }));
+    let bridge = ClaudeBridge::with_runner(regression_config(), Arc::new(HotRunner(runner)));
+    let cancel = CancellationToken::new();
+    let turn = bridge.run_turn("cut", "run", "haiku", ".", vec![], "go", None, ThinkingLevel::Low, cancel.clone());
+    let turn = turn.await.unwrap();
+    cancel.cancel();
+    let events = regression_drain(turn).await;
+    assert!(matches!(events.last(), Some(Err(ProviderError::Cancelled))), "{events:?}");
+    assert!(!events.iter().any(|event| handed_over(event).is_some()), "being cancelled: {events:?}");
 }
 
 #[tokio::test]
@@ -1848,6 +2022,57 @@ async fn auto_strip_failure_diagnostics_and_success_event_precede_finished() {
     }
 }
 
+#[tokio::test]
+async fn a_panic_in_the_task_of_a_turn_costs_this_turn_but_not_the_session() {
+    struct Runner {
+        inner: MockClaudeBridgeRunner,
+        asked: AtomicUsize,
+    }
+    impl ClaudeBridgeRunner for Runner {
+        fn supports_hot_attach(&self) -> bool {
+            // The start of the first turn asks, then its task does when it strips the tail.
+            assert_ne!(self.asked.fetch_add(1, Ordering::AcqRel), 1, "a bug in the turn");
+            false
+        }
+        fn spawn(
+            &self,
+            node: &Path,
+            script: &Path,
+            cwd: &Path,
+            env: &[(String, String)],
+        ) -> Result<SpawnedClaudeBridge, ProviderError> {
+            self.inner.spawn(node, script, cwd, env)
+        }
+    }
+    let inner = MockClaudeBridgeRunner::new(Arc::new(|req, emit| match req["op"].as_str().unwrap() {
+        "initialize" => regression_init(req, emit),
+        "send_turn" => {
+            regression_ack(req, emit);
+            regression_complete(emit, "anchor");
+        }
+        _ => regression_ack(req, emit),
+    }));
+    let runner = Arc::new(Runner { inner, asked: AtomicUsize::new(0) });
+    let mut cfg = regression_config();
+    cfg.auto_strip_tail_on_idle = true;
+    let bridge = ClaudeBridge::with_runner(cfg, runner.clone());
+    let turn = |run: &str| {
+        let cancel = CancellationToken::new();
+        bridge.run_turn("panic", run, "haiku", ".", vec![], run, None, ThinkingLevel::Low, cancel)
+    };
+
+    let events = regression_drain(turn("first").await.unwrap()).await;
+    // A stream that only ends looks like a complete answer to the runtime.
+    assert!(matches!(events.last(), Some(Err(ProviderError::Transport { retryable: true, .. }))), "{events:?}");
+    assert!(bridge.hot_active_turns().is_empty(), "a hot deploy would wait for this turn");
+
+    let events = regression_drain(turn("second").await.unwrap()).await;
+    assert!(matches!(events.last(), Some(Ok(BackendEvent::Model(ModelEvent::Finished { .. })))), "{events:?}");
+    assert!(runner.inner.killed.load(Ordering::Acquire), "nobody follows the first process any more");
+    let started = runner.inner.recorded_rpcs.lock().unwrap().iter().filter(|rpc| rpc["op"] == "initialize").count();
+    assert_eq!(started, 2);
+}
+
 #[test]
 fn cache_miss_warning_and_summary_emit_exactly_one_warning_in_either_order() {
     let warning = json!({"type":"event","event":"warning","data":{"code":"TAIL_STRIP_CACHE_MISS_DEGRADED","message":"cache dropped"}});
@@ -1968,6 +2193,59 @@ async fn second_cancel_kills_a_bridge_that_does_not_answer_the_interrupt() {
     let items = items.expect("the second cancel must not wait for the interrupt");
     assert!(matches!(items.last(), Some(Err(ProviderError::Cancelled))), "{items:?}");
     assert!(runner.killed.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn the_end_of_a_run_can_be_awaited() {
+    let limit = std::time::Duration::from_secs(10);
+    let runner = MockClaudeBridgeRunner::new(Arc::new(|req, emit| match req["op"].as_str().unwrap() {
+        "initialize" => regression_init(req, emit),
+        "interrupt" => regression_complete(emit, "end"),
+        _ => regression_ack(req, emit),
+    }));
+    let config = ClaudeBridgeConfig { shutdown_timeout: limit * 3, ..regression_config() };
+    let bridge = ClaudeBridge::with_runner(config, Arc::new(runner));
+    let cancel = CancellationToken::new();
+    let turn = bridge.run_turn("s", "run", "haiku", ".", vec![], "go", None, ThinkingLevel::Low, cancel);
+    let _events = turn.await.unwrap();
+    for (session, run) in [("s", "another"), ("another", "run")] {
+        tokio::time::timeout(limit, bridge.turn_settled(session, run)).await.expect("nothing to wait for");
+    }
+    let soon = std::time::Duration::from_millis(50);
+    assert!(tokio::time::timeout(soon, bridge.turn_settled("s", "run")).await.is_err(), "it still runs");
+    assert!(bridge.signal_session_cancel("s"));
+    tokio::time::timeout(limit, bridge.turn_settled("s", "run")).await.expect("the run is over");
+    assert!(!bridge.has_active_turn("s"));
+}
+
+#[tokio::test]
+async fn a_session_that_is_closed_or_cancelled_while_its_process_starts_gets_no_turn() {
+    for closed in [true, false] {
+        let starting = Arc::new(tokio::sync::Notify::new());
+        let signal = starting.clone();
+        let (release, wait) = std::sync::mpsc::channel();
+        let wait = Mutex::new(wait);
+        let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(move |req, emit| {
+            assert_eq!(req["op"], "initialize", "the turn must not start");
+            signal.notify_one();
+            wait.lock().unwrap().recv().unwrap();
+            regression_init(req, emit);
+        })));
+        let config = ClaudeBridgeConfig { init_timeout: std::time::Duration::from_secs(30), ..regression_config() };
+        let bridge = ClaudeBridge::with_runner(config, runner.clone());
+        let cancel = CancellationToken::new();
+        let turn = bridge.run_turn("s", "run", "haiku", ".", vec![], "go", None, ThinkingLevel::Low, cancel.clone());
+        let turn = tokio::spawn(turn);
+        starting.notified().await;
+        if closed {
+            bridge.close_session("s");
+        } else {
+            cancel.cancel();
+        }
+        release.send(()).unwrap();
+        assert!(matches!(turn.await.unwrap(), Err(ProviderError::Cancelled)), "closed: {closed}");
+        assert!(runner.killed.load(Ordering::Acquire), "closed: {closed}");
+    }
 }
 
 #[tokio::test]
@@ -2221,6 +2499,38 @@ async fn claude_idle_pauses_for_silent_host_tool_and_restarts_after_it() {
     let result =
         tokio::time::timeout(std::time::Duration::from_secs(30), next_item(&mut stream)).await.unwrap().unwrap();
     assert!(matches!(result, Err(ProviderError::Transport { message, .. }) if message.contains("timed out")));
+}
+
+/// A tool that runs on the host keeps a silent turn alive, but not one that is over anyway.
+#[tokio::test]
+async fn a_faulted_or_cancelled_turn_does_not_wait_for_a_running_tool() {
+    let end = |faults: bool| async move {
+        let runner = MockClaudeBridgeRunner::new(Arc::new(move |req, emit| match req["op"].as_str().unwrap() {
+            "initialize" => regression_init(req, emit),
+            "interrupt" => {}
+            _ => {
+                regression_ack(req, emit);
+                if faults {
+                    emit(json!({"type":"event","event":"state_changed","data":{"to":"Failed"}}));
+                }
+            }
+        }));
+        let bridge = ClaudeBridge::with_runner(regression_config(), Arc::new(runner));
+        let activity = harness_providers::tool_activity::ToolActivity::default();
+        let _tool = activity.start();
+        let mut options = ClaudeTurnOptions::default();
+        options.mcp_env = Some(ClaudeMcpSessionEnv { tool_activity: activity, ..Default::default() });
+        let cancel = CancellationToken::new();
+        let turn = bridge.run_turn_with_options("s", "run", "haiku", ".", vec![], "go", options, cancel.clone());
+        let turn = turn.await.unwrap();
+        if !faults {
+            cancel.cancel();
+        }
+        regression_drain(turn).await.pop().unwrap().unwrap_err()
+    };
+    let (faulted, cancelled) = tokio::join!(end(true), end(false));
+    assert!(faulted.to_string().contains("terminal fault state"), "{faulted}");
+    assert!(matches!(cancelled, ProviderError::Cancelled), "{cancelled}");
 }
 
 #[tokio::test]

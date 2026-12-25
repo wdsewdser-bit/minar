@@ -9,6 +9,7 @@ pub mod daemon;
 pub mod exec;
 pub mod files;
 mod image_reads;
+pub mod images;
 pub mod output_limit;
 mod text_codec;
 pub use apply_patch::patch_paths;
@@ -80,13 +81,6 @@ pub use proof_carrying_patch::{
     create_patch_proof, exact_pytest_fixtures, verification_receipt_is_current, verify_patch_proof,
     CreatePatchProofOptions, FileVersionStamp, PatchProof, PatchProofCheckResult, PatchVerifyBinding, StaleFileInfo,
     VerifyPatchProofOptions,
-};
-pub use receipt_facts::{
-    capture_workspace_snapshot, detect_selector_flags, is_generated_or_env_artifact, project_receipt_facts_for_tool,
-    rebuild_receipt_facts, rebuild_receipt_facts_from_tool_states, sanitize_command, sanitize_env_map, AccessedRange,
-    ChangeAttribution, ExecutionEnvironmentFact, FactBackedReceipt, FactCertainty, FileChangeFact,
-    ModelVisibilityStatus, ModelVisibleRange, PtcHostCallRecord, ReceiptFacts, ReceiptJudgment, ReceiptRebuildInput,
-    ReceiptToolRecord, VerifiedCoverageFact, WorkspaceTreeSnapshot,
 };
 pub use run_code::{
     encode_tools_error_info, NoopRunCodeHost, RunCodeConfig, RunCodeErrorInfo, RunCodeExecOutcome, RunCodeHost,

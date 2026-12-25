@@ -7,6 +7,7 @@ pub mod agy_gateway_sidecar;
 pub mod agy_usage;
 pub mod anthropic;
 pub mod auto_effort;
+mod bridge_turn;
 pub mod capabilities;
 pub mod catalog;
 pub mod chat_completions;

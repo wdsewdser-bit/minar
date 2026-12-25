@@ -142,7 +142,6 @@ rpc_methods! {
     DeviceList => "device.list",
     DeviceRevoke => "device.revoke",
     JobList => "job.list",
-    JobGet => "job.get",
     JobCancel => "job.cancel",
     ArtifactGet => "artifact.get",
     HistorySearch => "history.search",

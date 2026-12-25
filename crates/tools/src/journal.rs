@@ -18,7 +18,7 @@ use harness_types::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::files::{atomic_remove_file, atomic_write_bytes, compute_blake3, is_reparse_or_symlink, WorkspacePath};
+use crate::files::{atomic_remove_file, atomic_write_bytes, compute_blake3, WorkspacePath};
 use crate::preflight::{PreflightOutcome, PreflightStatus};
 use crate::ToolsError;
 
@@ -656,7 +656,7 @@ impl ChangeJournal {
             // Inspect via symlink_metadata so dir/symlink/permission anomalies become conflicts instead of aborting.
             let disk_state: Result<Option<(Vec<u8>, String)>, String> = match fs::symlink_metadata(&last.abs_path) {
                 Ok(meta) => {
-                    if is_reparse_or_symlink(&meta) {
+                    if meta.is_symlink() {
                         Err("target on disk was replaced by a symlink/reparse point".to_owned())
                     } else if meta.is_dir() {
                         Err("target on disk was replaced by a directory".to_owned())

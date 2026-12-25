@@ -305,7 +305,7 @@ fn read_output(
 mod win_impl {
     use super::*;
     use std::mem::{size_of, zeroed};
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{
@@ -386,7 +386,7 @@ mod win_impl {
                 return Err(io::Error::from(io::ErrorKind::AlreadyExists));
             }
             let job = Self { handle, retention_name };
-            job.set_kill_on_close(true)?;
+            job.set_limits(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
             Ok(job)
         }
 
@@ -517,8 +517,9 @@ mod win_impl {
             Ok(info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE != 0)
         }
 
-        pub(crate) fn set_kill_on_close(&self, enabled: bool) -> io::Result<()> {
-            self.set_limits(if enabled { JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE } else { 0 })
+        /// Dropping the group no longer ends it.
+        pub(crate) fn leave_running(&self) -> io::Result<()> {
+            self.set_limits(0)
         }
 
         fn set_limits(&self, flags: u32) -> io::Result<()> {
@@ -692,89 +693,86 @@ mod win_impl {
         Ok(())
     }
 
+    /// The processes below `root`, parents first, each with the handle that `open` gave for it. Windows hands the pid of a
+    /// process that is gone to a new one, so whoever is older than its parent is not its child.
+    fn process_tree<H>(
+        root: u32,
+        children: &HashMap<u32, Vec<u32>>,
+        open: impl Fn(u32) -> Option<(H, u64)>,
+    ) -> Vec<(u32, H)> {
+        let Some((process, created)) = open(root) else { return Vec::new() };
+        let mut tree = vec![(root, process)];
+        let mut parents = VecDeque::from([(root, created)]);
+        let mut seen = HashSet::from([root]);
+        while let Some((parent, parent_created)) = parents.pop_front() {
+            for &pid in children.get(&parent).into_iter().flatten() {
+                if let Some((process, created)) = open(pid).filter(|(_, created)| *created >= parent_created) {
+                    if seen.insert(pid) {
+                        tree.push((pid, process));
+                        parents.push_back((pid, created));
+                    }
+                }
+            }
+        }
+        tree
+    }
+
+    /// The direct children of every process, by the pid of the parent.
+    fn children_by_parent() -> io::Result<HashMap<u32, Vec<u32>>> {
+        let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(raw as _) };
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..unsafe { zeroed() } };
+        let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle() as HANDLE, &mut entry) };
+        while more != 0 {
+            children.entry(entry.th32ParentProcessID).or_default().push(entry.th32ProcessID);
+            more = unsafe { Process32NextW(snapshot.as_raw_handle() as HANDLE, &mut entry) };
+        }
+        Ok(children)
+    }
+
+    /// Opens a process to end it, together with the time it was created. The pid stays its own while the handle is open.
+    fn open_to_end(pid: u32) -> Option<(OwnedHandle, u64)> {
+        const RIGHTS: u32 = PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+        let raw = unsafe { OpenProcess(RIGHTS, FALSE, pid) };
+        if raw.is_null() {
+            return None;
+        }
+        let process = unsafe { OwnedHandle::from_raw_handle(raw as _) };
+        let created = process_creation_time(process.as_raw_handle() as usize).ok()?;
+        Some((process, created))
+    }
+
     /// 降级路径：当嵌套 Job Object 加入失败时，使用 ToolHelp 进程快照按父进程 ID 递归收集并终止整棵进程树。
     /// Degraded fallback: recursively collect and terminate root_pid + all descendants via ToolHelp snapshot.
     pub fn terminate_process_tree_toolhelp(root_pid: u32, exit_code: u32, deadline: Instant) -> bool {
         if root_pid == 0 {
             return true;
         }
-        let mut waited_handles: Vec<HANDLE> = Vec::new();
-        let mut seen_pids: HashSet<u32> = HashSet::new();
-
-        for _pass in 0..2 {
-            let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-            if snap == INVALID_HANDLE_VALUE {
-                break;
-            }
-            let mut pe: PROCESSENTRY32W = unsafe { zeroed() };
-            pe.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-
-            let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
-            let mut alive_set: HashSet<u32> = HashSet::new();
-            if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
-                loop {
-                    alive_set.insert(pe.th32ProcessID);
-                    children_map.entry(pe.th32ParentProcessID).or_default().push(pe.th32ProcessID);
-                    pe.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-                    if unsafe { Process32NextW(snap, &mut pe) } == 0 {
-                        break;
-                    }
+        let mut ended: Vec<OwnedHandle> = Vec::new();
+        let mut seen: HashSet<u32> = HashSet::new();
+        // Twice: a process may start another one while the first round goes on.
+        for _round in 0..2 {
+            let Ok(children) = children_by_parent() else { break };
+            let mut news = false;
+            for (pid, process) in process_tree(root_pid, &children, open_to_end).into_iter().rev() {
+                if seen.insert(pid) {
+                    news = true;
+                    unsafe { TerminateProcess(process.as_raw_handle() as HANDLE, exit_code) };
+                    ended.push(process);
                 }
             }
-            unsafe {
-                CloseHandle(snap);
-            }
-
-            let mut order: Vec<u32> = Vec::new();
-            let mut queue: VecDeque<u32> = VecDeque::new();
-            let mut visited: HashSet<u32> = HashSet::new();
-            if alive_set.contains(&root_pid) || children_map.contains_key(&root_pid) {
-                queue.push_back(root_pid);
-                visited.insert(root_pid);
-            }
-            while let Some(pid) = queue.pop_front() {
-                order.push(pid);
-                if let Some(kids) = children_map.get(&pid) {
-                    for &kid in kids {
-                        if visited.insert(kid) {
-                            queue.push_back(kid);
-                        }
-                    }
-                }
-            }
-
-            // 先杀后代（逆 BFS 顺序）再杀根进程 / Kill descendants (leaves-first) then root.
-            let mut newly_targeted = 0usize;
-            for &pid in order.iter().rev() {
-                if !seen_pids.insert(pid) {
-                    continue;
-                }
-                newly_targeted += 1;
-                let h = unsafe {
-                    OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)
-                };
-                if !h.is_null() {
-                    unsafe {
-                        TerminateProcess(h, exit_code);
-                    }
-                    waited_handles.push(h);
-                }
-            }
-            if newly_targeted == 0 || Instant::now() >= deadline {
+            if !news || Instant::now() >= deadline {
                 break;
             }
         }
-
         let mut all_gone = true;
-        for h in waited_handles {
+        for process in ended {
             let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis().min(u32::MAX as u128) as u32;
-            let res = unsafe { WaitForSingleObject(h, rem_ms) };
-            if res != WAIT_OBJECT_0 {
-                all_gone = false;
-            }
-            unsafe {
-                CloseHandle(h);
-            }
+            all_gone &= unsafe { WaitForSingleObject(process.as_raw_handle() as HANDLE, rem_ms) } == WAIT_OBJECT_0;
         }
         all_gone && !is_process_alive(root_pid)
     }
@@ -1181,7 +1179,6 @@ mod win_impl {
         };
 
         let root_pid = child.id();
-        let created = config.background.as_ref().map(|_| process_creation_time(child.as_raw_handle() as usize));
         if let Some(cb) = on_pid {
             cb(root_pid);
         }
@@ -1349,8 +1346,8 @@ mod win_impl {
             }
         }
         if outcome_status == ProcessTreeStatus::Completed {
-            if let (Some(owner), Some(group), Some(created)) = (config.background.as_ref(), job.as_ref(), created) {
-                match created.and_then(|created| owner.retain(group, root_pid, created)) {
+            if let (Some(owner), Some(group)) = (config.background.as_ref(), job.as_ref()) {
+                match owner.retain_child(group, &child) {
                     Ok(()) => {
                         job.take();
                     }
@@ -1405,11 +1402,26 @@ mod win_impl {
             root_pid,
         })
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_process_older_than_its_parent_is_not_its_child() {
+            // The parent of 12 had the pid 10 before; 13 belongs to 12, and 15 cannot be opened.
+            let children = HashMap::from([(10, vec![11, 12]), (11, vec![14, 15]), (12, vec![13])]);
+            let created = HashMap::from([(10, 100), (11, 120), (12, 50), (13, 130), (14, 120)]);
+            let tree = process_tree(10, &children, |pid| created.get(&pid).map(|at| ((), *at)));
+            assert_eq!(tree.into_iter().map(|(pid, ())| pid).collect::<Vec<_>>(), [10, 11, 14]);
+        }
+    }
 }
 
 #[cfg(not(windows))]
 mod unix_impl {
     use super::*;
+    use crate::background::Member;
 
     use std::os::raw::c_int;
     #[cfg(unix)]
@@ -1430,12 +1442,8 @@ mod unix_impl {
     struct GroupState {
         pgid: Option<c_int>,
         terminated: bool,
-        #[cfg(target_os = "linux")]
-        capture_identity: bool,
-        #[cfg(target_os = "linux")]
-        leader_start: Option<u64>,
-        #[cfg(target_os = "linux")]
-        retained: bool,
+        leader: Option<Member>,
+        left_running: bool,
     }
 
     pub struct JobObject(Mutex<GroupState>);
@@ -1445,33 +1453,23 @@ mod unix_impl {
             Ok(Self(Mutex::new(GroupState::default())))
         }
 
-        #[cfg(target_os = "linux")]
         pub fn retention_candidate() -> io::Result<Self> {
-            Ok(Self(Mutex::new(GroupState { capture_identity: true, ..GroupState::default() })))
+            Self::new()
         }
 
-        #[cfg(target_os = "linux")]
-        pub(crate) fn retain_background(&self, owner: &crate::BackgroundOwner, pid: u32) -> io::Result<()> {
-            self.register_background(pid, |start| owner.retain_group(pid, start))
+        /// A group that somebody else has started. Dropping this does not end it.
+        pub(crate) fn existing(pgid: c_int) -> Self {
+            Self(Mutex::new(GroupState { pgid: Some(pgid), left_running: true, ..GroupState::default() }))
         }
 
-        // Transfer ownership only once the durable receipt has been written.
-        #[cfg(target_os = "linux")]
-        pub(crate) fn register_background(
-            &self,
-            pid: u32,
-            register: impl FnOnce(u64) -> io::Result<()>,
-        ) -> io::Result<()> {
-            let mut group = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if group.terminated || group.retained {
-                return Ok(());
-            }
-            let start = group
-                .leader_start
-                .filter(|_| group.pgid == i32::try_from(pid).ok())
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing background group identity"))?;
-            register(start)?;
-            group.retained = true;
+        /// The first process of the group, as it was at its start.
+        pub(crate) fn leader(&self) -> Option<Member> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).leader
+        }
+
+        /// Dropping the group no longer ends it.
+        pub(crate) fn leave_running(&self) -> io::Result<()> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).left_running = true;
             Ok(())
         }
 
@@ -1496,21 +1494,10 @@ mod unix_impl {
 
     impl Drop for JobObject {
         fn drop(&mut self) {
-            #[cfg(target_os = "linux")]
-            if self.0.get_mut().unwrap_or_else(|e| e.into_inner()).retained {
-                return;
+            if !self.0.get_mut().unwrap_or_else(|e| e.into_inner()).left_running {
+                let _ = self.terminate(1);
             }
-            let _ = self.terminate(1);
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn kill_background_group(pgid: u32) -> io::Result<()> {
-        let pgid = i32::try_from(pgid)
-            .ok()
-            .filter(|&id| id > 1)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid background group ID"))?;
-        signal_group(pgid, SIGKILL)
     }
 
     fn signal_group(pgid: c_int, signal: c_int) -> io::Result<()> {
@@ -1520,7 +1507,9 @@ mod unix_impl {
             // SAFETY: pgid is positive and identifies the isolated session's process group.
             if unsafe { killpg(pgid, signal) } == -1 {
                 let err = io::Error::last_os_error();
-                if err.raw_os_error() != Some(ESRCH) {
+                // macOS refuses a signal to a group in which only zombies are left.
+                let ended = || crate::background::group_members(pgid as u32, false).is_ok_and(|all| all.is_empty());
+                if err.raw_os_error() != Some(ESRCH) && !ended() {
                     return Err(err);
                 }
             }
@@ -1582,11 +1571,10 @@ mod unix_impl {
     fn wait_group_empty(pgid: c_int, deadline: Instant) -> bool {
         #[cfg(unix)]
         loop {
-            // SAFETY: signal zero only queries the group. Zombies on Linux may still retain its ID.
+            // SAFETY: signal zero only queries the group. Its number stays in use while a zombie is left.
             if unsafe { killpg(pgid, 0) } == -1 && io::Error::last_os_error().raw_os_error() == Some(ESRCH) {
                 return true;
             }
-            #[cfg(target_os = "linux")]
             if crate::background::group_members(pgid as u32, false).is_ok_and(|members| members.is_empty()) {
                 return true;
             }
@@ -1670,11 +1658,9 @@ mod unix_impl {
         }
         let child = cmd.spawn()?;
         group.pgid = Some(child.id() as c_int);
-        #[cfg(target_os = "linux")]
-        if group.capture_identity {
-            // Read while Child still owns the unreaped leader PID (even if it has exited).
-            group.leader_start = crate::background::read_stat(child.id()).ok().map(|stat| stat.start);
-        }
+        // Its PID cannot be used again before the caller has waited for it, even if it has exited already.
+        let pid = child.id();
+        group.leader = crate::background::read_stat(pid).ok().map(|stat| Member { pid, start: stat.start });
         Ok(child)
     }
 
@@ -1690,19 +1676,7 @@ mod unix_impl {
     }
 
     pub fn is_process_alive(pid: u32) -> bool {
-        #[cfg(target_os = "linux")]
-        return crate::background::read_stat(pid).is_ok_and(|stat| stat.live);
-        #[cfg(all(unix, not(target_os = "linux")))]
-        {
-            extern "C" {
-                fn kill(pid: c_int, sig: c_int) -> c_int;
-            }
-            let Ok(pid) = c_int::try_from(pid) else { return false };
-            // SAFETY: signal zero only checks existence; never query a group here.
-            pid > 0 && (unsafe { kill(pid, 0) } == 0 || io::Error::last_os_error().raw_os_error() != Some(ESRCH))
-        }
-        #[cfg(not(unix))]
-        false
+        crate::background::read_stat(pid).is_ok_and(|stat| stat.live)
     }
 
     pub fn run_command_in_job(
@@ -1752,11 +1726,7 @@ mod unix_impl {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
-        #[cfg(target_os = "linux")]
-        let job = if config.background.is_some() { JobObject::retention_candidate()? } else { JobObject::new()? };
-        #[cfg(not(target_os = "linux"))]
-        let job = JobObject::new()?;
-        let job = Arc::new(job);
+        let job = Arc::new(JobObject::new()?);
         let mut child = spawn_in_job(&mut cmd, &job)?;
         let root_pid = child.id();
         if let Some(cb) = on_pid {
@@ -1790,18 +1760,16 @@ mod unix_impl {
                 Ok(None) | Err(_) => break (ProcessTreeStatus::TimedOut, None),
             }
         };
-        let keeping =
-            cfg!(target_os = "linux") && config.background.is_some() && status == ProcessTreeStatus::Completed;
+        let keeping = config.background.is_some() && status == ProcessTreeStatus::Completed;
         let cleanup_started = Instant::now();
         let mut cleanup_deadline = cleanup_started
             + if keeping { config.cleanup_timeout.min(OPEN_PIPE_LIMIT) } else { config.cleanup_timeout };
         let mut cleanup_incomplete = !keeping && job.terminate(1).is_err();
+        let mut reaper_needed = false;
         if exit_status.is_none() {
             let _ = child.kill();
-            if bounded_wait_child(&mut child, cleanup_deadline).is_none() {
-                cleanup_incomplete = true;
-                spawn_reaper_thread(Some(child), Some(Arc::clone(&job)), None, None, root_pid);
-            }
+            reaper_needed = bounded_wait_child(&mut child, cleanup_deadline).is_none();
+            cleanup_incomplete |= reaper_needed;
         }
 
         if keeping {
@@ -1839,11 +1807,9 @@ mod unix_impl {
         let (raw_stderr, stderr_truncated) = collect(stderr);
         let mut warnings = Vec::new();
         if keeping {
-            #[cfg(target_os = "linux")]
             if !cancel.is_cancelled() {
                 if let Some(owner) = &config.background {
-                    if let Err(error) = job.retain_background(owner, root_pid) {
-                        let _ = job.terminate(1);
+                    if let Err(error) = owner.retain_child(&job, &child) {
                         warnings.push(format!("background group could not be retained: {error}"));
                     }
                 }
@@ -1856,6 +1822,9 @@ mod unix_impl {
         }
         if cleanup_incomplete {
             warnings.push("process-tree cleanup incomplete before deadline".to_owned());
+        }
+        if reaper_needed {
+            spawn_reaper_thread(Some(child), Some(job), None, None, root_pid);
         }
         let exit_code = exit_status.and_then(|s| s.code());
 
@@ -1890,8 +1859,6 @@ pub(crate) use win_impl::{
     bounded_wait_child, open_process_sync_handle, spawn_reaper_thread, wait_process_or_stop_event, WinEvent,
 };
 
-#[cfg(target_os = "linux")]
-pub(crate) use unix_impl::kill_background_group;
 #[cfg(not(windows))]
 pub use unix_impl::read_available;
 #[cfg(not(windows))]

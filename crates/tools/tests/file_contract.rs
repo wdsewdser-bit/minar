@@ -1099,29 +1099,27 @@ fn two_phase_journal_persists_prepared_preflight_event_and_rolls_back_on_store_f
     assert_eq!(pf_ev.payload_json["status"], "passed");
 }
 
+#[cfg(unix)]
 fn create_dir_link_or_junction(link: &Path, target: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link).map_err(|e| e.to_string())
-    }
-    #[cfg(windows)]
-    {
-        match std::os::windows::fs::symlink_dir(target, link) {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                let status = harness_process::command("cmd")
-                    .args(["/C", "mklink", "/J", &link.to_string_lossy(), &target.to_string_lossy()])
-                    .output()
-                    .map_err(|e| e.to_string())?;
-                if status.status.success() {
-                    Ok(())
-                } else {
-                    Err(String::from_utf8_lossy(&status.stderr).into_owned())
-                }
-            }
-        }
-    }
+    std::os::unix::fs::symlink(target, link).map_err(|e| e.to_string())
 }
+
+#[cfg(windows)]
+fn create_dir_link_or_junction(link: &Path, target: &Path) -> Result<(), String> {
+    std::os::windows::fs::symlink_dir(target, link).or_else(|_| create_junction(link, target))
+}
+
+/// Unlike a symbolic link, a junction needs no privilege, so it is the more frequent of the two.
+#[cfg(windows)]
+fn create_junction(link: &Path, target: &Path) -> Result<(), String> {
+    let output = harness_process::command("cmd")
+        .args(["/C", "mklink", "/J", &link.to_string_lossy(), &target.to_string_lossy()])
+        .output()
+        .map_err(|e| e.to_string())?;
+    output.status.success().then_some(()).ok_or_else(|| String::from_utf8_lossy(&output.stderr).into_owned())
+}
+#[cfg(unix)]
+use create_dir_link_or_junction as create_junction;
 
 #[test]
 fn symlink_and_junction_are_skipped_by_grep_and_checked_against_workspace_root() {
@@ -1139,9 +1137,8 @@ fn symlink_and_junction_are_skipped_by_grep_and_checked_against_workspace_root()
     let link_in = fx.workspace_root.join("link_in");
     let link_dangling = fx.workspace_root.join("link_dangling");
 
-    create_dir_link_or_junction(&link_out, &outside_dir).expect("create outside link/junction");
-    create_dir_link_or_junction(&link_in, &fx.workspace_root.join("inside_target"))
-        .expect("create inside link/junction");
+    create_junction(&link_out, &outside_dir).expect("create outside junction");
+    create_junction(&link_in, &fx.workspace_root.join("inside_target")).expect("create inside junction");
     create_dir_link_or_junction(&link_dangling, &gone_dir).expect("create dangling link/junction");
     fs::remove_dir(&gone_dir).expect("remove gone_dir to make link dangling");
 

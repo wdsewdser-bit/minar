@@ -360,3 +360,18 @@ async fn both_committed_session_feature_updates_retire_agy_but_rejected_cas_does
         assert!(!attempted_resident(format!("after-commit-{disable_with_patch}")).await);
     }
 }
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_model_override_leaves_no_trace_of_the_command() {
+    let f = Fixture::new();
+    let bad = json!({ "scope": "machine", "model_overrides": { "invalid_no_slash": { "context_window": 1000 } } });
+    assert!(f.service.features_set(&f.admin, command("bad-override", bad)).await.is_err());
+    let kept: i64 = f
+        .service
+        .store
+        .read_with(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM command_dedupe WHERE command_id = 'bad-override'", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(kept, 0, "a repeat of the command is checked again");
+}

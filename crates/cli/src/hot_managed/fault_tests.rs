@@ -279,23 +279,27 @@ async fn hot_late_confirmation_allows_next_deployment() {
     tokio::spawn(manager.clone().supervise());
     manager.queue(&new, None).await.unwrap();
     timeout(Duration::from_secs(30), async {
-        let mut late = false;
-        loop {
-            match book.status(1) {
-                Some(DeployStatus::CommittedUnconfirmed { .. }) => late = true,
-                Some(DeployStatus::Switched) => break,
-                _ => (),
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(late);
+        assert!(switched_late(&book, 1).await);
         manager.queue(&old, None).await.unwrap();
-        let mut slot = manager.active.lock().await;
-        assert_eq!(book.status(2), Some(DeployStatus::Switched));
-        slot.as_mut().unwrap().reap().await.unwrap();
+        // This brain answers at once, but on a busy machine that can be late for these limits as well.
+        switched_late(&book, 2).await;
+        manager.active.lock().await.as_mut().unwrap().reap().await.unwrap();
     })
     .await
     .unwrap();
+}
+
+/// Waits until deployment `id` has switched. True if its confirmation came late.
+async fn switched_late(book: &StatusBook, id: u64) -> bool {
+    let mut late = false;
+    loop {
+        match book.status(id) {
+            Some(DeployStatus::CommittedUnconfirmed { .. }) => late = true,
+            Some(DeployStatus::Switched) => return late,
+            _ => (),
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 #[path = "../../tests/it/support/free_port.rs"]

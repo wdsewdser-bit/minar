@@ -141,3 +141,21 @@ async fn archiving_ends_the_runtime_of_all_descendants() {
     }
     f.shutdown().await;
 }
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_in_memory_outlives_the_session() {
+    let f = Fixture::new();
+    let sid = f.create();
+    f.service.ensure_session(&sid).unwrap();
+    let archive = json!({ "session_id": sid, "expected_seq": f.seq(&sid), "archived": true });
+    f.service.session_archive(&f.admin, command("archive", archive)).await.unwrap();
+    assert!(!f.service.sessions.lock().unwrap().contains_key(&sid));
+
+    let delete = json!({ "session_id": sid, "expected_seq": f.seq(&sid) });
+    f.service.session_delete(&f.admin, command("delete", delete)).await.unwrap();
+    assert!(!f.service.session_init_locks.lock().unwrap().contains_key(&sid));
+    assert!(!f.service.session_gates.lock().unwrap().contains_key(&sid));
+    assert!(!f.service.usage_projections.lock().unwrap().contains_key(&sid));
+    assert!(!f.service.registry.subagent_projections.lock().unwrap().contains_key(&sid));
+    assert!(!f.service.registry.safety_window_switch.lock().unwrap().contains(&sid));
+}

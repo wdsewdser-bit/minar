@@ -14,7 +14,7 @@ use harness_types::BlobRef;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::files::{compute_blake3, is_reparse_or_symlink, resolve_workspace_path};
+use crate::files::{compute_blake3, resolve_workspace_path};
 use crate::targeted_verify::{
     exact_node_parts, BaselineChanges, ExactVerification, VerifyTargetsOptions, VerifyTargetsResult, MAX_EXACT_TARGETS,
     TARGETED_VERIFY_SCOPE, TARGETED_VERIFY_SCOPE_NOTE,
@@ -172,7 +172,7 @@ fn relative_path(raw: &str) -> Result<&Path, ToolsError> {
 fn file_version(root: &Path, input: &str, budget: &mut usize) -> Result<FileVersionStamp, ToolsError> {
     let wp = resolve_workspace_path(root, input)?;
     let meta = fs::symlink_metadata(&wp.abs)?;
-    if !meta.is_file() || is_reparse_or_symlink(&meta) {
+    if !meta.is_file() || meta.is_symlink() {
         return Err(ToolsError::InvalidArgument(format!("proof path {} is not a regular file", wp.display)));
     }
     let cap = MAX_FILE_BYTES.min(*budget);

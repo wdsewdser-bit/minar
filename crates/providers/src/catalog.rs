@@ -792,7 +792,7 @@ pub fn agy_model(model: &str, thinking: harness_types::ThinkingLevel) -> String 
 #[cfg(test)]
 mod tests {
     async fn inspect(p: &ProviderConfig) -> Value {
-        let key = user_env::key(&p.api_key_env);
+        let key = crate::user_env::key(&p.api_key_env);
         inspect_with_key(p, &harness_types::SystemClock, false, crate::ClaudeChannel::default(), key).await
     }
 

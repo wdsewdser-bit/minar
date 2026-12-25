@@ -785,12 +785,16 @@ fn spawn_runner_process(cmd: &mut Command) -> Result<(Child, Option<Arc<JobObjec
     }
 }
 
+/// The lines of a pipe, whatever bytes they hold: one that is not UTF-8 must not end the reading.
+fn lossy_lines(pipe: impl Read) -> impl Iterator<Item = String> {
+    BufReader::new(pipe)
+        .split(b'\n')
+        .map_while(Result::ok)
+        .map(|line| String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned())
+}
+
 fn read_stdout_ndjson<R: Read>(stdout: R, tx: mpsc::Sender<RunnerEvent>, stderr_tail: Arc<Mutex<VecDeque<String>>>) {
-    let reader = BufReader::new(stdout);
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
-            break;
-        };
+    for line in lossy_lines(stdout) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -812,11 +816,7 @@ fn read_stdout_ndjson<R: Read>(stdout: R, tx: mpsc::Sender<RunnerEvent>, stderr_
 }
 
 fn drain_stderr_lines<R: Read>(stderr: R, tail: Arc<Mutex<VecDeque<String>>>) {
-    let reader = BufReader::new(stderr);
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
-            break;
-        };
+    for line in lossy_lines(stderr) {
         let mut guard = tail.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= MAX_STDERR_TAIL {
             guard.pop_front();
@@ -913,4 +913,19 @@ pub fn resolve_runner_script(explicit: Option<&Path>) -> Result<PathBuf, ToolsEr
 
     const RUNNER: &str = "runners/run-code/runner.mjs";
     harness_process::resource(RUNNER).ok_or_else(|| ToolsError::NotFound { path: RUNNER.to_owned() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_byte_that_is_not_text_does_not_end_the_reading() {
+        let tail = Arc::default();
+        drain_stderr_lines(&b"first\r\nbad \xff byte\nlast"[..], Arc::clone(&tail));
+        assert_eq!(*tail.lock().unwrap(), ["first", "bad \u{fffd} byte", "last"]);
+        let (tx, rx) = mpsc::channel();
+        read_stdout_ndjson(&b"\xff\n{\"type\":\"ready\"}\n"[..], tx, tail);
+        assert!(matches!(rx.recv().unwrap(), RunnerEvent::Message(message) if message["type"] == "ready"));
+    }
 }

@@ -474,3 +474,6 @@ impl RuntimeService {
         persistence::accept(&self.dispatcher, &cmd, reply)
     }
 }
+
+#[cfg(test)]
+mod tests;

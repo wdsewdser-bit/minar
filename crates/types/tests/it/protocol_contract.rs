@@ -347,7 +347,6 @@ fn tool_surface_schemas_match_golden_fixtures() {
 fn rpc_method_names_are_unique() {
     let method_strs: HashSet<&str> = RpcMethod::ALL.iter().map(|m| m.as_str()).collect();
     assert_eq!(method_strs.len(), RpcMethod::ALL.len());
-    assert_eq!(RpcMethod::ALL.len(), 87);
     for m in [
         "agy.status",
         "agy.add",

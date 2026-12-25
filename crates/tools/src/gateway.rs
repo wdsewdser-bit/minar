@@ -14,6 +14,7 @@ use harness_types::{BlobRef, HarnessFeatures, JobId, RejectionCode, RunId, Sessi
 use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::apply_patch::Planned;
 use crate::daemon::{DaemonLogs, DaemonLogsOptions, DaemonManager, DaemonStartOptions, DaemonStatus};
 use crate::exec::{execute_bash, BashOptions, BashResult, BashShell};
 use crate::files::{
@@ -1200,7 +1201,7 @@ impl ToolGateway {
                 ToolsError::Io(err)
             }
         })?;
-        if !meta.is_file() || crate::files::is_reparse_or_symlink(&meta) {
+        if !meta.is_file() || meta.is_symlink() {
             return Err(ToolsError::rejected(
                 RejectionCode::StaleRevision,
                 format!("target {} is not a regular file (symlink or reparse point rejected)", wp.display),
@@ -1335,16 +1336,17 @@ impl ToolGateway {
         ))
     }
 
-    fn commit_planned_actions(
-        &mut self,
-        planned: Vec<crate::apply_patch::Planned>,
-    ) -> Result<Vec<FileMutationResult>, ToolsError> {
+    fn commit_planned_actions(&mut self, planned: Vec<Planned>) -> Result<Vec<FileMutationResult>, ToolsError> {
         let first_entry = self.journal.entries().len();
         let mut results = Vec::with_capacity(planned.len());
         for action in planned {
             let result = match action {
-                crate::apply_patch::Planned::Write(prepared) => self.commit_write(prepared),
-                crate::apply_patch::Planned::Delete { path, expected_rev } => self.delete_locked(&path, &expected_rev),
+                Planned::Write(prepared) => self.commit_write(prepared).map(Some),
+                Planned::Delete { path, expected_rev } => self.delete_locked(&path, &expected_rev).map(Some),
+                Planned::CopyMode { from, to } => crate::files::copy_mode(&from, &to).map(|()| None),
+                Planned::Rename { from, to } => {
+                    harness_process::retry_while_held(|| std::fs::rename(&from, &to)).map(|()| None).map_err(Into::into)
+                }
             }
             .map_err(|err| {
                 // A store failure can occur after the mutation. Include that path
@@ -1363,7 +1365,7 @@ impl ToolGateway {
                     json!({"written":written,"cause":err.rejection_detail()}),
                 )
             })?;
-            results.push(result);
+            results.extend(result);
         }
         Ok(results)
     }
@@ -1933,16 +1935,13 @@ mod tests {
         let target = ws.join("a.txt");
         std::fs::write(&target, b"old").unwrap();
         // Another program puts a directory in the place of the file at the last moment.
-        crate::files::TEST_CANCEL_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |stage| {
-                if stage == "before_atomic_rename" {
-                    std::fs::remove_file(&target).unwrap();
-                    std::fs::create_dir(&target).unwrap();
-                }
-            }));
+        let _hook = crate::files::on_file_step(move |step| {
+            if step == "before_atomic_rename" {
+                std::fs::remove_file(&target).unwrap();
+                std::fs::create_dir(&target).unwrap();
+            }
         });
         let result = gw.write("a.txt", "new", WriteOptions { force: true, ..Default::default() });
-        crate::files::TEST_CANCEL_HOOK.with(|slot| *slot.borrow_mut() = None);
         let err = result.unwrap_err();
         assert_eq!(err.rejection_code(), Some(RejectionCode::OperationUncertain));
         let change = &gw.journal().entries()[0];

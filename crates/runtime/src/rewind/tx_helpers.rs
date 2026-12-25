@@ -43,6 +43,16 @@ pub(super) fn build_context_spec_payload(
     }
 }
 
+impl ReconstructedSessionContext {
+    /// The first context of a session that branches off after event `through_seq`. It keeps the epoch: its prompt
+    /// starts with the same bytes, which the provider may still have in its cache.
+    pub fn branch_spec(&self, through_seq: u64) -> ContextSpecPayload {
+        let messages = self.window_messages.clone();
+        let reason = ContextActivationReason::Initial;
+        build_context_spec_payload(&self.tower_state, reason, messages, None, Some(through_seq), None, None, None, None)
+    }
+}
+
 pub(super) fn resolve_target_from_store(
     store: &Store,
     session_id: &SessionId,
