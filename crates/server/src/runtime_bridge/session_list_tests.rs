@@ -3,6 +3,16 @@ use super::*;
 use harness_types::DeviceScope;
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_session_is_listed_once_for_the_devices_that_follow_all_sessions() {
+    let f = Fixture::new();
+    let create = command("create-listed", json!({"workspace_id": "isolated", "title": "Desktop session"}));
+    let id = f.service.session_create(&f.admin, create.clone()).unwrap()["session_id"].clone();
+    // A client that did not see the answer sends the same command again.
+    assert_eq!(f.service.session_create(&f.admin, create).unwrap()["session_id"], id);
+    assert_eq!(f.events("global", "session.listed"), [json!({"session_id": id, "title": "Desktop session"})]);
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backdated_job_advances_directory_cursor_without_regressing_activity() {
     let f = Fixture::new();
     let other = create_named(&f, "activity-other", "Other");

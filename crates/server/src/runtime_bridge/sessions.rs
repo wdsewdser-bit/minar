@@ -235,6 +235,11 @@ impl RuntimeService {
 
         let session_id = format!("ses_{}", auth::random_secret()?);
         let event_id = format!("evt_{}", auth::random_secret()?);
+        // A session that an automation starts is not announced: nobody waits for it on a phone.
+        let listed_event = match automation_cfg {
+            Some(_) => None,
+            None => Some(format!("evt_{}", auth::random_secret()?)),
+        };
         let operation_id = format!("op_{}", auth::random_secret()?);
         let now = auth::now_ms();
 
@@ -359,6 +364,9 @@ impl RuntimeService {
                     )?;
                     let gseq = tx.last_insert_rowid() as u64;
                     insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
+                    if let Some(event_id) = &listed_event {
+                        crate::replay::list_session_in_tx(tx, event_id, &sid, &title, now)?;
+                    }
                     Ok(acceptance)
                 })
                 .map_err(Error::from)

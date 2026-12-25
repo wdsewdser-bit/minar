@@ -565,25 +565,6 @@ impl Dispatcher {
         self.content_cursor.lock().expect("content cursor").take_if(|c| c.sid == session_id);
         self.notify_change();
     }
-    /// Tells the devices that follow the global stream about a new session, once per session.
-    pub fn publish_session_listed(&self, session_id: &str, title: &str, at_ms: i64) -> Result<()> {
-        if session_id.is_empty() || session_id == "global" {
-            return Err(Error::invalid());
-        }
-        let (id, title, event_id) = (session_id.to_owned(), title.to_owned(), random_secret()?);
-        self.store.write_with(move |tx, _| {
-            let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id='global' AND type='session.listed' AND json_extract(payload_json,'$.session_id')=?1)",
-                [&id],
-                |r| r.get(0),
-            )?;
-            if !exists {
-                list_session_in_tx(tx, &event_id, &id, &title, at_ms)?;
-            }
-            Ok(())
-        })?;
-        Ok(())
-    }
     fn cut(&self, force_fresh: bool) -> Result<(u64, u64)> {
         let generation = self.store.write_generation();
         let active: Vec<_> = {
