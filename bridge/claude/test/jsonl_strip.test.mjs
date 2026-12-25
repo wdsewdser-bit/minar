@@ -426,18 +426,17 @@ test("jsonl_strip_aborts_rename_on_concurrent_modification", (t) => {
   );
 });
 
-test("jsonl_strip_rotates_backups_keeping_recent_n", async (t) => {
+test("only the three newest backups of a transcript stay", async (t) => {
   const dir = makeTempDir(t);
   const backupDir = path.join(dir, "baks");
   const file = path.join(dir, "rotate.jsonl");
-
-  for (let i = 0; i < 4; i++) {
+  const written = [];
+  for (let i = 0; i < 5; i++) {
     writeJsonl(file, makeTwoTurnTranscript());
-    stripTailFile(file, { backupDir, maxBackups: 2 });
-    await new Promise((r) => setTimeout(r, 5));
+    written.push(path.basename(stripTailFile(file, { backupDir }).backupPath));
+    await new Promise((r) => setTimeout(r, 5)); // The name contains the time in milliseconds.
   }
-  const baks = fs.readdirSync(backupDir).filter((f) => f.startsWith("rotate.jsonl.bak-"));
-  assert.equal(baks.length, 2);
+  assert.deepEqual(fs.readdirSync(backupDir).sort(), written.slice(-3));
 });
 
 test("jsonl_strip_refused_during_gated_and_active_tool_loop", async (t) => {

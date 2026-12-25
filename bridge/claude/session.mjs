@@ -232,7 +232,6 @@ export class ClaudeBridgeSession {
       if (params.mcp_config_path !== undefined) this.mcpConfigPath = params.mcp_config_path;
       if (params.session_id) this.sessionId = params.session_id;
       if (params.transcript_path) this.transcriptPath = params.transcript_path;
-      if (params.backup_dir !== undefined) this.backupDir = params.backup_dir;
       if (params.env) this.env = { ...this.env, ...params.env };
       if (params.cli_executable) {
         this.#rawCliExecutable = params.cli_executable;

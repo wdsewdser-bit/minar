@@ -164,21 +164,19 @@ export class TailStrip {
           activeQuery: this.#run.query,
           hasOpenTools: session.pendingTools.hasOpenTools(),
         },
-        backupDir: params.backup_dir ?? session.backupDir,
-        dryRun: Boolean(params.dry_run),
+        backupDir: session.backupDir,
         fsOps: this.#fsOps,
         protectedUuids: [
           ...(Array.isArray(params.protected_uuids) ? params.protected_uuids : []),
           ...(this.#anchors.get(sessionId) ?? []),
           session.lastTurnSummary?.safe_rewind_anchor,
         ].filter(Boolean),
-        maxBackups: params.max_backups,
       });
     } catch (err) {
       this.#warnAbout(err);
       throw err;
     }
-    if (result.changed && !params.dry_run) {
+    if (result.changed) {
       this.#expectCacheHit();
       session.emit("tail_stripped", result);
     }

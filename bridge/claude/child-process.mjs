@@ -10,6 +10,17 @@ export function execFileHidden(executable, args, options, callback) {
   return execFile(executable, args, hidden(options), callback);
 }
 
+/** Whether no process has this number any more. EPERM means that one is running under another account. */
+export function hasEnded(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return error.code === "ESRCH";
+  }
+}
+
 // pid -> { parent, started } on Linux and macOS. Empty where ps is missing or does not know these columns.
 function processTable() {
   return new Promise((resolve) => {

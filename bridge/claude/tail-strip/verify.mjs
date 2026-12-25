@@ -2,108 +2,59 @@
 
 import { isThinkingBlock } from "./plan.mjs";
 
-function stableEqual(a, b) {
-  return a === b || JSON.stringify(a) === JSON.stringify(b);
-}
+const hasBlocks = (entry) => entry.type === "assistant" && Array.isArray(entry.message?.content);
+const isThinkingOnly = (entry) => hasBlocks(entry) && entry.message.content.every(isThinkingBlock);
+const uuidsOf = (entries) => new Set(entries.map((entry) => entry.uuid).filter(Boolean));
 
 export function verifyStrippedTranscript({
   beforeEntries,
   afterEntries,
   lastRealUserIdx,
   droppedUuids,
-  preservedUuids = new Set(),
+  preservedUuids,
 }) {
-  if (!Array.isArray(afterEntries)) {
-    throw new Error("afterEntries must be an array");
+  const kept = uuidsOf(afterEntries);
+  verifyParents(afterEntries, { known: uuidsOf(beforeEntries), kept, droppedUuids });
+
+  let next = 0;
+  for (const [index, before] of beforeEntries.entries()) {
+    const name = before.uuid || `at index ${index}`;
+    const inTail = index > lastRealUserIdx;
+    const isPreserved = !inTail || preservedUuids.has(before.uuid);
+    if (!isPreserved && isThinkingOnly(before)) {
+      if (kept.has(before.uuid)) throw new Error(`Entry ${name} has nothing but thinking and is still there`);
+      continue;
+    }
+    const after = afterEntries[next++];
+    if (!after) throw new Error(`Entry ${name} is missing`);
+    const expected = inTail ? { ...before, parentUuid: after.parentUuid } : before;
+    if (!isPreserved && hasBlocks(before)) {
+      expected.message = { ...before.message, content: before.message.content.filter((c) => !isThinkingBlock(c)) };
+    }
+    if (expected !== after && JSON.stringify(expected) !== JSON.stringify(after)) {
+      throw new Error(`Entry ${name} is not what is left of it without its thinking`);
+    }
   }
+  if (next !== afterEntries.length) throw new Error(`${afterEntries.length - next} entries too many`);
+}
 
-  const beforeUuidSet = new Set(beforeEntries.map((e) => e.uuid).filter(Boolean));
-  const afterUuidSet = new Set(afterEntries.map((e) => e.uuid).filter(Boolean));
-
-  const parentByUuid = new Map();
-  for (const e of afterEntries) {
-    if (e.uuid) parentByUuid.set(e.uuid, e.parentUuid ?? null);
-    if (e.parentUuid) {
-      if (droppedUuids?.has(e.parentUuid)) {
-        throw new Error(`Dangling parentUuid pointing to dropped entry: ${e.parentUuid}`);
-      }
-      if (beforeUuidSet.has(e.parentUuid) && !afterUuidSet.has(e.parentUuid)) {
-        throw new Error(`Broken parentUuid chain: missing ancestor ${e.parentUuid}`);
-      }
+/** Each entry still has its parent, and the way from parent to parent has an end. */
+function verifyParents(entries, { known, kept, droppedUuids }) {
+  const parents = new Map();
+  for (const { uuid, parentUuid } of entries) {
+    if (uuid) parents.set(uuid, parentUuid ?? null);
+    if (droppedUuids.has(parentUuid) || (known.has(parentUuid) && !kept.has(parentUuid))) {
+      throw new Error(`Entry ${uuid} has lost its parent ${parentUuid}`);
     }
   }
   const verified = new Set();
-  for (const uuid of parentByUuid.keys()) {
-    let cur = parentByUuid.get(uuid);
-    const seen = new Set([uuid]);
-    while (cur && !verified.has(cur)) {
-      if (seen.has(cur)) {
-        throw new Error(`Cycle detected in parentUuid chain involving ${cur}`);
-      }
-      seen.add(cur);
-      cur = parentByUuid.get(cur) ?? null;
+  for (const uuid of parents.keys()) {
+    const path = new Set();
+    for (let at = uuid; at && !verified.has(at); at = parents.get(at)) {
+      if (path.has(at)) throw new Error(`The parents of entry ${uuid} form a circle at ${at}`);
+      path.add(at);
     }
-    for (const id of seen) verified.add(id);
-  }
-
-  let afterIdx = 0;
-  for (let i = 0; i < beforeEntries.length; i++) {
-    const b = beforeEntries[i];
-    if (i <= lastRealUserIdx) {
-      const a = afterEntries[afterIdx++];
-      if (!a || !stableEqual(b, a)) {
-        throw new Error(`Prefix entry at index ${i} was unexpectedly modified`);
-      }
-      continue;
-    }
-
-    if (b.type === "assistant" && Array.isArray(b.message?.content)) {
-      if (b.uuid && preservedUuids.has(b.uuid)) {
-        const a = afterEntries[afterIdx++];
-        const bRelinked = a ? { ...b, parentUuid: a.parentUuid } : b;
-        if (!a || !stableEqual(bRelinked, a)) {
-          throw new Error(`Protected assistant entry ${b.uuid} was unexpectedly modified`);
-        }
-        continue;
-      }
-      const nonThinking = b.message.content.filter((c) => !isThinkingBlock(c));
-      if (nonThinking.length === 0) {
-        if (b.uuid && afterUuidSet.has(b.uuid)) {
-          throw new Error(`Empty thinking-only entry ${b.uuid} should have been dropped`);
-        }
-        continue;
-      }
-      const a = afterEntries[afterIdx++];
-      if (!a) {
-        throw new Error(`Missing expected surviving assistant entry at beforeIndex=${i}`);
-      }
-      if (a.type !== "assistant" || !Array.isArray(a.message?.content)) {
-        throw new Error(`Corrupted assistant entry structure at beforeIndex=${i}`);
-      }
-      if (a.message.content.some(isThinkingBlock)) {
-        throw new Error(`Thinking block remained in tail entry ${a.uuid || i}`);
-      }
-      if (!stableEqual(nonThinking, a.message.content)) {
-        throw new Error(`Non-thinking content changed in assistant entry ${a.uuid || i}`);
-      }
-      const bRest = { ...b, parentUuid: a.parentUuid, message: { ...b.message, content: nonThinking } };
-      if (!stableEqual(bRest, a)) {
-        throw new Error(`Unexpected field mutation in assistant entry ${a.uuid || i}`);
-      }
-    } else {
-      const a = afterEntries[afterIdx++];
-      if (!a) {
-        throw new Error(`Missing non-assistant entry at beforeIndex=${i}`);
-      }
-      const bRelinked = { ...b, parentUuid: a.parentUuid };
-      if (!stableEqual(bRelinked, a)) {
-        throw new Error(`Non-assistant entry mutated at beforeIndex=${i}`);
-      }
-    }
-  }
-
-  if (afterIdx !== afterEntries.length) {
-    throw new Error(`Unexpected extra entries after strip: ${afterEntries.length - afterIdx}`);
+    for (const id of path) verified.add(id);
   }
 }
 
