@@ -364,16 +364,10 @@ fn build_layer2(input: &SandwichInput) -> String {
     if !input.available_tier_models.is_empty() {
         let mut tier_lines = Vec::new();
         for (tier, models) in &input.available_tier_models {
-            let tier_name = match tier {
-                Tier::Low => "low",
-                Tier::Med => "med",
-                Tier::High => "high",
-                Tier::XHigh => "xhigh",
-            };
             let mut sorted_models: Vec<String> = models.iter().map(|m| normalize_newlines(m)).collect();
             sorted_models.sort();
             sorted_models.dedup();
-            tier_lines.push(format!("- {}: {}", tier_name, sorted_models.join(", ")));
+            tier_lines.push(format!("- {}: {}", tier.as_str(), sorted_models.join(", ")));
         }
         sections.push(format!("可用四档模型别名:\n{}", tier_lines.join("\n")));
     }

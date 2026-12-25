@@ -240,7 +240,7 @@ impl RuntimeService {
                 .or_else(|| levels.iter().copied().find(supports))
                 .ok_or_else(|| format!("{model} 没有可用的普通档位"))?;
             if !supports(&effort) {
-                return Err(format!("{model} 不支持普通模式档位 {}", thinking_to_str(effort)));
+                return Err(format!("{model} 不支持普通模式档位 {}", effort.as_str()));
             }
             Ok(TierBindingTarget {
                 provider_id: item.provider_id.clone(),

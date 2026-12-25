@@ -17,6 +17,28 @@ pub enum Tier {
     XHigh,
 }
 
+impl Tier {
+    pub const ALL: [Self; 4] = [Self::Low, Self::Med, Self::High, Self::XHigh];
+
+    /// The name in settings, stored rows and messages; serde writes the same one.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Med => "med",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+        }
+    }
+}
+
+impl std::str::FromStr for Tier {
+    type Err = ();
+
+    fn from_str(name: &str) -> Result<Self, ()> {
+        Self::ALL.into_iter().find(|tier| tier.as_str() == name).ok_or(())
+    }
+}
+
 /// Machine defaults for new Ultra participants. A running or resumed card never consults these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +74,32 @@ pub enum ThinkingLevel {
     Max,
     /// Native GPT-6.3 persistent reasoning, not an automatic effort tier.
     Persistent,
+}
+
+impl ThinkingLevel {
+    pub const ALL: [Self; 7] =
+        [Self::Off, Self::Low, Self::Medium, Self::High, Self::XHigh, Self::Max, Self::Persistent];
+
+    /// The name in settings, stored rows and messages; serde writes the same one.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+            Self::Max => "max",
+            Self::Persistent => "persistent",
+        }
+    }
+}
+
+impl std::str::FromStr for ThinkingLevel {
+    type Err = ();
+
+    fn from_str(name: &str) -> Result<Self, ()> {
+        Self::ALL.into_iter().find(|level| level.as_str() == name).ok_or(())
+    }
 }
 
 /// Lifetime of a model or thinking override.
@@ -107,4 +155,23 @@ pub struct ModelPoolItem {
     pub supports_vision: bool,
     pub context_window: u64,
     pub max_output_tokens: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_of_tiers_and_thinking_levels_are_the_ones_serde_writes() {
+        for tier in Tier::ALL {
+            assert_eq!(serde_json::to_value(tier).unwrap(), tier.as_str());
+            assert_eq!(tier.as_str().parse(), Ok(tier));
+        }
+        for level in ThinkingLevel::ALL {
+            assert_eq!(serde_json::to_value(level).unwrap(), level.as_str());
+            assert_eq!(level.as_str().parse(), Ok(level));
+        }
+        assert_eq!("High".parse::<Tier>(), Err(()));
+        assert_eq!("".parse::<ThinkingLevel>(), Err(()));
+    }
 }

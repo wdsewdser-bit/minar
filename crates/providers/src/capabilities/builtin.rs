@@ -12,7 +12,7 @@ use super::entry::{
     AnthropicMaxEffort, AnthropicOffBehavior, AnthropicThinkingMode, DeepSeekThinkingMode, ModelCapabilityEntry,
     ModelCapabilitySource, OpenAiReasoningMode, ProviderThinkingMode,
 };
-use super::levels::{default_thinking_for, derive_display_name, levels_from_thinking_mode, thinking_level_suffix};
+use super::levels::{default_thinking_for, derive_display_name, levels_from_thinking_mode};
 use super::{CapabilityTable, OutputDefaults, DEFAULT_NATIVE_CACHE_TTL_SECS};
 use crate::prefetch_cost::TokenPrices;
 
@@ -223,7 +223,7 @@ fn deepseek_entry(model: DeepSeekModel) -> ModelCapabilityEntry {
 
 /// AGY has one name per level. The table has one entry per model.
 fn agy_entry((id, name, windows): AgyModel) -> ModelCapabilityEntry {
-    let wire = |level| format!("{id}-{}", thinking_level_suffix(level));
+    let wire = |level: ThinkingLevel| format!("{id}-{}", level.as_str());
     ModelCapabilityEntry {
         display_name: name.to_owned(),
         supported_thinking_levels: AGY_LEVELS.to_vec(),

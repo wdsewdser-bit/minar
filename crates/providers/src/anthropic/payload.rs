@@ -7,8 +7,8 @@ use super::cache::inject_anthropic_cache_breakpoints;
 use super::messages::convert_anthropic_messages;
 use super::AnthropicConfig;
 use crate::capabilities::{
-    claude_thinking_budget, thinking_level_suffix, AnthropicMaxEffort, AnthropicOffBehavior, AnthropicThinkingMode,
-    CapabilityTable, ProviderThinkingMode,
+    claude_thinking_budget, AnthropicMaxEffort, AnthropicOffBehavior, AnthropicThinkingMode, CapabilityTable,
+    ProviderThinkingMode,
 };
 use crate::{extract_tool_definitions, ImageResolver};
 
@@ -119,7 +119,7 @@ fn apply_anthropic_thinking_config(
         AnthropicThinkingMode::None => return Ok(()),
         _ if level == ThinkingLevel::Off => json!({ "type": off_type(mode) }),
         AnthropicThinkingMode::Adaptive { .. } => {
-            payload.insert("output_config".to_owned(), json!({ "effort": thinking_level_suffix(level) }));
+            payload.insert("output_config".to_owned(), json!({ "effort": level.as_str() }));
             json!({ "type": "adaptive", "display": "summarized" })
         }
         AnthropicThinkingMode::Budgeted { allow_disabled } => {

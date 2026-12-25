@@ -219,13 +219,13 @@ pub(in crate::runtime_bridge) fn write_tier_in_tx(
         (
             scope,
             owner_id,
-            tier_to_str(*tier),
+            tier.as_str(),
             primary.provider_id.as_str(),
             &primary.model_id,
-            thinking_to_str(primary.default_thinking),
+            primary.default_thinking.as_str(),
             fallback.as_ref().map(|f| f.provider_id.as_str()),
             fallback.as_ref().map(|f| f.model_id.as_str()),
-            fallback.as_ref().map(|f| thinking_to_str(f.default_thinking)),
+            fallback.as_ref().map(|f| f.default_thinking.as_str()),
             now,
         ),
     )?;
@@ -257,7 +257,7 @@ pub(in crate::runtime_bridge) fn tier_target(
     tier: Tier,
     workspace_id: &str,
 ) -> Result<Option<TierBindingTarget>> {
-    let name = tier_to_str(tier);
+    let name = tier.as_str();
     let row = store.read_with(|c| {
         for (scope, owner) in [("project", workspace_id), ("machine", "default")] {
             if let Some(row) = tier_rows(c, scope, owner)?.into_iter().find(|row| row.0 == name) {
@@ -270,45 +270,18 @@ pub(in crate::runtime_bridge) fn tier_target(
 }
 
 pub(in crate::runtime_bridge) fn parse_tier(s: &str) -> Result<Tier> {
-    match s {
-        "low" => Ok(Tier::Low),
-        "med" => Ok(Tier::Med),
-        "high" => Ok(Tier::High),
-        "xhigh" => Ok(Tier::XHigh),
-        _ => Err(Error::invalid()),
-    }
-}
-
-pub(in crate::runtime_bridge) fn tier_to_str(t: Tier) -> &'static str {
-    match t {
-        Tier::Low => "low",
-        Tier::Med => "med",
-        Tier::High => "high",
-        Tier::XHigh => "xhigh",
-    }
+    s.parse().map_err(|()| Error::invalid())
 }
 
 pub(in crate::runtime_bridge) fn parse_thinking(s: &str) -> Result<ThinkingLevel> {
-    match s {
-        "off" => Ok(ThinkingLevel::Off),
-        "low" => Ok(ThinkingLevel::Low),
-        "medium" => Ok(ThinkingLevel::Medium),
-        "high" => Ok(ThinkingLevel::High),
-        "xhigh" => Ok(ThinkingLevel::XHigh),
-        "max" => Ok(ThinkingLevel::Max),
-        "persistent" => Ok(ThinkingLevel::Persistent),
-        _ => Err(Error::invalid()),
-    }
+    s.parse().map_err(|()| Error::invalid())
 }
 
-pub(in crate::runtime_bridge) fn thinking_to_str(t: ThinkingLevel) -> &'static str {
-    match t {
-        ThinkingLevel::Off => "off",
-        ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
-        ThinkingLevel::High => "high",
-        ThinkingLevel::XHigh => "xhigh",
-        ThinkingLevel::Max => "max",
-        ThinkingLevel::Persistent => "persistent",
-    }
+// Only for subagent.rs and subagent/route.rs, which another change holds at the moment: everything else asks the types.
+pub(in crate::runtime_bridge) fn tier_to_str(tier: Tier) -> &'static str {
+    tier.as_str()
+}
+
+pub(in crate::runtime_bridge) fn thinking_to_str(level: ThinkingLevel) -> &'static str {
+    level.as_str()
 }
