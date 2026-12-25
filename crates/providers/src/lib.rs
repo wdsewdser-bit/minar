@@ -27,6 +27,7 @@ mod fake_transport;
 mod free_port;
 pub mod gemini_native;
 pub mod keeper_http;
+pub mod key_store;
 mod native;
 mod optional_part;
 pub mod prefetch_cost;
@@ -44,6 +45,7 @@ pub mod stream;
 mod temp_dir;
 pub mod tool_activity;
 mod tool_images;
+pub mod user_env;
 
 use std::future::Future;
 use std::pin::Pin;

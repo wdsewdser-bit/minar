@@ -19,6 +19,18 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::write(path, bytes)
 }
 
+/// Puts a file that only its owner can read in the place of `path`. After a crash either the old or the new one is there.
+#[cfg(not(windows))]
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let new = path.with_added_extension("new");
+    let replaced =
+        write(&new, bytes).and_then(|()| fs::File::open(&new)?.sync_all()).and_then(|()| fs::rename(&new, path));
+    if replaced.is_err() {
+        let _ = fs::remove_file(&new);
+    }
+    replaced
+}
+
 /// Creates `path` and its parents. Only their owner can open the new ones.
 pub(crate) fn create_dir_all(path: &Path) -> io::Result<()> {
     let mut folders = fs::DirBuilder::new();

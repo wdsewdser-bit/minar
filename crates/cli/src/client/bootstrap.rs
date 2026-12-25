@@ -42,8 +42,8 @@ fn try_start_lock(path: &Path) -> io::Result<Option<Lock>> {
     #[cfg(not(windows))]
     match gate.try_lock() {
         Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
-        Err(std::fs::TryLockError::Error(err)) => return Err(err),
+        Err(fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(fs::TryLockError::Error(err)) => return Err(err),
     }
     match fs::read_to_string(path) {
         Ok(raw) => {

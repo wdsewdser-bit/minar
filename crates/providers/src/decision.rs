@@ -1,4 +1,5 @@
 //! Shared optional typed decision backend. Callers own fallback policy; never log credentials or response bodies.
+use crate::{key_store, user_env};
 use harness_types::text::tail_chars;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -183,23 +184,7 @@ impl DecisionConfig {
     /// The saved keys, then those in the environment of the user, each key once.
     fn keys(&self) -> Vec<String> {
         let mut keys = self.saved_keys();
-        #[cfg(windows)]
-        {
-            let prefix = self.key_prefix();
-            let script=format!("$a=@();for($i=1;$i -le 32;$i++){{$n=if($i -eq 1){{'{prefix}'}}else{{'{prefix}_'+$i}};$v=[Environment]::GetEnvironmentVariable($n,'User');if([string]::IsNullOrWhiteSpace($v)){{continue}};$a+=,$v}};[Console]::Write((ConvertTo-Json -InputObject @($a) -Compress))");
-            if let Ok(out) = harness_process::command("powershell.exe")
-                .env_remove("PSModulePath")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                .output()
-            {
-                if out.status.success() {
-                    if let Ok(found) = serde_json::from_slice::<Vec<String>>(&out.stdout) {
-                        keys.extend(found);
-                    }
-                }
-            }
-        }
-        // Systems other than Windows keep the keys here.
+        keys.extend(user_env::saved_keys(self.key_prefix()));
         if keys.is_empty() {
             keys = self.process_keys();
         }
@@ -207,7 +192,7 @@ impl DecisionConfig {
     }
     /// The keys that are encrypted in the settings.
     fn saved_keys(&self) -> Vec<String> {
-        let readable = self.api_keys_encrypted.iter().filter_map(|encrypted| protect_key(encrypted, false).ok());
+        let readable = self.api_keys_encrypted.iter().filter_map(|encrypted| key_store::decrypt(encrypted).ok());
         readable.map(|key| key.trim().to_owned()).filter(|key| !key.is_empty()).collect()
     }
     fn key_prefix(&self) -> &str {
@@ -219,85 +204,13 @@ impl DecisionConfig {
     }
     /// The keys in the environment of this process: `NAME`, `NAME_2` to `NAME_32`.
     pub fn process_keys(&self) -> Vec<String> {
-        let prefix = self.key_prefix();
-        let names = std::iter::once(prefix.to_owned()).chain((2..=32).map(|i| format!("{prefix}_{i}")));
-        names.filter_map(|name| std::env::var(name).ok()).filter(|key| !key.trim().is_empty()).collect()
+        user_env::process_keys(self.key_prefix())
     }
 }
 fn unique(mut keys: Vec<String>) -> Vec<String> {
     let mut seen = std::collections::BTreeSet::new();
     keys.retain(|key| seen.insert(blake3::hash(key.as_bytes()).to_hex().to_string()));
     keys
-}
-static DPAPI_DECRYPT_CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<String, String>>> =
-    std::sync::OnceLock::new();
-
-fn dpapi_cache() -> &'static Mutex<std::collections::HashMap<String, String>> {
-    DPAPI_DECRYPT_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
-}
-
-fn cache_decrypted_dpapi(cipher: &str, plaintext: &str) {
-    let key = blake3::hash(cipher.as_bytes()).to_hex().to_string();
-    if let Ok(mut guard) = dpapi_cache().lock() {
-        if guard.len() >= 256 && !guard.contains_key(&key) {
-            guard.clear();
-        }
-        guard.insert(key, plaintext.to_owned());
-    }
-}
-
-/// Only ciphertext crosses the persistence boundary; plaintext travels on stdin, never command arguments.
-pub fn protect_key(value: &str, encrypt: bool) -> Result<String, String> {
-    if !encrypt {
-        let key = blake3::hash(value.as_bytes()).to_hex().to_string();
-        if let Ok(guard) = dpapi_cache().lock() {
-            if let Some(cached) = guard.get(&key) {
-                return Ok(cached.clone());
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::{io::Write, process::Stdio};
-        let script = if encrypt {
-            "$v=[Console]::In.ReadToEnd();$s=ConvertTo-SecureString -String $v -AsPlainText -Force;[Console]::Write((ConvertFrom-SecureString $s))"
-        } else {
-            "$s=ConvertTo-SecureString ([Console]::In.ReadToEnd());$p=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($s);try{[Console]::Write([Runtime.InteropServices.Marshal]::PtrToStringBSTR($p))}finally{[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($p)}"
-        };
-        // A pwsh -> Cargo/app -> Windows PowerShell launch otherwise inherits
-        // PowerShell 7 modules incompatible with Windows PowerShell 5.1. Let
-        // this child reconstruct its own module path; keep DPAPI mandatory.
-        let mut child = harness_process::command("powershell.exe")
-            .env_remove("PSModulePath")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| "密钥加密存储不可用")?;
-        child
-            .stdin
-            .take()
-            .ok_or("密钥加密存储不可用")?
-            .write_all(value.as_bytes())
-            .map_err(|_| "密钥加密存储不可用")?;
-        let out = child.wait_with_output().map_err(|_| "密钥加密存储不可用")?;
-        if !out.status.success() {
-            return Err("密钥加密存储不可用".into());
-        }
-        let result = String::from_utf8(out.stdout).map_err(|_| "密钥加密存储不可用".to_owned())?;
-        if encrypt {
-            cache_decrypted_dpapi(&result, value);
-        } else {
-            cache_decrypted_dpapi(value, &result);
-        }
-        Ok(result)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (value, encrypt);
-        Err("此平台请使用环境变量引用密钥".into())
-    }
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum DecisionResult<T> {
@@ -562,8 +475,8 @@ impl DecisionBackend {
         let states = self.states.lock().expect("key states");
         let key_status:Vec<_>=keys.iter().enumerate().map(|(i,key)|{let fingerprint=blake3::hash(key.as_bytes()).to_hex().to_string();let state=states.get(&fingerprint).cloned().unwrap_or_default();
             json!({"index":i+1,"suffix":key.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>(),"status":if state.exhausted_until_ms>now{"今日已用完"}else if state.cooldown_until_ms>now{"冷却中"}else{"可用"},"exhausted_until_ms":state.exhausted_until_ms,"cooldown_until_ms":state.cooldown_until_ms})}).collect();
-        let saved_keys:Vec<_>=config.api_keys_encrypted.iter().map(|cipher|json!({"key_id":format!("saved:{}",blake3::hash(cipher.as_bytes()).to_hex()),"source":"saved","suffix":protect_key(cipher,false).ok().map(|s|s.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>())})).collect();
-        let environment_keys: Vec<_> = crate::catalog::user_key_names(&config.api_key_env)
+        let saved_keys:Vec<_>=config.api_keys_encrypted.iter().map(|cipher|json!({"key_id":format!("saved:{}",blake3::hash(cipher.as_bytes()).to_hex()),"source":"saved","suffix":key_store::decrypt(cipher).ok().map(|s|s.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>())})).collect();
+        let environment_keys: Vec<_> = user_env::key_names(&config.api_key_env)
             .into_iter()
             .map(|name| json!({"key_id":format!("env:{name}"),"source":"environment","name":name}))
             .collect();

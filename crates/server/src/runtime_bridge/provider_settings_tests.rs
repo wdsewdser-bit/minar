@@ -4,11 +4,10 @@ use super::test_support::{command, Fixture};
 use super::*;
 
 // Uses only fixture keys in an isolated config-path namespace, never real credentials.
-#[cfg(windows)]
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_direct_key_is_write_only_persistent_replaceable_and_deleted() {
     use axum::{routing::get, Json, Router};
-    use harness_providers::chatgpt::keyring::ProviderKeySlot;
+    use harness_providers::key_store::ProviderKeySlot;
     let f = Fixture::new();
     let path = f._dir.path().join("provider-fixture.json");
     let registry = &f.service.registry;

@@ -54,90 +54,6 @@ impl Default for ProviderConfig {
     }
 }
 
-/// The user environment of Windows first, so that a key imported again is seen. The process environment is the fallback.
-/// Prefer refreshed Windows user credentials; inherited process values are fallback only.
-pub fn user_key(name: &str) -> Option<String> {
-    if name.is_empty() {
-        return None;
-    }
-    #[cfg(windows)]
-    {
-        if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return None;
-        }
-        if let Ok(out) = harness_process::command("powershell.exe")
-            .env_remove("PSModulePath")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!("[Console]::Write([Environment]::GetEnvironmentVariable('{name}','User'))"),
-            ])
-            .output()
-        {
-            if out.status.success() {
-                if let Ok(v) = String::from_utf8(out.stdout) {
-                    if !v.trim().is_empty() {
-                        return Some(v);
-                    }
-                }
-            }
-        }
-    }
-    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
-}
-
-/// List credential references without exposing values or spawning per-key processes.
-pub fn user_key_names(prefix: &str) -> Vec<String> {
-    if prefix.is_empty() || !prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Vec::new();
-    }
-    let mut names = Vec::new();
-    #[cfg(windows)]
-    {
-        let script=format!("$a=@();for($i=1;$i -le 32;$i++){{$n=if($i -eq 1){{'{prefix}'}}else{{'{prefix}_'+$i}};if(-not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($n,'User'))){{$a+=,$n}}}};[Console]::Write((ConvertTo-Json -InputObject @($a) -Compress))");
-        if let Ok(out) = harness_process::command("powershell.exe")
-            .env_remove("PSModulePath")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .output()
-        {
-            if out.status.success() {
-                names = serde_json::from_slice(&out.stdout).unwrap_or_default();
-            }
-        }
-    }
-    for i in 1..=32 {
-        let n = if i == 1 { prefix.into() } else { format!("{prefix}_{i}") };
-        if std::env::var(&n).ok().is_some_and(|v| !v.trim().is_empty()) && !names.contains(&n) {
-            names.push(n);
-        }
-    }
-    names
-}
-/// Delete only the configured local credential reference; never print its value.
-pub fn delete_user_key(name: &str) -> Result<(), String> {
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Err("invalid key reference".into());
-    }
-    #[cfg(windows)]
-    {
-        let status = harness_process::command("powershell.exe")
-            .env_remove("PSModulePath")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!("[Environment]::SetEnvironmentVariable('{name}',$null,'User')"),
-            ])
-            .status()
-            .map_err(|_| "credential deletion failed")?;
-        if !status.success() {
-            return Err("credential deletion failed".into());
-        }
-    }
-    std::env::remove_var(name);
-    Ok(())
-}
 impl ProviderConfig {
     pub fn extra_body_set(&self) -> crate::extra_body::ExtraBody {
         crate::extra_body::ExtraBody::new(self.extra_body.clone(), self.model_extra_body.clone())
@@ -251,7 +167,6 @@ struct CliProbeOutput {
     stdout: Vec<u8>,
 }
 
-#[cfg(windows)]
 async fn probe_cli(command: std::process::Command, timeout: Duration) -> Result<CliProbeOutput, String> {
     // The blocking supervisor owns the deadline, process tree and wait; timing out
     // the JoinHandle would leave the subprocess running.
@@ -272,34 +187,6 @@ async fn probe_cli(command: std::process::Command, timeout: Duration) -> Result<
     }
     let status = outcome.exit_status.ok_or(CLI_PROBE_TIMEOUT)?;
     Ok(CliProbeOutput { status, stdout: outcome.stdout.raw })
-}
-
-#[cfg(not(windows))]
-async fn probe_cli(command: std::process::Command, timeout: Duration) -> Result<CliProbeOutput, String> {
-    use std::process::Stdio;
-    use tokio::io::AsyncReadExt;
-
-    let mut child = tokio::process::Command::from(command)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| "CLI 启动失败 / CLI failed to start")?;
-    let mut pipe = child.stdout.take().expect("piped stdout");
-    let mut stdout = Vec::new();
-    // Include output collection in the deadline: descendants may inherit stdout.
-    let output =
-        tokio::time::timeout(timeout, async { tokio::try_join!(child.wait(), pipe.read_to_end(&mut stdout)) }).await;
-    if let Ok(Ok((status, _))) = output {
-        return Ok(CliProbeOutput { status, stdout });
-    }
-    let _ = child.start_kill();
-    child.wait().await.map_err(|_| "CLI 进程回收失败 / Failed to reap CLI process")?;
-    match output {
-        Err(_) => Err(CLI_PROBE_TIMEOUT.into()),
-        _ => Err("读取 CLI 输出失败 / Failed to read CLI output".into()),
-    }
 }
 
 async fn cli(program: &str, args: &[&str], channel: crate::ClaudeChannel, timeout: Duration) -> Result<String, String> {
@@ -905,7 +792,7 @@ pub fn agy_model(model: &str, thinking: harness_types::ThinkingLevel) -> String 
 #[cfg(test)]
 mod tests {
     async fn inspect(p: &ProviderConfig) -> Value {
-        let key = user_key(&p.api_key_env);
+        let key = crate::user_env::key(&p.api_key_env);
         inspect_with_key(p, &harness_types::SystemClock, false, crate::ClaudeChannel::default(), key).await
     }
 
@@ -968,7 +855,7 @@ mod tests {
     }
 
     // Re-enter this test binary as a fake CLI, without replacing PATH or touching
-    // the developer's Claude installation. On Windows it spawns a descendant too.
+    // the developer's Claude installation. It starts a descendant.
     fn fake_cli_command() -> std::process::Command {
         let mut command = harness_process::command(std::env::current_exe().unwrap());
         command.args(["--exact", "catalog::tests::fake_cli_process", "--nocapture"]);
@@ -984,46 +871,30 @@ mod tests {
             std::thread::sleep(Duration::from_secs(60));
             return;
         }
-        let pids = std::process::id().to_string();
-        #[cfg(windows)]
-        let _descendant = {
-            let child = fake_cli_command().env("HARNESS_CATALOG_FAKE_CLI", "descendant").spawn().unwrap();
-            child
-        };
-        #[cfg(windows)]
-        let pids = format!("{pids} {}", _descendant.id());
-        std::fs::write(mode, pids).unwrap();
-        std::thread::sleep(Duration::from_secs(60));
+        let mut descendant = fake_cli_command().env("HARNESS_CATALOG_FAKE_CLI", "descendant").spawn().unwrap();
+        std::fs::write(mode, format!("{} {}", std::process::id(), descendant.id())).unwrap();
+        descendant.wait().unwrap();
     }
 
     #[tokio::test]
-    async fn cli_probe_timeout_reaps_fake_cli_and_windows_descendant() {
-        let path = std::env::temp_dir().join(format!(
-            "minar-cli-probe-{}-{}.pids",
-            std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
-        ));
-        let mut command = fake_cli_command();
-        command.env("HARNESS_CATALOG_FAKE_CLI", &path);
-        let outcome = probe_cli(command, Duration::from_secs(3)).await;
-        let pids = std::fs::read_to_string(&path);
-        let _ = std::fs::remove_file(&path);
-        assert_eq!(outcome.err().as_deref(), Some(CLI_PROBE_TIMEOUT));
-        let pids: Vec<u32> =
-            pids.expect("fake CLI must have started").split_whitespace().map(|pid| pid.parse().unwrap()).collect();
-        assert_eq!(pids.len(), if cfg!(windows) { 2 } else { 1 });
-        for pid in pids {
-            #[cfg(windows)]
-            let alive = harness_tools::is_process_alive(pid);
-            #[cfg(not(windows))]
-            let alive = harness_process::command("kill")
-                .args(["-0", &pid.to_string()])
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap()
-                .success();
-            assert!(!alive, "probe returned before PID {pid} exited");
+    async fn a_cli_check_that_takes_too_long_ends_with_every_process_it_started() {
+        let root = crate::temp_dir::TempDir::new();
+        // On a busy machine the program may not be ready within the first limit.
+        for limit in [3, 10, 40] {
+            let path = root.join(format!("{limit}.pids"));
+            let mut command = fake_cli_command();
+            command.env("HARNESS_CATALOG_FAKE_CLI", &path);
+            let outcome = probe_cli(command, Duration::from_secs(limit)).await;
+            assert_eq!(outcome.err().as_deref(), Some(CLI_PROBE_TIMEOUT));
+            let Ok(pids) = std::fs::read_to_string(&path) else { continue };
+            let pids: Vec<u32> = pids.split_whitespace().map(|pid| pid.parse().unwrap()).collect();
+            assert_eq!(pids.len(), 2);
+            for pid in pids {
+                assert!(!harness_tools::is_process_alive(pid), "the check returned before PID {pid} had ended");
+            }
+            return;
         }
+        panic!("the fake CLI never started");
     }
 
     #[tokio::test]
@@ -1188,40 +1059,6 @@ mod tests {
         let (ids, marked) = merge_claude_models(vec!["claude-fable-5-2".into(), "claude-fable-5-2".into()]);
         assert_eq!(ids, vec!["claude-fable-5-2"]);
         assert!(marked.is_empty());
-    }
-    #[cfg(windows)]
-    #[test]
-    fn e_reimported_user_key_wins_over_inherited_process_key() {
-        let name = format!("HARNESS_E_KEY_RELOAD_TEST_{}", std::process::id());
-        struct Reset(String);
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                let _ = harness_process::command("powershell.exe")
-                    .args([
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        &format!("[Environment]::SetEnvironmentVariable('{}',$null,'User')", self.0),
-                    ])
-                    .output();
-                std::env::remove_var(&self.0);
-            }
-        }
-        let _reset = Reset(name.clone());
-        std::env::set_var(&name, "inherited-old-test-key");
-        for value in ["imported-first-test-key", "imported-second-test-key"] {
-            let output = harness_process::command("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    &format!("[Environment]::SetEnvironmentVariable('{name}','{value}','User')"),
-                ])
-                .output()
-                .unwrap();
-            assert!(output.status.success());
-            assert_eq!(user_key(&name).as_deref(), Some(value));
-        }
     }
     #[test]
     fn models_are_listed_beside_the_endpoint_of_a_provider() {

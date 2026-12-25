@@ -285,7 +285,7 @@ impl AppConfig {
             let key = if p.api_key_env.trim().is_empty() {
                 None
             } else {
-                harness_providers::catalog::user_key(&p.api_key_env).filter(|v| !v.trim().is_empty())
+                harness_providers::user_env::key(&p.api_key_env).filter(|v| !v.trim().is_empty())
             };
             let has_key = key.is_some();
             let provider: Option<Arc<dyn RequestProvider>> = key.as_ref().and_then(|api_key| match p.kind.as_str() {

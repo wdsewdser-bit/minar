@@ -671,6 +671,7 @@ dependencies = [
 name = "harness-process"
 version = "1.0.0"
 dependencies = [
+ "rustix 1.1.6",
  "serde",
  "tempfile",
  "windows-sys 0.61.2",
@@ -692,6 +693,7 @@ dependencies = [
  "harness-types",
  "keyring",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -699,6 +701,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

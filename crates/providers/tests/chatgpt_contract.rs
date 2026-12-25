@@ -472,7 +472,6 @@ fn enabling_adapter_requires_compile_time_opt_in() {
         ),
         Err(AuthError::Disabled)
     ));
-    assert!(matches!(OsTokenKeyring::new("test"), Err(AuthError::Disabled)));
 }
 #[cfg(feature = "chatgpt-experimental")]
 #[tokio::test]

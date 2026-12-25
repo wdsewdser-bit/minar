@@ -16,7 +16,7 @@ workspace = true
 [features]
 default = []
 test-support = []
-chatgpt-experimental = ["dep:keyring"]
+chatgpt-experimental = []
 
 [dependencies]
 harness-process.workspace = true
@@ -39,7 +39,11 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "proce
 tokio-util.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-keyring = { workspace = true, features = ["windows-native"], optional = true }
+keyring = { workspace = true, features = ["windows-native"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(not(windows))'.dependencies]
+ring.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
