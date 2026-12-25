@@ -2,6 +2,7 @@ import { Show } from "solid-js";
 import { Choices } from "../../components/Choices.tsx";
 import { Dialog } from "../../components/Dialog.tsx";
 import { Select } from "../../components/Select.tsx";
+import { count, t } from "../../i18n/translate.ts";
 import { zhOnly } from "../../lib/text.ts";
 import { workspaceOptionLabel } from "../../state/selectors.ts";
 import type { WorkspaceInfo } from "../../types.ts";
@@ -15,7 +16,7 @@ export function CreateSessionDialog(props: {
   return (
     <Show when={form.dialogOpen()}>
       <Dialog
-        title="新建会话"
+        title={t("New session")}
         as="form"
         busy={form.creating()}
         onClose={form.closeDialog}
@@ -23,27 +24,27 @@ export function CreateSessionDialog(props: {
         footer={
           <>
             <button type="button" class="btn-secondary" disabled={form.creating()} onClick={form.closeDialog}>
-              取消
+              {t("Cancel")}
             </button>
             <button type="submit" class="btn-primary" disabled={form.creating()}>
-              {form.creating() ? "创建中…" : "确认创建"}
+              {form.creating() ? t("Creating…") : t("Create")}
             </button>
           </>
         }
       >
         <label class="field">
-          <span>会话标题（可选）</span>
+          <span>{t("Title (optional)")}</span>
           <input
             type="text"
-            placeholder="留空将使用默认标题"
+            placeholder={t("Leave it empty for a default title")}
             value={form.title()}
             onInput={(e) => form.setTitle(e.currentTarget.value)}
           />
         </label>
         <div class="field">
-          <span>工作目录</span>
+          <span>{t("Working directory")}</span>
           <Choices
-            label="工作目录选择方式"
+            label={t("How to choose the working directory")}
             class="segmented"
             options={["existing", "custom"]}
             value={form.workspaceMode()}
@@ -52,7 +53,7 @@ export function CreateSessionDialog(props: {
               form.clearError();
             }}
           >
-            {(mode) => (mode === "existing" ? "已有工作区" : "手动输入路径")}
+            {(mode) => (mode === "existing" ? t("Known workspaces") : t("Enter a path"))}
           </Choices>
           <Show
             when={form.workspaceMode() === "existing"}
@@ -60,17 +61,17 @@ export function CreateSessionDialog(props: {
               <>
                 <input
                   type="text"
-                  aria-label="手动输入工作目录路径"
-                  placeholder="例如 D:\Projects\my-repo"
+                  aria-label={t("Path of the working directory")}
+                  placeholder={t("For example D:\\Projects\\my-repo")}
                   value={form.workspacePath()}
                   onInput={(e) => form.setWorkspacePath(e.currentTarget.value)}
                 />
-                <span class="row-d">提交后由服务端校验该目录是否存在</span>
+                <span class="row-d">{t("The server checks whether it exists")}</span>
               </>
             }
           >
             <Select
-              ariaLabel="选择已有工作区"
+              ariaLabel={t("Choose a known workspace")}
               class="full"
               width={400}
               value={form.workspaceId()}
@@ -78,15 +79,15 @@ export function CreateSessionDialog(props: {
               options={props.workspaces.map((ws) => ({
                 value: ws.workspace_id,
                 label: workspaceOptionLabel(ws),
-                hint: (ws.session_count ?? 0) > 0 ? `${ws.session_count} 个会话` : undefined,
+                hint: ws.session_count ? count(ws.session_count, "{n} session", "{n} sessions") : undefined,
                 disabled: ws.exists === false,
               }))}
             />
           </Show>
         </div>
         <label class="inline-field">
-          <input type="checkbox" checked={form.ultra()} onChange={(e) => form.setUltra(e.currentTarget.checked)} />以
-          Ultra 模式创建（使用主会话默认档位）
+          <input type="checkbox" checked={form.ultra()} onChange={(e) => form.setUltra(e.currentTarget.checked)} />
+          {t("Create it in Ultra mode (at the default tier of main sessions)")}
         </label>
         <Show when={form.error()}>
           <p class="inline-alert" role="alert">

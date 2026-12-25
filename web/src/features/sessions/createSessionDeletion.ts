@@ -1,4 +1,5 @@
 import { createSignal } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
 import type { SafeRpc } from "../../rpc/safeRpc.ts";
 import type { StateAction } from "../../state/actions.ts";
@@ -25,11 +26,11 @@ export function createSessionDeletion(deps: {
 
   const open = ({ session_id, title, lastSeq, activeRunId }: SessionView) => {
     if (activeRunId) {
-      setActionFeedback("该会话正在运行回合，请先停止后再删除");
+      setActionFeedback(t("A turn is running in this session. Stop it before you delete the session"));
       return;
     }
     if (!deps.canManage()) {
-      setActionFeedback("当前设备缺少管理（manage）权限，无法删除会话");
+      setActionFeedback(t("This device does not have the right to manage, so it cannot delete sessions"));
       return;
     }
     setTarget({ session_id, title, lastSeq });
@@ -51,7 +52,7 @@ export function createSessionDeletion(deps: {
         if (!deps.state().activeSessionId && client.isConnected) {
           void safeRpc(() => client.setTimelineSession(null));
         }
-        setActionFeedback("会话已永久删除");
+        setActionFeedback(t("The session was deleted"));
       }
       close();
     } finally {

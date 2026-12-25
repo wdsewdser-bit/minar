@@ -1,5 +1,6 @@
 import { createMemo, Show } from "solid-js";
 import { Fold } from "../../components/Fold.tsx";
+import { count, t } from "../../i18n/translate.ts";
 import { Thinking } from "../timeline/Thinking.tsx";
 import { ToolActivity } from "../timeline/ToolActivity.tsx";
 import { toolActivity } from "../timeline/toolCalls.ts";
@@ -24,12 +25,14 @@ export function ChildProcess(props: { round: ChildSessionViewData; running: bool
       summary={
         <>
           <span class={`act-dot is-${state()}`} aria-hidden="true" />
-          <span class="k">过程</span>
+          <span class="k">{t("Steps")}</span>
           <span class="s">
-            {counts().count} 次工具{counts().running ? " · 进行中 " + counts().running : ""}
+            {count(counts().count, "{n} tool call{running}", "{n} tool calls{running}", {
+              running: counts().running ? t(" · running: {n}", { n: counts().running }) : "",
+            })}
           </span>
           <Show when={counts().failed}>
-            <span class="t group-fail-badge">{counts().failed} 失败</span>
+            <span class="t group-fail-badge">{t("failed: {n}", { n: counts().failed })}</span>
           </Show>
           <span class="chev" aria-hidden="true" />
         </>

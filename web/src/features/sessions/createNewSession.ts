@@ -1,4 +1,5 @@
 import { createSignal } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { explainError } from "../../lib/errors.ts";
 import { randomUuid } from "../../lib/uuid.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
@@ -45,12 +46,12 @@ export function createNewSession(deps: {
         ? "default"
         : (known[0]?.workspace_id ?? "default");
   };
-  const defaultTitle = () => `会话 ${Object.keys(state().sessions).length + 1}`;
+  const defaultTitle = () => t("Session {n}", { n: Object.keys(state().sessions).length + 1 });
 
   /** Makes the session that the first message of the home page goes to. */
   const createDefaultSession = async (deviceId: string) => {
     setCreating(true);
-    setActionFeedback("正在新建会话…");
+    setActionFeedback(t("Creating a session…"));
     try {
       return await deps.firstSession.create(client, deviceId, {
         workspace_id: homeWorkspace(),
@@ -62,8 +63,10 @@ export function createNewSession(deps: {
     } catch (err) {
       setActionFeedback(
         err instanceof RpcUnconfirmedError
-          ? "新建会话未确认，消息未发出；连接恢复后点发送可确认原请求。"
-          : "新建失败：" + explainError(err),
+          ? t(
+              "It is not known whether the session was created, so the message was not sent. When the connection is back, press Send: it asks about the same request again.",
+            )
+          : t("Could not create a session: {error}", { error: explainError(err) }),
       );
     } finally {
       setCreating(false);
@@ -120,7 +123,7 @@ export function createNewSession(deps: {
       const created = await client.mutate("session.create", attempt.params, { commandId: attempt.commandId });
       const sid = created?.session_id;
       if (typeof sid !== "string" || !sid.trim()) {
-        setError("服务端未确认创建会话，请刷新会话列表后重试");
+        setError(t("The server did not confirm the new session. Refresh the list of sessions and try again"));
         return;
       }
       unconfirmed = undefined;
@@ -131,7 +134,7 @@ export function createNewSession(deps: {
       deps.leaveSettings();
       deps.setSheet(null);
       await deps.refreshSessionDirectory();
-      setActionFeedback("已创建并进入新会话");
+      setActionFeedback(t("The new session is open"));
     } catch (err) {
       if (err instanceof RpcError) unconfirmed = undefined;
       setError(explainError(rpcErrorText(err)));

@@ -1,4 +1,5 @@
 import { createSignal } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import type { SessionView } from "../../types.ts";
 import type { UpdateSession } from "./sessionUpdate.ts";
 
@@ -29,7 +30,7 @@ export function createSessionRename(deps: {
       const res = await deps.updateSession(session, { title });
       if (!res.ok) return;
       close();
-      deps.setActionFeedback("会话已重命名");
+      deps.setActionFeedback(t("The session has a new name"));
       void deps.refreshSessionDirectory();
     } finally {
       setSaving(false);

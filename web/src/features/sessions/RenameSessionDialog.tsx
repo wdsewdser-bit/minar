@@ -1,5 +1,6 @@
 import { Show } from "solid-js";
 import { Dialog } from "../../components/Dialog.tsx";
+import { t } from "../../i18n/translate.ts";
 import type { createSessionRename } from "./createSessionRename.ts";
 
 export function RenameSessionDialog(props: { rename: ReturnType<typeof createSessionRename> }) {
@@ -7,7 +8,7 @@ export function RenameSessionDialog(props: { rename: ReturnType<typeof createSes
   return (
     <Show when={target()}>
       <Dialog
-        title="重命名会话"
+        title={t("Rename the session")}
         as="form"
         busy={saving()}
         onClose={close}
@@ -15,16 +16,16 @@ export function RenameSessionDialog(props: { rename: ReturnType<typeof createSes
         footer={
           <>
             <button type="button" class="btn-secondary" disabled={saving()} onClick={close}>
-              取消
+              {t("Cancel")}
             </button>
             <button type="submit" class="btn-primary" disabled={saving() || !text().trim()}>
-              {saving() ? "保存中…" : "保存"}
+              {saving() ? t("Saving…") : t("Save")}
             </button>
           </>
         }
       >
         <label class="field">
-          <span>会话标题</span>
+          <span>{t("Title of the session")}</span>
           <input type="text" value={text()} onInput={(e) => setText(e.currentTarget.value)} />
         </label>
       </Dialog>

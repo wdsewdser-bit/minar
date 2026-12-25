@@ -1,4 +1,5 @@
 import { createSignal, Show } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { formatSubagentDuration } from "../../lib/format/time.ts";
 import type { LatestReport, SubagentItem } from "../../types.ts";
 import type { LedgerCard } from "../ledger/ledgerView.ts";
@@ -14,7 +15,7 @@ function ReportButton(props: { text: string }) {
       type="button"
       class="child-session-now is-report"
       classList={{ open: open() }}
-      aria-label="最新汇报"
+      aria-label={t("Latest report")}
       aria-expanded={open()}
       title={props.text}
       onClick={() => setOpen((v) => !v)}
@@ -29,7 +30,10 @@ function ReportButton(props: { text: string }) {
 function OpenTaskButton(props: { task: LedgerCard; onOpen: () => void }) {
   const text = () => {
     const next = props.task.latest.entry?.next_step;
-    return `进行中 · ${props.task.title}${next ? ` — 下一步：${next}` : ""}`;
+    return t("In progress · {title}{next}", {
+      title: props.task.title,
+      next: next ? t(" — next: {step}", { step: next }) : "",
+    });
   };
   return (
     <button type="button" class="child-session-now" title={text()} onClick={() => props.onOpen()}>
@@ -70,12 +74,12 @@ export function SubagentHead(props: {
           )}
         </Show>
         <Show when={props.item?.readonly}>
-          <span class="subagent-tag">只读</span>
+          <span class="subagent-tag">{t("Read only")}</span>
         </Show>
         <Show when={props.item && triggerTag(props.item)}>{(tag) => <span class="subagent-tag">{tag()}</span>}</Show>
         <Show when={props.loadingMore}>
-          <span class="cs-loading muted" title="正在补载更早内容…">
-            补载中
+          <span class="cs-loading muted" title={t("Loading the earlier part…")}>
+            {t("Loading")}
           </span>
         </Show>
       </div>
@@ -89,7 +93,7 @@ export function SubagentHead(props: {
       <Show when={failure()}>
         {(reason) => (
           <p class="subagent-fail" role="note">
-            失败原因：{reason()}
+            {t("Failed: {reason}", { reason: reason() })}
           </p>
         )}
       </Show>

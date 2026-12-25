@@ -55,7 +55,6 @@ export const inspector = {
   "Log · {id}": "日志 · {id}",
   "(no output)": "(无输出)",
   "Ledger and pins (kept in every window)": "记忆账本 & Pin（跨换窗）",
-  Hide: "收起",
   "+ Add a rule": "+ 新增约束",
   "Kind of entry": "记录类型",
   "Rule (constraint)": "约束 (constraint)",

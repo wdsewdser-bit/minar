@@ -1,4 +1,5 @@
 import { createEffect, createSignal } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { omitKey } from "../../lib/record.ts";
 import type { AppState, SessionView, Tier, TierBindingTarget } from "../../types.ts";
 import { isChoiceOverrideActive, type SessionChoiceOverride } from "./choiceOverride.ts";
@@ -72,7 +73,7 @@ export function createSessionChoice(deps: {
         );
       }
       deps.readUsageSoon();
-      deps.setActionFeedback("会话设置已更新");
+      deps.setActionFeedback(t("The session was updated"));
     } finally {
       setUpdatingSession(false);
     }

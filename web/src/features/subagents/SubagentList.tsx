@@ -2,6 +2,7 @@ import { createMemo, For, onMount, Show } from "solid-js";
 import { AgentAvatar } from "../../components/AgentAvatar.tsx";
 import { Icon } from "../../components/Icon.tsx";
 import { LoadError } from "../../components/LoadError.tsx";
+import { t } from "../../i18n/translate.ts";
 import { formatSubagentDuration } from "../../lib/format/time.ts";
 import type { DurableEvent, SubagentItem, TeamBoard } from "../../types.ts";
 import { ChatImageThumbs } from "../attachments/ChatImageThumbs.tsx";
@@ -36,13 +37,16 @@ export function SubagentListStatus(props: {
       {/* Refreshing a populated list stays silent so rows don't shift. */}
       <Show when={props.loading && !props.hasItems}>
         <p class="muted" role="status">
-          正在加载子代理列表…
+          {t("Loading the subagents…")}
         </p>
       </Show>
       <Show when={props.error}>
         {(error) => (
           <LoadError
-            message={`列表加载失败：${error()}${props.hasItems ? "。下面只显示本地已知的子代理。" : ""}`}
+            message={t("The list could not be loaded: {error}{rest}", {
+              error: error(),
+              rest: props.hasItems ? t(". Below are only the subagents that this page knows.") : "",
+            })}
             busy={props.loading || !props.onRetry}
             onRetry={() => props.onRetry?.()}
           />
@@ -120,8 +124,8 @@ export function SubagentList(props: {
       {(item) => {
         const openable = () => !!item().child_session && !!item().child_id;
         const duration = () => formatSubagentDuration(item(), props.now);
-        const task = () => item().task_summary || item().trigger_reason || item().brief || "子代理任务";
-        const name = () => item().name || "子代理";
+        const task = () => item().task_summary || item().trigger_reason || item().brief || t("Task of the subagent");
+        const name = () => item().name || t("Subagent");
         const report = () => item().latest_report?.text;
         const resident = () => residentPhases().get(item().child_id);
         return (
@@ -145,13 +149,15 @@ export function SubagentList(props: {
               </span>
               <span class="subagent-row-meta">
                 <Show when={item().readonly}>
-                  <span class="subagent-tag">只读</span>
+                  <span class="subagent-tag">{t("Read only")}</span>
                 </Show>
                 <Show when={resumed().get(item().child_id)}>
-                  <span class="subagent-tag">续跑</span>
+                  <span class="subagent-tag">{t("Continued")}</span>
                 </Show>
                 <Show when={resident()}>
-                  {(phase) => <span class="subagent-tag">驻留：{residentPhaseLabel[phase()]}</span>}
+                  {(phase) => (
+                    <span class="subagent-tag">{t("Process: {state}", { state: residentPhaseLabel[phase()] })}</span>
+                  )}
                 </Show>
                 <Show when={triggerTag(item())}>{(tag) => <span class="subagent-tag">{tag()}</span>}</Show>
                 <Show when={modelText(item())}>
@@ -159,9 +165,12 @@ export function SubagentList(props: {
                     {modelText(item())}
                   </span>
                 </Show>
-                <Show when={openable()} fallback={<span class="muted">旧记录无独立子会话</span>}>
+                <Show
+                  when={openable()}
+                  fallback={<span class="muted">{t("Old entry without a session of its own")}</span>}
+                >
                   <span class="agent-open" aria-hidden="true">
-                    查看
+                    {t("View")}
                     <Icon name="chevron" size={13} />
                   </span>
                 </Show>
@@ -172,7 +181,7 @@ export function SubagentList(props: {
               <Show when={item().state !== "running" && subagentFailureText(item())}>
                 {(reason) => (
                   <span class="subagent-row-err subagent-fail" title={reason()}>
-                    失败原因：{reason()}
+                    {t("Failed: {reason}", { reason: reason() })}
                   </span>
                 )}
               </Show>
@@ -182,7 +191,11 @@ export function SubagentList(props: {
             </Show>
             <Show when={(item().latest_report?.images?.length ?? 0) > 0}>
               <div class="subagent-row-images">
-                <ChatImageThumbs name={() => item().name || "子代理汇报"} images={item().latest_report?.images} grid />
+                <ChatImageThumbs
+                  name={() => item().name || t("Its report")}
+                  images={item().latest_report?.images}
+                  grid
+                />
               </div>
             </Show>
           </li>
@@ -201,16 +214,19 @@ export function SubagentList(props: {
       />
       <Show when={props.serverTotal > props.items.length}>
         <p class="muted">
-          服务端记录了 {props.serverTotal} 个子代理，这里只拿到 {props.items.length} 个，请点“刷新”。
+          {t("The server knows {total} subagents, but only {here} arrived here. Press “Refresh”.", {
+            total: props.serverTotal,
+            here: props.items.length,
+          })}
         </p>
       </Show>
       <Show when={!props.loading && !props.error && !props.serverTotal && props.items.length === 0}>
-        <p class="muted">这个会话还没有派过子代理。</p>
+        <p class="muted">{t("This session has not used any subagents yet.")}</p>
       </Show>
       <Show when={props.items.length > 0}>
         <Show when={runningKeys().length > 0}>
-          <h3 class="panel-section-title">运行中 · {runningKeys().length}</h3>
-          <ul class="subagent-list subagent-running" aria-label="运行中的子代理">
+          <h3 class="panel-section-title">{t("Running · {n}", { n: runningKeys().length })}</h3>
+          <ul class="subagent-list subagent-running" aria-label={t("Running subagents")}>
             <For each={runningKeys()}>{(id) => <Row id={id} finished={false} />}</For>
           </ul>
         </Show>
@@ -224,9 +240,9 @@ export function SubagentList(props: {
           >
             <summary>
               <span class="chev" aria-hidden="true" />
-              <span class="k">已结束 · {finishedKeys().length}</span>
+              <span class="k">{t("Ended · {n}", { n: finishedKeys().length })}</span>
             </summary>
-            <ul class="subagent-list" aria-label="已结束的子代理">
+            <ul class="subagent-list" aria-label={t("Subagents that have ended")}>
               <For each={finishedKeys()}>{(id) => <Row id={id} finished />}</For>
             </ul>
           </details>
