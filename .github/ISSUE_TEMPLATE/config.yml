@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security problem / 报告安全问题
+    url: https://github.com/wdsewdser-bit/minar/security
+    about: Only the maintainers can read it. / 只有维护者能看到。
+  - name: Documentation
+    url: https://github.com/wdsewdser-bit/minar/blob/main/docs/README.md
+    about: How to install and use Minar
+  - name: 中文文档
+    url: https://github.com/wdsewdser-bit/minar/blob/main/docs/zh-CN/README.md
+    about: 安装和使用说明

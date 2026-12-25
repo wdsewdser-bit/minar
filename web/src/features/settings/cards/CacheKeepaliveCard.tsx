@@ -64,7 +64,7 @@ export function CacheKeepaliveCard(props: { state: ReturnType<typeof createKeepa
                 <div class="row-d">
                   TTL 秒数：0 = 关闭、300 = 5 分钟、3600 = 1
                   小时，也可填自定义秒数；模型覆盖优先于供应商。例：providers: {'{"anthropic":300}'}；models:{" "}
-                  {'{"chatgpt":{"模型ID":3600}}'}。完整字段见 docs/cache-keepalive.md。
+                  {'{"chatgpt":{"模型ID":3600}}'}。完整字段见 docs/zh-CN/context.md。
                 </div>
                 <textarea
                   aria-label="供应商/模型 TTL 和次数覆盖"

@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/development/benchmarks-tools.md)
+
 # Benchmark tools
 
 This page describes the scripts in `scripts/bench`. They help to find out whether a change makes Minar better or cheaper, and not only luckier. The results
@@ -154,8 +156,8 @@ The cache is cheaper if
 h > N / (N − 1) × (W − U) / (W − R)
 ```
 
-With U = 1, R = 0.05 and W = 1.25, more than 41.67 % of the later requests must find the text in the cache for two requests, and more than 23.44 % for
-nine. With W = 2.5, two requests can never be cheaper.
+With U = 1, R = 0.05 and W = 1.25, more than 41.67% of the later requests must find the text in the cache for two requests, and more than 23.44% for nine.
+With W = 2.5, two requests can never be cheaper.
 
 **Changing the channel.** Channel A has a warm cache and costs $0.08 per request. Channel B is cheaper but cold: $0.60 for the first request and $0.05 for
 each later one. These prices are made up.
@@ -166,7 +168,7 @@ each later one. These prices are made up.
 | 19 | $1.52 | $1.50 |
 | 20 | $1.60 | $1.55 |
 
-From 19 requests on, B costs less. But if B fails and A has to repeat the task, both have to be paid. At 20 requests, B must succeed in more than 96.875 %
+From 19 requests on, B costs less. But if B fails and A has to repeat the task, both have to be paid. At 20 requests, B must succeed in more than 96.875%
 of the cases to be worth it.
 
 A subscription has no price per token. Compare the used share of its limit instead, measured with the same account.

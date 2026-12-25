@@ -1,14 +1,16 @@
+[简体中文](../zh-CN/operations/backup.md)
+
 # Backups
 
-Everything Minar stores is in its home directory: `~/.harness`, on Windows `%USERPROFILE%\.harness`. A backup is a copy of three things in it.
+Everything Minar stores is in its home directory: `~/.harness`, on Windows `%USERPROFILE%\.harness`. A backup is a copy of a few things in it.
 
 | Topic | In short |
 | --- | --- |
-| [What belongs in a backup](#what-belongs-in-a-backup) | `data`, `config.json` and `auth.key` |
+| [What belongs in a backup](#what-belongs-in-a-backup) | `data`, `config.json`, `auth.key` and the sign-ins |
 | [Make a backup](#make-a-backup) | Copy the folder while the server is stopped, or use a script while it runs |
 | [Check a backup](#check-a-backup) | `harness backup verify` checks one session of a copy |
 | [Restore](#restore) | Put the copy in place and start the same version or a newer one |
-| [Copies made by a deployment](#copies-made-by-a-deployment) | The Windows deployment copies the database before it changes its structure |
+| [Copies made before an update](#copies-made-before-an-update) | Minar copies the database before it changes its structure |
 
 ## What belongs in a backup
 
@@ -17,18 +19,19 @@ Everything Minar stores is in its home directory: `~/.harness`, on Windows `%USE
 | `data` | The database with your sessions and settings, the stored file versions for undo, and your attachments |
 | `config.json` | Settings that are read at the start |
 | `auth.key` | The administrator key of this computer |
+| `credentials` | Linux and macOS only: the API keys you entered and the ChatGPT sign-in |
+| `agy-accounts` | The sign-ins of the AGY accounts you added in Minar |
 
-The folders `releases`, `backups`, `logs`, `bin` and `web-only` are not needed.
+Everything else is not needed: `releases`, `backups`, `logs`, `bin`, `web-only`, and `browser-profile` with the logins of the built-in browser.
 
-> A backup contains your conversations and file contents in readable form. Treat it like a password: do not attach it to an issue and do not put it into a
-> repository.
+> A backup contains your conversations, file contents and sign-ins in readable form. Treat it like a password: do not attach it to an issue and do not put
+> it into a repository.
 
 Not part of a backup:
 
 - **Your projects.** Minar stores the previous versions of files it has changed, but this is no copy of a project.
-- **The ChatGPT sign-in.** It is in the credential store of Windows. Sign in again on another computer.
-- **Working API keys for another computer.** Keys that you typed into the settings are encrypted for your Windows account. Enter them again elsewhere.
-- **The sign-ins of Claude and AGY.** They belong to these programs.
+- **API keys and the ChatGPT sign-in on Windows.** Windows keeps them for your user account. On another computer, enter them again.
+- **The sign-ins of the programs Claude Code and AGY.** They belong to these programs.
 
 ## Make a backup
 
@@ -41,8 +44,8 @@ directory.
 node scripts/deploy-snapshot.mjs "$HOME/.harness" "<new folder>"
 ```
 
-The script copies the database in one consistent state and checks the copy. After that it copies the other files. Do not delete sessions while it is
-working.
+The script copies the database in one consistent state and checks the copy. After that it copies the other files in `data`, `config.json` and `auth.key`.
+Copy `credentials` and `agy-accounts` yourself if you do not want to sign in again. Do not delete sessions while the script is working.
 
 ## Check a backup
 
@@ -73,13 +76,18 @@ Wrong usage ends with exit code 2.
 2. Rename the current home directory. Keep it until everything works.
 3. Copy the backup to its place. A backup made by the script is a complete home directory.
 4. Start the version of Minar that made the backup, or a newer one. An older version cannot open the database.
-5. On another computer, sign in and enter your API keys again.
+5. On another computer, sign in again and enter the API keys that were not part of the backup.
 
-## Copies made by a deployment
+## Copies made before an update
 
-[`scripts/deploy.ps1`](deploy-windows.md) copies the database before a restart, but only if the new version changes the structure of the database. The copy
-is in the backup directory under `backup-pre-…\pre-stop\data\database.sqlite`. It contains only the database, so it does not replace a backup.
+When a new version changes the structure of the database, Minar copies the database at the first start: to `data/backups/before-update-of-schema-N.sqlite`,
+where N is the number of the old structure. Only the newest of these copies is kept. To go back to the version you had, stop the server, move
+`database.sqlite`, `database.sqlite-wal` and `database.sqlite-shm` out of the folder `data`, put the copy there as `database.sqlite`, and start the older
+version. It does not have what was written since the update.
 
-The newest copy is kept and older ones are deleted. `-Keep` or `HARNESS_DEPLOY_KEEP_BACKUPS` changes the number. Two kinds of copies are never deleted:
-those of an update that failed and was not resolved (they contain a file `RECOVERY_REQUIRED`), and the newest copy made before a change of the structure
-(`PRE_MIGRATION`). [Recovery](recovery.md#manual-recovery) describes how to use such a copy.
+The copy contains only the database, so it does not replace a backup.
+
+[`scripts/deploy.ps1`](deploy-windows.md) makes one more copy before it stops the old server, also only if the structure changes. It is in the backup
+directory under `backup-pre-…\pre-stop\data\database.sqlite`. The newest copy is kept and older ones are deleted. `-Keep` or `HARNESS_DEPLOY_KEEP_BACKUPS`
+changes the number. Two kinds of copies are never deleted: those of an update that failed and was not resolved (they contain a file `RECOVERY_REQUIRED`),
+and the newest copy made before a change of the structure (`PRE_MIGRATION`). [Recovery](recovery.md#manual-recovery) describes how to use such a copy.

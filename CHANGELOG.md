@@ -1,0 +1,23 @@
+[简体中文](CHANGELOG.zh-CN.md)
+
+# Changelog
+
+This file lists what changed in each version of Minar, the newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), the version numbers follow [Semantic Versioning](https://semver.org).
+
+## 1.0.0
+
+The first public release. [Getting started](https://github.com/wdsewdser-bit/minar/blob/main/docs/getting-started.md) describes the installation.
+
+### Added
+
+- One program for Windows, Linux and macOS with a web interface, a terminal interface and a command line. An install script downloads the archive for your system.
+- Models through Claude and ChatGPT subscriptions, the AGY command line, and API keys for Anthropic, OpenAI, DeepSeek and compatible services. Four tiers from fast to strong, each with an optional second model.
+- Long tasks: a ledger, and new context windows that start with your words, the progress and the next step.
+- Tools for files, commands, background services, a browser, images and MCP servers. The assistant can combine many steps in one call.
+- Subagents and teams that work on parts of a task at the same time.
+- Going back to an earlier message, with the conversation, the files or both, and branches of a session.
+- Automations by schedule, usage and estimated cost of every turn, and a pause before a subscription limit is reached.
+- Approvals for actions, and phones that are paired with a code in your own network.
+- A check for backups of sessions. On Windows also deployment scripts that update your own build without a restart.
+
+Good to know: the web interface is in Chinese, the terminal interface and the command line are in English. Minar is made for one person and is not a sandbox. Read [Security](https://github.com/wdsewdser-bit/minar/blob/main/SECURITY.md) before you open it to other devices.

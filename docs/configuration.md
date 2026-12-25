@@ -1,10 +1,12 @@
+[简体中文](zh-CN/configuration.md)
+
 # Configuration
 
 You change almost everything on the settings page. Three places hold settings:
 
 - **Settings page**: feature switches, tiers, providers, automations and more. Stored in the database.
 - **`config.json`** in the Minar home directory (`~/.harness`): read when the server starts.
-- **Environment variables**: read by the process that uses them. You need none of them for normal use, except for API keys on Linux and macOS.
+- **Environment variables**: read by the process that uses them. You need none of them for normal use.
 
 ## Feature switches
 
@@ -60,7 +62,10 @@ Experiments. They are off in every preset:
 
 ## `config.json`
 
-The settings page writes the providers into this file. Edit the other fields by hand and restart the server. Without the file Minar uses its defaults.
+Minar writes this file on the first start. The settings page keeps the providers in it. Edit the other fields by hand and restart the server.
+
+When a new version changes the format, it updates the file and keeps the old one beside it as `config.json.bak-schema-N`, where N is the number of the old
+format.
 
 | Field | What it does |
 |---|---|
@@ -72,7 +77,7 @@ The settings page writes the providers into this file. Edit the other fields by 
 | `agy_gateway_url` | Address of the AGY gateway. Wins over the variables below |
 | `lan` | `enabled` also listens on the local network. `addresses` names the IPv4 addresses, found automatically when empty. Off by default |
 | `web_dist` | Folder of the web build to serve |
-| `background_on_session_end` | What happens to background processes when their session is closed: `keep` (default), `stop` or `stop_after_ttl` |
+| `background_on_session_end` | What happens to processes that a command left running when their session is deleted or the server stops. `keep` (default): they end after an hour at the latest. `stop`: at once. `stop_after_ttl`: after five minutes at the latest |
 
 ### Defaults on first start
 
@@ -80,7 +85,9 @@ The settings page writes the providers into this file. Edit the other fields by 
 |---|---|---|
 | `claude-bridge` | Claude, through the SDK | sign-in of Claude Code |
 | `agy` | AGY, through its CLI | sign-in of the AGY CLI |
-| `deepseek` | DeepSeek API | `HARNESS_KEY_DEEPSEEK` |
+| `anthropic` | Anthropic API | `HARNESS_KEY_ANTHROPIC`, or enter it in the settings |
+| `openai` | OpenAI Responses API | `HARNESS_KEY_OPENAI`, or enter it in the settings |
+| `deepseek` | DeepSeek API | `HARNESS_KEY_DEEPSEEK`, or enter it in the settings |
 
 | Tier | Model | Thinking effort |
 |---|---|---|
@@ -105,10 +112,13 @@ already running. Every API provider also reads the variable that you name in its
 | `HARNESS_URL` | the local server | Server the CLI connects to |
 | `HARNESS_CLI_TOKEN_FILE` | `cli-token` in the home directory | Token file of the CLI |
 | `HARNESS_BROWSER_PROFILE` | `browser-profile` in the home directory | Profile of the built-in browser |
-| `HARNESS_NODE_BIN` | `node` on `PATH` | Node for `run_code` and the Claude bridge |
+| `HARNESS_NODE_BIN` | `node` on `PATH` | The Node.js program |
 | `HARNESS_RUN_CODE_RUNNER` | the bundled runner | Another `run_code` runner script. It must exist |
+| `HARNESS_RESOURCE_DIR` | the folder of the `harness` program | Folder with the web interface and the scripts that Minar runs |
 | `HARNESS_AGY_BIN` | found automatically | AGY executable |
 | `CLAUDE_EXE` | found automatically | Claude executable |
+| `MINAR_INSTALL_DIR` | see [Platforms](platforms.md#where-the-installer-puts-things) | Installer: folder for the versions |
+| `MINAR_BIN_DIR` | `~/.local/bin` | Installer on Linux and macOS: folder for the commands `harness` and `minar` |
 
 ### Claude
 
@@ -142,8 +152,8 @@ Minar starts the gateway itself and sets most of these. They matter when it is r
 | `HARNESS_AGY_GATEWAY_URL` | `http://127.0.0.1:<AGY_GW_PORT>` | Gateway address |
 | `AGY_GW_PORT` | 8790 | Port Minar talks to |
 | `AGY_GW_PROXY_PORT`, `AGY_GW_FORWARD_PORT` | 18877, 18878 | Ports the gateway uses internally |
-| `AGY_GW_STATE` | `~/.harness/agy-gateway` | Certificate and logs. `.runtime` next to the script when run by hand |
-| `AGY_GW_ACCOUNTS_ROOT` | `~/.harness/agy-accounts` | Signed-in accounts |
+| `AGY_GW_STATE` | `agy-gateway` in the home directory | Certificate and the built forwarder. `.runtime` next to the script when run by hand |
+| `AGY_GW_ACCOUNTS_ROOT` | `agy-accounts` in the home directory | Signed-in accounts |
 | `AGY_GW_BIN` | as `HARNESS_AGY_BIN` | AGY executable |
 | `AGY_GW_FORWARD_EXE` | built into the state folder | Forwarder executable |
 | `AGY_GW_TLS_KEY`, `AGY_GW_TLS_CERT` | `tls` in the state folder | Certificate files |
@@ -172,5 +182,5 @@ The scripts described in [Deploying on Windows](operations/deploy-windows.md) re
 | `HARNESS_DEV_TARGET` | Server that the web development server talks to. Default: `http://127.0.0.1:8787` |
 | `HARNESS_BUILD_COMMIT_OVERRIDE` | Commit recorded in the binary at build time |
 
-Other `HARNESS_*` variables (`HARNESS_MCP_ENDPOINT`, `HARNESS_MCP_TOKEN`, `HARNESS_CLAUDE_CHANNEL`,
-`HARNESS_PTY_*` and so on) are how Minar passes data to its own child processes. Do not set them.
+Other `HARNESS_*` variables (`HARNESS_MCP_ENDPOINT`, `HARNESS_MCP_TOKEN`, `HARNESS_CLAUDE_CHANNEL`, `HARNESS_PTY_*` and so on) are how Minar passes data to
+its own child processes. Do not set them.

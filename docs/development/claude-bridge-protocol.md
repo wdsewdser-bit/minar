@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/development/claude-bridge-protocol.md)
+
 # Claude bridge protocol
 
 The server does not talk to Claude directly. It starts a small Node.js program, `bridge/claude/main.mjs`, which drives the official Claude Agent SDK. This
@@ -28,7 +30,7 @@ operations; the server refuses a bridge with another version.
 A running turn finishes on the channel it started with. The first two channels use the normal Claude profile of the user. The third uses its own profile in
 `%USERPROFILE%\.harness\claude-cli`, so a conversation cannot move between them.
 
-The interactive channel sends the same events but handles text only: no tools or MCP servers, no images, no messages during a turn, no going back, no
+The interactive channel sends the same events and offers the same tools, but it can do less: no images, no messages during a turn, no going back, no
 branches, no cache keepalive, no window change during a turn. It reads the answer from the transcript of its own profile and the subscription limits from
 the status line. It never confirms Claude's question whether a folder is trusted: the user signs in and confirms each workspace once in that profile.
 
@@ -37,6 +39,8 @@ the status line. It never confirms Claude's question whether a folder is trusted
 - The server writes requests to stdin. The bridge writes responses and events to stdout. Each message is one JSON object on one line, encoded in UTF-8 and
   ended by `\n`.
 - stderr carries log text for people, never messages.
+- A request may name its `protocol_version`. The bridge refuses another version than its own with `PROTOCOL_MISMATCH`.
+- When stdin or stdout closes, the bridge ends Claude and then itself.
 - The bridge starts work on each request at once and does not wait for the turn to end. `ping`, `status`, `steer`, `interrupt` and `shutdown` therefore
   work at any time, also while Claude is answering.
 
@@ -162,8 +166,8 @@ The most important fields of `turn_completed`:
 
 ## Going back
 
-`resume_session_at` lets Claude continue from an earlier entry of a conversation. The bridge accepts only entries that it has seen itself in this
-conversation, that have no open tool call, and that contain more than thinking. For any other entry it answers `UNSAFE_REWIND_ANCHOR`; it never chooses
+`resume_session_at` lets Claude continue from an earlier entry of a conversation. The bridge looks the entry up in the file of this conversation. It must
+be an answer of Claude that contains more than thinking and calls no tool. For any other entry the bridge answers `UNSAFE_REWIND_ANCHOR`; it never chooses
 another point on its own.
 
 It uses `resumeSessionAt` of the SDK, or `claude --resume <id> --resume-session-at <uuid>` if the SDK is not available. If neither works, the bridge
@@ -203,12 +207,19 @@ the next turn, so a restarted bridge continues with it.
 | Group | Codes |
 |---|---|
 | Request | `INVALID_JSON`, `INVALID_REQUEST`, `INVALID_ARGUMENT`, `UNKNOWN_OP`, `PROTOCOL_MISMATCH`, `INTERNAL_ERROR` |
-| State | `INVALID_STATE_TRANSITION`, `READER_ALREADY_ACTIVE`, `INVALID_STATE_FOR_STEER`, `INVALID_STATE_FOR_INTERRUPT`, `NO_ACTIVE_INPUT_STREAM`, `NO_ACTIVE_STREAM_TO_INTERRUPT`, `HANDOFF_IN_PROGRESS`, `SESSION_STOPPED` |
-| Start and going back | `NO_TRANSPORT_AVAILABLE`, `UNSAFE_EXECUTABLE`, `REWIND_UNAVAILABLE`, `UNSAFE_REWIND_ANCHOR` |
-| Turn | `TURN_EXECUTION_FAILED`, `SDK_EOF_WITHOUT_RESULT`, `CLI_EOF_WITHOUT_RESULT`, `CLI_EXITED_NONZERO`, `INTERRUPT_CONTROL_REJECTED`, `INTERRUPT_CONTROL_TIMEOUT` |
+| State | `INVALID_STATE_TRANSITION`, `READER_ALREADY_ACTIVE`, `INVALID_STATE_FOR_STEER`, `INVALID_STATE_FOR_INTERRUPT`, `NO_ACTIVE_INPUT_STREAM`, `NO_ACTIVE_STREAM_TO_INTERRUPT`, `HANDOFF_IN_PROGRESS`, `SESSION_NOT_ACTIVE`, `SESSION_STOPPED` |
+| Start and going back | `INITIALIZE_FAILED`, `NO_TRANSPORT_AVAILABLE`, `UNSAFE_EXECUTABLE`, `REWIND_UNAVAILABLE`, `UNSAFE_REWIND_ANCHOR` |
+| Turn | `TURN_EXECUTION_FAILED`, `SDK_EOF_WITHOUT_RESULT`, `CLI_EOF_WITHOUT_RESULT`, `CLI_EXITED_NONZERO`, `CONTROL_REQUEST_REJECTED`, `CONTROL_REQUEST_TIMEOUT`, `CHILD_FORCE_KILL_UNCONFIRMED` |
+| Window change | `AUTO_HANDOFF_UNAVAILABLE`, `AUTO_HANDOFF_SKIPPED`, `AUTO_HANDOFF_FAILED`, `SAFETY_HANDOFF_UNAVAILABLE`, `SAFETY_HANDOFF_FAILED`, `HANDOFF_PREFIX_TOO_LARGE`, `HANDOFF_COMMIT_UNCERTAIN` |
+| Hot update | `HOT_ALREADY_ARMED`, `HOT_NOT_PARKED` |
 | Tail strip | `STRIP_FORBIDDEN_IN_STATE`, `TAIL_STRIP_DISABLED`, `TRANSCRIPT_PATH_REQUIRED`, `CONCURRENT_TRANSCRIPT_MODIFICATION`, `TAIL_STRIP_VERIFICATION_FAILED` |
 | Cache keepalive | `KEEPALIVE_BUSY`, `KEEPALIVE_NO_BASELINE`, `KEEPALIVE_PREFIX_CHANGED`, `KEEPALIVE_FAILED` |
 | Interactive channel | Codes that begin with `PTY_` |
 
-Warnings of the self-check: `SDK_UNAVAILABLE_OR_NO_REWIND` and `CLI_UNAVAILABLE_OR_NO_REWIND` say that one of the two ways to run Claude is missing or
-cannot go back.
+A `warning` event does not end the turn:
+
+| Group | Codes |
+|---|---|
+| Self-check | `SDK_UNAVAILABLE_OR_NO_REWIND`, `CLI_UNAVAILABLE_OR_NO_REWIND`: one of the two ways to run Claude is missing or cannot go back. `REWIND_UNAVAILABLE_DEGRADED`: neither can. `TAIL_STRIP_SELFCHECK_FAILED`, `INTERACTIVE_CLI_DEGRADED` |
+| Turn | `CLI_NON_JSON_STDOUT`, `BATCH_TRANSCRIPT_UNCONFIRMED`, `IN_TURN_HANDOFF_UNAVAILABLE`, `INTERRUPT_CONTROL_REJECTED`, `INTERRUPT_CONTROL_TIMEOUT`, `CHILD_KILL_TIMEOUT_FORCE_TREE`, `ULTRA_OFFER_FAILED`, `ULTRA_SENT_UNCONFIRMED` |
+| Tail strip | `TAIL_STRIP_CACHE_MISS_DEGRADED`, `TAIL_STRIP_RESTORED`, `TAIL_STRIP_VERIFICATION_FAILED_RESTORED`, `TAIL_STRIP_RESTORE_SKIPPED_CONCURRENT_APPEND`, `TAIL_STRIP_CONCURRENT_MODIFICATION` |

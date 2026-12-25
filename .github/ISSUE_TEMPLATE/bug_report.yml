@@ -1,0 +1,60 @@
+name: Report a problem
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for the report. Please remove keys, tokens, names and private paths from logs and pictures. Do not report security problems here: see [Security](https://github.com/wdsewdser-bit/minar/blob/main/SECURITY.md#report-a-problem).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we repeat it?
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The output of `harness --version`
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - Windows
+        - Linux
+        - macOS
+    validations:
+      required: true
+  - type: dropdown
+    id: channel
+    attributes:
+      label: Which channel did the session use?
+      options:
+        - Claude
+        - ChatGPT
+        - AGY
+        - API key
+        - None, or I do not know
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Messages and logs
+      description: The folder `logs` in `~/.harness` has the logs of the server
+      render: text
