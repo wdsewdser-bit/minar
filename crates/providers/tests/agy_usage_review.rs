@@ -1,6 +1,6 @@
 //! Probe lifecycle regressions in trigger order.
 use harness_providers::agy_bridge::{
-    parse_agy_usage_json, run_usage_command, AgyBridge, AgyBridgeConfig, AgyCommandRunner, SpawnedAgyTurn,
+    parse_agy_usage_json, run_agy_command, AgyBridge, AgyBridgeConfig, AgyCommandRunner, SpawnedAgyTurn,
 };
 use harness_types::ProviderError;
 use std::{
@@ -51,7 +51,8 @@ impl AgyCommandRunner for Hanging {
         timeout: Duration,
     ) -> Result<String, ProviderError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        run_usage_command(
+        run_agy_command(
+            "usage",
             || {
                 let mut c = harness_process::command("node");
                 c.arg(&self.script).arg(&self.marker);
@@ -160,7 +161,8 @@ async fn orphaned_child_cannot_outlive_usage_completion() {
     let path = script.clone();
     let output = marker.clone();
     let worker = tokio::task::spawn_blocking(move || {
-        run_usage_command(
+        run_agy_command(
+            "usage",
             || {
                 let mut c = harness_process::command("node");
                 c.arg(&path).arg(&output);

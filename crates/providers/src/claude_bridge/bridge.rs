@@ -179,7 +179,7 @@ impl ClaudeBridge {
                         process: None,
                         process_channel: ClaudeChannel::default(),
                         adopted_bridge: None,
-                        process_selfcheck: None,
+                        process_self_check: None,
                         mcp_config_file: None,
                     }),
                     tail_strip_guard: Mutex::new(TailStripGuard::default()),

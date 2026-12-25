@@ -8,7 +8,7 @@ use harness_types::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
-/// Default timeout for initialize + selfcheck RPC.
+/// Default timeout for initialize + self-check RPC.
 pub const DEFAULT_CLAUDE_INIT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Default timeout for control RPCs (strip_tail, interrupt, steer, shutdown).
 pub const DEFAULT_CLAUDE_RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -355,8 +355,8 @@ pub(super) fn sanitize_path_token(raw: &str) -> String {
     }
 }
 
-/// Parse selfcheck report from bridge `initialize` result.
-pub fn parse_selfcheck_from_init_result(result: &Value, enable_thinking_tail_strip: bool) -> ClaudeSelfCheckReport {
+/// The self-check in the answer to `initialize`.
+pub fn self_check_from_init(result: &Value, enable_thinking_tail_strip: bool) -> ClaudeSelfCheckReport {
     let sc = result.get("selfcheck").unwrap_or(result);
     let sdk = sc.get("sdk");
     let cli = sc.get("cli");
