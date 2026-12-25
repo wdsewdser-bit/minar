@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{json, Value};
 use tokio::sync::Notify;
@@ -21,7 +21,6 @@ pub(super) enum ServerSlot {
 #[derive(Clone, Default)]
 pub struct McpCatalogSnapshot {
     pub tools: Vec<McpToolInfo>,
-    pub by_qualified_name: HashMap<String, McpToolInfo>,
     pub tool_schema_values: Vec<Value>,
     pub catalog_fingerprint: String,
     pub instructions_entries: Vec<String>,
@@ -29,10 +28,11 @@ pub struct McpCatalogSnapshot {
 
 type McpProbe = (String, McpServerConfig, u64);
 
-enum PublishMode<'a> {
-    ReplaceConfig(McpConfig),
-    ForceReconnect(Option<&'a str>),
-    ReconnectIfDead(&'a str),
+/// What the settings page asks for.
+enum Change<'a> {
+    Config(McpConfig),
+    /// A new connection for one server, or for all.
+    Reconnect(Option<&'a str>),
 }
 
 pub(super) struct McpHostInner {
@@ -99,7 +99,14 @@ impl McpHost {
     }
 
     pub fn tool_info(&self, qualified_name: &str) -> Option<McpToolInfo> {
-        self.inner.snapshot.lock().expect("mcp_snapshot").by_qualified_name.get(qualified_name).cloned()
+        self.inner
+            .snapshot
+            .lock()
+            .expect("mcp_snapshot")
+            .tools
+            .iter()
+            .find(|tool| tool.qualified_name == qualified_name)
+            .cloned()
     }
 
     fn server_probe_lock(&self, name: &str) -> Arc<Mutex<()>> {
@@ -114,73 +121,75 @@ impl McpHost {
 
     /// Publish desired configuration before starting any stdio work.
     pub fn apply_config_background(&self, cfg: McpConfig) {
-        self.spawn_probes(self.publish_config(PublishMode::ReplaceConfig(cfg)).unwrap_or_default());
+        self.spawn_probes(self.publish(Change::Config(cfg)).unwrap_or_default());
     }
 
     pub fn reconnect_server_background(&self, server: Option<&str>) -> Result<(), String> {
-        self.spawn_probes(self.publish_config(PublishMode::ForceReconnect(server))?);
+        self.spawn_probes(self.publish(Change::Reconnect(server))?);
         Ok(())
     }
 
     pub fn apply_config_sync(&self, cfg: McpConfig) -> McpCatalogSnapshot {
-        self.probe(self.publish_config(PublishMode::ReplaceConfig(cfg)).unwrap_or_default());
+        self.probe(self.publish(Change::Config(cfg)).unwrap_or_default());
         self.snapshot()
     }
 
     pub fn reconnect_server_sync(&self, server: Option<&str>) -> Result<McpCatalogSnapshot, String> {
-        self.probe(self.publish_config(PublishMode::ForceReconnect(server))?);
+        self.probe(self.publish(Change::Reconnect(server))?);
         Ok(self.snapshot())
     }
 
+    /// Makes the connection of one server again, unless it lives or somebody is already making it.
     pub(super) fn reconnect_if_dead_sync(&self, server: &str) -> Result<(), String> {
-        let probes = self.publish_config(PublishMode::ReconnectIfDead(server))?;
-        if !probes.is_empty() {
-            self.probe(probes);
+        let update = self.begin_update()?;
+        let cfg = self.inner.config.lock().expect("mcp_config").servers.get(server).cloned();
+        let cfg = cfg.ok_or_else(|| format!("unknown MCP server: {server}"))?;
+        if !cfg.enabled {
+            return Err(format!("MCP server '{server}' is disabled"));
         }
+        let mut slots = self.inner.slots.lock().expect("mcp_slots");
+        match slots.get(server) {
+            Some(ServerSlot::Connected(conn)) if conn.is_alive() => return Ok(()),
+            Some(ServerSlot::Connecting(_)) => return Ok(()),
+            _ => {}
+        }
+        let generation = self.next_generation();
+        if let Some(ServerSlot::Connected(lost)) = slots.insert(server.to_owned(), ServerSlot::Connecting(generation)) {
+            self.inner.retired.lock().expect("mcp retired connections").push(lost);
+        }
+        drop(slots);
+        self.slots_changed();
+        drop(update);
+        self.probe(vec![(server.to_owned(), cfg, generation)]);
         Ok(())
     }
 
-    // Only this short critical section changes desired state. No child process I/O here.
-    fn publish_config(&self, mode: PublishMode<'_>) -> Result<Vec<McpProbe>, String> {
-        let _update = self.inner.updates.lock().expect("mcp updates");
+    /// Changes of what is wanted take turns, and none starts during the shutdown.
+    fn begin_update(&self) -> Result<MutexGuard<'_, ()>, String> {
+        let update = self.inner.updates.lock().expect("mcp updates");
         if self.inner.shutting_down.load(Ordering::Acquire) {
             return Err("MCP host is shutting down".to_owned());
         }
-        let mut current = self.inner.config.lock().expect("mcp_config");
-        if let PublishMode::ReconnectIfDead(target) = mode {
-            let Some(srv) = current.servers.get(target).cloned() else {
-                return Err(format!("unknown MCP server: {target}"));
-            };
-            if !srv.enabled {
-                return Err(format!("MCP server '{target}' is disabled"));
-            }
-            let mut slots = self.inner.slots.lock().expect("mcp_slots");
-            match slots.get(target) {
-                Some(ServerSlot::Connected(conn)) if conn.is_alive() => {
-                    return Ok(Vec::new());
-                }
-                Some(ServerSlot::Connecting(_)) => {
-                    return Ok(Vec::new());
-                }
-                _ => {}
-            }
-            let old = slots.remove(target);
-            if let Some(ServerSlot::Connected(conn)) = old {
-                self.inner.retired.lock().expect("mcp retired connections").push(conn);
-            }
-            let generation = self.inner.next_probe.fetch_add(1, Ordering::Relaxed);
-            slots.insert(target.to_owned(), ServerSlot::Connecting(generation));
-            drop(slots);
-            drop(current);
-            self.rebuild_snapshot();
-            self.inner.slot_notify.notify_waiters();
-            return Ok(vec![(target.to_owned(), srv, generation)]);
-        }
+        Ok(update)
+    }
 
-        let (config, target) = match mode {
-            PublishMode::ReplaceConfig(cfg) => (Some(cfg), None),
-            PublishMode::ForceReconnect(target) => (None, target),
-            PublishMode::ReconnectIfDead(_) => unreachable!(),
+    fn next_generation(&self) -> u64 {
+        self.inner.next_probe.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Shows new slots to everyone: a new list of tools, and a wake-up for the calls that wait for a connection.
+    fn slots_changed(&self) {
+        self.rebuild_snapshot();
+        self.inner.slot_notify.notify_waiters();
+    }
+
+    /// Says what is wanted from now on and returns the connections to make. Short, and without I/O of a child process.
+    fn publish(&self, change: Change<'_>) -> Result<Vec<McpProbe>, String> {
+        let _update = self.begin_update()?;
+        let mut current = self.inner.config.lock().expect("mcp_config");
+        let (config, target) = match change {
+            Change::Config(cfg) => (Some(cfg), None),
+            Change::Reconnect(target) => (None, target),
         };
         let force = config.is_none();
         let cfg = config.as_ref().unwrap_or(&current);
@@ -211,7 +220,7 @@ impl McpHost {
                 old.expect("existing MCP slot")
             } else {
                 prev.extend(old.map(|slot| (name.clone(), slot)));
-                let generation = self.inner.next_probe.fetch_add(1, Ordering::Relaxed);
+                let generation = self.next_generation();
                 probes.push((name.clone(), srv.clone(), generation));
                 ServerSlot::Connecting(generation)
             };
@@ -227,8 +236,7 @@ impl McpHost {
             *current = cfg;
         }
         drop(current);
-        self.rebuild_snapshot();
-        self.inner.slot_notify.notify_waiters();
+        self.slots_changed();
         Ok(probes)
     }
 
@@ -287,59 +295,33 @@ impl McpHost {
             }
         };
         self.inner.slots.lock().expect("mcp_slots").insert(name, slot);
-        self.rebuild_snapshot();
-        self.inner.slot_notify.notify_waiters();
+        self.slots_changed();
     }
 
-    pub(super) fn rebuild_snapshot(&self) -> McpCatalogSnapshot {
-        let mut tools = Vec::new();
-        let mut by_qualified_name = HashMap::new();
-        let mut instructions_entries = Vec::new();
-
+    pub(super) fn rebuild_snapshot(&self) {
+        // The slots stay locked until the snapshot is written, so an older one cannot replace a newer one.
         let slots = self.inner.slots.lock().expect("mcp_slots");
-        {
-            for (server, slot) in slots.iter() {
-                if let ServerSlot::Connected(conn) = slot {
-                    if conn.is_alive() {
-                        tools.extend(conn.tools.iter().cloned());
-                        if let Some(inst) = conn.instructions.as_deref() {
-                            let clean = inst.replace("\r\n", "\n").trim().to_owned();
-                            if !clean.is_empty() {
-                                instructions_entries.push(format!("[MCP:{server}] {clean}"));
-                            }
-                        }
-                    }
+        let mut tools = Vec::new();
+        let mut instructions_entries = Vec::new();
+        for (server, slot) in slots.iter() {
+            let ServerSlot::Connected(conn) = slot else { continue };
+            if conn.is_alive() {
+                tools.extend(conn.tools.iter().cloned());
+                let text = conn.instructions.as_deref().unwrap_or_default().replace("\r\n", "\n");
+                if !text.trim().is_empty() {
+                    instructions_entries.push(format!("[MCP:{server}] {}", text.trim()));
                 }
             }
         }
-
-        tools.sort_by(|a, b| {
-            a.server
-                .cmp(&b.server)
-                .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a.qualified_name.cmp(&b.qualified_name))
-        });
-        for t in &tools {
-            by_qualified_name.insert(t.qualified_name.clone(), t.clone());
-        }
+        tools.sort_by(|a, b| (&a.server, &a.name, &a.qualified_name).cmp(&(&b.server, &b.name, &b.qualified_name)));
         let mut tool_schema_values: Vec<Value> = tools.iter().map(McpToolInfo::to_tool_schema_value).collect();
         sort_mcp_tool_values(&mut tool_schema_values);
-
         instructions_entries.sort();
         instructions_entries.dedup();
-
         let serialized = serde_json::to_vec(&tool_schema_values).unwrap_or_default();
         let catalog_fingerprint = blake3::hash(&serialized).to_hex().to_string();
-
-        let snap = McpCatalogSnapshot {
-            tools,
-            by_qualified_name,
-            tool_schema_values,
-            catalog_fingerprint,
-            instructions_entries,
-        };
-        *self.inner.snapshot.lock().expect("mcp_snapshot") = snap.clone();
-        snap
+        *self.inner.snapshot.lock().expect("mcp_snapshot") =
+            McpCatalogSnapshot { tools, tool_schema_values, catalog_fingerprint, instructions_entries };
     }
 
     pub fn statuses(&self) -> Vec<McpServerRuntimeStatus> {

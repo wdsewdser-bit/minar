@@ -1,6 +1,7 @@
 //! The configuration of the MCP servers.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +37,10 @@ pub struct McpServerConfig {
 }
 
 impl McpServerConfig {
+    pub(super) fn timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout_secs.clamp(1, MAX_MCP_TIMEOUT_SECS))
+    }
+
     /// A blocked name always wins; an empty list of allowed names allows every other. Listing and calling both ask here.
     pub(super) fn allows_tool(&self, tool: &str) -> bool {
         let named = |list: &[String]| list.iter().any(|name| name == tool);

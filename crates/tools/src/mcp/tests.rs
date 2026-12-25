@@ -1,6 +1,5 @@
 //! Servers written in JavaScript that the tests start as processes.
 
-use std::cell::Cell;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -13,12 +12,8 @@ use super::stdio::*;
 use super::*;
 use crate::jobs::CancelToken;
 
-thread_local! {
-    pub(super) static TEARDOWN_RUNS: Cell<usize> = const { Cell::new(0) };
-}
-
 #[test]
-fn failed_connect_teardown_then_drop_never_kills_by_stale_pid() {
+fn a_server_that_exits_at_once_fails_to_connect() {
     let cfg = McpServerConfig {
         enabled: true,
         command: "node".to_owned(),
@@ -29,12 +24,8 @@ fn failed_connect_teardown_then_drop_never_kills_by_stale_pid() {
         allowed_tools: Vec::new(),
         blocked_tools: Vec::new(),
     };
-    TEARDOWN_RUNS.with(|c| c.set(0));
-    // The server ends at once -> initialize fails -> connect tears it down, and the drop before the return does it again.
     let err = connect_stdio_server("stale", &cfg, &|| false).err().expect("initialize must fail when the server exits");
     assert!(err.contains("MCP initialize failed"), "{err}");
-    // A teardown and a drop must clean up only once: the second one used to kill by a stale pid.
-    assert_eq!(TEARDOWN_RUNS.with(Cell::get), 1);
 }
 
 #[test]
@@ -114,6 +105,10 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     let conn = connect_stdio_server("ping", &cfg, &|| false)
         .unwrap_or_else(|e| panic!("server requests must be answered: {e}"));
     assert_eq!(conn.tools.len(), 1);
+
+    conn.teardown();
+    // The drop does it again. Its PID may have a new owner then, which must not be killed.
+    assert!(conn.process.lock().unwrap().is_none());
 }
 
 /// npm installs only `npx.cmd`: the plain name must start it too, with its arguments as they are and never as commands
@@ -352,16 +347,13 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 }
 
 #[test]
-fn join_thread_bounded_returns_promptly_on_stuck_thread() {
+fn a_teardown_does_not_wait_forever_for_a_stuck_thread() {
     let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
-    let (done_tx, done_rx) = mpsc::sync_channel::<()>(0);
-    let handle = std::thread::spawn(move || {
-        let _done = done_tx;
+    let stuck = PipeThread::spawn("stuck".to_owned(), move || {
         let _ = unblock_rx.recv();
     });
     let started = Instant::now();
-    let joined = join_thread_bounded(handle, done_rx, Instant::now() + Duration::from_millis(60));
-    assert!(!joined);
+    assert!(!stuck.unwrap().join_until(Instant::now() + Duration::from_millis(60)));
     assert!(started.elapsed() < Duration::from_secs(5));
     let _ = unblock_tx.send(());
 }

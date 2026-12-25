@@ -193,7 +193,7 @@ async fn e2e_fake_node_mcp_list_call_reconnect_and_byte_stability() {
     let snap3 = host.reconnect_server_sync(Some("a")).unwrap();
     let bytes3 = serde_json::to_vec(&snap3.tool_schema_values).unwrap();
     assert_ne!(bytes1, bytes3, "tool table must change when server tool list changes");
-    assert!(snap3.by_qualified_name.contains_key(&qualify_mcp_tool_name("a", "extra_op")));
+    assert!(snap3.tools.iter().any(|tool| tool.qualified_name == qualify_mcp_tool_name("a", "extra_op")));
 
     let pid_a_now = host.statuses().iter().find(|s| s.name == "a").unwrap().pid.unwrap();
 
