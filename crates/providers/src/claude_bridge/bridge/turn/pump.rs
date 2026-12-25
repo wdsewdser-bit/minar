@@ -64,6 +64,7 @@ impl StartedTurn {
             faulted: false,
             completed: false,
             cache_baseline_available: false,
+            ended: false,
         };
         tokio::spawn(pump.run());
         // Nothing is awaited since the spawn, so the turn always has exactly one owner.
@@ -94,6 +95,8 @@ struct TurnPump {
     /// `turn_completed` has arrived, so the turn can no longer change hands.
     completed: bool,
     cache_baseline_available: bool,
+    /// The task got to its end. Still false when it is dropped: it panicked.
+    ended: bool,
 }
 
 impl TurnPump {
@@ -103,7 +106,15 @@ impl TurnPump {
                 break end;
             }
         };
-        self.release(end).await;
+        self.turn.tool_cancel.cancel();
+        if end == End::Broken || self.client.is_closed() {
+            self.client.kill().await;
+            let mut state = self.turn.entry.state.lock().await;
+            if state.process.as_ref().is_some_and(|process| Arc::ptr_eq(process, &self.client)) {
+                state.cleanup_process_and_files().await;
+            }
+        }
+        self.ended = true;
     }
 
     async fn step(&mut self) -> ControlFlow<End> {
@@ -389,16 +400,19 @@ impl TurnPump {
             Err(error) => eprintln!("claude cache baseline {native}: {error}"),
         }
     }
+}
 
-    /// Leaves the session ready for its next turn.
-    async fn release(&self, end: End) {
-        self.turn.tool_cancel.cancel();
-        if end == End::Broken || self.client.is_closed() {
-            self.client.kill().await;
-            let mut state = self.turn.entry.state.lock().await;
-            if state.process.as_ref().is_some_and(|process| Arc::ptr_eq(process, &self.client)) {
-                state.cleanup_process_and_files().await;
-            }
+/// Leaves the session ready for its next turn. Runs before the signals say that this one is over.
+impl Drop for TurnPump {
+    fn drop(&mut self) {
+        if !self.ended {
+            // Nobody follows the process any more. The next turn starts a new one.
+            self.turn.tool_cancel.cancel();
+            self.client.kill_detached();
+            self.events.fail(ProviderError::Transport {
+                message: "the task of the Claude turn stopped before its end".to_owned(),
+                retryable: true,
+            });
         }
         self.client.clear_turn_channel(self.channel_owner);
         let mut turns = self.turn.active_turns.lock().expect("active_turns");
