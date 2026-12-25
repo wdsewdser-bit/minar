@@ -6,7 +6,6 @@ use harness_types::RejectionCode;
 use serde_json::json;
 
 use crate::{CancelToken, ToolsError};
-use edit::strip_line_ending;
 
 mod atomic;
 mod edit;
@@ -27,6 +26,8 @@ pub use search::{
 };
 pub(crate) use write::prepare_write_bytes;
 pub use write::{build_unified_diff, prepare_write, PreparedWrite, WriteOptions};
+
+use edit::strip_line_ending;
 
 fn check_cancelled(cancel: Option<&CancelToken>, context: &str) -> Result<(), ToolsError> {
     if cancel.is_some_and(CancelToken::is_cancelled) {
