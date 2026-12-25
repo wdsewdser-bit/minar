@@ -117,7 +117,7 @@ async fn a_member_on_agy_backs_its_card_with_what_it_read_and_its_owner_accepts_
     let tools = listed_tools(&s.started(0).await).await;
     let dispatch = tools.iter().find(|tool| tool["name"] == "subagent").expect("the main session dispatches");
     let card = dispatch["inputSchema"]["properties"]["team_card"]["description"].as_str().unwrap();
-    assert!(card.contains("child on the Claude SDK, AGY or a native API"), "{card}");
+    assert!(card.starts_with("Opt a background fresh child into the team."), "a channel is no condition: {card}");
 
     let card = json!({"acceptance":{"kind":"judgment", "criterion":"It has read a.rs"}});
     let task = json!({"name":"scan", "kind":"one_shot", "context":"fresh", "model":MODEL, "task":"Check a.rs",

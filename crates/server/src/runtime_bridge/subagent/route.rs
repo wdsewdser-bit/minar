@@ -101,30 +101,34 @@ impl SessionToolRunner {
                 }
             }
         }
-        let takes_cards = runs_team_members(&route.registry, &route.provider_id, &self.session_id);
+        let runs = can_run(&route.registry, &route.provider_id, &self.session_id);
+        let not_ready =
+            || format!("The provider '{}' cannot run a child now; choose another tier or model", route.provider_id);
         if let Some(provider) = card_provider {
             if *provider != route.provider_id {
                 return Err("Cannot change provider when resuming a team card; choose a tier on the original provider or dispatch fresh".into());
             }
-            if !background || !takes_cards {
-                return Err("Resume a team card as a background child on the Claude SDK, AGY or a native API".into());
+            if !runs {
+                return Err(not_ready().into());
+            }
+            if !background {
+                return Err("Resume a team card as a background child".into());
             }
         }
         let team_root = plan.ultra_root && route.registry.bridge_mcp().has_team_root(&self.session_id);
         let kind = plan
             .fresh_kind
-            .or_else(|| (plan.review_lens && team_root && background && takes_cards).then_some(TeamKind::Review));
+            .or_else(|| (plan.review_lens && team_root && background && runs).then_some(TeamKind::Review));
         if let Some(kind) = kind {
+            if !runs {
+                return Err(not_ready().into());
+            }
             if !(self.leads_a_team() || team_root)
                 || !background
                 || plan.context != "fresh"
-                || !takes_cards
                 || (request.perspective.is_some() && kind != TeamKind::Review)
             {
-                return Err(
-                    "Team cards require a background fresh child on the Claude SDK, AGY or a native API; perspective requires kind:review"
-                        .into(),
-                );
+                return Err("Team cards require a background fresh child; perspective requires kind:review".into());
             }
             route.team = Some(self.team_card(plan, kind)?);
             route.team_kind = Some(kind);
@@ -170,8 +174,8 @@ impl SessionToolRunner {
     }
 }
 
-/// Whether the children that `parent` starts on this provider can hold a team card: a channel that cannot run has none.
-fn runs_team_members(registry: &ProviderRegistry, provider: &str, parent: &str) -> bool {
+/// Whether the children that `parent` starts on this provider can run at all, which a team card needs.
+fn can_run(registry: &ProviderRegistry, provider: &str, parent: &str) -> bool {
     use harness_types::ChannelKind;
     registry.get_provider(provider).is_some_and(|entry| match registry.channel_of(&entry.kind, Some(parent)) {
         ChannelKind::ClaudeSdk | ChannelKind::ClaudeInteractive => registry.claude_bridge().is_some(),
