@@ -1,3 +1,9 @@
-# 所有文本一律 LF 检出：Windows 默认的 autocrlf 会改动经 include_str! 编进程序的提示词、迁移 SQL 的校验和，以及直接读源码的测试。
-# LF checkouts everywhere: Windows' default autocrlf would change prompts embedded via include_str!, migration checksums and tests that read sources.
+# One line ending everywhere. SQL migrations are checksummed over LF, and several texts are embedded with include_str! and
+# compared byte for byte, so a CRLF checkout would break both.
 * text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.ico binary
+*.woff2 binary
+*.pdf binary

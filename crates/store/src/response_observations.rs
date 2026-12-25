@@ -1,8 +1,11 @@
 //! Compact, non-billing, request-local response evidence. Meter checkpoints are
 //! cumulative; a single SDK request can contain many distinct responses.
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+
+use crate::blobs::is_bare_blake3_hex;
 
 const MAX_SAMPLES: usize = 2048;
 const MAX_CALLS: usize = 128;
@@ -22,15 +25,9 @@ pub enum Class {
 }
 
 fn classify(name: &str) -> Class {
-    match name
-        .rsplit("__")
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "read" | "read_file" | "list_files" | "grep" | "glob" | "search" | "search_files"
-        | "read_history" | "list_dir" => Class::Read,
+    match name.rsplit("__").next().unwrap_or("").to_ascii_lowercase().as_str() {
+        "read" | "read_file" | "list_files" | "grep" | "glob" | "search" | "search_files" | "read_history"
+        | "list_dir" => Class::Read,
         "apply_patch" | "edit" | "edit_file" | "write" | "write_file" | "replace" => Class::Edit,
         "bash" | "run_code" | "shell" | "run_command" => Class::Execute,
         "verify" | "verify_targets" => Class::Verify,
@@ -76,14 +73,7 @@ impl Sample {
         }
         let mut classes = self.calls.values().copied();
         let first = classes.next().unwrap_or(Class::NoTool);
-        Some((
-            if classes.all(|c| c == first) {
-                first
-            } else {
-                Class::Mixed
-            },
-            self.calls.len(),
-        ))
+        Some((if classes.all(|c| c == first) { first } else { Class::Mixed }, self.calls.len()))
     }
 }
 
@@ -91,10 +81,6 @@ impl Sample {
 pub struct Observations {
     pub truncated: bool,
     pub samples: Vec<Sample>,
-}
-
-fn valid_hash(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|v| v.is_ascii_hexdigit())
 }
 
 impl Observations {
@@ -105,12 +91,10 @@ impl Observations {
         dispatch_ms: i64,
         now: i64,
     ) {
-        let Some(id) = marker["id_hash"].as_str().filter(|s| valid_hash(s)) else {
+        let Some(id) = marker["id_hash"].as_str().filter(|s| is_bare_blake3_hex(s)) else {
             return;
         };
-        let Some(phase @ ("start" | "assistant" | "delta" | "stop" | "direct")) =
-            marker["phase"].as_str()
-        else {
+        let Some(phase @ ("start" | "assistant" | "delta" | "stop" | "direct")) = marker["phase"].as_str() else {
             return;
         };
         let sample = if let Some(i) = self.samples.iter().rposition(|s| s.key == id) {
@@ -120,10 +104,7 @@ impl Observations {
                 self.truncated = true;
                 return;
             }
-            self.samples.push(Sample {
-                key: id.to_owned(),
-                ..Default::default()
-            });
+            self.samples.push(Sample { key: id.to_owned(), ..Default::default() });
             self.samples.last_mut().unwrap()
         };
         match phase {
@@ -137,9 +118,7 @@ impl Observations {
                 sample.has_content = true;
                 for (id, name) in direct_tools {
                     sample.add_call(
-                        (!id.is_empty())
-                            .then(|| blake3::hash(id.as_bytes()).to_hex().to_string())
-                            .as_deref(),
+                        (!id.is_empty()).then(|| blake3::hash(id.as_bytes()).to_hex().to_string()).as_deref(),
                         name,
                     );
                 }
@@ -149,7 +128,7 @@ impl Observations {
                     sample.has_content = true;
                     for tool in tools {
                         sample.add_call(
-                            tool["id_hash"].as_str().filter(|s| valid_hash(s)),
+                            tool["id_hash"].as_str().filter(|s| is_bare_blake3_hex(s)),
                             tool["name"].as_str().unwrap_or(""),
                         );
                     }
@@ -207,18 +186,10 @@ mod tests {
             10,
             21,
         );
-        restored.observe(
-            &json!({"id_hash":"e".repeat(64),"phase":"start"}),
-            std::iter::empty(),
-            10,
-            30,
-        );
+        restored.observe(&json!({"id_hash":"e".repeat(64),"phase":"start"}), std::iter::empty(), 10, 30);
         assert_eq!(restored.samples.len(), 2);
         let s = &restored.samples[0];
-        assert_eq!(
-            (s.input, s.output, s.read, s.write),
-            (Some(100), Some(23), Some(0), None)
-        );
+        assert_eq!((s.input, s.output, s.read, s.write), (Some(100), Some(23), Some(0), None));
         assert_eq!(s.summary(), Some((Class::Read, 2)));
         assert_eq!((s.started_at_ms, s.observed_at_ms), (Some(12), Some(21)));
         assert!(restored.samples[1].observed_at_ms.is_none());

@@ -19,18 +19,6 @@ pub struct EarlyStopDecision {
     pub reason: String,
     pub duration_ms: u64,
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-#[test]
-fn probability_gate_is_fail_closed() {
-    for p in [None, Some(f64::NAN), Some(-0.1), Some(1.1), Some(0.49)] {
-        assert!(!EarlyStopDecision { probability:p,reason:String::new(),duration_ms:0 }.should_resume(0.9));
-    }
-    for p in [0.9, 1.0] { assert!(EarlyStopDecision { probability:Some(p),reason:String::new(),duration_ms:0 }.should_resume(0.9)); }
-}
-}
 
 impl EarlyStopDecision {
     pub fn unavailable(reason: impl Into<String>) -> Self {
@@ -38,5 +26,22 @@ impl EarlyStopDecision {
     }
     pub fn should_resume(&self, threshold: f64) -> bool {
         harness_types::early_stop::passes_probability(self.probability, threshold)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probability_gate_is_fail_closed() {
+        for p in [None, Some(f64::NAN), Some(-0.1), Some(1.1), Some(0.49)] {
+            assert!(!EarlyStopDecision { probability: p, reason: String::new(), duration_ms: 0 }.should_resume(0.9));
+        }
+        for p in [0.9, 1.0] {
+            assert!(
+                EarlyStopDecision { probability: Some(p), reason: String::new(), duration_ms: 0 }.should_resume(0.9)
+            );
+        }
     }
 }

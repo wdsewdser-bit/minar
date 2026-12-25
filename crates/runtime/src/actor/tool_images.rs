@@ -25,7 +25,7 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
             Role::Tool,
             vec![Block::ToolResult {
                 call_id: call,
-                content: super::model_tool_text(name, result.output.clone()),
+                content: model_tool_text(name, result.output.clone()),
                 is_error: result.is_error,
                 artifact_ref: None,
                 images: result.images.clone(),

@@ -33,18 +33,12 @@ fn active(cancel: Option<&CancelToken>) -> Result<(), ToolsError> {
 
 /// Validate every input before dispatch. Only ordinary files in this workspace
 /// participate; use h.read for uploads and individual large reads.
-pub fn read_many(
-    root: &Path,
-    args: &Value,
-    cancel: Option<&CancelToken>,
-) -> Result<Value, ToolsError> {
+pub fn read_many(root: &Path, args: &Value, cancel: Option<&CancelToken>) -> Result<Value, ToolsError> {
     active(cancel)?;
     let reads = args["reads"]
         .as_array()
         .filter(|a| (1..=MAX_ITEMS).contains(&a.len()))
-        .ok_or_else(|| {
-            ToolsError::InvalidArgument(format!("read_many expects 1..={MAX_ITEMS} files"))
-        })?;
+        .ok_or_else(|| ToolsError::InvalidArgument(format!("read_many expects 1..={MAX_ITEMS} files")))?;
     let mut requests = Vec::with_capacity(reads.len());
     let mut left = MAX_INPUT;
     for item in reads {
@@ -53,15 +47,12 @@ pub fn read_many(
             .map_err(|e| ToolsError::InvalidArgument(format!("invalid read_many item: {e}")))?;
         let start = request.start.unwrap_or(1);
         if start == 0 || request.end.is_some_and(|n| n < start) {
-            return Err(ToolsError::InvalidArgument(format!(
-                "invalid read_many range: {}",
-                request.path
-            )));
+            return Err(ToolsError::InvalidArgument(format!("invalid read_many range: {}", request.path)));
         }
         let path = resolve_workspace_path(root, &request.path)?;
-        let file = fs::metadata(&path.abs).map_err(|err| match err.kind() {
-            std::io::ErrorKind::NotFound => ToolsError::NotFound { path: path.display },
-            _ => err.into(),
+        let file = fs::metadata(&path.abs).map_err(|err| match crate::files::is_absent(&err) {
+            true => ToolsError::NotFound { path: path.display },
+            false => err.into(),
         })?;
         if !file.is_file() || file.len() > left {
             return Err(ToolsError::InvalidArgument(
@@ -73,23 +64,13 @@ pub fn read_many(
     }
     ordered_reads(&requests, cancel, |r| {
         // Use the ordinary checked resolver again at open, not an unchecked absolute path.
-        let options = ReadOptions {
-            start: r.start,
-            end: r.end,
-            outline_only: r.outline_only,
-        };
-        let result = read_file_with_cancel(root, &r.path, options, cancel)?;
-        if result.numbered_content.len() + result.content.len() > MAX_REPLY {
-            return Err(too_large());
-        }
-        Ok(serde_json::to_value(result)?)
+        let options = ReadOptions { start: r.start, end: r.end, outline_only: r.outline_only };
+        Ok(serde_json::to_value(read_file_with_cancel(root, &r.path, options, cancel)?)?)
     })
 }
 
 fn too_large() -> ToolsError {
-    ToolsError::InvalidArgument(
-        "read_many results exceed 1 MiB; narrow start/end or use h.read separately".into(),
-    )
+    ToolsError::InvalidArgument("read_many results exceed 1 MiB; narrow start/end or use h.read separately".into())
 }
 
 fn ordered_reads<T: Sync>(
@@ -99,14 +80,10 @@ fn ordered_reads<T: Sync>(
 ) -> Result<Value, ToolsError> {
     active(cancel)?;
     let count = requests.len();
-    let width = thread::available_parallelism()
-        .map_or(2, usize::from)
-        .clamp(2, MAX_WORKERS)
-        .min(count.max(1));
+    let width = thread::available_parallelism().map_or(2, usize::from).clamp(2, MAX_WORKERS).min(count.max(1));
     let next_idx = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
-    let slots: Vec<Mutex<Option<Result<Value, ToolsError>>>> =
-        (0..count).map(|_| Mutex::new(None)).collect();
+    let slots: Vec<Mutex<Option<Result<Value, ToolsError>>>> = (0..count).map(|_| Mutex::new(None)).collect();
 
     // Spawn at most `width` threads once for the whole batch instead of per chunk.
     // All workers join before any error is propagated; results are consumed strictly in source order.
@@ -117,27 +94,23 @@ fn ordered_reads<T: Sync>(
             let failed = &failed;
             let slots = &slots;
             let read = &read;
-            workers.push(thread::Builder::new().spawn_scoped(scope, move || {
-                loop {
-                    if failed.load(Ordering::Relaxed) || active(cancel).is_err() {
-                        break;
-                    }
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if idx >= count {
-                        break;
-                    }
-                    let outcome = active(cancel).and_then(|()| read(&requests[idx]));
-                    if outcome.is_err() {
-                        failed.store(true, Ordering::Relaxed);
-                    }
-                    *slots[idx].lock().expect("read_many slot lock") = Some(outcome);
+            workers.push(thread::Builder::new().spawn_scoped(scope, move || loop {
+                if failed.load(Ordering::Relaxed) || active(cancel).is_err() {
+                    break;
                 }
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= count {
+                    break;
+                }
+                let outcome = active(cancel).and_then(|()| read(&requests[idx]));
+                if outcome.is_err() {
+                    failed.store(true, Ordering::Relaxed);
+                }
+                *slots[idx].lock().expect("read_many slot lock") = Some(outcome);
             })?);
         }
         for worker in workers {
-            worker
-                .join()
-                .map_err(|_| ToolsError::InvalidArgument("read_many worker failed".into()))?;
+            worker.join().map_err(|_| ToolsError::InvalidArgument("read_many worker failed".into()))?;
         }
         Ok(())
     })?;
@@ -187,19 +160,14 @@ mod tests {
     #[test]
     fn read_many_reports_the_first_error_in_input_order_even_when_slowest() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let rx = std::sync::Mutex::new(rx);
+        let rx = Mutex::new(rx);
         let result = ordered_reads(&["first", "second"], None, |path| {
             if *path == "first" {
-                rx.lock()
-                    .unwrap()
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .unwrap();
+                rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5)).unwrap();
             } else {
                 tx.send(()).unwrap();
             }
-            Err(ToolsError::NotFound {
-                path: path.to_string(),
-            })
+            Err(ToolsError::NotFound { path: path.to_string() })
         });
         assert!(matches!(result, Err(ToolsError::NotFound { path }) if path == "first"));
     }
@@ -212,10 +180,7 @@ mod tests {
         fs::write(path.join("sample"), "x".repeat(270_000)).unwrap();
         let item = json!({"path":"sample"});
         assert!(run(json!([item])).is_ok());
-        assert!(run(json!([item, item]))
-            .unwrap_err()
-            .to_string()
-            .contains("1 MiB"));
+        assert!(run(json!([item, item])).unwrap_err().to_string().contains("1 MiB"));
         assert!(run(json!([item, {"path":"never-created","content":"no"}])).is_err());
         assert!(!path.join("never-created").exists());
         assert!(run(json!([item, {"path":"../other"}])).is_err());

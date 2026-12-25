@@ -2,12 +2,18 @@
 name = "harness-fixture-test"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 publish = false
 
 [lib]
+doctest = false
 proc-macro = true
 
+[lints]
+workspace = true
+
 [dependencies]
-quote = "1"
-syn = { version = "2", features = ["full"] }
+quote.workspace = true
+syn.workspace = true

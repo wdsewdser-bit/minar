@@ -1,72 +1,27 @@
 //! Conservative one-time acceptance/finalization repair, not text deduplication.
-use std::path::Path;
+use crate::{blobs::get_blob_with_conn, update_copy::StagedCopy, StoreError};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
-use crate::{blobs::get_blob_with_conn, StoreError};
+use std::path::Path;
 const MARKER: &str = "w16d_r2_duplicate_user_cleanup";
 
-// Only create a plaintext recovery copy when a destructive repair is
-// actually needed. Restrict the *empty* file before SQLite writes any data.
-#[cfg(windows)]
-fn protect_backup(path: &Path) -> std::io::Result<()> {
-    use std::{os::windows::ffi::OsStrExt, ptr};
-    use windows_sys::Win32::{
-        Foundation::LocalFree,
-        Security::{Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            SetFileSecurityW, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION},
-    };
-    // OW is the file owner's SID (OWNER RIGHTS); do not inherit directory grants.
-    let acl: Vec<u16> = "D:P(A;;FA;;;OW)".encode_utf16().chain(Some(0)).collect();
-    let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut sd = ptr::null_mut();
-    unsafe {
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.as_ptr(), 1, &mut sd, ptr::null_mut()) == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let ok = SetFileSecurityW(path.as_ptr(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd);
-        let result = if ok != 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
-        LocalFree(sd);
-        result
-    }
-}
-
+// Only create a plaintext recovery copy when a destructive repair is actually needed.
 fn snapshot(conn: &Connection, root: &Path) -> Result<(), StoreError> {
     let backup = root.join("before-w16d-r2-message-cleanup.sqlite");
-    // VACUUM runs outside the write transaction, so another cold opener can
-    // own any existing partial (including the legacy fixed name). Only ever
-    // publish or unlink a file we created exclusively for this invocation.
-    let nonce: String = conn.query_row("SELECT hex(randomblob(16))", [], |row| row.get(0))?;
-    let staging = backup.with_extension(format!("{nonce}.sqlite.partial"));
-    let mut options = std::fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    drop(options.open(&staging)?);
-    let result = (|| -> Result<(), StoreError> {
-        #[cfg(windows)]
-        protect_backup(&staging)?;
-        let path = staging.to_str().ok_or_else(|| StoreError::InvalidArgument("non-UTF8 cleanup staging path".into()))?;
-        conn.execute("VACUUM INTO ?1", [path])?;
-        std::fs::OpenOptions::new().write(true).open(&staging)?.sync_all()?;
-        // Never overwrite a previous recovery point or a manual replacement:
-        // the marker is still missing, so add a numbered copy beside it.
-        let mut attempt = 0u32;
-        loop {
-            let target = if attempt == 0 {
-                backup.clone()
-            } else {
-                root.join(format!("before-w16d-r2-message-cleanup-{attempt}.sqlite"))
-            };
-            match std::fs::hard_link(&staging, &target) {
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 1000 => attempt += 1,
-                result => return Ok(result?),
-            }
+    let copy = StagedCopy::create(conn, &backup)?;
+    // Never overwrite a previous recovery point or a manual replacement:
+    // the marker is still missing, so add a numbered copy beside it.
+    let mut attempt = 0u32;
+    loop {
+        let target = if attempt == 0 {
+            backup.clone()
+        } else {
+            root.join(format!("before-w16d-r2-message-cleanup-{attempt}.sqlite"))
+        };
+        match std::fs::hard_link(copy.path(), &target) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 1000 => attempt += 1,
+            result => return Ok(result?),
         }
-    })();
-    let _ = std::fs::remove_file(&staging);
-    result
+    }
 }
 
 struct Repair {
@@ -95,30 +50,57 @@ fn repairs(tx: &Connection, root: &Path) -> Result<Vec<Repair>, StoreError> {
             AND other.type='input.enqueued' AND other.event_id<>accepted.event_id
             AND other.gseq<d.gseq AND other.gseq>COALESCE((SELECT MAX(ended.gseq) FROM event ended
               WHERE ended.stream_id=d.session_id AND ended.type='run.finished' AND ended.gseq<started.gseq),0)))")?;
-    let candidates = q.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?)))?.collect::<Result<Vec<_>,_>>()?;
+    let candidates = q
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
     drop(q);
     let mut repairs = Vec::new();
     for (duplicate, canonical, session, duplicate_hash, accepted_hash) in candidates {
-        let Some(accepted) = get_blob_with_conn(tx, root, &accepted_hash)? else { continue; };
-        let Some(finalized) = get_blob_with_conn(tx, root, &duplicate_hash)? else { continue; };
-        let Ok(message) = serde_json::from_slice::<harness_types::Message>(&finalized) else { continue; };
-        if message.id.as_str()!=duplicate || message.role!=harness_types::Role::User { continue; }
+        let Some(accepted) = get_blob_with_conn(tx, root, &accepted_hash)? else {
+            continue;
+        };
+        let Some(finalized) = get_blob_with_conn(tx, root, &duplicate_hash)? else {
+            continue;
+        };
+        let Ok(message) = serde_json::from_slice::<harness_types::Message>(&finalized) else {
+            continue;
+        };
+        if message.id.as_str() != duplicate || message.role != harness_types::Role::User {
+            continue;
+        }
         let mut text = String::new();
         let mut text_only = true;
         for block in &message.blocks {
-            if let harness_types::Block::Text { text: part } = block { text.push_str(part); }
-            else { text_only = false; }
+            if let harness_types::Block::Text { text: part } = block {
+                text.push_str(part);
+            } else {
+                text_only = false;
+            }
         }
-        if !text_only || text.as_bytes()!=accepted { continue; }
+        if !text_only || text.as_bytes() != accepted {
+            continue;
+        }
         repairs.push(Repair { duplicate, canonical, session });
     }
     Ok(repairs)
 }
 
 pub fn cleanup_duplicate_user_messages(conn: &mut Connection, root: &Path) -> Result<usize, StoreError> {
-    if conn.query_row("SELECT 1 FROM meta WHERE key=?1", [MARKER], |_| Ok(())).optional()?.is_some() { return Ok(0); }
+    if conn.query_row("SELECT 1 FROM meta WHERE key=?1", [MARKER], |_| Ok(())).optional()?.is_some() {
+        return Ok(0);
+    }
     let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if tx.query_row("SELECT 1 FROM meta WHERE key=?1", [MARKER], |_| Ok(())).optional()?.is_some() { return Ok(0); }
+    if tx.query_row("SELECT 1 FROM meta WHERE key=?1", [MARKER], |_| Ok(())).optional()?.is_some() {
+        return Ok(0);
+    }
     let mut needed = repairs(&tx, root)?;
     if !needed.is_empty() {
         tx.rollback()?;
@@ -126,19 +108,22 @@ pub fn cleanup_duplicate_user_messages(conn: &mut Connection, root: &Path) -> Re
         // VACUUM INTO cannot run in a transaction; check again under the
         // write lock and never make a change based on stale reads.
         tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if tx.query_row("SELECT 1 FROM meta WHERE key=?1", [MARKER], |_| Ok(())).optional()?.is_some() { return Ok(0); }
+        if tx.query_row("SELECT 1 FROM meta WHERE key=?1", [MARKER], |_| Ok(())).optional()?.is_some() {
+            return Ok(0);
+        }
         needed = repairs(&tx, root)?;
     }
     let mut removed = 0;
     for Repair { duplicate, canonical, session } in needed {
-        tx.execute("INSERT INTO message_alias VALUES (?1,?2,?3)", (&duplicate,&canonical,&session))?;
-        tx.execute("DELETE FROM checkpoint_message WHERE message_id=?1 AND checkpoint_id IN (SELECT checkpoint_id FROM checkpoint_message WHERE message_id=?2)", (&duplicate,&canonical))?;
-        tx.execute("UPDATE checkpoint_message SET message_id=?2 WHERE message_id=?1", (&duplicate,&canonical))?;
+        tx.execute("INSERT INTO message_alias VALUES (?1,?2,?3)", (&duplicate, &canonical, &session))?;
         // Keep all event IDs, sequence numbers and immutable blobs. Replays use aliases.
         tx.execute("UPDATE event SET payload_json=json_set(payload_json,'$.message_id',?2) WHERE stream_id=?3 AND type='message.finalized' AND json_extract(payload_json,'$.message_id')=?1", (&duplicate,&canonical,&session))?;
         removed += tx.execute("DELETE FROM message WHERE id=?1", [&duplicate])?;
     }
-    tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2)", (MARKER,serde_json::json!({"removed":removed}).to_string()))?;
+    tx.execute(
+        "INSERT INTO meta(key,value_json) VALUES (?1,?2)",
+        (MARKER, serde_json::json!({"removed":removed}).to_string()),
+    )?;
     tx.commit()?;
     Ok(removed)
 }
@@ -157,7 +142,9 @@ fn snapshot_is_restricted_and_never_replaces_an_existing_copy() {
     }
     db.execute("INSERT INTO demo VALUES (2)", []).unwrap();
     snapshot(&db, dir.path()).unwrap();
-    let count = |path: &Path| Connection::open(path).unwrap().query_row("SELECT count(*) FROM demo", [], |r|r.get::<_, i64>(0)).unwrap();
+    let count = |path: &Path| {
+        Connection::open(path).unwrap().query_row("SELECT count(*) FROM demo", [], |r| r.get::<_, i64>(0)).unwrap()
+    };
     assert_eq!(count(&file), 1);
     assert_eq!(count(&dir.path().join("before-w16d-r2-message-cleanup-1.sqlite")), 2);
     assert!(!file.with_extension("sqlite.partial").exists());
@@ -172,7 +159,10 @@ fn snapshot_leaves_another_openers_staging_file_untouched() {
     let legacy = file.with_extension("sqlite.partial");
     std::fs::write(&legacy, b"in flight").unwrap();
     snapshot(&db, dir.path()).unwrap();
-    assert_eq!(Connection::open(&file).unwrap().query_row("SELECT count(*) FROM demo", [], |r|r.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(
+        Connection::open(&file).unwrap().query_row("SELECT count(*) FROM demo", [], |r| r.get::<_, i64>(0)).unwrap(),
+        1
+    );
     assert_eq!(std::fs::read(legacy).unwrap(), b"in flight");
 }
 
@@ -194,13 +184,12 @@ fn concurrent_snapshots_publish_both_complete_recovery_points() {
         }
     });
 
-    let mut ids = ["before-w16d-r2-message-cleanup.sqlite", "before-w16d-r2-message-cleanup-1.sqlite"]
-        .map(|name| {
-            Connection::open_with_flags(dir.path().join(name), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .unwrap()
-                .query_row("SELECT id FROM demo", [], |row| row.get::<_, i64>(0))
-                .unwrap()
-        });
+    let mut ids = ["before-w16d-r2-message-cleanup.sqlite", "before-w16d-r2-message-cleanup-1.sqlite"].map(|name| {
+        Connection::open_with_flags(dir.path().join(name), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row("SELECT id FROM demo", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    });
     ids.sort();
     assert_eq!(ids, [1, 2]);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);

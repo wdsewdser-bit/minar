@@ -1,0 +1,44 @@
+{
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+  "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
+  "files": {
+    "includes": [
+      "*.json",
+      "web/**",
+      "bridge/**",
+      "runners/**",
+      "sidecars/**",
+      "scripts/**",
+      "crates/**/*.mjs",
+      "crates/**/*.cjs",
+      "!**/fixtures",
+      "!**/package-lock.json",
+      "!web/public"
+    ]
+  },
+  "formatter": { "indentStyle": "space", "indentWidth": 2, "lineWidth": 120, "lineEnding": "lf" },
+  "assist": { "actions": { "source": { "organizeImports": "on" } } },
+  "linter": {
+    "rules": {
+      "preset": "recommended",
+      "a11y": { "useSemanticElements": "off" },
+      "complexity": { "noImportantStyles": "off" },
+      "style": { "noDescendingSpecificity": "off", "noNonNullAssertion": "off", "useTemplate": "off" },
+      "suspicious": {
+        "noAssignInExpressions": "off",
+        "noConfusingVoidType": "off",
+        "noControlCharactersInRegex": "off"
+      }
+    }
+  },
+  "overrides": [
+    {
+      "includes": ["**/test/**", "**/*.test.*"],
+      "linter": { "rules": { "suspicious": { "noExplicitAny": "off" } } }
+    },
+    {
+      "includes": ["runners/run-code/guest/**"],
+      "linter": { "rules": { "correctness": { "noUnusedVariables": "off" } } }
+    }
+  ]
+}

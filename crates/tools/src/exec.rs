@@ -1,6 +1,6 @@
-//! h.bash 受控进程树执行、exit 0 按特性开关折叠与报错前后 10 行（含栈）提取（W10）。
-//! Controlled h.bash process-tree execution, feature-gated exit-0 compression, and +-10-line error/stack extraction (W10).
+//! Controlled h.bash process-tree execution, feature-gated exit-0 compression, and +-10-line error/stack extraction.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -12,82 +12,78 @@ use serde_json::json;
 
 use crate::files::resolve_workspace_path;
 use crate::jobs::{CancelToken, JobKind, JobRegistry, JobState};
-use crate::windows_process::{
-    run_command_in_job, ProcessControlHooks, ProcessTreeRunConfig, ProcessTreeStatus,
-    DEFAULT_CLEANUP_TIMEOUT, DEFAULT_MAX_CAPTURE_BYTES,
+use crate::process_tree::{
+    run_command_in_job, ProcessControlHooks, ProcessTreeRunConfig, ProcessTreeStatus, DEFAULT_CLEANUP_TIMEOUT,
+    DEFAULT_MAX_CAPTURE_BYTES,
 };
 use crate::ToolsError;
 
 pub mod keeper;
 
-/// 默认 h.bash 命令超时（30 秒）/ Default h.bash timeout (30 seconds).
-pub const DEFAULT_BASH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default h.bash timeout (30 seconds).
+pub(crate) const DEFAULT_BASH_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 报错上下文提取半径（错误前后各 10 行）/ Error context extraction radius (+-10 lines).
-pub const DEFAULT_ERROR_CONTEXT_RADIUS: usize = 10;
+/// Error context extraction radius (+-10 lines).
+pub(crate) const DEFAULT_ERROR_CONTEXT_RADIUS: usize = 10;
 
-/// exit 0 自动折叠阈值配置 / Threshold configuration for silent exit-0 output folding.
+/// Threshold configuration for silent exit-0 output folding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BashCompressConfig {
-    /// 超过该行数时触发折叠 / Fold when line count exceeds this threshold.
+    /// Fold when line count exceeds this threshold.
     pub min_lines: usize,
-    /// 超过该字节数时触发折叠 / Fold when byte count exceeds this threshold.
+    /// Fold when byte count exceeds this threshold.
     pub min_bytes: usize,
-    /// 折叠后保留末尾行数 / Number of trailing lines kept in the compressed summary.
+    /// Number of trailing lines kept in the compressed summary.
     pub tail_lines: usize,
 }
 
 impl Default for BashCompressConfig {
     fn default() -> Self {
-        Self {
-            min_lines: 6,
-            min_bytes: 512,
-            tail_lines: 3,
-        }
+        Self { min_lines: 6, min_bytes: 512, tail_lines: 3 }
     }
 }
 
-/// 命令解释器选择 / Shell selector for h.bash and managed daemons.
+/// Shell selector for h.bash and managed daemons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum BashShell {
-    /// 自动按平台选择（Windows 用 cmd.exe，非 Windows 用 bash -lc）/ Platform default (cmd.exe on Windows, bash -lc on Unix).
+    /// Platform default (cmd.exe on Windows; bash -lc on Unix, or sh -c where there is no bash).
     #[default]
     Auto,
-    /// 显式使用 Windows cmd.exe / Explicit Windows cmd.exe.
+    /// Explicit Windows cmd.exe.
     Cmd,
-    /// 显式使用 Windows PowerShell / Explicit Windows PowerShell.
+    /// Explicit Windows PowerShell.
     PowerShell,
-    /// 显式使用 POSIX sh / Explicit POSIX sh.
+    /// Explicit POSIX sh.
     Sh,
 }
 
-/// h.bash 执行参数 / Execution options for h.bash.
+/// Execution options for h.bash.
 #[derive(Clone, Debug, Default)]
 pub struct BashOptions {
-    /// 相对或工作区内绝对工作目录 / Optional working directory confined to workspace_root.
+    /// Optional working directory confined to workspace_root.
     pub cwd: Option<String>,
-    /// 超时毫秒数（必须 >= 1）/ Optional timeout in milliseconds (must be >= 1).
+    /// Optional timeout in milliseconds (must be >= 1).
     pub timeout_ms: Option<u64>,
-    /// 显式指定 shell / Optional explicit shell override.
+    /// Optional explicit shell override.
     pub shell: BashShell,
     /// Opt in for verification pipelines only. Never change ordinary shell/daemon defaults.
     pub pipefail: bool,
-    /// 可选取消令牌 / Optional cancellation token for preemptive process-tree kill.
+    /// Optional cancellation token for preemptive process-tree kill.
     pub cancel: Option<CancelToken>,
-    /// 显式覆盖是否启用 exit 0 折叠（None 时遵循 HarnessFeatures::enable_bash_compress）/ Override folding toggle.
+    /// Override folding toggle.
     pub compress_override: Option<bool>,
-    /// 自定义折叠阈值配置 / Custom compression threshold config.
+    /// Custom compression threshold config.
     pub compress_config: Option<BashCompressConfig>,
-    /// 单流最大捕获字节数 / Max captured bytes per stream (default 4 MiB).
+    /// Max captured bytes per stream (default 4 MiB).
     pub max_capture_bytes: Option<usize>,
-    /// 清理阶段最大等待超时（None 时默认 1500ms）/ Cleanup deadline after process kill or completion.
+    /// Cleanup deadline after process kill or completion.
     pub cleanup_timeout: Option<Duration>,
-    /// 可注入的进程控制钩子（用于测试 Job 降级、Resume 失败注入等）/ Injectable process-control hooks.
+    /// Injectable process-control hooks.
     pub hooks: ProcessControlHooks,
 }
 
-/// 命令执行结果状态 / Terminal status of an h.bash execution.
+/// Terminal status of an h.bash execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecStatus {
@@ -97,33 +93,33 @@ pub enum ExecStatus {
     Cancelled,
 }
 
-/// 提取出的单段报错上下文（前后 10 行含栈）/ Single extracted error context window (+-10 lines with stack).
+/// Single extracted error context window (+-10 lines with stack).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorSnippet {
-    /// 起始行号（1-based）/ 1-based inclusive start line.
+    /// 1-based inclusive start line.
     pub start_line: usize,
-    /// 结束行号（1-based）/ 1-based inclusive end line.
+    /// 1-based inclusive end line.
     pub end_line: usize,
-    /// 命中的错误/栈特征行号（1-based）/ 1-based matched error/stack anchor lines.
+    /// 1-based matched error/stack anchor lines.
     pub match_lines: Vec<usize>,
-    /// 截取出的原始上下文文本 / Extracted context text slice.
+    /// Extracted context text slice.
     pub text: String,
 }
 
-/// 报错上下文提取完整结果 / Complete error context extraction report.
+/// Complete error context extraction report.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorExtract {
-    /// 合并后的可读错误上下文 / Merged human/model-readable error context.
+    /// Merged human/model-readable error context.
     pub rendered: String,
-    /// 各个不重叠窗口片段 / Disjoint merged context windows.
+    /// Disjoint merged context windows.
     pub snippets: Vec<ErrorSnippet>,
-    /// 原始总行数 / Total lines in the inspected output.
+    /// Total lines in the inspected output.
     pub total_lines: usize,
-    /// 命中的错误特征行号列表（1-based）/ 1-based detected error lines.
+    /// 1-based detected error lines.
     pub error_lines_detected: Vec<usize>,
 }
 
-/// h.bash 返回结构 / Return payload of h.bash.
+/// Return payload of h.bash.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BashResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -132,58 +128,51 @@ pub struct BashResult {
     pub status: ExecStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// Says what `status` says. Kept, as `cancelled` is, for the pages and scripts that read this flag.
     pub timed_out: bool,
     pub cancelled: bool,
     pub compressed: bool,
     pub stdout: String,
     pub stderr: String,
-    /// 送给模型阅读的最终输出（exit 0 时按开关折叠，报错时为前后 10 行含栈提取）/ Final rendered output.
+    /// Final rendered output.
     pub output: String,
     pub stdout_lossy: bool,
     pub stderr_lossy: bool,
-    /// stdout 是否在 max_capture_bytes 处被截断 / Whether stdout exceeded max_capture_bytes and was truncated.
+    /// Whether stdout exceeded max_capture_bytes and was truncated.
     #[serde(default)]
     pub stdout_truncated: bool,
-    /// stderr 是否在 max_capture_bytes 处被截断 / Whether stderr exceeded max_capture_bytes and was truncated.
+    /// Whether stderr exceeded max_capture_bytes and was truncated.
     #[serde(default)]
     pub stderr_truncated: bool,
-    /// 进程树/管道清理是否超时未完全收尾 / Whether post-kill cleanup exceeded cleanup_timeout and moved to reaper.
+    /// Whether post-kill cleanup exceeded cleanup_timeout and moved to reaper.
     #[serde(default)]
     pub cleanup_incomplete: bool,
-    /// 非致命运行时告警（Job 降级、输出截断、清理超时）/ Non-fatal warnings (Job fallback, truncation, incomplete cleanup).
+    /// Non-fatal warnings (Job fallback, truncation, incomplete cleanup).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// Not in the result that scripts and the model get: `output` is its text.
     #[serde(skip)]
-    pub raw_stdout: Vec<u8>,
-    #[serde(skip)]
-    pub raw_stderr: Vec<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_context: Option<ErrorExtract>,
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_ref: Option<BlobRef>,
-    /// 存储中记录截断标记与告警的 JSON 元数据引用 / Blob ref to output metadata (truncated flags & warnings).
+    /// Blob ref to output metadata (truncated flags & warnings).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_meta_ref: Option<BlobRef>,
-    /// 会话作用域的不透明证据句柄（由网关按会话账本签发）/ Opaque session-scoped evidence handle.
+    /// Opaque session-scoped evidence handle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_handle: Option<String>,
-    /// 失败路径附带的简短 evidence_slice 调用提示 / Short evidence_slice call hint on failure paths.
+    /// Short evidence_slice call hint on failure paths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_hint: Option<String>,
 }
 
-/// 校验并将 cwd 解析为工作区内存在的目录 / Validate and resolve cwd inside workspace_root.
-pub(crate) fn resolve_workspace_cwd(
-    workspace_root: &Path,
-    cwd: Option<&str>,
-) -> Result<PathBuf, ToolsError> {
+/// Validate and resolve cwd inside workspace_root.
+pub(crate) fn resolve_workspace_cwd(workspace_root: &Path, cwd: Option<&str>) -> Result<PathBuf, ToolsError> {
     let target = match cwd {
         Some(raw) => {
             if raw.trim().is_empty() {
-                return Err(ToolsError::InvalidArgument(
-                    "cwd must not be empty when provided".to_owned(),
-                ));
+                return Err(ToolsError::InvalidArgument("cwd must not be empty when provided".to_owned()));
             }
             let wp = resolve_workspace_path(workspace_root, raw)?;
             wp.abs
@@ -192,52 +181,41 @@ pub(crate) fn resolve_workspace_cwd(
     };
 
     if !target.exists() {
-        return Err(ToolsError::NotFound {
-            path: target.display().to_string(),
-        });
+        return Err(ToolsError::NotFound { path: target.display().to_string() });
     }
     if !target.is_dir() {
-        return Err(ToolsError::InvalidArgument(format!(
-            "cwd is not a directory: {}",
-            target.display()
-        )));
+        return Err(ToolsError::InvalidArgument(format!("cwd is not a directory: {}", target.display())));
     }
     Ok(target)
 }
 
-/// 构造受控子进程 Command（共用于 h.bash 与 daemon_start）/ Build a shell Command for Windows/Unix.
-pub(crate) fn build_shell_command(
-    cmd_str: &str,
-    cwd: &Path,
-    shell: BashShell,
-) -> Result<Command, ToolsError> {
+/// Alpine and other small systems come without bash.
+fn has_bash(path: Option<&OsStr>) -> bool {
+    path.is_none_or(|path| std::env::split_paths(path).any(|dir| dir.join("bash").is_file()))
+}
+
+/// Build a shell Command for Windows/Unix.
+pub(crate) fn build_shell_command(cmd_str: &str, cwd: &Path, shell: BashShell) -> Result<Command, ToolsError> {
     shell_command(cmd_str, cwd, shell, false)
 }
 
-fn shell_command(
-    cmd_str: &str,
-    cwd: &Path,
-    shell: BashShell,
-    pipefail: bool,
-) -> Result<Command, ToolsError> {
+fn shell_command(cmd_str: &str, cwd: &Path, shell: BashShell, pipefail: bool) -> Result<Command, ToolsError> {
     if pipefail && (cfg!(windows) || shell != BashShell::Auto) {
         return Err(ToolsError::InvalidArgument(
-            "pipefail requires the default Unix Bash shell; otherwise run the check directly and inspect exit_code".into(),
+            "pipefail requires the default Unix Bash shell; otherwise run the check directly and inspect exit_code"
+                .into(),
         ));
     }
     if cmd_str.trim().is_empty() {
-        return Err(ToolsError::InvalidArgument(
-            "command must not be empty".to_owned(),
-        ));
+        return Err(ToolsError::InvalidArgument("command must not be empty".to_owned()));
     }
     if cmd_str.contains('\0') {
-        return Err(ToolsError::InvalidArgument(
-            "command must not contain NUL bytes".to_owned(),
-        ));
+        return Err(ToolsError::InvalidArgument("command must not contain NUL bytes".to_owned()));
     }
 
     let resolved = match shell {
         BashShell::Auto if cfg!(windows) => BashShell::Cmd,
+        BashShell::Auto if !pipefail && !has_bash(std::env::var_os("PATH").as_deref()) => BashShell::Sh,
         other => other,
     };
 
@@ -248,7 +226,8 @@ fn shell_command(
                 use std::os::windows::process::CommandExt;
                 if cmd_str.contains('\n') || cmd_str.contains('\r') {
                     return Err(ToolsError::InvalidArgument(
-                        "cmd.exe single-line command cannot contain raw newlines; use PowerShell shell or && chaining".to_owned(),
+                        "cmd.exe single-line command cannot contain raw newlines; use PowerShell shell or && chaining"
+                            .to_owned(),
                     ));
                 }
                 let mut c = harness_process::command("cmd.exe");
@@ -258,19 +237,21 @@ fn shell_command(
             #[cfg(not(windows))]
             {
                 let _ = cmd_str;
-                return Err(ToolsError::InvalidArgument(
-                    "cmd.exe shell is only available on Windows".to_owned(),
-                ));
+                return Err(ToolsError::InvalidArgument("cmd.exe shell is only available on Windows".to_owned()));
             }
         }
         BashShell::PowerShell => {
-            let mut c = harness_process::command(if cfg!(windows) {
-                "powershell.exe"
-            } else {
-                "pwsh"
-            });
-            let script = format!("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; {cmd_str}");
+            let mut c = harness_process::command(if cfg!(windows) { "powershell.exe" } else { "pwsh" });
+            // PowerShell ends with 1 for any failure of the last command: pass on the code of the program instead.
+            // Get-Variable, because under strict mode reading a variable that was never set is an error of its own.
+            let script = format!(
+                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; {cmd_str}
+if (-not $?) {{ $code = Get-Variable LASTEXITCODE -ValueOnly -ErrorAction Ignore; if ($code) {{ exit $code }}; exit 1 }}"
+            );
             c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+            if let Some(inherited) = std::env::var_os("PSModulePath").filter(|_| cfg!(windows)) {
+                c.env("PSModulePath", without_powershell_7(&inherited));
+            }
             c
         }
         BashShell::Auto => {
@@ -294,13 +275,21 @@ fn shell_command(
     Ok(command)
 }
 
+/// The folders where Windows PowerShell looks for its modules. PowerShell 7 puts its own folder in front, and every
+/// program started from it, like Minar, hands that on. Windows PowerShell cannot load what it finds there, and then has
+/// no Get-FileHash, New-Guid or Get-Acl.
+fn without_powershell_7(module_path: &OsStr) -> OsString {
+    let folders = std::env::split_paths(module_path).filter(|folder| !folder.with_file_name("pwsh.dll").is_file());
+    std::env::join_paths(folders).unwrap_or_else(|_| module_path.to_owned())
+}
+
 #[cfg(windows)]
 fn cmd_raw_arg(cmd: &str) -> String {
     format!("/D /S /C \"chcp 65001 >nul & {cmd}\"")
 }
 
-/// 按特性开关与阈值对 exit 0 清洁输出执行静默折叠 / Fold clean exit-0 output when enabled and above threshold.
-pub fn fold_exit_zero_output(text: &str, config: &BashCompressConfig) -> (String, bool) {
+/// Fold clean exit-0 output when enabled and above threshold.
+pub(crate) fn fold_exit_zero_output(text: &str, config: &BashCompressConfig) -> (String, bool) {
     if text.is_empty() {
         return (String::new(), false);
     }
@@ -313,11 +302,7 @@ pub fn fold_exit_zero_output(text: &str, config: &BashCompressConfig) -> (String
 
     let keep = config.tail_lines.min(total_lines);
     let omitted_lines = total_lines.saturating_sub(keep);
-    let tail_slice = if keep > 0 {
-        lines[total_lines - keep..].join("\n")
-    } else {
-        String::new()
-    };
+    let tail_slice = if keep > 0 { lines[total_lines - keep..].join("\n") } else { String::new() };
 
     let summary = if tail_slice.is_empty() {
         format!("[bash exit 0 compressed: {total_lines} lines ({total_bytes} bytes) omitted]")
@@ -378,9 +363,8 @@ fn is_stack_frame(line: &str) -> bool {
     false
 }
 
-/// 在报错输出中提取每个错误/栈特征行前后 radius 行（默认前后 10 行，含栈帧），合并重叠窗口。
 /// Extract +-radius lines (default +-10) around each error/stack line, preserving stack traces and merging overlaps.
-pub fn extract_error_context(text: &str, radius: usize) -> ErrorExtract {
+pub(crate) fn extract_error_context(text: &str, radius: usize) -> ErrorExtract {
     if text.is_empty() {
         return ErrorExtract {
             rendered: String::new(),
@@ -415,7 +399,7 @@ pub fn extract_error_context(text: &str, radius: usize) -> ErrorExtract {
         raw_windows.push((start, end, Vec::new()));
     }
 
-    // 合并重叠或相邻窗口 / Merge overlapping or adjacent windows.
+    // Merge overlapping or adjacent windows.
     let mut merged: Vec<(usize, usize, Vec<usize>)> = Vec::new();
     for (s, e, matches) in raw_windows {
         if let Some(last) = merged.last_mut() {
@@ -432,20 +416,13 @@ pub fn extract_error_context(text: &str, radius: usize) -> ErrorExtract {
     let mut rendered_parts = Vec::new();
     let mut prev_end = 0usize;
 
-    for (s, e, mut matches) in merged {
-        matches.sort_unstable();
-        matches.dedup();
+    for (s, e, matches) in merged {
         if s > prev_end {
             rendered_parts.push(format!("... [omitted {} lines] ...", s - prev_end));
         }
         let snippet_text = lines[s..e].join("\n");
         rendered_parts.push(snippet_text.clone());
-        snippets.push(ErrorSnippet {
-            start_line: s + 1,
-            end_line: e,
-            match_lines: matches,
-            text: snippet_text,
-        });
+        snippets.push(ErrorSnippet { start_line: s + 1, end_line: e, match_lines: matches, text: snippet_text });
         prev_end = e;
     }
 
@@ -453,19 +430,11 @@ pub fn extract_error_context(text: &str, radius: usize) -> ErrorExtract {
         rendered_parts.push(format!("... [omitted {} lines] ...", total_lines - prev_end));
     }
 
-    ErrorExtract {
-        rendered: rendered_parts.join("\n"),
-        snippets,
-        total_lines,
-        error_lines_detected,
-    }
+    ErrorExtract { rendered: rendered_parts.join("\n"), snippets, total_lines, error_lines_detected }
 }
 
 pub(crate) fn combine_streams(stdout: &str, stderr: &str) -> String {
-    match (
-        stdout.trim_end_matches(&['\r', '\n'][..]),
-        stderr.trim_end_matches(&['\r', '\n'][..]),
-    ) {
+    match (stdout.trim_end_matches(&['\r', '\n'][..]), stderr.trim_end_matches(&['\r', '\n'][..])) {
         ("", "") => String::new(),
         (out, "") => out.to_owned(),
         ("", err) => err.to_owned(),
@@ -481,22 +450,20 @@ pub fn execute_bash(
     store: Option<&Store>,
 ) -> Result<BashResult, ToolsError> {
     if opts.timeout_ms == Some(0) {
-        return Err(ToolsError::InvalidArgument(
-            "timeout_ms must be >= 1".to_owned(),
-        ));
+        return Err(ToolsError::InvalidArgument("timeout_ms must be >= 1".to_owned()));
     }
     let cwd = resolve_workspace_cwd(workspace_root, opts.cwd.as_deref())?;
     let command = shell_command(cmd_str, &cwd, opts.shell, opts.pipefail)?;
 
-    let timeout = opts
-        .timeout_ms
-        .map(Duration::from_millis)
-        .unwrap_or(DEFAULT_BASH_TIMEOUT);
+    let timeout = opts.timeout_ms.map(Duration::from_millis).unwrap_or(DEFAULT_BASH_TIMEOUT);
     let cancel = opts.cancel.clone().unwrap_or_default();
     let max_capture_bytes = opts.max_capture_bytes.unwrap_or(DEFAULT_MAX_CAPTURE_BYTES);
 
     let owns_job = cancel.managed_bash.is_none();
-    let job_id = cancel.managed_bash.clone().unwrap_or_else(|| jobs.register_foreground_job(JobKind::Exec, cmd_str, cancel.clone()));
+    let job_id = cancel
+        .managed_bash
+        .clone()
+        .unwrap_or_else(|| jobs.register_foreground_job(JobKind::Exec, cmd_str, cancel.clone()));
     let job_id_for_pid = job_id.clone();
     let on_pid = move |pid: u32| {
         jobs.set_pid(&job_id_for_pid, pid);
@@ -519,9 +486,10 @@ pub fn execute_bash(
             },
             &cancel,
             Some(&on_pid),
-        ).map_err(ToolsError::Io)
+        )
+        .map_err(ToolsError::Io)
     }
-    .map_err(|err| {
+    .inspect_err(|err| {
         if owns_job {
             jobs.finish_job(
                 &job_id,
@@ -531,13 +499,12 @@ pub fn execute_bash(
                 Some(json!({ "spawn_error": err.to_string() })),
             );
         }
-        err
     })?;
     Ok(render_bash(outcome, opts, features, jobs, store, job_id, owns_job))
 }
 
 fn render_bash(
-    outcome: crate::windows_process::ProcessTreeOutcome,
+    outcome: crate::process_tree::ProcessTreeOutcome,
     opts: BashOptions,
     features: &HarnessFeatures,
     jobs: &JobRegistry,
@@ -577,27 +544,26 @@ fn render_bash(
                 output_ref = Some(blob);
             }
         }
-        let meta = json!({
-            "job_id": job_id.as_str(),
-            "output_ref": output_ref,
-            "max_capture_bytes": max_capture_bytes,
-            "stdout_truncated": outcome.stdout_truncated,
-            "stderr_truncated": outcome.stderr_truncated,
-            "stdout_lossy": outcome.stdout.lossy,
-            "stderr_lossy": outcome.stderr.lossy,
-            "cleanup_incomplete": outcome.cleanup_incomplete,
-            "warnings": warnings,
-        });
-        if let Ok(meta_bytes) = serde_json::to_vec(&meta) {
-            if let Ok(blob) = st.put_blob(&meta_bytes, "application/json") {
-                output_meta_ref = Some(blob);
-            }
+        // Only an output that is not the whole truth needs an explanation beside it.
+        let incomplete =
+            !warnings.is_empty() || outcome.stdout.lossy || outcome.stderr.lossy || outcome.cleanup_incomplete;
+        if incomplete {
+            let meta = json!({
+                "job_id": job_id.as_str(),
+                "output_ref": output_ref,
+                "max_capture_bytes": max_capture_bytes,
+                "stdout_truncated": outcome.stdout_truncated,
+                "stderr_truncated": outcome.stderr_truncated,
+                "stdout_lossy": outcome.stdout.lossy,
+                "stderr_lossy": outcome.stderr.lossy,
+                "cleanup_incomplete": outcome.cleanup_incomplete,
+                "warnings": warnings,
+            });
+            output_meta_ref = st.put_blob(meta.to_string().as_bytes(), "application/json").ok();
         }
     }
 
-    let compress_enabled = opts
-        .compress_override
-        .unwrap_or(features.enable_bash_compress);
+    let compress_enabled = opts.compress_override.unwrap_or(features.enable_bash_compress);
     let compress_cfg = opts.compress_config.unwrap_or_default();
 
     let (mut output, compressed, error_context) = match status {
@@ -613,15 +579,14 @@ fn render_bash(
             let extract = extract_error_context(&combined, DEFAULT_ERROR_CONTEXT_RADIUS);
             let rendered = if extract.rendered.is_empty() {
                 match status {
-                    ExecStatus::TimedOut => format!(
-                        "[bash timed out after {} ms with no captured output]",
-                        outcome.duration_ms
-                    ),
+                    ExecStatus::TimedOut => {
+                        format!("[bash timed out after {} ms with no captured output]", outcome.duration_ms)
+                    }
                     ExecStatus::Cancelled => "[bash cancelled with no captured output]".to_owned(),
-                    ExecStatus::Failed => format!(
-                        "[bash exited with code {:?} and no captured output]",
-                        outcome.exit_code
-                    ),
+                    ExecStatus::Failed => match outcome.exit_code {
+                        Some(code) => format!("[bash exited with code {code} and no captured output]"),
+                        None => "[bash ended with no captured output]".to_owned(),
+                    },
                     ExecStatus::Succeeded => unreachable!(),
                 }
             } else {
@@ -632,24 +597,14 @@ fn render_bash(
     };
 
     if !warnings.is_empty() {
-        let notice = warnings
-            .iter()
-            .map(|w| format!("[warning: {w}]"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        if output.is_empty() {
-            output = notice;
-        } else {
-            if !output.ends_with('\n') {
-                output.push('\n');
-            }
-            output.push_str(&notice);
-        }
+        let notice = warnings.iter().map(|w| format!("[warning: {w}]")).collect::<Vec<_>>().join("\n");
+        output = if output.is_empty() { notice } else { format!("{output}\n{notice}") };
     }
 
     let job_state = match status {
         ExecStatus::Succeeded => JobState::Succeeded,
-        ExecStatus::Failed | ExecStatus::TimedOut => JobState::Failed,
+        ExecStatus::Failed => JobState::Failed,
+        ExecStatus::TimedOut => JobState::TimedOut,
         ExecStatus::Cancelled => JobState::Cancelled,
     };
     let job_err = if job_state == JobState::Succeeded {
@@ -673,7 +628,9 @@ fn render_bash(
     if let Some(m) = &output_meta_ref {
         refs.push(m.clone());
     }
-    if owns_job { jobs.finish_job(&job_id, job_state, outcome.exit_code, refs, job_err); }
+    if owns_job {
+        jobs.finish_job(&job_id, job_state, outcome.exit_code, refs, job_err);
+    }
 
     BashResult {
         file_changes: Vec::new(),
@@ -692,13 +649,81 @@ fn render_bash(
         stderr_truncated: outcome.stderr_truncated,
         cleanup_incomplete: outcome.cleanup_incomplete,
         warnings,
-        raw_stdout: outcome.stdout.raw,
-        raw_stderr: outcome.stderr.raw,
         error_context,
         duration_ms: outcome.duration_ms,
         output_ref,
         output_meta_ref,
         evidence_handle: None,
         evidence_hint: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(range: std::ops::RangeInclusive<usize>) -> String {
+        range.map(|n| format!("line-{n}\n")).collect()
+    }
+
+    #[test]
+    fn long_output_of_a_successful_command_is_folded_to_its_end() {
+        let config = BashCompressConfig::default();
+        assert_eq!(fold_exit_zero_output(&lines(1..=6), &config), (lines(1..=6), false));
+        let (folded, did_fold) = fold_exit_zero_output(&lines(1..=30), &config);
+        assert!(did_fold);
+        let head = "[bash exit 0 compressed: 27/30 lines (231 bytes) omitted; tail 3 lines]";
+        assert_eq!(folded, format!("{head}\nline-28\nline-29\nline-30"));
+    }
+
+    #[test]
+    fn a_failure_shows_the_error_with_its_stack_and_ten_lines_around_it() {
+        let error = "TypeError: boom at runtime\n    at stepOne (app.js:10:5)\n    at main (app.js:22:3)\n";
+        let text = lines(1..=30) + error + &lines(41..=70);
+        let shown = extract_error_context(&text, DEFAULT_ERROR_CONTEXT_RADIUS);
+        let around = lines(21..=30) + error + &lines(41..=50);
+        assert_eq!(shown.rendered, format!("... [omitted 20 lines] ...\n{around}... [omitted 20 lines] ..."));
+        assert_eq!((shown.snippets.len(), shown.error_lines_detected), (1, vec![31]));
+    }
+
+    #[test]
+    fn the_lines_of_a_failure_are_shown_with_their_places() {
+        let five_digits_are_no_frame = "12345: x";
+        for (text, rendered, places, errors) in [
+            (
+                format!("a\nerror: one\nb\nerror: two\nc\nd\n{five_digits_are_no_frame}\ne\n   7: std::main\nf\n"),
+                "a\nerror: one\nb\nerror: two\nc\n... [omitted 2 lines] ...\ne\n   7: std::main\nf",
+                vec![(1, 5, vec![2, 4]), (8, 10, vec![9])],
+                vec![2, 4],
+            ),
+            // Without an error its end says the most.
+            (lines(1..=5), "... [omitted 2 lines] ...\nline-3\nline-4\nline-5", vec![(3, 5, vec![])], vec![]),
+        ] {
+            let shown = extract_error_context(&text, 1);
+            assert_eq!((shown.rendered.as_str(), shown.error_lines_detected), (rendered, errors));
+            let found: Vec<_> =
+                shown.snippets.iter().map(|part| (part.start_line, part.end_line, part.match_lines.clone())).collect();
+            assert_eq!(found, places);
+        }
+    }
+
+    #[test]
+    fn bash_counts_as_there_only_if_the_path_has_it() {
+        let (with, without) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(with.path().join("bash"), "").unwrap();
+        let path = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap();
+        assert!(has_bash(Some(&path(&[without.path(), with.path()]))));
+        assert!(!has_bash(Some(&path(&[without.path()]))));
+        assert!(has_bash(None), "without a PATH the system looks in its own places");
+    }
+
+    #[test]
+    fn windows_powershell_does_not_look_into_the_modules_of_powershell_7() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = |name: &str| dir.path().join(name).join("Modules");
+        std::fs::create_dir(dir.path().join("7")).unwrap();
+        std::fs::write(dir.path().join("7/pwsh.dll"), "").unwrap();
+        let path = |names: &[&str]| std::env::join_paths(names.iter().map(|name| folder(name))).unwrap();
+        assert_eq!(without_powershell_7(&path(&["user", "7", "system"])), path(&["user", "system"]));
     }
 }

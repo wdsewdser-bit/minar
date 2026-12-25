@@ -1,32 +1,43 @@
-//! MCP 服务器配置持久化、运行时连接状态与重连管理。
+//! The settings of the MCP servers: where they are stored, and the calls of the settings page.
 
+use harness_store::{meta, Store};
 use harness_tools::mcp::{validate_mcp_config, McpConfig};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::{auth::Device, runtime_bridge::ProviderRegistry, Error, Result};
 
-const MCP_SETTINGS_META_KEY: &str = "mcp_settings";
+const SETTINGS: &str = "mcp_settings";
+/// Settings that could not be read, kept when new ones take their place.
+const UNREADABLE_SETTINGS: &str = "mcp_settings_unreadable";
 
-pub(crate) fn load_mcp_config_from_store(store: &harness_store::Store) -> McpConfig {
-    store
-        .read_with(|c| {
-            Ok(c.query_row(
-                "SELECT value_json FROM meta WHERE key=?1",
-                [MCP_SETTINGS_META_KEY],
-                |r| r.get::<_, String>(0),
-            )
-            .ok())
-        })
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<McpConfig>(&raw).ok())
-        .filter(|cfg| validate_mcp_config(cfg).is_ok())
-        .unwrap_or_else(McpConfig::default_with_anode_example)
+/// The stored settings, empty ones when nothing is stored, or why they cannot be used.
+fn stored_config(store: &Store) -> std::result::Result<McpConfig, String> {
+    let raw = store.read_with(|c| meta::get_raw(c, SETTINGS)).map_err(|error| error.to_string())?;
+    let Some(raw) = raw else { return Ok(McpConfig::default()) };
+    let config = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    validate_mcp_config(&config)?;
+    Ok(config)
 }
 
 impl ProviderRegistry {
+    /// Starts the stored MCP servers. Settings that this version cannot read start none: they stay stored, and the
+    /// settings page says what is wrong with them.
+    pub(crate) fn start_stored_mcp_servers(&self, store: &Store) {
+        let mut settings_error = self.mcp_settings_error.lock().expect("MCP settings");
+        let config = stored_config(store);
+        *settings_error = config.as_ref().err().cloned();
+        if let Some(error) = &*settings_error {
+            eprintln!("the MCP settings cannot be used, no MCP server is started: {error}");
+        }
+        self.mcp_host.apply_config_background(config.unwrap_or_default());
+    }
+
     pub fn mcp_get(&self) -> Value {
-        self.mcp_host.settings_json()
+        let mut state = self.mcp_host.settings_json();
+        if let Some(error) = &*self.mcp_settings_error.lock().expect("MCP settings") {
+            state["config_error"] = json!(error);
+        }
+        state
     }
 
     pub async fn mcp_set(&self, device: &Device, params: Value) -> Result<Value> {
@@ -37,16 +48,21 @@ impl ProviderRegistry {
             return Err(Error::invalid());
         }
         let serialized = serde_json::to_string(&cfg).map_err(|_| Error::internal())?;
-        let _write = self.mcp_settings_write.lock().expect("MCP settings write");
-        let store = self.store().ok_or_else(Error::internal)?;
-        store.write_with(move |tx, _| {
-            tx.execute(
-                "INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-                [MCP_SETTINGS_META_KEY, serialized.as_str()],
-            )?;
-            Ok(())
-        })?;
-        self.mcp_host.apply_config_background(cfg);
+        {
+            let mut settings_error = self.mcp_settings_error.lock().expect("MCP settings");
+            let unreadable = settings_error.is_some();
+            let store = self.store().ok_or_else(Error::internal)?;
+            store.write_with(move |tx, _| {
+                if unreadable {
+                    if let Some(old) = meta::get_raw(tx, SETTINGS)? {
+                        meta::set_raw(tx, UNREADABLE_SETTINGS, &old)?;
+                    }
+                }
+                meta::set_raw(tx, SETTINGS, &serialized)
+            })?;
+            *settings_error = None;
+            self.mcp_host.apply_config_background(cfg);
+        }
         Ok(self.mcp_get())
     }
 
@@ -64,8 +80,7 @@ impl ProviderRegistry {
             }
             Some(_) => return Err(Error::invalid()),
         };
-        self.mcp_host.reconnect_server_background(server.as_deref())
-            .map_err(|_| Error::invalid())?;
+        self.mcp_host.reconnect_server_background(server.as_deref()).map_err(|_| Error::invalid())?;
         Ok(self.mcp_get())
     }
 }

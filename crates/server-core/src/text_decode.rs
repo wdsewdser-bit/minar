@@ -15,13 +15,7 @@ pub fn decode_text(bytes: &[u8]) -> String {
 pub fn plain_text(blocks: &[Block]) -> String {
     blocks
         .iter()
-        .filter_map(|b| {
-            if let Block::Text { text } = b {
-                Some(text.as_str())
-            } else {
-                None
-            }
-        })
+        .filter_map(|b| if let Block::Text { text } = b { Some(text.as_str()) } else { None })
         .collect::<Vec<_>>()
         .join("\n")
 }

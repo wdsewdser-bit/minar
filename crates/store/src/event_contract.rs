@@ -3,18 +3,9 @@
 use harness_types::PERSISTENT_EVENT_TYPES;
 use rusqlite::Connection;
 
-// The frozen SPEC 1.4 list has 37 kinds. Four additional struct variants
-// appear in PersistentEvent, and live parts/session directory use raw objects.
-// Other extensions and new event versions retain their own payload contracts.
-const EXTRA_OBJECTS: &[&str] = &[
-    "context.handoff_advised",
-    "input.dispatching",
-    "input.uncertain",
-    "provider.warning",
-    "message.part",
-    "session.listed",
-    "session.deleted",
-];
+// Kinds without a PersistentEvent variant whose payload is an object as well. Other extensions and
+// newer event versions keep their own payload contracts.
+const EXTRA_OBJECTS: &[&str] = &["message.part", "session.listed", "session.deleted"];
 
 pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
     // Only compile-time type names enter this DDL, never an event or user value.
@@ -45,25 +36,17 @@ mod tests {
             INSERT INTO event VALUES ('legacy','message.part',1,'null');",
         )
         .unwrap();
-        let schema = || {
-            db.query_row("PRAGMA main.schema_version", [], |r| r.get::<_, i64>(0))
-                .unwrap()
-        };
+        let schema = || db.query_row("PRAGMA main.schema_version", [], |r| r.get::<_, i64>(0)).unwrap();
         let before = schema();
         install(&db).unwrap();
         assert_eq!(schema(), before);
         assert_eq!(
-            db.query_row(
-                "SELECT payload_json FROM event WHERE event_id='legacy'",
-                [],
-                |r| r.get::<_, String>(0)
-            )
-            .unwrap(),
+            db.query_row("SELECT payload_json FROM event WHERE event_id='legacy'", [], |r| r.get::<_, String>(0))
+                .unwrap(),
             "null"
         );
         for kind in PERSISTENT_EVENT_TYPES.iter().chain(EXTRA_OBJECTS) {
-            let append =
-                |body: &str| db.execute("INSERT INTO event VALUES ('id',?1,1,?2)", (kind, body));
+            let append = |body: &str| db.execute("INSERT INTO event VALUES ('id',?1,1,?2)", (kind, body));
             assert_eq!(append(" \n{}").unwrap(), 1);
             assert!(append("[]").is_err(), "{kind}");
         }

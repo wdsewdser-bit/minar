@@ -5,12 +5,7 @@ use harness_providers::agy_accounts::AgyAccountError;
 use serde_json::Value;
 
 impl RuntimeService {
-    pub async fn agy_accounts_command(
-        &self,
-        device: &Device,
-        method: &str,
-        params: Value,
-    ) -> Result<Value> {
+    pub async fn agy_accounts_command(&self, device: &Device, method: &str, params: Value) -> Result<Value> {
         device.require(harness_types::DeviceScope::Manage)?;
         let session = &self.registry.agy_accounts;
         let result: std::result::Result<Value, AgyAccountError> = match method {
@@ -21,36 +16,22 @@ impl RuntimeService {
                 _ => return Err(Error::invalid()),
             },
             "agy.import" => {
-                let raw_json = params["json"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(Error::invalid)?;
+                let raw_json =
+                    params["json"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(Error::invalid)?;
                 session.import_credentials(raw_json).await
             }
             "agy.submit_code" => {
-                let code = params["code"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(Error::invalid)?;
+                let code =
+                    params["code"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(Error::invalid)?;
                 session.submit_code(code).await
             }
             "agy.cancel_login" => Ok(session.cancel_login()),
             "agy.switch" => {
-                let key = params["key"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(Error::invalid)?;
+                let key = params["key"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(Error::invalid)?;
                 session.switch_account(key)
             }
             "agy.delete" => {
-                let key = params["key"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(Error::invalid)?;
+                let key = params["key"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(Error::invalid)?;
                 session.delete_account(key)
             }
             "agy.set_auto_rotate" => {

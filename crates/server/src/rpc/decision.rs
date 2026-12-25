@@ -3,14 +3,15 @@
 use harness_types::{DeviceScope::*, RpcMethod::*};
 
 use super::registry::Route;
-use crate::Error;
 use serde_json::{json, Value};
 
 // A reader can inspect readiness, but the saved key inventory is management data.
 fn scoped_state(mut state: Value, manage: bool) -> Value {
     if !manage {
         for key in state["keys"].as_array_mut().into_iter().flatten() {
-            if let Some(key) = key.as_object_mut() { key.remove("suffix"); }
+            if let Some(key) = key.as_object_mut() {
+                key.remove("suffix");
+            }
         }
         state["saved_keys"] = json!([]);
         state["environment_keys"] = json!([]);
@@ -22,29 +23,21 @@ pub(super) const ROUTES: &[Route] = &[
     Route::runtime(
         DecisionGet,
         Read,
-        handler!(|server, device, _, _| match &server.runtime {
-            Some(rt) => Ok(scoped_state(rt.registry.decision_get(), device.scopes.contains(&Manage))),
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
+        handler!(|rt, device, _, _| Ok(scoped_state(rt.registry.decision_get(), device.scopes.contains(&Manage)))),
     ),
+    Route::runtime(DecisionSet, Manage, handler!(|rt, device, _, params| rt.registry.decision_set(device, params))),
     Route::runtime(
-        DecisionSet,
+        DecisionKeyDelete,
         Manage,
-        handler!(|server, device, _, params| match &server.runtime {
-            Some(rt) => rt.registry.decision_set(device, params),
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
+        handler!(|rt, device, _, params| rt.registry.decision_key_delete(device, params)),
     ),
-    // Focus-triggered, throttled warm-up; the call returns immediately.
+    // The page calls it when it gets the focus (throttled); it does not wait for the connection.
     Route::runtime(
         DecisionWarm,
         Read,
-        handler!(|server, _, _, _| match &server.runtime {
-            Some(rt) => {
-                rt.registry.decision.warm();
-                Ok(json!({"ok":true}))
-            }
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        handler!(|rt, _, _, _| {
+            rt.registry.decision.warm();
+            Ok(json!({"ok":true}))
         }),
     ),
 ];

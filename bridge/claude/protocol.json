@@ -3,7 +3,6 @@
   "operations": [
     "ping",
     "initialize",
-    "start",
     "hot_arm",
     "hot_park_stream",
     "hot_park_wait",
@@ -12,7 +11,6 @@
     "hot_terminate",
     "usage",
     "status",
-    "capabilities",
     "cache_baseline",
     "restore_cache_baseline",
     "cache_keepalive",
@@ -21,7 +19,6 @@
     "steer",
     "interrupt",
     "strip_tail",
-    "shutdown",
-    "stop"
+    "shutdown"
   ]
 }

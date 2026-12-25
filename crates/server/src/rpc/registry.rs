@@ -1,113 +1,67 @@
-//! Combine method fragments for dispatch and the initialize capability list.
+//! The table of RPC methods: who may call each one, what answers it, and which ones a server offers.
 
-use std::{future::Future, pin::Pin};
+use std::sync::Arc;
 
+use futures_util::future::BoxFuture;
 use harness_types::{DeviceScope, RpcMethod};
 use serde_json::Value;
 
-use crate::{auth::Device, Error, Result, Server};
+use crate::{auth::Device, runtime_bridge::RuntimeService, Error, HotPermit, Result, Server};
 
-type AsyncHandler = for<'a> fn(
-    &'a Server,
-    &'a Device,
-    &'static str,
-    Value,
-) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
+pub(super) type Runtime = Arc<RuntimeService>;
 
-#[derive(Clone, Copy)]
-pub(super) enum Handler {
-    Blocking(fn(&Server, &Device, &'static str, Value) -> Result<Value>),
-    Async(AsyncHandler),
+/// `S` is what the handler works on: the server, or the runtime for a method that needs one.
+pub(super) enum Handler<S: 'static> {
+    Blocking(fn(&S, &Device, &'static str, Value) -> Result<Value>),
+    Async(for<'a> fn(&'a S, &'a Device, &'static str, Value) -> BoxFuture<'a, Result<Value>>),
 }
 
-#[derive(Clone, Copy)]
-enum Availability {
-    Always,
-    Runtime,
-    Hidden,
+enum Target {
+    Server(Handler<Server>),
+    Runtime(Handler<Runtime>),
+    /// Answered by the connection, because the call changes the state of the connection.
+    Connection,
 }
 
 pub(super) struct Route {
     method: RpcMethod,
     scope: DeviceScope,
-    availability: Availability,
-    handler: Option<Handler>,
+    target: Target,
+    parallel: bool,
 }
 
 impl Route {
-    pub(super) const fn core(method: RpcMethod, scope: DeviceScope, handler: Handler) -> Self {
-        Self {
-            method,
-            scope,
-            availability: Availability::Always,
-            handler: Some(handler),
-        }
+    const fn new(method: RpcMethod, scope: DeviceScope, target: Target) -> Self {
+        Self { method, scope, target, parallel: false }
     }
 
-    pub(super) const fn runtime(method: RpcMethod, scope: DeviceScope, handler: Handler) -> Self {
-        Self {
-            method,
-            scope,
-            availability: Availability::Runtime,
-            handler: Some(handler),
-        }
+    pub(super) const fn core(method: RpcMethod, scope: DeviceScope, handler: Handler<Server>) -> Self {
+        Self::new(method, scope, Target::Server(handler))
     }
 
-    pub(super) const fn transport(method: RpcMethod, scope: DeviceScope, advertised: bool) -> Self {
-        let availability = if advertised {
-            Availability::Always
-        } else {
-            Availability::Hidden
-        };
-        Self {
-            method,
-            scope,
-            availability,
-            handler: None,
-        }
+    pub(super) const fn runtime(method: RpcMethod, scope: DeviceScope, handler: Handler<Runtime>) -> Self {
+        Self::new(method, scope, Target::Runtime(handler))
     }
 
-    pub(super) const fn unsupported(method: RpcMethod, scope: DeviceScope) -> Self {
-        Self {
-            method,
-            scope,
-            availability: Availability::Hidden,
-            handler: None,
-        }
+    pub(super) const fn connection(method: RpcMethod, scope: DeviceScope) -> Self {
+        Self::new(method, scope, Target::Connection)
+    }
+
+    /// For a read that changes nothing: it may finish before earlier reads of its connection, and it is
+    /// answered while a hot deploy holds changes back. The Read scope alone does not say that:
+    /// `session.get` can write an audit row, because it warms the decision pool.
+    pub(super) const fn parallel(mut self) -> Self {
+        self.parallel = true;
+        self
+    }
+
+    const fn is_blocking(&self) -> bool {
+        matches!(self.target, Target::Server(Handler::Blocking(_)) | Target::Runtime(Handler::Blocking(_)))
     }
 }
 
-/// String-keyed extension routes for methods added outside `harness_types::RpcMethod`.
-pub(super) struct ExtRoute {
-    method: &'static str,
-    scope: DeviceScope,
-    availability: Availability,
-    handler: Handler,
-}
-
-impl ExtRoute {
-    pub(super) const fn always(method: &'static str, scope: DeviceScope, handler: Handler) -> Self {
-        Self {
-            method,
-            scope,
-            availability: Availability::Always,
-            handler,
-        }
-    }
-
-    pub(super) const fn runtime(method: &'static str, scope: DeviceScope, handler: Handler) -> Self {
-        Self {
-            method,
-            scope,
-            availability: Availability::Runtime,
-            handler,
-        }
-    }
-}
-
-// Preserve the order of advertised capabilities independently of the protocol enum order.
-const FRAGMENTS: &[&[Route]] = &[
-    super::transport::ROUTES,
+const ROUTES: &[&[Route]] = &[
+    super::connection::ROUTES,
     super::replay::ROUTES,
     super::devices::ROUTES,
     super::sessions::ROUTES,
@@ -116,149 +70,129 @@ const FRAGMENTS: &[&[Route]] = &[
     super::catalog::ROUTES,
     super::metering::ROUTES,
     super::decision::ROUTES,
-    super::keepalive::ROUTES,
-    super::mcp::ROUTES,
     super::workbench::ROUTES,
-    super::unwired::ROUTES,
+    super::automation::ROUTES,
+    super::system::ROUTES,
 ];
 
-const EXT_FRAGMENTS: &[&[ExtRoute]] = &[super::automation::EXT_ROUTES, super::system::EXT_ROUTES];
-
-// Every protocol method must appear exactly once, even if this server cannot handle it.
+// Every method of the protocol has exactly one route.
 const _: () = {
     let mut seen = [false; RpcMethod::ALL.len()];
     let mut count = 0;
     let mut i = 0;
-    while i < FRAGMENTS.len() {
-        let fragment = FRAGMENTS[i];
+    while i < ROUTES.len() {
         let mut j = 0;
-        while j < fragment.len() {
-            let id = fragment[j].method as usize;
-            assert!(!seen[id], "duplicate RPC method registration");
-            seen[id] = true;
+        while j < ROUTES[i].len() {
+            let route = &ROUTES[i][j];
+            assert!(!seen[route.method as usize], "an RPC method has two routes");
+            assert!(!route.parallel || route.is_blocking(), "a parallel read runs on a blocking thread");
+            seen[route.method as usize] = true;
             j += 1;
         }
-        count += fragment.len();
+        count += ROUTES[i].len();
         i += 1;
     }
-    assert!(count == seen.len(), "missing RPC method registration");
+    assert!(count == seen.len(), "an RPC method has no route");
 };
 
 fn routes() -> impl Iterator<Item = &'static Route> {
-    FRAGMENTS.iter().flat_map(|fragment| fragment.iter())
+    ROUTES.iter().copied().flatten()
 }
 
-fn ext_routes() -> impl Iterator<Item = &'static ExtRoute> {
-    EXT_FRAGMENTS.iter().flat_map(|fragment| fragment.iter())
+fn find(method: &str) -> Option<&'static Route> {
+    routes().find(|route| route.method.as_str() == method)
 }
 
-pub(super) fn advertised_methods(runtime_available: bool) -> Vec<&'static str> {
-    let mut list: Vec<&'static str> = routes()
-        .filter(|route| match route.availability {
-            Availability::Always => true,
-            Availability::Runtime => runtime_available,
-            Availability::Hidden => false,
+fn authorized(device: &Device, method: &str) -> Result<&'static Route> {
+    let route = find(method).ok_or_else(|| Error::rpc(-32601, "METHOD_NOT_FOUND"))?;
+    device.require(route.scope)?;
+    Ok(route)
+}
+
+/// Clients disable a method for good when they get this code, so nothing but a missing part of the server
+/// may answer with it. Use -32019 for an error of the call.
+fn runtime(server: &Server) -> Result<&Runtime> {
+    server.runtime.as_ref().ok_or_else(|| Error::rpc(-32007, "CAPABILITY_UNSUPPORTED"))
+}
+
+pub(super) fn is_parallel(method: &str) -> bool {
+    find(method).is_some_and(|route| route.parallel)
+}
+
+/// The methods that `initialize` offers. It is not one of them: the client has just called it.
+pub(super) fn offered(server: &Server) -> Vec<&'static str> {
+    routes()
+        .filter(|route| match route.target {
+            Target::Server(_) => true,
+            Target::Runtime(_) => server.runtime.is_some(),
+            Target::Connection => route.method != RpcMethod::Initialize,
         })
         .map(|route| route.method.as_str())
-        .collect();
-    list.extend(
-        ext_routes()
-            .filter(|route| match route.availability {
-                Availability::Always => true,
-                Availability::Runtime => runtime_available,
-                Availability::Hidden => false,
-            })
-            .map(|route| route.method),
-    );
-    list
+        .collect()
 }
 
-struct ResolvedRoute {
-    method: &'static str,
-    handler: Option<Handler>,
-}
-
-fn authorized_route(device: &Device, method: &str) -> Result<ResolvedRoute> {
-    if let Some(route) = routes().find(|route| route.method.as_str() == method) {
-        // Known but unwired methods still require their original scope before rejection.
-        device.require(route.scope)?;
-        return Ok(ResolvedRoute {
-            method: route.method.as_str(),
-            handler: route.handler,
-        });
-    }
-    if let Some(ext) = ext_routes().find(|route| route.method == method) {
-        device.require(ext.scope)?;
-        return Ok(ResolvedRoute {
-            method: ext.method,
-            handler: Some(ext.handler),
-        });
-    }
-    Err(Error::rpc(-32601, "METHOD_NOT_FOUND"))
-}
-
-pub(super) fn dispatch_blocking(server: &Server, device: &Device, method: &str, params: Value) -> Result<Value> {
-    let route = authorized_route(device, method)?;
-    match route.handler {
-        Some(Handler::Blocking(handler)) => handler(server, device, route.method, params),
+/// Runs a parallel read on the current thread, which has to be a blocking one.
+pub(super) fn dispatch_parallel(server: &Server, device: &Device, method: &str, params: Value) -> Result<Value> {
+    let route = authorized(device, method)?;
+    match &route.target {
+        Target::Server(Handler::Blocking(handler)) => handler(server, device, route.method.as_str(), params),
+        Target::Runtime(Handler::Blocking(handler)) => handler(runtime(server)?, device, route.method.as_str(), params),
         _ => Err(Error::internal()),
     }
 }
 
 pub(crate) async fn dispatch(server: &Server, device: &Device, method: &str, params: Value) -> Result<Value> {
-    let route = authorized_route(device, method)?;
-    let method = route.method;
-    // Reuse the existing known-pure read list. Read scope alone is insufficient
-    // (session.get can enqueue a decision warm-up).
-    let write=if !super::is_parallel_read(method) {
-        // These wait for a hot drain to end; do that before taking a permit, never while holding one.
-        if matches!(method,"turn.send"|"input.cancel") {
-            if let Some(rt)=&server.runtime { rt.wait_hot_drain().await?; }
+    let route = authorized(device, method)?;
+    match &route.target {
+        Target::Server(handler) => {
+            let permit = admit(server, route).await?;
+            run(handler, server, device, route.method.as_str(), params, permit).await
         }
-        match &server.hot_ingress {Some(g)=>Some(g.admit(format!("rpc {method}")).await?), None=>None}
-    } else {None};
-    match route.handler {
-        Some(Handler::Blocking(handler)) => {
-            let server = server.clone();
-            let device = device.clone();
-            crate::blocking(move || {let _permit=write;handler(&server, &device, method, params)}).await
+        Target::Runtime(handler) => {
+            let runtime = runtime(server)?;
+            // These two wait until a hot drain is over. That comes before the permit: the drain waits for permits.
+            if matches!(route.method, RpcMethod::TurnSend | RpcMethod::InputCancel) {
+                runtime.wait_hot_drain().await?;
+            }
+            let permit = admit(server, route).await?;
+            run(handler, runtime, device, route.method.as_str(), params, permit).await
         }
-        Some(Handler::Async(handler)) => {
-            let held=write.is_some();
-            let _permit=write;
-            crate::HOLDS_HOT_PERMIT.scope(held,handler(server, device, method, params)).await
-        },
-        None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        Target::Connection => Err(Error::rpc(-32600, "INVALID_REQUEST")),
+    }
+}
+
+/// Keeps the snapshot of a hot deploy from being taken in the middle of a change.
+async fn admit(server: &Server, route: &Route) -> Result<Option<HotPermit>> {
+    match &server.hot_ingress {
+        Some(gate) if !route.parallel => Ok(Some(gate.admit(format!("rpc {}", route.method.as_str())).await?)),
+        _ => Ok(None),
+    }
+}
+
+async fn run<S: Clone + Send + Sync + 'static>(
+    handler: &Handler<S>,
+    target: &S,
+    device: &Device,
+    method: &'static str,
+    params: Value,
+    permit: Option<HotPermit>,
+) -> Result<Value> {
+    match *handler {
+        Handler::Blocking(handler) => {
+            let (target, device) = (target.clone(), device.clone());
+            crate::blocking(move || {
+                let _permit = permit;
+                handler(&target, &device, method, params)
+            })
+            .await
+        }
+        Handler::Async(handler) => {
+            let held = permit.is_some();
+            let _permit = permit;
+            crate::HOLDS_HOT_PERMIT.scope(held, handler(target, device, method, params)).await
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::Path;
-
-    fn misuses(dir: &Path, found: &mut Vec<String>) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                misuses(&path, found);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                let text = std::fs::read_to_string(&path).unwrap();
-                for (at, call) in text.match_indices("rpc(") {
-                    let Some(message) = text[at + call.len()..].trim_start().strip_prefix("-32007,") else { continue };
-                    if !message.trim_start().starts_with("\"CAPABILITY_UNSUPPORTED\")") {
-                        found.push(format!("{}: {}", path.display(), message.trim_start().lines().next().unwrap_or_default()));
-                    }
-                }
-            }
-        }
-    }
-
-    // 客户端收到 -32007 会把整个方法标成不支持，所以只有没装配的方法能用它；业务错误用 -32019。
-    // Clients disable the whole method on -32007: only an unwired method may return it.
-    #[test]
-    fn business_errors_never_reuse_the_unsupported_code() {
-        let mut found = Vec::new();
-        misuses(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut found);
-        assert!(found.is_empty(), "use -32019 for business errors: {found:#?}");
-    }
-}
+mod tests;

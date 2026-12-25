@@ -1,30 +1,48 @@
-//! 本机局域网地址探测与来源登记 / Local LAN address discovery and origin registration.
+//! The addresses of this computer in the local network, and the hosts and origins that they add.
 //!
-//! 只接受 RFC1918 私网 IPv4：公网地址的明文 http 永远不会进入白名单。
-//! Only RFC1918 private IPv4 counts; cleartext http for public addresses is never allowlisted.
+//! Only private IPv4 addresses (RFC 1918) count: plain http on a public address is never allowed.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::{
+    collections::HashSet,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+};
 
-/// 私网地址判定（10/8、172.16/12、192.168/16）/ RFC1918 predicate.
+/// Whether a host is a private address: 10/8, 172.16/12 or 192.168/16.
 pub fn is_private_lan_host(host: &str) -> bool {
-    host.parse::<Ipv4Addr>()
-        .map(|ip| ip.is_private() && !ip.is_loopback())
-        .unwrap_or(false)
+    host.parse::<Ipv4Addr>().map(|ip| ip.is_private() && !ip.is_loopback()).unwrap_or(false)
 }
 
-/// 网卡未就绪不影响回环入口，重试可随服务停止取消 / Retry unavailable interfaces without blocking loopback; cancellation follows shutdown.
-pub async fn bind_when_available(addr: SocketAddr, stop: &mut tokio::sync::watch::Receiver<bool>) -> Option<tokio::net::TcpListener> {
-    retry_bind(stop, std::time::Duration::from_secs(10), || tokio::net::TcpListener::bind(addr), || {
-        eprintln!("LAN pending / 等待网卡: {addr}; retry in 10s / 10 秒后重试");
-    }).await
+/// Listens on a LAN address as soon as that works, and tries again until then: a network can come up late. Returns
+/// `None` when the server stops first. `report` gets a reason once, and again only when it is a different one.
+pub async fn bind_when_available(
+    addr: SocketAddr,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    report: impl FnMut(&std::io::Error),
+) -> Option<tokio::net::TcpListener> {
+    retry_bind(stop, std::time::Duration::from_secs(10), || tokio::net::TcpListener::bind(addr), report).await
 }
-async fn retry_bind<F, Fut>(stop: &mut tokio::sync::watch::Receiver<bool>, interval: std::time::Duration, mut bind: F, mut pending: impl FnMut()) -> Option<tokio::net::TcpListener>
-where F: FnMut() -> Fut, Fut: std::future::Future<Output = std::io::Result<tokio::net::TcpListener>> {
+async fn retry_bind<F, Fut>(
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    interval: std::time::Duration,
+    mut bind: F,
+    mut report: impl FnMut(&std::io::Error),
+) -> Option<tokio::net::TcpListener>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<tokio::net::TcpListener>>,
+{
+    let mut reported = None;
     loop {
-        if *stop.borrow() { return None; }
+        if *stop.borrow() {
+            return None;
+        }
         match bind().await {
             Ok(listener) => return Some(listener),
-            Err(_) => pending(),
+            Err(error) if reported == Some(error.kind()) => {}
+            Err(error) => {
+                reported = Some(error.kind());
+                report(&error);
+            }
         }
         tokio::select! {
             _ = stop.wait_for(|stop| *stop) => return None,
@@ -33,7 +51,19 @@ where F: FnMut() -> Fut, Fut: std::future::Future<Output = std::io::Result<tokio
     }
 }
 
-/// 排序权重：192.168/16 最像家用网段 / Home routers most often hand out 192.168/16.
+/// How well a phone reaches an address of this computer, best first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(windows, allow(dead_code, reason = "every address of Windows counts as Adapter"))]
+enum Reach {
+    /// This computer uses the address for the internet, so the router of the network is on that side.
+    DefaultRoute,
+    /// Another adapter: a second network, or the bridge of a virtual machine or a container.
+    Adapter,
+    /// A tunnel such as a VPN. The phone is hardly ever at its other end.
+    Tunnel,
+}
+
+/// Home routers most often hand out 192.168/16.
 fn rank(ip: Ipv4Addr) -> Option<u8> {
     if !ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() {
         return None;
@@ -45,45 +75,47 @@ fn rank(ip: Ipv4Addr) -> Option<u8> {
     })
 }
 
-/// 本机所有可用的局域网 IPv4，按家用常见度排序 / All usable LAN IPv4 addresses, most typical first.
+/// All private IPv4 addresses of this computer. The first one is the best guess for a phone.
 pub fn local_ipv4_addresses() -> Vec<Ipv4Addr> {
-    let mut ips = platform_addresses();
-    ips.retain(|ip| rank(*ip).is_some());
-    ips.sort_by_key(|ip| (rank(*ip).unwrap_or(9), *ip));
-    ips.dedup();
-    ips
+    best_first(platform_addresses())
 }
 
-/// 主局域网地址（二维码与对外展示用）/ Primary LAN address for QR payloads and display.
+fn best_first(found: Vec<(Reach, Ipv4Addr)>) -> Vec<Ipv4Addr> {
+    let mut private: Vec<_> = found.into_iter().filter_map(|(reach, ip)| Some((reach, rank(ip)?, ip))).collect();
+    private.sort_unstable();
+    let mut seen = HashSet::new();
+    private.into_iter().map(|(_, _, ip)| ip).filter(|ip| seen.insert(*ip)).collect()
+}
+
+/// The address in the QR code.
 pub fn primary_lan_address() -> Option<Ipv4Addr> {
     local_ipv4_addresses().into_iter().next()
 }
 
-/// 精确 Host allowlist 条目 / Exact Host allowlist entry.
+/// The host that requests to this address name.
 pub fn host_for(ip: Ipv4Addr, port: u16) -> String {
     format!("{ip}:{port}")
 }
 
-/// 精确 Origin allowlist 条目 / Exact Origin allowlist entry.
+/// The origin of the page that this address serves.
 pub fn origin_for(ip: Ipv4Addr, port: u16) -> String {
     format!("http://{ip}:{port}")
 }
 
-/// 浏览器入口基址 / Browser base URL.
+/// The address of the page.
 pub fn base_url(ip: Ipv4Addr, port: u16) -> String {
     origin_for(ip, port)
 }
 
-/// 监听地址 / Listener socket address.
 pub fn socket_for(ip: Ipv4Addr, port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(ip), port)
 }
 
 #[cfg(windows)]
-fn platform_addresses() -> Vec<Ipv4Addr> {
+fn platform_addresses() -> Vec<(Reach, Ipv4Addr)> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
-        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        IP_ADAPTER_ADDRESSES_LH,
     };
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_UNSPEC, SOCKADDR_IN};
 
@@ -92,7 +124,7 @@ fn platform_addresses() -> Vec<Ipv4Addr> {
     let mut size: u32 = 32 * 1024;
     let mut out = Vec::new();
     for _ in 0..4 {
-        // u64 缓冲保证地址对齐 / A u64 buffer keeps the adapter structs aligned.
+        // A buffer of u64 keeps the structs aligned.
         let mut buf: Vec<u64> = vec![0; (size as usize).div_ceil(8)];
         let size_ref = &mut size;
         let rc = unsafe {
@@ -114,7 +146,7 @@ fn platform_addresses() -> Vec<Ipv4Addr> {
                     let sa = unsafe { &*(entry.Address.lpSockaddr as *const SOCKADDR_IN) };
                     if sa.sin_family == AF_INET {
                         let raw = unsafe { sa.sin_addr.S_un.S_addr };
-                        out.push(Ipv4Addr::from(raw.to_ne_bytes()));
+                        out.push((Reach::Adapter, Ipv4Addr::from(raw.to_ne_bytes())));
                     }
                 }
                 unicast = entry.Next;
@@ -126,19 +158,57 @@ fn platform_addresses() -> Vec<Ipv4Addr> {
     out
 }
 
-#[cfg(not(windows))]
-fn platform_addresses() -> Vec<Ipv4Addr> {
-    use std::net::UdpSocket;
-    let mut out = Vec::new();
-    // 无发包的路由查询：connect 只选出口接口 / Route lookup without traffic.
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("192.0.2.1:9").is_ok() {
-            if let Ok(std::net::SocketAddr::V4(addr)) = sock.local_addr() {
-                out.push(*addr.ip());
-            }
-        }
+#[cfg(unix)]
+fn platform_addresses() -> Vec<(Reach, Ipv4Addr)> {
+    let default_route = default_route_address();
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: list is a valid place for the result.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return default_route.map(|ip| (Reach::DefaultRoute, ip)).into_iter().collect();
     }
+    let mut out = Vec::new();
+    let mut next = list;
+    // SAFETY: the entries and what they point to stay valid until freeifaddrs.
+    while let Some(entry) = unsafe { next.as_ref() } {
+        next = entry.ifa_next;
+        let has = |flag: libc::c_int| entry.ifa_flags as libc::c_int & flag != 0;
+        // A bridge without a running container and an adapter without a cable are up, but not running.
+        if has(libc::IFF_LOOPBACK) || !has(libc::IFF_UP) || !has(libc::IFF_RUNNING) {
+            continue;
+        }
+        // SAFETY: an address is null or valid, and its family says what it is.
+        let ip = unsafe {
+            match entry.ifa_addr.as_ref() {
+                Some(address) if libc::c_int::from(address.sa_family) == libc::AF_INET => {
+                    let address = entry.ifa_addr.cast::<libc::sockaddr_in>().read_unaligned();
+                    Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr))
+                }
+                _ => continue,
+            }
+        };
+        let reach = if has(libc::IFF_POINTOPOINT) {
+            Reach::Tunnel
+        } else if default_route == Some(ip) {
+            Reach::DefaultRoute
+        } else {
+            Reach::Adapter
+        };
+        out.push((reach, ip));
+    }
+    // SAFETY: list comes from getifaddrs, and nothing uses it any more.
+    unsafe { libc::freeifaddrs(list) };
     out
+}
+
+/// The address that this computer uses for the internet. Nothing is sent: connect only chooses the route.
+#[cfg(any(unix, test))]
+fn default_route_address() -> Option<Ipv4Addr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    match socket.local_addr().ok()? {
+        SocketAddr::V4(address) => Some(*address.ip()),
+        SocketAddr::V6(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -146,22 +216,36 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn unavailable_address_retries_then_binds_and_can_be_cancelled() {
+    async fn an_address_is_tried_until_it_works_and_every_new_reason_is_reported_once() {
+        use std::io::ErrorKind::{AddrInUse, AddrNotAvailable};
         let (_stop, mut rx) = tokio::sync::watch::channel(false);
-        let mut attempts = 0;
-        let listener = retry_bind(&mut rx, std::time::Duration::from_millis(1), || {
-            attempts += 1;
-            let first = attempts == 1;
-            async move {
-                if first { Err(std::io::Error::from(std::io::ErrorKind::AddrNotAvailable)) }
-                else { tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await }
-            }
-        }, || {}).await.unwrap();
-        assert_eq!(attempts, 2);
+        let mut attempts = [AddrNotAvailable, AddrNotAvailable, AddrInUse, AddrInUse, AddrInUse].into_iter();
+        let mut reported = Vec::new();
+        let listener = retry_bind(
+            &mut rx,
+            std::time::Duration::from_millis(1),
+            || {
+                let failure = attempts.next();
+                async move {
+                    match failure {
+                        Some(kind) => Err(std::io::Error::from(kind)),
+                        None => tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await,
+                    }
+                }
+            },
+            |error| reported.push(error.kind()),
+        )
+        .await
+        .unwrap();
         assert!(listener.local_addr().unwrap().ip().is_loopback());
+        assert_eq!(reported, [AddrNotAvailable, AddrInUse]);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_stops_does_not_wait_for_an_address() {
         let (stop, mut rx) = tokio::sync::watch::channel(false);
         stop.send(true).unwrap();
-        assert!(bind_when_available("10.255.255.254:8787".parse().unwrap(), &mut rx).await.is_none());
+        assert!(bind_when_available("10.254.253.252:8787".parse().unwrap(), &mut rx, |_| {}).await.is_none());
     }
     #[test]
     fn private_predicate_excludes_public_and_benchmark_ranges() {
@@ -184,30 +268,32 @@ mod tests {
     }
 
     #[test]
-    fn detection_priority_prefers_192_168_then_10_then_172_16() {
-        assert!(rank(Ipv4Addr::new(192, 168, 1, 6)) < rank(Ipv4Addr::new(10, 0, 0, 5)));
-        assert!(rank(Ipv4Addr::new(10, 0, 0, 5)) < rank(Ipv4Addr::new(172, 16, 5, 4)));
-        assert_eq!(rank(Ipv4Addr::new(8, 8, 8, 8)), None);
-        assert_eq!(rank(Ipv4Addr::new(127, 0, 0, 1)), None);
+    fn the_first_address_is_the_one_that_a_phone_most_likely_reaches() {
+        use Reach::{Adapter, DefaultRoute, Tunnel};
+        let ip = |text: &str| text.parse::<Ipv4Addr>().unwrap();
+        let found = [
+            (Tunnel, "192.168.9.9"),
+            (Adapter, "172.17.0.1"),
+            (Adapter, "10.0.0.5"),
+            (Adapter, "192.168.122.1"),
+            (Adapter, "192.168.56.1"),
+            (DefaultRoute, "172.16.5.4"),
+            (Adapter, "8.8.8.8"),
+            (Adapter, "127.0.0.1"),
+            (Adapter, "169.254.3.4"),
+            (Adapter, "172.16.5.4"),
+        ];
+        let expected = ["172.16.5.4", "192.168.56.1", "192.168.122.1", "10.0.0.5", "172.17.0.1", "192.168.9.9"];
+        assert_eq!(best_first(found.map(|(reach, text)| (reach, ip(text))).to_vec()), expected.map(ip));
     }
 
     #[test]
-    fn detected_addresses_keep_detection_priority() {
+    fn the_private_addresses_of_this_computer_are_found_once_each() {
         let ips = local_ipv4_addresses();
-        let mut expected = ips.clone();
-        expected.sort_by_key(|ip| (rank(*ip).unwrap_or(9), *ip));
-        assert_eq!(expected, ips, "detection order must follow rank, not a plain sort");
-    }
-
-    #[test]
-    fn detected_addresses_are_private_and_deduplicated() {
-        let ips = local_ipv4_addresses();
-        let mut sorted = ips.clone();
-        sorted.sort();
-        sorted.dedup();
-        assert_eq!(sorted.len(), ips.len(), "duplicates: {ips:?}");
-        for ip in ips {
-            assert!(ip.is_private() && !ip.is_loopback(), "non-LAN address: {ip}");
+        assert_eq!(ips.iter().collect::<HashSet<_>>().len(), ips.len(), "{ips:?}");
+        assert!(ips.iter().all(|ip| ip.is_private() && !ip.is_loopback()), "{ips:?}");
+        if let Some(own) = default_route_address().filter(Ipv4Addr::is_private) {
+            assert!(ips.contains(&own), "{own} is missing in {ips:?}");
         }
     }
 }

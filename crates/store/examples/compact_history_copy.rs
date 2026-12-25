@@ -1,7 +1,7 @@
 //! Generate a new SQLite copy and compact only that copy.
 use harness_store::{
     apply_migrations,
-    part_compaction::{compact_run, historical_runs},
+    part_packing::{historical_runs, pack_run},
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::{
@@ -20,10 +20,7 @@ fn run(source: &Path, output: &Path) -> Result<(usize, usize)> {
     let source = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     // VACUUM INTO also accepts an existing empty file. Reserve the name
     // exclusively first, so neither an empty file nor a symlink is overwritten.
-    let reservation = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output)?;
+    let reservation = OpenOptions::new().write(true).create_new(true).open(output)?;
     source.execute("VACUUM INTO ?1", [output_str])?;
     drop(source);
     drop(reservation);
@@ -33,7 +30,7 @@ fn run(source: &Path, output: &Path) -> Result<(usize, usize)> {
     let mut deleted = 0;
     for (sid, run) in &runs {
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        deleted += compact_run(&tx, sid, run)?;
+        deleted += pack_run(&tx, sid, run)?;
         tx.commit()?;
     }
     Ok((runs.len(), deleted))
@@ -41,16 +38,10 @@ fn run(source: &Path, output: &Path) -> Result<(usize, usize)> {
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let (Some(s), Some(source), Some(o), Some(output), None) = (
-        args.next(),
-        args.next(),
-        args.next(),
-        args.next(),
-        args.next(),
-    ) else {
-        return Err(
-            "usage: compact_history_copy --source SOURCE.sqlite --output NEW_COPY.sqlite".into(),
-        );
+    let (Some(s), Some(source), Some(o), Some(output), None) =
+        (args.next(), args.next(), args.next(), args.next(), args.next())
+    else {
+        return Err("usage: compact_history_copy --source SOURCE.sqlite --output NEW_COPY.sqlite".into());
     };
     if s != "--source" || o != "--output" {
         return Err("expected --source and --output".into());
@@ -75,10 +66,13 @@ mod tests {
         {
             let mut c = Connection::open(&source).unwrap();
             apply_migrations_with(&mut c, &MIGRATIONS[..12]).unwrap();
-            c.execute_batch(r#"INSERT INTO stream(id,kind,last_seq) VALUES('s','session',4);
+            c.execute_batch(
+                r#"INSERT INTO stream(id,kind,last_seq) VALUES('s','session',4);
                    INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json) VALUES
                    ('a','s',1,'run.started',1,1,'r','{}'),('b','s',2,'message.part',1,2,'r','{"text":"中文"}'),
-                   ('c','s',3,'message.part',1,3,'r','{"text":"🙂"}'),('d','s',4,'run.finished',1,4,'r','{}');"#).unwrap();
+                   ('c','s',3,'message.part',1,3,'r','{"text":"🙂"}'),('d','s',4,'run.finished',1,4,'r','{}');"#,
+            )
+            .unwrap();
         }
         let bytes = std::fs::read(&source).unwrap();
         assert!(run(&source, &source).is_err());
@@ -91,12 +85,7 @@ mod tests {
         assert_eq!(std::fs::read(&source).unwrap(), bytes);
         let c = Connection::open(&output).unwrap();
         assert_eq!(
-            c.query_row(
-                "SELECT count(*) FROM event WHERE type='message.part'",
-                [],
-                |r| r.get::<_, u64>(0)
-            )
-            .unwrap(),
+            c.query_row("SELECT count(*) FROM event WHERE type='message.part'", [], |r| r.get::<_, u64>(0)).unwrap(),
             1
         );
         assert_eq!(
@@ -107,10 +96,6 @@ mod tests {
                 .collect::<String>(),
             "中文🙂"
         );
-        assert_eq!(
-            c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
-                .unwrap(),
-            "ok"
-        );
+        assert_eq!(c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0)).unwrap(), "ok");
     }
 }

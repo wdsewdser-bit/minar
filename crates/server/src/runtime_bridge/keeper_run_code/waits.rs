@@ -1,6 +1,10 @@
 //! Long host waits have their own continuation: preserve the original approval
 //! and child selection, never resend a permission request or consume a result twice.
 use super::*;
+use harness_tools::exec::keeper::KeeperBash;
+use harness_types::JobId;
+use permissions::{PendingPermission, PermissionState};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Approval {
@@ -15,16 +19,16 @@ pub(super) struct Approval {
 
 impl Approval {
     fn capture(manager: &PermissionManager, id: &str) -> Self {
-        let entries = manager.entries.lock().unwrap();
-        let e = &entries[id];
+        let e = manager.entry(id).expect("known approval");
+        let (seq, decision) = e.settled(|state| (state.seq, state.decision.clone()));
         Self {
             id: id.to_owned(),
             session_id: e.session_id.clone(),
             action: e.action.clone(),
             background_child: e.background_child.clone(),
             expires_at_ms: e.expires_at_ms,
-            seq: e.seq,
-            decision: e.resolved_decision.clone(),
+            seq,
+            decision,
         }
     }
 
@@ -37,19 +41,17 @@ impl Approval {
     }
 
     pub(super) fn restore(&self, manager: &PermissionManager, call: &CallId) {
-        manager.entries.lock().unwrap().insert(
-            self.id.clone(),
-            PendingPermission {
-                session_id: self.session_id.clone(),
-                call_id: call.to_string(),
-                background_child: self.background_child.clone(),
-                action: self.action.clone(),
-                expires_at_ms: self.expires_at_ms,
-                seq: self.seq,
-                resolved_decision: self.decision.clone(),
-                waiter: None,
-            },
+        let state = PermissionState { seq: self.seq, decision: self.decision.clone(), waiter: None };
+        let entry = PendingPermission::new(
+            &self.session_id,
+            call.as_str(),
+            &self.action,
+            self.background_child.clone(),
+            self.expires_at_ms,
+            false, // the keeper's checkpoint moves it
+            state,
         );
+        manager.entries.lock().unwrap().insert(self.id.clone(), entry);
     }
 }
 
@@ -69,10 +71,7 @@ impl KeeperCallback<'_> {
             stopped(self.cancel, self.guest)?;
             let token = CancelToken::new();
             let linked = token.clone();
-            let _hook = RpcCancelHookGuard {
-                cancel: Some(parent.clone()),
-                hook_id: parent.register_abort_hook(move || linked.cancel()),
-            };
+            let _hook = parent.on_cancel(move || linked.cancel());
             {
                 let mut programs = states.lock().unwrap();
                 if !matches!(programs.get(id), Some(Program::Running)) {
@@ -87,10 +86,7 @@ impl KeeperCallback<'_> {
             if matches!(programs.get(id), Some(Program::Reading(_))) {
                 programs.insert(id.clone(), Program::Running);
             }
-            if !matches!(result, Err(ToolsError::Cancelled(_)))
-                || !token.is_cancelled()
-                || parent.is_cancelled()
-            {
+            if !matches!(result, Err(ToolsError::Cancelled(_))) || !token.is_cancelled() || parent.is_cancelled() {
                 return result;
             }
         }
@@ -99,13 +95,8 @@ impl KeeperCallback<'_> {
     pub(in crate::runtime_bridge) fn already_launched(&self) -> bool {
         matches!(
             (self.req.name.as_str(), self.wait),
-            (
-                "daemon_start" | "h.daemon_start",
-                HostWait::DaemonReady { .. }
-            ) | (
-                "verify_targets" | "h.verify_targets",
-                HostWait::Verify { .. }
-            )
+            ("daemon_start" | "h.daemon_start", HostWait::DaemonReady { .. })
+                | ("verify_targets" | "h.verify_targets", HostWait::Verify { .. })
         )
     }
 
@@ -116,11 +107,7 @@ impl KeeperCallback<'_> {
         cancel: Option<CancelToken>,
     ) -> std::result::Result<Value, ToolsError> {
         let execute = |args, cancel| {
-            let start = host
-                .gateway
-                .lock()
-                .unwrap()
-                .independent_call(&self.req.name, args, cancel);
+            let start = host.gateway.lock().unwrap().independent_call(&self.req.name, args, cancel);
             start()
         };
         let (Some(ms), Some(port), Some(id)) = (
@@ -135,18 +122,12 @@ impl KeeperCallback<'_> {
             _ => {
                 args.as_object_mut().unwrap().remove("ready_timeout_ms");
                 let reply = execute(args, cancel)?;
-                (
-                    reply,
-                    now_ms().saturating_add(ms.min(i64::MAX as u64) as i64),
-                )
+                (reply, now_ms().saturating_add(ms.min(i64::MAX as u64) as i64))
             }
         };
         let left = Duration::from_millis(deadline_ms.saturating_sub(now_ms()).max(0) as u64);
         let ready = ToolGateway::keeper_daemon_ready(&host.gateway, &id, port, left, || {
-            self.checkpoint(host, || HostWait::DaemonReady {
-                reply: reply.clone(),
-                deadline_ms,
-            })?;
+            self.checkpoint(host, || HostWait::DaemonReady { reply: reply.clone(), deadline_ms })?;
             stopped(self.cancel, self.guest)
         })?;
         reply["ready"] = json!(ready);
@@ -163,45 +144,36 @@ impl KeeperCallback<'_> {
             HostWait::Verify { check, .. } => Some(check),
             _ => None,
         };
-        ToolGateway::verify_targets_keeper(
-            &host.gateway,
-            args,
-            inner.clone(),
-            saved,
-            |check, command| {
-                let shell = match (command, self.wait) {
-                    (None, HostWait::Verify { shell, .. }) => {
-                        if let Some(ready) = &self.cfg.lease_ready {
-                            ready.notify_one();
-                        }
-                        shell.clone()
+        ToolGateway::verify_targets_keeper(&host.gateway, args, inner.clone(), saved, |check, command| {
+            let shell = match (command, self.wait) {
+                (None, HostWait::Verify { shell, .. }) => {
+                    if let Some(ready) = &self.cfg.lease_ready {
+                        ready.notify_one();
                     }
-                    (Some((cmd, mut opts)), _) => {
-                        stopped(self.cancel, self.guest)?;
-                        let left = self.guest.remaining().as_millis().max(1) as u64;
-                        opts.timeout_ms = Some(opts.timeout_ms.unwrap_or(left).min(left));
-                        KeeperBash::start_nested(
-                            &self.runner.workspace_root,
-                            &cmd,
-                            JobId::new(format!(
-                                "{}:verify:{}",
-                                self.cfg.job.record.job_id, self.req.req_id
-                            )),
-                            &opts,
-                            &self.cfg.features,
-                            self.processes,
-                            inner,
-                            None,
-                        )?
-                    }
-                    _ => unreachable!("resume requires a saved verifier"),
-                };
-                self.collect_shell(host, shell, inner, |shell| HostWait::Verify {
-                    check: check.clone(),
-                    shell: shell.clone(),
-                })
-            },
-        )
+                    shell.clone()
+                }
+                (Some((cmd, mut opts)), _) => {
+                    stopped(self.cancel, self.guest)?;
+                    let left = self.guest.remaining().as_millis().max(1) as u64;
+                    opts.timeout_ms = Some(opts.timeout_ms.unwrap_or(left).min(left));
+                    KeeperBash::start_nested(
+                        &self.runner.workspace_root,
+                        &cmd,
+                        JobId::new(format!("{}:verify:{}", self.cfg.job.record.job_id, self.req.req_id)),
+                        &opts,
+                        &self.cfg.features,
+                        self.processes,
+                        inner,
+                        None,
+                    )?
+                }
+                _ => unreachable!("resume requires a saved verifier"),
+            };
+            self.collect_shell(host, shell, inner, |shell| HostWait::Verify {
+                check: check.clone(),
+                shell: shell.clone(),
+            })
+        })
     }
 
     pub(in crate::runtime_bridge) fn resuming_approval(&self, action: &str) -> bool {
@@ -238,51 +210,38 @@ impl KeeperCallback<'_> {
         let (id, rx, deadline) = match self.wait {
             HostWait::Approval(a) if a.action == action => {
                 let (tx, rx) = oneshot::channel();
-                let mut entries = manager.entries.lock().unwrap();
-                let entry = entries.get_mut(&a.id).expect("restored approval");
-                if let Some(decision) = &entry.resolved_decision {
-                    return Ok(decision.clone());
+                let entry = manager.entry(&a.id).expect("restored approval");
+                {
+                    let mut state = entry.state();
+                    if let Some(decision) = &state.decision {
+                        return Ok(decision.clone());
+                    }
+                    state.waiter = Some(tx);
                 }
-                entry.waiter = Some(tx);
-                let left = a
-                    .expires_at_ms
-                    .saturating_sub(manager.clock.now_ms())
-                    .max(0) as u64;
+                let left = a.expires_at_ms.saturating_sub(manager.clock.now_ms()).max(0) as u64;
                 (
                     a.id.clone(),
                     rx,
-                    harness_runtime::clock_util::now(manager.clock.as_ref())
-                        + Duration::from_millis(left),
+                    harness_runtime::clock_util::now(manager.clock.as_ref()) + Duration::from_millis(left),
                 )
             }
             _ => manager
-                .request_permission_details(
-                    &host.permission_session,
-                    &host.call_id,
-                    action,
-                    resources,
-                    preview,
-                )
+                .open_request(&host.permission_session, &host.call_id, action, resources, preview, false)
+                .await
                 .map_err(|e| ToolsError::PermissionDenied(e.to_string()))?,
         };
-        self.parkable(
-            host,
-            manager.await_decision(&id, rx, deadline, cancel, extra),
-            || HostWait::Approval(Approval::capture(manager, &id)),
-        )
+        self.parkable(host, manager.await_decision(&id, rx, deadline, cancel, extra), || {
+            HostWait::Approval(Approval::capture(manager, &id))
+        })
         .await?
         .map_err(|_| ToolsError::Cancelled("run_code permission cancelled".into()))
     }
 
     pub(in crate::runtime_bridge) fn child_selection(&self) -> Option<(Vec<Value>, u64)> {
         match self.wait {
-            HostWait::Children {
-                selected,
-                deadline_ms,
-            } => Some((
-                selected.clone(),
-                deadline_ms.saturating_sub(now_ms()).max(0) as u64,
-            )),
+            HostWait::Children { selected, deadline_ms } => {
+                Some((selected.clone(), deadline_ms.saturating_sub(now_ms()).max(0) as u64))
+            }
             _ => None,
         }
     }
@@ -294,13 +253,9 @@ impl KeeperCallback<'_> {
         remaining: Duration,
         future: impl std::future::Future<Output = ()>,
     ) -> std::result::Result<(), String> {
-        let deadline_ms =
-            now_ms().saturating_add(remaining.as_millis().min(i64::MAX as u128) as i64);
-        self.parkable(host, future, || HostWait::Children {
-            selected: selected.to_vec(),
-            deadline_ms,
-        })
-        .await
-        .map_err(|e| e.to_string())
+        let deadline_ms = now_ms().saturating_add(remaining.as_millis().min(i64::MAX as u128) as i64);
+        self.parkable(host, future, || HostWait::Children { selected: selected.to_vec(), deadline_ms })
+            .await
+            .map_err(|e| e.to_string())
     }
 }

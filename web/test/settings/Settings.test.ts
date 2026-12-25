@@ -1,0 +1,90 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { displayAutomationName } from "../../src/features/automations/automationName.ts";
+import { FEATURE_FLAGS_META } from "../../src/features/settings/featureMeta.ts";
+import { PRESET_FEATURES } from "../../src/state/features.ts";
+import { htmlOf } from "../helpers/html.ts";
+import { ssrServer } from "../helpers/viteServer.ts";
+
+const { load } = await ssrServer();
+
+const { Settings } = await load("/src/features/settings/Settings.tsx");
+
+test("every section shows its cards", () => {
+  const tasks = [
+    {
+      id: "auto-1",
+      name: "Auto Make.fun",
+      template: "auto_makefun" as const,
+      enabled: true,
+      schedule: { kind: "hourly" as const },
+      concurrency_limit: 2,
+      prompt_template: "Run nightly check",
+      completion_markers: [],
+    },
+    {
+      id: "auto-2",
+      name: "Nightly check",
+      template: "generic" as const,
+      enabled: false,
+      schedule: { kind: "cron" as const, expr: "0 3 * * *" },
+      concurrency_limit: 1,
+      prompt_template: "Run regression suite",
+      completion_markers: [],
+    },
+  ];
+  const baseProps = {
+    tiers: [],
+    providers: [],
+    availableModels: [],
+    unsupportedMethods: {},
+    advertisedMethods: [
+      "features.set",
+      "tier.set",
+      "automation.list",
+      "automation.save",
+      "automation.delete",
+      "automation.run",
+    ],
+    features: PRESET_FEATURES.ultra_saver,
+    activePreset: "ultra_saver" as const,
+    onSection: () => {},
+    onRecheck: async () => {},
+    onSaveProvider: async () => "",
+    onSaveTier: async () => {},
+    onSaveFeatures: async () => {},
+    setGlobalMaxOutput: async () => {},
+    automations: {
+      available: () => true,
+      items: () => tasks,
+      enabledCount: () => 1,
+      loading: () => false,
+      error: () => "",
+      busy: () => "",
+      can: () => true,
+      refresh: async () => {},
+      save: async () => true,
+      remove: async () => {},
+      run: async () => {},
+    },
+  };
+
+  assert.equal(displayAutomationName({ name: "Auto Make.fun", template: "auto_makefun" }), "Scheduled automation");
+  assert.equal(displayAutomationName({ name: "Nightly check", template: "generic" }), "Nightly check");
+
+  const advancedHtml = htmlOf(() => Settings({ ...baseProps, section: "advanced" }));
+  assert.ok(advancedHtml.includes("Context and new windows"));
+  assert.ok(advancedHtml.includes("Tools and checks"));
+  assert.ok(advancedHtml.includes("Silent check of types and build"));
+  assert.ok(advancedHtml.includes("Reminder before a new window"));
+  assert.ok(advancedHtml.includes("Turns whose images are kept"));
+  assert.ok(!/make\.?fun|autofun/i.test(advancedHtml), "advanced Settings must never render make.fun/autofun");
+  const featuresHtml = htmlOf(() => Settings({ ...baseProps, section: "features" }));
+  for (const flag of FEATURE_FLAGS_META)
+    assert.ok((featuresHtml + advancedHtml).includes(flag.about.replaceAll("<", "&lt;")), `${flag.key} is explained`);
+
+  const decisionHtml = htmlOf(() => Settings({ ...baseProps, section: "decision" }));
+  assert.ok(decisionHtml.includes("Scheduled tasks"));
+  assert.ok(decisionHtml.includes("Nightly check"));
+  assert.ok(!/make\.?fun|autofun/i.test(decisionHtml), "decision Settings must never render make.fun/autofun");
+});

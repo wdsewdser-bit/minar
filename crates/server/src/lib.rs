@@ -1,29 +1,28 @@
-//! W06/W16a：回环监听 + 可选局域网入口的认证 RPC 服务 / W06/W16a: authenticated RPC service on loopback plus an optional LAN ingress.
-pub mod agy_mcp;
-pub mod image_resolver;
+//! The HTTP service: RPC with authentication on loopback, and on the addresses of the local network when it is switched on.
 pub mod attachments;
+pub mod bridge_mcp;
+pub mod image_resolver;
 pub use harness_server_core::{
-    auth, backend_build_commit, blocking, draining_response, harness_home, lan,
-    message_projection, prefetch_contract, set_backend_build_commit, system_health,
-    web_release, Error, HotPermit, HotWriteGate, Ingress, Result, HOLDS_HOT_PERMIT,
+    auth, backend_build_commit, blocking, draining_response, lan, message_projection, prefetch_contract,
+    set_backend_build_commit, system_health, web_release, Error, HotPermit, HotWriteGate, Ingress, Result,
+    HOLDS_HOT_PERMIT,
 };
 pub use harness_server_export::{prefetch_outcome, replay};
 
 mod agy_accounts;
+mod blob_packing;
+mod cache_keepalive;
 mod chatgpt;
 mod codex_companion;
-mod usage;
-#[cfg(test)]
-mod ui2_csp_tests {
-    #[test] fn ui2_csp_adds_only_image_sources(){assert_eq!(super::CSP_HEADER,"default-src 'self'; img-src 'self' blob: data:; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");}
-}
+mod config_file;
+mod decision_settings;
+mod mcp_settings;
+pub mod provider_catalog;
 pub mod rpc;
 pub mod runtime_bridge;
-pub mod provider_catalog;
-mod decision_settings;
-mod cache_keepalive;
-mod mcp_settings;
-use auth::{Allowlist, Auth};
+mod supervise;
+mod usage;
+use auth::{Allowlist, Auth, PairSource};
 use axum::{
     extract::{DefaultBodyLimit, Extension, Request, State},
     http::{header, HeaderMap, StatusCode},
@@ -36,11 +35,21 @@ use harness_store::Store;
 use replay::Dispatcher;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{path::{Component, Path, PathBuf}, sync::Arc};
+use std::{
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
 
-/// 由局域网监听器插入的标记：真实入口，而非客户端可伪造的头 / Marker inserted by the LAN listener, never by a client header.
+/// Marker inserted by the LAN listener, never by a client header.
 #[derive(Clone, Copy)]
 struct LanIngress;
+
+/// One configured LAN address: its URL while it listens, or what the user has to solve first.
+#[derive(Clone, Default)]
+struct LanEntry {
+    base: Option<String>,
+    problem: Option<String>,
+}
 
 #[derive(Clone)]
 pub struct Server {
@@ -55,11 +64,14 @@ pub struct Server {
     pub runtime: Option<Arc<runtime_bridge::RuntimeService>>,
     pub web_dist: Option<PathBuf>,
     web_overlay: Option<web_release::WebOverlay>,
-    lan_entries: Arc<std::sync::RwLock<Vec<Option<String>>>>,
+    lan_entries: Arc<std::sync::RwLock<Vec<LanEntry>>>,
 }
 
 impl Server {
-    pub fn with_hot_write_gate(mut self, gate:HotWriteGate)->Self { self.hot_ingress=Some(gate); self }
+    pub fn with_hot_write_gate(mut self, gate: HotWriteGate) -> Self {
+        self.hot_ingress = Some(gate);
+        self
+    }
     pub fn new(store: Store, allowlist: Allowlist) -> Result<Self> {
         store.expire_attachments(auth::now_ms())?;
         let dispatcher = Dispatcher::new(store.clone())?;
@@ -75,7 +87,7 @@ impl Server {
         // Cap parallel reads below the pool size; other traffic shares the pool.
         let rpc_read_slots = Arc::new(tokio::sync::Semaphore::new(Self::rpc_read_slot_count(&store)));
         Ok(Self {
-            hot_ingress:None,
+            hot_ingress: None,
             codex_companion: None,
             store,
             rpc: Arc::new(rpc::RpcService::new()),
@@ -97,19 +109,32 @@ impl Server {
         store.read_pool_size().saturating_sub(1).max(1)
     }
 
-    /// 仅从已绑定监听器生成手机链接，保留配置顺序 / Build phone links only from bound listeners, in configuration order.
-    fn phone_pair_info(&self, code: &str, expires: i64) -> serde_json::Value {
+    /// The link for a phone comes from the first configured address that listens.
+    fn phone_pair_info(&self, code: &str, expires: i64) -> Value {
         let entries = self.lan_entries.read().expect("LAN entry lock");
-        let base = entries.iter().flatten().next();
+        let base = entries.iter().find_map(|entry| entry.base.as_ref());
+        let reason = match (base, entries.iter().find_map(|entry| entry.problem.as_ref())) {
+            (Some(_), _) => "The phone must be in the same trusted LAN or VPN".to_owned(),
+            (None, Some(problem)) => format!("The LAN entry cannot be opened and is tried again. This computer still works. {problem}"),
+            (None, None) => "The LAN entry is off, or its network interface is not ready. This computer still works. Start with --lan, or with --lan-address <private IP> --save-lan; an interface that comes later is tried again by itself. Never open a public port.".to_owned(),
+        };
         let pair_url = base.map(|base| format!("{base}/#p={}", code.replace('-', "")));
-        json!({"code":code,"pair_url":pair_url,"lan_url":base,"phone_entry_ready":base.is_some(),"phone_entry_reason":if base.is_some(){"手机需在同一可信 LAN 或 VPN / Use the same trusted LAN or VPN"}else{"未开启局域网监听或配置的网卡尚未就绪。电脑可继续使用。下次启动加 --lan 或 --lan-address <本机私网IP> --save-lan；网卡晚到会自动重试。勿开放公网端口。/ LAN is disabled or the interface is not ready. Desktop still works. Next start: --lan or --lan-address <private-IP> --save-lan; late interfaces retry automatically. Never expose a public port."},"expires_at_ms":expires})
+        json!({"code":code,"pair_url":pair_url,"lan_url":base,"phone_entry_ready":base.is_some(),"phone_entry_reason":reason,"expires_at_ms":expires})
     }
+
+    /// An address that is not there yet is normal, its network can come up late. Anything else is for the user to solve.
+    fn report_lan_problem(&self, index: usize, addr: std::net::SocketAddr, error: &std::io::Error) {
+        eprintln!("LAN pending: {addr}: {error}; tried again every 10 s");
+        let problem = (error.kind() != std::io::ErrorKind::AddrNotAvailable).then(|| format!("{addr}: {error}"));
+        self.lan_entries.write().expect("LAN entry lock")[index] = LanEntry { base: None, problem };
+    }
+
     fn register_lan_listener(&self, index: usize, listener: &tokio::net::TcpListener) -> std::io::Result<()> {
         let base = format!("http://{}", listener.local_addr()?);
-        self.lan_entries.write().expect("LAN entry lock")[index] = Some(base);
+        self.lan_entries.write().expect("LAN entry lock")[index] = LanEntry { base: Some(base), problem: None };
         Ok(())
     }
-    /// 挂载已装配的运行时服务 / Attach wired runtime service.
+    /// Attach wired runtime service.
     pub fn with_runtime(mut self, runtime: Arc<runtime_bridge::RuntimeService>) -> Self {
         self.runtime = Some(runtime);
         self
@@ -119,7 +144,7 @@ impl Server {
         self.codex_companion = Some(codex_companion::Companion::new(home, script));
         self
     }
-    /// 配置静态前端目录（web/dist）/ Configure static web/dist directory.
+    /// Configure static web/dist directory.
     pub fn with_web_dist(mut self, web_dist: PathBuf) -> Self {
         self.web_dist = Some(web_dist);
         self
@@ -131,33 +156,49 @@ impl Server {
         Ok(self)
     }
 
-    async fn serving_web_dist(&self) -> Option<PathBuf> {
-        if let Some(overlay) = &self.web_overlay {
-            if let Some(dist) = overlay.current_dist().await {
-                return Some(dist);
-            }
-        }
-        self.web_dist.clone()
+    /// The build that the page is served from now. Reads files: only on a blocking thread.
+    fn web_dist_now(&self) -> Option<PathBuf> {
+        self.web_overlay.as_ref().and_then(web_release::WebOverlay::current_dist).or_else(|| self.web_dist.clone())
     }
 
-    /// 回环入口路由 / Loopback ingress router.
+    /// The commit of that build.
+    fn web_commit_now(&self) -> Option<String> {
+        web_release::build_commit(&self.web_dist_now()?)
+    }
+
+    async fn serving_web_dist(&self) -> Option<PathBuf> {
+        let server = self.clone();
+        blocking(move || Ok(server.web_dist_now())).await.ok().flatten()
+    }
+
+    /// Loopback ingress router.
     pub fn router(self) -> Router {
         self.router_with(false)
     }
-    /// 局域网入口路由：标记真实远程入口，主密钥在此永不生效 / LAN ingress: marks a real remote ingress where the master key never works.
+    /// LAN ingress: marks a real remote ingress where the master key never works.
     pub fn router_lan(self) -> Router {
         self.router_with(true)
     }
     fn router_with(self, lan: bool) -> Router {
-        let local_routes = if lan { Router::new() } else { Router::new().route("/auth/local/cli", post(local_cli))
-            .route("/api/local/codex-persistent", post(codex_companion::handle).layer(DefaultBodyLimit::max(64 * 1024))) };
-        let router = Router::new().merge(local_routes)
+        let local_routes = if lan {
+            Router::new()
+        } else {
+            Router::new().route("/auth/local/cli", post(local_cli)).route(
+                "/api/local/codex-persistent",
+                post(codex_companion::handle).layer(DefaultBodyLimit::max(64 * 1024)),
+            )
+        };
+        let router = Router::new()
+            .merge(local_routes)
             .route("/healthz", get(healthz))
             .route("/", get(index))
             .route("/{*path}", get(static_asset))
             .route("/rpc", get(rpc::upgrade))
             .route("/api/turn/interrupt", post(rpc::interrupt_http).layer(DefaultBodyLimit::max(8 * 1024)))
-            .route("/api/sessions/{session}/attachments/upload/{name}", post(attachments::upload).layer(DefaultBodyLimit::max(harness_store::attachments::MAX_FILE_BYTES)))
+            .route(
+                "/api/sessions/{session}/attachments/upload/{name}",
+                post(attachments::upload).layer(DefaultBodyLimit::max(harness_store::attachments::MAX_FILE_BYTES)),
+            )
             .route("/api/sessions/{session}/attachments/{id}", get(attachments::download))
             .route("/auth/pair/consume", post(consume))
             .route("/auth/local/consume", post(consume_local))
@@ -168,13 +209,13 @@ impl Server {
             .layer(middleware::from_fn_with_state(self.clone(), boundary))
             .with_state(self);
         if lan {
-            // 最外层插入入口标记 / Outermost layer so the boundary sees the marker.
+            // Outermost layer so the boundary sees the marker.
             router.layer(Extension(LanIngress))
         } else {
             router
         }
     }
-    /// 监听器由本方法创建，调用者不能传入公网 socket / The listener is created here; public sockets cannot be supplied.
+    /// The listener is created here; public sockets cannot be supplied.
     pub async fn serve(
         self,
         port: u16,
@@ -182,7 +223,7 @@ impl Server {
     ) -> std::io::Result<()> {
         self.serve_on(port, Vec::new(), |_| {}, std::future::ready(Ok(())), || {}, shutdown).await
     }
-    /// 在回环之外额外监听局域网地址；局域网地址必须是私网 IPv4 / Additionally listen on explicit private LAN addresses.
+    /// Additionally listen on explicit private LAN addresses.
     pub async fn serve_lan(
         self,
         port: u16,
@@ -191,9 +232,12 @@ impl Server {
     ) -> std::io::Result<()> {
         self.serve_on(port, lan, |_| {}, std::future::ready(Ok(())), || {}, shutdown).await
     }
-    /// 回环绑定成功后才启动浏览器 / Open the browser only after loopback has bound.
+    /// Open the browser only after loopback has bound.
     pub async fn serve_lan_ready(
-        self, port: u16, lan: Vec<std::net::SocketAddr>, ready: impl FnOnce() + Send + 'static,
+        self,
+        port: u16,
+        lan: Vec<std::net::SocketAddr>,
+        ready: impl FnOnce() + Send + 'static,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
         self.serve_on(port, lan, |_| {}, std::future::ready(Ok(())), ready, shutdown).await
@@ -239,7 +283,6 @@ impl Server {
         }
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
         let mut tasks = Vec::new();
-        #[cfg(any(windows, target_os = "linux"))]
         {
             let root = self.store.root_dir().to_owned();
             // Cleanup is scoped to this data directory and never runs before hot GO.
@@ -272,40 +315,59 @@ impl Server {
                 }
             }));
         }
+        let (store, packing_stop) = (self.store.clone(), stop_rx.clone());
+        tasks.push(tokio::spawn(async move {
+            supervise::supervised("the packing of blob files", packing_stop, |stop| {
+                blob_packing::pack_old_files(store.clone(), stop)
+            })
+            .await;
+            Ok(())
+        }));
         if let Some(runtime) = self.runtime.clone() {
             let scheduler = runtime.clone();
             let scheduler_stop = stop_rx.clone();
             tasks.push(tokio::spawn(async move {
-                scheduler.run_makefun(scheduler_stop).await;
+                supervise::supervised("the automation scheduler", scheduler_stop, |stop| {
+                    scheduler.run_automations(stop)
+                })
+                .await;
                 Ok(())
             }));
             let quota_stop = stop_rx.clone();
             tasks.push(tokio::spawn(async move {
-                runtime.run_quota_automation(quota_stop).await;
+                supervise::supervised("the quota automation", quota_stop, |stop| runtime.run_quota_automation(stop))
+                    .await;
                 Ok(())
             }));
         }
         let router = self.clone().router();
         let mut local_stop = stop_rx.clone();
         tasks.push(tokio::spawn(async move {
-            axum::serve(loopback, router).with_graceful_shutdown(async move {
-                let _ = local_stop.wait_for(|stop| *stop).await;
-            }).await
+            axum::serve(loopback, router)
+                .with_graceful_shutdown(async move {
+                    let _ = local_stop.wait_for(|stop| *stop).await;
+                })
+                .await
         }));
-        *self.lan_entries.write().expect("LAN entry lock") = vec![None; lan.len()];
+        *self.lan_entries.write().expect("LAN entry lock") = vec![LanEntry::default(); lan.len()];
         for (index, addr) in lan.into_iter().enumerate() {
             let server = self.clone();
             let mut stop_rx = stop_rx.clone();
             tasks.push(tokio::spawn(async move {
-                let Some(listener) = lan::bind_when_available(addr, &mut stop_rx).await else { return Ok(()); };
+                let report = |error: &std::io::Error| server.report_lan_problem(index, addr, error);
+                let Some(listener) = lan::bind_when_available(addr, &mut stop_rx, report).await else {
+                    return Ok(());
+                };
                 server.register_lan_listener(index, &listener)?;
                 let base = format!("http://{}", listener.local_addr()?);
-                eprintln!("Harness LAN entry / 手机入口: {base}");
+                eprintln!("Harness LAN entry: {base}");
                 let auth = server.auth.clone();
                 if let Ok(Some(code)) = blocking(move || {
-                    let Ok(actor) = auth.local_admin() else { return Ok(None); };
+                    let Ok(actor) = auth.local_admin() else {
+                        return Ok(None);
+                    };
                     Ok(auth
-                        .create_pair_short(
+                        .create_pair(
                             &actor,
                             vec![
                                 harness_types::DeviceScope::Read,
@@ -315,13 +377,14 @@ impl Server {
                             ],
                             120,
                             auth::now_ms(),
+                            None,
                         )
                         .ok()
                         .map(|(code, _)| code))
                 })
                 .await
                 {
-                    eprintln!("Phone pairing / 手机配对 (120s, one use): {base}/#p={code}");
+                    eprintln!("Phone pairing (120 s, one use): {base}/#p={code}");
                 }
                 let router = server.clone().router_lan();
                 let result = axum::serve(listener, router)
@@ -329,7 +392,7 @@ impl Server {
                         let _ = stop_rx.wait_for(|stop| *stop).await;
                     })
                     .await;
-                server.lan_entries.write().expect("LAN entry lock")[index] = None;
+                server.lan_entries.write().expect("LAN entry lock")[index] = LanEntry::default();
                 result
             }));
         }
@@ -348,20 +411,23 @@ impl Server {
                 Err(_) => {}
             }
         }
-        if let Some(runtime) = &self.runtime { runtime.close_background_sessions(); }
+        if let Some(runtime) = &self.runtime {
+            runtime.close_background_sessions();
+        }
         result
     }
 }
 #[cfg(test)]
-mod pairing_entry_tests;
+mod hot_admission_tests;
 #[cfg(test)]
 mod hot_go_tests;
 #[cfg(test)]
-mod hot_admission_tests;
+mod pairing_entry_tests;
 
 /// Handlers that admit themselves (around only the write that must not cross the snapshot).
 fn self_admitted(path: &str) -> bool {
-    path=="/api/turn/interrupt" || path=="/api/local/codex-persistent"
+    path == "/api/turn/interrupt"
+        || path == "/api/local/codex-persistent"
         || (path.starts_with("/api/sessions/") && path.contains("/attachments/upload/"))
 }
 
@@ -369,23 +435,32 @@ async fn boundary(State(server): State<Server>, mut request: Request, next: Next
     if let Err(e) = server.allowlist.check(request.headers()) {
         return auth::rejection_response(request.method(), request.uri().path(), request.headers(), e);
     }
-    // 入口分类来自监听器层，不来自任何客户端头 / Ingress class comes from the listener layer, never from headers.
+    // Ingress class comes from the listener layer, never from headers.
     let lan = request.extensions().get::<LanIngress>().is_some();
     let ingress = Ingress { lan };
     request.extensions_mut().insert(ingress);
     if request.uri().query().is_some() {
         return Error::invalid().into_response();
     }
-    let _write = if let Some(gate)=&server.hot_ingress {
+    let _write = if let Some(gate) = &server.hot_ingress {
         // GET /auth/session and /rpc may renew a cookie after the handler. /rpc only holds the
         // permit for the upgrade itself; frames are admitted per call in rpc::registry.
         // Routes in `self_admitted` take the permit around their own short write: holding it here
         // would span the body upload, and a nested enter would deadlock behind a pending close().
-        let path=request.uri().path();
-        if !self_admitted(path) && (request.method()==axum::http::Method::POST || matches!(path,"/auth/session"|"/rpc")) {
-            match gate.admit(format!("{} {}",request.method(),path)).await {Ok(permit)=>Some(permit),Err(_)=>return draining_response()}
-        }else{None}
-    }else{None};
+        let path = request.uri().path();
+        if !self_admitted(path)
+            && (request.method() == axum::http::Method::POST || matches!(path, "/auth/session" | "/rpc"))
+        {
+            match gate.admit(format!("{} {}", request.method(), path)).await {
+                Ok(permit) => Some(permit),
+                Err(_) => return draining_response(),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let renew_headers = matches!(request.uri().path(), "/auth/session" | "/rpc").then(|| request.headers().clone());
     let asset = request.uri().path().starts_with("/assets/");
     let mut response = next.run(request).await;
@@ -393,23 +468,28 @@ async fn boundary(State(server): State<Server>, mut request: Request, next: Next
         if let Some(headers) = renew_headers {
             let auth = server.auth.clone();
             let renewal_headers = headers.clone();
-            if let Ok(Some(token)) = blocking(move || auth.renew_cookie(&renewal_headers, ingress, auth::now_ms())).await {
-                if let Ok(value) = session_cookie(&headers, &token, headers.get("origin").or_else(|| headers.get("referer")).and_then(|o| o.to_str().ok()).is_some_and(|o| o.starts_with("https://"))) {
+            if let Ok(Some(token)) =
+                blocking(move || auth.renew_cookie(&renewal_headers, ingress, auth::now_ms())).await
+            {
+                if let Ok(value) = session_cookie(
+                    &headers,
+                    &token,
+                    headers
+                        .get("origin")
+                        .or_else(|| headers.get("referer"))
+                        .and_then(|o| o.to_str().ok())
+                        .is_some_and(|o| o.starts_with("https://")),
+                ) {
                     response.headers_mut().insert(header::SET_COOKIE, value);
                 }
             }
         }
     }
-    // 带内容哈希的前端资源可长期缓存，其余一律不缓存 / Content-hashed web assets are immutable; nothing else is cached.
-    let cache = if asset && response.status() == StatusCode::OK { "public, max-age=31536000, immutable" } else { "no-store" };
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static(cache),
-    );
-    response.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        header::HeaderValue::from_static("nosniff"),
-    );
+    // Content-hashed web assets are immutable; nothing else is cached.
+    let cache =
+        if asset && response.status() == StatusCode::OK { "public, max-age=31536000, immutable" } else { "no-store" };
+    response.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static(cache));
+    response.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
     response
 }
 const CSP_HEADER: &str = "default-src 'self'; img-src 'self' blob: data:; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
@@ -418,22 +498,17 @@ async fn healthz(State(server): State<Server>) -> Json<Value> {
     let mut body = json!({
         "ok": true,
         "protocol_major": 1,
+        "version": env!("CARGO_PKG_VERSION"),
         "backend_commit": backend_build_commit(),
     });
-    if let Some(dist) = server.serving_web_dist().await {
-        if let Some(commit) = web_release::build_commit(&dist).await {
-            body["frontend_commit"] = json!(commit);
-        }
+    let page = server.clone();
+    if let Ok(Some(commit)) = blocking(move || Ok(page.web_commit_now())).await {
+        body["frontend_commit"] = json!(commit);
     }
     if let Some(overlay) = &server.web_overlay {
         body["frontend_overlay_id"] = json!(overlay.id);
     }
-    if let Some(warnings) = server
-        .runtime
-        .as_ref()
-        .map(|rt| rt.startup_warnings())
-        .filter(|w| !w.is_empty())
-    {
+    if let Some(warnings) = server.runtime.as_ref().map(|rt| rt.startup_warnings()).filter(|w| !w.is_empty()) {
         body["warnings"] = json!(warnings);
     }
     Json(body)
@@ -444,10 +519,7 @@ async fn index(State(server): State<Server>) -> Response {
         let index_path = dist.join("index.html");
         if let Ok(bytes) = tokio::fs::read(&index_path).await {
             return (
-                [
-                    (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                    (header::CONTENT_SECURITY_POLICY, CSP_HEADER),
-                ],
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CONTENT_SECURITY_POLICY, CSP_HEADER)],
                 bytes,
             )
                 .into_response();
@@ -491,7 +563,7 @@ async fn static_asset(
     let Some((base, canonical)) = selected else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    // 构建时预压缩的同名 .gz 优先 / Prefer the .gz sibling produced at build time.
+    // Prefer the .gz sibling produced at build time.
     let gzip = accepts_gzip(&headers);
     let packed = if gzip {
         let mut name = canonical.clone().into_os_string();
@@ -504,7 +576,10 @@ async fn static_asset(
         None
     };
     let encoded = packed.is_some();
-    let Ok(bytes) = (match packed { Some(bytes) => Ok(bytes), None => tokio::fs::read(&canonical).await }) else {
+    let Ok(bytes) = (match packed {
+        Some(bytes) => Ok(bytes),
+        None => tokio::fs::read(&canonical).await,
+    }) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let mime = match canonical.extension().and_then(|e| e.to_str()) {
@@ -532,33 +607,42 @@ async fn static_asset(
     response
 }
 fn accepts_gzip(headers: &HeaderMap) -> bool {
-    headers.get_all(header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|part| {
-        let mut fields = part.split(';').map(str::trim);
-        fields.next().is_some_and(|name| name.eq_ignore_ascii_case("gzip"))
-            && !fields.any(|q| q.strip_prefix("q=").and_then(|q| q.parse::<f32>().ok()) == Some(0.0))
-    })
+    headers.get_all(header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(
+        |part| {
+            let mut fields = part.split(';').map(str::trim);
+            fields.next().is_some_and(|name| name.eq_ignore_ascii_case("gzip"))
+                && !fields.any(|q| q.strip_prefix("q=").and_then(|q| q.parse::<f32>().ok()) == Some(0.0))
+        },
+    )
 }
 fn session_cookie(headers: &HeaderMap, token: &str, secure: bool) -> Result<header::HeaderValue> {
-    let name = auth::cookie_name(headers)?;
+    cookie(&auth::cookie_name(headers)?, token, auth::COOKIE_MAX_AGE, secure)
+}
+/// A cookie that only this site gets back, and no script can read. An age of 0 deletes it.
+fn cookie(name: &str, value: &str, max_age: i64, secure: bool) -> Result<header::HeaderValue> {
     let secure = if secure { "; Secure" } else { "" };
-    format!("{name}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{secure}", auth::COOKIE_MAX_AGE)
-        .parse().map_err(|_| Error::internal())
+    format!("{name}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}")
+        .parse()
+        .map_err(|_| Error::internal())
 }
 fn local_browser_response(headers: &HeaderMap, grant: auth::PairGrant, token: &str, browser: &str) -> Result<Response> {
     let secure = auth::single(headers, "origin")?.is_some_and(|o| o.starts_with("https://"));
     let mut response = Json(grant).into_response();
     response.headers_mut().insert(header::SET_COOKIE, session_cookie(headers, token, secure)?);
-    response.headers_mut().append(header::SET_COOKIE,
-        format!("{}={browser}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}", auth::browser_cookie_name(headers)?, auth::COOKIE_MAX_AGE, if secure { "; Secure" } else { "" })
-            .parse().map_err(|_| Error::internal())?);
+    let browser = cookie(&auth::browser_cookie_name(headers)?, browser, auth::COOKIE_MAX_AGE, secure)?;
+    response.headers_mut().append(header::SET_COOKIE, browser);
     Ok(response)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LocalConsume { token: String }
+struct LocalConsume {
+    token: String,
+}
 /// Native local login is never exposed by the LAN router and never trusts forwarding headers.
 async fn local_cli(
-    State(server): State<Server>, Extension(ingress): Extension<Ingress>, headers: HeaderMap,
+    State(server): State<Server>,
+    Extension(ingress): Extension<Ingress>,
+    headers: HeaderMap,
 ) -> Result<Response> {
     let host = auth::single(&headers, "host")?.ok_or_else(Error::forbidden)?;
     let local_origin = format!("http://{host}");
@@ -576,14 +660,19 @@ async fn local_cli(
     Ok(Json(grant).into_response())
 }
 async fn local_browser(
-    State(server): State<Server>, Extension(ingress): Extension<Ingress>, headers: HeaderMap,
+    State(server): State<Server>,
+    Extension(ingress): Extension<Ingress>,
+    headers: HeaderMap,
 ) -> Result<Response> {
     let origin = auth::single(&headers, "origin")?.ok_or_else(Error::forbidden)?;
     let host = auth::single(&headers, "host")?.ok_or_else(Error::forbidden)?;
-    if ingress.lan || !server.allowlist.local_origin_allowed(origin, host) { return Err(Error::forbidden()); }
+    if ingress.lan || !server.allowlist.local_origin_allowed(origin, host) {
+        return Err(Error::forbidden());
+    }
     let browser = auth::browser_cookie(&headers)?;
     let auth = server.auth.clone();
-    let (grant, token, browser) = blocking(move || auth.login_local_browser(browser.as_deref(), auth::now_ms())).await?;
+    let (grant, token, browser) =
+        blocking(move || auth.login_local_browser(browser.as_deref(), auth::now_ms())).await?;
     local_browser_response(&headers, grant, &token, &browser)
 }
 async fn consume_local(
@@ -592,16 +681,14 @@ async fn consume_local(
     headers: HeaderMap,
     input: std::result::Result<Json<LocalConsume>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response> {
-    // JSON 拒绝信息也不反射客户端秘密 / Even JSON rejection errors must not reflect client secrets.
+    // Even JSON rejection errors must not reflect client secrets.
     let Json(input) = input.map_err(|_| Error::invalid())?;
     let origin = server.allowlist.check(&headers)?;
     let local = !ingress.lan && origin.as_deref().is_some_and(auth::is_loopback_origin);
     let browser = auth::browser_cookie(&headers)?;
     let auth = server.auth.clone();
-    let (grant, token, browser) = blocking(move || {
-        auth.consume_local_login(&input.token, local, browser.as_deref(), auth::now_ms())
-    })
-    .await?;
+    let (grant, token, browser) =
+        blocking(move || auth.consume_local_login(&input.token, local, browser.as_deref(), auth::now_ms())).await?;
     local_browser_response(&headers, grant, &token, &browser)
 }
 #[derive(Deserialize)]
@@ -618,25 +705,22 @@ async fn consume(
     Json(input): Json<Consume>,
 ) -> Result<Response> {
     let origin = server.allowlist.check(&headers)?;
-    // 主密钥只在真实回环入口 + 回环 Origin 下生效；局域网入口一律先配对 / Master key only on a real loopback ingress with a loopback Origin.
-    let lan = ingress.map(|Extension(i)| i.lan).unwrap_or(false);
-    let local = !lan && origin.as_deref().is_some_and(auth::is_loopback_origin);
+    let source = if ingress.is_some_and(|Extension(ingress)| ingress.lan) {
+        PairSource::Lan
+    } else if origin.as_deref().is_some_and(auth::is_loopback_origin) {
+        PairSource::LocalPage
+    } else {
+        PairSource::Loopback
+    };
     if input.client_kind == "web" && origin.is_none() {
         return Err(Error::forbidden());
     }
     if input.client_kind == "native" && origin.is_some() {
         return Err(Error::forbidden());
     }
-    // 无 Origin 原生配对仍必须提供一次性码；主密钥不经 HTTP 返回 / Native pairing needs a one-shot code; the master key is never returned over HTTP.
+    // Native pairing needs a one-shot code; the master key is never returned over HTTP.
     let (mut grant, token) = tokio::task::spawn_blocking(move || {
-        server.auth.consume_at_ingress(
-            &input.code_or_token,
-            &input.label,
-            &input.client_kind,
-            local,
-            !lan,
-            auth::now_ms(),
-        )
+        server.auth.consume(&input.code_or_token, &input.label, &input.client_kind, source, auth::now_ms())
     })
     .await
     .map_err(|_| Error::internal())??;
@@ -659,7 +743,8 @@ async fn session(
     blocking(move || {
         let device = server.auth.cookie_session(&headers, ingress, auth::now_ms())?;
         Ok(Json(json!({"device_id":device.id,"scopes":device.scopes,"csrf_token":server.auth.csrf(&device)})))
-    }).await
+    })
+    .await
 }
 async fn logout(
     State(server): State<Server>,
@@ -685,17 +770,8 @@ async fn logout(
         auth.revoke_session(&device.id, auth::now_ms())
     })
     .await?;
-    let secure = if origin.is_some_and(|o| o.starts_with("https://")) {
-        "; Secure"
-    } else {
-        ""
-    };
+    let secure = origin.is_some_and(|o| o.starts_with("https://"));
     let mut response = Json(json!({"ok":true})).into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        format!("{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}", auth::cookie_name(&headers)?)
-            .parse()
-            .map_err(|_| Error::internal())?,
-    );
+    response.headers_mut().insert(header::SET_COOKIE, cookie(&auth::cookie_name(&headers)?, "", 0, secure)?);
     Ok(response)
 }

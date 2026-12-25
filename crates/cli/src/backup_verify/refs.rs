@@ -3,14 +3,10 @@
 use super::{is_link, Check, Counts, Stop, MIB};
 use harness_context::ChapterCard;
 use harness_runtime::ContextSpecPayload;
-use harness_store::{is_bare_blake3_hex, BlobStorageKind, Store};
+use harness_store::{is_bare_blake3_hex, read_blob_file, BlobStorageKind, Store};
 use harness_types::{BlobRef, Block, Message, PersistentEvent};
 use serde_json::{json, Value};
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::{self, Read},
-};
+use std::{collections::BTreeMap, fs, io};
 
 const MAX_REFS: usize = 131_072;
 const MAX_BLOB: u64 = 16 * MIB;
@@ -22,17 +18,11 @@ const MAX_REPLAY_BYTES: u64 = 128 * MIB;
 const ROOTS: &str = "
     SELECT body_hash FROM message WHERE session_id=?1
     UNION ALL SELECT canonical_bytes_hash FROM message WHERE session_id=?1 AND canonical_bytes_hash IS NOT NULL
-    UNION ALL SELECT body_hash FROM artifact WHERE session_id=?1
     UNION ALL SELECT context_spec_hash FROM checkpoint WHERE session_id=?1
     UNION ALL SELECT b.blob_hash FROM checkpoint c JOIN checkpoint_blob b ON b.checkpoint_id=c.id WHERE c.session_id=?1
-    UNION ALL SELECT b.binding_hash FROM checkpoint c JOIN backend_checkpoint b ON b.checkpoint_id=c.id WHERE c.session_id=?1
     UNION ALL SELECT b.blob_hash FROM event e JOIN event_blob b ON b.event_id=e.event_id WHERE e.stream_id=?1
     UNION ALL SELECT blob_hash FROM attachment WHERE session_id=?1
-    UNION ALL SELECT content_hash FROM inbox WHERE session_id=?1
     UNION ALL SELECT blob_hash FROM evidence_handle WHERE session_id=?1
-    UNION ALL SELECT state_hash FROM projection_checkpoint WHERE stream_id=?1
-    UNION ALL SELECT t.args_hash FROM run r JOIN tool_call t ON t.run_id=r.id WHERE r.session_id=?1
-    UNION ALL SELECT t.result_hash FROM run r JOIN tool_call t ON t.run_id=r.id WHERE r.session_id=?1 AND t.result_hash IS NOT NULL
     UNION ALL SELECT f.before_blob_hash FROM event e JOIN file_change f ON f.prepared_gseq=e.gseq
         WHERE e.stream_id=?1 AND f.before_blob_hash IS NOT NULL
     UNION ALL SELECT f.after_blob_hash FROM event e JOIN file_change f ON f.prepared_gseq=e.gseq
@@ -93,11 +83,7 @@ impl Inventory {
         for block in blocks {
             match block {
                 Block::Image { blob, .. } => self.reference(blob, Kind::Raw)?,
-                Block::ToolResult {
-                    artifact_ref,
-                    images,
-                    ..
-                } => {
+                Block::ToolResult { artifact_ref, images, .. } => {
                     if let Some(r) = artifact_ref {
                         self.reference(r, Kind::Raw)?
                     }
@@ -139,20 +125,16 @@ impl Inventory {
             "output_ref",
             "output_meta_ref",
         ] {
-            if let Some(value) = data
-                .get(key)
-                .filter(|v| v.is_object() && v.get("blake3").is_some())
-            {
-                let r = serde_json::from_value::<BlobRef>(value.clone())
-                    .map_err(|_| Stop::Partial("bad_reference"))?;
+            if let Some(value) = data.get(key).filter(|v| v.is_object() && v.get("blake3").is_some()) {
+                let r = serde_json::from_value::<BlobRef>(value.clone()).map_err(|_| Stop::Partial("bad_reference"))?;
                 self.reference(&r, Kind::Raw)?;
             }
         }
         if kind == "input.enqueued" {
             for key in ["content_ref", "model_content_ref", "display_content_ref"] {
                 if let Some(value) = data.get(key).filter(|v| !v.is_null()) {
-                    let r = serde_json::from_value::<BlobRef>(value.clone())
-                        .map_err(|_| Stop::Partial("bad_reference"))?;
+                    let r =
+                        serde_json::from_value::<BlobRef>(value.clone()).map_err(|_| Stop::Partial("bad_reference"))?;
                     self.message_ref(&r)?;
                 }
             }
@@ -162,16 +144,13 @@ impl Inventory {
                 if let Some(hash) = value.as_str() {
                     self.add(hash, Kind::Raw, None)?;
                 } else {
-                    let r = serde_json::from_value::<BlobRef>(value.clone())
-                        .map_err(|_| Stop::Partial("bad_reference"))?;
+                    let r =
+                        serde_json::from_value::<BlobRef>(value.clone()).map_err(|_| Stop::Partial("bad_reference"))?;
                     self.reference(&r, Kind::Raw)?;
                 }
             }
         }
-        if !matches!(
-            kind,
-            "message.finalized" | "chapter.sealed" | "context.activated" | "checkpoint.sealed"
-        ) {
+        if !matches!(kind, "message.finalized" | "chapter.sealed" | "context.activated" | "checkpoint.sealed") {
             return Ok(());
         }
         // The live reducer can silently ignore malformed legacy payloads.
@@ -180,17 +159,11 @@ impl Inventory {
             .map_err(|_| Stop::Partial("invalid_event"))?;
         match ev {
             PersistentEvent::MessageFinalized { content_ref, .. } => self.message_ref(&content_ref),
-            PersistentEvent::ContextActivated {
-                context_spec_ref, ..
-            } => self.reference(&context_spec_ref, Kind::Spec),
-            PersistentEvent::ChapterSealed { card_ref, .. } => {
-                self.reference(&card_ref, Kind::Chapter)
+            PersistentEvent::ContextActivated { context_spec_ref, .. } => self.reference(&context_spec_ref, Kind::Spec),
+            PersistentEvent::ChapterSealed { card_ref, .. } => self.reference(&card_ref, Kind::Chapter),
+            PersistentEvent::CheckpointSealed { context_hash, through_seq, .. } if through_seq == seq => {
+                self.add(&context_hash, Kind::Spec, None)
             }
-            PersistentEvent::CheckpointSealed {
-                context_hash,
-                through_seq,
-                ..
-            } if through_seq == seq => self.add(&context_hash, Kind::Spec, None),
             _ => Err(Stop::Partial("invalid_event")),
         }
     }
@@ -212,10 +185,7 @@ fn blob(
     replay: &mut u64,
 ) -> Result<Vec<u8>, Problem> {
     use Problem::*;
-    let meta = store
-        .get_blob_meta(hash)
-        .map_err(|_| Unreadable)?
-        .ok_or(Missing)?;
+    let meta = store.get_blob_meta(hash).map_err(|_| Unreadable)?.ok_or(Missing)?;
     let size = meta.blob_ref.bytes;
     if meta.storage == BlobStorageKind::Evicted {
         return Err(Evicted);
@@ -227,31 +197,30 @@ fn blob(
         return Err(Budget);
     }
     *remaining = remaining.checked_sub(size).ok_or(Budget)?;
-    *replay = replay
-        .checked_sub(size.saturating_mul(expected.reads))
-        .ok_or(Budget)?;
+    *replay = replay.checked_sub(size.saturating_mul(expected.reads)).ok_or(Budget)?;
     let data = match meta.storage {
         BlobStorageKind::Inline => {
-            let exact=store.read_with(|db|Ok(db.query_row(
-                "SELECT octet_length(inline_data)=byte_len AND relpath IS NULL FROM blob WHERE hash=?1",
-                [hash], |r|r.get::<_,bool>(0))?)).map_err(|_|Unreadable)?;
+            let exact = store
+                .read_with(|db| {
+                    Ok(db.query_row(
+                        "SELECT octet_length(inline_data)=byte_len AND relpath IS NULL FROM blob WHERE hash=?1",
+                        [hash],
+                        |r| r.get::<_, bool>(0),
+                    )?)
+                })
+                .map_err(|_| Unreadable)?;
             if !exact {
                 return Err(Corrupt);
             }
-            store
-                .get_blob(hash)
-                .map_err(|_| Unreadable)?
-                .ok_or(Missing)?
+            store.get_blob(hash).map_err(|_| Unreadable)?.ok_or(Missing)?
         }
         BlobStorageKind::File => {
             let dir = store.root_dir().join("blobs");
             let path = dir.join(hash);
-            let classify = |e: io::Error| {
-                if e.kind() == io::ErrorKind::NotFound {
-                    Missing
-                } else {
-                    Unreadable
-                }
+            let classify = |e: io::Error| match e.kind() {
+                io::ErrorKind::NotFound => Missing,
+                io::ErrorKind::InvalidData => Corrupt,
+                _ => Unreadable,
             };
             if meta.relpath.as_deref() != Some(format!("blobs/{hash}").as_str()) {
                 return Err(Corrupt);
@@ -264,16 +233,7 @@ fn blob(
             if !m.is_file() || is_link(&m) {
                 return Err(Unreadable);
             }
-            if m.len() != size {
-                return Err(Corrupt);
-            }
-            let mut bytes = Vec::new();
-            fs::File::open(path)
-                .map_err(classify)?
-                .take(size + 1)
-                .read_to_end(&mut bytes)
-                .map_err(classify)?;
-            bytes
+            read_blob_file(&path, size).map_err(classify)?
         }
         BlobStorageKind::Evicted => return Err(Evicted),
     };
@@ -286,13 +246,9 @@ fn blob(
 fn nested_refs(kind: Kind, bytes: &[u8], extra: &mut Inventory) -> Check<()> {
     match kind {
         Kind::Spec => {
-            let spec = serde_json::from_slice::<ContextSpecPayload>(bytes)
-                .map_err(|_| Stop::Partial("invalid_context"))?;
-            for msg in spec
-                .active_messages
-                .iter()
-                .chain(&spec.recent_skeletal_history)
-            {
+            let spec =
+                serde_json::from_slice::<ContextSpecPayload>(bytes).map_err(|_| Stop::Partial("invalid_context"))?;
+            for msg in spec.active_messages.iter().chain(&spec.recent_skeletal_history) {
                 extra.message(msg)?
             }
         }
@@ -309,8 +265,7 @@ fn nested_refs(kind: Kind, bytes: &[u8], extra: &mut Inventory) -> Check<()> {
             std::str::from_utf8(bytes).map_err(|_| Stop::Partial("invalid_message"))?;
         }
         Kind::Chapter => {
-            serde_json::from_slice::<ChapterCard>(bytes)
-                .map_err(|_| Stop::Partial("invalid_chapter"))?;
+            serde_json::from_slice::<ChapterCard>(bytes).map_err(|_| Stop::Partial("invalid_chapter"))?;
         }
         Kind::Raw => {}
     }
@@ -336,10 +291,7 @@ pub(super) fn verify(store: &Store, sid: &str, last_seq: u64, counts: &mut Count
             break;
         }
         for event in page {
-            if event.seq != counts.events + 1
-                || event.seq > last_seq
-                || event.gseq <= gseq
-                || event.event_version != 1
+            if event.seq != counts.events + 1 || event.seq > last_seq || event.gseq <= gseq || event.event_version != 1
             {
                 return Err(Stop::Partial("event_sequence"));
             }

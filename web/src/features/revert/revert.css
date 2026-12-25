@@ -1,0 +1,41 @@
+.choice-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s2);
+}
+
+.choice {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 10px var(--s3);
+  border: 1px solid var(--line);
+  border-radius: var(--r1);
+  cursor: pointer;
+}
+
+.choice.on {
+  border-color: var(--ac);
+  background: var(--ac-soft);
+}
+
+.choice.disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.choice input {
+  margin-top: 3px;
+  accent-color: var(--ac);
+}
+
+.choice span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.choice small {
+  color: var(--sub);
+  font-size: var(--fs-xs);
+}

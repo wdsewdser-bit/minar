@@ -45,7 +45,7 @@ fn snapshot(db: &Path) -> Check<Store> {
         return Err(Stop::Unreadable);
     }
     let db = db.canonicalize().map_err(|_| Stop::Unreadable)?;
-    if harness_cli::paths::harness_home()
+    if crate::paths::harness_home()
         .ok()
         .and_then(|h| h.join("data/database.sqlite").canonicalize().ok())
         .is_some_and(|live| live == db)
@@ -66,9 +66,7 @@ fn snapshot(db: &Path) -> Check<Store> {
         if n != MIGRATIONS.len() {
             return Ok(false);
         }
-        let mut stmt = c.prepare(
-            "SELECT EXISTS(SELECT 1 FROM schema_migration WHERE version=?1 AND checksum=?2)",
-        )?;
+        let mut stmt = c.prepare("SELECT EXISTS(SELECT 1 FROM schema_migration WHERE version=?1 AND checksum=?2)")?;
         for m in MIGRATIONS {
             if !stmt.query_row((m.version, sql_checksum(m.sql)), |r| r.get::<_, bool>(0))? {
                 return Ok(false);
@@ -85,8 +83,7 @@ fn snapshot(db: &Path) -> Check<Store> {
 #[cfg(windows)]
 fn is_link(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
-    meta.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
-        != 0
+    meta.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 #[cfg(not(windows))]
 fn is_link(meta: &fs::Metadata) -> bool {
@@ -106,13 +103,7 @@ fn head(store: &Store, sid: &str) -> Check<Head> {
              FROM session s JOIN stream st ON st.id=s.id
              WHERE s.id=?1 AND s.state<>'deleted'",
             [sid],
-            |r| {
-                Ok(Head {
-                    last_seq: r.get(0)?,
-                    active: r.get(1)?,
-                    epoch: r.get(2)?,
-                })
-            },
+            |r| Ok(Head { last_seq: r.get(0)?, active: r.get(1)?, epoch: r.get(2)? }),
         )?)
     })?;
     if head.last_seq > MAX_EVENTS {
@@ -126,10 +117,8 @@ fn head(store: &Store, sid: &str) -> Check<Head> {
                   'usage.recorded','context.bridge_action','file.preflight') THEN n ELSE 0 END),0)
              FROM (SELECT type,octet_length(payload_json)+coalesce(octet_length(part_boundaries),0) AS n
                    FROM event WHERE stream_id=?1 LIMIT ?2)",
-            (sid,MAX_EVENTS+1),
-            |r| Ok((
-                r.get::<_,u64>(0)?,r.get::<_,u64>(1)?,r.get::<_,u64>(2)?,r.get::<_,u64>(3)?,
-            )),
+            (sid, MAX_EVENTS + 1),
+            |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?, r.get::<_, u64>(2)?, r.get::<_, u64>(3)?)),
         )?)
     })?;
     if rows > MAX_EVENTS || largest > 2 * MIB || total > 256 * MIB || replay > 64 * MIB {
@@ -145,19 +134,20 @@ fn verify(db: &Path, sid: &str, counts: &mut Counts) -> Check<()> {
     let checkpoints = store.read_with(|db| {
         let mut stmt = db.prepare(
             "SELECT id,through_seq,through_gseq,epoch_no,context_spec_hash,context_hash FROM checkpoint
-             WHERE session_id=?1 LIMIT ?2")?;
-        let rows = stmt.query_map((sid, MAX_CHECKPOINTS+1), |r| {
+             WHERE session_id=?1 LIMIT ?2",
+        )?;
+        let rows = stmt.query_map((sid, MAX_CHECKPOINTS + 1), |r| {
             let id = r.get::<_, String>(0)?;
             let cut = (
-                r.get::<_,u64>(1)?,
-                r.get::<_,u64>(2)?,
-                r.get::<_,u64>(3)?,
-                r.get::<_,String>(4)?,
-                r.get::<_,String>(5)?,
+                r.get::<_, u64>(1)?,
+                r.get::<_, u64>(2)?,
+                r.get::<_, u64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
             );
             Ok((id, cut))
         })?;
-        Ok(rows.collect::<Result<BTreeMap<_,_>,_>>()?)
+        Ok(rows.collect::<Result<BTreeMap<_, _>, _>>()?)
     })?;
     if checkpoints.len() > MAX_CHECKPOINTS {
         return Err(Stop::Partial("budget"));
@@ -180,8 +170,7 @@ fn verify(db: &Path, sid: &str, counts: &mut Counts) -> Check<()> {
         return Err(Stop::Partial("replay_mismatch"));
     }
     for cp in replay.checkpoints {
-        let Some((seq, gseq, epoch, spec, hash)) = checkpoints.get(cp.checkpoint_id.as_str())
-        else {
+        let Some((seq, gseq, epoch, spec, hash)) = checkpoints.get(cp.checkpoint_id.as_str()) else {
             return Err(Stop::Partial("replay_mismatch"));
         };
         if cp.through_seq != *seq
@@ -226,9 +215,6 @@ pub(super) fn entry(args: &[String]) -> i32 {
         Err(Stop::Unreadable) => ("unreadable", Some("snapshot_or_session_unavailable"), 1),
     };
     // Never serialize ids, paths, prompts, hashes, native handles or DB errors.
-    println!(
-        "{}",
-        json!({"scope":"session_checkpoint","status":status,"reason":reason,"checked":counts})
-    );
+    println!("{}", json!({"scope":"session_checkpoint","status":status,"reason":reason,"checked":counts}));
     code
 }

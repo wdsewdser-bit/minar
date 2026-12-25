@@ -1,0 +1,122 @@
+//! What the API channels share: the tools of a request, how it is sent, and the record of its system prompt.
+
+use super::*;
+use harness_providers::keeper_http::{with_native_stream_context, NativeStreamContext};
+
+/// The tools of a channel whose tool loop runs in the actor.
+pub(super) async fn prepare_tools(
+    step: &Step,
+    request: &mut PreparedRequest,
+    stable_prefix: &mut Option<StableDeveloperPrefix>,
+) {
+    let (sid, bridge_mcp) = (&step.ids.session, &step.plan.bridge_mcp);
+    if step.child.is_none() {
+        prepare_native_tools(request, bridge_mcp.supports_native_jobs(sid));
+    }
+    if let Some(store) = step.store() {
+        let turn = crate::bridge_mcp::window::WindowTurn::automatic(
+            String::new(),
+            sid.clone(),
+            step.ids.run.clone(),
+            store.clone(),
+            step.plan.dispatcher.clone(),
+            step.context_window(),
+        )
+        .with_mistake_trial(machine_mistake_notes_enabled(store))
+        .with_route(request.provider_id.0.clone(), request.model_id.clone(), step.plan.auto_handoff.clone());
+        let features = session_features(store, sid).ok().flatten();
+        bridge_mcp.bind_api_window(sid, &mut request.tools_schema, turn, features.as_ref());
+    }
+    // An Ultra session may start on an API tier on purpose.
+    let team = step.team();
+    crate::bridge_mcp::team::extend_native_schema(&mut request.tools_schema, team.root, team.member, team.lead);
+    let Some(made) = request.tools_schema["tools"].as_array() else { return };
+    let kept = step.keep_tools(made).await;
+    if let Some(tools) = kept.tools {
+        request.tools_schema["tools"] = Value::Array(tools);
+    }
+    if let Some(line) = kept.line {
+        name_tools(request, stable_prefix, &line);
+    }
+}
+
+/// Names the tools in the prompt, which was assembled before some of them were bound (window, jobs, team).
+/// The stable developer prefix is verified by its content, so it is captured again over the same layers.
+fn name_tools(request: &mut PreparedRequest, stable_prefix: &mut Option<StableDeveloperPrefix>, line: &str) {
+    let standing = stable_prefix
+        .as_ref()
+        .and_then(|prefix| prefix.split_verified(&request.system_layers))
+        .map(|(standing, _)| standing.len());
+    harness_context::set_tool_surface_line(&mut request.system_layers, line);
+    if let Some(count) = standing {
+        *stable_prefix = StableDeveloperPrefix::capture(&request.system_layers[..count]);
+    }
+}
+
+fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
+    let Some(tools) = request.tools_schema["tools"].as_array_mut() else { return };
+    crate::bridge_mcp::advertise_subagent_rollover_budget(tools, "parameters");
+    if jobs_available {
+        crate::bridge_mcp::jobs::extend_catalog(tools, "parameters");
+    }
+}
+
+impl Step {
+    /// Sends a prepared request. With a keeper the answer runs through it and survives a hot switch.
+    pub(super) async fn send(
+        &self,
+        provider: Arc<dyn RequestProvider>,
+        wire: harness_types::WireRequest,
+        cancel: CancellationToken,
+    ) -> StepResult<ModelStream> {
+        let retries = make_retry_observer(
+            self.plan.dispatcher.clone(),
+            self.ids.session.clone(),
+            self.ids.run.clone(),
+            self.ids.step.clone(),
+            self.identity.provider_id.clone(),
+            self.identity.model_id.clone(),
+        );
+        let answer = harness_providers::stream::with_retry_observer(retries, provider.start(wire, cancel));
+        let Some(client) = self.plan.keeper_http.clone().filter(|_| !self.plan.persistent) else {
+            return answer.await;
+        };
+        let context = NativeStreamContext {
+            session_id: self.ids.session.clone(),
+            run_id: self.ids.run.clone(),
+            client,
+            tracker: Arc::clone(&self.plan.native_streams),
+            agy_gen_id: None,
+        };
+        with_native_stream_context(context, answer).await
+    }
+
+    /// Stores the system prompt that a request carried, unless the last stored one is the same.
+    pub(super) async fn record_prompt(&self, prompt: Option<String>) -> StepResult<()> {
+        let (Some(store), Some(prompt)) = (self.store(), prompt) else {
+            return Ok(());
+        };
+        let (reader, sid) = (store.clone(), self.ids.session.clone());
+        let changed = crate::blocking(move || {
+            let hash = harness_types::BlobRef::from_bytes(prompt.as_bytes(), "text/plain").blake3;
+            let previous: Option<String> = reader.read_with(|db| {
+                use rusqlite::OptionalExtension;
+                Ok(db.query_row("SELECT json_extract(payload_json,'$.prompt_hash') FROM event WHERE stream_id=?1 AND type='system.prompt' ORDER BY seq DESC LIMIT 1", [sid], |r| r.get(0)).optional()?)
+            })?;
+            if previous.as_deref() == Some(hash.as_str()) {
+                return Ok(None);
+            }
+            Ok(Some(reader.put_blob(prompt.as_bytes(), "text/plain")?))
+        });
+        let saved = match changed.await {
+            Ok(Some(blob)) => {
+                let payload = json!({"prompt_hash":blob.blake3,"output_ref":blob,"step_id":self.ids.step});
+                let (dispatcher, ids) = (&self.plan.dispatcher, &self.ids);
+                persistence::commit_stream_event(dispatcher, &ids.session, "system.prompt", &ids.run, payload).await
+            }
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
+        saved.map_err(|e| ProviderError::Protocol { message: format!("system prompt was sent but not saved: {e}") })
+    }
+}

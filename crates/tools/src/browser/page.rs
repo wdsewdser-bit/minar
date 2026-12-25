@@ -1,4 +1,5 @@
-use super::{cdp::AttachState, valid_url_with_policy, Browser, Result};
+use super::{cdp::AttachState, domain, valid_url, Browser, Result};
+use crate::output_limit::first_chars;
 use base64::Engine;
 use harness_store::Store;
 use serde_json::{json, Value};
@@ -10,11 +11,7 @@ pub(crate) const MAX_SCREENSHOT_FILES: usize = 64;
 pub(crate) const MAX_SCREENSHOT_BYTES: u64 = 64 * 1024 * 1024;
 
 impl Browser {
-    pub(super) fn set_session_context(
-        &self,
-        owner: u64,
-        root: Option<&Path>,
-    ) {
+    pub(super) fn set_session_context(&self, owner: u64, root: Option<&Path>) {
         let mut e = self.cdp.events.lock().unwrap();
         for p in self.pages.values().filter(|p| p.owner == owner) {
             if let Some(root) = root {
@@ -41,9 +38,6 @@ pub(super) struct Page {
 }
 fn str_arg<'a>(s: &'a Value, k: &str) -> Result<&'a str> {
     s[k].as_str().ok_or_else(|| format!("Missing string: {k}"))
-}
-fn trim(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
 }
 impl Browser {
     pub(super) async fn attach(
@@ -73,33 +67,23 @@ impl Browser {
             }
             notified.await;
         };
-        {
-            let mut e = self.cdp.events.lock().unwrap();
-            e.allowed.insert(sid.clone(), allowed.clone());
-            if let Some(root) = root {
-                e.roots.insert(sid.clone(), root.to_path_buf());
-            } else {
-                e.roots.remove(&sid);
-            }
-        }
+        self.permit(&sid, allowed, root);
         self.pages.insert(
             id,
-            Page {
-                owner,
-                sid,
-                refs: HashMap::new(),
-                previous: HashMap::new(),
-                previous_scope: String::new(),
-            },
+            Page { owner, sid, refs: HashMap::new(), previous: HashMap::new(), previous_scope: String::new() },
         );
         Ok(())
     }
-    async fn popups(
-        &mut self,
-        owner: u64,
-        allowed: &HashSet<String>,
-        root: Option<&Path>,
-    ) -> Result<Vec<String>> {
+    /// The domains and the workspace that the page may load from.
+    fn permit(&self, sid: &str, allowed: &HashSet<String>, root: Option<&Path>) {
+        let mut events = self.cdp.events.lock().unwrap();
+        events.allowed.insert(sid.to_owned(), allowed.clone());
+        match root {
+            Some(root) => events.roots.insert(sid.to_owned(), root.to_path_buf()),
+            None => events.roots.remove(sid),
+        };
+    }
+    async fn popups(&mut self, owner: u64, allowed: &HashSet<String>, root: Option<&Path>) -> Result<Vec<String>> {
         let targets = self.cdp.call(None, "Target.getTargets", json!({})).await?;
         let mut found = Vec::new();
         for target in targets["targetInfos"].as_array().into_iter().flatten() {
@@ -121,22 +105,12 @@ impl Browser {
     async fn eval(&self, sid: &str, js: &str) -> Result<Value> {
         let result = self
             .cdp
-            .call(
-                Some(sid),
-                "Runtime.evaluate",
-                json!({"expression":js,"returnByValue":true,"awaitPromise":true}),
-            )
+            .call(Some(sid), "Runtime.evaluate", json!({"expression":js,"returnByValue":true,"awaitPromise":true}))
             .await?;
         if let Some(e) = result.get("exceptionDetails") {
-            return Err(format!(
-                "JavaScript exception: {}",
-                trim(&e.to_string(), 2000)
-            ));
+            return Err(format!("JavaScript exception: {}", thrown_text(e)));
         }
-        let value = result["result"]
-            .get("value")
-            .cloned()
-            .unwrap_or(Value::Null);
+        let value = result["result"].get("value").cloned().unwrap_or(Value::Null);
         if value.to_string().len() > 128 * 1024 {
             return Err("eval result exceeds 128 KiB; narrow your query".into());
         }
@@ -144,84 +118,39 @@ impl Browser {
     }
     fn backend(&self, id: &str, reference: &str) -> Result<i64> {
         let p = &self.pages[id];
-        let (epoch, backend) = p
-            .refs
-            .get(reference)
-            .ok_or("Unknown or stale element number; run snapshot again")?;
+        let (epoch, backend) = p.refs.get(reference).ok_or("Unknown or stale element number; run snapshot again")?;
         if *epoch != self.cdp.epoch(&p.sid) {
             return Err("Stale element number after navigation; run snapshot again".into());
         }
         Ok(*backend)
     }
-    async fn object_call(
-        &self,
-        id: &str,
-        reference: &str,
-        function: &str,
-        args: Value,
-    ) -> Result<Value> {
+    async fn object_call(&self, id: &str, reference: &str, function: &str, args: Value) -> Result<Value> {
         let backend = self.backend(id, reference)?;
         let sid = &self.pages[id].sid;
-        let resolved = self
-            .cdp
-            .call(
-                Some(sid),
-                "DOM.resolveNode",
-                json!({"backendNodeId":backend}),
-            )
-            .await?;
-        let object = resolved["object"]["objectId"]
-            .as_str()
-            .ok_or("Element detached; run snapshot again")?;
+        let resolved = self.cdp.call(Some(sid), "DOM.resolveNode", json!({"backendNodeId":backend})).await?;
+        let object = resolved["object"]["objectId"].as_str().ok_or("Element detached; run snapshot again")?;
         let result=self.cdp.call(Some(sid),"Runtime.callFunctionOn",json!({"objectId":object,"functionDeclaration":function,"arguments":args,"returnByValue":true,"awaitPromise":true,"userGesture":true})).await;
-        let _ = self
-            .cdp
-            .call(
-                Some(sid),
-                "Runtime.releaseObject",
-                json!({"objectId":object}),
-            )
-            .await;
+        let _ = self.cdp.call(Some(sid), "Runtime.releaseObject", json!({"objectId":object})).await;
         let result = result?;
-        if result.get("exceptionDetails").is_some() {
-            return Err(format!(
-                "Element action failed: {}",
-                trim(&result["exceptionDetails"].to_string(), 1000)
-            ));
+        if let Some(e) = result.get("exceptionDetails") {
+            return Err(format!("Element action failed: {}", thrown_text(e)));
         }
         Ok(result["result"]["value"].clone())
     }
     async fn snapshot(&mut self, id: &str, step: &Value) -> Result<Value> {
         let sid = self.pages[id].sid.clone();
         let epoch = self.cdp.epoch(&sid);
-        let tree = self
-            .cdp
-            .call(Some(&sid), "Accessibility.getFullAXTree", json!({}))
-            .await?;
-        let nodes = tree["nodes"]
-            .as_array()
-            .ok_or("Missing accessibility tree")?;
-        let scope = step["scope"]
-            .as_str()
-            .map(|r| self.backend(id, r))
-            .transpose()?;
+        let tree = self.cdp.call(Some(&sid), "Accessibility.getFullAXTree", json!({})).await?;
+        let nodes = tree["nodes"].as_array().ok_or("Missing accessibility tree")?;
+        let scope = step["scope"].as_str().map(|r| self.backend(id, r)).transpose()?;
         let mut scoped = HashSet::new();
         if let Some(backend) = scope {
-            if let Some(root) = nodes
-                .iter()
-                .find(|n| n["backendDOMNodeId"].as_i64() == Some(backend))
-            {
-                let mut todo = vec![root["nodeId"].as_str().unwrap_or("").to_owned()];
+            if let Some(root) = nodes.iter().find(|n| n["backendDOMNodeId"].as_i64() == Some(backend)) {
+                let by_id: HashMap<_, _> = nodes.iter().filter_map(|n| Some((n["nodeId"].as_str()?, n))).collect();
+                let mut todo = vec![root["nodeId"].as_str().unwrap_or("")];
                 while let Some(n) = todo.pop() {
-                    if !scoped.insert(n.clone()) {
-                        continue;
-                    }
-                    if let Some(node) = nodes.iter().find(|v| v["nodeId"] == n) {
-                        for c in node["childIds"].as_array().into_iter().flatten() {
-                            if let Some(c) = c.as_str() {
-                                todo.push(c.into());
-                            }
-                        }
+                    if let Some(node) = by_id.get(n).filter(|_| scoped.insert(n)) {
+                        todo.extend(node["childIds"].as_array().into_iter().flatten().filter_map(Value::as_str));
                     }
                 }
             }
@@ -239,6 +168,7 @@ impl Browser {
             p.refs.clear();
             p.previous.clear();
         }
+        let mut known: HashMap<_, _> = p.refs.iter().map(|(reference, node)| (*node, reference.clone())).collect();
         let mut rows = Vec::new();
         let mut frames = false;
         for n in nodes {
@@ -263,69 +193,42 @@ impl Browser {
                     | "tab"
                     | "menuitem"
                     | "treeitem"
-            ) || n["properties"].as_array().is_some_and(|props| {
-                props
-                    .iter()
-                    .any(|v| v["name"] == "focusable" && v["value"]["value"] == true)
-            });
-            if n["ignored"] == true || role == "RootWebArea" || !(interactive || role == "heading")
-            {
+            ) || n["properties"]
+                .as_array()
+                .is_some_and(|props| props.iter().any(|v| v["name"] == "focusable" && v["value"]["value"] == true));
+            if n["ignored"] == true || role == "RootWebArea" || !(interactive || role == "heading") {
                 continue;
             }
             if scope.is_some() && !scoped.contains(n["nodeId"].as_str().unwrap_or("")) {
                 continue;
             }
             let name = n["name"]["value"].as_str().unwrap_or("");
-            if query
-                .as_ref()
-                .is_some_and(|q| !name.to_lowercase().contains(q))
-            {
+            if query.as_ref().is_some_and(|q| !name.to_lowercase().contains(q)) {
                 continue;
             }
             let Some(backend) = n["backendDOMNodeId"].as_i64() else {
                 continue;
             };
-            let reference =
-                if let Some((r, _)) = p.refs.iter().find(|(_, v)| **v == (epoch, backend)) {
-                    r.clone()
-                } else {
-                    let r = format!(
-                        "e{}",
-                        super::REFERENCE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                    );
-                    p.refs.insert(r.clone(), (epoch, backend));
-                    r
-                };
-            let value = n["value"]["value"].as_str().unwrap_or("");
-            let details = if value.is_empty() {
-                String::new()
-            } else {
-                format!(" value={}", trim(value, 120))
+            let new_reference = || {
+                let r = format!("e{}", super::REFERENCE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+                p.refs.insert(r.clone(), (epoch, backend));
+                r
             };
+            let reference = known.entry((epoch, backend)).or_insert_with(new_reference).clone();
+            let value = n["value"]["value"].as_str().unwrap_or("");
+            let details = if value.is_empty() { String::new() } else { format!(" value={}", first_chars(value, 120)) };
             let states = n["properties"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter(|v| {
-                    v["name"].as_str().is_some_and(|k| {
-                        matches!(
-                            k,
-                            "level" | "disabled" | "checked" | "expanded" | "selected"
-                        )
-                    })
+                    v["name"]
+                        .as_str()
+                        .is_some_and(|k| matches!(k, "level" | "disabled" | "checked" | "expanded" | "selected"))
                 })
-                .map(|v| {
-                    format!(
-                        " {}={}",
-                        v["name"].as_str().unwrap_or(""),
-                        v["value"]["value"]
-                    )
-                })
+                .map(|v| format!(" {}={}", v["name"].as_str().unwrap_or(""), v["value"]["value"]))
                 .collect::<String>();
-            rows.push((
-                reference,
-                format!("{role} {}{details}{states}", trim(name, 240)),
-            ));
+            rows.push((reference, format!("{role} {}{details}{states}", first_chars(name, 240))));
         }
         let total = rows.len();
         let mut used = 0;
@@ -333,7 +236,7 @@ impl Browser {
         let mut lines = Vec::new();
         let mut next = offset;
         for (reference, line) in rows.into_iter().skip(offset) {
-            let full = trim(&format!("[{reference}] {line}"), limit.saturating_sub(1));
+            let full = first_chars(&format!("[{reference}] {line}"), limit.saturating_sub(1)).to_owned();
             let count = full.chars().count() + 1;
             if used + count > limit {
                 break;
@@ -346,11 +249,7 @@ impl Browser {
             }
         }
         let removed: Vec<_> = if offset == 0 && next >= total {
-            p.previous
-                .keys()
-                .filter(|k| !selected.contains_key(*k))
-                .cloned()
-                .collect()
+            p.previous.keys().filter(|k| !selected.contains_key(*k)).cloned().collect()
         } else {
             vec![]
         };
@@ -361,14 +260,18 @@ impl Browser {
         }
         let title = self.eval(&sid, "document.title.slice(0,240)").await?;
         // Only read the top document AX tree. Explicitly disclose unread frames.
-        let has_frames = self
-            .eval(&sid, "document.querySelectorAll('iframe,frame').length > 0")
-            .await?
-            .as_bool()
-            .unwrap_or(false);
+        let has_frames =
+            self.eval(&sid, "document.querySelectorAll('iframe,frame').length > 0").await?.as_bool().unwrap_or(false);
         Ok(
-            json!({"title":title,"changed":lines,"removed":removed,"total":total,"next_offset":if next<total {Some(next)}else{None},"unread_frames":frames||has_frames,"frame_note":if frames||has_frames {Some("有未读取的框架（第一版不读取跨域 iframe）")}else{None}}),
+            json!({"title":title,"changed":lines,"removed":removed,"total":total,"next_offset":if next<total {Some(next)}else{None},"unread_frames":frames||has_frames,"frame_note":if frames||has_frames {Some("some frames were not read: only the main document is")}else{None}}),
         )
+    }
+    /// A page gets frames, and its timers are on time, only while it is in front in its window. So each has a window of
+    /// its own, whichever session it belongs to. In the visible browser they are tabs.
+    async fn new_tab(&self) -> Result<String> {
+        let tab = json!({"url": "about:blank", "newWindow": !self.headed});
+        let created = self.cdp.call(None, "Target.createTarget", tab).await?;
+        Ok(created["targetId"].as_str().ok_or("No target id")?.to_owned())
     }
     pub(super) async fn step(
         &mut self,
@@ -381,253 +284,219 @@ impl Browser {
     ) -> Result<Value> {
         let action = str_arg(s, "action")?;
         if action == "show_window" {
-            if self.pages.values().any(|p| p.owner != owner) {
-                return Err("Cannot restart shared browser while other sessions own tabs".into());
-            }
-            let headed = s["visible"].as_bool().unwrap_or(true);
-            if headed != self.headed {
-                let targets = self.cdp.call(None, "Target.getTargets", json!({})).await?;
-                let urls: Vec<String> = targets["targetInfos"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|t| {
-                        t["targetId"]
-                            .as_str()
-                            .is_some_and(|id| self.pages.contains_key(id))
-                    })
-                    .filter_map(|t| t["url"].as_str().map(str::to_owned))
-                    .filter(|u| valid_url_with_policy(u, root, true).is_ok())
-                    .collect();
-                self.shutdown().await;
-                if !self.process.terminate() {
-                    return Err(
-                        "Previous browser process tree did not exit; refusing to reuse its profile"
-                            .into(),
-                    );
-                }
-                // Process RAII must release the old job/profile before spawning the replacement.
-                let profile = self.profile.clone();
-                let replacement =
-                    tokio::time::timeout(Duration::from_secs(6), Self::start(profile, headed, self.process.keeper()))
-                        .await
-                        .map_err(|_| "show_window startup phase timed out")??;
-                *self = replacement;
-                for url in urls {
-                    let t = self
-                        .cdp
-                        .call(None, "Target.createTarget", json!({"url":"about:blank"}))
-                        .await?;
-                    let id = t["targetId"]
-                        .as_str()
-                        .ok_or("Missing restored tab")?
-                        .to_owned();
-                    tokio::time::timeout(
-                        Duration::from_secs(2),
-                        self.attach(owner, id.clone(), allowed, root),
-                    )
-                    .await
-                    .map_err(|_| "show_window attach phase timed out")??;
-                    self.active.insert(owner, id.clone());
-                    self.cdp
-                        .call(
-                            Some(&self.pages[&id].sid),
-                            "Page.navigate",
-                            json!({"url":url}),
-                        )
-                        .await?;
-                }
-            }
-            return Ok(
-                json!({"headed":headed,"references_invalidated":true,"tabs":self.active.get(&owner),"note":"show_window visible:false returns to headless after login"}),
-            );
+            return self.show_window(owner, s["visible"].as_bool().unwrap_or(true), allowed, root).await;
         }
-        let id = if action == "open" && (s["new_tab"] == true || !self.active.contains_key(&owner))
-        {
-            let t = self
-                .cdp
-                .call(None, "Target.createTarget", json!({"url":"about:blank"}))
-                .await?;
-            let id = t["targetId"].as_str().ok_or("No target id")?.to_owned();
-            self.attach(owner, id.clone(), allowed, root).await?;
-            self.active.insert(owner, id.clone());
-            id
-        } else if let Some(id) = s["tab"].as_str() {
-            if !self.pages.get(id).is_some_and(|p| p.owner == owner) {
-                return Err("Tab does not belong to this session".into());
-            }
-            self.active.insert(owner, id.to_owned());
-            id.to_owned()
-        } else {
-            self.active
-                .get(&owner)
-                .cloned()
-                .ok_or("No tab; use open first")?
-        };
-        let sid = self
-            .pages
-            .get(&id)
-            .ok_or("Tab closed; use open")?
-            .sid
-            .clone();
-        {
-            let mut e = self.cdp.events.lock().unwrap();
-            e.allowed.insert(sid.clone(), allowed.clone());
-            if let Some(root) = root {
-                e.roots.insert(sid.clone(), root.to_path_buf());
-            } else {
-                e.roots.remove(&sid);
-            }
+        let id = self.tab_for(owner, action, s, allowed, root).await?;
+        let sid = self.pages[&id].sid.clone();
+        self.permit(&sid, allowed, root);
+        // A popup lies in front of its page, and a page that is covered may not draw for seconds. The tabs of a visible
+        // window stay as they are: the user may be typing in one of them.
+        if action != "open" && !self.headed && self.eval(&sid, "document.hidden").await? == true {
+            self.cdp.call(Some(&sid), "Page.bringToFront", json!({})).await?;
         }
-        let result = match action {
-            "open" => {
-                let url = str_arg(s, "url")?;
-                valid_url_with_policy(url, root, true)?;
-                if super::domain(url).is_some_and(|d| !allowed.contains(&d)) {
-                    return Err("Domain not approved".into());
-                }
-                self.pages.get_mut(&id).unwrap().refs.clear();
-                self.pages.get_mut(&id).unwrap().previous.clear();
-                let old = self.cdp.epoch(&sid);
-                let nav = self
-                    .cdp
-                    .call(Some(&sid), "Page.navigate", json!({"url":url}))
-                    .await?;
-                if let Some(e) = nav["errorText"].as_str() {
-                    return Err(e.into());
-                }
-                for _ in 0..200 {
-                    if self.cdp.epoch(&sid) > old
-                        && self.eval(&sid, "document.readyState !== 'loading'").await? == true
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                self.snapshot(&id, &json!({"full":true})).await?
-            }
+        let data = match action {
+            "open" => self.open(&id, str_arg(s, "url")?, allowed, root).await?,
             "snapshot" | "find" => self.snapshot(&id, s).await?,
-            "text" => {
-                let offset = s["offset"].as_u64().unwrap_or(0);
-                let max = s["max_chars"].as_u64().unwrap_or(6000).clamp(1, 32000);
-                // Slice before transferring over CDP: large documentation pages remain readable.
-                let body="const chars=Array.from(text||'');return {text:chars.slice(offset,offset+max).join(''),next_offset:offset+max<chars.length?offset+max:null}";
-                if let Some(r) = s["element"].as_str() {
-                    self.object_call(&id,r,&format!("function(offset,max){{const text=this.innerText||this.textContent;{body}}}"),json!([{"value":offset},{"value":max}])).await?
-                } else {
-                    self.eval(&sid,&format!("(()=>{{const offset={offset},max={max},text=document.body?document.body.innerText:'';{body}}})()")).await?
-                }
-            }
+            "text" => self.text(&id, s).await?,
             "eval" => self.eval(&sid, str_arg(s, "js")?).await?,
             "click" | "type" | "select" | "press" => {
-                let r = str_arg(s, "element")?;
-                match action {
-                    "click" => {
-                        self.object_call(
-                            &id,
-                            r,
-                            "function(){this.scrollIntoView({block:'center'});this.click()}",
-                            json!([]),
-                        )
-                        .await?;
-                    }
-                    "type" => {
-                        self.object_call(&id,r,"function(v){this.focus(); if(this.isContentEditable){this.textContent=v}else{let proto=this.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(proto,'value').set.call(this,v)}this.dispatchEvent(new Event('input',{bubbles:true}));this.dispatchEvent(new Event('change',{bubbles:true}))}",json!([{"value":str_arg(s,"text")?}])).await?;
-                    }
-                    "select" => {
-                        self.object_call(&id,r,"function(v){this.value=v;this.dispatchEvent(new Event('input',{bubbles:true}));this.dispatchEvent(new Event('change',{bubbles:true}))}",json!([{"value":str_arg(s,"value")?}])).await?;
-                    }
-                    "press" => {
-                        self.object_call(&id, r, "function(){this.focus()}", json!([]))
-                            .await?;
-                        let key = str_arg(s, "key")?;
-                        let code=match key{"Enter"=>13,"Tab"=>9,"Escape"=>27,"Backspace"=>8,"ArrowDown"=>40,"ArrowUp"=>38," "=>32,_=>return Err("Unsupported key; use Enter/Tab/Escape/Backspace/ArrowDown/ArrowUp/space".into())};
-                        for t in ["keyDown", "keyUp"] {
-                            let mut p = json!({"type":t,"key":key,"windowsVirtualKeyCode":code});
-                            if key == "Enter" && t == "keyDown" {
-                                p["text"] = json!("\r");
-                            }
-                            self.cdp
-                                .call(Some(&sid), "Input.dispatchKeyEvent", p)
-                                .await?;
-                        }
-                    }
-                    _ => unreachable!(),
-                }
+                self.act(&id, action, s).await?;
                 tokio::time::sleep(Duration::from_millis(60)).await;
                 self.snapshot(&id, &json!({})).await?
             }
             "wait" => {
-                let millis = s["ms"].as_u64().unwrap_or(0).min(7500);
-                if millis > 0 {
-                    tokio::time::sleep(Duration::from_millis(millis)).await;
-                }
-                if let Some(r) = s["element"].as_str() {
-                    loop {
-                        if self.object_call(&id,r,"function(){return this.isConnected && this.getClientRects().length>0}",json!([])).await?==true{break;}
-                        tokio::time::sleep(Duration::from_millis(30)).await;
-                    }
-                }
-                if let Some(text) = s["text"].as_str() {
-                    let query = serde_json::to_string(text).unwrap();
-                    loop {
-                        if self
-                            .eval(&sid, &format!("document.body.innerText.includes({query})"))
-                            .await?
-                            == true
-                        {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(30)).await;
-                    }
-                }
+                self.wait(&id, s).await?;
                 self.snapshot(&id, &json!({})).await?
             }
             "screenshot" => self.screenshot(&id, s, store, images).await?,
-            "console" | "network" => {
-                let enabled = s["enabled"].as_bool().unwrap_or(true);
-                if action == "network" {
-                    self.cdp
-                        .call(
-                            Some(&sid),
-                            if enabled {
-                                "Network.enable"
-                            } else {
-                                "Network.disable"
-                            },
-                            json!({}),
-                        )
-                        .await?;
-                }
-                let mut e = self.cdp.events.lock().unwrap();
-                let map = if action == "console" {
-                    &mut e.console
-                } else {
-                    &mut e.network
-                };
-                let entries = if enabled {
-                    map.entry(sid.clone())
-                        .or_default()
-                        .drain(..)
-                        .collect::<Vec<_>>()
-                } else {
-                    map.remove(&sid);
-                    vec![]
-                };
-                json!({"enabled":enabled,"entries":entries})
-            }
+            "console" | "network" => self.log_entries(&sid, action, s["enabled"].as_bool().unwrap_or(true)).await?,
             _ => return Err(format!("Unknown browser action: {action}")),
         };
         let popups = self.popups(owner, allowed, root).await?;
-        Ok(json!({"tab":id,"data":result,"new_tabs":popups}))
+        Ok(json!({"tab":id,"data":data,"new_tabs":popups}))
     }
-    async fn screenshot(&self, id: &str, s: &Value, store: Option<&Store>, images:&std::sync::Arc<std::sync::Mutex<Vec<harness_types::ToolImage>>>) -> Result<Value> {
-        let sid = &self.pages[id].sid;
-        // A capture waits for the tab to draw, and a tab behind another one (a popup it opened, another
-        // session's tab) may not draw for seconds. Never switch tabs in a visible window: the user may be typing there.
-        if !self.headed {
-            self.cdp.call(Some(sid), "Page.bringToFront", json!({})).await?;
+
+    /// The page that a step is about. The first `open` of a session makes one.
+    async fn tab_for(
+        &mut self,
+        owner: u64,
+        action: &str,
+        s: &Value,
+        allowed: &HashSet<String>,
+        root: Option<&Path>,
+    ) -> Result<String> {
+        if action == "open" && (s["new_tab"] == true || !self.active.contains_key(&owner)) {
+            let id = self.new_tab().await?;
+            self.attach(owner, id.clone(), allowed, root).await?;
+            self.active.insert(owner, id.clone());
+            return Ok(id);
         }
+        if let Some(id) = s["tab"].as_str() {
+            if !self.pages.get(id).is_some_and(|p| p.owner == owner) {
+                return Err("Tab does not belong to this session".into());
+            }
+            self.active.insert(owner, id.to_owned());
+        }
+        let id = self.active.get(&owner).ok_or("No tab; use open first")?;
+        if !self.pages.contains_key(id) {
+            return Err("Tab closed; use open".into());
+        }
+        Ok(id.clone())
+    }
+
+    /// Ends the browser and starts it again with or without a window. The pages of the session are loaded again.
+    async fn show_window(
+        &mut self,
+        owner: u64,
+        headed: bool,
+        allowed: &HashSet<String>,
+        root: Option<&Path>,
+    ) -> Result<Value> {
+        if self.pages.values().any(|p| p.owner != owner) {
+            return Err("Cannot restart shared browser while other sessions own tabs".into());
+        }
+        if headed != self.headed {
+            let targets = self.cdp.call(None, "Target.getTargets", json!({})).await?;
+            let urls: Vec<String> = targets["targetInfos"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|t| t["targetId"].as_str().is_some_and(|id| self.pages.contains_key(id)))
+                .filter_map(|t| t["url"].as_str().map(str::to_owned))
+                .filter(|u| valid_url(u, root).is_ok())
+                .collect();
+            self.shutdown().await;
+            if !self.process.terminate() {
+                return Err("Previous browser process tree did not exit; refusing to reuse its profile".into());
+            }
+            // Process RAII must release the old job/profile before spawning the replacement.
+            *self = Self::start(self.profile.clone(), headed, self.process.keeper(), self.limits).await?;
+            for url in urls {
+                let id = self.new_tab().await?;
+                self.attach(owner, id.clone(), allowed, root).await?;
+                self.active.insert(owner, id.clone());
+                self.cdp.call(Some(&self.pages[&id].sid), "Page.navigate", json!({"url":url})).await?;
+            }
+        }
+        Ok(
+            json!({"headed":headed,"references_invalidated":true,"tabs":self.active.get(&owner),"note":"show_window visible:false returns to headless after login"}),
+        )
+    }
+
+    async fn open(&mut self, id: &str, url: &str, allowed: &HashSet<String>, root: Option<&Path>) -> Result<Value> {
+        valid_url(url, root)?;
+        if domain(url).is_some_and(|d| !allowed.contains(&d)) {
+            return Err("Domain not approved".into());
+        }
+        let page = self.pages.get_mut(id).unwrap();
+        page.refs.clear();
+        page.previous.clear();
+        let sid = page.sid.clone();
+        let old = self.cdp.epoch(&sid);
+        let nav = self.cdp.call(Some(&sid), "Page.navigate", json!({"url":url})).await?;
+        if let Some(e) = nav["errorText"].as_str() {
+            return Err(e.into());
+        }
+        for _ in 0..200 {
+            if self.cdp.epoch(&sid) > old && self.eval(&sid, "document.readyState !== 'loading'").await? == true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.snapshot(id, &json!({"full":true})).await
+    }
+
+    /// A part of the text, cut out in the page: a long document stays readable.
+    async fn text(&self, id: &str, s: &Value) -> Result<Value> {
+        const PART: &str = "const chars=Array.from(text||'');return {text:chars.slice(offset,offset+max).join(''),next_offset:offset+max<chars.length?offset+max:null}";
+        let offset = s["offset"].as_u64().unwrap_or(0);
+        let max = s["max_chars"].as_u64().unwrap_or(6000).clamp(1, 32000);
+        if let Some(element) = s["element"].as_str() {
+            let function = format!("function(offset,max){{const text=this.innerText||this.textContent;{PART}}}");
+            return self.object_call(id, element, &function, json!([{"value":offset},{"value":max}])).await;
+        }
+        let text = "document.body?document.body.innerText:''";
+        let js = format!("(()=>{{const offset={offset},max={max},text={text};{PART}}})()");
+        self.eval(&self.pages[id].sid, &js).await
+    }
+
+    async fn act(&self, id: &str, action: &str, s: &Value) -> Result<()> {
+        let element = str_arg(s, "element")?;
+        let (function, args) = match action {
+            "click" => (CLICK, json!([])),
+            "type" => (TYPE_TEXT, json!([{"value": str_arg(s, "text")?}])),
+            "select" => (SELECT_OPTION, json!([{"value": str_arg(s, "value")?}])),
+            _ => return self.press(id, element, str_arg(s, "key")?).await,
+        };
+        self.object_call(id, element, function, args).await.map(drop)
+    }
+
+    async fn press(&self, id: &str, element: &str, key: &str) -> Result<()> {
+        let code = match key {
+            "Enter" => 13,
+            "Tab" => 9,
+            "Escape" => 27,
+            "Backspace" => 8,
+            "ArrowDown" => 40,
+            "ArrowUp" => 38,
+            " " => 32,
+            _ => return Err("Unsupported key; use Enter/Tab/Escape/Backspace/ArrowDown/ArrowUp/space".into()),
+        };
+        self.object_call(id, element, "function(){this.focus()}", json!([])).await?;
+        for kind in ["keyDown", "keyUp"] {
+            let mut event = json!({"type":kind,"key":key,"windowsVirtualKeyCode":code});
+            if key == "Enter" && kind == "keyDown" {
+                event["text"] = json!("\r");
+            }
+            self.cdp.call(Some(&self.pages[id].sid), "Input.dispatchKeyEvent", event).await?;
+        }
+        Ok(())
+    }
+
+    /// Waits for a time, an element that can be seen and a text, one after the other. The limit of the step ends it.
+    async fn wait(&self, id: &str, s: &Value) -> Result<()> {
+        const POLL: Duration = Duration::from_millis(30);
+        const SHOWN: &str = "function(){return this.isConnected && this.getClientRects().length>0}";
+        tokio::time::sleep(Duration::from_millis(s["ms"].as_u64().unwrap_or(0).min(7500))).await;
+        if let Some(element) = s["element"].as_str() {
+            while self.object_call(id, element, SHOWN, json!([])).await? != true {
+                tokio::time::sleep(POLL).await;
+            }
+        }
+        if let Some(text) = s["text"].as_str() {
+            let found = format!("document.body?.innerText.includes({})", json!(text));
+            while self.eval(&self.pages[id].sid, &found).await? != true {
+                tokio::time::sleep(POLL).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// What the page has written to its console or loaded since the last call.
+    async fn log_entries(&self, sid: &str, kind: &str, enabled: bool) -> Result<Value> {
+        if kind == "network" {
+            let method = if enabled { "Network.enable" } else { "Network.disable" };
+            self.cdp.call(Some(sid), method, json!({})).await?;
+        }
+        let mut events = self.cdp.events.lock().unwrap();
+        let log = if kind == "console" { &mut events.console } else { &mut events.network };
+        let entries: Vec<_> = if enabled {
+            log.entry(sid.to_owned()).or_default().drain(..).collect()
+        } else {
+            log.remove(sid);
+            Vec::new()
+        };
+        Ok(json!({"enabled":enabled,"entries":entries}))
+    }
+
+    async fn screenshot(
+        &self,
+        id: &str,
+        s: &Value,
+        store: Option<&Store>,
+        images: &std::sync::Arc<std::sync::Mutex<Vec<harness_types::ToolImage>>>,
+    ) -> Result<Value> {
+        let sid = &self.pages[id].sid;
         let scope = s["scope"].as_str().unwrap_or("viewport");
         let rect=match scope{
             "full"=>{let m=self.cdp.call(Some(sid),"Page.getLayoutMetrics",json!({})).await?;m["cssContentSize"].clone()}
@@ -650,42 +519,61 @@ impl Browser {
         if format == "jpeg" {
             params["quality"] = json!(80);
         }
-        let captured = self
-            .cdp
-            .call(Some(sid), "Page.captureScreenshot", params)
-            .await?;
+        let captured = self.cdp.call(Some(sid), "Page.captureScreenshot", params).await?;
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(captured["data"].as_str().ok_or("No screenshot data")?)
             .map_err(|e| e.to_string())?;
         let hash = blake3::hash(&bytes).to_hex().to_string();
         let directory = self.profile.join("screenshots");
         std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-        let path = directory.join(format!(
-            "{hash}.{}",
-            if format == "jpeg" { "jpg" } else { "png" }
-        ));
+        let path = directory.join(format!("{hash}.{}", if format == "jpeg" { "jpg" } else { "png" }));
         std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
         prune_screenshots_dir(&directory, MAX_SCREENSHOT_FILES, MAX_SCREENSHOT_BYTES, Some(&path));
         let blob = store
-            .map(|store| {
-                store
-                    .put_blob(&bytes, format!("image/{format}"))
-                    .map_err(|e| e.to_string())
-            })
+            .map(|store| store.put_blob(&bytes, format!("image/{format}")).map_err(|e| e.to_string()))
             .transpose()?;
-        let (width, height) = image_dimensions(&bytes).ok_or("Invalid screenshot dimensions")?;
-        if let Some(blob)=blob.as_ref(){images.lock().unwrap().push(harness_types::ToolImage{blob:blob.clone(),path:path.to_string_lossy().into_owned(),width,height});}
+        let (_, width, height) = crate::images::sniff_image(&bytes).ok_or("Invalid screenshot dimensions")?;
+        if let Some(blob) = blob.as_ref() {
+            images.lock().unwrap().push(harness_types::ToolImage {
+                blob: blob.clone(),
+                path: path.to_string_lossy().into_owned(),
+                width,
+                height,
+            });
+        }
         Ok(
-            json!({"path":path,"width":width,"height":height,"blob":blob,"media_type":format!("image/{format}"),"note":"Screenshot saved. Image is delivered separately when the selected backend supports vision; otherwise a model-invisible placeholder is returned. No base64 is included."}),
+            json!({"path":path,"width":width,"height":height,"blob":blob,"media_type":format!("image/{format}"),"note":"Shown to you as a picture if this model can see images."}),
         )
     }
 }
-pub(crate) fn prune_screenshots_dir(
-    directory: &Path,
-    max_files: usize,
-    max_bytes: u64,
-    protect: Option<&Path>,
-) {
+
+const CLICK: &str = "function(){this.scrollIntoView({block:'center'});this.click()}";
+
+/// Frameworks like React replace the setter of `value` on the element, so the one of its class is called.
+const TYPE_TEXT: &str = "function(v){
+this.focus();
+if(this.isContentEditable)this.textContent=v;
+else Object.getOwnPropertyDescriptor((this.tagName==='TEXTAREA'?HTMLTextAreaElement:HTMLInputElement).prototype,'value').set.call(this,v);
+for(const type of ['input','change'])this.dispatchEvent(new Event(type,{bubbles:true}))}";
+
+/// An unknown value would clear the field without an error, so it is refused before anything changes.
+const SELECT_OPTION: &str = "function(v){
+if(this.tagName!=='SELECT')throw 'this is not a <select>; use click or type';
+const all=[...this.options];
+if(!all.some(o=>o.value===v))throw 'no option has the value '+JSON.stringify(v)+'; values (labels): '+all.slice(0,50).map(o=>JSON.stringify(o.value)+' ('+o.text+')').join(', ');
+this.value=v;
+for(const type of ['input','change'])this.dispatchEvent(new Event(type,{bubbles:true}))}";
+
+/// What the page threw, without the identifiers and positions that the protocol puts around it.
+fn thrown_text(details: &Value) -> String {
+    let thrown = &details["exception"];
+    match thrown["description"].as_str().or_else(|| thrown["value"].as_str()) {
+        Some(text) => first_chars(text, 2000).to_owned(),
+        None => first_chars(&details.to_string(), 2000).to_owned(),
+    }
+}
+
+pub(crate) fn prune_screenshots_dir(directory: &Path, max_files: usize, max_bytes: u64, protect: Option<&Path>) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
@@ -724,37 +612,6 @@ pub(crate) fn prune_screenshots_dir(
     }
 }
 
-pub fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() >= 24 {
-        return Some((
-            u32::from_be_bytes(bytes[16..20].try_into().ok()?),
-            u32::from_be_bytes(bytes[20..24].try_into().ok()?),
-        ));
-    }
-    if !bytes.starts_with(&[0xff, 0xd8]) {
-        return None;
-    }
-    let mut i = 2;
-    while i + 9 < bytes.len() {
-        if bytes[i] != 0xff {
-            return None;
-        }
-        let marker = bytes[i + 1];
-        let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
-        if len < 2 || i + 2 + len > bytes.len() {
-            return None;
-        }
-        if matches!(marker,0xc0..=0xc3|0xc5..=0xc7|0xc9..=0xcb|0xcd..=0xcf) {
-            return Some((
-                u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32,
-                u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32,
-            ));
-        }
-        i += 2 + len;
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -771,8 +628,7 @@ mod tests {
             let p = shots.join(format!("shot-{i}.png"));
             std::fs::write(&p, vec![b'a'; 100]).unwrap();
             let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
-            f.set_modified(UNIX_EPOCH + Duration::from_secs(1_000 + i * 10))
-                .unwrap();
+            f.set_modified(UNIX_EPOCH + Duration::from_secs(1_000 + i * 10)).unwrap();
             paths.push(p);
         }
 
@@ -806,8 +662,8 @@ mod tests {
 
         let inside_url = url::Url::from_file_path(&inside_file).unwrap().to_string();
         let outside_url = url::Url::from_file_path(&outside_file).unwrap().to_string();
-        assert!(valid_url_with_policy(&inside_url, Some(ws.path()), true).is_ok());
-        assert!(valid_url_with_policy(&outside_url, Some(ws.path()), true).is_err());
-        assert!(valid_url_with_policy(&inside_url, None, true).is_err());
+        assert!(valid_url(&inside_url, Some(ws.path())).is_ok());
+        assert!(valid_url(&outside_url, Some(ws.path())).is_err());
+        assert!(valid_url(&inside_url, None).is_err());
     }
 }

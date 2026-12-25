@@ -1,0 +1,439 @@
+/* List and details in the inspector */
+.panel-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 54;
+  background: var(--scrim);
+}
+
+.insp-approvals {
+  flex: none;
+}
+
+.insp-approvals button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  min-height: 40px;
+  border-bottom: 1px solid var(--attn-line);
+  background: var(--attn-soft);
+  color: var(--attn);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+}
+
+.dot-live {
+  animation: pulse-live 1.8s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dot-live {
+    animation: none;
+  }
+}
+
+.diff-add-num {
+  color: var(--add);
+  font-weight: 600;
+}
+
+.diff-del-num {
+  color: var(--del);
+  font-weight: 600;
+}
+
+/* Right Workbench Inspector (5-Tab 392px) */
+.wb-inspector {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-width: 0;
+  background: var(--inspector, var(--side));
+  border-left: 1px solid var(--line);
+}
+
+.wb-inspector.docked {
+  /* Gives way to the messages in a window that just has room for both. */
+  width: clamp(348px, 100vw - 840px, 392px);
+  flex: none;
+}
+
+.wb-inspector.drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(410px, 94vw);
+  z-index: 55;
+  box-shadow: var(--shadow-modal);
+}
+
+.insp-head {
+  height: 50px;
+  padding: 0 8px 0 6px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+/* The tabs share the free width; scrolling is only the last resort for enlarged text. The count of the last tab needs
+   the space on the right. */
+.insp-tabs {
+  flex: 1;
+  min-width: 0;
+  padding-right: 8px;
+  height: 100%;
+  display: flex;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.insp-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.insp-tab {
+  position: relative;
+  flex: 1 0 auto;
+  height: 100%;
+  padding: 0 1px;
+  font-size: var(--fs-xs);
+  color: var(--mute);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  transition: color 0.12s;
+}
+
+.insp-tab:hover {
+  color: var(--text);
+}
+
+.insp-tab.active {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.insp-tab.active::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  bottom: 0;
+  height: 2px;
+  border-radius: var(--r-pill);
+  background: var(--ac);
+}
+
+.insp-tab-label {
+  position: relative;
+}
+
+/* Out of the flow on purpose: a count must not make its tab wider. */
+.tab-cnt {
+  position: absolute;
+  left: calc(100% - 8px);
+  bottom: calc(50% + 7px);
+  padding: 0 3px;
+  border-radius: var(--r-pill);
+  background: var(--hover);
+  color: var(--sub);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
+  line-height: 13px;
+}
+
+/* Only 9 px are free behind the last label: a wider count moves over it. */
+.insp-tab:last-child .tab-cnt {
+  transform: translateX(min(0px, 17px - 100%));
+}
+
+.insp-tab.active .tab-cnt {
+  background: var(--ac-soft);
+  color: var(--ac-text);
+}
+
+.insp-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.insp-body:has(> .insp-agent-detail) {
+  overflow: hidden;
+  padding-bottom: 0;
+}
+
+.panel-card {
+  padding: 12px;
+  border-radius: var(--r2);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--inset-shine);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.panel-card.file-list-card {
+  padding: 6px;
+  gap: 2px;
+}
+
+.file-row {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: var(--r1);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--fs-sm);
+  color: var(--sub);
+  text-align: left;
+  transition:
+    background 0.12s,
+    color 0.12s;
+}
+
+.file-row:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.file-row.active {
+  background: var(--bg-elevated-2, var(--hover));
+  color: var(--text);
+  font-weight: 550;
+}
+
+.diff-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  flex: none;
+}
+
+.diff-box {
+  border-radius: var(--r2);
+  overflow: hidden;
+  background: var(--sunken);
+  border: 1px solid var(--line);
+  font-size: var(--fs-xs);
+  line-height: 1.6;
+}
+
+.diff-head {
+  padding: 7px 11px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--mute);
+  background: color-mix(in srgb, var(--surface) 55%, var(--sunken));
+}
+
+.diff-lines {
+  padding: 6px 0;
+  overflow-x: auto;
+  max-height: 290px;
+  overflow-y: auto;
+}
+
+.diff-line {
+  display: flex;
+  gap: 8px;
+  padding: 1.5px 10px;
+  white-space: pre;
+  min-width: max-content;
+}
+
+.diff-line.add {
+  background: var(--add-bg);
+  color: var(--add);
+}
+
+.diff-line.del {
+  background: var(--del-bg);
+  color: var(--del);
+}
+
+.diff-line.ctx {
+  color: var(--mute);
+}
+
+.diff-ln {
+  width: 24px;
+  text-align: right;
+  opacity: 0.55;
+  flex: none;
+}
+
+.diff-empty {
+  padding: 14px 12px;
+  color: var(--mute);
+  font-size: var(--fs-xs);
+}
+
+.kv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: var(--fs-xs);
+  min-width: 0;
+}
+
+.kv-row .k {
+  color: var(--sub);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  white-space: nowrap;
+  flex: none;
+}
+
+.kv-row .v {
+  color: var(--text);
+  font-weight: 500;
+  min-width: 0;
+}
+
+.kv-row .v.warn-text {
+  color: var(--warn-text);
+}
+
+.kv-row .v.danger-text {
+  color: var(--danger);
+}
+
+/* Context donut + stacked bar */
+.ctx-donut-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.ctx-donut {
+  flex: none;
+}
+
+.ctx-donut-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: var(--fs-xs);
+  min-width: 0;
+}
+
+.ctx-donut-tok {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text);
+}
+
+/* Jobs, Daemons & Subagents host */
+.job-cmd {
+  font-size: var(--fs-xs);
+  color: var(--sub);
+  background: var(--sunken);
+  border: 1px solid var(--line);
+  border-radius: var(--r1);
+  padding: 5px 8px;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.daemon-ops {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.trace-pre {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--r1);
+  background: var(--sunken);
+  border: 1px solid var(--line);
+  font-size: var(--fs-xs);
+  line-height: 1.55;
+  color: var(--sub);
+  max-height: 220px;
+  overflow: auto;
+}
+
+/* Inline Inspector Forms (Ledger & Automations) */
+.insp-form {
+  gap: 8px;
+}
+
+.insp-form-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.insp-form-row select,
+.insp-form-row input[type="text"] {
+  flex: 1;
+  min-width: 110px;
+}
+
+.insp-form input,
+.insp-form select,
+.insp-form textarea {
+  font-size: var(--fs-sm);
+  background: var(--sunken);
+}
+
+.insp-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  color: var(--sub);
+  cursor: pointer;
+}
+
+@media (max-width: 767px) {
+  .wb-inspector.drawer {
+    width: 100vw;
+    max-width: 100vw;
+  }
+}
+
+@keyframes pulse-live {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.42);
+    opacity: 0.45;
+  }
+}

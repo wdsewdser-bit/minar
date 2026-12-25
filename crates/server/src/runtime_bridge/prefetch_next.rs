@@ -18,11 +18,7 @@ impl Progress {
             sid: model.session_id.clone(),
             id: format!(
                 "prefetch-{}",
-                if input.is_empty() {
-                    auth::random_secret().unwrap_or_default()
-                } else {
-                    input
-                }
+                if input.is_empty() { auth::random_secret().unwrap_or_default() } else { input }
             ),
             phase: "exact",
             timings: Arc::clone(&model.timings),
@@ -35,7 +31,7 @@ impl Progress {
     }
     fn emit(&self, state: &str, reason: &str) {
         let stages = self.timings.lock().expect("timings").prefetch_stages.clone();
-        append_observed_event(
+        observe_event(
             &self.registry.dispatcher,
             &self.sid,
             "prefetch.progress",
@@ -76,11 +72,7 @@ impl Progress {
             return;
         }
         self.done = true;
-        self.registry
-            .prefetch_controls
-            .lock()
-            .expect("prefetch controls")
-            .remove(&self.id);
+        self.registry.prefetch_controls.lock().expect("prefetch controls").remove(&self.id);
         self.emit(state, reason);
     }
 }
@@ -127,20 +119,12 @@ impl RuntimeService {
             .get(call)
             .filter(|(s, _)| s == sid)
             .map(|(_, c)| c.clone());
-        let response = json!({"skipped":token.is_some()});
-        let acceptance = response.clone();
-        let encoded = serde_json::to_string(&response)?;
-        let saved=self.store.write_with(move |tx, _| {
-            if let Some(previous)=query_dedupe_in_tx!(tx,&cmd)? {return Ok(previous)}
-            let gseq: u64 = tx.query_row(
-                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
-                [],
-                |r| r.get(0),
-            )?;
-            insert_dedupe_in_tx!(tx, &cmd, gseq, &encoded)?;
-            Ok(acceptance)
-        })?;
-        if saved["skipped"]==true { if let Some(token) = token {token.cancel();} }
+        let saved = persistence::accept(&self.dispatcher, &cmd, json!({ "skipped": token.is_some() }))?;
+        if saved["skipped"] == true {
+            if let Some(token) = token {
+                token.cancel();
+            }
+        }
         Ok(saved)
     }
 }

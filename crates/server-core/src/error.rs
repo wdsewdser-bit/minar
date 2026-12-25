@@ -1,4 +1,4 @@
-//! Shared RPC/HTTP error types, ingress classification, hot-deploy admission gate, and host paths.
+//! Shared RPC/HTTP error types, ingress classification, and the hot-deploy admission gate.
 
 use axum::{
     http::{header, StatusCode},
@@ -7,23 +7,7 @@ use axum::{
 };
 use serde::Serialize;
 use serde_json::json;
-use std::{fmt, path::PathBuf, sync::Arc};
-
-/// Shared Harness home for the server and its local CLI, independent of --data.
-pub fn harness_home() -> std::io::Result<PathBuf> {
-    if let Some(home) = std::env::var_os("HARNESS_HOME") {
-        return Ok(home.into());
-    }
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(|home| PathBuf::from(home).join(".harness"))
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "Home unavailable; set HARNESS_HOME",
-            )
-        })
-}
+use std::{fmt, sync::Arc};
 
 static BACKEND_BUILD_COMMIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
@@ -64,7 +48,7 @@ impl Error {
     pub fn not_found() -> Self {
         Self::rpc(-32004, "NOT_FOUND")
     }
-    /// 根管理员设备（auth.key）受保护 / The root administrator device bound to auth.key is protected.
+    /// The root administrator device bound to auth.key is protected.
     pub fn protected() -> Self {
         Self::rpc(-32014, "LOCAL_ADMIN_PROTECTED")
     }
@@ -110,7 +94,7 @@ impl IntoResponse for Error {
     }
 }
 
-/// 请求入口分类，随请求扩展传给处理器 / Ingress classification carried in request extensions.
+/// Ingress classification carried in request extensions.
 #[derive(Clone, Copy)]
 pub struct Ingress {
     pub lan: bool,
@@ -164,12 +148,12 @@ fn draining_error() -> Error {
 pub fn draining_response() -> Response {
     let mut response = (
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({"error":{"code":-32006,"message":"HOT_DEPLOY_DRAINING","data":{"code_name":"HOT_DEPLOY_DRAINING"}}})),
+        Json(
+            json!({"error":{"code":-32006,"message":"HOT_DEPLOY_DRAINING","data":{"code_name":"HOT_DEPLOY_DRAINING"}}}),
+        ),
     )
         .into_response();
-    response
-        .headers_mut()
-        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
+    response.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
     response
 }
 
@@ -189,15 +173,8 @@ impl HotWriteGate {
             return Err(draining_error());
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.inflight
-            .lock()
-            .unwrap()
-            .insert(id, (label, std::time::Instant::now()));
-        Ok(HotPermit {
-            _guard: guard,
-            id,
-            inflight: self.inflight.clone(),
-        })
+        self.inflight.lock().unwrap().insert(id, (label, std::time::Instant::now()));
+        Ok(HotPermit { _guard: guard, id, inflight: self.inflight.clone() })
     }
 
     /// Admission for external requests. While closed this waits (holding NO permit, so it
@@ -225,21 +202,16 @@ impl HotWriteGate {
     }
 
     pub fn set_max_wait(&self, wait: std::time::Duration) {
-        self.wait_ms.store(
-            wait.as_millis().max(1) as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        self.wait_ms.store(wait.as_millis().max(1) as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub async fn close(&self) {
-        self.closed
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.closed.store(true, std::sync::atomic::Ordering::Release);
         drop(self.writers.write().await);
     }
 
     pub fn reopen(&self) {
-        self.closed
-            .store(false, std::sync::atomic::Ordering::Release);
+        self.closed.store(false, std::sync::atomic::Ordering::Release);
         self.reopened.notify_waiters();
     }
 
@@ -248,11 +220,8 @@ impl HotWriteGate {
         let m = self.inflight.lock().unwrap();
         let mut items: Vec<_> = m.values().collect();
         items.sort_by_key(|(_, t)| *t);
-        let mut parts: Vec<String> = items
-            .iter()
-            .take(max)
-            .map(|(l, t)| format!("{l} held {}s", t.elapsed().as_secs()))
-            .collect();
+        let mut parts: Vec<String> =
+            items.iter().take(max).map(|(l, t)| format!("{l} held {}s", t.elapsed().as_secs())).collect();
         if items.len() > max {
             parts.push(format!("(+{} more)", items.len() - max));
         }
@@ -264,10 +233,6 @@ impl HotWriteGate {
     }
 }
 
-pub async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|_| Error::internal())?
+pub async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(work).await.map_err(|_| Error::internal())?
 }

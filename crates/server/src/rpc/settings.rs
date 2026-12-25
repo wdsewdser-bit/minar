@@ -1,67 +1,39 @@
-//! Tier and feature configuration routes.
+//! Settings of the machine: tiers, features, the cache keepalive and the MCP servers.
 
 use harness_types::{DeviceScope::*, RpcMethod::*};
 
 use super::registry::Route;
 use crate::Error;
+use serde_json::Value;
 
 pub(super) const ROUTES: &[Route] = &[
     Route::runtime(
-        ClaudeChannelGet, Read,
-        handler!(|server, _, _, _| match &server.runtime {
-            Some(rt) => Ok(rt.registry.claude_channel_get()),
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
-    ),
-    Route::runtime(
-        ClaudeChannelSet, Manage,
-        handler!(async |server, device, _, params| match &server.runtime {
-            Some(rt) => {
-                let registry = rt.registry.clone();
-                let device = device.clone();
-                let (before, saved) = crate::blocking(move || {
-                    let before = registry.claude_channel_get();
-                    Ok((before, registry.claude_channel_set(&device, params)?))
-                }).await?;
-                if saved != before { rt.registry.refresh_claude_catalog().await; }
-                Ok(saved)
-            },
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
-    ),
-    Route::runtime(
         TierList,
         Read,
-        handler!(|server, _, _, params| match &server.runtime {
-            Some(rt) => match params.get("workspace_id").filter(|v| !v.is_null()) {
-                None => rt.tier_list(),
-                Some(v) => rt.tier_list_for_workspace(Some(v.as_str().filter(|id| !id.is_empty()).ok_or_else(Error::invalid)?)),
-            },
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        handler!(|rt, _, _, params| {
+            let workspace = match &params["workspace_id"] {
+                Value::Null => None,
+                id => Some(id.as_str().filter(|id| !id.is_empty()).ok_or_else(Error::invalid)?),
+            };
+            rt.tier_list_for_workspace(workspace)
         }),
-    ),
+    )
+    .parallel(),
+    Route::runtime(TierSet, Manage, handler!(async |rt, device, _, params| rt.tier_set(device, params).await)),
+    Route::runtime(FeaturesGet, Read, handler!(|rt, _, _, params| rt.features_get(params))),
+    Route::runtime(FeaturesSet, Send, handler!(async |rt, device, _, params| rt.features_set(device, params).await)),
+    Route::runtime(CacheKeepaliveGet, Read, handler!(|rt, _, _, _| Ok(rt.registry.cache_keepalive_get()))),
     Route::runtime(
-        TierSet,
+        CacheKeepaliveSet,
         Manage,
-        handler!(async |server, device, _, params| match &server.runtime {
-            Some(rt) => rt.tier_set(device, params).await,
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
+        handler!(|rt, device, _, params| rt.registry.cache_keepalive_set(device, params)),
     ),
+    // The configuration that the user edits: arguments and environment values may contain credentials.
+    Route::runtime(McpGet, Manage, handler!(|rt, _, _, _| Ok(rt.registry.mcp_get()))),
+    Route::runtime(McpSet, Manage, handler!(async |rt, device, _, params| rt.registry.mcp_set(device, params).await)),
     Route::runtime(
-        FeaturesGet,
-        Read,
-        handler!(|server, _, _, params| match &server.runtime {
-            Some(rt) => rt.features_get(params),
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
-    ),
-    Route::runtime(
-        FeaturesSet,
-        Send,
-        handler!(async |server, device, _, params| match &server.runtime {
-            Some(rt) => rt.features_set(device, params).await,
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
+        McpReconnect,
+        Manage,
+        handler!(async |rt, device, _, params| rt.registry.mcp_reconnect(device, params).await),
     ),
 ];

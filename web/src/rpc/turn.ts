@@ -1,17 +1,14 @@
-import { HotDrainingError, isDrainingStatus, retryWhileDraining } from "../hotRetry.ts";
-import type { HarnessRpcClient } from "../rpcCore.ts";
-import type { Tier } from "../types.ts";
-import { randomUuid } from "../uuid.ts";
+import { t } from "../i18n/translate.ts";
+import { randomUuid } from "../lib/uuid.ts";
+import type { HarnessRpcClient } from "./client.ts";
 import { RpcError, RpcUnconfirmedError } from "./codec.ts";
+import { HotDrainingError, isDrainingStatus, retryWhileDraining } from "./hotRetry.ts";
 
 export interface ComposerSendParams {
   session_id: string;
-  expected_seq: string;
   text: string;
   attachments?: string[];
   delivery: "queue" | "steer";
-  tier_override?: Tier;
-  model_override?: string;
 }
 
 export function isTransientDisconnectError(err: unknown): boolean {
@@ -46,7 +43,8 @@ export async function sendComposerDraft(
       break;
     } catch (err) {
       const transientClosed = isTransientDisconnectError(err) && !client.isManuallyDisconnected;
-      const retryable = (err instanceof RpcError && err.code === -32006) || err instanceof RpcUnconfirmedError || transientClosed;
+      const retryable =
+        (err instanceof RpcError && err.code === -32006) || err instanceof RpcUnconfirmedError || transientClosed;
       const delay = Math.min(500 * 2 ** attempt, 8000);
       if (!retryable || Date.now() - started + delay > maxMs) throw err;
       retry.onWaiting?.();
@@ -63,15 +61,16 @@ async function sendTurnOnce(
   trimmed: string,
   commandId: string,
 ): Promise<void> {
-  await client.mutate("turn.send", {
-    session_id: params.session_id,
-    expected_seq: params.expected_seq,
-    content: trimmed ? [{ type: "text", text: trimmed }] : [],
-    ...(params.attachments?.length ? { attachments: params.attachments } : {}),
-    delivery: params.delivery,
-    ...(params.tier_override ? { tier_override: params.tier_override } : {}),
-    ...(params.model_override ? { model_override: params.model_override } : {}),
-  }, { dedupeKey: `turn.send:${commandId}`, commandId, retryDraining: false });
+  await client.mutate(
+    "turn.send",
+    {
+      session_id: params.session_id,
+      content: trimmed ? [{ type: "text", text: trimmed }] : [],
+      ...(params.attachments?.length ? { attachments: params.attachments } : {}),
+      delivery: params.delivery,
+    },
+    { dedupeKey: `turn.send:${commandId}`, commandId, retryDraining: false },
+  );
 }
 
 // Stop must work without the timeline socket. A lost HTTP reply is retried
@@ -117,7 +116,7 @@ async function interruptTurnOnce(
     if (!response.ok) {
       const text = await response.text().catch(() => "");
       if (isDrainingStatus(response.status, text)) throw new HotDrainingError();
-      throw new Error("停止请求失败（HTTP " + response.status + "）");
+      throw new Error(t("The turn could not be stopped (HTTP {status})", { status: response.status }));
     }
     return await response.json();
   }

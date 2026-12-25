@@ -20,28 +20,36 @@ impl ReceiptJob {
 }
 
 fn same_cwd(root: &Path, actual: &str, frozen: &str) -> bool {
-    let resolve = |cwd| harness_tools::files::resolve_workspace_path(root, cwd).ok()
-        .map(|path| path.abs).filter(|path| path.is_dir());
+    let resolve = |cwd| {
+        harness_tools::files::resolve_workspace_path(root, cwd).ok().map(|path| path.abs).filter(|path| path.is_dir())
+    };
     resolve(actual).is_some_and(|p| Some(p) == resolve(frozen))
 }
 
 pub(super) fn bash(
-    job: Option<&ReceiptJob>, root: &Path, args: &Value,
+    job: Option<&ReceiptJob>,
+    root: &Path,
+    args: &Value,
     execute: impl FnOnce() -> Result<BashResult, ToolsError>,
 ) -> Result<BashResult, ToolsError> {
-    let Some(job) = job else { return execute(); };
+    let Some(job) = job else {
+        return execute();
+    };
     let named = job.store.read_with(|db| team::named_check(db, &job.child, &job.job))?;
     let ticket = if let Some((cmd, cwd)) = named.filter(|(cmd, cwd)| {
-        args["cmd"].as_str() == Some(cmd.as_str())
-            && same_cwd(root, args["cwd"].as_str().unwrap_or("."), cwd)
+        args["cmd"].as_str() == Some(cmd.as_str()) && same_cwd(root, args["cwd"].as_str().unwrap_or("."), cwd)
     }) {
         let (child, id) = (job.child.clone(), job.job.clone());
         job.store.write_with(move |tx, _| team::begin_check(tx, &child, &id, &cmd, &cwd))?
-    } else { None };
-    if ticket.is_none() && !job.store.read_with(|db| {
-        Ok(team::has_green_check(db, &job.child, &job.job)?
-            || team::exact_candidate(db, &job.child, &job.job)?.is_some())
-    })? {
+    } else {
+        None
+    };
+    if ticket.is_none()
+        && !job.store.read_with(|db| {
+            Ok(team::has_green_check(db, &job.child, &job.job)?
+                || team::exact_candidate(db, &job.child, &job.job)?.is_some())
+        })?
+    {
         return execute();
     }
     let mut scan = harness_tools::receipt_facts::WorkspaceScan::default();
@@ -49,12 +57,8 @@ pub(super) fn bash(
     let mut result = execute();
     let after = scan.snapshot(root).ok();
     let changed = before.is_none() || before != after;
-    if changed {
-        if let Ok(output) = &mut result {
-            output.file_changes = harness_tools::rebuild_receipt_facts(&harness_tools::receipt_facts::ReceiptRebuildInput {
-                records: Vec::new(), workspace_before: before, workspace_after: after,
-            }).file_changes;
-        }
+    if let (Ok(output), Some(before), Some(after)) = (&mut result, &before, &after) {
+        output.file_changes = harness_tools::receipt_facts::changed_files(before, after);
     }
     if result.as_ref().is_ok_and(|r| r.cleanup_incomplete) || changed {
         // Nonzero/cancelled commands can also write before they terminate. An
@@ -72,12 +76,17 @@ pub(super) fn bash(
 }
 
 pub(super) fn exact_verify<T>(
-    job: Option<&ReceiptJob>, root: &Path, args: &Value,
+    job: Option<&ReceiptJob>,
+    root: &Path,
+    args: &Value,
     execute: impl FnOnce() -> Result<(Value, T), ToolsError>,
 ) -> Result<(Value, T), ToolsError> {
-    let Some(job) = job else { return execute(); };
-    let Some((cwd, profile)) = job.store.read_with(|db| team::exact_check(db, &job.child, &job.job))?
-        else { return execute(); };
+    let Some(job) = job else {
+        return execute();
+    };
+    let Some((cwd, profile)) = job.store.read_with(|db| team::exact_check(db, &job.child, &job.job))? else {
+        return execute();
+    };
     if args["require_exact"].as_bool() != Some(true)
         || args.get("pytest_bin").is_some()
         || args["targets"] != serde_json::json!(profile.targets)
@@ -89,10 +98,13 @@ pub(super) fn exact_verify<T>(
     }
     let (child, id) = (job.child.clone(), job.job.clone());
     let ticket = job.store.write_with(move |tx, _| team::begin_exact_check(tx, &child, &id))?;
-    if ticket.is_some() && (profile.frozen_fixtures.is_empty()
-        || harness_tools::exact_pytest_fixtures(root, &cwd, &profile.targets)? != profile.frozen_fixtures)
+    if ticket.is_some()
+        && (profile.frozen_fixtures.is_empty()
+            || harness_tools::exact_pytest_fixtures(root, &cwd, &profile.targets)? != profile.frozen_fixtures)
     {
-        return Err(ToolsError::InvalidArgument("Frozen pytest fixture changed; the team check needs the owner's original test files".to_owned()));
+        return Err(ToolsError::InvalidArgument(
+            "Frozen pytest fixture changed; the team check needs the owner's original test files".to_owned(),
+        ));
     }
     let (out, extra) = execute()?;
     if let Some(ticket) = ticket {
@@ -106,29 +118,30 @@ pub(super) fn exact_verify<T>(
     Ok((out, extra))
 }
 
-pub(super) fn current_exact_ticket(
-    store: &Store, root: &Path, child: &str, job: &str,
-) -> Option<team::CheckTicket> {
+pub(super) fn current_exact_ticket(store: &Store, root: &Path, child: &str, job: &str) -> Option<team::CheckTicket> {
     let (ticket, handle) = store.read_with(|db| team::exact_candidate(db, child, job)).ok().flatten()?;
     let (cwd, profile) = store.read_with(|db| team::exact_check(db, child, job)).ok().flatten()?;
     let fixtures = harness_tools::exact_pytest_fixtures(root, &cwd, &profile.targets).ok()?;
-    (!profile.frozen_fixtures.is_empty() && fixtures == profile.frozen_fixtures
+    (!profile.frozen_fixtures.is_empty()
+        && fixtures == profile.frozen_fixtures
         && harness_tools::verification_receipt_is_current(root, child, &handle, store).unwrap_or(false))
-        .then_some(ticket)
+    .then_some(ticket)
 }
 
 impl super::SessionToolRunner {
     pub(super) fn receipt_job(&self) -> Option<ReceiptJob> {
         self.team_job.as_ref().map(|job| ReceiptJob {
-            store: self.store.clone(), child: self.session_id.clone(), job: job.clone(),
+            store: self.store.clone(),
+            child: self.session_id.clone(),
+            job: job.clone(),
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{test_support::Fixture, *};
     use super::*;
-    use super::super::{w11_review_tests::Fixture, *};
     use harness_store::job_notifications::BackgroundSubagentJob;
 
     // Actual gateway process and run_code IPC, not a script-provided "exit_code".
@@ -141,11 +154,15 @@ mod tests {
         let store = &f.service.store;
         let root = f.service.resolve_workspace_path("isolated").unwrap();
         std::fs::create_dir_all(root.join("other")).unwrap();
-        std::fs::write(root.join("check.cjs"), r#"
+        std::fs::write(
+            root.join("check.cjs"),
+            r#"
             const fs = require('node:fs');
             if (fs.existsSync('mutates')) fs.appendFileSync('checked.txt','!');
             if (fs.existsSync('fails')) process.exitCode = 7;
-        "#).unwrap();
+        "#,
+        )
+        .unwrap();
         std::fs::write(root.join("other/check.cjs"), "").unwrap();
         store.write_with(move |tx, _| {
             tx.execute("INSERT INTO stream(id,kind) VALUES (?1,'session')", [child])?;
@@ -158,46 +175,76 @@ mod tests {
             }.insert(tx, 0)?;
             Ok(())
         }).unwrap();
-        let mut runner = SessionToolRunner::new(child.into(), "isolated".into(), root.clone(), store.clone(),
-            Arc::new(Mutex::new(HarnessFeatures::vanilla_classic())), Arc::new(Mutex::new("auto_approve".into())),
-            f.service.dispatcher.clone(), f.service.permissions.clone());
+        let mut runner = SessionToolRunner::new(
+            child.into(),
+            "isolated".into(),
+            root.clone(),
+            store.clone(),
+            Arc::new(Mutex::new(HarnessFeatures::vanilla_classic())),
+            Arc::new(Mutex::new("auto_approve".into())),
+            f.service.dispatcher.clone(),
+            f.service.permissions.clone(),
+        );
         runner.is_subagent = true;
         runner.team_job = Some(id.into());
         let green = || store.read_with(|db| team::has_green_check(db, child, id)).unwrap();
-        let call = |n:&str, name:&str, mut v:Value| {
+        let call = |n: &str, name: &str, mut v: Value| {
             v["rationale"] = json!("Observe a synthetic acceptance check");
-            runner.execute(CallId::new(n),name.into(),v,CancellationToken::new())
+            runner.execute(CallId::new(n), name.into(), v, CancellationToken::new())
         };
         let check = json!({"cmd":"node check.cjs","cwd":"./"});
-        assert!(!call("fake","run_code",json!({"code":"return {exit_code:0};"})).await.is_error);
+        assert!(!call("fake", "run_code", json!({"code":"return {exit_code:0};"})).await.is_error);
         assert!(!green(), "a JS object is not an operating system exit");
-        for (n,args) in [("wrong-cwd",json!({"cmd":"node check.cjs","cwd":"other"})),
-            ("not-exact",json!({"cmd":"node  check.cjs"}))] {
-            assert!(!call(n,"bash",args).await.is_error);
+        for (n, args) in [
+            ("wrong-cwd", json!({"cmd":"node check.cjs","cwd":"other"})),
+            ("not-exact", json!({"cmd":"node  check.cjs"})),
+        ] {
+            assert!(!call(n, "bash", args).await.is_error);
             assert!(!green(), "a different cwd or command cannot certify this card");
         }
-        assert!(!call("pass","bash",check.clone()).await.is_error);
+        assert!(!call("pass", "bash", check.clone()).await.is_error);
         assert!(green());
-        assert!(!call("read-only-shell","bash",json!({"cmd":"node --version"})).await.is_error);
+        assert!(!call("read-only-shell", "bash", json!({"cmd":"node --version"})).await.is_error);
         assert!(green(), "unchanged source digest preserves a passing check");
-        let _ = call("shell-edit","bash",json!({"cmd":"node -e \"require('fs').writeFileSync('modified.txt','changed');process.exit(3)\""})).await;
-        assert_eq!(std::fs::read_to_string(root.join("modified.txt")).unwrap(),"changed");
+        let _ = call(
+            "shell-edit",
+            "bash",
+            json!({"cmd":"node -e \"require('fs').writeFileSync('modified.txt','changed');process.exit(3)\""}),
+        )
+        .await;
+        assert_eq!(std::fs::read_to_string(root.join("modified.txt")).unwrap(), "changed");
         assert!(!green(), "a shell can edit before exiting nonzero");
-        assert!(!call("write-then-test","run_code",json!({"code":"await h.write('impl.txt','a'); await h.bash('node check.cjs');"})).await.is_error);
+        assert!(
+            !call(
+                "write-then-test",
+                "run_code",
+                json!({"code":"await h.write('impl.txt','a'); await h.bash('node check.cjs');"})
+            )
+            .await
+            .is_error
+        );
         assert!(green(), "a real host check later in the same JS call counts");
-        assert!(!call("test-then-write","run_code",json!({"code":"await h.bash('node check.cjs'); await h.write('more.txt','b');"})).await.is_error);
+        assert!(
+            !call(
+                "test-then-write",
+                "run_code",
+                json!({"code":"await h.bash('node check.cjs'); await h.write('more.txt','b');"})
+            )
+            .await
+            .is_error
+        );
         assert!(!green(), "a later inner file write supersedes a real check");
         assert!(!call("nested-shell-write","run_code",json!({"code":r#"await h.bash('node check.cjs'); await h.bash("node -e \"require('fs').writeFileSync('via-shell.txt','later')\""); return {exit_code:0};"#})).await.is_error);
         assert!(root.join("via-shell.txt").is_file());
         assert!(!green());
         std::fs::write(root.join("mutates"), "").unwrap();
-        assert!(!call("self-editing-check","bash",check.clone()).await.is_error);
+        assert!(!call("self-editing-check", "bash", check.clone()).await.is_error);
         assert!(!green(), "test that rewrites workspace source must be rerun on stable input");
         std::fs::remove_file(root.join("mutates")).unwrap();
-        assert!(!call("clean-repeat","bash",check.clone()).await.is_error);
+        assert!(!call("clean-repeat", "bash", check.clone()).await.is_error);
         assert!(green());
         std::fs::write(root.join("fails"), "").unwrap();
-        let _ = call("newer-failing-check","bash",check).await;
+        let _ = call("newer-failing-check", "bash", check).await;
         assert!(!green(), "the latest real process exit wins");
     }
 
@@ -215,11 +262,16 @@ mod tests {
         let original_test = "def test_value(): assert True\n";
         std::fs::write(root.join("test_owner.py"), original_test).unwrap();
         std::fs::write(root.join("pytest.ini"), "[pytest]\n").unwrap();
-        let profile = crate::agy_mcp::team::card_spec("fixture", &json!({"acceptance":{
-            "kind":"named_test","cwd":".","exact_pytest":{
-                "targets":["test_owner.py::test_value"],"proof_paths":["impl.py"]
-            }
-        }}), &root).unwrap();
+        let profile = crate::bridge_mcp::team::card_spec(
+            "fixture",
+            &json!({"acceptance":{
+                "kind":"named_test","cwd":".","exact_pytest":{
+                    "targets":["test_owner.py::test_value"],"proof_paths":["impl.py"]
+                }
+            }}),
+            &root,
+        )
+        .unwrap();
         let bin = root.join("strict-pytest-fixture");
         std::fs::write(&bin, r#"#!/bin/sh
 printf '%s\n' '============================= test session starts =============================' 'collected 1 item'
@@ -238,22 +290,30 @@ fi
                 origin_run:"board".into(), team:Some(profile) }.insert(tx, 0)?;
             Ok(())
         }).unwrap();
-        let receipt_job = ReceiptJob { store:store.clone(), child:child.into(), job:id.into() };
+        let receipt_job = ReceiptJob { store: store.clone(), child: child.into(), job: id.into() };
         let mut features = HarnessFeatures::vanilla_classic();
         features.targeted_verify = true;
-        let mut gw = harness_tools::ToolGateway::new(&root, store.clone(), features);
-        gw.attach_session(harness_types::WorkspaceId::new("isolated"), harness_types::SessionId::new(child));
+        let mut gw = ToolGateway::new(&root, store.clone(), features);
+        gw.attach_session(WorkspaceId::new("isolated"), SessionId::new(child));
         gw.set_pytest_bin(Some("./strict-pytest-fixture".into()));
-        let frozen = json!({"require_exact":true,"cwd":".","targets":["test_owner.py::test_value"],"proof_paths":["impl.py"]});
-        let mut run = |claim: &Value| exact_verify(Some(&receipt_job), &root, claim, || {
-            gw.call_tool("verify_targets", frozen.clone()).map(|result| (result, ()))
-        });
+        let frozen =
+            json!({"require_exact":true,"cwd":".","targets":["test_owner.py::test_value"],"proof_paths":["impl.py"]});
+        let mut run = |claim: &Value| {
+            exact_verify(Some(&receipt_job), &root, claim, || {
+                gw.call_tool("verify_targets", frozen.clone()).map(|result| (result, ()))
+            })
+        };
         let current = || current_exact_ticket(&store, &root, child, id);
         let green = || store.read_with(|db| team::has_green_check(db, child, id)).unwrap();
 
         assert!(store.read_with(|db| team::named_check(db, child, id)).unwrap().is_none());
-        assert!(store.write_with(|tx, _| team::begin_check(tx, child, id, "pytest · 1 exact case(s)", "."))
-            .unwrap().is_none(), "Bash exit alone cannot satisfy an exact card");
+        assert!(
+            store
+                .write_with(|tx, _| team::begin_check(tx, child, id, "pytest · 1 exact case(s)", "."))
+                .unwrap()
+                .is_none(),
+            "Bash exit alone cannot satisfy an exact card"
+        );
         let mut override_bin = frozen.clone();
         override_bin["pytest_bin"] = json!("custom-wrapper");
         assert_eq!(run(&override_bin).unwrap().0["status"], "passed");
@@ -270,7 +330,7 @@ fi
         assert!(run(&frozen).unwrap_err().to_string().contains("Frozen pytest fixture changed"));
         std::fs::write(root.join("pytest.ini"), "[pytest]\n").unwrap();
         assert_eq!(run(&frozen).unwrap().0["status"], "passed");
-        let shell = harness_tools::ToolGateway::new(&root, store.clone(), HarnessFeatures::vanilla_classic());
+        let shell = ToolGateway::new(&root, store.clone(), HarnessFeatures::vanilla_classic());
         for (cmd, still_current) in [("echo hello", true), ("echo note > more.txt", false)] {
             let execute = shell.prepare_bash_call(json!({"cmd":cmd}), None).unwrap();
             bash(Some(&receipt_job), &root, &json!({"cmd":cmd}), execute).unwrap();

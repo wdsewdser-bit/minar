@@ -21,22 +21,14 @@ struct Source {
 
 /// Read each file once, validate before padding (read_file itself clamps invalid bounds),
 /// and use the very same snapshot for the note and outcome. No model-authored source is trusted.
-pub(super) fn materialize(
-    root: PathBuf,
-    coords: Vec<SliceCoordinate>,
-) -> (Vec<PrefetchedSlice>, Vec<String>) {
+pub(super) fn materialize(root: PathBuf, coords: Vec<SliceCoordinate>) -> (Vec<PrefetchedSlice>, Vec<String>) {
     let mut sources: BTreeMap<String, Source> = BTreeMap::new();
     let mut diagnostics = Vec::new();
     if coords.len() > MAX_CITATIONS {
         diagnostics.push("source window budget: citation limit reached".into());
     }
     for c in coords.into_iter().take(MAX_CITATIONS) {
-        let rejected = |why: &str| {
-            format!(
-                "citation rejected: {}:{}-{} ({why})",
-                c.path, c.start_line, c.end_line
-            )
-        };
+        let rejected = |why: &str| format!("citation rejected: {}:{}-{} ({why})", c.path, c.start_line, c.end_line);
         if c.path.len() > 512 || c.start_line == 0 || c.end_line < c.start_line {
             diagnostics.push(rejected("invalid coordinates"));
             continue;
@@ -46,8 +38,7 @@ pub(super) fn materialize(
             continue;
         };
         if !sources.contains_key(&wp.key) {
-            let readable =
-                std::fs::metadata(&wp.abs).is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE_BYTES);
+            let readable = std::fs::metadata(&wp.abs).is_ok_and(|m| m.is_file() && m.len() <= MAX_FILE_BYTES);
             if !readable {
                 diagnostics.push(rejected("missing, non-file or oversized source"));
                 continue;
@@ -65,11 +56,7 @@ pub(super) fn materialize(
                 Source {
                     path: read.path,
                     revision: read.rev_short,
-                    lines: read
-                        .content
-                        .split_inclusive('\n')
-                        .map(str::to_owned)
-                        .collect(),
+                    lines: read.content.split_inclusive('\n').map(str::to_owned).collect(),
                     spans: Vec::new(),
                 },
             );
@@ -81,9 +68,7 @@ pub(super) fn materialize(
         }
         src.spans.push((
             c.start_line.saturating_sub(CONTEXT_LINES).max(1),
-            c.end_line
-                .saturating_add(CONTEXT_LINES)
-                .min(src.lines.len() as u32),
+            c.end_line.saturating_add(CONTEXT_LINES).min(src.lines.len() as u32),
         ));
     }
     let mut slices = Vec::new();
@@ -114,7 +99,10 @@ pub(super) fn materialize(
                 selected.insert(n);
             }
             if limited {
-                diagnostics.push(format!("source window budget: {}:{start}-{end} truncated; only emitted ranges are covered", src.path));
+                diagnostics.push(format!(
+                    "source window budget: {}:{start}-{end} truncated; only emitted ranges are covered",
+                    src.path
+                ));
             }
         }
         let mut ranges: Vec<(u32, u32)> = Vec::new();
@@ -138,17 +126,15 @@ pub(super) fn materialize(
     (slices, diagnostics)
 }
 
-pub(super) fn format_local_note(windows:&[PrefetchedSlice])->String {
-    let note=format_note("无子代理；仅本地精确定位，不包含模型推断。",false,windows,false);
-    note.replace("只读子代理已完成本轮调查","本地精确定位已完成").replace("## 子代理推断 / 子代理判断（模型输出，非事实；与原文矛盾时以原文为准）","## 来源说明（本轮作答前提前定位，非上一轮信息）")
+pub(super) fn format_local_note(windows: &[PrefetchedSlice]) -> String {
+    let note = format_note("无子代理；仅本地精确定位，不包含模型推断。", false, windows, false);
+    note.replace("只读子代理已完成本轮调查", "本地精确定位已完成").replace(
+        "## 子代理推断 / 子代理判断（模型输出，非事实；与原文矛盾时以原文为准）",
+        "## 来源说明（本轮作答前提前定位，非上一轮信息）",
+    )
 }
 
-pub(super) fn format_note(
-    conclusion: &str,
-    timed_out: bool,
-    windows: &[PrefetchedSlice],
-    rejected: bool,
-) -> String {
+pub(super) fn format_note(conclusion: &str, timed_out: bool, windows: &[PrefetchedSlice], rejected: bool) -> String {
     let status = if timed_out {
         "只读子代理达到时间上限，以下调查未完成"
     } else {
@@ -193,50 +179,38 @@ pub(super) fn format_note(
 mod tests {
     use super::*;
     fn coord(path: &str, start: u32, end: u32) -> SliceCoordinate {
-        SliceCoordinate {
-            path: path.into(),
-            start_line: start,
-            end_line: end,
-            reason: String::new(),
-        }
+        SliceCoordinate { path: path.into(), start_line: start, end_line: end, reason: String::new() }
     }
     fn source(dir: &tempfile::TempDir, name: &str, count: usize) {
-        std::fs::write(
-            dir.path().join(name),
-            (1..=count)
-                .map(|n| format!("line {n}\r\n"))
-                .collect::<String>(),
-        )
-        .unwrap();
+        std::fs::write(dir.path().join(name), (1..=count).map(|n| format!("line {n}\r\n")).collect::<String>())
+            .unwrap();
     }
     #[test]
     fn wrong_child_inference_remains_visibly_separate_from_disk() {
-        let dir=tempfile::tempdir().unwrap();std::fs::write(dir.path().join("worker.py"),"def dispatch():\n    raise RuntimeError('boom')\n").unwrap();
-        let (w,_)=materialize(dir.path().into(),vec![coord("worker.py",2,2)]);
-        let note=format_note("worker.py:2 判断：捕获并吞掉异常，没有崩溃",false,&w,false);
-        assert!(note.contains("子代理推断"));assert!(note.contains("非事实"));assert!(note.contains("2:     raise RuntimeError"));assert!(note.contains("运行时核实的磁盘原文"));assert!(note.contains("与原文矛盾时以原文为准"));
-        let local=format_local_note(&w);assert!(local.contains("无子代理"));assert!(!local.contains("## 子代理推断"));assert!(local.contains("非上一轮"));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("worker.py"), "def dispatch():\n    raise RuntimeError('boom')\n").unwrap();
+        let (w, _) = materialize(dir.path().into(), vec![coord("worker.py", 2, 2)]);
+        let note = format_note("worker.py:2 判断：捕获并吞掉异常，没有崩溃", false, &w, false);
+        assert!(note.contains("子代理推断"));
+        assert!(note.contains("非事实"));
+        assert!(note.contains("2:     raise RuntimeError"));
+        assert!(note.contains("运行时核实的磁盘原文"));
+        assert!(note.contains("与原文矛盾时以原文为准"));
+        let local = format_local_note(&w);
+        assert!(local.contains("无子代理"));
+        assert!(!local.contains("## 子代理推断"));
+        assert!(local.contains("非上一轮"));
     }
     #[test]
     fn windows_are_verbatim_numbered_padded_and_merged() {
         let dir = tempfile::tempdir().unwrap();
         source(&dir, "scheduler.rs", 600);
-        let (w, d) = materialize(
-            dir.path().into(),
-            vec![
-                coord("scheduler.rs", 480, 480),
-                coord("scheduler.rs", 485, 490),
-            ],
-        );
+        let (w, d) =
+            materialize(dir.path().into(), vec![coord("scheduler.rs", 480, 480), coord("scheduler.rs", 485, 490)]);
         assert!(d.is_empty());
         assert_eq!(w.len(), 1);
         assert_eq!((w[0].start_line, w[0].end_line), (468, 502));
-        assert_eq!(
-            w[0].verbatim_lines,
-            (468..=502)
-                .map(|n| format!("line {n}\r\n"))
-                .collect::<String>()
-        );
+        assert_eq!(w[0].verbatim_lines, (468..=502).map(|n| format!("line {n}\r\n")).collect::<String>());
         let note = format_note("scheduler.rs:480 判断", false, &w, false);
         assert!(note.contains("480: line 480\r\n"));
         assert!(note.contains("覆盖 468–502 行"));
@@ -260,9 +234,7 @@ mod tests {
             ],
         );
         assert!(!d.is_empty());
-        assert!(w
-            .iter()
-            .any(|s| s.path == "a.rs" && s.start_line <= 468 && s.end_line >= 492));
+        assert!(w.iter().any(|s| s.path == "a.rs" && s.start_line <= 468 && s.end_line >= 492));
         let mut counts = BTreeMap::new();
         for s in &w {
             *counts.entry(&s.path).or_insert(0) += (s.end_line - s.start_line + 1) as usize;
@@ -290,15 +262,9 @@ mod tests {
         assert!(w.is_empty());
         assert_eq!(d.len(), 7);
         assert!(d.iter().all(|s| s.starts_with("citation rejected:")));
-        let (w, d) = materialize(
-            dir.path().into(),
-            vec![coord("short.rs", 1, 1), coord("missing.rs", 1, 1)],
-        );
+        let (w, d) = materialize(dir.path().into(), vec![coord("short.rs", 1, 1), coord("missing.rs", 1, 1)]);
         assert_eq!((w[0].start_line, w[0].end_line), (1, 3));
-        assert!(
-            !format_note("missing.rs:1 FAKE SOURCE", false, &w, !d.is_empty())
-                .contains("FAKE SOURCE")
-        );
+        assert!(!format_note("missing.rs:1 FAKE SOURCE", false, &w, !d.is_empty()).contains("FAKE SOURCE"));
     }
     #[test]
     fn oversized_lines_are_not_partially_emitted() {

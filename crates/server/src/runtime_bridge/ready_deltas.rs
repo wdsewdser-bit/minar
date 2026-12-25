@@ -5,7 +5,7 @@ use super::*;
 
 const MAX_PARTS: usize = 16;
 const MAX_BYTES: usize = 16 * 1024;
-const MAX_DRAIN: std::time::Duration = std::time::Duration::from_millis(4);
+const MAX_DRAIN: Duration = Duration::from_millis(4);
 
 trait Fragment {
     fn fragment(&mut self) -> Option<(bool, &mut String)>;
@@ -37,12 +37,7 @@ struct ReadyDeltas<E> {
     previous_kind: Option<bool>,
 }
 fn wrap<E: Fragment + Send + Unpin + 'static>(inner: Source<E>) -> Source<E> {
-    Box::pin(ReadyDeltas {
-        inner,
-        held: None,
-        ended: false,
-        previous_kind: None,
-    })
+    Box::pin(ReadyDeltas { inner, held: None, ended: false, previous_kind: None })
 }
 pub(super) fn model(inner: ModelStream) -> ModelStream {
     wrap(inner)
@@ -126,22 +121,10 @@ mod tests {
 
     #[tokio::test]
     async fn tool_usage_error_and_finish_keep_their_boundaries_and_utf8() {
-        let tool = Ok(ModelEvent::ToolCall {
-            call_id: "id".into(),
-            name: "read".into(),
-            input: json!({}),
-        });
-        let usage = Ok(ModelEvent::PartialUsage {
-            usage: Default::default(),
-        });
-        let failed = Err(ProviderError::Transport {
-            message: "fixture".into(),
-            retryable: false,
-        });
-        let end = Ok(ModelEvent::Finished {
-            finish_reason: "stop".into(),
-            native_finish_reason: None,
-        });
+        let tool = Ok(ModelEvent::ToolCall { call_id: "id".into(), name: "read".into(), input: json!({}) });
+        let usage = Ok(ModelEvent::PartialUsage { usage: Default::default() });
+        let failed = Err(ProviderError::Transport { message: "fixture".into(), retryable: false });
+        let end = Ok(ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None });
         let input = vec![
             text("A"),
             text("é"),
@@ -162,9 +145,7 @@ mod tests {
             text("i"),
             end.clone(),
         ];
-        let output = model(Box::pin(stream::iter(input)))
-            .collect::<Vec<_>>()
-            .await;
+        let output = model(Box::pin(stream::iter(input))).collect::<Vec<_>>().await;
         assert_eq!(
             output,
             vec![
@@ -196,9 +177,7 @@ mod tests {
                 payload: json!({"seq":8}),
             },
         }));
-        let checkpoint = Ok(BackendEvent::CheckpointCaptured {
-            backend_checkpoint_ref: "point".into(),
-        });
+        let checkpoint = Ok(BackendEvent::CheckpointCaptured { backend_checkpoint_ref: "point".into() });
         let input = vec![
             part("1"),
             part("2"),
@@ -210,21 +189,8 @@ mod tests {
             checkpoint.clone(),
             part("7"),
         ];
-        let output = backend(Box::pin(stream::iter(input)))
-            .collect::<Vec<_>>()
-            .await;
-        assert_eq!(
-            output,
-            vec![
-                part("1"),
-                part("23"),
-                fence,
-                part("4"),
-                part("56"),
-                checkpoint,
-                part("7")
-            ]
-        );
+        let output = backend(Box::pin(stream::iter(input))).collect::<Vec<_>>().await;
+        assert_eq!(output, vec![part("1"), part("23"), fence, part("4"), part("56"), checkpoint, part("7")]);
     }
 
     #[tokio::test]
@@ -232,9 +198,7 @@ mod tests {
         let large = "字".repeat(MAX_BYTES);
         let mut input = vec![text("a"); 4_000];
         input.extend([text(&large), text("b")]);
-        let out = model(Box::pin(stream::iter(input)))
-            .collect::<Vec<_>>()
-            .await;
+        let out = model(Box::pin(stream::iter(input))).collect::<Vec<_>>().await;
         let lengths = out
             .iter()
             .map(|e| match e {
@@ -247,9 +211,6 @@ mod tests {
         assert_eq!(&lengths[lengths.len() - 2..], &[large.len(), 1]);
         assert_eq!(lengths.iter().sum::<usize>(), 4_001 + large.len());
         assert!(lengths.len() < 500);
-        eprintln!(
-            "4,000 queued fragments: {} durable text parts",
-            lengths.len() - 2
-        );
+        eprintln!("4,000 queued fragments: {} durable text parts", lengths.len() - 2);
     }
 }

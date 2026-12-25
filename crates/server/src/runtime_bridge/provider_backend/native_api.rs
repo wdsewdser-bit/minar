@@ -1,0 +1,117 @@
+//! A step over the HTTP API of its provider: Messages, Responses, chat completions or the ChatGPT subscription.
+
+use super::*;
+
+pub(super) async fn start(
+    mut step: Step,
+    mut request: PreparedRequest,
+    stable_prefix: Option<StableDeveloperPrefix>,
+    dispatch: Option<Arc<harness_runtime::StepDispatch>>,
+    input_control: Arc<harness_runtime::TurnInputControl>,
+    cancel: CancellationToken,
+) -> StepResult<ModelStream> {
+    let sid = step.ids.session.clone();
+    let provider = step.plan.entry.provider.clone().ok_or_else(|| ProviderError::AuthRequired {
+        message: format!("API key missing for provider {}", step.plan.entry.id),
+    })?;
+    let team_note = team_offer(&step, &mut request)?;
+    step.remember_parent(&request, None, None);
+    // Only the real request has the rule: no fork of it, no transcript of a bridge and no shadow consultation.
+    let constrained = step.rule.take().map(|rule| rule.attach(&mut request)).is_some();
+    request.model_id = step.plan.expanded_model.clone();
+    let plan = &step.plan;
+    let mut wire = match (plan.channel, stable_prefix) {
+        (ChannelKind::Responses, Some(prefix)) => {
+            provider.prepare_with_stable_developer_prefix(request, &plan.cap_table, &prefix)?
+        }
+        _ => provider.prepare_with_capability_table(request, &plan.cap_table)?,
+    };
+    let prompt = harness_providers::wire_system_prompt(&wire.payload);
+    crate::cache_keepalive::set_wire_ttl(plan.channel, &mut wire.payload, plan.keeper_policy.ttl_secs);
+    if wire.payload.get("max_output_tokens").is_some() {
+        wire.payload["store"] = json!(false);
+    }
+    // The cache keeper replays the wire of the last request. A confirmed rule goes out with real requests only, and
+    // a Persistent request must never be sent again.
+    if plan.persistent {
+        plan.keeper.native.lock().expect("cache native").remove(&sid);
+    }
+    let mut baseline = (!constrained && !plan.persistent).then(|| wire.clone());
+    let keep = |wire| plan.keeper.remember_native(sid.clone(), Arc::clone(&plan.cache_registration), wire);
+    // A resident child keeps its old baseline until this request is accepted.
+    if !step.child.as_ref().is_some_and(|child| child.resident) {
+        if let Some(wire) = baseline.take() {
+            keep(wire);
+        }
+    }
+    // Reading the user key may start a process on Windows; keep it off the async worker.
+    let fingerprint = {
+        let (catalog, id) = (Arc::clone(&plan.catalog), plan.entry.id.clone());
+        tokio::task::spawn_blocking(move || catalog.fingerprint(&id)).await.unwrap_or_default()
+    };
+    if let Some(dispatch) = &dispatch {
+        dispatch.begin()?;
+    }
+    let answer = match step.send(provider, wire, cancel).await {
+        Ok(answer) => answer,
+        Err(error) => {
+            let seen = Err(error.clone());
+            plan.catalog.observe(&plan.entry.id, &fingerprint, &seen, step.store(), &plan.dispatcher, &sid);
+            return Err(error);
+        }
+    };
+    step.record_prompt(prompt).await?;
+    if let Some(wire) = baseline {
+        keep(wire);
+    }
+    team_offer_arrived(&step, &input_control, team_note).await;
+    let answer: ModelStream = Box::pin(crate::provider_catalog::HealthStream {
+        inner: ready_deltas::model(answer),
+        catalog: Arc::clone(&plan.catalog),
+        provider_id: plan.entry.id.clone(),
+        fingerprint,
+        store: plan.store.clone(),
+        dispatcher: plan.dispatcher.clone(),
+        session_id: sid,
+    });
+    Ok(step.into_events(answer))
+}
+
+/// Gives a member of an Ultra team what the others left for it. This can be the only request after a handoff, so nothing
+/// that waits may be left behind.
+pub(super) fn team_offer(step: &Step, request: &mut PreparedRequest) -> StepResult<Option<(i64, Message)>> {
+    let sid = &step.ids.session;
+    let Some(store) = step.store().filter(|_| step.team().joined()) else {
+        return Ok(None);
+    };
+    let offer = store
+        .read_with(|db| harness_store::team::offer_window(db, sid))
+        .map_err(|error| ProviderError::Protocol { message: format!("Ultra team delivery: {error}") })?;
+    Ok(append_team_offer(request, offer))
+}
+
+/// The answer to exactly this request has begun, so its model has the offer. A request that was refused or never sent
+/// does not move the cursor.
+pub(super) async fn team_offer_arrived(
+    step: &Step,
+    input_control: &harness_runtime::TurnInputControl,
+    offer: Option<(i64, Message)>,
+) {
+    let Some((through, note)) = offer else { return };
+    input_control.record_sent_team_note(note);
+    let (store, session) = (step.store().expect("team delivery store"), step.ids.session.clone());
+    let advanced = persistence::write_in_order(store, move |tx| harness_store::team::advance(tx, &session, through));
+    if let Err(error) = advanced.await {
+        // The sent response is still valid. Keep it, as on the SDK path.
+        eprintln!("Ultra team delivery cursor was not saved: {error}");
+    }
+}
+
+pub(in crate::runtime_bridge) fn append_team_offer(
+    request: &mut PreparedRequest,
+    offer: Option<harness_store::team::TeamOffer>,
+) -> Option<(i64, Message)> {
+    let offer = offer?;
+    let id = format!("team-{}-{}", request.session_id.as_str(), offer.through);
+    Some((offer.through, push_note(request, id, "team", offer.text)))
+}

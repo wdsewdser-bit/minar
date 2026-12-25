@@ -25,23 +25,12 @@ struct Tabs {
     roots: HashMap<String, PathBuf>,
 }
 
-pub(super) fn snapshot(
-    b: Option<&Browser>,
-    named: &Mutex<HashMap<String, NamedOwner>>,
-) -> BrowserHandoff {
+pub(super) fn snapshot(b: Option<&Browser>, named: &Mutex<HashMap<String, NamedOwner>>) -> BrowserHandoff {
     let owners = named
         .lock()
         .unwrap()
         .iter()
-        .map(|(name, o)| {
-            (
-                name.clone(),
-                Owner {
-                    id: o.id,
-                    approved: o.approved.lock().unwrap().clone(),
-                },
-            )
-        })
+        .map(|(name, o)| (name.clone(), Owner { id: o.id, approved: o.approved.lock().unwrap().clone() }))
         .collect();
     let browser = b.map(|b| {
         let e = b.cdp.events.lock().unwrap();
@@ -49,28 +38,12 @@ pub(super) fn snapshot(
             pid: b.process.pid(),
             headed: b.headed,
             active: b.active.clone(),
-            owners: b
-                .pages
-                .iter()
-                .map(|(id, p)| (id.clone(), p.owner))
-                .collect(),
-            allowed: b
-                .pages
-                .iter()
-                .filter_map(|(id, p)| Some((id.clone(), e.allowed.get(&p.sid)?.clone())))
-                .collect(),
-            roots: b
-                .pages
-                .iter()
-                .filter_map(|(id, p)| Some((id.clone(), e.roots.get(&p.sid)?.clone())))
-                .collect(),
+            owners: b.pages.iter().map(|(id, p)| (id.clone(), p.owner)).collect(),
+            allowed: b.pages.iter().filter_map(|(id, p)| Some((id.clone(), e.allowed.get(&p.sid)?.clone()))).collect(),
+            roots: b.pages.iter().filter_map(|(id, p)| Some((id.clone(), e.roots.get(&p.sid)?.clone()))).collect(),
         }
     });
-    BrowserHandoff {
-        owners,
-        browser,
-        next_reference: REFERENCE_SEQ.load(Ordering::Relaxed),
-    }
+    BrowserHandoff { owners, browser, next_reference: REFERENCE_SEQ.load(Ordering::Relaxed) }
 }
 
 impl BrowserHandoff {
@@ -91,9 +64,7 @@ impl BrowserHandoff {
                 approved: Arc::new(Mutex::new(o.approved.clone())),
             });
             if owner.id != o.id {
-                return Err(format!(
-                    "prepare browser owners before constructing runner {name}"
-                ));
+                return Err(format!("prepare browser owners before constructing runner {name}"));
             }
             SESSION_SEQ.fetch_max(o.id + 1, Ordering::Relaxed);
         }
@@ -113,21 +84,14 @@ pub(super) async fn restore(
     let mut process = process::Process::reconnect(keeper, tabs.pid)?;
     let endpoint = process.endpoint(&profile).await?;
     // Use the cached endpoint; no spawn, no port-file deletion, no navigation.
-    let cdp = Cdp::connect(&endpoint, tabs.allowed.clone(), tabs.roots.clone()).await?;
+    let cdp = Cdp::connect(&endpoint, LIMITS.answer(), tabs.allowed.clone(), tabs.roots.clone()).await?;
     reattach(tabs, process, profile, cdp).await.map(Some)
 }
 
-async fn reattach(
-    tabs: &Tabs,
-    process: process::Process,
-    profile: PathBuf,
-    cdp: Cdp,
-) -> Result<Browser> {
+async fn reattach(tabs: &Tabs, process: process::Process, profile: PathBuf, cdp: Cdp) -> Result<Browser> {
     Browser::configure(&cdp).await?;
     let targets = cdp.call(None, "Target.getTargets", json!({})).await?;
-    let live = targets["targetInfos"]
-        .as_array()
-        .ok_or("Target.getTargets omitted targetInfos")?;
+    let live = targets["targetInfos"].as_array().ok_or("Target.getTargets omitted targetInfos")?;
     let mut b = Browser {
         cdp,
         process,
@@ -135,6 +99,7 @@ async fn reattach(
         headed: tabs.headed,
         pages: Default::default(),
         active: Default::default(),
+        limits: LIMITS,
     };
     // Include a popup opened during the gap only if its opener chain leads to a known owner.
     // A standalone tab (including Chromium's bootstrap about:blank) is not a session's tab.
@@ -149,10 +114,7 @@ async fn reattach(
             if !known.contains_key(id) {
                 if let Some(&owner) = known.get(opener) {
                     known.insert(id.to_string(), owner);
-                    domains.insert(
-                        id.to_string(),
-                        domains.get(opener).cloned().unwrap_or_default(),
-                    );
+                    domains.insert(id.to_string(), domains.get(opener).cloned().unwrap_or_default());
                 }
             }
         }
@@ -167,12 +129,9 @@ async fn reattach(
         if let Some(&owner) = known.get(id) {
             let allowed = domains.remove(id).unwrap_or_default();
             let root = tabs.roots.get(id).map(|p| p.as_path());
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                b.attach(owner, id.to_owned(), &allowed, root),
-            )
-            .await
-            .map_err(|_| format!("CDP did not attach retained tab {id}"))??;
+            tokio::time::timeout(Duration::from_secs(5), b.attach(owner, id.to_owned(), &allowed, root))
+                .await
+                .map_err(|_| format!("CDP did not attach retained tab {id}"))??;
         }
     }
     b.active = tabs
@@ -187,8 +146,8 @@ async fn reattach(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harness_process::keeper::{OutputChunk, OutputStream, ProcessStatus, SpawnProcess};
     use futures_util::{SinkExt, StreamExt};
+    use harness_process::keeper::{OutputChunk, OutputStream, ProcessStatus, SpawnProcess};
     use std::io;
     use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
 
@@ -266,7 +225,8 @@ mod tests {
                         );
                         for t in targets.as_array().unwrap() {
                             let sid = format!("new-{}", t["targetId"].as_str().unwrap());
-                            let event = json!({"method":"Target.attachedToTarget","params":{"targetInfo":t,"sessionId":sid}});
+                            let event =
+                                json!({"method":"Target.attachedToTarget","params":{"targetInfo":t,"sessionId":sid}});
                             wire.send(event.to_string().into()).await.unwrap();
                         }
                         json!({})
@@ -277,13 +237,12 @@ mod tests {
                     }
                     _ => json!({}),
                 };
-                wire.send(json!({"id":rec["id"],"result":result}).to_string().into())
-                    .await
-                    .unwrap();
+                wire.send(json!({"id":rec["id"],"result":result}).to_string().into()).await.unwrap();
             }
         });
         let cdp = Cdp::with_socket(
             WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            Duration::from_secs(30),
             tabs.allowed.clone(),
             Default::default(),
         );
@@ -307,17 +266,11 @@ mod tests {
             let pos = |name: &str| trace.iter().position(|r| r["method"] == name).unwrap();
             assert!(pos("Target.setAutoAttach") < pos("Target.getTargets"));
             for sid in ["new-keep", "new-popup"] {
-                let calls: Vec<_> = trace
-                    .iter()
-                    .filter(|r| r["sessionId"] == sid)
-                    .map(|r| r["method"].as_str().unwrap())
-                    .collect();
+                let calls: Vec<_> =
+                    trace.iter().filter(|r| r["sessionId"] == sid).map(|r| r["method"].as_str().unwrap()).collect();
                 assert!(
                     calls.iter().position(|&m| m == "Fetch.enable").unwrap()
-                        < calls
-                            .iter()
-                            .position(|&m| m == "Runtime.runIfWaitingForDebugger")
-                            .unwrap()
+                        < calls.iter().position(|&m| m == "Runtime.runIfWaitingForDebugger").unwrap()
                 );
             }
         }
@@ -328,13 +281,8 @@ mod tests {
     #[test]
     fn keeper_browser_restores_named_owner_and_domain_approvals_before_session_use() {
         let dir = tempfile::tempdir().unwrap();
-        let service = || {
-            BrowserService::new_with_keeper(
-                dir.path().into(),
-                Duration::from_secs(30),
-                Arc::new(Existing),
-            )
-        };
+        let service =
+            || BrowserService::new_with_keeper(dir.path().into(), Duration::from_secs(30), Arc::new(Existing));
         let old = service();
         let session = old.session_for("main", true);
         let owner = session.lease.id;
@@ -346,18 +294,14 @@ mod tests {
         // An actor may assemble its runner before GO, without connecting to Chromium.
         let staged = new.session_for("main", true);
         assert_eq!(staged.lease.id, owner);
-        new.restore_hot(serde_json::from_value(serde_json::to_value(handoff).unwrap()).unwrap())
-            .unwrap();
+        new.restore_hot(serde_json::from_value(serde_json::to_value(handoff).unwrap()).unwrap()).unwrap();
         let resumed = new.session_for("main", true);
         let other = new.session_for("unrelated", true);
         let args = json!({"steps":[{"action":"open","url":"https://approved.test"},{"action":"open","url":"http://localhost:5173"}]});
         assert_eq!(owner, resumed.lease.id);
         assert_ne!(owner, other.lease.id);
         assert!(resumed.unapproved(&args).unwrap().is_empty());
-        assert_eq!(
-            other.unapproved(&args).unwrap(),
-            ["approved.test", "localhost:5173"]
-        );
+        assert_eq!(other.unapproved(&args).unwrap(), ["approved.test", "localhost:5173"]);
         assert_eq!(new.shutdown()["cleanup_complete"], true);
     }
 }

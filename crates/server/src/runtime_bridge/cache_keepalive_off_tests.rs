@@ -1,21 +1,18 @@
 use super::*;
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disabled_protection_retains_normal_cache_ttl() {
-    let f = super::w11_review_tests::Fixture::new();
+    let f = test_support::Fixture::new();
     let sid = f.create();
-    f.service
-        .registry
-        .cache_keepalive_set(&f.admin, json!({"config":{"providers":{"test":0}}}))
-        .unwrap();
+    f.service.registry.cache_keepalive_set(&f.admin, json!({"config":{"providers":{"test":0}}})).unwrap();
     let r = PreparedRequest {
         session_id: SessionId::new(sid),
-        run_id: harness_types::RunId::new("r"),
-        step_id: harness_types::StepId::new("s"),
+        run_id: RunId::new("r"),
+        step_id: StepId::new("s"),
         provider_id: ProviderId::new("test"),
         model_id: "one".into(),
         tier: Tier::Low,
         thinking: ThinkingLevel::Off,
-        quota_bucket_id: harness_types::QuotaBucketId::new("q"),
+        quota_bucket_id: QuotaBucketId::new("q"),
         system_layers: vec![],
         messages: vec![],
         tools_schema: json!({}),

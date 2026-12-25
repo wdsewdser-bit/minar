@@ -2,7 +2,7 @@
 //! Read the note, its immutable provenance, and its source in one snapshot.
 //! No path/anchor reads, actor calls, model, tool execution or transcript replay.
 use super::{Projection, Source, ITEM_BYTES};
-use crate::{agy_mcp::window::ledger_evidence, Error};
+use crate::{bridge_mcp::window::ledger_evidence, Error};
 use harness_store::{Store, StoreError};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
@@ -17,28 +17,27 @@ enum Citation {
 }
 
 fn citation(tx: &Connection, sid: &str, id: &str, seq: u64) -> Result<Citation, StoreError> {
-    let (first, recorded, raw, content) = tx.query_row(
-        "SELECT n.evidence_seq, e.seq,
+    let (first, recorded, raw, content) = tx
+        .query_row(
+            "SELECT n.evidence_seq, e.seq,
              CASE WHEN e.event_version=1 AND octet_length(e.payload_json)<=?3 THEN e.payload_json END,
              CASE WHEN octet_length(n.content)<=?3 THEN n.content END
          FROM ledger_note n JOIN session s ON s.id=n.session_id
          JOIN event e ON e.event_id=n.source_event_id AND e.stream_id=s.id AND e.type='note.recorded'
          WHERE n.id=?2 AND s.id=?1 AND s.state<>'deleted' AND s.parent_session_id IS NULL",
-        (sid, id, NOTE_BYTES),
-        |r| Ok((
-            r.get::<_, Option<u64>>(0)?,
-            r.get::<_, u64>(1)?,
-            r.get::<_, Option<String>>(2)?,
-            r.get::<_, Option<String>>(3)?,
-        )),
-    ).optional()?.ok_or_else(|| StoreError::NotFound {
-        entity: "ledger note",
-        id: id.to_owned(),
-    })?;
-    let Some(note) = raw
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-    else {
+            (sid, id, NOTE_BYTES),
+            |r| {
+                Ok((
+                    r.get::<_, Option<u64>>(0)?,
+                    r.get::<_, u64>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound { entity: "ledger note", id: id.to_owned() })?;
+    let Some(note) = raw.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()) else {
         return Ok(Citation::Unverified);
     };
     let (Some(first), Some(content)) = (first, content) else {
@@ -60,8 +59,7 @@ fn citation(tx: &Connection, sid: &str, id: &str, seq: u64) -> Result<Citation, 
     // note. Arbitrary JSON in an inline note cannot grant extra references.
     if id.starts_with("bridge-ledger-") {
         if note["source"] == "user_rpc"
-            && ledger_evidence(&content)
-                .is_some_and(|refs| refs.first() == Some(&first) && refs.contains(&seq))
+            && ledger_evidence(&content).is_some_and(|refs| refs.first() == Some(&first) && refs.contains(&seq))
         {
             return Ok(Citation::Bridge);
         }
@@ -83,7 +81,8 @@ fn original_input(
     let mut stmt = tx.prepare(
         "SELECT seq, event_id, CASE WHEN event_version=1 AND octet_length(payload_json)<=65536 THEN payload_json END
          FROM event INDEXED BY event_stream_type_seq WHERE stream_id=?1 AND type='input.enqueued' AND seq<?2
-         ORDER BY seq DESC LIMIT 64")?;
+         ORDER BY seq DESC LIMIT 64",
+    )?;
     let mut rows = stmt.query((sid, before))?;
     while let Some(row) = rows.next()? {
         let Some(raw) = row.get::<_, Option<String>>(2)? else {
@@ -113,7 +112,9 @@ fn run_archived(tx: &Connection, sid: &str, run: Option<&str>) -> Result<Option<
                 THEN min(m.is_squashed) END
          FROM bounded b CROSS JOIN message m ON m.source_event_id=b.event_id
          WHERE b.stream_id=?1 AND m.session_id=?1 AND m.role='assistant'",
-        (sid,run), |r| r.get(0))?)
+        (sid, run),
+        |r| r.get(0),
+    )?)
 }
 
 // Never even fetch raw tool inputs, results, file refs, display or rationale
@@ -131,10 +132,7 @@ const SOURCE: &str = "
 
 pub(in crate::rpc) fn lookup(store: &Store, params: Value) -> crate::Result<Value> {
     let key = |name: &str| {
-        params[name]
-            .as_str()
-            .filter(|s| !s.trim().is_empty() && s.len() <= 256)
-            .ok_or_else(Error::invalid)
+        params[name].as_str().filter(|s| !s.trim().is_empty() && s.len() <= 256).ok_or_else(Error::invalid)
     };
     let sid = key("session_id")?;
     let note = key("note_id")?;
@@ -149,13 +147,7 @@ pub(in crate::rpc) fn lookup(store: &Store, params: Value) -> crate::Result<Valu
     })?)
 }
 
-fn resolve(
-    tx: &Connection,
-    store: &Store,
-    sid: &str,
-    note: &str,
-    seq: u64,
-) -> Result<Value, StoreError> {
+fn resolve(tx: &Connection, store: &Store, sid: &str, note: &str, seq: u64) -> Result<Value, StoreError> {
     let requested = seq.to_string();
     let unavailable = |status: &str| json!({"seq":requested,"status":status});
     let citation = citation(tx, sid, note, seq)?;
@@ -176,24 +168,16 @@ fn resolve(
     let Some((kind, mut event_id, at, run, raw)) = source else {
         return Ok(unavailable("missing"));
     };
-    let Some(mut data) = raw
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-    else {
+    let Some(mut data) = raw.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()) else {
         return Ok(unavailable("unsupported"));
     };
 
-    if matches!(citation, Citation::Bridge)
-        && (kind != "context.bridge_action" || data["is_error"] != "false")
-    {
+    if matches!(citation, Citation::Bridge) && (kind != "context.bridge_action" || data["is_error"] != "false") {
         return Ok(unavailable("unverified"));
     }
     if matches!(kind.as_str(), "context.bridge_action" | "tool.state") {
         let Some(name) = data["name"].as_str().filter(|s| {
-            !s.is_empty()
-                && s.len() <= 128
-                && s.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
+            !s.is_empty() && s.len() <= 128 && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
         }) else {
             return Ok(unavailable("unsupported"));
         };
@@ -207,19 +191,14 @@ fn resolve(
             _ => return Ok(unavailable("unsupported")),
         };
         let archived = run_archived(tx, sid, run.as_deref())?;
-        return Ok(
-            json!({"seq":requested, "status":"available", "kind":"tool", "source_type":kind,
+        return Ok(json!({"seq":requested, "status":"available", "kind":"tool", "source_type":kind,
                 "tool_name":name, "state":state, "at_ms":at, "archived":archived,
-                "mutated":match data["mutated"].as_str() { Some("true")=>Some(true), Some("false")=>Some(false), _=>None }}),
-        );
+                "mutated":match data["mutated"].as_str() { Some("true")=>Some(true), Some("false")=>Some(false), _=>None }}));
     }
 
     let mut display_seq = seq;
     if kind == "message.finalized" && data["role"] == "user" {
-        let Some(id) = data["message_id"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-        else {
+        let Some(id) = data["message_id"].as_str().filter(|s| !s.is_empty() && s.len() <= 256) else {
             return Ok(unavailable("unsupported"));
         };
         // Reject synthetic notifications, mismatched finalizations and stale
@@ -248,16 +227,8 @@ fn resolve(
     };
     let mut budget = ITEM_BYTES;
     Ok(match source.project(tx, store, &mut budget)? {
-        Projection::Visible {
-            id,
-            role,
-            archived,
-            text,
-        } if !text.trim().is_empty() => {
-            let end = text
-                .char_indices()
-                .nth(EXCERPT_CHARS)
-                .map_or(text.len(), |(i, _)| i);
+        Projection::Visible { id, role, archived, text } if !text.trim().is_empty() => {
+            let end = text.char_indices().nth(EXCERPT_CHARS).map_or(text.len(), |(i, _)| i);
             json!({"seq":requested, "status":"available", "kind":role, "source_type":kind,
                     "message_id":id,"display_seq":display_seq.to_string(),"at_ms":at, "archived":archived,
                     "text":&text[..end],"truncated":end<text.len()})

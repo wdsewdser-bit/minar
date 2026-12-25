@@ -1,27 +1,37 @@
 use super::*;
 
-pub(super) struct QueuedTurn {
+pub(crate) struct QueuedTurn {
     pub(super) input_id: InputId,
     pub(super) device_id: DeviceId,
     pub(super) request: TurnRequest,
     pub(super) deferred: Option<DeferredInput>,
-    pub(super) reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>,
+    pub(super) reply: Reply<TurnOutcome>,
 }
 
 impl QueuedTurn {
-    pub(super) fn steers(&self) -> bool { self.deferred.as_ref().is_some_and(|input| input.policy == InputPolicy::Steer) }
+    pub(super) fn steers(&self) -> bool {
+        self.deferred.as_ref().is_some_and(|input| input.policy == InputPolicy::Steer)
+    }
+
+    /// Tells the host what became of its input, which starts no turn of its own.
+    pub(crate) fn settle(self, disposition: InputDisposition) {
+        if let Some(input) = self.deferred {
+            let _ = input.disposition.send(disposition);
+        }
+    }
 }
 
 pub(super) struct StepFailure {
     pub(super) error: ProviderError,
     pub(super) text: String,
     pub(super) reasoning_text: String,
+    pub(super) native_items: Vec<harness_types::NativeItem>,
     pub(super) had_calls: bool,
 }
 
 impl From<ProviderError> for StepFailure {
     fn from(error: ProviderError) -> Self {
-        Self { error, text: String::new(), reasoning_text: String::new(), had_calls: false }
+        Self { error, text: String::new(), reasoning_text: String::new(), native_items: Vec::new(), had_calls: false }
     }
 }
 
@@ -54,125 +64,6 @@ pub(super) struct CollectedToolCall {
     pub(super) input: Value,
 }
 
-pub(super) const TOOL_LOOP_FAILURE_LIMIT: usize = 8;
-pub(super) const TOOL_LOOP_NUDGE_AT: usize = 3;
-pub(super) const TOOL_LOOP_MAX_DIAGNOSES: usize = 3;
-pub(super) const TOOL_LOOP_RECENT_FAILURES: usize = 5;
-pub(super) const TOOL_LOOP_NUDGE: &str = "This tool call keeps failing with the same result. Do not retry it unchanged: change the arguments or switch to a different approach.";
-pub(super) const TOOL_LOOP_DEFAULT_HINT: &str = "Repeated tool failures: read the error text carefully and change the arguments or approach instead of retrying unchanged.";
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct FailedCallRecord {
-    pub(super) name: String,
-    pub(super) input: Value,
-    pub(super) error: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct ToolFailureStreak {
-    pub(super) name: String,
-    pub(super) input: Value,
-    pub(super) output: String,
-    pub(super) same_call: usize,
-    pub(super) same_error: usize,
-    /// Diagnoses already spent on this streak.
-    #[serde(default)]
-    pub(super) diagnoses: usize,
-    #[serde(default)]
-    pub(super) recent: Vec<FailedCallRecord>,
-}
-
-pub(super) enum StreakAction {
-    Continue,
-    Nudge,
-    Diagnose,
-    Stop(String),
-}
-
-impl ToolFailureStreak {
-    pub(super) fn observe(streak: &mut Option<Self>, call: &CollectedToolCall, result: &ToolExecResult) -> StreakAction {
-        if !result.is_error {
-            *streak = None;
-            return StreakAction::Continue;
-        }
-        let mut same_call = 1;
-        let mut same_error = 1;
-        let (mut diagnoses, mut recent) = (0, Vec::new());
-        if let Some(previous) = streak.take() {
-            if previous.name == call.name && previous.input == call.input {
-                same_call += previous.same_call;
-            }
-            if previous.output == result.output && !result.output.trim().is_empty() {
-                same_error += previous.same_error;
-            }
-            diagnoses = previous.diagnoses;
-            recent = previous.recent;
-        }
-        recent.push(FailedCallRecord { name: call.name.clone(), input: call.input.clone(), error: result.output.chars().take(600).collect() });
-        if recent.len() > TOOL_LOOP_RECENT_FAILURES {
-            recent.remove(0);
-        }
-        let summary: String = result.output.lines().map(str::trim)
-            .find(|line| !line.is_empty()).unwrap_or("(empty tool error)")
-            .chars().take(200).collect();
-        let at_limit = same_call >= TOOL_LOOP_FAILURE_LIMIT || same_error >= TOOL_LOOP_FAILURE_LIMIT;
-        let mut action = StreakAction::Continue;
-        if at_limit {
-            if diagnoses >= TOOL_LOOP_MAX_DIAGNOSES {
-                let cause = if same_call >= TOOL_LOOP_FAILURE_LIMIT { "same call failed" } else { "same error repeated" };
-                return StreakAction::Stop(format!("tool loop: {cause} {TOOL_LOOP_FAILURE_LIMIT} times after {diagnoses} diagnoses: {summary}"));
-            }
-            diagnoses += 1;
-            action = StreakAction::Diagnose;
-        } else if same_call == TOOL_LOOP_NUDGE_AT || same_error == TOOL_LOOP_NUDGE_AT {
-            action = StreakAction::Nudge;
-        }
-        *streak = Some(Self { name: call.name.clone(), input: call.input.clone(), output: result.output.clone(), same_call, same_error, diagnoses, recent });
-        action
-    }
-
-    /// After a "progressing" verdict: restart the repeat counters, keep the ceiling counters.
-    pub(super) fn reset_after_diagnosis(&mut self) {
-        self.same_call = 0;
-        self.same_error = 0;
-        self.output.clear();
-    }
-
-    pub(super) fn diagnosis_prompt(&self) -> String {
-        let mut prompt = String::from("The same tool call or error keeps repeating. Failed calls, oldest first:\n");
-        for (index, failure) in self.recent.iter().enumerate() {
-            prompt.push_str(&format!("\n#{} tool={} input={}\nerror: {}\n", index + 1, failure.name, failure.input, failure.error));
-        }
-        prompt
-    }
-}
-
-/// (is_loop, one-sentence hint/reason). Unparseable text counts as "progressing".
-pub(super) fn parse_tool_loop_diagnosis(text: &str) -> (bool, String) {
-    let mut is_loop = false;
-    let mut hint = String::new();
-    for line in text.lines().map(str::trim) {
-        let lower = line.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("verdict:") {
-            is_loop = rest.trim().starts_with("loop");
-        } else if lower.starts_with("hint:") {
-            hint = line["hint:".len()..].trim().to_owned();
-        }
-    }
-    if hint.is_empty() {
-        hint = TOOL_LOOP_DEFAULT_HINT.to_owned();
-    }
-    (is_loop, hint.chars().take(500).collect())
-}
-
-pub(super) struct ToolBatch {
-    pub(super) executed: Vec<(CollectedToolCall, ToolExecResult)>,
-    pub(super) skipped: Vec<CallId>,
-    pub(super) streak: Option<ToolFailureStreak>,
-    pub(super) stop_reason: Option<String>,
-    pub(super) diagnose: bool,
-}
-
 pub(super) struct CacheRequestObservation {
     pub(super) at: tokio::time::Instant,
     pub(super) read: u64,
@@ -199,24 +90,33 @@ pub(super) const DEFERRED_JOB_NOTE_OVERHEAD: usize = 64;
 pub(super) fn render_deferred_job(kind: &str, receipt: &str, payload: &Value) -> String {
     let id = payload["job_id"].as_str().unwrap_or(receipt);
     let status = payload["status"].as_str().unwrap_or("unknown");
-    let mut text = format!("后台作业 {id} ({kind}) · {status}");
+    let mut text = format!("Background job {id} ({kind}) · {status}");
     for key in ["command", "summary", "error", "output"] {
-        if let Some(value) = payload[key].as_str() { text.push_str(&format!("\n{key}: {value}")); }
+        if let Some(value) = payload[key].as_str() {
+            text.push_str(&format!("\n{key}: {value}"));
+        }
     }
     for key in ["exit_code", "port"] {
-        if let Some(value) = payload[key].as_i64() { text.push_str(&format!("\n{key}: {value}")); }
+        if let Some(value) = payload[key].as_i64() {
+            text.push_str(&format!("\n{key}: {value}"));
+        }
     }
-    let output_access = (kind == "job.bridge" && payload["output_refs"].as_array().is_some_and(|refs| !refs.is_empty()))
-        .then(|| format!("\njob(action: wait, job_id: {id}) returns full output"));
-    if text.len() + DEFERRED_JOB_NOTE_OVERHEAD + output_access.as_ref().map_or(0, String::len) > DEFERRED_JOB_NOTE_BYTES {
+    let output_access = (kind == "job.bridge"
+        && payload["output_refs"].as_array().is_some_and(|refs| !refs.is_empty()))
+    .then(|| format!("\njob(action: wait, job_id: {id}) returns full output"));
+    if text.len() + DEFERRED_JOB_NOTE_OVERHEAD + output_access.as_ref().map_or(0, String::len) > DEFERRED_JOB_NOTE_BYTES
+    {
         let original = match (kind, output_access) {
             (_, Some(access)) => access,
-            ("job.subagent", None) => format!("可在子代理 {id} 的会话记录中查看原结果"),
-            _ => format!("可查作业 {id} 的原始通知记录（回执 {receipt}）"),
+            ("job.subagent", None) => format!("The full result is in the conversation of subagent {id}"),
+            _ => format!("The full notice of job {id} is in the records (receipt {receipt})"),
         };
-        let truncated = format!("\n[结果已截断；{}]", original.trim());
-        let mut end = DEFERRED_JOB_NOTE_BYTES.saturating_sub(DEFERRED_JOB_NOTE_OVERHEAD + truncated.len()).min(text.len());
-        while !text.is_char_boundary(end) { end -= 1; }
+        let truncated = format!("\n[The result was cut short; {}]", original.trim());
+        let mut end =
+            DEFERRED_JOB_NOTE_BYTES.saturating_sub(DEFERRED_JOB_NOTE_OVERHEAD + truncated.len()).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
         text.truncate(end);
         text.push_str(&truncated);
     } else if let Some(access) = output_access {
@@ -236,12 +136,15 @@ macro_rules! active_turn {
             $( pub(super) $field: $ty, )*
             pub(super) fence: FenceSlot,
             pub(super) native_arm: Option<u64>,
+            /// The turn has asked for a deployment. The step of its command line client ends, so that the next one can say
+            /// what became of it.
+            pub(super) step_ends_for_deployment: bool,
             pub(super) pending_verdict: Option<String>,
             pub(super) input_control: Arc<crate::TurnInputControl>,
             pub(super) cancel_deadline: Option<tokio::time::Instant>,
             pub(super) interrupted_text: String,
-            pub(super) dispatching: Option<(Arc<crate::StepDispatch>, Vec<QueuedTurn>, Vec<RejectionError>)>,
-            pub(super) reply: Option<oneshot::Sender<Result<TurnOutcome, RuntimeError>>>,
+            pub(super) dispatching: Option<(Arc<crate::StepDispatch>, Vec<RejectionError>)>,
+            pub(super) reply: Option<Reply<TurnOutcome>>,
             pub(super) cancel: CancellationToken,
             pub(super) phase: InFlightPhase,
             pub(super) cache_observations: Option<mpsc::Receiver<CacheRequestObservation>>,
@@ -254,6 +157,14 @@ macro_rules! active_turn {
                 ActiveProgress { $( $field: self.$field.clone(), )* }
             }
 
+            /// The turn goes on in another window. A later failed step would report the sizes measured in the old one.
+            pub(super) fn forget_window_samples(&mut self) {
+                self.context_sample.store(0, std::sync::atomic::Ordering::Relaxed);
+                self.last_reported_sample = 0;
+                self.last_assembled = None;
+                self.prepared_input_estimate = None;
+            }
+
             pub(super) fn estimated_prepared_input_tokens(&self) -> Option<u64> {
                 self.prepared_input_estimate.or_else(|| {
                     self.last_assembled.as_ref().map(|ctx| ctx.budget.total_tokens)
@@ -264,8 +175,8 @@ macro_rules! active_turn {
             pub(super) fn attach(self, phase: InFlightPhase, fence: FenceSlot, input_control: Arc<crate::TurnInputControl>,
                 cancel: CancellationToken, context_sample: Arc<std::sync::atomic::AtomicU64>,
                 observations: mpsc::Receiver<CacheRequestObservation>,
-                reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>) -> ActiveTurn {
-                ActiveTurn { $( $field: self.$field, )* phase, fence, native_arm: None, pending_verdict: None, input_control, cancel, context_sample, last_reported_sample: 0,
+                reply: Reply<TurnOutcome>) -> ActiveTurn {
+                ActiveTurn { $( $field: self.$field, )* phase, fence, native_arm: None, step_ends_for_deployment: false, pending_verdict: None, input_control, cancel, context_sample, last_reported_sample: 0,
                     cache_observations: Some(observations), reply: Some(reply), dispatching: None, cancel_deadline: None, interrupted_text: String::new() }
             }
         }
@@ -278,6 +189,9 @@ active_turn! {
     tool_boundary: bool,
     closed_for_steer: bool,
     provider_failed: bool,
+    /// The provider failed for a reason that can pass, like a lost connection.
+    #[serde(default)]
+    failure_can_pass: bool,
     quota_recovery_scheduled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     end_reason: Option<String>,
@@ -352,7 +266,7 @@ pub(super) struct SessionActor<B, T> {
     pub(super) max_pending_turns: usize,
     pub(super) backend: Arc<B>,
     pub(super) tools: Arc<T>,
-    pub(super) store: Option<Arc<Store>>,
+    pub(super) store: Arc<Store>,
     pub(super) workspace_id: Option<WorkspaceId>,
     pub(super) workspace_root: Option<PathBuf>,
     pub(super) tower_engine: Option<TowerEngine>,
@@ -382,16 +296,17 @@ pub(super) struct SessionActor<B, T> {
     pub(super) next_run_seq: u64,
     pub(super) next_input_seq: u64,
     pub(super) next_msg_seq: u64,
-    pub(super) startup_warnings_emitted: bool,
     pub(super) next_step_routing_mode: RoutingMode,
     pub(super) pending_once_override: Option<ModelSelector>,
     pub(super) tier_history: harness_types::auto_tier::TierHistory,
-    pub(super) auto_slump_protection:u8,
+    pub(super) auto_slump_protection: u8,
     pub(super) pending_slump: bool,
-    pub(super) cache_keeper:crate::cache_keepalive::Keeper,
-    pub(super) cache_request:Option<(PreparedRequest,tokio::time::Instant)>,
-    pub(super) pending_cache_request:Option<(PreparedRequest,tokio::time::Instant,Option<crate::cache_keepalive::Policy>)>,
-    pub(super) cache_policy:Option<crate::cache_keepalive::Policy>,
+    pub(super) cache_keeper: crate::cache_keepalive::Keeper,
+    /// Shared with the running step, because a prompt can be megabytes.
+    pub(super) cache_request: Option<(Arc<PreparedRequest>, tokio::time::Instant)>,
+    pub(super) pending_cache_request:
+        Option<(Arc<PreparedRequest>, tokio::time::Instant, Option<crate::cache_keepalive::Policy>)>,
+    pub(super) cache_policy: Option<crate::cache_keepalive::Policy>,
     pub(super) cache_probe: Option<CacheProbe>,
     pub(super) job_wake: Arc<Notify>,
     pub(super) idle_wake_tx: Option<mpsc::Sender<()>>,
@@ -400,10 +315,148 @@ pub(super) struct SessionActor<B, T> {
     pub(super) job_wake_deferred: bool,
 }
 
+impl ActiveTurn {
+    /// A turn that has done nothing yet.
+    pub(super) fn new(
+        run_id: RunId,
+        request: TurnRequest,
+        reply: Reply<TurnOutcome>,
+        target: ResolvedModelTarget,
+    ) -> Self {
+        let cancel = CancellationToken::new();
+        Self {
+            run_id,
+            explicit_squash_requested: request.explicit_squash_requested,
+            request,
+            reply: Some(reply),
+            phase: InFlightPhase::BeforeNextStep(cancel.clone()),
+            cancel,
+            step_provider_id: target.provider_id,
+            step_model_id: target.model_id,
+            step_routing_mode: RoutingMode::InPlace,
+            step_ran_with_once: false,
+            steps_executed: 0,
+            deferred_job_receipts: None,
+            messages: Vec::new(),
+            events: Vec::new(),
+            override_outcomes: Vec::new(),
+            slump_borrowed: false,
+            safety_retries: 0,
+            applied_file_changes: 0,
+            window_start_changes: 0,
+            window_start_notes: 0,
+            fence: FenceSlot::default(),
+            native_arm: None,
+            step_ends_for_deployment: false,
+            pending_verdict: None,
+            tool_boundary: false,
+            input_control: Default::default(),
+            end_reason: None,
+            truncation: None,
+            auto_continues: 0,
+            cancel_deadline: None,
+            interrupted_text: String::new(),
+            closed_for_steer: false,
+            dispatching: None,
+            provider_failed: false,
+            failure_can_pass: false,
+            quota_recovery_scheduled: false,
+            cache_observations: None,
+            assistant_text: String::new(),
+            final_assistant_text: String::new(),
+            reasoning_text: String::new(),
+            last_usage: None,
+            context_sample: Default::default(),
+            last_reported_sample: 0,
+            rollovers: 0,
+            stalled_windows: 0,
+            note_only_without_rollover: false,
+            last_assembled: None,
+            prepared_input_estimate: None,
+            pre_request_handoff_decision: None,
+            preflight_status: None,
+            reverted_in_turn: false,
+            reverted_tier_name: None,
+            shadowed_target: None,
+            last_executed_target: None,
+            slump_escalations: Vec::new(),
+            cache_downgrades: Vec::new(),
+            warnings: Vec::new(),
+            rejections: Vec::new(),
+            tool_outputs: Vec::new(),
+            tool_failure_streak: None,
+            slump_fallback_used: false,
+            early_stop_resumed: false,
+        }
+    }
+
+    /// The next request goes to `target`. The record of the start names the model of the first request.
+    pub(super) fn route_to(&mut self, target: &ResolvedModelTarget) {
+        self.last_executed_target = Some(target.clone());
+        self.step_provider_id = target.provider_id.clone();
+        self.step_model_id = target.model_id.clone();
+        if self.steps_executed > 0 {
+            return;
+        }
+        let started = self.events.iter_mut().find(|event| matches!(event, PersistentEvent::RunStarted { .. }));
+        if let Some(PersistentEvent::RunStarted { tier, backend, model, thinking, .. }) = started {
+            *tier = target.tier;
+            *backend = target.provider_id.0.clone();
+            *model = target.model_id.clone();
+            *thinking = target.thinking;
+        }
+    }
+
+    /// Books a change of the model for the rest of the turn.
+    pub(super) fn note_override(&mut self, outcome: OverrideOutcome) {
+        if outcome.previous != outcome.active {
+            self.events.push(outcome.event.clone());
+        }
+        self.shadowed_target = None;
+        self.override_outcomes.push(outcome);
+    }
+
+    /// Tells the user now and keeps it in the history of the session.
+    pub(super) fn warn(&mut self, code: &str, message: String) {
+        self.events.push(PersistentEvent::ProviderWarning { code: code.to_owned(), message: message.clone() });
+        self.notify(code, message);
+    }
+
+    /// Tells the user now, and only now.
+    pub(super) fn notify(&mut self, code: &str, message: String) {
+        self.warnings.push(EphemeralNotification::ServerWarning { code: code.to_owned(), message });
+    }
+
+    /// Reports events that a transaction has already stored.
+    pub(super) fn add_stored_events(&mut self, events: Vec<(u64, PersistentEvent)>) {
+        self.events.extend(events.into_iter().map(|(_, event)| event));
+    }
+
+    /// The size of the window as a single request measured it, 0 without a measurement. A step that failed may have
+    /// ended before its request was counted. Then the step before it counts.
+    pub(super) fn window_sample(&self, status: RunStatus) -> u64 {
+        match self.context_sample.load(std::sync::atomic::Ordering::Relaxed) {
+            0 if status != RunStatus::Succeeded => self.last_reported_sample,
+            sample => sample,
+        }
+    }
+
+    /// Books the end of a temporary override.
+    pub(super) fn note_tier_revert(&mut self, revert: TierRevertOutcome) {
+        if revert.reverted {
+            self.reverted_in_turn = true;
+            self.reverted_tier_name = Some(format!("{:?}", revert.to.tier).to_lowercase());
+        }
+        self.events.extend(revert.event);
+    }
+}
+
 /// Aborts the wrapped task when dropped, so cancelling a batch also stops its in-flight call.
 pub(super) struct AbortOnDrop<T>(pub(super) JoinHandle<T>);
 impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) { self.0.abort(); }
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 pub(super) enum InFlightDone {
@@ -421,12 +474,6 @@ pub(super) fn reply_closed_to_command(cmd: ActorCommand) {
     reply_error_to_command(cmd, RuntimeError::ActorClosed);
 }
 
-/// Behavior-gate context for a PartialUsage event: the current per-request context sample,
-/// or None (leave the sink untouched) when no sample exists. Never the cumulative usage sum.
-pub(super) fn partial_usage_gate_context(sample: u64) -> Option<u64> {
-    (sample > 0).then_some(sample)
-}
-
 pub(super) fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
     match cmd {
         ActorCommand::SubmitTurn { reply, .. } => {
@@ -435,13 +482,11 @@ pub(super) fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
         ActorCommand::SetEffort { reply, .. } | ActorCommand::UpdateBaseline { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        ActorCommand::ClearCapabilityDowngrade { reply, .. }
-        | ActorCommand::ClearAllCapabilityDowngrades { reply }
-        | ActorCommand::NotifyContextCompacted { reply }
-        | ActorCommand::UpdateFeatures { reply, .. } => {
+        ActorCommand::UpdateFeatures { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        ActorCommand::CancelActiveTurn { reply } | ActorCommand::CancelRun { reply, .. }
+        ActorCommand::CancelActiveTurn { reply }
+        | ActorCommand::CancelRun { reply, .. }
         | ActorCommand::WithdrawQueuedInput { reply, .. } => {
             let _ = reply.send(Err(error));
         }
@@ -460,15 +505,16 @@ pub(super) fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
         ActorCommand::TogglePin { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        ActorCommand::BridgeHandoff { reply, .. } => { let _ = reply.send(Err(error)); }
-        ActorCommand::RecordNote { reply, .. } | ActorCommand::UpsertHotFile { reply, .. } => {
+        ActorCommand::BridgeHandoff { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        ActorCommand::ContextSnapshot { reply }
-        | ActorCommand::RestoreFromStoreEvents { reply } => {
+        ActorCommand::RecordNote { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        ActorCommand::AssembleCurrentContext { reply, .. } => {
+        ActorCommand::DeleteNote { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        ActorCommand::ContextSnapshot { reply } => {
             let _ = reply.send(Err(error));
         }
         ActorCommand::Snapshot { reply } => {
@@ -487,4 +533,3 @@ pub(super) fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
         }
     }
 }
-

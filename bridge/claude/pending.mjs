@@ -1,10 +1,10 @@
-// 待决请求、工具网关与回合跟踪器 / Pending requests, tool-gate, and turn tracker.
-import crypto from 'node:crypto';
+// Pending requests, tool gate and turn tracker.
+import crypto from "node:crypto";
 
-import { userContent } from './user-content.mjs';
+import { userContent } from "./user-content.mjs";
 
 export class AsyncInputQueue {
-  constructor(initialPrompt = null, sessionId = '') {
+  constructor(initialPrompt = null, sessionId = "") {
     this.initialPrompt = initialPrompt;
     this.#queue = [];
     this.#waiters = [];
@@ -18,15 +18,15 @@ export class AsyncInputQueue {
   #waiters;
   #ended;
 
-  pushUserText(text, sessionId = '') {
+  pushUserText(text, sessionId = "") {
     if (this.#ended) {
-      throw new Error('Cannot push to ended AsyncInputQueue');
+      throw new Error("Cannot push to ended AsyncInputQueue");
     }
     const msg = {
-      type: 'user',
-      message: { role: 'user', content: userContent(text) },
+      type: "user",
+      message: { role: "user", content: userContent(text) },
       parent_tool_use_id: null,
-      session_id: sessionId || '',
+      session_id: sessionId || "",
     };
     if (this.#waiters.length > 0) {
       const resolve = this.#waiters.shift();
@@ -134,7 +134,7 @@ export class ToolGateTracker {
 
   #openTools;
 
-  onToolUse(toolUseId, name = 'unknown') {
+  onToolUse(toolUseId, name = "unknown") {
     if (!toolUseId) return;
     this.#openTools.set(toolUseId, { id: toolUseId, name, openedAt: Date.now() });
   }
@@ -158,7 +158,6 @@ export class ToolGateTracker {
 }
 
 /**
- * 跟踪单回合元数据、真实 last_assistant_uuid、经过工具闭合检查的 safe_rewind_anchor，以及去重用量。
  * Tracks per-turn metadata, true last_assistant_uuid, tool-closed safe_rewind_anchor, and deduped usage.
  */
 export class TurnTracker {
@@ -176,9 +175,12 @@ export class TurnTracker {
     this.sawToolUse = false;
     this.sawAnyOutput = false;
     this.interrupted = false;
+    this.messages = []; // that reached the turn while it ran
+    this.ending = false; // its model reads no message any more
     this.#openToolIds = new Set();
   }
 
+  #messagesRead = 0;
   #openToolIds;
   #cacheRequests = new Map();
 
@@ -189,9 +191,22 @@ export class TurnTracker {
     this.#openToolIds.clear();
   }
 
+  /** The model gets a message only with the results of the next batch of tool calls. */
+  get unreadMessages() {
+    return this.messages.slice(this.#messagesRead);
+  }
+
+  get messageWaits() {
+    return this.unreadMessages.length > 0;
+  }
+
+  messagesAreRead() {
+    this.#messagesRead = this.messages.length;
+  }
+
   recordCacheRequest(message) {
     const model = message?.model;
-    if (!message?.id || model === '<synthetic>') return;
+    if (!message?.id || model === "<synthetic>") return;
     const firstSeen = this.#cacheRequests.get(message.id);
     // message_start fixes request order, even when final assistant snapshots arrive later.
     this.#cacheRequests.set(message.id, {
@@ -213,7 +228,7 @@ export class TurnTracker {
     const kinds = content.map((c) => c.type);
 
     for (const c of content) {
-      if (c?.type === 'tool_use' && c.id) {
+      if (c?.type === "tool_use" && c.id) {
         this.#openToolIds.add(c.id);
         this.sawToolUse = true;
       }
@@ -222,8 +237,9 @@ export class TurnTracker {
     // Rewind anchors must be tool-closed AND survive thinking-tail stripping.
     // Keep tool_closed as tool metadata; rewind_safe excludes pure thinking entries.
     const toolClosed = this.#openToolIds.size === 0;
-    const rewindSafe = toolClosed && kinds.some((kind) =>
-      typeof kind === 'string' && kind !== 'thinking' && kind !== 'redacted_thinking');
+    const rewindSafe =
+      toolClosed &&
+      kinds.some((kind) => typeof kind === "string" && kind !== "thinking" && kind !== "redacted_thinking");
     if (ev.uuid) {
       this.lastAssistantUuid = ev.uuid;
       this.assistantUuids.push({ uuid: ev.uuid, kinds, tool_closed: toolClosed, rewind_safe: rewindSafe });
@@ -241,7 +257,7 @@ export class TurnTracker {
     const content = ev?.message?.content;
     if (!Array.isArray(content)) return;
     for (const c of content) {
-      if (c?.type === 'tool_result' && c.tool_use_id) {
+      if (c?.type === "tool_result" && c.tool_use_id) {
         this.#openToolIds.delete(c.tool_use_id);
       }
     }
@@ -266,5 +282,36 @@ export class TurnTracker {
         }
       : null;
     return { perRequest, lastRequest: lastReq, resultUsage };
+  }
+}
+
+/** The background tasks inside the SDK that still run, by native conversation. */
+export class BackgroundTasks {
+  #running = new Map();
+
+  get size() {
+    return this.#running.size;
+  }
+
+  observe(msg) {
+    if (msg?.type !== "system" || !msg.session_id) return;
+    // Native windows can differ within a Harness run. A snapshot only replaces
+    // the set belonging to the native conversation that emitted it.
+    let tasks = this.#running.get(msg.session_id) ?? new Set();
+    if (msg.subtype === "background_tasks_changed") {
+      if (!Array.isArray(msg.tasks)) return;
+      tasks = new Set(msg.tasks.map((task) => task?.task_id).filter(Boolean));
+    } else if (
+      (msg.subtype === "task_started" && msg.is_backgrounded !== false) ||
+      (msg.subtype === "task_updated" && msg.patch?.is_backgrounded === true)
+    ) {
+      tasks.add(msg.task_id);
+    } else if (msg.subtype === "task_notification") {
+      tasks.delete(msg.task_id);
+    } else {
+      return;
+    }
+    if (tasks.size) this.#running.set(msg.session_id, tasks);
+    else this.#running.delete(msg.session_id);
   }
 }

@@ -1,70 +1,62 @@
-use super::model::State;
+//! Draws the client: the sessions, the conversation, the input, the status and what is open over them.
+
+use super::model::{Row, Session, State};
+use crate::client::clean;
 use ratatui::{
     prelude::*,
-    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, List, ListItem, ListState, Paragraph, Wrap},
 };
 
-fn build_chat_lines(state: &State, budget: usize) -> Vec<Line<'static>> {
-    let mut chunks = Vec::new();
-    let mut count = 0;
-    if let Some(session) = state.current() {
-        for row in session.rows.iter().rev() {
-            if count >= budget {
-                break;
-            }
-            let mut lines: Vec<Line<'static>> = Vec::new();
-            if row.kind == "tool" {
-                lines.push(Line::styled(
-                    format!("  [tool] {}", safe(&row.text)),
-                    Style::default().fg(Color::Yellow),
-                ));
-                count += 1;
-                chunks.push(lines);
-                continue;
-            }
-            let (label, label_style, body_style) = match row.kind.as_str() {
-                "user" => ("You", Style::default().fg(Color::Cyan), None),
-                "system_notification" => (
-                    "[System]",
-                    Style::default()
-                        .fg(Color::Magenta)
-                        .add_modifier(Modifier::BOLD),
-                    Some(Style::default().fg(Color::Gray)),
-                ),
-                _ => ("Assistant", Style::default().fg(Color::Green), None),
-            };
-            lines.push(Line::styled(label, label_style));
-            if !row.reasoning.is_empty() {
-                lines.push(Line::styled(
-                    if state.show_thinking {
-                        "  [thinking]"
-                    } else {
-                        "  [thinking collapsed: F2]"
-                    },
-                    Style::default().fg(Color::DarkGray),
-                ));
-                if state.show_thinking {
-                    for text in safe(&row.reasoning).lines() {
-                        lines.push(Line::styled(
-                            format!("  {text}"),
-                            Style::default().fg(Color::DarkGray),
-                        ));
-                    }
-                }
-            }
-            for text in safe(&row.text).split('\n') {
-                if let Some(style) = body_style {
-                    lines.push(Line::styled(text.to_owned(), style));
-                } else {
-                    lines.push(Line::raw(text.to_owned()));
-                }
-            }
-            lines.push(Line::raw(""));
-            count += lines.len();
-            chunks.push(lines);
-        }
+mod overlays;
+
+pub fn draw(frame: &mut Frame, state: &State) {
+    let area = frame.area();
+    if area.width < 36 || area.height < 10 {
+        let text = "Harness: enlarge terminal (36 x 10 minimum)";
+        frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), area);
+        return;
     }
-    chunks.into_iter().rev().flatten().collect()
+    let rows = [Constraint::Min(1), Constraint::Length(4), Constraint::Length(2)];
+    let [top, input, status] = Layout::vertical(rows).areas(area);
+    let columns = [Constraint::Percentage(27), Constraint::Percentage(73)];
+    let [sessions, conversation] = Layout::horizontal(columns).areas(top);
+    draw_sessions(frame, sessions, state);
+    draw_conversation(frame, conversation, state);
+    draw_input(frame, input, state);
+    draw_status(frame, status, state);
+    overlays::draw(frame, state);
+}
+
+fn draw_sessions(frame: &mut Frame, area: Rect, state: &State) {
+    let is_selected = |session: &Session| Some(&session.id) == state.selected.as_ref();
+    let items = state.order.iter().filter_map(|id| state.sessions.get(id)).map(|session| {
+        let mark = if !session.approvals.is_empty() {
+            "!"
+        } else if session.run.is_some() {
+            "*"
+        } else {
+            " "
+        };
+        let archived = if session.archived { " [archived]" } else { "" };
+        let style = if is_selected(session) {
+            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+        };
+        ListItem::new(format!("{mark} {}{archived}", session.title)).style(style)
+    });
+    let list = List::new(items).block(Block::bordered().title(" Sessions [Alt+Up/Down] "));
+    let selected = state.order.iter().position(|id| Some(id) == state.selected.as_ref());
+    frame.render_stateful_widget(list, area, &mut ListState::default().with_selected(selected));
+}
+
+fn draw_conversation(frame: &mut Frame, area: Rect, state: &State) {
+    let block = Block::bordered().title(" Harness [F2 thinking | PgUp/PgDn] ");
+    let inner = block.inner(area);
+    state.set_viewport(inner.width, inner.height);
+    let (text, rows_above) = conversation(state, state.scroll, inner.width, inner.height);
+    let scroll = rows_above.saturating_sub(state.scroll.min(rows_above));
+    frame.render_widget(text.block(block).scroll((scroll, 0)), area);
 }
 
 /// Clamp a desired `PageUp` scroll offset against the actual visual height of the current session.
@@ -72,289 +64,83 @@ pub(super) fn clamp_scroll(state: &State, desired: u16) -> u16 {
     if desired == 0 {
         return 0;
     }
-    let (vw, vh) = state.viewport();
-    let chat_width = if vw > 0 { vw } else { 78 };
-    let chat_height = if vh > 0 { vh } else { 16 };
-    let budget = chat_height as usize + desired as usize;
-    let lines = build_chat_lines(state, budget);
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let visual_rows = paragraph.line_count(chat_width);
-    let max_scroll = visual_rows
-        .saturating_sub(chat_height as usize)
-        .min(u16::MAX as usize) as u16;
-    desired.min(max_scroll)
+    let (width, height) = match state.viewport() {
+        (0, _) | (_, 0) => (78, 16),
+        drawn => drawn,
+    };
+    desired.min(conversation(state, desired, width, height).1)
 }
 
-pub fn draw(frame: &mut Frame, state: &State) {
-    let area = frame.area();
-    if area.width < 36 || area.height < 10 {
-        frame.render_widget(
-            Paragraph::new("Harness: enlarge terminal (36 x 10 minimum)")
-                .wrap(Wrap { trim: false }),
-            area,
-        );
-        return;
-    }
-    let vertical = Layout::vertical([
-        Constraint::Min(1),
-        Constraint::Length(4),
-        Constraint::Length(2),
-    ])
-    .split(area);
-    let columns = Layout::horizontal([Constraint::Percentage(27), Constraint::Percentage(73)])
-        .split(vertical[0]);
-    let items: Vec<ListItem> = state
-        .order
-        .iter()
-        .filter_map(|id| state.sessions.get(id))
-        .map(|session| {
-            let mark = if !session.approvals.is_empty() {
-                "!"
-            } else if session.run.is_some() {
-                "*"
-            } else {
-                " "
-            };
-            let title = format!(
-                "{mark} {}{}",
-                session.title,
-                if session.archived { " [archived]" } else { "" }
-            );
-            let style = if Some(&session.id) == state.selected.as_ref() {
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            ListItem::new(title).style(style)
-        })
-        .collect();
-    let mut selection = ratatui::widgets::ListState::default();
-    selection.select(
-        state
-            .order
-            .iter()
-            .position(|id| Some(id) == state.selected.as_ref()),
-    );
-    frame.render_stateful_widget(
-        List::new(items).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Sessions [Alt+Up/Down] "),
-        ),
-        columns[0],
-        &mut selection,
-    );
+/// The end of the conversation, and how many of its rows do not fit above the last screen.
+fn conversation(state: &State, scroll: u16, width: u16, height: u16) -> (Paragraph<'static>, u16) {
+    let wanted = usize::from(height) + usize::from(scroll);
+    let text = Paragraph::new(last_lines(state, wanted)).wrap(Wrap { trim: false });
+    // Without its block: line_count adds the border, and the first two rows could never be reached.
+    let rows = text.line_count(width).saturating_sub(usize::from(height));
+    (text, u16::try_from(rows).unwrap_or(u16::MAX))
+}
 
-    let chat_width = columns[1].width.saturating_sub(2);
-    let chat_height = columns[1].height.saturating_sub(2);
-    state.set_viewport(chat_width, chat_height);
-    // Each logical line occupies at least one visual row. Walk backwards only
-    // far enough to fill the viewport plus its scroll offset before wrapping.
-    let budget = chat_height as usize + state.scroll as usize;
-    let lines = build_chat_lines(state, budget);
-    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(" Harness [F2 thinking | PgUp/PgDn] "),
-    );
-    // Ratatui's Unicode-aware wrapping computes visual rows (including CJK width and wrapped lines).
-    let visual_rows = paragraph.line_count(chat_width);
-    let max_scroll = visual_rows
-        .saturating_sub(chat_height as usize)
-        .min(u16::MAX as usize) as u16;
-    let effective_scroll = state.scroll.min(max_scroll);
-    frame.render_widget(
-        paragraph.scroll((max_scroll.saturating_sub(effective_scroll), 0)),
-        columns[1],
-    );
-
-    let input = safe(&state.input);
-    let prefix = safe(&state.input[..state.input_cursor]);
-    let row = prefix.bytes().filter(|&b| b == b'\n').count();
-    let col = Line::raw(prefix.rsplit('\n').next().unwrap_or("")).width();
-    let input_width = vertical[1].width.saturating_sub(2).max(1) as usize;
-    let horizontal = col
-        .saturating_sub(input_width.saturating_sub(1))
-        .min(u16::MAX as usize) as u16;
-    let height = vertical[1].height.saturating_sub(2).max(1) as usize;
-    let scroll_top = row.saturating_sub(height - 1);
-    frame.render_widget(
-        Paragraph::new(input)
-            .scroll((scroll_top.min(u16::MAX as usize) as u16, horizontal))
-            .block(Block::default().borders(Borders::ALL).title(
-                " Enter send | F1 help | F3/4/5 model/effort/tier | F6 settings | Ctrl+N new | Ctrl+C ",
-            )),
-        vertical[1],
-    );
-    if state.chooser.is_none()
-        && !state.help_open
-        && state.settings.is_none()
-        && !state.approval_focused()
-    {
-        frame.set_cursor_position((
-            vertical[1].x + 1 + (col - horizontal as usize).min(input_width - 1) as u16,
-            vertical[1].y + 1 + (row - scroll_top) as u16,
-        ));
-    }
-    let (session_model, thinking, tier) = state
-        .current()
-        .map(|s| (s.model.as_str(), s.thinking.as_str(), s.tier.as_str()))
-        .unwrap_or(("-", "-", "-"));
-    frame.render_widget(
-        Paragraph::new(format!(
-            "{} | model: {} | thinking: {} | tier: {}\n{}",
-            if state.connected {
-                "connected"
-            } else {
-                "DISCONNECTED"
-            },
-            session_model,
-            thinking,
-            tier,
-            safe(&state.notice)
-        ))
-        .style(Style::default().fg(Color::Cyan)),
-        vertical[2],
-    );
-    if let Some(choice) = &state.chooser {
-        let popup = popup(area, 70, 70);
-        frame.render_widget(Clear, popup);
-        let items = choice
-            .items
-            .iter()
-            .enumerate()
-            .map(|(i, (title, _))| {
-                ListItem::new(format!(
-                    "{} {title}",
-                    if i == choice.selected { ">" } else { " " }
-                ))
-            })
-            .collect::<Vec<_>>();
-        let mut selection = ratatui::widgets::ListState::default();
-        selection.select(Some(choice.selected));
-        frame.render_stateful_widget(
-            List::new(items).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(format!(" {} [Up/Down Enter Esc] ", choice.title)),
-            ),
-            popup,
-            &mut selection,
-        );
-    } else if let Some(approval) = state.current().and_then(|s| s.approvals.values().next()) {
-        let popup = popup(area, 80, 50);
-        frame.render_widget(Clear, popup);
-        frame.render_widget(
-            Paragraph::new(format!(
-                "{}\n{}\n\n1 Allow once   2 Always allow   3 Reject\n{}",
-                safe(approval["action"].as_str().unwrap_or("Permission")),
-                safe(&approval["resources"].to_string()),
-                if state.approval_focused() {
-                    "Answering: press 1, 2 or 3. Esc returns to the input."
-                } else {
-                    "Press Tab to answer. Typing still goes to the input."
-                }
-            ))
-            .wrap(Wrap { trim: false })
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" Permission approval "),
-            ),
-            popup,
-        );
-    } else if state.help_open {
-        // 默认控制台高度较小，帮助浮层占满高度避免截断 / Full height so the list fits short consoles.
-        let popup = popup(area, 76, 100);
-        frame.render_widget(Clear, popup);
-        let help_text = [
-            "Global:",
-            "  Ctrl+C        Stop active turn (press twice to exit)",
-            "  Ctrl+Q        Quit TUI",
-            "  F1            Toggle this help overlay",
-            "  F6            Toggle read-only settings overlay",
-            "Navigation & Chat:",
-            "  Alt+Up/Down   Switch session",
-            "  Ctrl+N        Create new session",
-            "  PageUp/Down   Scroll conversation",
-            "  Enter         Send / queue message",
-            "  Shift+Enter   Insert newline",
-            "  F2            Toggle thinking display",
-            "Model & Session:",
-            "  F3            Choose model",
-            "  F4            Choose thinking effort",
-            "  F5            Choose baseline tier",
-            "Overlays & Approvals:",
-            "  1 / 2 / 3     Approve once / always / reject (when prompted)",
-            "  Up/Down       Scroll or move selection",
-            "  Left/Right    Switch settings section (in Settings)",
-            "  Esc           Close active overlay",
-        ]
-        .join("\n");
-        frame.render_widget(
-            Paragraph::new(help_text)
-                .wrap(Wrap { trim: false })
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(" Keyboard Shortcuts [Esc / F1 close] "),
-                ),
-            popup,
-        );
-    } else if let Some(overlay) = &state.settings {
-        let popup = popup(area, 84, 82);
-        frame.render_widget(Clear, popup);
-        let tabs = super::model::SettingsOverlay::tabs();
-        let tab_line: Vec<Span> = tabs
-            .iter()
-            .enumerate()
-            .flat_map(|(i, sec)| {
-                let style = if i == overlay.section_idx {
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(Color::Gray)
-                };
-                vec![Span::styled(format!(" {} ", sec.key()), style), Span::raw(" ")]
-            })
-            .collect();
-        let current = overlay.current_section();
-        let body = safe(&overlay.snapshot.to_text(current));
-        let mut text_lines = vec![Line::from(tab_line), Line::raw("")];
-        for l in body.lines() {
-            text_lines.push(Line::raw(l.to_owned()));
+/// The messages at the end that have at least this many lines. Each line takes one row or more.
+fn last_lines(state: &State, wanted: usize) -> Vec<Line<'static>> {
+    let mut messages = Vec::new();
+    let mut count = 0;
+    for row in state.current().iter().flat_map(|session| session.rows.iter().rev()) {
+        if count >= wanted {
+            break;
         }
-        frame.render_widget(
-            Paragraph::new(text_lines)
-                .wrap(Wrap { trim: false })
-                .scroll((overlay.scroll, 0))
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(" Settings (Read-only) [Left/Right section | Up/Down scroll | Esc / F6 close] "),
-                ),
-            popup,
-        );
+        let lines = row_lines(row, state.show_thinking);
+        count += lines.len();
+        messages.push(lines);
+    }
+    messages.into_iter().rev().flatten().collect()
+}
+
+fn row_lines(row: &Row, show_thinking: bool) -> Vec<Line<'static>> {
+    let color = |color| Style::default().fg(color);
+    let (label, label_style, text_style) = match row.kind.as_str() {
+        "tool" => return vec![Line::styled(format!("  [tool] {}", clean(&row.text)), color(Color::Yellow))],
+        "user" => ("You", color(Color::Cyan), Style::default()),
+        "system_notification" => ("[System]", color(Color::Magenta).add_modifier(Modifier::BOLD), color(Color::Gray)),
+        _ => ("Assistant", color(Color::Green), Style::default()),
+    };
+    let mut lines = vec![Line::styled(label, label_style)];
+    if !row.reasoning.is_empty() {
+        let title = if show_thinking { "  [thinking]" } else { "  [thinking collapsed: F2]" };
+        lines.push(Line::styled(title, color(Color::DarkGray)));
+        if show_thinking {
+            let reasoning = clean(&row.reasoning);
+            lines.extend(reasoning.lines().map(|line| Line::styled(format!("  {line}"), color(Color::DarkGray))));
+        }
+    }
+    lines.extend(clean(&row.text).split('\n').map(|line| Line::styled(line.to_owned(), text_style)));
+    lines.push(Line::raw(""));
+    lines
+}
+
+fn draw_input(frame: &mut Frame, area: Rect, state: &State) {
+    let title = " Enter send | F1 help | F3/4/5 model/effort/tier | F6 settings | Ctrl+N new | Ctrl+C ";
+    let block = Block::bordered().title(title);
+    let inner = block.inner(area);
+    let (width, height) = (usize::from(inner.width.max(1)), usize::from(inner.height.max(1)));
+    let before_cursor = clean(&state.input[..state.input_cursor]);
+    let line = before_cursor.matches('\n').count();
+    let column = Line::raw(before_cursor.rsplit('\n').next().unwrap_or("")).width();
+    // The cursor stays in the box: on its last line and in its last column when the text is longer.
+    let above = line.saturating_sub(height - 1);
+    let left = column.saturating_sub(width - 1);
+    let scroll = (u16::try_from(above).unwrap_or(u16::MAX), u16::try_from(left).unwrap_or(u16::MAX));
+    frame.render_widget(Paragraph::new(clean(&state.input)).scroll(scroll).block(block), area);
+    if state.chooser.is_none() && !state.help_open && state.settings.is_none() && !state.approval_focused() {
+        frame.set_cursor_position((inner.x + (column - left) as u16, inner.y + (line - above) as u16));
     }
 }
 
-fn safe(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .collect()
-}
-
-fn popup(area: Rect, width: u16, height: u16) -> Rect {
-    let w = area.width.saturating_mul(width) / 100;
-    let h = area.height.saturating_mul(height) / 100;
-    Rect::new(
-        area.x + (area.width - w) / 2,
-        area.y + (area.height - h) / 2,
-        w,
-        h,
-    )
+fn draw_status(frame: &mut Frame, area: Rect, state: &State) {
+    let (model, thinking, tier) = state
+        .current()
+        .map_or(("-", "-", "-"), |session| (session.model.as_str(), session.thinking.as_str(), session.tier.as_str()));
+    let connection = if state.connected { "connected" } else { "DISCONNECTED" };
+    let notice = clean(&state.notice);
+    let text = format!("{connection} | model: {model} | thinking: {thinking} | tier: {tier}\n{notice}");
+    frame.render_widget(Paragraph::new(text).style(Style::default().fg(Color::Cyan)), area);
 }

@@ -1,0 +1,89 @@
+{
+  "capture_cache_baseline": false,
+  "channel": "sdk",
+  "last_assistant_uuid": "middle",
+  "last_safe_rewind_anchor": "middle",
+  "mcp_file": "mcp.json",
+  "model_id": "haiku",
+  "next_rpc": 4,
+  "parser": {
+    "active_usage_message": null,
+    "cache_request_ids": [],
+    "claude_session_id": "cs-regression",
+    "context_snapshot_ids": [],
+    "defer_finished_until_idle": true,
+    "emitted_anchors": [
+      "middle"
+    ],
+    "emitted_finished": false,
+    "emitted_text_any": true,
+    "emitted_usage_any": false,
+    "last_assistant_uuid": "middle",
+    "last_result_error_msg": null,
+    "last_result_is_error": false,
+    "observed_safe_anchors": [
+      "middle"
+    ],
+    "open_tool_ids": [],
+    "pending_finished": null,
+    "prior_window_is_partial": false,
+    "prior_window_usage": null,
+    "quota_bucket_id": "claude:weekly",
+    "safe_rewind_anchor": "middle",
+    "saw_system_thinking_tokens": false,
+    "snapshot_text": {
+      "middle": {
+        "0": "middle"
+      }
+    },
+    "snapshot_thinking": {},
+    "stream_message_id": "",
+    "streamed_text": {},
+    "streamed_thinking": {},
+    "tail_strip_degrade_reason": null,
+    "tail_strip_guard": null,
+    "thinking_tokens_estimated": 0,
+    "usage_by_message_id": {}
+  },
+  "run_id": "first",
+  "safe_rewind_anchors": [
+    "middle"
+  ],
+  "selfcheck": {
+    "available": true,
+    "can_tail_strip_thinking": true,
+    "capabilities": {
+      "cache_ttl_secs": 3600,
+      "can_strip_thinking_in_window": false,
+      "can_strip_thinking_mid_tool_loop": false,
+      "can_tail_strip_thinking": true,
+      "lossless_thinking_switch": false,
+      "min_cacheable_prefix_tokens": null,
+      "reports_cache_write": true,
+      "rewind_available": true,
+      "squash_strategy": "resume_session_at",
+      "supports_explicit_cache_breakpoints": false,
+      "supports_vision": true,
+      "thinking_counts_in_later_input": false,
+      "thinking_text_available": "best_effort"
+    },
+    "cli_available": false,
+    "cli_rewind_supported": false,
+    "cli_version": null,
+    "error": null,
+    "preferred_transport": "sdk",
+    "rewind_available": true,
+    "sdk_available": true,
+    "sdk_rewind_supported": true,
+    "warnings": []
+  },
+  "session_id": "hot",
+  "strip_for_turn": true,
+  "system_layers": [],
+  "tail_guard": {
+    "cooldown_turns_remaining": 0,
+    "strikes": 0
+  },
+  "thinking": "low",
+  "workspace_root": "."
+}

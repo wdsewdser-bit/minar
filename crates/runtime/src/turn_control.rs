@@ -9,6 +9,10 @@ pub struct TurnInputState {
     #[serde(default)]
     pub user_waiting: bool,
     pub steer: bool,
+    /// The next step of this turn takes the input, but the command line client of the model reads one only when it
+    /// starts. So its running step has to end, between two tool calls.
+    #[serde(default)]
+    pub step_ends: bool,
     pub hard_stopped: bool,
 }
 
@@ -22,7 +26,13 @@ pub struct TurnInputControl {
 }
 
 impl Default for TurnInputControl {
-    fn default() -> Self { Self { fence: Mutex::new(0), sent_team_note: Mutex::default(), state: watch::channel(TurnInputState::default()).0 } }
+    fn default() -> Self {
+        Self {
+            fence: Mutex::new(0),
+            sent_team_note: Mutex::default(),
+            state: watch::channel(TurnInputState::default()).0,
+        }
+    }
 }
 
 /// One tool call of a native run, from its arrival at the host until its result is returned.
@@ -32,7 +42,9 @@ pub struct OpenToolCall(Option<Arc<TurnInputControl>>);
 impl OpenToolCall {
     /// Releases this tool call and returns true when no open calls remain and the run was steered.
     pub fn finish_and_check_steered(mut self) -> bool {
-        let Some(control) = self.0.take() else { return false; };
+        let Some(control) = self.0.take() else {
+            return false;
+        };
         let mut open = control.fence.lock().expect("run admission fence");
         *open = open.saturating_sub(1);
         let state = control.state();
@@ -63,32 +75,56 @@ impl TurnInputControl {
     pub(crate) fn from_fence(state: TurnInputState) -> Self {
         Self { state: watch::channel(state).0, ..Self::default() }
     }
-    pub fn state(&self) -> TurnInputState { *self.state.borrow() }
-    pub fn subscribe(&self) -> watch::Receiver<TurnInputState> { self.state.subscribe() }
+    pub fn state(&self) -> TurnInputState {
+        *self.state.borrow()
+    }
+    pub fn subscribe(&self) -> watch::Receiver<TurnInputState> {
+        self.state.subscribe()
+    }
     /// Marks an input as waiting and returns how many tool calls are open at that instant.
     /// After a steer no further call is admitted, so the count can only fall.
     pub fn enqueue(&self, steer: bool) -> usize {
         let open = self.fence.lock().expect("run admission fence");
-        self.state.send_modify(|s| { if !s.hard_stopped { s.waiting = true; s.steer |= steer; } });
+        self.state.send_modify(|s| {
+            if !s.hard_stopped {
+                s.waiting = true;
+                s.steer |= steer;
+            }
+        });
         *open
     }
     /// Marks that the user sent one of the waiting inputs, so a call that only waits ends early.
     pub fn mark_user_waiting(&self) {
         let _fence = self.fence.lock().expect("run admission fence");
-        self.state.send_modify(|s| { if !s.hard_stopped { s.user_waiting = true; } });
+        self.state.send_modify(|s| {
+            if !s.hard_stopped {
+                s.user_waiting = true;
+            }
+        });
+    }
+    pub(crate) fn end_step(&self, ends: bool) {
+        self.state.send_if_modified(|state| std::mem::replace(&mut state.step_ends, ends) != ends);
     }
     /// Resolves once a message from the user, queued or steering, is waiting for this turn.
     pub async fn user_input_arrived(&self) {
-        let mut events = self.subscribe();
+        self.reaches(|state| state.steer || state.user_waiting).await;
+    }
+    /// Resolves once the step of a command line client has to end, see `TurnInputState::step_ends`.
+    pub async fn step_has_to_end(&self) {
+        self.reaches(|state| state.step_ends).await;
+    }
+    async fn reaches(&self, goal: impl Fn(&TurnInputState) -> bool) {
         // The sender lives in `self`, so the wait cannot fail while this future is borrowed from it.
-        if events.wait_for(|state| state.steer || state.user_waiting).await.is_err() {
+        if self.subscribe().wait_for(goal).await.is_err() {
             std::future::pending::<()>().await;
         }
     }
     pub(crate) fn clear_queue_waiting(&self) {
         let _fence = self.fence.lock().expect("run admission fence");
         self.state.send_if_modified(|state| {
-            if state.steer || !state.waiting { return false; }
+            if state.steer || !state.waiting {
+                return false;
+            }
             state.waiting = false;
             state.user_waiting = false;
             true
@@ -107,7 +143,9 @@ impl TurnInputControl {
     pub fn open_tool_call(self: &Arc<Self>) -> Option<OpenToolCall> {
         let mut open = self.fence.lock().expect("run admission fence");
         let state = self.state();
-        if state.steer || state.hard_stopped { return None; }
+        if state.steer || state.hard_stopped {
+            return None;
+        }
         *open += 1;
         Some(OpenToolCall(Some(Arc::clone(self))))
     }

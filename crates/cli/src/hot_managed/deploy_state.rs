@@ -2,8 +2,7 @@
 use super::ReleaseIdentity;
 use serde_json::{json, Value};
 use std::{
-    fs,
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -23,16 +22,12 @@ impl DeployState {
         }
         // All script launch descriptors carry a quoted --web-dist. The rest
         // of the command line, including data/auth/LAN flags, stays byte-identical.
-        let (before, after) = record["current"]["arguments"].as_str()
+        let (before, after) = record["current"]["arguments"]
+            .as_str()
             .and_then(|args| args.split_once("--web-dist \""))
             .and_then(|(before, value)| value.split_once('"').map(|(_, after)| (before, after)))
             .ok_or_else(|| io::Error::other("deploy state has no quoted --web-dist"))?;
-        Ok(Self {
-            path: path.to_owned(),
-            args_before_web: before.to_owned(),
-            args_after_web: after.to_owned(),
-            record,
-        })
+        Ok(Self { path: path.to_owned(), args_before_web: before.to_owned(), args_after_web: after.to_owned(), record })
     }
 
     fn descriptor(&self, release: &ReleaseIdentity) -> Value {
@@ -52,11 +47,6 @@ impl DeployState {
         self.record["previous"] = self.descriptor(previous);
         self.record["process_id"] = json!(pid);
         self.record["changed_at"] = json!(chrono::Utc::now().to_rfc3339());
-        let parent = self.path.parent().expect("absolute deploy state path");
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer_pretty(&mut temp, &self.record)?;
-        temp.flush()?;
-        temp.persist(self.path)?;
-        Ok(())
+        crate::files::write_atomic(&self.path, &serde_json::to_vec_pretty(&self.record)?)
     }
 }

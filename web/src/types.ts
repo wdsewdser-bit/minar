@@ -1,11 +1,17 @@
 export type DeviceScope = "read" | "send" | "approve" | "manage" | "exec";
 
 export type Tier = "low" | "med" | "high" | "xhigh";
+
 export type ThinkingLevel = "off" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
+
 export type ToolSurfaceMode = "compact_2" | "classic_tools";
+
 export type AntiSlumpMode = "subagent" | "borrow";
+
 export type FeaturePreset = "ultra_saver" | "balanced" | "vanilla_classic";
+
 export type RevertMode = "context_only" | "files_only" | "both";
+
 export type PermissionDecision = "once" | "always" | "reject";
 
 export interface HarnessFeatures {
@@ -21,7 +27,7 @@ export interface HarnessFeatures {
   enable_silent_preflight: boolean;
   enable_tier2_preflight: boolean;
   enable_skeletal_handoff: boolean;
-  enable_claude_in_turn_handoff: boolean;
+  enable_in_turn_handoff: boolean;
   enable_inline_notes: boolean;
   enable_anti_slump: boolean;
   anti_slump_mode: AntiSlumpMode;
@@ -44,18 +50,78 @@ export interface HarnessFeatures {
 }
 
 export type SelectionStatus = "valid" | "provider_deleted";
+
 export type ThinkingStatus = "returned" | "not_thought" | "text_unavailable" | "unknown";
+
 export type ProviderClass = "claude-bridge" | "gpt" | "agy" | "custom_api";
+
 export type ContextWindowSource = "model" | "provider" | "global";
-export interface ContextUsage {context_tokens:number|null;context_window:number|null;context_window_source?:ContextWindowSource;physical_window?:number|null;clamped?:boolean;used_percent:number|null;source:"reported_canonical"|"local_estimated"|"none";provider_id:string;model_id:string;observed_at_ms:number;settled?:boolean}
+
+export interface ContextUsage {
+  context_tokens: number | null;
+  context_window: number | null;
+  context_window_source?: ContextWindowSource;
+  physical_window?: number | null;
+  clamped?: boolean;
+  used_percent: number | null;
+  source: "reported_canonical" | "local_estimated" | "none";
+  provider_id: string;
+  model_id: string;
+  observed_at_ms: number;
+  settled?: boolean;
+}
+
 export type TurnQuotaReadings = Record<string, Record<string, unknown>>;
-export interface TurnQuotaUpdate { session_id: string; pending: boolean; readings: TurnQuotaReadings }
-export interface TurnUsageSummary {input_tokens:number;uncached_input_tokens:number;output_tokens:number;cache_read_tokens:number;cache_write_tokens?:number|null;cache_hit_rate:number}
-export interface MessagePart {message_id:string;step_id:string;seq:string;kind:"text"|"reasoning";text?:string}
-export interface CurrentProvider {provider_id:string;provider_class:ProviderClass;quota_bucket_ids:string[];cache_only:boolean;selection_status:SelectionStatus}
-export interface ProviderDeleteResult {deleted:boolean;confirmation_required:boolean;references:Array<{kind:"tier"|"session";scope?:string;owner_id?:string;tier?:Tier;primary?:boolean;fallback?:boolean;session_id?:string;title?:string}>;selection_status?:SelectionStatus}
+
+export interface TurnQuotaUpdate {
+  session_id: string;
+  pending: boolean;
+  readings: TurnQuotaReadings;
+}
+
+export interface TurnUsageSummary {
+  input_tokens: number;
+  uncached_input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens?: number | null;
+  cache_hit_rate: number;
+}
+
+export interface MessagePart {
+  message_id: string;
+  step_id: string;
+  seq: string;
+  kind: "text" | "reasoning";
+  text?: string;
+}
+
+export interface CurrentProvider {
+  provider_id: string;
+  provider_class: ProviderClass;
+  quota_bucket_ids: string[];
+  cache_only: boolean;
+  selection_status: SelectionStatus;
+}
+
+export interface ProviderDeleteResult {
+  deleted: boolean;
+  confirmation_required: boolean;
+  references: Array<{
+    kind: "tier" | "session";
+    scope?: string;
+    owner_id?: string;
+    tier?: Tier;
+    primary?: boolean;
+    fallback?: boolean;
+    session_id?: string;
+    title?: string;
+  }>;
+  selection_status?: SelectionStatus;
+}
+
 export interface UsageResult {
-  cache_keepalive?: import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus | null;
+  cache_keepalive?: CacheKeepaliveStatus | null;
   turn_quota?: TurnQuotaUpdate;
   quota_buckets: QuotaBucketStatus[];
   current_provider?: CurrentProvider;
@@ -64,30 +130,17 @@ export interface UsageResult {
   cache_ttl_remaining_ms: number | null;
   cache_backend?: string;
   /** Wave-2 server-side live cache status & activity telemetry. */
-  cache_status?: import("./cacheKeepaliveCore.ts").CacheHealthStatus | string;
+  cache_status?: CacheHealthStatus | string;
   cache_last_activity_ms?: number | null;
   cache_ttl_ms?: number | null;
-  cache_remaining_ms?: number | null;
   cache_expires_at_ms?: number | null;
-  last_activity_ms?: number | null;
-  remaining_ms?: number | null;
-  ttl_ms?: number | null;
-  cache_ttl_secs?: number | null;
   turn_running?: boolean;
   active_turn_usage?: TurnUsageSummary | null;
+  /** Main requests of every turn in this session, including the running one. */
+  session_usage?: TurnUsageSummary | null;
 }
+
 export type UltraRole = "main" | "lead" | "one_shot" | "resident" | "review";
-export interface AutoMakefunSettings {
-  enabled: boolean;
-  limit: number;
-  root?: string | null;
-  main_model?: string | null;
-  main_effort?: ThinkingLevel | null;
-  subagent_model?: string | null;
-  subagent_effort?: ThinkingLevel | null;
-  readonly last_skip?: string;
-  readonly effective_root?: string;
-}
 
 export type UltraDefaultTiers = Record<UltraRole, Tier>;
 
@@ -127,15 +180,29 @@ export interface ModelPoolItem {
   clamped?: boolean;
   context_window_override?: number | null;
   max_output_tokens: number;
-  /** 优先级：override（按模型设置） > known（目录/动态已知） > default（全局默认输出上限） */
+  /**
+   * Where the value comes from, strongest first: override (set per model), known (catalog or discovered),
+   * default (global output limit).
+   */
   max_output_source?: "override" | "known" | "default";
   max_output_override?: number | null;
   default_cache_ttl_secs?: number;
   prices?: ModelPrices;
   source?: "builtin" | "dynamic" | "override";
 }
-export interface ProviderWindowInfo { context_window: number | null; effective_window: number; source: "provider" | "global"; }
-export interface ModelListResponse { items: ModelPoolItem[]; global_context_window?: number; global_max_output_tokens?: number; provider_windows?: Record<string, ProviderWindowInfo>; }
+
+export interface ProviderWindowInfo {
+  context_window: number | null;
+  effective_window: number;
+  source: "provider" | "global";
+}
+
+export interface ModelListResponse {
+  items: ModelPoolItem[];
+  global_context_window?: number;
+  global_max_output_tokens?: number;
+  provider_windows?: Record<string, ProviderWindowInfo>;
+}
 
 export interface Cursor {
   subscription_key: string;
@@ -195,18 +262,6 @@ export interface LiveBlockDelta {
   updated_at_ms?: number;
 }
 
-export interface StreamDelta {
-  reasoning?: string;
-  session_id: string;
-  message_id: string;
-  rev: string;
-  delta?: string;
-  text?: string;
-  role?: string;
-  thinking_tokens?: number;
-  updated_at_ms?: number;
-}
-
 export interface DurableEvent {
   event_id: string;
   stream_id: string;
@@ -240,6 +295,10 @@ export interface JobNotification {
   status: string;
   created_at: number;
   exit_code?: number;
+  /** The start of what the job ran. */
+  command?: string;
+  /** The notices of several jobs come in one message; these are their texts. */
+  jobs?: { summary?: string }[];
 }
 
 export interface TimelineMessage {
@@ -247,7 +306,7 @@ export interface TimelineMessage {
   thinkingStatus?: ThinkingStatus;
   parts?: MessagePart[];
   orderSource?: "durable_parts" | "legacy_aggregated";
-  attachments?: import("./attachmentsCore.ts").UploadedAttachment[];
+  attachments?: UploadedAttachment[];
   attachmentDelivery?: string;
   rawThinkingTokens?: number;
   backend?: string;
@@ -257,9 +316,9 @@ export interface TimelineMessage {
   run_id?: string;
   status?: string;
   failureReason?: string;
-  /** 正文可通过有界 RPC 加载 / Full text can be loaded with bounded RPC chunks. */
+  /** Full text can be loaded with bounded RPC chunks. */
   contentDeferred?: boolean;
-  /** 思考内容被截断，展开时按需分页拉取 / Reasoning was truncated and can be loaded via RPC. */
+  /** Reasoning was truncated and can be loaded via RPC. */
   reasoningDeferred?: boolean;
   message_id: string;
   session_id: string;
@@ -273,8 +332,11 @@ export interface TimelineMessage {
   extracted_notes?: string[];
 }
 
-/** 比“这类操作总是允许”更窄的长期规则：一种命令，或一个文件夹 / A lasting rule narrower than the whole kind of operation: one command or one folder. */
-export interface PermissionRule { directory?: string; command_prefix?: string }
+/** A lasting rule narrower than the whole kind of operation: one command or one folder. */
+export interface PermissionRule {
+  directory?: string;
+  command_prefix?: string;
+}
 
 export interface PendingPermission {
   permission_id: string;
@@ -319,8 +381,8 @@ export interface QuotaBucketStatus {
   provider_class?: ProviderClass;
   stale?: boolean;
   observed_at_ms?: number | null;
-  five_hour?: {used_percent:number|null;reset_at_ms:number|null;observed_at_ms:number|null};
-  weekly?: {used_percent:number|null;reset_at_ms:number|null;observed_at_ms:number|null};
+  five_hour?: { used_percent: number | null; reset_at_ms: number | null; observed_at_ms: number | null };
+  weekly?: { used_percent: number | null; reset_at_ms: number | null; observed_at_ms: number | null };
   unavailable_reason?: string;
   quota_bucket_id: string;
   provider_id: string;
@@ -335,7 +397,7 @@ export interface WorkspaceInfo {
   created_at_ms?: number;
   last_active_at_ms?: number;
   session_count?: number;
-  /** 目录当前是否仍然存在 / Whether the directory still exists on disk. */
+  /** Whether the directory still exists on disk. */
   exists?: boolean;
 }
 
@@ -354,13 +416,19 @@ export interface SessionDirectoryItem {
   created_at_ms?: number;
   updated_at_ms?: number;
   last_active_at_ms?: number;
-  /** 用户最后一次发消息的时间 / When the user last sent a message. */
+  /** When the user last sent a message. */
   last_user_at_ms?: number | null;
   last_event_gseq?: string;
   active_run_id?: string | null;
 }
 
-export interface AutoTierSelection {tier_auto:boolean;effort_auto:boolean;baseline_tier:Tier;baseline_effort:ThinkingLevel}
+export interface AutoTierSelection {
+  tier_auto: boolean;
+  effort_auto: boolean;
+  baseline_tier: Tier;
+  baseline_effort: ThinkingLevel;
+}
+
 export interface SubagentItem {
   child_id: string;
   name?: string;
@@ -385,13 +453,13 @@ export interface SubagentItem {
   timed_out?: boolean;
   partial?: boolean;
   error?: string;
-  /** 服务端整理好的可读失败原因（failed / interrupted / paused 才有）/ Readable failure reason from session.subagents. */
+  /** Readable failure reason from session.subagents. */
   failure_reason?: string | null;
-  /** 已完成、结果还没送进主会话（主会话回合结束后才送达）/ Finished but the result has not been delivered to the parent yet. */
+  /** Finished but the result has not been delivered to the parent yet. */
   result_pending?: boolean;
-  /** 能否续跑（服务端判断；网页暂无续跑接口）/ Whether the child could be resumed (no web RPC yet). */
+  /** Whether the child could be resumed (no web RPC yet). */
   resumable?: boolean;
-  /** 子代理最近一条汇报（服务端从子会话取）/ Latest report of the child, computed by the server. */
+  /** Latest report of the child, computed by the server. */
   latest_report?: LatestReport | null;
 }
 
@@ -424,7 +492,7 @@ export interface TeamBoard {
     task: string;
     job_state: string;
     resident_phase?: "running" | "standby" | "quota_paused" | "released";
-    card_state: "running" | "ready_to_verify" | "needs_work" | "accepted";
+    card_state: "running" | "ready_to_verify" | "needs_work" | "waiting" | "accepted";
     acceptance: { kind: "named_test"; command: string; cwd: string } | { kind: "judgment"; criterion: string };
     artifacts: string[];
     open_questions: { id: number; asker: string; owner: string; text: string }[];
@@ -447,29 +515,29 @@ export interface SessionView {
   contextUsageSeq?: string;
   selectionStatus?: SelectionStatus;
   providerClass?: ProviderClass;
-  auto_tier_selection?:AutoTierSelection;
+  autoTierSelection?: AutoTierSelection;
   policyId?: string;
   workspaceId?: string;
   workspacePath?: string;
   archived?: boolean;
   lastActivityAtMs?: number;
-  /** 用户最后一次发消息的时间，侧栏按它排序 / Last user message time; drives sidebar order. */
+  /** Last user message time; drives sidebar order. */
   lastUserAtMs?: number;
   lastEventGseq?: string;
   session_id: string;
   title: string;
-  baseline_tier: Tier;
-  active_tier: Tier;
+  baselineTier: Tier;
+  activeTier: Tier;
   model?: string;
   thinking?: ThinkingLevel;
-  explicit_model?: string | null;
-  /** 本会话每个模型最后一次使用的思考档位 / Last thinking level used per provider/model in this session. */
+  explicitModel?: string | null;
+  /** Last thinking level used per provider/model in this session. */
   thinkingByModel?: Record<string, string>;
   events: DurableEvent[];
   historyBeforeSeq?: string;
   seenGseqs: Record<string, true>;
   seenEventIds: Record<string, true>;
-  /** 换窗后移出模型上下文、但界面仍显示的消息 / Messages folded out of model context yet still shown. */
+  /** Messages folded out of model context yet still shown. */
   foldedMessageIds?: string[];
   liveBlocks: Record<string, SessionLiveBlock>;
   messages: TimelineMessage[];
@@ -505,4 +573,51 @@ export interface AppState {
   features: HarnessFeatures;
   activePreset: FeaturePreset | null;
   notices: string[];
+}
+
+export type ClaudeChannel = "sdk" | "sdk_harness" | "interactive_cli";
+
+export interface QuotaAutomationConfig {
+  enabled: boolean;
+  threshold_percent: number;
+  credits_fallback: boolean;
+}
+
+export interface ChildNote {
+  seq: string;
+  content: string;
+  taskKey?: string;
+  status?: string;
+  kind?: string;
+}
+
+export type CacheHealthStatus = "active_turn" | "warm" | "expired" | "unknown";
+
+export interface CacheKeepaliveStatus {
+  cache_metrics_note?: string;
+  state?: string;
+  reason?: string | null;
+  ttl_secs?: number;
+  ttl_source?: string;
+  interval_secs?: number;
+  interval_source?: string;
+  count?: number;
+  max_idle_keepalives?: number;
+  next_at_ms?: number | null;
+  background_active?: boolean;
+  /** Wave-2 live cache telemetry fields from server / runtime. */
+  last_activity_ms?: number | null;
+  ttl_ms?: number | null;
+  expires_at_ms?: number | null;
+  remaining_ms?: number | null;
+  turn_running?: boolean;
+  cache_status?: CacheHealthStatus | string;
+}
+
+export interface UploadedAttachment {
+  id: string;
+  session_id: string;
+  name: string;
+  blob: { blake3: string; bytes: number; media_type: string };
+  url?: string;
 }

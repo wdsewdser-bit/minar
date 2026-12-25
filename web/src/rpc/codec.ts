@@ -1,3 +1,5 @@
+import { errorText } from "../lib/errors.ts";
+
 export const RPC_SUBPROTOCOL = "harness.rpc.v1";
 
 export class RpcError extends Error {
@@ -13,7 +15,7 @@ export class RpcError extends Error {
     this.method = method;
   }
 
-  /** 服务端没有这个方法。其他 -32007 是普通业务错误，不能据此禁用功能 / The method is missing. Any other -32007 is a business error and must not disable it. */
+  /** The method is missing. Any other -32007 is a business error and must not disable it. */
   get isCapabilityUnsupported(): boolean {
     return this.code === -32601 || (this.code === -32007 && this.message === "CAPABILITY_UNSUPPORTED");
   }
@@ -29,6 +31,10 @@ export class RpcUnconfirmedError extends Error {
     this.method = method;
   }
 }
+
+/** The text of a failed call with the method in front, for messages that do not say otherwise what failed. */
+export const rpcErrorText = (err: unknown): string =>
+  err instanceof RpcError ? `${err.method}: ${errorText(err)}` : errorText(err);
 
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") {

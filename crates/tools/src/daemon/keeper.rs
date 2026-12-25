@@ -1,7 +1,13 @@
 //! Daemon semantics stay in the brain. Only the shell process and raw byte tails live in the keeper.
 use super::*;
+use crate::exec::keeper::unanswered;
 use harness_process::keeper::{KeeperProcesses, OutputStream, ProcessOutput};
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DaemonHandoff(Vec<EntrySnapshot>);
@@ -13,9 +19,7 @@ impl DaemonHandoff {
         for e in &self.0 {
             if let Some(capture) = &e.capture {
                 if Some(host.status(&capture.id)?.pid) != e.status.pid {
-                    return Err(std::io::Error::other(
-                        "keeper daemon PID differs from handoff",
-                    ));
+                    return Err(std::io::Error::other("keeper daemon PID differs from handoff"));
                 }
             }
         }
@@ -58,6 +62,31 @@ struct Entry {
     changed: tokio::sync::watch::Sender<DaemonStatus>,
     ring: LogRingBuffer,
     capture: Option<Capture>,
+    ending: Option<Ending>,
+}
+
+/// A daemon whose root has exited. The rest of its tree and of its output gets a little time.
+struct Ending {
+    code: i32,
+    since: Instant,
+    heard: Instant,
+}
+
+impl Ending {
+    /// Output that still comes prolongs the end only so far: a process that left the tree may write for ever.
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    fn new(code: i32) -> Self {
+        let now = Instant::now();
+        Self { code, since: now, heard: now }
+    }
+
+    fn overdue(&mut self, progress: bool) -> bool {
+        if progress {
+            self.heard = Instant::now();
+        }
+        self.heard.elapsed() >= DEFAULT_CLEANUP_TIMEOUT || self.since.elapsed() >= Self::LIMIT
+    }
 }
 
 type Slot = Arc<Mutex<Option<Entry>>>;
@@ -88,25 +117,63 @@ impl Remote {
     }
 
     fn get(&self, id: &str) -> Result<Slot, ToolsError> {
-        self.slots
-            .lock()
-            .unwrap()
-            .get(id)
-            .cloned()
-            .ok_or_else(|| ToolsError::DaemonNotFound { id: id.to_string() })
+        self.slots.lock().unwrap().get(id).cloned().ok_or_else(|| ToolsError::DaemonNotFound { id: id.to_string() })
     }
 
-    // At most one chunk from each pipe, so stderr cannot starve behind continuous stdout.
-    fn update(&self, entry: &mut Entry) -> Result<bool, ToolsError> {
+    /// Moves a daemon forward and tells whether there may be more to read at once.
+    fn update(&self, entry: &mut Entry) -> bool {
+        let progress = match self.poll(entry) {
+            Ok(progress) => progress,
+            // Nothing is known about the process, and the keeper goes on buffering its output: ask again.
+            Err(error) if unanswered(&error) => false,
+            Err(error) => {
+                entry.status.warnings.push(format!("the daemon is lost, its keeper says: {error}"));
+                self.finish(entry, DaemonState::Failed, None);
+                return false;
+            }
+        };
+        let (Some(capture), Some(ending)) = (&entry.capture, &mut entry.ending) else {
+            return progress;
+        };
+        if capture.exit.is_none() || !capture.stdout.eof || !capture.stderr.eof {
+            if !ending.overdue(progress) {
+                return progress;
+            }
+            entry.status.cleanup_incomplete = true;
+            entry.status.warnings.push(
+                "the daemon has ended, but something it started still holds its output; the last log lines may be missing"
+                    .to_owned(),
+            );
+        }
+        let code = ending.code;
+        // Whatever the answer is, the daemon is over and its output is here.
+        let _ = self.host.forget(&capture.id);
+        if capture.explicit_stop {
+            self.finish(entry, DaemonState::Stopped, None);
+        } else {
+            self.finish(entry, if code == 0 { DaemonState::Stopped } else { DaemonState::Failed }, Some(code));
+        }
+        false
+    }
+
+    /// Reads at most one chunk from each pipe, so stderr cannot starve behind continuous stdout.
+    fn poll(&self, entry: &mut Entry) -> std::io::Result<bool> {
         let Some(capture) = &mut entry.capture else {
             return Ok(false);
         };
         if capture.exit.is_none() {
             let process = self.host.status(&capture.id)?;
             if !process.running {
-                let _ = self.host.stop(&capture.id)?; // the root may leave children holding a pipe
-                capture.exit = Some(process.exit_code.unwrap_or(-1));
+                let code = process.exit_code.unwrap_or(-1);
+                entry.ending.get_or_insert_with(|| Ending::new(code));
+                // The root may leave children that hold a pipe. A tree that resists is stopped again at the next poll.
+                if self.host.stop(&capture.id).is_ok() {
+                    capture.exit = Some(code);
+                }
             }
+        }
+        if let Some(code) = capture.exit {
+            entry.ending.get_or_insert_with(|| Ending::new(code));
         }
         let mut progress = false;
         for (stream, origin, cursor) in [
@@ -120,58 +187,41 @@ impl Remote {
             if chunk.start > cursor.next {
                 // The byte ring is allowed to evict, never splice two partial lines across a gap.
                 cursor.pending.clear();
-                let warning =
-                    format!("{origin:?} exceeded keeper log retention; some bytes were omitted");
+                let warning = format!("{origin:?} exceeded keeper log retention; some bytes were omitted");
                 if !entry.status.warnings.contains(&warning) {
                     entry.status.warnings.push(warning);
                 }
             }
             for bytes in chunk.data.chunks(4096) {
-                feed_log_bytes(
-                    &mut cursor.pending,
-                    bytes,
-                    origin,
-                    &entry.ring,
-                    capture.max_line_bytes,
-                );
+                feed_log_bytes(&mut cursor.pending, bytes, origin, &entry.ring, capture.max_line_bytes);
             }
             cursor.next = chunk.end;
             progress |= !chunk.data.is_empty();
             if chunk.eof {
-                finish_log_bytes(
-                    &mut cursor.pending,
-                    origin,
-                    &entry.ring,
-                    capture.max_line_bytes,
-                );
+                finish_log_bytes(&mut cursor.pending, origin, &entry.ring, capture.max_line_bytes);
                 cursor.eof = true;
             }
         }
-        if let Some(code) = capture
-            .exit
-            .filter(|_| capture.stdout.eof && capture.stderr.eof)
-        {
-            self.host.forget(&capture.id)?;
-            let capture = entry.capture.take().unwrap();
-            entry.status.pid = None;
-            entry.status.stopped_at_ms = Some(now_unix_ms());
-            if capture.explicit_stop {
-                entry.status.state = DaemonState::Stopped;
-                self.local.emit_daemon_changed(&entry.status);
-            } else {
-                entry.status.state = if code == 0 {
-                    DaemonState::Stopped
-                } else {
-                    DaemonState::Failed
-                };
-                entry.status.exit_code = Some(code);
-                // The same identity crosses detach. The existing notification store is idempotent.
-                self.local.complete_daemon(&entry.status, &capture.id);
-            }
-            entry.changed.send_replace(entry.status.clone());
-            return Ok(false);
-        }
         Ok(progress)
+    }
+
+    /// Ends a daemon in the brain: its name is free again, and whoever waits for it is told.
+    fn finish(&self, entry: &mut Entry, state: DaemonState, exit_code: Option<i32>) {
+        let Some(mut capture) = entry.capture.take() else { return };
+        for (origin, cursor) in [(LogStream::Stdout, &mut capture.stdout), (LogStream::Stderr, &mut capture.stderr)] {
+            finish_log_bytes(&mut cursor.pending, origin, &entry.ring, capture.max_line_bytes);
+        }
+        entry.status.state = state;
+        entry.status.exit_code = exit_code;
+        entry.status.pid = None;
+        entry.status.stopped_at_ms = Some(now_ms());
+        if capture.explicit_stop {
+            self.local.emit_daemon_changed(&entry.status);
+        } else {
+            // The same identity crosses detach. The existing notification store is idempotent.
+            self.local.complete_daemon(&entry.status, &capture.id);
+        }
+        entry.changed.send_replace(entry.status.clone());
     }
 }
 
@@ -184,11 +234,7 @@ pub(super) struct KeeperDaemons {
 impl KeeperDaemons {
     pub(super) fn new(host: Arc<dyn KeeperProcesses>, local: Arc<DaemonManagerShared>) -> Self {
         Self {
-            remote: Arc::new(Remote {
-                host,
-                local,
-                slots: Mutex::new(HashMap::new()),
-            }),
+            remote: Arc::new(Remote { host, local, slots: Mutex::new(HashMap::new()) }),
             monitor: Mutex::new(None),
             detached: AtomicBool::new(false),
         }
@@ -209,14 +255,10 @@ impl KeeperDaemons {
             let mut progress = false;
             for slot in remote.slots() {
                 if let Some(entry) = slot.lock().unwrap().as_mut() {
-                    progress |= remote.update(entry).unwrap_or(false);
+                    progress |= remote.update(entry);
                 }
             }
-            let wait = if progress {
-                Duration::ZERO
-            } else {
-                Duration::from_millis(200)
-            };
+            let wait = if progress { Duration::ZERO } else { Duration::from_millis(200) };
             match stopped.recv_timeout(wait) {
                 Err(mpsc::RecvTimeoutError::Timeout) => (),
                 _ => return,
@@ -246,24 +288,21 @@ impl KeeperDaemons {
     ) -> Result<DaemonStatus, ToolsError> {
         let cwd = resolve_workspace_cwd(&self.remote.local.workspace_root, opts.cwd.as_deref())?;
         let command = build_shell_command(cmd, &cwd, opts.shell)?;
-        let slot = self
-            .remote
-            .slots
-            .lock()
-            .unwrap()
-            .entry(id.to_owned())
-            .or_default()
-            .clone();
+        let slot = self.remote.slots.lock().unwrap().entry(id.to_owned()).or_default().clone();
         let mut slot = slot.lock().unwrap();
         if let Some(entry) = slot.as_mut() {
-            self.remote.update(entry)?;
+            self.remote.update(entry);
             if entry.capture.is_some() {
                 return Err(ToolsError::DaemonAlreadyRunning { id: id.to_string() });
             }
         }
-        let key = crate::journal::persistent_id("notif-daemon", 0);
+        let key = crate::journal::persistent_id("notif-daemon");
         let process = self.remote.host.spawn(crate::exec::keeper::shell_process_spec(
-            command, cmd, opts.shell, key.clone(), ProcessOutput::Capture,
+            command,
+            cmd,
+            opts.shell,
+            key.clone(),
+            ProcessOutput::Capture,
         ))?;
         let status = DaemonStatus {
             job_id: Some(key.clone()),
@@ -275,7 +314,7 @@ impl KeeperDaemons {
             exit_code: None,
             cleanup_incomplete: false,
             warnings: vec![],
-            started_at_ms: now_unix_ms(),
+            started_at_ms: now_ms(),
             stopped_at_ms: None,
         };
         *slot = Some(Entry {
@@ -284,15 +323,13 @@ impl KeeperDaemons {
             ring,
             capture: Some(Capture {
                 id: key,
-                max_line_bytes: opts
-                    .max_line_bytes
-                    .unwrap_or(DEFAULT_DAEMON_MAX_LINE_BYTES)
-                    .max(4),
+                max_line_bytes: opts.max_line_bytes.unwrap_or(DEFAULT_DAEMON_MAX_LINE_BYTES).max(4),
                 stdout: Cursor::default(),
                 stderr: Cursor::default(),
                 exit: None,
                 explicit_stop: false,
             }),
+            ending: None,
         });
         self.remote.local.emit_daemon_changed(&status);
         drop(slot);
@@ -303,34 +340,16 @@ impl KeeperDaemons {
     pub(super) fn logs(&self, id: &str, opts: DaemonLogsOptions) -> Result<DaemonLogs, ToolsError> {
         let slot = self.remote.get(id)?;
         let mut guard = slot.lock().unwrap();
-        let entry = guard
-            .as_mut()
-            .ok_or_else(|| ToolsError::DaemonNotFound { id: id.to_owned() })?;
-        self.remote.update(entry)?;
-        let (lines, total_lines, dropped_lines, truncated) = entry.ring.tail(opts.lines);
-        Ok(DaemonLogs {
-            daemon_id: entry.status.daemon_id.clone(),
-            state: entry.status.state,
-            pid: entry.status.pid,
-            text: lines
-                .iter()
-                .map(|l| l.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-            lines,
-            total_lines,
-            dropped_lines,
-            truncated,
-        })
+        let entry = guard.as_mut().ok_or_else(|| ToolsError::DaemonNotFound { id: id.to_owned() })?;
+        self.remote.update(entry);
+        Ok(DaemonLogs::tail(&entry.status, &entry.ring, opts.lines))
     }
 
     pub(super) fn status(&self, id: &str) -> Result<DaemonStatus, ToolsError> {
         let slot = self.remote.get(id)?;
         let mut guard = slot.lock().unwrap();
-        let entry = guard
-            .as_mut()
-            .ok_or_else(|| ToolsError::DaemonNotFound { id: id.to_owned() })?;
-        self.remote.update(entry)?;
+        let entry = guard.as_mut().ok_or_else(|| ToolsError::DaemonNotFound { id: id.to_owned() })?;
+        self.remote.update(entry);
         Ok(entry.status.clone())
     }
 
@@ -348,27 +367,22 @@ impl KeeperDaemons {
     pub(super) fn stop(&self, id: &str) -> Result<DaemonStatus, ToolsError> {
         let slot = self.remote.get(id)?;
         let mut guard = slot.lock().unwrap();
-        let entry = guard
-            .as_mut()
-            .ok_or_else(|| ToolsError::DaemonNotFound { id: id.to_owned() })?;
-        if let Some(cap) = &mut entry.capture {
-            let stopped = self.remote.host.stop(&cap.id)?;
-            cap.explicit_stop = true;
-            cap.exit = Some(stopped.exit_code.unwrap_or(-1));
-            let deadline = Instant::now() + DEFAULT_CLEANUP_TIMEOUT;
+        let entry = guard.as_mut().ok_or_else(|| ToolsError::DaemonNotFound { id: id.to_owned() })?;
+        if let Some(capture) = &mut entry.capture {
+            match self.remote.host.stop(&capture.id) {
+                Ok(stopped) => {
+                    capture.explicit_stop = true;
+                    capture.exit = Some(stopped.exit_code.unwrap_or(-1));
+                }
+                Err(error) => {
+                    self.remote.update(entry); // finds out whether the keeper still has it
+                    if entry.capture.is_some() {
+                        return Err(error.into());
+                    }
+                }
+            }
             while entry.capture.is_some() {
-                let progress = self.remote.update(entry)?;
-                if entry.capture.is_none() {
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "daemon stopped; draining final keeper output",
-                    )
-                    .into());
-                }
-                if !progress {
+                if !self.remote.update(entry) {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
@@ -398,11 +412,7 @@ impl KeeperDaemons {
                 let slot = slot.lock().unwrap();
                 let e = slot.as_ref()?;
                 let ring = e.ring.inner.lock().unwrap().clone();
-                Some(EntrySnapshot {
-                    status: e.status.clone(),
-                    ring,
-                    capture: e.capture.clone(),
-                })
+                Some(EntrySnapshot { status: e.status.clone(), ring, capture: e.capture.clone() })
             })
             .collect();
         Ok(DaemonHandoff(items))
@@ -419,10 +429,9 @@ impl KeeperDaemons {
                 Arc::new(Mutex::new(Some(Entry {
                     changed: tokio::sync::watch::channel(e.status.clone()).0,
                     status: e.status,
-                    ring: LogRingBuffer {
-                        inner: Arc::new(Mutex::new(e.ring)),
-                    },
+                    ring: LogRingBuffer { inner: Arc::new(Mutex::new(e.ring)) },
                     capture: e.capture,
+                    ending: None,
                 }))),
             );
         }

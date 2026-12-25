@@ -1,5 +1,6 @@
 //! Automatic local login or remote native pairing; persist an origin-bound credential, never read the master key.
 use super::{Error, Input, Result};
+use harness_process::Access;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -8,11 +9,13 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+
 #[derive(Serialize, Deserialize)]
 struct Credential {
     url: String,
     token: String,
 }
+
 pub fn token_path() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("HARNESS_CLI_TOKEN_FILE") {
         return Ok(path.into());
@@ -29,16 +32,10 @@ pub fn normalize_url(raw: &str) -> Result<String> {
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return Err(Error::usage(
-            "--url must be an http(s) origin without credentials, path, query or fragment",
-        ));
+        return Err(Error::usage("--url must be an http(s) origin without credentials, path, query or fragment"));
     }
-    if url.scheme() == "http"
-        && !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-    {
-        eprintln!(
-            "Warning: remote HTTP exposes pairing codes and tokens; use a trusted tunnel/HTTPS."
-        );
+    if url.scheme() == "http" && !matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) {
+        eprintln!("Warning: remote HTTP exposes pairing codes and tokens; use a trusted tunnel/HTTPS.");
     }
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
@@ -47,55 +44,36 @@ pub fn transport_url(url: &str) -> String {
     url.replace("[::1]", "127.0.0.1")
 }
 pub fn is_loopback(url: &str) -> bool {
-    reqwest::Url::parse(url)
-        .ok()
-        .is_some_and(|url| matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))
+    reqwest::Url::parse(url).ok().is_some_and(|url| matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))
 }
 pub async fn credential(url: &str, input: &mut Input, renew: bool) -> Result<String> {
     let path = token_path()?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     // Serialize first pairing, so concurrent CLI invocations cannot create duplicate devices.
-    let lock_path = path.with_extension("pair-lock");
-    let _lock = fs::OpenOptions::new()
-        .read(true).write(true).create(true).truncate(false).open(lock_path)?;
-    // A persistent lock file avoids unlink/recreate races. The OS unlocks it on exit.
-    loop {
-        match _lock.try_lock() {
-            Ok(()) => break,
-            Err(fs::TryLockError::WouldBlock) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
-            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
-        }
-    }
+    let _lock = pairing_lock(&path.with_extension("pair-lock")).await?;
     if path.exists() {
-        secure_path(&path, false)?;
+        restrict(&path)?;
         match serde_json::from_str::<Credential>(&fs::read_to_string(&path)?) {
             Ok(saved) => {
                 if saved.url != url && !is_loopback(url) {
-                    return Err(Error::client("Saved credential belongs to another URL; use a separate HARNESS_CLI_TOKEN_FILE"));
+                    return Err(Error::client(
+                        "Saved credential belongs to another URL; use a separate HARNESS_CLI_TOKEN_FILE",
+                    ));
                 }
                 if saved.url == url && !renew {
                     return Ok(saved.token);
                 }
             }
             Err(_) if is_loopback(url) => {} // Interrupted local credential writes recover without user input.
-            Err(_) => {
-                return Err(Error::client(
-                    "Invalid credential file; move it aside to pair again",
-                ))
-            }
+            Err(_) => return Err(Error::client("Invalid credential file; move it aside to pair again")),
         }
     }
     let local = is_loopback(url);
     let code = if local {
         String::new()
     } else {
-        eprintln!(
-            "First use: generate a device pairing code in the logged-in web UI. Device name: CLI."
-        );
+        eprintln!("First use: generate a device pairing code in the logged-in web UI. Device name: CLI.");
         eprint!("Pairing code: ");
         std::io::stderr().flush()?;
         tokio::select! {
@@ -111,11 +89,7 @@ pub async fn credential(url: &str, input: &mut Input, renew: bool) -> Result<Str
         .build()
         .map_err(|_| Error::client("HTTP initialization failed"))?;
     let response = client
-        .post(format!(
-            "{}/auth/{}",
-            transport_url(url),
-            if local { "local/cli" } else { "pair/consume" }
-        ))
+        .post(format!("{}/auth/{}", transport_url(url), if local { "local/cli" } else { "pair/consume" }))
         .header("Content-Type", "application/json")
         .body(if local {
             "{}".into()
@@ -125,11 +99,7 @@ pub async fn credential(url: &str, input: &mut Input, renew: bool) -> Result<Str
         .send()
         .await
         .map_err(|_| {
-            Error::client(if local {
-                "Local login connection failed"
-            } else {
-                "Pairing connection failed"
-            })
+            Error::client(if local { "Local login connection failed" } else { "Pairing connection failed" })
         })?;
     if !response.status().is_success() {
         return Err(Error::client(format!(
@@ -142,13 +112,9 @@ pub async fn credential(url: &str, input: &mut Input, renew: bool) -> Result<Str
             response.status().as_u16()
         )));
     }
-    let grant: serde_json::Value = serde_json::from_str(
-        &response
-            .text()
-            .await
-            .map_err(|_| Error::client("Cannot read pairing response"))?,
-    )
-    .map_err(|_| Error::client("Invalid pairing response"))?;
+    let grant: serde_json::Value =
+        serde_json::from_str(&response.text().await.map_err(|_| Error::client("Cannot read pairing response"))?)
+            .map_err(|_| Error::client("Invalid pairing response"))?;
     let token = grant["token"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -169,102 +135,58 @@ pub async fn credential(url: &str, input: &mut Input, renew: bool) -> Result<Str
         options.open(&path)?
     };
     // Protect the empty file before writing any secret (also on Windows).
-    secure_path(&path, false)?;
+    restrict(&path)?;
     file.write_all(
-        serde_json::to_string(&Credential {
-            url: url.to_owned(),
-            token: token.clone(),
-        })
-        .unwrap()
-        .as_bytes(),
+        serde_json::to_string(&Credential { url: url.to_owned(), token: token.clone() }).unwrap().as_bytes(),
     )?;
     file.sync_all()?;
-    eprintln!(
-        "{}; saved CLI credential for reuse.",
-        if local {
-            "Logged in locally"
-        } else {
-            "Paired as CLI"
-        }
-    );
+    eprintln!("{}; saved CLI credential for reuse.", if local { "Logged in locally" } else { "Paired as CLI" });
     Ok(token)
 }
-#[cfg(unix)]
-fn secure_path(path: &Path, _directory: bool) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    Ok(())
+
+/// Wait until no other command is signing in. One that asks for a pairing code holds the lock until it gets the code.
+async fn pairing_lock(path: &Path) -> Result<fs::File> {
+    use tokio::time::Instant;
+    // A persistent lock file avoids unlink/recreate races. The OS unlocks it on exit.
+    let lock = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    let start = Instant::now();
+    let mut told = false;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            Err(fs::TryLockError::WouldBlock) if start.elapsed() >= Duration::from_secs(60) => {
+                return Err(Error::client("Another harness command is still waiting for its pairing code"));
+            }
+            Err(fs::TryLockError::WouldBlock) => {}
+        }
+        // A local sign-in takes a moment only.
+        if !told && start.elapsed() >= Duration::from_secs(2) {
+            told = true;
+            eprintln!("Waiting for another harness command that is signing in...");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
-#[cfg(windows)]
-fn secure_path(path: &Path, directory: bool) -> Result<()> {
-    use std::{os::windows::ffi::OsStrExt, ptr};
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, LocalFree},
-        Security::{
-            Authorization::{
-                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            },
-            GetTokenInformation, SetFileSecurityW, TokenUser, DACL_SECURITY_INFORMATION,
-            PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
-        },
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
-    };
-    // 所有权限定的受保护 DACL，移除继承 / Protected owner-only DACL, no inherited grants.
-    unsafe {
-        let mut token = ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return Err(Error::client("Cannot protect credential ACL"));
-        }
-        let mut needed = 0;
-        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
-        let mut data = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
-        let ok = GetTokenInformation(
-            token,
-            TokenUser,
-            data.as_mut_ptr().cast(),
-            needed,
-            &mut needed,
-        );
-        CloseHandle(token);
-        if ok == 0 {
-            return Err(Error::client("Cannot protect credential ACL"));
-        }
-        let user = &*(data.as_ptr().cast::<TOKEN_USER>());
-        let mut sid = ptr::null_mut();
-        if ConvertSidToStringSidW(user.User.Sid, &mut sid) == 0 {
-            return Err(Error::client("Cannot protect credential ACL"));
-        }
-        let mut len = 0;
-        while *sid.add(len) != 0 {
-            len += 1;
-        }
-        let sid_text = String::from_utf16_lossy(std::slice::from_raw_parts(sid, len));
-        LocalFree(sid.cast());
-        let rights = if directory { "OICI;FA" } else { ";FR" };
-        let sddl: Vec<u16> = format!("D:P(A;{rights};;;{sid_text})")
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
-        let mut sd = ptr::null_mut();
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            1,
-            &mut sd,
-            ptr::null_mut(),
-        ) == 0
-        {
-            return Err(Error::client("Cannot protect credential ACL"));
-        }
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let ok = SetFileSecurityW(
-            wide.as_ptr(),
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            sd,
-        );
-        LocalFree(sd);
-        if ok == 0 {
-            return Err(Error::client("Cannot protect credential ACL"));
-        }
-        Ok(())
+
+fn restrict(credential: &Path) -> Result<()> {
+    harness_process::restrict_to_user(credential, Access::Read)
+        .map_err(|e| Error::client(format!("Cannot protect {}: {e}", credential.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_command_does_not_wait_for_ever_for_the_pairing_of_another_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("cli-token.pair-lock");
+        let first = pairing_lock(&path).await.unwrap();
+        let start = tokio::time::Instant::now();
+        assert!(pairing_lock(&path).await.unwrap_err().to_string().contains("pairing code"));
+        assert!(start.elapsed() < Duration::from_secs(61));
+        drop(first);
+        pairing_lock(&path).await.unwrap();
     }
 }

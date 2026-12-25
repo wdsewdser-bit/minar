@@ -1,14 +1,25 @@
 //! Shared constructor for child processes, including those started by a windowless parent.
 
+pub mod browser;
+mod held_files;
+mod home;
+mod identity;
 pub mod keeper;
+mod node;
+mod private;
+mod resource;
+pub use held_files::{is_held, retry_while_held};
+pub use home::{harness_home, harness_home_in, user_home, user_home_in};
+pub use identity::process_start;
+pub use node::node_bin;
+pub use private::{restrict_to_user, Access};
+pub use resource::resource;
 use std::{borrow::Cow, ffi::OsStr, path::Path, process::Command};
 
 #[cfg(windows)]
 pub use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
 #[cfg(windows)]
-use windows_sys::Win32::System::Threading::{
-    CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, DETACHED_PROCESS,
-};
+use windows_sys::Win32::System::Threading::{CREATE_NEW_CONSOLE, CREATE_NO_WINDOW, DETACHED_PROCESS};
 
 /// Windows canonicalization returns verbatim paths. Node's ESM entry-point
 /// lookup and its JS realpath implementation do not accept those paths.
@@ -46,6 +57,15 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     cmd
 }
 
+/// The exit code of a process. If a signal ended it, that is 128 plus the number of the signal, as shells report it.
+pub fn exit_code(status: std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return Some(128 + signal);
+    }
+    status.code()
+}
+
 /// Resolve a program name typed by the user. Windows starts only `.exe` files by bare name,
 /// but npm installs `npx`, `pnpm` and the like as `.cmd` files, so without an `.exe` this
 /// returns the full path of the `.bat` or `.cmd`. `Command` runs those through cmd.exe with
@@ -67,11 +87,7 @@ pub fn resolve_program<'a>(program: &'a str, path: Option<&OsStr>) -> Cow<'a, Os
         };
         let find = |extensions: &[&str]| {
             dirs.iter()
-                .flat_map(|dir| {
-                    extensions
-                        .iter()
-                        .map(move |ext| dir.join(format!("{program}{ext}")))
-                })
+                .flat_map(|dir| extensions.iter().map(move |ext| dir.join(format!("{program}{ext}"))))
                 // Not `is_file`: it cannot see app execution aliases such as python.exe.
                 .find(|file| file.symlink_metadata().is_ok_and(|meta| !meta.is_dir()))
         };
@@ -86,21 +102,29 @@ pub fn resolve_program<'a>(program: &'a str, path: Option<&OsStr>) -> Cow<'a, Os
 
 /// Kill `pid` and its descendants: `taskkill /T` on Windows, the process group elsewhere
 /// (children must have been started as group leaders).
+#[cfg(windows)]
 pub fn kill_process_tree(pid: u32) {
     use std::process::Stdio;
-    #[cfg(windows)]
-    let mut cmd = {
-        let mut cmd = command("taskkill");
-        cmd.args(["/T", "/F", "/PID", &pid.to_string()]);
-        cmd
-    };
-    #[cfg(not(windows))]
-    let mut cmd = {
-        let mut cmd = command("kill");
-        cmd.args(["-9", "--", &format!("-{pid}")]);
-        cmd
-    };
-    let _ = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let mut kill = command("taskkill");
+    kill.args(["/T", "/F", "/PID", &pid.to_string()]);
+    let _ = kill.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+/// Not with the program `kill`: small container images have none.
+#[cfg(not(windows))]
+pub fn kill_process_tree(pid: u32) {
+    use rustix::process::{kill_process_group, Signal};
+    if let Some(group) = group_to_kill(pid) {
+        // It fails when the group has ended already.
+        let _ = kill_process_group(group, Signal::KILL);
+    }
+}
+
+/// The group that `pid` leads. Not that of process 1: it would be every process that we may signal.
+#[cfg(not(windows))]
+fn group_to_kill(pid: u32) -> Option<rustix::process::Pid> {
+    use rustix::process::Pid;
+    i32::try_from(pid).ok().and_then(Pid::from_raw).filter(|group| *group != Pid::INIT)
 }
 
 /// Set additional Windows flags without overwriting the no-window policy.
@@ -118,10 +142,55 @@ fn windows_flags(additional: u32) -> u32 {
     CREATE_NO_WINDOW | additional
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::System::{Console::GetConsoleWindow, Threading::CREATE_SUSPENDED};
+    use std::{
+        io::{BufRead, BufReader, Read},
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn a_killed_tree_has_no_process_left() {
+        // Two processes that last for a minute and hold the pipe.
+        #[cfg(windows)]
+        let (mut parent, killed) = (command("cmd"), 1);
+        #[cfg(windows)]
+        parent.args(["/c", "echo started& ping -n 61 127.0.0.1"]);
+        #[cfg(unix)]
+        let (mut parent, killed) = (command("sh"), 128 + 9);
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut parent, 0).args(["-c", "sleep 60 & echo started; wait"]);
+
+        let mut child = parent.stdout(Stdio::piped()).spawn().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        output.read_until(b'\n', &mut Vec::new()).unwrap();
+        let start = Instant::now();
+        kill_process_tree(child.id());
+        // The pipe ends with the last process that holds it.
+        output.read_to_end(&mut Vec::new()).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(30));
+        assert_eq!(exit_code(child.wait().unwrap()), Some(killed));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_number_stands_for_every_process() {
+        for pid in [0, 1, u32::MAX] {
+            assert_eq!(group_to_kill(pid), None, "{pid}");
+        }
+        assert!(group_to_kill(2).is_some());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use windows_sys::Win32::System::{
+        Console::{GetConsoleProcessList, GetConsoleWindow},
+        Threading::CREATE_SUSPENDED,
+    };
 
     const CHILD: &str = "HARNESS_TEST_WINDOWLESS_CHILD";
 
@@ -129,10 +198,7 @@ mod tests {
     fn node_paths_normalize_only_verbatim_disk_and_unc() {
         for (from, to) in [
             (r"\\?\C:\目录\child.mjs", r"C:\目录\child.mjs"),
-            (
-                r"\\?\UNC\server\share\child.mjs",
-                r"\\server\share\child.mjs",
-            ),
+            (r"\\?\UNC\server\share\child.mjs", r"\\server\share\child.mjs"),
             (r"\\.\pipe\minar", r"\\.\pipe\minar"),
             (r"\\?\Volume{abc}\file", r"\\?\Volume{abc}\file"),
             (r"relative\child.mjs", r"relative\child.mjs"),
@@ -170,8 +236,7 @@ mod tests {
         let resolve = |name: &str| resolve_program(name, Some(&path)).into_owned();
         let by_path = shims.join("tool").into_os_string().into_string().unwrap();
         let (bare, full) = (resolve("tool"), resolve(&by_path));
-        let unchanged =
-            ["both", "harness-no-such-tool", "tool.cmd", "tool.js", ""].map(|n| (n, resolve(n)));
+        let unchanged = ["both", "harness-no-such-tool", "tool.cmd", "tool.js", ""].map(|n| (n, resolve(n)));
         std::fs::remove_dir_all(&root).unwrap();
 
         assert_eq!(bare, shims.join("tool.cmd").into_os_string());
@@ -185,17 +250,15 @@ mod tests {
     fn child_has_no_console_window() {
         if std::env::var_os(CHILD).is_some() {
             assert!(unsafe { GetConsoleWindow() }.is_null());
+            // It does not share a console either: that one may have no window by chance.
+            assert_eq!(unsafe { GetConsoleProcessList([0; 2].as_mut_ptr(), 2) }, 1);
             return;
         }
         let output = command(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::child_has_no_console_window"])
+            .args(["--exact", "windows_tests::child_has_no_console_window"])
             .env(CHILD, "1")
             .output()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
-        );
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
     }
 }

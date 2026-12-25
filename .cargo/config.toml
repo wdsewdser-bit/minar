@@ -1,5 +1,3 @@
-[build]
-jobs = 12
-
+# rust-lld ships with the toolchain and links several times faster than link.exe.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "linker=rust-lld", "-C", "linker-flavor=lld-link"]

@@ -2,23 +2,32 @@
 name = "harness-server-export"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
 
 [dependencies]
-blake3 = { version = "1", default-features = false, features = ["std"] }
-harness-context = { path = "../context" }
-harness-process = { path = "../process" }
-harness-providers = { path = "../providers", features = ["chatgpt-experimental"] }
-harness-runtime = { path = "../runtime" }
-harness-server-core = { path = "../server-core" }
-harness-store = { path = "../store" }
-harness-tools = { path = "../tools" }
-harness-types = { path = "../types" }
-rusqlite = { version = "0.32", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+harness-context.workspace = true
+harness-process.workspace = true
+harness-providers.workspace = true
+harness-runtime.workspace = true
+harness-server-core.workspace = true
+harness-store.workspace = true
+harness-tools.workspace = true
+harness-types.workspace = true
+blake3.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
-tempfile = "3"
-tokio = { version = "1", features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }

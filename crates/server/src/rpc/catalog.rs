@@ -1,102 +1,86 @@
-//! Provider, model, and sign-in routes.
+//! Providers, their accounts and their models.
 
-use harness_types::{DeviceScope::*, RpcMethod::*};
+use harness_types::{DeviceScope::*, RpcMethod, RpcMethod::*};
 
 use super::registry::Route;
-use crate::Error;
 
-const CHATGPT_STATUS: super::registry::Handler =
-    handler!(async |server, device, method, params| match &server.runtime {
-        Some(rt) => rt.chatgpt_command(device, method, params).await,
-        None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-    });
+const fn chatgpt(method: RpcMethod) -> Route {
+    Route::runtime(
+        method,
+        Manage,
+        handler!(async |rt, device, method, params| rt.chatgpt_command(device, method, params).await),
+    )
+}
 
-const AGY_ACCOUNTS: super::registry::Handler =
-    handler!(async |server, device, method, params| match &server.runtime {
-        Some(rt) => rt.agy_accounts_command(device, method, params).await,
-        None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-    });
+const fn agy(method: RpcMethod) -> Route {
+    Route::runtime(
+        method,
+        Manage,
+        handler!(async |rt, device, method, params| rt.agy_accounts_command(device, method, params).await),
+    )
+}
 
 pub(super) const ROUTES: &[Route] = &[
-    Route::runtime(ChatGptStatus, Manage, CHATGPT_STATUS),
-    Route::runtime(ChatGptLogin, Manage, CHATGPT_STATUS),
-    Route::runtime(ChatGptImport, Manage, CHATGPT_STATUS),
-    Route::runtime(ChatGptLogout, Manage, CHATGPT_STATUS),
-    Route::runtime(ChatGptAdd, Manage, CHATGPT_STATUS),
-    Route::runtime(ChatGptSwitch, Manage, CHATGPT_STATUS),
-    Route::runtime(ChatGptSetAutoRotate, Manage, CHATGPT_STATUS),
-    Route::runtime(ChatGptSetFastMode, Manage, CHATGPT_STATUS),
-    Route::runtime(ChatGptDelete, Manage, CHATGPT_STATUS),
-    Route::runtime(AgyStatus, Manage, AGY_ACCOUNTS),
-    Route::runtime(AgyAdd, Manage, AGY_ACCOUNTS),
-    Route::runtime(AgyImport, Manage, AGY_ACCOUNTS),
-    Route::runtime(AgySubmitCode, Manage, AGY_ACCOUNTS),
-    Route::runtime(AgyCancelLogin, Manage, AGY_ACCOUNTS),
-    Route::runtime(AgySwitch, Manage, AGY_ACCOUNTS),
-    Route::runtime(AgyDelete, Manage, AGY_ACCOUNTS),
-    Route::runtime(AgySetAutoRotate, Manage, AGY_ACCOUNTS),
+    chatgpt(ChatGptStatus),
+    chatgpt(ChatGptLogin),
+    chatgpt(ChatGptImport),
+    chatgpt(ChatGptLogout),
+    chatgpt(ChatGptAdd),
+    chatgpt(ChatGptSwitch),
+    chatgpt(ChatGptSetAutoRotate),
+    chatgpt(ChatGptSetFastMode),
+    chatgpt(ChatGptDelete),
+    agy(AgyStatus),
+    agy(AgyAdd),
+    agy(AgyImport),
+    agy(AgySubmitCode),
+    agy(AgyCancelLogin),
+    agy(AgySwitch),
+    agy(AgyDelete),
+    agy(AgySetAutoRotate),
+    Route::runtime(ClaudeChannelGet, Read, handler!(|rt, _, _, _| Ok(rt.registry.claude_channel_get()))),
     Route::runtime(
-        ProviderList,
-        Read,
-        handler!(|server, _, _, _| match &server.runtime {
-            Some(rt) => Ok(rt.provider_list()),
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        ClaudeChannelSet,
+        Manage,
+        handler!(async |rt, device, _, params| {
+            let registry = rt.registry.clone();
+            let device = device.clone();
+            let (before, saved) = crate::blocking(move || {
+                let before = registry.claude_channel_get();
+                Ok((before, registry.claude_channel_set(&device, params)?))
+            })
+            .await?;
+            if saved != before {
+                rt.registry.refresh_claude_catalog().await;
+            }
+            Ok(saved)
         }),
     ),
+    Route::runtime(ProviderList, Read, handler!(|rt, _, _, _| Ok(rt.provider_list()))).parallel(),
     Route::runtime(
         ProviderSave,
         Manage,
-        handler!(async |server, device, _, params| match &server.runtime {
-            Some(rt) => rt.provider_save(device, params).await,
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
+        handler!(async |rt, device, _, params| rt.provider_save(device, params).await),
     ),
     Route::runtime(
         ProviderCheck,
         Manage,
-        handler!(async |server, device, _, params| match &server.runtime {
-            Some(rt) => rt.provider_check(device, params).await,
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
+        handler!(async |rt, device, _, params| rt.provider_check(device, params).await),
     ),
     Route::runtime(
         ProviderDelete,
         Manage,
-        handler!(async |server, device, _, params| match &server.runtime {
-            Some(rt) => rt.provider_delete(device, params).await,
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
-    ),
-    Route::runtime(
-        ModelList,
-        Read,
-        handler!(|server, _, _, params| match &server.runtime {
-            Some(rt) => Ok(rt.model_list(params)),
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
-    ),
-    Route::runtime(
-        ModelSetEnabled,
-        Manage,
-        handler!(async |server, device, _, params| match &server.runtime {
-            Some(rt) => rt.model_set_enabled(device, params).await,
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
+        handler!(async |rt, device, _, params| rt.provider_delete(device, params).await),
     ),
     Route::runtime(
         ProviderSetContextWindow,
         Manage,
-        handler!(async |server, device, _, params| match &server.runtime {
-            Some(rt) => rt.provider_set_context_window(device, params).await,
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
+        handler!(async |rt, device, _, params| rt.provider_set_context_window(device, params).await),
     ),
+    Route::runtime(ModelList, Read, handler!(|rt, _, _, params| Ok(rt.model_list(params)))),
     Route::runtime(
-        DecisionKeyDelete,
+        ModelSetEnabled,
         Manage,
-        handler!(|server, device, _, params| match &server.runtime {
-            Some(rt) => rt.registry.decision_key_delete(device, params),
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
+        handler!(async |rt, device, _, params| rt.model_set_enabled(device, params).await),
     ),
 ];

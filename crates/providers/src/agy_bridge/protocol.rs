@@ -1,57 +1,20 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
+use harness_types::text::tail_chars;
 use harness_types::{BackendEvent, CallId, ModelEvent, ProviderError, TokenUsage};
 use serde_json::{json, Value};
 
 use super::config::{bucket_for_model, HARNESS_MCP_SERVER_NAME, SCHEMA_DRIFT_SAMPLE_MAX_BYTES};
-use super::resident::{is_transcript_error_step, IncrementalTranscriptReader};
-/// Best-effort 只读尾随 `transcript_full.jsonl` 中的思考正文（不写文件、不阻塞）。
-pub fn read_new_thinking_from_transcript(
-    brain_dir: &Path,
-    conv_id: &str,
-    seen_steps: &mut HashSet<u64>,
-) -> Vec<String> {
-    collect_thinking(&mut IncrementalTranscriptReader::new(), brain_dir, conv_id, seen_steps)
-}
+use super::transcript::IncrementalTranscriptReader;
+use crate::quota_reset::is_rate_limit_text;
 
-fn collect_thinking(reader: &mut IncrementalTranscriptReader, brain_dir: &Path, conv_id: &str, seen_steps: &mut HashSet<u64>) -> Vec<String> {
-    reader.refresh(brain_dir, conv_id);
-    let mut out = Vec::new();
-    for v in reader.steps.drain(..) {
-        let step_idx = v
-            .get("step_index")
-            .and_then(Value::as_u64)
-            .unwrap_or(u64::MAX);
-        if step_idx != u64::MAX && seen_steps.contains(&step_idx) {
-            continue;
-        }
-        let thinking = AgyStreamParser::extract_step_thinking(&v);
-        if let Some(text) = thinking {
-            if step_idx != u64::MAX {
-                seen_steps.insert(step_idx);
-            }
-            out.push(text.to_owned());
-        }
-    }
-    out
-}
-
-/// 将 `call_mcp_tool`（或直接内置名）还原为 harness 工具名与参数。
+/// The harness tool name and arguments behind `call_mcp_tool` or a direct built-in name.
 pub fn restore_mcp_tool_call(raw_name: &str, params: &Value) -> (String, Value) {
     if raw_name == "call_mcp_tool" {
-        let server = params
-            .get("ServerName")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let tool = params
-            .get("ToolName")
-            .and_then(Value::as_str)
-            .unwrap_or("call_mcp_tool");
-        let args = params
-            .get("Arguments")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        let server = params.get("ServerName").and_then(Value::as_str).unwrap_or("");
+        let tool = params.get("ToolName").and_then(Value::as_str).unwrap_or("call_mcp_tool");
+        let args = params.get("Arguments").cloned().unwrap_or_else(|| json!({}));
         if server == HARNESS_MCP_SERVER_NAME || server.is_empty() {
             (harness_tools::mcp::restore_legacy_anode_tool_name(tool), args)
         } else {
@@ -63,60 +26,25 @@ pub fn restore_mcp_tool_call(raw_name: &str, params: &Value) -> (String, Value) 
     }
 }
 
-/// AGY 在 `-p` 模式下没登录时的提示，之后它会等人登录 / What a signed-out AGY prints in `-p` mode before it waits for a sign-in.
+/// What a signed-out AGY prints in `-p` mode before it waits for a sign-in.
 pub(super) fn is_signed_out(stderr: &str) -> bool {
     stderr.contains("Authentication required. Please visit the URL")
 }
 
-pub(super) fn is_rate_limit_text(s: &str) -> bool {
-    let lower = s.to_ascii_lowercase();
-    lower.contains("resource_exhausted")
-        || lower.contains("429")
-        || lower.contains("rate limit")
-        || lower.contains("rate_limit")
-        || lower.contains("quota exceeded")
+/// The end of a text in at most `max_bytes`.
+pub(super) fn tail_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    &text[text.ceil_char_boundary(text.len().saturating_sub(max_bytes))..]
 }
 
-fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_owned()
+/// The total of a turn. It replaces the partial sums that came with its requests.
+pub(super) fn turn_usage(usage: TokenUsage) -> Result<BackendEvent, ProviderError> {
+    Ok(BackendEvent::Model(ModelEvent::Usage { usage }))
 }
 
-pub(super) fn tail_utf8_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut start = s.len() - max_bytes;
-    while !s.is_char_boundary(start) {
-        start += 1;
-    }
-    &s[start..]
-}
+/// A read of the transcript in the background. It has the reader until it is finished.
+pub(super) type ThinkingPoll = tokio::task::JoinHandle<IncrementalTranscriptReader>;
 
-#[cfg(test)]
-mod tail_tests {
-    use super::*;
-
-    #[test]
-    fn stderr_tail_respects_utf8_boundaries() {
-        // 9000 bytes; the naive cut at len - 8192 lands inside a character.
-        let cjk = "中".repeat(3000);
-        let tail = tail_utf8_bytes(&cjk, 8192);
-        assert!(tail.len() <= 8192 && tail.ends_with('中'));
-        let lossy = String::from_utf8_lossy(&[0xFF; 9000]).into_owned();
-        let tail = tail_utf8_bytes(&lossy, 8192);
-        assert!(tail.len() <= 8192 && tail.chars().all(|c| c == '\u{FFFD}'));
-        assert_eq!(tail_utf8_bytes("short", 8192), "short");
-    }
-}
-
-/// 无状态/流式 `agy` `stream-json` 解析器 / Stateful parser for `agy` stream-json output lines.
+/// Stateful parser for `agy` stream-json output lines.
 pub struct AgyStreamParser {
     model_id: String,
     agy_version: String,
@@ -127,18 +55,15 @@ pub struct AgyStreamParser {
     pub emitted_finished: bool,
     emitted_conv_checkpoint: bool,
     emitted_text_any: bool,
-    /// 本回合是否已有工具步骤进入 ACTIVE/DONE/ERROR（即已产生副作用）。
-    /// Whether any tool step reached ACTIVE/DONE/ERROR in this turn (side effects exist).
+    /// Whether a tool step of this turn reached ACTIVE, DONE or ERROR, so that side effects may have happened.
     pub had_tool_step: bool,
     pub active_tool: Option<String>,
     pub last_active_tool: Option<String>,
     pub last_tool_command: Option<String>,
     pub denied_actions: Vec<Value>,
     pub rate_limited_message: Option<String>,
-    seen_thinking_steps: HashSet<u64>,
+    /// None while the transcript is being read, and for good if the read was lost.
     thinking_reader: Option<IncrementalTranscriptReader>,
-    pub(crate) defer_sync_thinking_poll: bool,
-    pub(super) scoped_usage: bool,
     pub(super) rate_limited_summary: Option<TokenUsage>,
     step_usage_sum: Option<TokenUsage>,
     seen_usage_steps: HashSet<u64>,
@@ -146,11 +71,7 @@ pub struct AgyStreamParser {
 }
 
 impl AgyStreamParser {
-    pub fn new(
-        model_id: impl Into<String>,
-        agy_version: impl Into<String>,
-        brain_dir: Option<PathBuf>,
-    ) -> Self {
+    pub fn new(model_id: impl Into<String>, agy_version: impl Into<String>, brain_dir: Option<PathBuf>) -> Self {
         Self {
             model_id: model_id.into(),
             agy_version: agy_version.into(),
@@ -167,10 +88,7 @@ impl AgyStreamParser {
             last_tool_command: None,
             denied_actions: Vec::new(),
             rate_limited_message: None,
-            seen_thinking_steps: HashSet::new(),
-            thinking_reader: Some(IncrementalTranscriptReader::new()),
-            defer_sync_thinking_poll: false,
-            scoped_usage: false,
+            thinking_reader: Some(IncrementalTranscriptReader::default()),
             rate_limited_summary: None,
             step_usage_sum: None,
             seen_usage_steps: HashSet::new(),
@@ -188,56 +106,45 @@ impl AgyStreamParser {
             .filter(|s| !s.is_empty())
     }
 
-    pub fn poll_thinking(&mut self) -> Vec<Result<BackendEvent,ProviderError>> {
-        match (self.thinking_reader.as_mut(), self.brain_dir.as_deref(), self.conversation_id.as_deref()) {
-            (Some(reader), Some(root), Some(cid)) => collect_thinking(reader, root, cid, &mut self.seen_thinking_steps)
-                .into_iter()
-                .map(|text| Ok(BackendEvent::Model(ModelEvent::ReasoningDelta { text })))
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// Spawn a non-blocking transcript thinking read on Tokio's blocking thread pool so
-    /// the 250ms AGY thinking poll never stalls async worker threads.
-    pub(crate) fn spawn_thinking_poll(
-        &mut self,
-    ) -> Option<tokio::task::JoinHandle<(IncrementalTranscriptReader, HashSet<u64>, Vec<Result<BackendEvent, ProviderError>>)>> {
-        let root = self.brain_dir.clone()?;
-        let cid = self.conversation_id.clone()?;
-        let mut reader = self.thinking_reader.take()?;
-        let mut seen = std::mem::take(&mut self.seen_thinking_steps);
+    /// Looks for new thinking in the transcript, off the async workers. None while the last look is not finished.
+    pub(super) fn spawn_thinking_poll(&mut self) -> Option<ThinkingPoll> {
+        let (root, conversation) = (self.brain_dir.clone()?, self.conversation_id.clone()?);
+        let mut reader = self.thinking_reader.take_if(|reader| !reader.lost)?;
         Some(tokio::task::spawn_blocking(move || {
-            let events = collect_thinking(&mut reader, &root, &cid, &mut seen)
-                .into_iter()
-                .map(|text| Ok(BackendEvent::Model(ModelEvent::ReasoningDelta { text })))
-                .collect();
-            (reader, seen, events)
+            reader.refresh(&root, &conversation);
+            reader
         }))
     }
 
-    pub(crate) fn restore_thinking_poll(
-        &mut self,
-        reader: IncrementalTranscriptReader,
-        seen: HashSet<u64>,
-    ) {
-        self.thinking_reader = Some(reader);
-        self.seen_thinking_steps.extend(seen);
+    /// Has to come before the program starts: the transcript of a resumed conversation holds the thinking of earlier turns.
+    pub(super) async fn skip_old_thinking(&mut self) {
+        let (Some(root), Some(conversation)) = (self.brain_dir.clone(), self.conversation_id.clone()) else { return };
+        let Some(mut reader) = self.thinking_reader.take() else { return };
+        let skip = move || {
+            reader.skip_old_steps(&root, &conversation, false);
+            reader
+        };
+        self.thinking_reader = tokio::task::spawn_blocking(skip).await.ok();
     }
 
-    pub(crate) async fn poll_thinking_async(&mut self) -> Vec<Result<BackendEvent, ProviderError>> {
-        let Some(handle) = self.spawn_thinking_poll() else {
-            return Vec::new();
-        };
-        match handle.await {
-            Ok((reader, seen, events)) => {
-                self.restore_thinking_poll(reader, seen);
-                events
-            }
-            Err(_) => {
-                self.thinking_reader = Some(IncrementalTranscriptReader::new());
-                Vec::new()
-            }
+    /// Takes the reader back and returns what it found. A reader that was lost with its task is not replaced: a new one
+    /// would take the thinking of earlier turns for new.
+    pub(super) fn finish_thinking_poll(
+        &mut self,
+        polled: Result<IncrementalTranscriptReader, tokio::task::JoinError>,
+    ) -> Vec<Result<BackendEvent, ProviderError>> {
+        let Ok(mut reader) = polled else { return Vec::new() };
+        let thought = |step: Value| Self::extract_step_thinking(&step).map(str::to_owned);
+        let events = reader.steps.drain(..).filter_map(thought);
+        let events = events.map(|text| Ok(BackendEvent::Model(ModelEvent::ReasoningDelta { text }))).collect();
+        self.thinking_reader = Some(reader);
+        events
+    }
+
+    pub(super) async fn poll_thinking_async(&mut self) -> Vec<Result<BackendEvent, ProviderError>> {
+        match self.spawn_thinking_poll() {
+            Some(poll) => self.finish_thinking_poll(poll.await),
+            None => Vec::new(),
         }
     }
 
@@ -250,7 +157,7 @@ impl AgyStreamParser {
             self.raw_sample.push_str(line);
             self.raw_sample.push('\n');
         } else {
-            self.raw_sample.push_str(&truncate_utf8_bytes(line, rem));
+            self.raw_sample.push_str(&line[..line.floor_char_boundary(rem)]);
         }
     }
 
@@ -267,9 +174,7 @@ impl AgyStreamParser {
         }
         if !self.emitted_conv_checkpoint {
             self.emitted_conv_checkpoint = true;
-            out.push(Ok(BackendEvent::CheckpointCaptured {
-                backend_checkpoint_ref: c.to_owned(),
-            }));
+            out.push(Ok(BackendEvent::CheckpointCaptured { backend_checkpoint_ref: c.to_owned() }));
         }
     }
 
@@ -293,42 +198,24 @@ impl AgyStreamParser {
         }
     }
 
-    fn emit_reasoning_step(
-        &mut self,
-        step_index: u64,
-        text: &str,
-        out: &mut Vec<Result<BackendEvent, ProviderError>>,
-    ) {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        if step_index != u64::MAX && !self.seen_thinking_steps.insert(step_index) {
-            return;
-        }
-        out.push(Ok(BackendEvent::Model(ModelEvent::ReasoningDelta {
-            text: trimmed.to_owned(),
-        })));
+    /// The usage of the turn as its result tells it. A turn that failed may end with an empty summary: then the sum of
+    /// its requests stands, which is known already.
+    pub(super) fn result_usage(&self, result: &Value) -> Option<TokenUsage> {
+        let usage = self.map_usage(result.get("usage").filter(|usage| usage.is_object())?);
+        let counts = usage.total_input_tokens() > 0 || usage.output_tokens > 0 || usage.reasoning_tokens > Some(0);
+        (counts || result["status"] == "SUCCESS").then_some(usage)
     }
 
-    fn emit_text_delta(
-        &mut self,
-        text: &str,
-        out: &mut Vec<Result<BackendEvent, ProviderError>>,
-    ) {
+    fn emit_text_delta(&mut self, text: &str, out: &mut Vec<Result<BackendEvent, ProviderError>>) {
         if text.is_empty() {
             return;
         }
         self.emitted_text_any = true;
-        out.push(Ok(BackendEvent::Model(ModelEvent::TextDelta {
-            text: text.to_owned(),
-        })));
+        out.push(Ok(BackendEvent::Model(ModelEvent::TextDelta { text: text.to_owned() })));
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_tool_step(
         &mut self,
-        call_suffix: Option<usize>,
         step_index: u64,
         raw_tool: &str,
         params: &Value,
@@ -337,10 +224,7 @@ impl AgyStreamParser {
         out: &mut Vec<Result<BackendEvent, ProviderError>>,
     ) {
         let conv_prefix = self.conversation_id.as_deref().unwrap_or("unknown");
-        let call_id = match call_suffix {
-            Some(idx) if idx > 0 => CallId::new(format!("{conv_prefix}:{step_index}:{idx}")),
-            _ => CallId::new(format!("{conv_prefix}:{step_index}")),
-        };
+        let call_id = CallId::new(format!("{conv_prefix}:{step_index}"));
         if let Some(cmd_line) = params.get("CommandLine").and_then(Value::as_str) {
             self.last_tool_command = Some(cmd_line.to_owned());
         }
@@ -365,15 +249,6 @@ impl AgyStreamParser {
                     }
                 }
             }
-        }
-    }
-
-    pub(super) fn usage_event(&self, usage: TokenUsage, turn_total: bool) -> BackendEvent {
-        if self.scoped_usage {
-            BackendEvent::AgyUsage { usage, turn_total }
-        } else {
-            // Preserve the existing turn-total usage stream for main sessions.
-            BackendEvent::Model(ModelEvent::Usage { usage })
         }
     }
 
@@ -405,20 +280,11 @@ impl AgyStreamParser {
                 acc.clone()
             }
         };
-        if self.scoped_usage {
-            out.push(Ok(BackendEvent::AgyUsage {
-                usage: step_u,
-                turn_total: false,
-            }));
-            return;
-        }
         // Per-request context snapshot must precede RequestCacheUsage and PartialUsage so
         // terminal cumulative `result.usage` never overwrites true window occupancy.
         let context_tokens = step_u.total_input_tokens();
         if context_tokens > 0 {
-            out.push(Ok(BackendEvent::Model(ModelEvent::ContextSnapshot {
-                input_tokens: context_tokens,
-            })));
+            out.push(Ok(BackendEvent::Model(ModelEvent::ContextSnapshot { input_tokens: context_tokens })));
         }
         if context_tokens > 0 || step_u.cache_read_tokens > 0 || step_u.cache_write_tokens > 0 {
             out.push(Ok(BackendEvent::Model(ModelEvent::RequestCacheUsage {
@@ -426,16 +292,13 @@ impl AgyStreamParser {
                 cache_write_tokens: step_u.cache_write_tokens,
             })));
         }
-        out.push(Ok(BackendEvent::Model(ModelEvent::PartialUsage {
-            usage: cumulative,
-        })));
+        out.push(Ok(BackendEvent::Model(ModelEvent::PartialUsage { usage: cumulative })));
     }
 
     fn emit_turn_success(
         &mut self,
         fallback_response: Option<&str>,
         summary_usage: Option<TokenUsage>,
-        poll_transcript_thinking: bool,
         out: &mut Vec<Result<BackendEvent, ProviderError>>,
     ) {
         self.saw_result = true;
@@ -448,10 +311,7 @@ impl AgyStreamParser {
             }
         }
         if let Some(usage) = summary_usage {
-            out.push(Ok(self.usage_event(usage, true)));
-        }
-        if poll_transcript_thinking && !self.defer_sync_thinking_poll {
-            out.extend(self.poll_thinking());
+            out.push(turn_usage(usage));
         }
         out.push(Ok(BackendEvent::Model(ModelEvent::Finished {
             finish_reason: "stop".to_owned(),
@@ -472,89 +332,12 @@ impl AgyStreamParser {
             // The runner settles this summary only if there is no replacement attempt.
             self.rate_limited_summary = summary_usage;
         } else if let Some(usage) = summary_usage {
-            out.push(Ok(self.usage_event(usage, true)));
+            out.push(turn_usage(usage));
         }
-        out.push(Err(ProviderError::Protocol {
-            message: format!("agy turn failed (status={status}): {err_msg}"),
-        }));
+        out.push(Err(ProviderError::Protocol { message: format!("agy turn failed (status={status}): {err_msg}") }));
     }
 
-    /// 喂入 `transcript_full.jsonl` 单步对象，复用 `stream-json` 同一套事件与工具还原逻辑。
-    pub fn feed_transcript_step(
-        &mut self,
-        conv_id: Option<&str>,
-        step: &Value,
-    ) -> Vec<Result<BackendEvent, ProviderError>> {
-        let mut out = Vec::new();
-        self.maybe_capture_conv(conv_id, &mut out);
-        if self.conversation_id.is_some() {
-            self.saw_init = true;
-        }
-        if is_transcript_error_step(step) {
-            let err = step
-                .get("error")
-                .and_then(Value::as_str)
-                .or_else(|| step.get("error").and_then(|e| e.get("message")).and_then(Value::as_str))
-                .or_else(|| step.get("content").and_then(Value::as_str))
-                .unwrap_or("");
-            if is_rate_limit_text(err) {
-                self.rate_limited_message = Some(err.to_owned());
-            }
-            return out;
-        }
-        let is_done_model = step.get("source").and_then(Value::as_str) == Some("MODEL")
-            && step.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE")
-            && step.get("status").and_then(Value::as_str) == Some("DONE");
-        if !is_done_model {
-            return out;
-        }
-
-        let step_index = step.get("step_index").and_then(Value::as_u64).unwrap_or(0);
-        if let Some(thought) = Self::extract_step_thinking(step) {
-            self.emit_reasoning_step(step_index, thought, &mut out);
-        }
-        if let Some(content) = step.get("content").and_then(Value::as_str) {
-            self.emit_text_delta(content, &mut out);
-        }
-        if let Some(tool_calls) = step.get("tool_calls").and_then(Value::as_array) {
-            for (idx, tc) in tool_calls.iter().enumerate() {
-                let raw_tool = tc
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool");
-                let params = tc
-                    .get("args")
-                    .or_else(|| tc.get("parameters"))
-                    .unwrap_or(&Value::Null);
-                self.emit_tool_step(Some(idx), step_index, raw_tool, params, "ACTIVE", None, &mut out);
-                self.active_tool = None;
-            }
-        }
-        if step.get("input_tokens").is_some()
-            || step.get("output_tokens").is_some()
-            || step.get("cache_read_tokens").is_some()
-            || step.get("thinking_tokens").is_some()
-        {
-            let u = self.map_usage(step);
-            self.emit_step_usage(step.get("step_index").and_then(Value::as_u64), u, &mut out);
-        }
-        out
-    }
-
-    /// 结束 `transcript_full.jsonl` 交互回合，发出汇总 `Usage` 与 `Finished`。
-    pub fn finish_transcript_turn(
-        &mut self,
-        conv_id: Option<&str>,
-        final_text: Option<&str>,
-    ) -> Vec<Result<BackendEvent, ProviderError>> {
-        let mut out = Vec::new();
-        self.maybe_capture_conv(conv_id, &mut out);
-        let summary = self.step_usage_sum.take();
-        self.emit_turn_success(final_text, summary, false, &mut out);
-        out
-    }
-
-    /// 喂入一行 JSONL，返回映射出的 `BackendEvent` 列表。
+    /// Takes one JSONL line and returns the events it stands for.
     pub fn feed_line(&mut self, line: &str) -> Vec<Result<BackendEvent, ProviderError>> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -592,9 +375,6 @@ impl AgyStreamParser {
                             }
                         }
                         if state == "DONE" {
-                            if !self.defer_sync_thinking_poll {
-                                out.extend(self.poll_thinking());
-                            }
                             // Per-step usage emits ContextSnapshot + RequestCacheUsage + PartialUsage;
                             // the turn-total Usage is emitted once on `result`.
                             if let Some(u) = su.get("usage") {
@@ -612,11 +392,8 @@ impl AgyStreamParser {
                             .or_else(|| info.get("name").and_then(Value::as_str))
                             .unwrap_or("tool");
                         let params = info.get("parameters").unwrap_or(&Value::Null);
-                        let err_msg = info
-                            .get("error")
-                            .and_then(|e| e.get("message"))
-                            .and_then(Value::as_str);
-                        self.emit_tool_step(None, step_index, raw_tool, params, state, err_msg, &mut out);
+                        let err_msg = info.get("error").and_then(|e| e.get("message")).and_then(Value::as_str);
+                        self.emit_tool_step(step_index, raw_tool, params, state, err_msg, &mut out);
                     }
                     _ => {}
                 }
@@ -627,38 +404,26 @@ impl AgyStreamParser {
                     return out;
                 };
                 self.maybe_capture_conv(res.get("conversation_id").and_then(Value::as_str), &mut out);
-                let summary_usage = res.get("usage")
-                    .filter(|u| !self.scoped_usage || u.is_object())
-                    .map(|u| self.map_usage(u));
+                let summary_usage = self.result_usage(res);
 
-                let denied = res
-                    .get("denied_actions")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
+                let denied = res.get("denied_actions").and_then(Value::as_array).cloned().unwrap_or_default();
                 if !denied.is_empty() {
                     self.denied_actions = denied.clone();
                     let summary: Vec<String> = denied
                         .iter()
                         .map(|d| {
                             let act = d.get("action").and_then(Value::as_str).unwrap_or("unknown");
-                            let disp = d
-                                .get("display_name")
-                                .and_then(Value::as_str)
-                                .unwrap_or(act);
+                            let disp = d.get("display_name").and_then(Value::as_str).unwrap_or(act);
                             format!("{act}({disp})")
                         })
                         .collect();
-                    let cmd_hint = self
-                        .last_tool_command
-                        .as_deref()
-                        .map(|c| format!("; command={c}"))
-                        .unwrap_or_default();
+                    let cmd_hint =
+                        self.last_tool_command.as_deref().map(|c| format!("; command={c}")).unwrap_or_default();
                     out.push(Ok(BackendEvent::Warning {
                         message: format!("DENIED_ACTIONS: [{}]{cmd_hint}", summary.join(", ")),
                     }));
                     if let Some(usage) = summary_usage {
-                        out.push(Ok(self.usage_event(usage, true)));
+                        out.push(turn_usage(usage));
                     }
                     out.push(Ok(BackendEvent::Model(ModelEvent::Finished {
                         finish_reason: "denied".to_owned(),
@@ -675,24 +440,18 @@ impl AgyStreamParser {
                         .or_else(|| res.get("response").and_then(Value::as_str))
                         .unwrap_or(status)
                         .to_owned();
-                    let failure_usage = if self.scoped_usage { summary_usage } else { None };
-                    self.emit_turn_failure(status, &err_msg, failure_usage, &mut out);
+                    self.emit_turn_failure(status, &err_msg, summary_usage, &mut out);
                     return out;
                 }
 
-                self.emit_turn_success(
-                    res.get("response").and_then(Value::as_str),
-                    summary_usage,
-                    true,
-                    &mut out,
-                );
+                self.emit_turn_success(res.get("response").and_then(Value::as_str), summary_usage, &mut out);
             }
             _ => {}
         }
         out
     }
 
-    /// 进程退出时收尾判定（Interrupted / SCHEMA_DRIFT / 异常退出）。
+    /// What the exit of the process means: interrupted, SCHEMA_DRIFT or a failure.
     pub fn finish_on_exit(
         &mut self,
         exit_code: Option<i32>,
@@ -703,9 +462,7 @@ impl AgyStreamParser {
         let has_init_or_conv = self.saw_init || self.conversation_id.is_some();
 
         if we_killed && !self.saw_result {
-            out.push(Ok(BackendEvent::StateChanged {
-                state: "interrupted".to_owned(),
-            }));
+            out.push(Ok(BackendEvent::StateChanged { state: "interrupted".to_owned() }));
             out.push(Err(ProviderError::Cancelled));
             return out;
         }
@@ -718,13 +475,12 @@ impl AgyStreamParser {
             if !self.saw_result {
                 missing.push("result");
             }
-            let sample = truncate_utf8_bytes(&self.raw_sample, SCHEMA_DRIFT_SAMPLE_MAX_BYTES);
             out.push(Err(ProviderError::Protocol {
                 message: format!(
                     "SCHEMA_DRIFT (agy {}): exit 0 missing {}; sample={}",
                     self.agy_version,
                     missing.join(" & "),
-                    sample
+                    self.raw_sample
                 ),
             }));
             return out;
@@ -733,28 +489,21 @@ impl AgyStreamParser {
         if !self.saw_result {
             if is_signed_out(stderr) {
                 out.push(Err(ProviderError::AuthRequired {
-                    message: "AGY 未登录，请在设置里登录 AGY 账号 / AGY is signed out; sign in under Settings".to_owned(),
+                    message: "AGY is signed out; sign in under Settings".to_owned(),
                 }));
                 return out;
             }
             if is_rate_limit_text(stderr) {
                 self.rate_limited_message = Some(stderr.to_owned());
             }
-            let tail: String = stderr
-                .chars()
-                .rev()
-                .take(400)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
+            let tail = tail_chars(stderr, 400);
             out.push(Err(ProviderError::Protocol {
-                message: format!(
-                    "agy exited ({exit_code:?}) without result (agy {}): {tail}",
-                    self.agy_version
-                ),
+                message: format!("agy exited ({exit_code:?}) without result (agy {}): {tail}", self.agy_version),
             }));
         }
         out
     }
 }
+
+#[cfg(test)]
+mod tests;

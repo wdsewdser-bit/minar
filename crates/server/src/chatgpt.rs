@@ -17,8 +17,7 @@ impl ProviderRegistry {
 
     fn register_chatgpt_route(&self, logged_in: bool, models: Vec<String>) {
         let resolver = self.store().map(|s| {
-            Arc::new(crate::image_resolver::StoreImageResolver(s))
-                as Arc<dyn harness_providers::ImageResolver>
+            Arc::new(crate::image_resolver::StoreImageResolver(s)) as Arc<dyn harness_providers::ImageResolver>
         });
         self.register(ProviderEntry {
             id: "chatgpt".into(),
@@ -37,7 +36,9 @@ impl ProviderRegistry {
         let registry = Arc::downgrade(self);
         tokio::spawn(async move {
             while changes.changed().await.is_ok() {
-                let Some(active) = registry.upgrade() else { break; };
+                let Some(active) = registry.upgrade() else {
+                    break;
+                };
                 if let Some(mut state) = active.catalog.state_of("chatgpt") {
                     state["thinking_capabilities"] = json!({});
                     state["models_stale"] = json!(true);
@@ -51,25 +52,24 @@ impl ProviderRegistry {
     pub async fn check_chatgpt(&self) -> Value {
         let status = self.chatgpt.status().await;
         let logged_in = status.as_ref().is_ok_and(|s| s["logged_in"] == true);
-        let discovery = if logged_in {
-            self.chatgpt.discover().await
-        } else {
-            Err(harness_providers::chatgpt::AuthError::LoginRequired)
-        };
+        let discovery = if logged_in { self.chatgpt.discover().await } else { Err(AuthError::LoginRequired) };
         use harness_providers::chatgpt::AuthError;
         if matches!(discovery, Err(AuthError::DiscoverySuperseded)) {
-            return self.catalog.state_of("chatgpt").unwrap_or_else(|| json!({
-                "provider_id": "chatgpt", "conversation_status": "checking", "available": false
-            }));
+            return self.catalog.state_of("chatgpt").unwrap_or_else(|| {
+                json!({
+                    "provider_id": "chatgpt", "conversation_status": "checking", "available": false
+                })
+            });
         }
         let models = self.chatgpt.models();
-        let stale = logged_in && !models.is_empty()
+        let stale = logged_in
+            && !models.is_empty()
             && matches!(discovery, Err(AuthError::Temporary | AuthError::KeyringUnavailable));
         let available = logged_in && (discovery.is_ok() || stale);
         let reason = if stale {
-            "ChatGPT 模型目录暂时无法刷新，沿用当前账号上次确认的能力".into()
+            "The ChatGPT model catalogue cannot be read now; what was last confirmed for this account is used".into()
         } else if available {
-            "ChatGPT 已登录，模型已从订阅端点获取".into()
+            "Signed in to ChatGPT; the models come from the subscription".into()
         } else {
             discovery
                 .err()
@@ -86,12 +86,7 @@ impl ProviderRegistry {
     }
 }
 impl RuntimeService {
-    pub async fn chatgpt_command(
-        &self,
-        device: &Device,
-        method: &str,
-        params: Value,
-    ) -> Result<Value> {
+    pub async fn chatgpt_command(&self, device: &Device, method: &str, params: Value) -> Result<Value> {
         device.require(harness_types::DeviceScope::Manage)?;
         let session = &self.registry.chatgpt;
         let result = match method {
@@ -102,23 +97,20 @@ impl RuntimeService {
                     Ok(()) => session.status().await,
                     Err(error) => Err(error),
                 }
-            },
+            }
             "chatgpt.set_auto_rotate" => {
                 let enabled = params["enabled"].as_bool().ok_or_else(Error::invalid)?;
                 match session.set_auto_rotate(enabled).await {
                     Ok(()) => session.status().await,
                     Err(error) => Err(error),
                 }
-            },
+            }
             "chatgpt.login" | "chatgpt.add" => match params["method"].as_str().unwrap_or("browser") {
                 "browser" => session.browser_begin(method == "chatgpt.add").await,
                 "device" => session.device_begin(method == "chatgpt.add").await,
                 _ => return Err(Error::invalid()),
             },
-            "chatgpt.import" => session
-                .import_codex()
-                .await
-                .map(|_| json!({"imported":true})),
+            "chatgpt.import" => session.import_codex().await.map(|_| json!({"imported":true})),
             "chatgpt.logout" => match session.logout().await {
                 Ok(()) => session.status().await,
                 Err(error) => Err(error),
@@ -130,8 +122,11 @@ impl RuntimeService {
                 } else {
                     session.delete_account(key).await
                 };
-                match changed { Ok(()) => session.status().await, Err(error) => Err(error) }
-            },
+                match changed {
+                    Ok(()) => session.status().await,
+                    Err(error) => Err(error),
+                }
+            }
             _ => return Err(Error::invalid()),
         }
         .map_err(|e| match e {
@@ -141,9 +136,7 @@ impl RuntimeService {
             harness_providers::chatgpt::AuthError::InvalidConfig => {
                 Error::rpc(-32602, "CHATGPT_CALLBACK_PORT_BUSY_USE_DEVICE_LOGIN")
             }
-            harness_providers::chatgpt::AuthError::InvalidTokens => {
-                Error::rpc(-32019, "CHATGPT_INVALID_CREDENTIALS")
-            }
+            harness_providers::chatgpt::AuthError::InvalidTokens => Error::rpc(-32019, "CHATGPT_INVALID_CREDENTIALS"),
             harness_providers::chatgpt::AuthError::AccountNotFound => Error::rpc(-32602, "CHATGPT_ACCOUNT_NOT_FOUND"),
             _ => Error::rpc(-32019, "CHATGPT_LOGIN_FAILED"),
         })?;
@@ -151,12 +144,10 @@ impl RuntimeService {
             || method == "chatgpt.logout"
             || method == "chatgpt.switch"
             || method == "chatgpt.delete"
-            || method == "chatgpt.status"
-                && result["logged_in"] == true
-                && self.registry.chatgpt.models().is_empty()
+            || method == "chatgpt.status" && result["logged_in"] == true && self.registry.chatgpt.models().is_empty()
         {
             self.registry.check_chatgpt().await;
-            self.refresh_catalog_sessions().await?;
+            self.refresh_catalog_sessions().await;
         }
         Ok(result)
     }

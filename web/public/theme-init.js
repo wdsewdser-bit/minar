@@ -1,9 +1,14 @@
-// 首帧前应用主题，避免闪烁 / Apply the saved theme before first paint.
-// 外置脚本以满足 CSP script-src 'self' / External file so CSP script-src 'self' allows it.
+// Applies the saved theme and language before the first paint, so that the page does not flash in another one.
+// This is a file of its own because the content security policy allows no inline scripts.
 try {
-  var t = localStorage.getItem("harness.theme") || "dark";
-  if (t === "system") t = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
-  if (t === "light" || t === "dark" || t === "charcoal") document.documentElement.dataset.theme = t;
-  var a = localStorage.getItem("harness.accent");
-  if (a === "teal" || a === "indigo" || a === "terra" || a === "graphite") document.documentElement.dataset.accent = a;
+  // Releases before 1.0 saved these as harness.*, see src/lib/stored.ts.
+  var saved = function (name) {
+    return localStorage.getItem("minar." + name) || localStorage.getItem("harness." + name);
+  };
+  if (saved("language") === "zh") document.documentElement.lang = "zh-CN";
+  var theme = saved("theme") || "dark";
+  if (theme === "system") theme = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+  if (/^(light|dark|charcoal)$/.test(theme)) document.documentElement.dataset.theme = theme;
+  var accent = saved("accent");
+  if (/^(teal|indigo|terra|graphite)$/.test(accent)) document.documentElement.dataset.accent = accent;
 } catch (e) {}
