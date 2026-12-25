@@ -181,8 +181,8 @@ impl RuntimeService {
         if let Some(sid) = memory_session.as_deref() {
             let pending = self.store.read_with(|c| harness_store::part_packing::pending_runs_for(c, Some(sid)))?;
             for (sid, run) in pending {
-                if let Err(error) = persistence::compact_turn_parts(&self.dispatcher, &sid, &run) {
-                    eprintln!("recovery part compaction failed for {sid}/{run}: {error}");
+                if let Err(error) = persistence::pack_turn_parts(&self.dispatcher, &sid, &run) {
+                    eprintln!("recovery part packing failed for {sid}/{run}: {error}");
                 }
             }
         }

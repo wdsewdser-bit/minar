@@ -50,7 +50,7 @@ pub fn append_in_tx(tx: &Transaction<'_>, event: &NewEvent<'_>) -> Result<Append
 }
 
 /// Appends the row and updates everything derived from it: links to output blobs, the mark that a
-/// streamed part waits for compaction, and the usage tables.
+/// streamed part waits to be packed, and the usage tables.
 pub fn append_projected_in_tx(tx: &Transaction<'_>, event: &NewEvent<'_>) -> Result<AppendedEvent, StoreError> {
     let appended = append_in_tx(tx, event)?;
     link_event_blobs_in_tx(tx, event.event_id, event.payload)?;
