@@ -140,16 +140,16 @@ export function createBridgeServer({
         }
 
         case "hot_arm":
-          await sendResponse(id, session.hotArm(params));
+          await sendResponse(id, session.hot.arm(params));
           break;
         case "hot_park_stream":
-          await sendResponse(id, session.hotParkStream(params));
+          await sendResponse(id, session.hot.parkStream(params));
           break;
         case "hot_park_wait":
-          await sendResponse(id, session.hotParkWait(params));
+          await sendResponse(id, session.hot.parkWait(params));
           break;
         case "hot_fence": {
-          await session.hotFreeze(params);
+          await session.hot.freeze(params);
           // Enqueue the final control response *before* the ordered marker.
           // This is only a stream fence; persistence is acknowledged by the brain.
           const response = sendResponse(id, { fenced: true });
@@ -159,7 +159,7 @@ export function createBridgeServer({
         }
         case "hot_release":
         case "hot_terminate":
-          await sendResponse(id, session.hotRelease(params, op === "hot_terminate"));
+          await sendResponse(id, session.hot.release(params, op === "hot_terminate"));
           break;
 
         case "usage":
@@ -291,7 +291,7 @@ export function createBridgeServer({
   };
 
   const onError = (err) => {
-    session.endHotGate("stdin_error");
+    session.hot.end("stdin_error");
     if (!stderr.writableEnded && !stderr.destroyed) {
       stderr.write(`[claude-bridge] stdin error: ${err?.message || err}\n`);
     }
@@ -319,7 +319,7 @@ export async function finishBridgeOnEof(server, { exit = (code) => process.exit(
   try {
     // A keeper EOF is terminal (unlike a brain detaching from the keeper).
     // Unblock callbacks before waiting on any dispatch that might depend on them.
-    server.session.endHotGate("stdin_eof");
+    server.session.hot.end("stdin_eof");
     // Drain already queued writes first: an in-flight dispatch can itself be awaiting a stuck write.
     await server.flushStdout();
     await server.waitForInFlight();
