@@ -1744,14 +1744,11 @@ fn decode_mcp_call_result(server: &str, tool: &str, result: Value, store: Option
         }
     }
 
-    if let Some(sc) = structured {
-        if let Ok(sc_json) = serde_json::to_string(&sc) {
-            if text_parts.is_empty() {
-                text_parts.push(sc_json);
-            } else {
-                text_parts.push(format!("[structuredContent] {sc_json}"));
-            }
-        }
+    // The specification asks servers to send the same value in a text block as well.
+    let sent =
+        |value: &Value| text_parts.iter().any(|text| serde_json::from_str::<Value>(text).is_ok_and(|v| v == *value));
+    if let Some(value) = structured.filter(|value| !sent(value)) {
+        text_parts.push(if text_parts.is_empty() { value.to_string() } else { format!("[structuredContent] {value}") });
     }
 
     if text_parts.is_empty() && !images.is_empty() {
@@ -1816,6 +1813,19 @@ mod tests {
             seen,
             [("image/gif", 258, 3, "mcp://shots/take/0.gif"), ("image/avif", 640, 480, "mcp://shots/take/1.png"),]
         );
+    }
+
+    #[test]
+    fn a_structured_result_reaches_the_model_once() {
+        let value = json!({"rows":[1, 2], "more":false});
+        let output = |text: &str| {
+            let content = json!([{"type":"text", "text":"2 rows"}, {"type":"text", "text":text}]);
+            let result = json!({"content":content, "structuredContent":value});
+            decode_mcp_call_result("db", "query", result, None).output
+        };
+        let same = r#"{ "more": false, "rows": [1, 2] }"#;
+        assert_eq!(output(same), format!("2 rows\n{same}"));
+        assert_eq!(output("done"), format!("2 rows\ndone\n[structuredContent] {value}"));
     }
 
     #[test]
