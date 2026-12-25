@@ -1076,9 +1076,9 @@ mod tests {
             steps.iter().map(|s| s["source"].as_str().unwrap()).collect::<Vec<_>>(),
             ["system", "agent", "system", "agent"]
         );
-        assert!(crate::makefun_deliver::carries_system_prompt(doc.to_string().as_bytes()));
+        assert!(crate::makefun::deliver::carries_system_prompt(doc.to_string().as_bytes()));
         let old = input();
-        assert!(!crate::makefun_deliver::carries_system_prompt(build_atif(&old).unwrap().to_string().as_bytes()));
+        assert!(!crate::makefun::deliver::carries_system_prompt(build_atif(&old).unwrap().to_string().as_bytes()));
     }
 
     #[test]

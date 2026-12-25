@@ -281,7 +281,7 @@ pub fn plan_sessions(
         // Claude 通道的回合走 Claude 的 jsonl（只定位路径）；其余通道的回合由 Minar 导出 ATIF。两者时间段不重叠。
         let mut included = false;
         let prefix = repo.map(|r| format!("{}/", norm_path(&r.to_string_lossy())));
-        let keep_repo = |changes: &mut Vec<crate::makefun_atif::ChangeRow>| {
+        let keep_repo = |changes: &mut Vec<super::atif::ChangeRow>| {
             if let Some(prefix) = &prefix {
                 changes.retain(|c| norm_path(&c.path).starts_with(prefix.as_str()));
             }
@@ -302,20 +302,15 @@ pub fn plan_sessions(
                 let (parent, cwd): (Option<String>, String) = db
                     .query_row("SELECT s.parent_session_id, COALESCE(w.path_display,'') FROM session s LEFT JOIN workspace w ON w.id=s.workspace_id WHERE s.id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))
                     .unwrap_or((None, String::new()));
-                let windows = crate::makefun_atif::claude_windows(db, &id).unwrap_or_default();
-                let mut changes = crate::makefun_atif::load_changes(db, root_dir, &id, &windows).unwrap_or_default();
+                let windows = super::atif::claude_windows(db, &id).unwrap_or_default();
+                let mut changes = super::atif::load_changes(db, root_dir, &id, &windows).unwrap_or_default();
                 keep_repo(&mut changes);
                 let mut seen = std::collections::HashSet::new();
                 let (mut assistant, mut user, mut derived, mut exported) = (0, 0, 0, 0);
                 for (n, file) in files.iter().enumerate() {
-                    let Some((doc, stats)) = crate::makefun_claude::build_claude_atif(
-                        file,
-                        &id,
-                        parent.as_deref(),
-                        &cwd,
-                        &changes,
-                        &mut seen,
-                    ) else {
+                    let Some((doc, stats)) =
+                        super::claude::build_claude_atif(file, &id, parent.as_deref(), &cwd, &changes, &mut seen)
+                    else {
                         continue;
                     };
                     // 最新窗口沿用原文件名，更早的窗口按先后编号。
@@ -338,7 +333,7 @@ pub fn plan_sessions(
                 }
             }
         }
-        let atif = crate::makefun_atif::fetch_input(db, root_dir, &id).ok().flatten().and_then(|mut i| {
+        let atif = super::atif::fetch_input(db, root_dir, &id).ok().flatten().and_then(|mut i| {
             // 只保留作品仓库里的文件改动，仓库外的临时文件不进记录。
             if let Some(repo) = repo {
                 let prefix = format!(
@@ -347,7 +342,7 @@ pub fn plan_sessions(
                 );
                 i.changes.retain(|c| c.path.replace('\\', "/").to_ascii_lowercase().starts_with(&prefix));
             }
-            crate::makefun_atif::build_atif(&i)
+            super::atif::build_atif(&i)
         });
         if let Some(doc) = atif {
             plan.atif.push((format!("minar-{id}.atif.json"), doc.to_string()));

@@ -104,7 +104,7 @@ use tool_dispatch::off_worker;
 pub(crate) use tool_dispatch::HIGH_CONTEXT_STALL_MESSAGE;
 mod image_gen;
 mod run_code_host;
-use harness_server_export::{makefun_atif, makefun_deliver};
+use harness_server_export::makefun::{atif as makefun_atif, deliver as makefun_deliver};
 mod team_receipts;
 use run_code_host::format_run_code_failure_json;
 use run_code_host::SessionRunCodeHost;

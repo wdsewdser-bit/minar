@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use crate::makefun_atif::ChangeRow;
+use super::atif::ChangeRow;
 
 const MAX_RESULT_CHARS: usize = 1_000_000;
 
@@ -265,7 +265,7 @@ pub fn parse_lines(
             .unwrap_or(*ts);
         let ts = (*ts).min(first_item);
         first = ts;
-        steps.push(json!({"step_id": 1, "timestamp": crate::makefun_atif::iso(ts), "source": "system", "message": text, "extra": {"system_prompt": true, "message_id": "system-prompt"}}));
+        steps.push(json!({"step_id": 1, "timestamp": super::atif::iso(ts), "source": "system", "message": text, "extra": {"system_prompt": true, "message_id": "system-prompt"}}));
     }
     let mut models: Vec<String> = Vec::new();
     for (ii, item) in items.iter().enumerate() {
@@ -274,7 +274,7 @@ pub fn parse_lines(
                 stats.user += 1;
                 first = first.min(u.ts_ms);
                 last = last.max(u.ts_ms);
-                let mut step = json!({"step_id": steps.len() + 1, "timestamp": crate::makefun_atif::iso(u.ts_ms), "source": "user", "message": u.text, "extra": {"message_id": u.id}});
+                let mut step = json!({"step_id": steps.len() + 1, "timestamp": super::atif::iso(u.ts_ms), "source": "user", "message": u.text, "extra": {"message_id": u.id}});
                 if u.injected {
                     step["extra"]["injected"] = json!(true);
                 }
@@ -291,13 +291,13 @@ pub fn parse_lines(
                             "tool_call_id": format!("minar-change-{}", ch.change_id),
                             "function_name": "write",
                             "arguments": {"file_path": ch.path, "content": ch.content},
-                            "extra": {"derived_from": "minar file.change event", "change_id": ch.change_id, "parent_call_id": c.id, "timestamp": crate::makefun_atif::iso(ch.at_ms)},
+                            "extra": {"derived_from": "minar file.change event", "change_id": ch.change_id, "parent_call_id": c.id, "timestamp": super::atif::iso(ch.at_ms)},
                         }));
                     }
                 }
                 let mut step = json!({
                     "step_id": steps.len() + 1,
-                    "timestamp": crate::makefun_atif::iso(a.ts_ms),
+                    "timestamp": super::atif::iso(a.ts_ms),
                     "source": "agent",
                     "message": a.texts.join("\n\n"),
                     "extra": {"model_provider": "claude", "message_id": a.message_id},
@@ -323,7 +323,7 @@ pub fn parse_lines(
                 if !a.results.is_empty() {
                     let results: Vec<Value> = a.results.iter().map(|(id, text, is_err, ms)| {
                         last = last.max(*ms);
-                        json!({"source_call_id": id, "content": text, "extra": {"timestamp": crate::makefun_atif::iso((*ms).max(a.ts_ms)), "is_error": is_err}})
+                        json!({"source_call_id": id, "content": text, "extra": {"timestamp": super::atif::iso((*ms).max(a.ts_ms)), "is_error": is_err}})
                     }).collect();
                     step["observation"] = json!({ "results": results });
                 }
@@ -337,7 +337,7 @@ pub fn parse_lines(
         }
     }
     let uuid = session_uuid.unwrap_or_else(|| minar_session.to_owned());
-    let mut mk = json!({"cwd": cwd, "first_at": crate::makefun_atif::iso(first), "last_at": crate::makefun_atif::iso(last), "minar_session_id": minar_session});
+    let mut mk = json!({"cwd": cwd, "first_at": super::atif::iso(first), "last_at": super::atif::iso(last), "minar_session_id": minar_session});
     if let Some(p) = parent {
         mk["parent_session_id"] = json!(p);
     }
