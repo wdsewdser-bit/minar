@@ -5,7 +5,8 @@
 //! - Keeps all earlier thinking: clearing a block ends the cache from there on. `clear_thinking_20251015` is only sent
 //!   when stripping is asked for.
 //! - Replays `signature_delta` and `redacted_thinking` as captured and never makes up thinking without a signature.
-//! - Adds the beta header `context-management-2025-06-27` once if the request has `context_management`.
+//! - Models that send no summary while they think are asked for titles, or for summaries where titles are refused.
+//! - Names each beta that the request needs once in the header `anthropic-beta`.
 //! - At most 4 `cache_control` breakpoints: at the borders of the stable layers and at the end of the request, never on
 //!   a thinking block.
 //! - An early end of the stream is an error. 5m and 1h cache writes are reported apart.
@@ -25,8 +26,9 @@ use tokio_util::sync::CancellationToken;
 use crate::capabilities::{CapabilityTable, DEFAULT_NATIVE_CACHE_TTL_SECS};
 use crate::keeper_http::NativeDecoderSpec;
 use crate::native::{required_key, NativeProtocol, NativeProvider, NativeRequest, PayloadContext};
+use crate::optional_part::{Headers, OptionalPart};
 use crate::stream::{ClientOptions, HttpRequestSpec, HttpTimeoutConfig, RetryPolicy};
-use crate::{resolve_v1_endpoint, BoxFuture, RequestBody};
+use crate::{resolve_v1_endpoint, BoxFuture};
 
 pub use cache::MAX_ANTHROPIC_CACHE_BREAKPOINTS;
 pub use decoder::AnthropicStreamDecoder;
@@ -37,6 +39,8 @@ mod tests;
 
 /// Required `anthropic-beta` header for `context_management`.
 pub const ANTHROPIC_CONTEXT_MANAGEMENT_BETA: &str = "context-management-2025-06-27";
+/// Needed to ask for titles, and to be told how much was thought so far.
+const THINKING_TITLES_BETAS: [&str; 2] = ["thinking-display-titles-2026-12-01", "thinking-token-count-2026-05-13"];
 
 /// Configuration of the adapter. `Debug` hides `api_key`.
 #[derive(Clone)]
@@ -99,6 +103,7 @@ impl Default for AnthropicConfig {
 /// The Messages API of Anthropic and of endpoints that speak it.
 pub struct AnthropicMessages {
     config: AnthropicConfig,
+    titles: OptionalPart,
 }
 
 pub type AnthropicProvider = NativeProvider<AnthropicMessages>;
@@ -107,7 +112,7 @@ impl NativeProtocol for AnthropicMessages {
     type Config = AnthropicConfig;
 
     fn new(config: AnthropicConfig) -> Self {
-        Self { config }
+        Self { config, titles: OptionalPart::new(payload::ask_for_summaries, payload::may_refuse_titles) }
     }
 
     fn config(&self) -> &AnthropicConfig {
@@ -141,15 +146,17 @@ impl NativeProtocol for AnthropicMessages {
         _: &CancellationToken,
     ) -> BoxFuture<Result<NativeRequest, ProviderError>> {
         let config = &self.config;
-        let request = config.headers(&wire.payload).map(|headers| {
-            let spec = HttpRequestSpec {
-                url: resolve_v1_endpoint(&config.base_url, "messages"),
-                headers,
-                body: RequestBody::new(&wire.payload),
-            };
+        let request = required_key(&config.api_key, "Anthropic").map(|api_key| {
+            let headers_of = |payload: &Value| config.headers(api_key, payload);
+            let mut payload = wire.payload;
+            self.titles.leave_out_if_refused(&mut payload);
+            let headers = headers_of(&payload);
+            let (body, without_titles) = self.titles.write(payload);
+            let spec = HttpRequestSpec { url: resolve_v1_endpoint(&config.base_url, "messages"), headers, body };
             NativeRequest {
                 timeouts: config.http_timeouts,
                 retry_policy: config.retry_policy.clone(),
+                without_part: without_titles.map(|without| without.with_headers(headers_of)),
                 ..NativeRequest::new(spec, NativeDecoderSpec::Anthropic { quota_bucket_id: bucket.0 })
             }
         });
@@ -158,18 +165,18 @@ impl NativeProtocol for AnthropicMessages {
 }
 
 impl AnthropicConfig {
-    /// A payload that edits the context needs a beta header. Each beta is named once.
-    fn headers(&self, payload: &Value) -> Result<Vec<(String, String)>, ProviderError> {
-        let api_key = required_key(&self.api_key, "Anthropic")?;
+    /// With the betas that the payload needs, each of them named once.
+    fn headers(&self, api_key: &str, payload: &Value) -> Headers {
         let mut headers = vec![
             ("content-type".to_owned(), "application/json".to_owned()),
             ("x-api-key".to_owned(), api_key.to_owned()),
             ("anthropic-version".to_owned(), self.anthropic_version.clone()),
         ];
-        let needed = payload.get("context_management").map(|_| ANTHROPIC_CONTEXT_MANAGEMENT_BETA);
+        let edits = payload.get("context_management").map(|_| ANTHROPIC_CONTEXT_MANAGEMENT_BETA);
+        let titles = payload::asks_for_titles(payload).then_some(THINKING_TITLES_BETAS);
         let configured = self.beta_headers.iter().flat_map(|names| names.split(',')).map(str::trim);
         let mut betas = Vec::new();
-        for beta in configured.chain(needed) {
+        for beta in configured.chain(edits).chain(titles.into_iter().flatten()) {
             if !beta.is_empty() && !betas.contains(&beta) {
                 betas.push(beta);
             }
@@ -177,7 +184,7 @@ impl AnthropicConfig {
         if !betas.is_empty() {
             headers.push(("anthropic-beta".to_owned(), betas.join(",")));
         }
-        Ok(headers)
+        headers
     }
 }
 

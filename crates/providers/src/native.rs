@@ -15,7 +15,7 @@ use crate::gemini_native::open_gemini_stream;
 use crate::keeper_http::{
     current_native_stream_context, open_keeper_model_stream, NativeDecoderSpec, NativeStreamContext,
 };
-use crate::optional_part::WithoutPart;
+use crate::optional_part::{Headers, WithoutPart};
 use crate::stream::{
     current_retry_observer, open_model_stream, ClientOptions, HttpRequestSpec, HttpTimeoutConfig, HttpTransport,
     ReqwestTransport, RetryObserver, RetryPolicy, MAX_HEADER_TIMEOUT_RETRY_TOTAL,
@@ -226,9 +226,12 @@ impl NativeRequest {
             return self.send(keeper, transport, cancel).await;
         };
         let whole = self.spec.body.clone();
-        let send = move |body| -> BoxFuture<Result<ModelStream, ProviderError>> {
+        let send = move |body, headers: Option<Headers>| -> BoxFuture<Result<ModelStream, ProviderError>> {
             let mut request = self.clone();
             request.spec.body = body;
+            if let Some(headers) = headers {
+                request.spec.headers = headers;
+            }
             Box::pin(request.send(keeper.clone(), Arc::clone(&transport), cancel.clone()))
         };
         without_part.open_after(whole, send).await

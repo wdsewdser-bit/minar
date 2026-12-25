@@ -173,7 +173,8 @@ export function buildSdkOptions(overrides = {}) {
   if (systemPrompt !== undefined && systemPrompt !== null) opts.systemPrompt = systemPrompt;
   if (effort !== undefined && effort !== null) opts.effort = effort;
   if (maxThinkingTokens !== undefined && maxThinkingTokens !== null) opts.maxThinkingTokens = maxThinkingTokens;
-  // Non-interactive CC defaults to omitted: request public summaries, not hidden reasoning.
+  // Non-interactive CC defaults to omitted: request public summaries, not hidden reasoning. It knows no titles, and
+  // the API refuses its "highlights" outside of sessions that Anthropic hosts, which would leave no thinking at all.
   // extraArgs preserves the existing adaptive/budget semantics of maxThinkingTokens.
   if (maxThinkingTokens !== 0) opts.extraArgs["thinking-display"] = "summarized";
   if (resume) opts.resume = resume;

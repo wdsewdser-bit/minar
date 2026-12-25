@@ -17,6 +17,7 @@ use crate::stream::{commits_output, current_retry_observer, with_retry_observer}
 use crate::{BoxFuture, ModelStream, RequestBody};
 
 type Opening = BoxFuture<Result<ModelStream, ProviderError>>;
+pub(crate) type Headers = Vec<(String, String)>;
 
 #[derive(Clone)]
 pub(crate) struct OptionalPart {
@@ -44,7 +45,7 @@ impl OptionalPart {
     pub fn write(&self, mut body: Value) -> (RequestBody, Option<WithoutPart>) {
         self.leave_out_if_refused(&mut body);
         let whole = RequestBody::new(&body);
-        let without = (self.remove)(&mut body).then(|| WithoutPart { part: self.clone(), body });
+        let without = (self.remove)(&mut body).then(|| WithoutPart { part: self.clone(), body, headers: None });
         (whole, without)
     }
 }
@@ -54,22 +55,29 @@ impl OptionalPart {
 pub(crate) struct WithoutPart {
     part: OptionalPart,
     body: Value,
+    headers: Option<Headers>,
 }
 
 impl WithoutPart {
+    /// For a part that some of the headers belong to: `headers` writes those of the body without it.
+    pub fn with_headers(mut self, headers: impl FnOnce(&Value) -> Headers) -> Self {
+        self.headers = Some(headers(&self.body));
+        self
+    }
+
     /// Opens a stream for `whole`. `send` is called again without the part when the endpoint refuses the request before
-    /// it says anything else.
+    /// it says anything else, and gets the headers of that request if they are not the same.
     pub async fn open_after(
         self,
         whole: RequestBody,
-        send: impl Fn(RequestBody) -> Opening + Send + 'static,
+        send: impl Fn(RequestBody, Option<Headers>) -> Opening + Send + 'static,
     ) -> Result<ModelStream, ProviderError> {
-        let Self { part, body } = self;
+        let Self { part, body, headers } = self;
         let model = model_of(&body).to_owned();
         let observer = current_retry_observer();
-        let opening = send(whole);
+        let opening = send(whole, None);
         let send_without = move || -> Opening {
-            let again = send(RequestBody::new(&body));
+            let again = send(RequestBody::new(&body), headers);
             match observer {
                 Some(observer) => Box::pin(with_retry_observer(observer, again)),
                 None => again,
@@ -183,7 +191,7 @@ mod tests {
         let replies = Mutex::new(VecDeque::from(replies));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&requests);
-        let send = move |body: RequestBody| -> Opening {
+        let send = move |body: RequestBody, _| -> Opening {
             let body = body.json();
             assert_eq!(body["kept"], true, "only the part goes");
             seen.lock().unwrap().push(body.get("extra").is_some());
@@ -193,7 +201,7 @@ mod tests {
         let (whole, without) = part.write(body);
         let opened = match without {
             Some(without) => without.open_after(whole, send).await,
-            None => send(whole).await,
+            None => send(whole, None).await,
         };
         let answer = match opened {
             Ok(mut stream) => {
@@ -216,9 +224,13 @@ mod tests {
     #[tokio::test]
     async fn a_refusal_of_the_part_sends_the_request_once_more_without_it_and_is_remembered_for_the_model() {
         // Before the stream opens, or as its first item, with or without metadata in front of it.
-        let metadata = ModelEvent::ContextSnapshot { input_tokens: 1 };
-        let refusals: [Reply; 3] =
-            [Err(refusal(REFUSED)), Ok(vec![Err(refusal(REFUSED))]), Ok(vec![Ok(metadata), Err(refusal(REFUSED))])];
+        let metadata =
+            [ModelEvent::ContextSnapshot { input_tokens: 1 }, ModelEvent::ThinkingProgress { estimated_tokens: 50 }];
+        let refusals: [Reply; 3] = [
+            Err(refusal(REFUSED)),
+            Ok(vec![Err(refusal(REFUSED))]),
+            Ok(metadata.map(Ok).into_iter().chain([Err(refusal(REFUSED))]).collect()),
+        ];
         for refused in refusals {
             let shape = format!("{refused:?}");
             let part = extra();
