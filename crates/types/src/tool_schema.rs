@@ -68,7 +68,7 @@ pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
 }
 
 /// Notes appended to the run_code description for enabled extras; empty (byte-identical) when all are off.
-pub fn run_code_feature_notes(features: &HarnessFeatures) -> String {
+fn run_code_feature_notes(features: &HarnessFeatures) -> String {
     let mut lines: Vec<&str> = Vec::new();
     if features.trace_bundling {
         lines.push("- When a failed h.bash prints a stack trace, the result carries trace_bundle {frames, folded_external_frames, truncated, evidence_ref}: workspace source snippets around each frame, so you need not re-read those files.");
@@ -114,8 +114,8 @@ pub fn readonly_tool_allowed(name: &str, allow_session_logs: bool) -> bool {
     matches!(name, "read" | "grep" | "glob" | "evidence_slice") || (allow_session_logs && name == "session_logs")
 }
 
-/// Bridge surface is always classic + run_code, without actor-only effort/history.
-/// Also used by native readonly subagents, which enforce the same helper policy.
+/// The classic tools for a program that calls them over MCP. The server narrows them to the surface of a session, and adds
+/// `effort` where the program can follow it. Also used by native readonly subagents, which enforce the same helper policy.
 pub fn bridge_tool_definitions(
     readonly: bool,
     browser_enabled: bool,
@@ -127,19 +127,19 @@ pub fn bridge_tool_definitions(
     tools.retain(|tool| {
         let name = tool["name"].as_str().expect("tool name");
         if readonly {
-            matches!(name, "report_blocker" | "report_safety_block" | "ask_parent")
+            matches!(name, "report_blocker" | "report_safety_block" | "ask_parent" | "run_code")
                 || readonly_tool_allowed(name, allow_session_logs)
         } else {
-            !matches!(name, "effort" | "history") && !(name == "subagent" && disable_subagent)
+            name != "effort" && !(name == "subagent" && disable_subagent)
         }
     });
+    let mut run_code = tools.pop().expect("run_code is the last of the classic tools");
     if browser_enabled && !readonly {
         tools.push(crate::browser::tool_schema());
     }
     if allow_session_logs {
         tools.push(session_logs_tool_schema());
     }
-    let mut run_code = run_code_tool_schema();
     if readonly {
         let logs = if allow_session_logs { ", and h.session_logs({limit?, only_errors?, keyword?})" } else { "" };
         run_code["description"] = json!(format!(
@@ -250,7 +250,7 @@ pub fn report_tool_schema() -> Value {
     })
 }
 
-pub fn run_code_tool_schema() -> Value {
+fn run_code_tool_schema() -> Value {
     json!({
         "name": "run_code",
         "description": RUN_CODE_DESCRIPTION.trim_end(),
@@ -272,10 +272,6 @@ pub fn run_code_tool_schema() -> Value {
                     "minimum": 1000,
                     "maximum": 50000,
                     "description": "Output cap in chars (default 8000)."
-                },
-                "rationale": {
-                    "type": "string",
-                    "description": "Operation note: purpose of this step, approaches not being used, and expected result. At least 15 non-whitespace characters when enabled."
                 },
                 "squash_transaction": {
                     "type": "boolean",
@@ -555,23 +551,10 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
                 subagent_tool_schema(),
                 glob_tool_schema(),
                 effort_tool_schema(),
-                {
-                    "name": "history",
-                    "description": "Query session event history by sequence range or keyword.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "seq": { "type": "integer", "minimum": 0 },
-                            "from_seq": { "type": "integer", "minimum": 0 },
-                            "to_seq": { "type": "integer", "minimum": 0 },
-                            "keyword": { "type": "string" }
-                        },
-                        "additionalProperties": false
-                    }
-                },
                 report_blocker_tool_schema(),
                 report_safety_block_tool_schema(),
-                ask_parent_tool_schema()
+                ask_parent_tool_schema(),
+                run_code_tool_schema()
             ]
         }),
     }

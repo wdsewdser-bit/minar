@@ -55,23 +55,7 @@ pub(in crate::runtime_bridge) fn build_writable_subagent_schema(
 ) -> Value {
     let mut schema = tool_surface_for_features(features);
     if let Some(tools) = schema["tools"].as_array_mut() {
-        tools.retain(|t| {
-            t["name"].as_str().is_some_and(|n| {
-                (matches!(n, "report" | "report_blocker" | "report_safety_block" | "ask_parent")
-                    || is_supported_gateway_tool(n))
-                    && !matches!(n, "subagent" | "effort")
-            })
-        });
-        if !tools.iter().any(|t| t["name"] == "run_code") {
-            let mut rc = harness_types::features::run_code_tool_schema();
-            let notes = harness_types::features::run_code_feature_notes(features);
-            if !notes.is_empty() {
-                let base = rc["description"].as_str().unwrap_or_default().to_owned();
-                rc["description"] = json!(format!("{base}{notes}"));
-            }
-            harness_types::features::apply_rationale_schema(&mut rc);
-            tools.push(rc);
-        }
+        tools.retain(|tool| !matches!(tool["name"].as_str(), Some("subagent" | "effort")));
         tools.extend(external_mcp_tools.iter().cloned());
     }
     schema
