@@ -1,19 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 
-use futures_core::Stream;
-use harness_types::{BackendEvent, ProviderError, RequestCapabilities, ThinkingLevel};
+use harness_types::{RequestCapabilities, ThinkingLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
 use super::protocol::ClaudeStreamParser;
 use super::{BridgeProcessClient, TailStripGuard};
+use crate::bridge_turn::TurnControl;
 use crate::{ClaudeChannel, ClaudeSelfCheckReport, ClaudeSelfCheckWarning, SpawnedClaudeBridge};
 
 #[cfg(test)]
@@ -76,8 +73,8 @@ pub(super) struct ClaudeSessionState {
     pub(super) last_safe_rewind_anchor: Option<String>,
     pub(super) last_assistant_uuid: Option<String>,
     pub(super) start_gate: Arc<tokio::sync::Mutex<()>>,
-    pub(super) pending_warnings: Vec<ClaudeSelfCheckWarning>,
-    pub(super) emitted_startup_warnings: bool,
+    /// What the self-check of a new process found, for the first turn that runs in it.
+    pub(super) startup_warnings: Vec<ClaudeSelfCheckWarning>,
     pub(super) process: Option<Arc<BridgeProcessClient>>,
     pub(super) process_channel: ClaudeChannel,
     // Set only on adoption; never pushed into a hot handoff manifest.
@@ -261,27 +258,10 @@ impl ClaudeRunningBatch {
 }
 
 #[derive(Clone)]
-pub(super) struct ActiveClaudeTurnControl {
+pub(super) struct ActiveClaudeTurn {
+    pub(super) control: TurnControl,
+    /// The deploy that parked the turn, if one did.
     pub(super) parked: Arc<tokio::sync::watch::Sender<Option<u64>>>,
-    pub(super) run_id: String,
-    pub(super) cancel_tx: mpsc::UnboundedSender<()>,
-    pub(super) cancel_started: Arc<AtomicBool>,
-    /// Closes when the turn task exits, after the result frame or process cleanup.
-    pub(super) settled: tokio::sync::watch::Receiver<()>,
-    pub(super) done: Arc<Notify>,
-    pub(super) finished: Arc<AtomicBool>,
-    pub(super) process: Option<Arc<BridgeProcessClient>>,
+    pub(super) process: Arc<BridgeProcessClient>,
     pub(super) tool_cancel: CancellationToken,
-}
-
-pub(super) struct ChannelBackendStream {
-    pub(super) rx: mpsc::UnboundedReceiver<Result<BackendEvent, ProviderError>>,
-}
-
-impl Stream for ChannelBackendStream {
-    type Item = Result<BackendEvent, ProviderError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx)
-    }
 }

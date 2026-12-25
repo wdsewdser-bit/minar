@@ -27,19 +27,12 @@ impl ClaudeBridge {
     /// A cancelled run finishes in the runtime at once, while its interrupt and final
     /// result frame are still in flight; a run without a live bridge turn returns immediately.
     pub async fn turn_settled(&self, session_id: &str, run_id: &str) {
-        let settled = self
-            .active_turns
-            .lock()
-            .expect("active_turns")
-            .get(session_id)
-            .filter(|turn| turn.run_id == run_id)
-            .map(|turn| turn.settled.clone());
-        if let Some(mut settled) = settled {
-            // The turn task owns the sender, so its exit (even by panic) closes the channel.
-            let _ = tokio::time::timeout(self.config.shutdown_timeout + Duration::from_secs(2), async {
-                while settled.changed().await.is_ok() {}
-            })
-            .await;
+        let turn = {
+            let turns = self.active_turns.lock().expect("active_turns");
+            turns.get(session_id).map(|turn| turn.control.clone()).filter(|turn| turn.run_id() == run_id)
+        };
+        if let Some(turn) = turn {
+            turn.over_within(self.config.shutdown_timeout + Duration::from_secs(2)).await;
         }
     }
 

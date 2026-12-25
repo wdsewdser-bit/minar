@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use harness_types::ProviderError;
 
-pub(crate) use mcp_config::build_mcp_bundle;
+pub(crate) use mcp_config::{build_mcp_bundle, McpBundle};
 pub(crate) use quota::{apply_turn_sample, update_quota_cache, QuotaCache};
 pub(crate) use rpc::{BridgeOutputFrame, BridgeProcessClient, RunningKills, StartingClaudeTurn};
 

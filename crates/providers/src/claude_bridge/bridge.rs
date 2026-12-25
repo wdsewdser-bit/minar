@@ -12,23 +12,39 @@ use harness_types::{RequestCapabilities, ThinkingLevel};
 use serde_json::json;
 
 use super::{
-    ActiveClaudeTurnControl, ClaudeSessionEntry, ClaudeSessionState, QuotaCache, RunningKills,
-    SystemClaudeBridgeRunner, TailStripGuard,
+    ActiveClaudeTurn, ClaudeSessionEntry, ClaudeSessionState, QuotaCache, RunningKills, SystemClaudeBridgeRunner,
+    TailStripGuard,
 };
 use crate::{ClaudeBridgeConfig, ClaudeBridgeRunner, ClaudeChannel, ClaudeSelfCheckReport};
+
+/// The channel that new turns use, and what is known about it.
+pub(super) struct ChannelState {
+    pub(super) channel: ClaudeChannel,
+    capabilities: RequestCapabilities,
+    /// The last self-check of a process of this channel.
+    self_check: Option<ClaudeSelfCheckReport>,
+}
+
+impl ChannelState {
+    /// Takes over the result of a self-check, unless another channel was selected in the meantime.
+    fn publish(&mut self, checked: ClaudeChannel, report: &ClaudeSelfCheckReport) {
+        if self.channel == checked {
+            self.capabilities = report.capabilities.clone();
+            self.self_check = Some(report.clone());
+        }
+    }
+}
 
 /// Official Claude subscription bridge controller.
 pub struct ClaudeBridge {
     pub(super) config: ClaudeBridgeConfig,
-    pub(super) channel: Arc<Mutex<ClaudeChannel>>,
     pub(super) runner: Arc<dyn ClaudeBridgeRunner>,
-    pub(super) startup_selfcheck: Arc<Mutex<Option<ClaudeSelfCheckReport>>>,
+    pub(super) selected: Arc<Mutex<ChannelState>>,
     pub(super) quota: Arc<Mutex<QuotaCache>>,
     pub(super) interactive_quota: Arc<Mutex<QuotaCache>>,
     pub(super) usage_refreshing: Arc<AtomicBool>,
-    pub(super) capabilities: Arc<Mutex<RequestCapabilities>>,
     pub(super) sessions: Arc<Mutex<HashMap<String, Arc<ClaudeSessionEntry>>>>,
-    pub(super) active_turns: Arc<Mutex<HashMap<String, ActiveClaudeTurnControl>>>,
+    pub(super) active_turns: Arc<Mutex<HashMap<String, ActiveClaudeTurn>>>,
     pub(super) kills: RunningKills,
     pub(super) closing: Mutex<tokio::task::JoinSet<()>>,
     /// Per-session close tasks still stopping a keeper-owned bridge. The keeper
@@ -42,20 +58,19 @@ impl ClaudeBridge {
     }
 
     pub fn with_runner(config: ClaudeBridgeConfig, runner: Arc<dyn ClaudeBridgeRunner>) -> Self {
-        let mut caps = RequestCapabilities::claude_subscription();
+        let mut capabilities = RequestCapabilities::claude_subscription();
         if !config.enable_thinking_tail_strip {
-            caps.can_tail_strip_thinking = false;
-            caps.thinking_counts_in_later_input = true;
+            capabilities.can_tail_strip_thinking = false;
+            capabilities.thinking_counts_in_later_input = true;
         }
+        let selected = ChannelState { channel: ClaudeChannel::default(), capabilities, self_check: None };
         Self {
             config,
-            channel: Default::default(),
             runner,
-            startup_selfcheck: Arc::new(Mutex::new(None)),
+            selected: Arc::new(Mutex::new(selected)),
             quota: Arc::default(),
             interactive_quota: Arc::default(),
             usage_refreshing: Arc::new(AtomicBool::new(false)),
-            capabilities: Arc::new(Mutex::new(caps)),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
             kills: RunningKills::default(),
@@ -69,7 +84,7 @@ impl ClaudeBridge {
     }
 
     pub fn capabilities(&self) -> RequestCapabilities {
-        self.capabilities.lock().expect("capabilities").clone()
+        self.selected.lock().expect("channel state").capabilities.clone()
     }
 
     /// Effective request capabilities for one session, overlaid on the startup self-check.
@@ -83,22 +98,21 @@ impl ClaudeBridge {
     }
 
     pub fn channel(&self) -> ClaudeChannel {
-        *self.channel.lock().expect("Claude channel")
+        self.selected.lock().expect("channel state").channel
     }
 
     pub fn set_channel(&self, next: ClaudeChannel) {
-        let mut channel = self.channel.lock().expect("Claude channel");
-        if *channel != next {
-            *channel = next;
-            *self.startup_selfcheck.lock().expect("startup_selfcheck") = None;
-            let mut caps = RequestCapabilities::claude_subscription();
-            if next == ClaudeChannel::InteractiveCli {
-                caps.supports_vision = false;
-            }
-            caps.rewind_available = false;
-            caps.can_tail_strip_thinking = false;
-            *self.capabilities.lock().expect("capabilities") = caps;
+        let mut selected = self.selected.lock().expect("channel state");
+        if selected.channel == next {
+            return;
         }
+        let mut capabilities = RequestCapabilities::claude_subscription();
+        if next == ClaudeChannel::InteractiveCli {
+            capabilities.supports_vision = false;
+        }
+        capabilities.rewind_available = false;
+        capabilities.can_tail_strip_thinking = false;
+        *selected = ChannelState { channel: next, capabilities, self_check: None };
     }
 
     pub fn claude_session_id(&self, session_id: &str) -> Option<String> {
@@ -161,8 +175,7 @@ impl ClaudeBridge {
                         last_safe_rewind_anchor: None,
                         last_assistant_uuid: None,
                         start_gate: Arc::new(tokio::sync::Mutex::new(())),
-                        pending_warnings: Vec::new(),
-                        emitted_startup_warnings: false,
+                        startup_warnings: Vec::new(),
                         process: None,
                         process_channel: ClaudeChannel::default(),
                         adopted_bridge: None,
@@ -192,8 +205,7 @@ impl ClaudeBridge {
         entry
     }
 
-    /// On shutdown: closes all bridge processes and temporary MCP files, waits a bounded time, then kills the rest.
-    /// Close every bridge process on service exit, bounded by `timeout`, then force-kill leftovers.
+    /// On service exit: closes every bridge process within `timeout`, then kills what is left.
     pub async fn shutdown(&self, timeout: Duration) -> usize {
         let deadline = tokio::time::Instant::now() + timeout;
         let (mut closing, entries) = {
@@ -236,7 +248,7 @@ impl ClaudeBridge {
                 .lock()
                 .expect("active_turns")
                 .values()
-                .filter_map(|turn| turn.process.clone())
+                .map(|turn| Arc::clone(&turn.process))
                 .collect();
             for client in clients {
                 client.kill().await;

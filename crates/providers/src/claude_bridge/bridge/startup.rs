@@ -8,6 +8,7 @@ use serde_json::json;
 use super::super::{
     check_bridge_dependencies, parse_selfcheck_from_init_result, resolve_node_bin, BridgeProcessClient,
 };
+use super::turn::initialize_params;
 use super::ClaudeBridge;
 use crate::{BoxFuture, ClaudeChannel, ClaudeSelfCheckReport};
 
@@ -21,17 +22,15 @@ impl ClaudeBridge {
     }
 
     pub fn cached_self_check(&self) -> Option<ClaudeSelfCheckReport> {
-        self.startup_selfcheck.lock().expect("startup_selfcheck").clone()
+        self.selected.lock().expect("channel state").self_check.clone()
     }
 
-    pub(crate) fn record_selfcheck(&self, report: ClaudeSelfCheckReport) -> ClaudeSelfCheckReport {
-        *self.capabilities.lock().expect("capabilities") = report.capabilities.clone();
-        *self.startup_selfcheck.lock().expect("startup_selfcheck") = Some(report.clone());
-        report
-    }
-
+    /// Takes `report` for the self-check of the selected channel.
     pub fn apply_self_check_report(&self, report: ClaudeSelfCheckReport) -> ClaudeSelfCheckReport {
-        self.record_selfcheck(report)
+        let mut selected = self.selected.lock().expect("channel state");
+        let channel = selected.channel;
+        selected.publish(channel, &report);
+        report
     }
 
     pub(crate) fn build_spawn_env(&self, channel: ClaudeChannel) -> Vec<(String, String)> {
@@ -53,56 +52,46 @@ impl ClaudeBridge {
 
     /// Checks at startup whether SDK and CLI work and whether `resumeSessionAt` is supported, and says why if not.
     pub fn startup_self_check(&self) -> BoxFuture<ClaudeSelfCheckReport> {
-        let channel_guard = self.channel.lock().expect("Claude channel");
-        if let Some(cached) = self.cached_self_check() {
-            return Box::pin(async move { cached });
-        }
-        let channel = *channel_guard;
-        drop(channel_guard);
-        let selected = Arc::clone(&self.channel);
+        let channel = {
+            let selected = self.selected.lock().expect("channel state");
+            if let Some(known) = selected.self_check.clone() {
+                return Box::pin(async move { known });
+            }
+            selected.channel
+        };
+        let selected = Arc::clone(&self.selected);
         let config = self.config.clone();
         let runner = Arc::clone(&self.runner);
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
-        let env_vars = self.build_spawn_env(channel);
-        let selfcheck_arc = Arc::clone(&self.startup_selfcheck);
-        let caps_arc = Arc::clone(&self.capabilities);
+        let env = self.build_spawn_env(channel);
         let quota = Arc::clone(self.channel_quota(channel));
         let kills = self.kills.clone();
 
         Box::pin(async move {
-            let node_bin = resolve_node_bin(config.node_bin.as_deref());
-            let spawn_res = match config.bridge_script.as_deref() {
-                Some(script) => runner.spawn(&node_bin, script, &cwd, &env_vars),
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+            let node = resolve_node_bin(config.node_bin.as_deref());
+            let spawned = match config.bridge_script.as_deref() {
+                Some(script) => runner.spawn(&node, script, &cwd, &env),
                 None => Err(ProviderError::Protocol {
                     message: "claude-bridge script (bridge/claude/main.mjs) not found".to_owned(),
                 }),
             };
-            let report = match spawn_res {
-                Err(e) => ClaudeSelfCheckReport::degraded(e.to_string()),
-                Ok(sp) => {
-                    let client = BridgeProcessClient::start(sp, quota.clone(), kills);
-                    let mut init_params = json!({
-                        "cwd": harness_process::path_for_node(&cwd).to_string_lossy(),
-                        "enable_thinking_tail_strip": config.enable_thinking_tail_strip,
-                    });
-                    if let Some(ref exe) = config.cli_executable {
-                        init_params["cli_executable"] = json!(harness_process::path_for_node(exe).to_string_lossy());
-                    }
-                    let rep = match client.call_rpc("initialize", init_params, config.init_timeout).await {
-                        Ok(res) => parse_selfcheck_from_init_result(&res, config.enable_thinking_tail_strip),
-                        Err(e) => ClaudeSelfCheckReport::degraded(format!("initialize self-check failed: {e}")),
-                    };
+            let report = match spawned {
+                Err(error) => ClaudeSelfCheckReport::degraded(error.to_string()),
+                Ok(spawned) => {
+                    let client = BridgeProcessClient::start(spawned, quota, kills);
+                    let checked =
+                        client.call_rpc("initialize", initialize_params(&config, &cwd), config.init_timeout).await;
                     let _ = client
                         .call_rpc("shutdown", json!({ "reason": "selfcheck_probe" }), config.shutdown_timeout)
                         .await;
                     client.kill().await;
-                    rep
+                    match checked {
+                        Ok(result) => parse_selfcheck_from_init_result(&result, config.enable_thinking_tail_strip),
+                        Err(error) => ClaudeSelfCheckReport::degraded(format!("initialize self-check failed: {error}")),
+                    }
                 }
             };
-            if *selected.lock().expect("Claude channel") == channel {
-                *caps_arc.lock().expect("capabilities") = report.capabilities.clone();
-                *selfcheck_arc.lock().expect("startup_selfcheck") = Some(report.clone());
-            }
+            selected.lock().expect("channel state").publish(channel, &report);
             report
         })
     }
