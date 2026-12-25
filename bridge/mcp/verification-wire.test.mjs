@@ -3,12 +3,13 @@ import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import http from "node:http";
 import test from "node:test";
+import { HANG_MS } from "../test/child.mjs";
 import { createMcpHandler } from "./harness-tools.mjs";
 
 const cases = JSON.parse(await readFile(new URL("./fixtures/verification-wire.json", import.meta.url), "utf8"));
 
 test("offline verification wire preserves tool-call identity and inner verdict at the MCP adapter", {
-  timeout: 30_000,
+  timeout: HANG_MS,
 }, async (t) => {
   const seen = [];
   const server = http.createServer(async (req, res) => {

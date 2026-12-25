@@ -7,6 +7,7 @@ import path from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { HANG_MS } from "../../test/child.mjs";
 import { INTERACTIVE } from "../channel.mjs";
 import { samePtyPrompt, statusQuota, stopTextHash } from "../interactive-hook.mjs";
 import { createInteractiveQuery, preparePtyPrompt } from "../interactive-query.mjs";
@@ -276,7 +277,7 @@ for (const scenario of ["missing", "wrong-text", "legacy-incomplete"]) {
 }
 
 test("an immediate complete record does not wait for the transcript deadline or quota", {
-  timeout: 30_000,
+  timeout: HANG_MS,
 }, async (t) => {
   const f = fixture(t, "no-quota");
   const frames = await collect(f.query({ prompt: "hello", options: f.options }));

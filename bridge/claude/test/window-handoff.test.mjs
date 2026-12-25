@@ -6,8 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
+import { listen } from "../../test/listen.mjs";
 import { ClaudeBridgeSession } from "../session.mjs";
-import { listen } from "./listen.mjs";
 
 const selfCheckFn = async () => ({
   checked_at: 1,

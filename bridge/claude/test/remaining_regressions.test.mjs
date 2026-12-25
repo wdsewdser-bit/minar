@@ -6,6 +6,7 @@ import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
+import { startNode } from "../../test/child.mjs";
 import { stripTailFile } from "../jsonl_strip.mjs";
 import { createBridgeServer, finishBridgeOnEof } from "../main.mjs";
 import { ClaudeBridgeSession, SessionState } from "../session.mjs";
@@ -381,7 +382,7 @@ test("flush_timeout_warns_and_rpc_shutdown_reports_nonzero_exit", async () => {
   rpc.cleanup();
 });
 
-test("flush_timeout_eof_executable_path_exits_nonzero_and_warns_on_stderr", async () => {
+test("flush_timeout_eof_executable_path_exits_nonzero_and_warns_on_stderr", async (t) => {
   const mainUrl = new URL("../main.mjs", import.meta.url).href;
   const script =
     `import { PassThrough, Writable } from 'node:stream';
@@ -391,16 +392,9 @@ test("flush_timeout_eof_executable_path_exits_nonzero_and_warns_on_stderr", asyn
     const server = createBridgeServer({stdin: new PassThrough(), stdout: new Writable({write() {}}), flushTimeoutMs: 10});
     void server.writeLine({blocked: true});
     await finishBridgeOnEof(server);`;
-  const proc = childProcess.spawn(process.execPath, ["--input-type=module", "-e", script], {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let stderr = "";
-  proc.stderr.on("data", (b) => {
-    stderr += b;
-  });
-  const code = await new Promise((r) => proc.once("close", r));
-  assert.equal(code, 1);
-  assert.match(stderr, /STDOUT_FLUSH_TIMEOUT/);
+  const bridge = startNode(t, ["--input-type=module", "-e", script]);
+  assert.equal(await bridge.exited, 1);
+  assert.match(bridge.stderr(), /STDOUT_FLUSH_TIMEOUT/);
 });
 
 test("flush_timeout_during_late_initialize_response_also_makes_eof_fail", async () => {

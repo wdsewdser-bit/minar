@@ -6,11 +6,14 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { query } from "@anthropic-ai/claude-agent-sdk";
+import { HANG_MS } from "../../test/child.mjs";
+import { listen } from "../../test/listen.mjs";
 import { nativeCachePrefix, openCacheCatalog } from "../cache-baseline.mjs";
 import { ClaudeBridgeSession } from "../session.mjs";
-import { listen } from "./listen.mjs";
 
-test("real SDK restores the native system and tools against a loopback model fixture", { timeout: 45000 }, async () => {
+test("real SDK restores the native system and tools against a loopback model fixture", {
+  timeout: HANG_MS,
+}, async () => {
   const cwd = await mkdtemp(join(tmpdir(), "keeper-sdk-offline-"));
   const profile = join(cwd, "profile");
   const script = fileURLToPath(new URL("../../mcp/harness-tools.mjs", import.meta.url));

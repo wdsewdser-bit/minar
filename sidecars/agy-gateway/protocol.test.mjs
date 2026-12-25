@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import test from "node:test";
+import { HANG_MS } from "../../bridge/test/child.mjs";
 import {
   bindAbort,
   bindIdleTimeout,
@@ -160,7 +161,7 @@ test("an upstream that breaks off mid-body ends the relayed response instead of 
             .on("end", () => ok({ text }))
             .on("error", (e) => ok({ error: e.code }));
         })
-        .setTimeout(1000, () => ok("still waiting"));
+        .setTimeout(HANG_MS, () => ok("still waiting"));
     });
   try {
     assert.deepEqual(await get("/whole"), { text: body });

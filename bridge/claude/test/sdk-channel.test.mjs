@@ -5,10 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { query } from "@anthropic-ai/claude-agent-sdk";
+import { HANG_MS } from "../../test/child.mjs";
+import { listen } from "../../test/listen.mjs";
 import { claudeProcessEnv, SDK, SDK_HARNESS } from "../channel.mjs";
 import { checkCliAvailability } from "../selfcheck.mjs";
 import { buildSdkOptions, ClaudeBridgeSession } from "../session.mjs";
-import { listen } from "./listen.mjs";
 
 test("custom SDK channel replaces inherited and per-call values without changing default mode", async () => {
   const input = { Claude_Code_Entrypoint: "other", CLAUDE_CODE_ENTRYPOINT: "inherited", PATH: "p" };
@@ -71,7 +72,7 @@ test("all SDK queries, including a fresh quota sample and a keepalive fork, use 
 });
 
 test("SDK sends requested entrypoint to the loopback API and preserves system instructions and tools", {
-  timeout: 45_000,
+  timeout: HANG_MS,
 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "harness-sdk-entrypoint-"));
   const requests = [];
@@ -123,7 +124,7 @@ test("SDK sends requested entrypoint to the loopback API and preserves system in
   );
   for (const channel of [SDK, SDK_HARNESS]) {
     const abortController = new AbortController();
-    const timer = setTimeout(() => abortController.abort(), 17_000);
+    t.signal.addEventListener("abort", () => abortController.abort(), { once: true });
     const q = query({
       prompt: "Local fixture: say OK.",
       options: buildSdkOptions({
@@ -158,7 +159,6 @@ test("SDK sends requested entrypoint to the loopback API and preserves system in
         JSON.stringify(frames.filter((x) => x.type === "result")),
       );
     } finally {
-      clearTimeout(timer);
       q.close();
     }
   }

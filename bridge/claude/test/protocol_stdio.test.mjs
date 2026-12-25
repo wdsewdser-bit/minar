@@ -1,14 +1,13 @@
 // The private stdio protocol: characters that arrive in two chunks, pending interrupts and the end of stdin.
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { readMessages, startNode } from "../../test/child.mjs";
 import { createBridgeServer } from "../main.mjs";
 import { ClaudeBridgeSession, SessionState } from "../session.mjs";
 
@@ -23,54 +22,11 @@ function loadFixture(name) {
     .map((l) => JSON.parse(l));
 }
 
-function attachLineCollector(stream) {
-  const messages = [];
-  const waiters = [];
-  let buf = "";
-  stream.setEncoding?.("utf8");
-  stream.on("data", (chunk) => {
-    buf += String(chunk);
-    let nl;
-    while ((nl = buf.indexOf("\n")) >= 0) {
-      const line = buf.slice(0, nl).trim();
-      buf = buf.slice(nl + 1);
-      if (!line) continue;
-      const obj = JSON.parse(line);
-      messages.push(obj);
-      for (let i = waiters.length - 1; i >= 0; i--) {
-        if (waiters[i].pred(obj)) {
-          const w = waiters.splice(i, 1)[0];
-          w.resolve(obj);
-        }
-      }
-    }
-  });
-  return {
-    messages,
-    waitFor(pred, timeoutMs = 3000) {
-      const existing = messages.find(pred);
-      if (existing) return Promise.resolve(existing);
-      return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          reject(new Error(`Timed out waiting for protocol frame (${messages.length} received)`));
-        }, timeoutMs);
-        waiters.push({
-          pred,
-          resolve: (obj) => {
-            clearTimeout(timer);
-            resolve(obj);
-          },
-        });
-      });
-    },
-  };
-}
-
 test("protocol_single_reader_nonblocking_steer_and_interrupt_during_gate", async () => {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   const stderr = new PassThrough();
-  const collector = attachLineCollector(stdout);
+  const collector = readMessages(stdout);
 
   const gateSteerFixture = loadFixture("08-gate-steer.jsonl");
   const capturedSteerTexts = [];
@@ -337,65 +293,40 @@ test("protocol_cli_interrupt_registers_pending_request_and_warns_on_reject_or_ti
   await session.stop();
 });
 
-test("protocol_stdin_eof_waits_for_inflight_dispatch_before_stop", async (t) => {
-  const tempWork = fs.mkdtempSync(path.join(os.tmpdir(), "hbridge-eof-"));
-  t.after(() => fs.rmSync(tempWork, { recursive: true, force: true }));
+const MAIN = fileURLToPath(new URL("../main.mjs", import.meta.url));
 
-  const mainPath = path.resolve(HERE, "..", "main.mjs");
-  const child = spawn(process.execPath, [mainPath], {
-    cwd: tempWork,
-    stdio: ["pipe", "pipe", "pipe"],
-    windowsHide: true,
-  });
-  const collector = attachLineCollector(child.stdout);
+test("the end of stdin waits for the answer of a running initialize", async (t) => {
+  const bridge = startNode(t, [MAIN]);
+  bridge.send({ id: "init-eof", op: "initialize", params: { cwd: bridge.cwd } });
+  bridge.child.stdin.end();
 
-  // 发送 initialize 后立刻关闭 stdin，验证服务端等待在途 initialize 响应写出后再停机退出
-  child.stdin.write(JSON.stringify({ id: "init-eof", op: "initialize", params: { cwd: tempWork } }) + "\n");
-  child.stdin.end();
-
-  const initResp = await collector.waitFor((m) => m.type === "response" && m.id === "init-eof", 15000);
+  const initResp = await bridge.waitFor((m) => m.type === "response" && m.id === "init-eof");
   assert.equal(initResp.ok, true);
   assert.equal(initResp.result.state, "Idle");
-
-  const exitCode = await new Promise((resolve) => child.on("close", resolve));
-  assert.equal(exitCode, 0);
+  assert.equal(await bridge.exited, 0);
 });
 
-test("protocol_real_subprocess_main_mjs_ping_initialize_status_shutdown", async (t) => {
-  const tempWork = fs.mkdtempSync(path.join(os.tmpdir(), "hbridge-proc-"));
-  t.after(() => fs.rmSync(tempWork, { recursive: true, force: true }));
+test("the real bridge process answers ping, initialize, status and shutdown, and then exits", async (t) => {
+  const bridge = startNode(t, [MAIN]);
+  const call = (id, op, params) => {
+    bridge.send({ id, op, params });
+    return bridge.waitFor((m) => m.type === "response" && m.id === id);
+  };
 
-  const mainPath = path.resolve(HERE, "..", "main.mjs");
-  const child = spawn(process.execPath, [mainPath], {
-    cwd: tempWork,
-    stdio: ["pipe", "pipe", "pipe"],
-    windowsHide: true,
-  });
-  const collector = attachLineCollector(child.stdout);
-
-  child.stdin.write(JSON.stringify({ id: "p1", op: "ping" }) + "\n");
-  const p1 = await collector.waitFor((m) => m.type === "response" && m.id === "p1", 8000);
+  const p1 = await call("p1", "ping");
   assert.equal(p1.ok, true);
   assert.equal(p1.result.state, "Closed");
 
-  child.stdin.write(JSON.stringify({ id: "init", op: "initialize", params: { cwd: tempWork } }) + "\n");
-  const initResp = await collector.waitFor((m) => m.type === "response" && m.id === "init", 15000);
+  const initResp = await call("init", "initialize", { cwd: bridge.cwd });
   assert.equal(initResp.ok, true);
   assert.equal(initResp.result.state, "Idle");
   assert.equal(initResp.result.preferred_transport, "sdk");
   assert.equal(initResp.result.capabilities.rewind_available, true);
   assert.equal(initResp.result.capabilities.can_tail_strip_thinking, false);
 
-  child.stdin.write(JSON.stringify({ id: "st", op: "status" }) + "\n");
-  const stResp = await collector.waitFor((m) => m.type === "response" && m.id === "st", 5000);
-  assert.equal(stResp.result.state, "Idle");
-
-  child.stdin.write(JSON.stringify({ id: "sd", op: "shutdown" }) + "\n");
-  const sdResp = await collector.waitFor((m) => m.type === "response" && m.id === "sd", 5000);
-  assert.equal(sdResp.result.state, "Closed");
-
-  const exitCode = await new Promise((resolve) => child.on("close", resolve));
-  assert.equal(exitCode, 0);
+  assert.equal((await call("st", "status")).result.state, "Idle");
+  assert.equal((await call("sd", "shutdown")).result.state, "Closed");
+  assert.equal(await bridge.exited, 0);
 });
 
 test("protocol_stdout_backpressure_drains_completely_before_flush", async () => {

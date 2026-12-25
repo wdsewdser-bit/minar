@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { HANG_MS } from "./child.mjs";
 
 const repo = fileURLToPath(new URL("../../", import.meta.url));
 
@@ -43,7 +44,7 @@ for (const { script, args = [], env, input = "", status, output } of cases) {
       env: { ...process.env, ...env },
       input,
       encoding: "utf8",
-      timeout: 30_000,
+      timeout: HANG_MS,
     });
 
     assert.match(run.stdout + run.stderr, output);

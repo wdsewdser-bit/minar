@@ -6,9 +6,9 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createMcpHandler } from "../../mcp/harness-tools.mjs";
+import { listen } from "../../test/listen.mjs";
 import { openCacheCatalog } from "../cache-baseline.mjs";
 import { ClaudeBridgeSession } from "../session.mjs";
-import { listen } from "./listen.mjs";
 
 const check = async () => ({
   sdk: { available: true, version: "0.3.325", resume_session_at_supported: true },

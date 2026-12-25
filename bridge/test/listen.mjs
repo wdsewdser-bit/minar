@@ -1,4 +1,5 @@
 import { once } from "node:events";
+import http from "node:http";
 
 /**
  * The ports above 1023 that fetch refuses (https://fetch.spec.whatwg.org/#port-blocking). A system whose range of
@@ -16,4 +17,22 @@ export async function listen(server) {
     if (!REFUSED.has(port)) return "http://127.0.0.1:" + port;
     await once(server.close(), "close");
   }
+}
+
+/** Starts an HTTP server that lives as long as the test, and returns its address. */
+export async function serve(t, handler) {
+  const server = http.createServer(handler);
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  return listen(server);
+}
+
+/** A port for a program that wants to be told one: free now, and accepted by fetch and browsers. */
+export async function freePort() {
+  const server = http.createServer();
+  const { port } = new URL(await listen(server));
+  await once(server.close(), "close");
+  return Number(port);
 }

@@ -8,9 +8,10 @@ import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { HANG_MS } from "../test/child.mjs";
+import { listen } from "../test/listen.mjs";
 import { createBridgeServer } from "./main.mjs";
 import { ClaudeBridgeSession } from "./session.mjs";
-import { listen } from "./test/listen.mjs";
 
 const marker = "MINAR-ULTRA-WIRE-只给下一请求";
 const toolId = "toolu_01TESTULTRAMARKER00000001";
@@ -66,7 +67,7 @@ for (const mode of ["ordinary", "rollover", "rollover_images", "hot", "hot_wait"
     hot_wait: "locked SDK can fence an open MCP wait after the upstream message ends",
   }[mode], {
     skip: (mode.startsWith("hot") ? process.env.MINAR_HOT_WIRE_TEST : process.env.MINAR_ULTRA_WIRE_TEST) !== "1",
-    timeout: 45_000,
+    timeout: HANG_MS,
   }, async () => {
     const rollover = mode.startsWith("rollover"),
       withImages = mode === "rollover_images";
