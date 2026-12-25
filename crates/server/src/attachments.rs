@@ -193,13 +193,12 @@ pub async fn validate_model(
     if channel.image_delivery() == ImageDelivery::Nowhere {
         return Ok("skipped");
     }
-    let table = service.registry.capability_table();
-    let supports = table.resolve(&provider, &entry.kind, &id).map(|e| e.supports_vision()).unwrap_or_else(|| {
-        entry.provider.as_ref().map(|p| p.capabilities().supports_vision).unwrap_or(channel.is_claude())
-    });
-    if !supports {
-        return Err(Error::rpc(-32019, "当前模型不支持看图，请更换模型 / MODEL_VISION_UNSUPPORTED"));
+    match crate::runtime_bridge::tool_images::delivery(&service.registry.capability_table(), &entry, channel, &id) {
+        ImageDelivery::Everywhere => Ok("sent"),
+        ImageDelivery::ToolResults => {
+            Err(Error::rpc(-32019, "Claude 命令行通道不支持图片，请改用 SDK 通道 / CHANNEL_VISION_UNSUPPORTED"))
+        }
+        ImageDelivery::Nowhere => Err(Error::rpc(-32019, "当前模型不支持看图，请更换模型 / MODEL_VISION_UNSUPPORTED")),
     }
-    Ok("sent")
 }
 pub use harness_server_core::text_decode::{decode_text, plain_text};

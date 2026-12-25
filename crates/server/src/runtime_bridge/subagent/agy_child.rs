@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::bridge_mcp::{window::WindowTurn, CatalogOptions};
-use harness_types::{ChannelKind, WindowMode};
+use harness_types::{ImageDelivery, WindowMode};
 
 impl SessionToolRunner {
     pub(super) async fn run_agy_child(&self, mut dispatch: api::Dispatch<'_>) -> api::Report {
@@ -31,9 +31,8 @@ impl SessionToolRunner {
 
         let vision = registry.get_provider(&dispatch.route.provider_id).is_some_and(|entry| {
             let channel = registry.channel_of(&entry.kind, Some(&self.session_id));
-            let model = &dispatch.route.model_id;
-            channel == ChannelKind::AgyGateway
-                || tool_images::visible_with_table(&registry.capability_table(), &entry, channel, model)
+            let table = registry.capability_table();
+            tool_images::delivery(&table, &entry, channel, &dispatch.route.model_id) != ImageDelivery::Nowhere
         });
         mcp.set_image_delivery(child_id, Some(self.store.clone()), vision);
         mcp.update_access(child_id, |access| {

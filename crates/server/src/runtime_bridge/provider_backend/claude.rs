@@ -409,7 +409,12 @@ async fn turn_options(
     options.capture_cache_baseline = plan.keeper_policy.enabled && plan.keeper_policy.blocked_reason.is_none();
     options.cache_ttl_secs = Some(plan.keeper_policy.ttl_secs).filter(|ttl| matches!(ttl, 300 | 3600));
     let unseen = &request.messages[course.first_unseen.unwrap_or(0)..];
-    options.image_content = native_user_prompt(step.store(), unseen, course.first_unseen.is_some())?;
+    let images = native_user_prompt(step.store(), unseen, course.first_unseen.is_some())?;
+    if plan.channel.image_delivery() == ImageDelivery::Everywhere {
+        options.image_content = images;
+    } else if !images.is_empty() {
+        step.warn(json!({"code":"CLAUDE_IMAGES_SKIPPED", "message":"图片未送达：Claude 命令行通道不支持图片 / Images skipped: the command line of Claude takes none"})).await;
+    }
     // Idle transcript stripping must not rewrite a window owned by handoff or squash.
     options.enable_thinking_tail_strip = tools.features.as_ref().map(|features| {
         features.enable_thinking_tail_strip && !features.enable_skeletal_handoff && !features.enable_rewind_squash

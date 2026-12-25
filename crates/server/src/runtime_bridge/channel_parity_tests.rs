@@ -10,6 +10,7 @@ use harness_types::features::ToolSurfaceMode;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+mod images;
 mod ledger;
 mod new_window;
 mod windows;
