@@ -1,5 +1,7 @@
 // The states of a bridge session, and which state may follow which.
 
+import { BridgeError } from "./errors.mjs";
+
 export const SessionState = Object.freeze({
   CLOSED: "Closed",
   STARTING: "Starting",
@@ -51,13 +53,10 @@ export const ALLOWED_TRANSITIONS = Object.freeze({
   [SessionState.UNCERTAIN]: Object.freeze([SessionState.STOPPING, SessionState.CLOSED]),
 });
 
-export class InvalidStateTransitionError extends Error {
+export class InvalidStateTransitionError extends BridgeError {
   constructor(from, to, reason = "") {
-    super(`Illegal state transition: ${from} -> ${to}${reason ? ` (${reason})` : ""}`);
+    const why = reason ? ` (${reason})` : "";
+    super("INVALID_STATE_TRANSITION", `Illegal state transition: ${from} -> ${to}${why}`, { from, to });
     this.name = "InvalidStateTransitionError";
-    this.code = "INVALID_STATE_TRANSITION";
-    this.from = from;
-    this.to = to;
-    this.reason = reason;
   }
 }
