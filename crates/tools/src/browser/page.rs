@@ -532,7 +532,7 @@ impl Browser {
         let blob = store
             .map(|store| store.put_blob(&bytes, format!("image/{format}")).map_err(|e| e.to_string()))
             .transpose()?;
-        let (width, height) = image_dimensions(&bytes).ok_or("Invalid screenshot dimensions")?;
+        let (_, width, height) = crate::images::sniff_image(&bytes).ok_or("Invalid screenshot dimensions")?;
         if let Some(blob) = blob.as_ref() {
             images.lock().unwrap().push(harness_types::ToolImage {
                 blob: blob.clone(),
@@ -583,37 +583,6 @@ pub(crate) fn prune_screenshots_dir(directory: &Path, max_files: usize, max_byte
             total_bytes = total_bytes.saturating_sub(len);
         }
     }
-}
-
-pub fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() >= 24 {
-        return Some((
-            u32::from_be_bytes(bytes[16..20].try_into().ok()?),
-            u32::from_be_bytes(bytes[20..24].try_into().ok()?),
-        ));
-    }
-    if !bytes.starts_with(&[0xff, 0xd8]) {
-        return None;
-    }
-    let mut i = 2;
-    while i + 9 < bytes.len() {
-        if bytes[i] != 0xff {
-            return None;
-        }
-        let marker = bytes[i + 1];
-        let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
-        if len < 2 || i + 2 + len > bytes.len() {
-            return None;
-        }
-        if matches!(marker,0xc0..=0xc3|0xc5..=0xc7|0xc9..=0xcb|0xcd..=0xcf) {
-            return Some((
-                u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32,
-                u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32,
-            ));
-        }
-        i += 2 + len;
-    }
-    None
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@ pub mod daemon;
 pub mod exec;
 pub mod files;
 mod image_reads;
+pub mod images;
 pub mod output_limit;
 mod text_codec;
 pub use apply_patch::patch_paths;

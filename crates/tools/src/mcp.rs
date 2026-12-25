@@ -1702,16 +1702,20 @@ fn decode_mcp_call_result(server: &str, tool: &str, result: Value, store: Option
                     }
                 }
                 "image" => {
-                    let mime = item.get("mimeType").and_then(Value::as_str).unwrap_or("image/png");
+                    let declared = item.get("mimeType").and_then(Value::as_str).unwrap_or("image/png");
                     let b64 = item.get("data").and_then(Value::as_str).unwrap_or("");
                     if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
-                        let (width, height) =
-                            structured_dims.or_else(|| probe_image_dimensions(&bytes)).unwrap_or((0, 0));
+                        // What the server says counts only for formats that cannot be read here.
+                        let (mime, width, height) = crate::images::sniff_image(&bytes).unwrap_or_else(|| {
+                            let (width, height) = structured_dims.unwrap_or_default();
+                            (declared, width, height)
+                        });
                         if let Some(st) = store {
                             if let Ok(blob) = st.put_blob(&bytes, mime) {
                                 let ext = match mime {
                                     "image/jpeg" | "image/jpg" => "jpg",
                                     "image/webp" => "webp",
+                                    "image/gif" => "gif",
                                     _ => "png",
                                 };
                                 images.push(ToolImage {
@@ -1723,7 +1727,7 @@ fn decode_mcp_call_result(server: &str, tool: &str, result: Value, store: Option
                             }
                         }
                     } else {
-                        text_parts.push(format!("[invalid base64 image: {mime}]"));
+                        text_parts.push(format!("[invalid base64 image: {declared}]"));
                     }
                 }
                 "audio" => {
@@ -1763,44 +1767,6 @@ fn decode_mcp_call_result(server: &str, tool: &str, result: Value, store: Option
     McpCallOutput { output: crate::output_limit::clip(&output, crate::output_limit::MODEL_CHARS), is_error, images }
 }
 
-fn probe_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-        return Some((w, h));
-    }
-    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
-        let mut i = 2;
-        while i + 9 < bytes.len() {
-            if bytes[i] != 0xFF {
-                break;
-            }
-            let marker = bytes[i + 1];
-            i += 2;
-            if marker == 0xD9 || marker == 0xDA {
-                break;
-            }
-            if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
-                continue;
-            }
-            if i + 2 > bytes.len() {
-                break;
-            }
-            let len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
-            if len < 2 || i + len > bytes.len() {
-                break;
-            }
-            if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) && len >= 7 {
-                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
-                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
-                return Some((w, h));
-            }
-            i += len;
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1829,6 +1795,27 @@ mod tests {
         assert!(err.contains("MCP initialize failed"), "{err}");
         // 显式 teardown + Drop 只能真正清理一次（第二次曾按陈旧 PID 走 ToolHelp 杀树）。
         assert_eq!(TEARDOWN_RUNS.with(Cell::get), 1);
+    }
+
+    #[test]
+    fn the_bytes_of_an_image_win_over_what_the_server_says_about_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let result = json!({
+            "content": [
+                { "type": "image", "mimeType": "image/png", "data": encode(b"GIF89a\x02\x01\x03\0") },
+                { "type": "image", "mimeType": "image/avif", "data": encode(b"a format that is not read here") },
+            ],
+            "structuredContent": { "width": 640, "height": 480 },
+        });
+        let images = decode_mcp_call_result("shots", "take", result, Some(&store)).images;
+        let seen: Vec<_> =
+            images.iter().map(|i| (i.blob.media_type.as_str(), i.width, i.height, i.path.as_str())).collect();
+        assert_eq!(
+            seen,
+            [("image/gif", 258, 3, "mcp://shots/take/0.gif"), ("image/avif", 640, 480, "mcp://shots/take/1.png"),]
+        );
     }
 
     #[test]
