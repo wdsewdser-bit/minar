@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createSignal, on } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { errorText } from "../../lib/errors.ts";
 import type { FieldDrafts } from "../../lib/fieldDrafts.ts";
 import {
@@ -43,9 +44,11 @@ export function modelToggleError(err: unknown): string {
   const raw = errorText(err);
   const code = (err as { codeName?: string } | null)?.codeName ?? raw;
   if (/MODEL_TIER_BOUND/.test(code) || /MODEL_TIER_BOUND/.test(raw))
-    return "这个模型被档位绑定（主模型或备选），请先在下方改绑定再关闭";
-  if (/FORBIDDEN/.test(raw)) return "当前设备没有管理权限，不能修改模型启用状态";
-  return "修改失败：" + raw.split(/\r?\n/)[0];
+    return t(
+      "A tier uses this model (as its main or second model). Choose another one there first, then switch it off",
+    );
+  if (/FORBIDDEN/.test(raw)) return t("This device has no right to manage, so it cannot switch models on or off");
+  return t("Not changed: {error}", { error: raw.split(/\r?\n/)[0] });
 }
 
 export const poolLabel = (model: ModelPoolItem): string => model.display_name || modelLabel(model.model_id);
@@ -102,7 +105,14 @@ export function createModelPool(props: ModelPoolSource) {
     const { provider_id, model_id } = model;
     const save = () => props.setEnabled(provider_id, model_id, enabled);
     const saved = model.enabled !== false;
-    props.fields.edit(`enabled:${keyOf(model)}`, `${model_id} 启用状态`, saved, enabled, save, modelToggleError);
+    props.fields.edit(
+      `enabled:${keyOf(model)}`,
+      t("{model} on or off", { model: model_id }),
+      saved,
+      enabled,
+      save,
+      modelToggleError,
+    );
   };
 
   /** A text that is no limit is explained and stays in its field. */
@@ -126,7 +136,7 @@ export function createModelPool(props: ModelPoolSource) {
       text: () => tokenInput(props.fields.read(key, saved)),
       commit: (text) => {
         const parsed = parse(text);
-        setError(parsed.ok ? "" : `${owner}：${parsed.error}`);
+        setError(parsed.ok ? "" : t("{owner}: {error}", { owner, error: parsed.error }));
         if (parsed.ok) props.fields.edit(key, label, saved, parsed.value, () => save(parsed.value), modelToggleError);
       },
     };
@@ -160,9 +170,9 @@ export function createModelPool(props: ModelPoolSource) {
         limit({
           key: `provider:${provider}`,
           owner: provider,
-          name: "通用上下文上限",
-          title: "供应商通用上下文上限（支持 k 后缀，留空继承全局）",
-          placeholder: `继承 ${formatTokens(globalWindow())}`,
+          name: t("Context limit for all"),
+          title: t("Context limit for all models of the provider (a k at the end is fine, empty = the global one)"),
+          placeholder: t("default {value}", { value: formatTokens(globalWindow()) }),
           saved: providerWindows()[provider]?.context_window,
           parse: parseContextWindowInput,
           save: (tokens) => save(provider, tokens),
@@ -178,9 +188,11 @@ export function createModelPool(props: ModelPoolSource) {
         limit({
           key: `window:${keyOf(model)}`,
           owner: model_id,
-          name: "上下文上限",
-          title: "模型单独上下文上限（支持 k 后缀，留空继承供应商/全局）",
-          placeholder: `继承 ${formatTokens(inherited)}`,
+          name: t("Context limit"),
+          title: t(
+            "Context limit of this model alone (a k at the end is fine, empty = as the provider or the global one)",
+          ),
+          placeholder: t("default {value}", { value: formatTokens(inherited) }),
           saved: model.context_window_override,
           parse: parseContextWindowInput,
           save: (tokens) => save(provider_id, model_id, tokens),
@@ -191,15 +203,18 @@ export function createModelPool(props: ModelPoolSource) {
       const { provider_id, model_id } = model;
       const save = props.setModelMaxOutput;
       const now = formatTokens(model.max_output_tokens);
-      const fallback = model.max_output_override == null ? "当前来源" : "已知能力/全局默认";
+      const fallback = model.max_output_override == null ? t("the current source") : t("the known or global limit");
       return (
         save &&
         limit({
           key: `output:${keyOf(model)}`,
           owner: model_id,
-          name: "输出上限",
-          title: `模型单独输出上限（支持 k 后缀，留空使用${fallback}）。当前生效 ${now}，来源：${outputSourceLabel(model.max_output_source)}`,
-          placeholder: `输出 ${now}`,
+          name: t("Output limit"),
+          title: t(
+            "Output limit of this model alone (a k at the end is fine, empty = {fallback}). Now {limit}, from: {source}",
+            { fallback, limit: now, source: outputSourceLabel(model.max_output_source) },
+          ),
+          placeholder: t("output {value}", { value: now }),
           saved: model.max_output_override,
           parse: parseOutputLimitInput,
           save: (tokens) => save(provider_id, model_id, tokens),
@@ -212,7 +227,7 @@ export function createModelPool(props: ModelPoolSource) {
       const config = keepalive();
       if (!config || props.saving) return;
       const edited = editOverride(config, field, target, text);
-      setError(edited.ok ? "" : `${target.model ?? target.provider}：${edited.error}`);
+      setError(edited.ok ? "" : t("{owner}: {error}", { owner: target.model ?? target.provider, error: edited.error }));
       if (edited.ok && edited.config !== config) props.keepalive.editOverrides(edited.config);
     },
   };

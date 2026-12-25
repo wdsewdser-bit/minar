@@ -1,6 +1,7 @@
 import { Show } from "solid-js";
 import { NumberRow, SettingsRow } from "../../../components/SettingsCard.tsx";
 import { Toggle } from "../../../components/Toggle.tsx";
+import { t } from "../../../i18n/translate.ts";
 import type { DecisionSettings } from "../../../rpc/wire.ts";
 import type { DecisionDraft } from "../drafts/createDecisionDraft.ts";
 import { usesDecisionApi } from "./decision.ts";
@@ -9,26 +10,34 @@ import { usesDecisionApi } from "./decision.ts";
 export function DecisionAdvanced(props: { settings: DecisionSettings; edit: DecisionDraft["edit"] }) {
   return (
     <details class="advanced">
-      <summary>高级：技术参数与开发开关</summary>
+      <summary>{t("Advanced: technical values and switches for development")}</summary>
       <div class="settings-group">
-        <SettingsRow title="省钱预取第二阶段（开发）" desc="本地优先、显示进度并可跳过；默认关闭">
+        <SettingsRow
+          title={t("Second stage of the cheap prefetch (development)")}
+          desc={t("Looks on this computer first, shows its progress and can be skipped. Off by default.")}
+        >
           <Toggle
-            label="省钱预取第二阶段"
+            label={t("Second stage of the cheap prefetch")}
             checked={props.settings.prefetch_next ?? false}
             onChange={(prefetch_next) => props.edit({ prefetch_next })}
           />
         </SettingsRow>
         <Show when={props.settings.prefetch_next}>
-          <SettingsRow title="净成本门槛（开发）" desc="价格未知、主模型并不更贵或预计没有净收益时，不派调查子代理。">
+          <SettingsRow
+            title={t("Check of the net cost (development)")}
+            desc={t(
+              "No search subagent starts when a price is unknown, when the main model costs no more, or when nothing would be saved.",
+            )}
+          >
             <Toggle
-              label="预取净成本门槛"
+              label={t("Check of the net cost of a prefetch")}
               checked={props.settings.prefetch_cost_gate ?? true}
               onChange={(prefetch_cost_gate) => props.edit({ prefetch_cost_gate })}
             />
           </SettingsRow>
         </Show>
         <NumberRow
-          title="升档置信门槛"
+          title={t("Confidence needed to go up")}
           min={0}
           max={1}
           step={0.01}
@@ -36,7 +45,7 @@ export function DecisionAdvanced(props: { settings: DecisionSettings; edit: Deci
           onChange={(tier_upgrade_threshold) => props.edit({ tier_upgrade_threshold })}
         />
         <NumberRow
-          title="降档置信门槛"
+          title={t("Confidence needed to go down")}
           min={0}
           max={1}
           step={0.01}
@@ -44,15 +53,15 @@ export function DecisionAdvanced(props: { settings: DecisionSettings; edit: Deci
           onChange={(tier_downgrade_threshold) => props.edit({ tier_downgrade_threshold })}
         />
         <NumberRow
-          title="防滑坡保护轮数"
+          title={t("Protected turns after the low tier got stuck")}
           min={0}
           max={20}
           value={props.settings.tier_slump_protection_turns ?? 3}
           onChange={(tier_slump_protection_turns) => props.edit({ tier_slump_protection_turns })}
         />
         <NumberRow
-          title="净收益自动关统计窗口"
-          desc="统计近 N 轮 prefetch.outcome（0 表示不自动关闭，默认 50）"
+          title={t("Turns counted for switching off by itself")}
+          desc={t("Looks at the last N turns with prefetch.outcome. 0 = never switch off by itself, 50 by default.")}
           min={0}
           max={500}
           value={props.settings.prefetch_auto_off_window ?? 50}
@@ -60,7 +69,7 @@ export function DecisionAdvanced(props: { settings: DecisionSettings; edit: Deci
         />
         <Show when={usesDecisionApi(props.settings)}>
           <NumberRow
-            title="预取阈值"
+            title={t("Limit for a prefetch")}
             desc="prefetch_threshold"
             mono
             min={0}
@@ -70,7 +79,7 @@ export function DecisionAdvanced(props: { settings: DecisionSettings; edit: Deci
             onChange={(prefetch_threshold) => props.edit({ prefetch_threshold })}
           />
           <NumberRow
-            title="文件相关性阈值"
+            title={t("Limit for relevant files")}
             desc="relevance_threshold"
             mono
             min={0}
@@ -81,8 +90,8 @@ export function DecisionAdvanced(props: { settings: DecisionSettings; edit: Deci
           />
           <Show when={(props.settings.prefetch_mode ?? "agent") === "agent"}>
             <NumberRow
-              title="子代理超时"
-              desc="毫秒"
+              title={t("Time limit of the subagent")}
+              desc={t("Milliseconds")}
               min={100}
               max={120000}
               step={1000}
@@ -92,8 +101,10 @@ export function DecisionAdvanced(props: { settings: DecisionSettings; edit: Deci
           </Show>
           <Show when={props.settings.prefetch_next}>
             <SettingsRow
-              title="净收益估算单价（USD / 百万 token）"
-              desc="这些是可覆盖的费用假设，不是账单。配置键 prefetch_prices 使用精确 provider/model；未知价格不派子代理。调查预算：6500 缓存写入 + 1000 输出；另扣 1000 token 注入费用。可在 config.json 或 decision.set 中覆盖单价。"
+              title={t("Prices for estimating what is saved (USD per million tokens)")}
+              desc={t(
+                "These are assumptions about costs that you can replace, not a bill. The key prefetch_prices takes the exact provider/model. Without a known price no subagent starts. Budget of a search: 6500 tokens written to the cache + 1000 output, minus 1000 tokens for adding the evidence. Replace the prices in config.json or with decision.set.",
+              )}
               stack
             >
               <pre class="code-block">{JSON.stringify(props.settings.prefetch_prices ?? {}, null, 2)}</pre>

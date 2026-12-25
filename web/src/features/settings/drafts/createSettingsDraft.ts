@@ -1,4 +1,5 @@
 import { createSignal } from "solid-js";
+import { t } from "../../../i18n/translate.ts";
 import { errorText } from "../../../lib/errors.ts";
 import type { SaveItem } from "../../../lib/fieldDrafts.ts";
 
@@ -54,7 +55,7 @@ export function createSettingsDraft<T extends object>(options: {
     if (!submitted || !before || !dirty() || busy() || !options.canSave()) return [];
     const item = {
       key: options.key,
-      label: dirtyLabels().join("、"),
+      label: dirtyLabels().join(t(", ")),
       run: async () => {
         setBusy(true);
         setError("");

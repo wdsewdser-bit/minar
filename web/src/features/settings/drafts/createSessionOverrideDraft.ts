@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createResource, createSignal, on } from "solid-js";
+import { t } from "../../../i18n/translate.ts";
 import type { SettingsSection } from "../settingsIndex.ts";
 
 /** Features that one session sets for itself. */
@@ -49,13 +50,14 @@ export function createSessionOverrideDraft(props: SessionOverrideSource) {
     const patch = changes();
     if (!session || !dirty()) return [];
     const run = async () => {
-      if (!session.editable || !props.saveSessionOverrides) throw new Error("当前会话无法保存设置");
+      if (!session.editable || !props.saveSessionOverrides)
+        throw new Error(t("The settings of this session cannot be saved"));
       await props.saveSessionOverrides(session.id, patch);
       if (session.id !== sessionId()) return;
       mutate((value) => (value?.id === session.id ? { ...value, flags: { ...value.flags, ...patch } } : value));
       setChanges({});
     };
-    return [{ key: "session", label: "当前会话覆盖", run }];
+    return [{ key: "session", label: t("Settings of this session"), run }];
   };
   return {
     session: () => props.session,
@@ -70,7 +72,7 @@ export function createSessionOverrideDraft(props: SessionOverrideSource) {
         : undefined;
     },
     edit,
-    dirtyLabels: () => (dirty() ? ["当前会话覆盖"] : []),
+    dirtyLabels: () => (dirty() ? [t("Settings of this session")] : []),
     saveItems,
     discard: () => setChanges({}),
   };

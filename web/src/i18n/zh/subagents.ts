@@ -64,7 +64,6 @@ export const subagents = {
   "No usage of members yet.": "暂无成员计费记录。",
   "Keeping the cache warm: 0 requests": "缓存保活 keeper：0 次",
   "Keeping the cache warm": "缓存保活 keeper",
-  "Main session": "主会话",
   "Board of the Ultra team": "Ultra 团队看板",
   "Board of the team {cards}": "团队看板 {cards}",
   "· {n} cards": "· {n} 张卡",

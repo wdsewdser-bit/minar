@@ -1,3 +1,4 @@
+import { t } from "../../../i18n/translate.ts";
 import type { CacheKeepaliveConfig } from "../../../rpc/wire.ts";
 import { formatDurationInput, mergeKeepalive, parseDurationInput } from "../../usage/cacheKeepalive.ts";
 import { createSettingsDraft } from "./createSettingsDraft.ts";
@@ -27,14 +28,14 @@ export function createKeepaliveDraft(props: KeepaliveSource) {
   });
   const state = createSettingsDraft({
     key: "keepalive",
-    label: "提示缓存保活",
+    label: t("Keep the prompt cache warm"),
     canSave: () => !!props.saveCacheKeepalive,
     fields: [
-      ["开启空闲保活", (d) => d.config.enabled],
-      ["主会话次数上限", (d) => d.config.max_idle_keepalives],
-      ["每个子代理次数上限", (d) => d.config.subagent_max_idle_keepalives],
-      ["全局保活间隔", (d) => d.interval],
-      ["供应商 / 模型 TTL、间隔与次数覆盖（JSON）", (d) => d.overrides],
+      [t("Keep warm while idle"), (d) => d.config.enabled],
+      [t("Limit for the main session"), (d) => d.config.max_idle_keepalives],
+      [t("Limit for each subagent"), (d) => d.config.subagent_max_idle_keepalives],
+      [t("Global keep-warm interval"), (d) => d.interval],
+      [t("TTL, interval and count for single providers and models (JSON)"), (d) => d.overrides],
     ],
     load: () => props.loadCacheKeepalive?.().then(fromConfig),
     persist: async (draft, saved) => {

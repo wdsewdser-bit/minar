@@ -1,6 +1,5 @@
 export const models = {
   "Manage models": "管理模型",
-  "Search models": "搜索模型",
   "Enabled models": "已启用模型",
   "No models are available. ": "没有可用模型。",
   "Check {provider} again": "重新检测 {provider}",
@@ -19,7 +18,6 @@ export const models = {
   "The provider is not set up": "供应商未配置",
   "Thinking effort": "思考强度",
   "Check {provider} again (now: {state})": "重新检测 {provider}（当前：{state}）",
-  "Providers and accounts": "供应商与账户",
   "This model is not in the list (hidden or not confirmed)": "当前模型不在可选列表（已隐藏或未验证）",
   "Type a model ID (the list could not be fetched, not confirmed)": "手动输入模型 ID（拉取失败，未验证）",
   "Unconfirmed model": "未验证模型",

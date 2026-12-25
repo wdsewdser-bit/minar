@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 import type { CacheKeepaliveConfig } from "../../rpc/wire.ts";
 import {
   formatDurationLabel,
@@ -54,14 +55,20 @@ export function overridePlaceholder(
 ): string {
   const parent = fromProvider(config, field, target);
   const ofModel = target.model !== undefined;
-  if (field === "ttl") return `${ofModel ? "继承" : "缓存"} ${formatDurationLabel(parent ?? target.defaultTtl)}`;
-  if (field === "count") return `${ofModel ? "继承" : "次数"} ${parent ?? config.max_idle_keepalives}`;
+  if (field === "ttl") {
+    const value = formatDurationLabel(parent ?? target.defaultTtl);
+    return ofModel ? t("default {value}", { value }) : t("cache {value}", { value });
+  }
+  if (field === "count") {
+    const value = parent ?? config.max_idle_keepalives;
+    return ofModel ? t("default {value}", { value }) : t("up to {value}", { value });
+  }
   const ttl = lifetime(config, target);
   const interval = parent ?? config.keepalive_interval_secs;
   // The server ignores an inherited interval that does not fit into the lifetime.
   return interval != null && interval >= 30 && interval < ttl
-    ? `继承 ${formatDurationLabel(interval)}`
-    : `自动 ${formatDurationLabel(thresholdSecs(ttl))}`;
+    ? t("default {value}", { value: formatDurationLabel(interval) })
+    : t("auto {value}", { value: formatDurationLabel(thresholdSecs(ttl)) });
 }
 
 const parse = (field: KeepaliveField, text: string) => {
@@ -91,7 +98,10 @@ export function editOverride(
   if (value === (overrideOf(config, field, target) ?? null)) return { ok: true, config };
   const ttl = lifetime(config, target);
   if (field === "interval" && value !== null && ttl > 0 && value >= ttl)
-    return { ok: false, error: `保活间隔必须小于对应缓存时间（${formatDurationLabel(ttl)}）` };
+    return {
+      ok: false,
+      error: t("The interval must be shorter than the cache lifetime ({ttl})", { ttl: formatDurationLabel(ttl) }),
+    };
   const { provider, model } = target;
   if (model === undefined) {
     const map = PROVIDER_MAPS[field];

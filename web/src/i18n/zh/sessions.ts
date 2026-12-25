@@ -13,13 +13,11 @@ export const sessions = {
   "Create it in Ultra mode (at the default tier of main sessions)": "以 Ultra 模式创建（使用主会话默认档位）",
   "{n} sessions": "{n} 个会话",
   "Delete the session?": "确认删除会话",
-  "Deleting…": "删除中…",
   "Delete permanently": "永久删除",
   "Delete “{title}” permanently?": "确定要永久删除会话「{title}」吗？",
   "All of it is removed for good: events, messages, checkpoints, ledger, working set and the file contents that nothing else uses. If you only want it out of the way, archive it instead.":
     "删除后将彻底清除该会话的事件、消息、检查点、账本、工作集及不再被引用的文件快照，且无法恢复。只想收起它可以改用“归档”。",
   "Rename the session": "重命名会话",
-  Save: "保存",
   "Title of the session": "会话标题",
   "This server cannot create sessions (session.create is missing)": "当前服务不支持新建会话（session.create 不可用）",
   "New session ({key})": "新建会话（{key}）",

@@ -94,8 +94,6 @@ export const providers = {
   "Why no reply came": "对话失败原因",
   "Details of fetching the models": "模型拉取详情",
   "Tier {tier} ({scope}){main}{second}": "档位 {tier}（{scope}）{main}{second}",
-  project: "项目",
-  "this computer": "本机",
   ", main model": "主模型",
   ", second model": "备选",
   "Session “{title}”": "会话「{title}」",
@@ -176,7 +174,6 @@ export const providers = {
     "开启时从上游 /models 拉取模型，并与手动添加的模型并存。",
   "Saving and checking…": "保存并检测中…",
   "Save and check": "保存并检测",
-  "Discard the unsaved changes?": "放弃未保存的改动？",
   "The settings of this provider have unsaved changes. Hiding them discards the draft.":
     "这份供应商配置有未保存的改动，收起会丢弃草稿。",
   "Discard and hide": "放弃并收起",
@@ -227,5 +224,4 @@ export const providers = {
     "ChatGPT 是内置供应商，不能删除；可在上方管理订阅账号",
   "The saved key could not be removed, so the provider was not deleted": "本地密钥清理失败，供应商未删除",
   "This device does not have the right to manage": "当前设备没有管理权限",
-  "Not deleted: {error}": "删除失败：{error}",
 };

@@ -1,4 +1,5 @@
 import { createEffect, For, Show } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { SETTINGS_SECTIONS, type SettingsSection } from "./settingsIndex.ts";
 
 export function SettingsNav(props: {
@@ -9,7 +10,7 @@ export function SettingsNav(props: {
   return (
     <nav
       class={props.mobile ? "settings-nav settings-nav-mobile" : "settings-nav"}
-      aria-label="设置分区"
+      aria-label={t("Parts of the settings")}
       ref={(el) => {
         if (!props.mobile) return;
         createEffect(() => {
@@ -27,7 +28,7 @@ export function SettingsNav(props: {
           <>
             <Show when={id === "advanced"}>
               <span class="nav-group-label" role="presentation">
-                高级
+                {t("Advanced")}
               </span>
             </Show>
             <button

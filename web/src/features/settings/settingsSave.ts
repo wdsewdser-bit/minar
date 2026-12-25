@@ -1,3 +1,4 @@
+import { count, t } from "../../i18n/translate.ts";
 import { errorText } from "../../lib/errors.ts";
 import type { SaveItem } from "../../lib/fieldDrafts.ts";
 import { applyPreset, normalizeFeatures } from "../../state/features.ts";
@@ -32,7 +33,7 @@ export async function runSaveItems(items: SaveItem[]): Promise<SaveResult[]> {
   for (const item of items) {
     try {
       const note = await item.run();
-      results.push({ key: item.key, label: item.label, ok: true, message: note || "已保存" });
+      results.push({ key: item.key, label: item.label, ok: true, message: note || t("Saved.") });
     } catch (err) {
       results.push({
         key: item.key,
@@ -72,12 +73,17 @@ export interface SaveSummary {
 export function summarizeSave(results: SaveResult[]): SaveSummary {
   if (results.length === 0) return { tone: "idle", text: "" };
   const failed = results.filter((r) => !r.ok);
-  if (failed.length === 0) return { tone: "ok", text: `已保存 ${results.length} 项` };
+  if (failed.length === 0)
+    return { tone: "ok", text: count(results.length, "{n} setting saved", "{n} settings saved") };
   if (failed.length === results.length)
-    return { tone: "error", text: `保存失败：${failed.map((r) => r.label).join("、")}` };
+    return { tone: "error", text: t("Not saved: {names}", { names: failed.map((r) => r.label).join(t(", ")) }) };
   return {
     tone: "partial",
-    text: `部分保存失败：${results.length - failed.length} 项成功，${failed.length} 项失败（${failed.map((r) => r.label).join("、")}）`,
+    text: t("{saved} saved, {failed} not saved ({names})", {
+      saved: results.length - failed.length,
+      failed: failed.length,
+      names: failed.map((r) => r.label).join(t(", ")),
+    }),
   };
 }
 

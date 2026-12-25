@@ -1,6 +1,7 @@
 import { For, Show } from "solid-js";
 import { Icon } from "../../../components/Icon.tsx";
 import { SettingsCard } from "../../../components/SettingsCard.tsx";
+import { t } from "../../../i18n/translate.ts";
 import type { FeaturePreset } from "../../../types.ts";
 import type { SystemHealthInfo } from "../../usage/systemHealth.ts";
 import type { FeatureDraft } from "../drafts/createFeatureDraft.ts";
@@ -20,15 +21,17 @@ export function PresetsSection(props: {
   return (
     <div class="settings-stack">
       <Show when={props.features.unsupported()}>
-        <p class="inline-alert">当前服务不支持修改功能开关（features.set 不可用）</p>
+        <p class="inline-alert">{t("This server cannot change the features (features.set is missing)")}</p>
       </Show>
 
       <SettingsCard
-        title="工作模式预设"
-        sub="一键切换工具面形态与上下文优化策略；保存后对新会话及支持热更新的运行态生效。"
+        title={t("Ways of working")}
+        sub={t(
+          "Switches the tool surface and the handling of the context in one step. After saving it counts for new sessions, and for running ones that support a hot update.",
+        )}
         aside={
           <Show when={props.features.preset() === null}>
-            <span class="micro-badge accent">自定义组合</span>
+            <span class="micro-badge accent">{t("Custom mix")}</span>
           </Show>
         }
       >
@@ -46,10 +49,10 @@ export function PresetsSection(props: {
                   onClick={() => props.features.choosePreset(preset.id)}
                 >
                   <div class="settings-preset-top">
-                    <strong>{preset.zh}</strong>
+                    <strong>{preset.name}</strong>
                     <span class="settings-preset-radio" aria-hidden="true" />
                   </div>
-                  <p class="settings-preset-desc">{preset.descZh}</p>
+                  <p class="settings-preset-desc">{preset.about}</p>
                   <div class="settings-chip-row">
                     <For each={preset.highlights}>{(tag) => <span class="micro-badge">{tag}</span>}</For>
                   </div>
@@ -60,13 +63,21 @@ export function PresetsSection(props: {
         </div>
 
         <Show when={PRESET_META.find((p) => p.id === props.features.newPreset())}>
-          {(preset) => <p class="settings-hint-ok">已在草稿中选中预设「{preset().zh}」，点击底部“保存”后生效。</p>}
+          {(preset) => (
+            <p class="settings-hint-ok">
+              {t("The preset “{name}” is chosen in the draft. “Save” at the bottom applies it.", {
+                name: preset().name,
+              })}
+            </p>
+          )}
         </Show>
 
         <div class="settings-card-foot">
-          <span class="muted">需要微调单项开关、换窗阈值、图片留存或缓存保活？</span>
+          <span class="muted">
+            {t("Do you want to set single switches, the limits for new windows, old images or keeping the cache warm?")}
+          </span>
           <button type="button" class="btn-link" onClick={props.onOpenAdvanced}>
-            <span>前往「功能与上下文」</span>
+            <span>{t("Go to “Features and context”")}</span>
             <Icon name="chevron" size={14} />
           </button>
         </div>
@@ -75,11 +86,15 @@ export function PresetsSection(props: {
       <Show when={props.systemHealth}>
         {(health) => (
           <SettingsCard
-            title="宿主运行状态"
-            sub="实时磁盘空间、SQLite 存储与热更新就绪状态。"
+            title={t("State of the server")}
+            sub={t("Free disk space, the SQLite database and whether a hot update can start.")}
             aside={
               <span class={`micro-badge${health().hotDeployReady ? " ok" : " warn"}`}>
-                {health().hotDeployReady ? "热更新就绪" : health().hotDraining ? "热切换排空中" : "热更新等待"}
+                {health().hotDeployReady
+                  ? t("Ready for a hot update")
+                  : health().hotDraining
+                    ? t("Hot update is coming")
+                    : t("Hot update waits")}
               </span>
             }
           >
@@ -92,7 +107,7 @@ export function PresetsSection(props: {
                       <span
                         class={`mono settings-metric-v${vol.severity === "critical" ? " danger-text" : vol.severity === "warn" ? " warn-text" : ""}`}
                       >
-                        剩余 {vol.freeLabel}
+                        {t("{size} free", { size: vol.freeLabel })}
                       </span>
                     </div>
                     <Show when={vol.usedPercent !== null}>
@@ -104,8 +119,8 @@ export function PresetsSection(props: {
                       </div>
                     </Show>
                     <div class="settings-metric-sub mono">
-                      {vol.totalLabel ? `总容量 ${vol.totalLabel}` : ""}
-                      {vol.usedPercent !== null ? ` · 已用 ${vol.usedPercent}%` : ""}
+                      {vol.totalLabel ? t("{size} in all", { size: vol.totalLabel }) : ""}
+                      {vol.usedPercent !== null ? t(" · {percent}% used", { percent: vol.usedPercent }) : ""}
                     </div>
                   </div>
                 )}
@@ -113,26 +128,31 @@ export function PresetsSection(props: {
 
               <div class="settings-metric">
                 <div class="settings-metric-top">
-                  <span class="settings-metric-k">SQLite 数据库</span>
+                  <span class="settings-metric-k">{t("SQLite database")}</span>
                   <span class="mono settings-metric-v">{health().dbLabel ?? "—"}</span>
                 </div>
                 <div class="settings-metric-sub mono">
                   Schema {health().schemaVersion ? `v${health().schemaVersion}` : "—"}
-                  {health().readPoolSize
-                    ? ` · 读池 ${health().rpcReadSlotsAvailable ?? health().readPoolSize}/${health().readPoolSize}`
-                    : ""}
+                  <Show when={health().readPoolSize}>
+                    {(all) =>
+                      t(" · read pool {free}/{all}", { free: health().rpcReadSlotsAvailable ?? all(), all: all() })
+                    }
+                  </Show>
                 </div>
               </div>
 
               <div class="settings-metric">
                 <div class="settings-metric-top">
-                  <span class="settings-metric-k">活跃运行态</span>
+                  <span class="settings-metric-k">{t("At work now")}</span>
                   <span class="mono settings-metric-v">
-                    {health().activeTurns} 回合 · {health().runningSubagents} 子代理
+                    {t("Turns {turns} · subagents {n}", { turns: health().activeTurns, n: health().runningSubagents })}
                   </span>
                 </div>
                 <div class="settings-metric-sub mono">
-                  作业 {health().runningBackgroundJobs} · 守护 {health().runningDaemons}
+                  {t("Jobs {jobs} · services {services}", {
+                    jobs: health().runningBackgroundJobs,
+                    services: health().runningDaemons,
+                  })}
                   {health().backendCommit ? ` · #${health().backendCommit!.slice(0, 8)}` : ""}
                 </div>
               </div>

@@ -17,7 +17,7 @@ test("the search finds sections, single rows and feature flags, sections first",
   assert.deepEqual(labels("compact_2"), ["工具面模式"]);
   assert.deepEqual(labels("keepalive"), ["上下文上限、换窗阈值、图片留存与提示缓存保活", "提示缓存保活"]);
   const flag = FEATURE_FLAGS_META.find((item) => item.key === "enable_browser")!;
-  assert.deepEqual(searchSettings("enable_browser"), [{ section: "advanced", label: flag.zh, sub: "功能与上下文" }]);
+  assert.deepEqual(searchSettings("enable_browser"), [{ section: "advanced", label: flag.name, sub: "功能与上下文" }]);
   assert.equal(searchSettings("e").length, 8, "the list stays short");
 });
 

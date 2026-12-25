@@ -1,5 +1,6 @@
 import { createEffect, createSignal, onCleanup } from "solid-js";
 import type { Language } from "../../../i18n/translate.ts";
+import { t } from "../../../i18n/translate.ts";
 import {
   type AccentPref,
   accentPref,
@@ -72,7 +73,7 @@ export function createAppearanceDraft(props: AppearanceSource) {
       if (ask) await askPermission();
       setDraft((now) => (now === next ? undefined : now));
     };
-    return [{ key: "appearance", label: "外观与通知", run }];
+    return [{ key: "appearance", label: t("Appearance and notifications"), run }];
   };
   return {
     current,
@@ -80,7 +81,7 @@ export function createAppearanceDraft(props: AppearanceSource) {
     /** Whether the browser lets this page notify. */
     permission,
     canKeepDrafts: () => !!props.localDrafts,
-    dirtyLabels: () => (dirty() ? ["外观与通知"] : []),
+    dirtyLabels: () => (dirty() ? [t("Appearance and notifications")] : []),
     saveItems,
     discard: () => setDraft(undefined),
   };

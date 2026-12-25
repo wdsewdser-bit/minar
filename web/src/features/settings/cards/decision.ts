@@ -1,3 +1,4 @@
+import { t } from "../../../i18n/translate.ts";
 import type { DecisionSettings } from "../../../rpc/wire.ts";
 
 export const DECISION_WARM_INTERVAL_MS = 30_000;
@@ -24,13 +25,19 @@ export const usesDecisionApi = (settings: DecisionSettings): boolean =>
 
 export function decisionNotice(settings: DecisionSettings): string | null {
   if (!usesDecisionApi(settings) && !settings.auto_tier_shadow) return null;
-  return settings.reason ?? (settings.configured ? null : "未配置 key / 决策 API 未配置");
+  return settings.reason ?? (settings.configured ? null : t("No key is set up, or the decision API is not set up"));
 }
 
 export function prefetchAutoOffNotice(settings: DecisionSettings): string | null {
   const ao = settings.prefetch_auto_off;
   if (!ao?.active) return null;
-  return ao.reason || `近 ${ao.samples} 轮预取净收益为负（净收益 ${ao.net}），已自动将决策 API 分流降级为关闭`;
+  return (
+    ao.reason ||
+    t(
+      "The last {n} prefetches cost more than they saved (net {net}), so the decision API was switched off for prefetch",
+      { n: ao.samples, net: ao.net },
+    )
+  );
 }
 
 type ReadOnlyKey = "configured" | "reason" | "keys" | "saved_keys" | "environment_keys" | "prefetch_auto_off";
@@ -39,29 +46,29 @@ type EditableKey = Exclude<keyof DecisionSettings, ReadOnlyKey>;
 
 /** The settings that this page changes: the name in the list of unsaved changes, and the value where the server sent none. */
 const EDITABLE: { [K in EditableKey]-?: [label: string, missing?: DecisionSettings[K]] } = {
-  auto_tier: ["自动决策", false],
-  auto_tier_mode: ["自动模式", "effort"],
-  auto_tier_shadow: ["影子模式", false],
-  tier_upgrade_threshold: ["升档置信门槛", 0.6],
-  tier_downgrade_threshold: ["降档置信门槛", 0.85],
-  tier_slump_protection_turns: ["防滑坡保护轮数", 3],
-  tier_downgrade_confirmations: ["降档保守策略", 2],
-  api_key_env: ["环境变量名"],
-  prefetch_backend: ["预取分流后端"],
-  prefetch_mode: ["预取方式"],
-  prefetch_subagent_timeout_ms: ["子代理超时"],
-  early_stop_threshold: ["续跑阈值", 0.9],
-  early_stop_timeout_ms: ["回合末决策超时", 6000],
-  early_stop: ["提前停止时自动续跑一次", false],
-  prefetch_next: ["省钱预取第二阶段（开发）", false],
-  prefetch_cost_gate: ["净成本门槛（开发）", true],
-  prefetch_prices: ["自动化"],
-  prefetch_auto_off_window: ["净收益自动关统计窗口", 50],
-  prefetch_threshold: ["预取阈值"],
-  relevance_threshold: ["文件相关性阈值"],
-  max_files: ["自动化"],
-  timeout_ms: ["自动化"],
-  prefetch_locate: ["自动化"],
+  auto_tier: [t("Automatic decisions"), false],
+  auto_tier_mode: [t("Automatic mode"), "effort"],
+  auto_tier_shadow: [t("Shadow mode"), false],
+  tier_upgrade_threshold: [t("Confidence needed to go up"), 0.6],
+  tier_downgrade_threshold: [t("Confidence needed to go down"), 0.85],
+  tier_slump_protection_turns: [t("Protected turns after the low tier got stuck"), 3],
+  tier_downgrade_confirmations: [t("Caution before going down"), 2],
+  api_key_env: [t("Name of the environment variable")],
+  prefetch_backend: [t("Backend for the prefetch decision")],
+  prefetch_mode: [t("Kind of prefetch")],
+  prefetch_subagent_timeout_ms: [t("Time limit of the subagent")],
+  early_stop_threshold: [t("Limit for going on"), 0.9],
+  early_stop_timeout_ms: [t("Time limit for the decision at the end of a turn"), 6000],
+  early_stop: [t("Go on once after an early stop"), false],
+  prefetch_next: [t("Second stage of the cheap prefetch (development)"), false],
+  prefetch_cost_gate: [t("Check of the net cost (development)"), true],
+  prefetch_prices: [t("Automation")],
+  prefetch_auto_off_window: [t("Turns counted for switching off by itself"), 50],
+  prefetch_threshold: [t("Limit for a prefetch")],
+  relevance_threshold: [t("Limit for relevant files")],
+  max_files: [t("Automation")],
+  timeout_ms: [t("Automation")],
+  prefetch_locate: [t("Automation")],
 };
 
 const EDITABLE_KEYS = Object.keys(EDITABLE) as EditableKey[];

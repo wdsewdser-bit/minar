@@ -46,7 +46,7 @@ export const PATH_LABELS: Record<string, string> = {
   subagent: t("Search by a subagent"),
   pass: t("Nothing added"),
   skipped: t("Skipped"),
-  fallback: t("Main model"),
+  fallback: t("The main model goes on"),
 };
 
 const COST_SKIP_CODES = new Set(["main_not_dearer", "non_positive_net", "unknown_price"]);

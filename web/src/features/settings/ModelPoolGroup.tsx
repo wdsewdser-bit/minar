@@ -2,6 +2,7 @@ import { For, Show } from "solid-js";
 import { CommitInput } from "../../components/CommitInput.tsx";
 import { KeyedFor } from "../../components/KeyedFor.tsx";
 import { Toggle } from "../../components/Toggle.tsx";
+import { t } from "../../i18n/translate.ts";
 import { formatTokens } from "../../lib/format/tokens.ts";
 import type { ModelPoolItem } from "../../types.ts";
 import { formatDurationInput } from "../usage/cacheKeepalive.ts";
@@ -31,7 +32,7 @@ export function ModelPoolGroup(props: { pool: ModelPoolState; provider: string; 
           disabled={pool.saving()}
           onClick={() => pool.enableAll(props.provider, true)}
         >
-          全开
+          {t("All on")}
         </button>
         <button
           type="button"
@@ -39,7 +40,7 @@ export function ModelPoolGroup(props: { pool: ModelPoolState; provider: string; 
           disabled={pool.saving()}
           onClick={() => pool.enableAll(props.provider, false)}
         >
-          全关
+          {t("All off")}
         </button>
       </div>
       <KeyedFor each={props.models} by={(model) => model.model_id}>
@@ -57,10 +58,10 @@ function ModelRow(props: { pool: ModelPoolState; model: ModelPoolItem; defaultTt
       <span class="pool-name">
         <span class="truncate">{poolLabel(props.model)}</span>
         <Show when={pool.isBound(props.model)}>
-          <span class="tag">档位使用中</span>
+          <span class="tag">{t("used by a tier")}</span>
         </Show>
         <Show when={props.model.supports_vision}>
-          <span class="tag">图片</span>
+          <span class="tag">{t("images")}</span>
         </Show>
       </span>
       <LimitInput limit={pool.modelWindow(props.model)} disabled={pool.saving()} />
@@ -69,7 +70,10 @@ function ModelRow(props: { pool: ModelPoolState; model: ModelPoolItem; defaultTt
           <>
             <LimitInput limit={limit()} disabled={pool.saving()} />
             <span class="tag" data-testid="output-source">
-              输出 {formatTokens(props.model.max_output_tokens)} · {outputSourceLabel(props.model.max_output_source)}
+              {t("output {limit} · {source}", {
+                limit: formatTokens(props.model.max_output_tokens),
+                source: outputSourceLabel(props.model.max_output_source),
+              })}
             </span>
           </>
         )}
@@ -83,7 +87,7 @@ function ModelRow(props: { pool: ModelPoolState; model: ModelPoolItem; defaultTt
         }}
       />
       <Toggle
-        label={`启用 ${props.model.model_id}`}
+        label={t("Switch on {model}", { model: props.model.model_id })}
         checked={enabled()}
         disabled={pool.saving() || (enabled() && pool.isBound(props.model))}
         onChange={(on) => pool.enable(props.model, on)}
@@ -117,26 +121,30 @@ const KEEPALIVE_INPUTS: ReadonlyArray<{
 }> = [
   {
     field: "ttl",
-    name: "缓存时间",
+    name: t("Cache lifetime"),
     hint: {
-      provider: "供应商缓存时间（支持 5m / 1h / 秒数，0=关闭，留空继承默认）",
-      model: "模型缓存时间（支持 5m / 1h / 秒数，0=关闭，留空继承供应商/默认）",
+      provider: t("Cache lifetime of the provider: 5m, 1h or seconds, 0 = off, empty = the default"),
+      model: t("Cache lifetime of the model: 5m, 1h or seconds, 0 = off, empty = as the provider or the default"),
     },
   },
   {
     field: "interval",
-    name: "保活间隔",
+    name: t("Keep-warm interval"),
     hint: {
-      provider: "供应商保活间隔（≥30s 且小于缓存时间，留空继承全局/自动）",
-      model: "模型保活间隔（≥30s 且小于缓存时间，留空继承供应商/全局/自动）",
+      provider: t(
+        "Keep-warm interval of the provider: at least 30 s and shorter than the cache lifetime, empty = the global one or automatic",
+      ),
+      model: t(
+        "Keep-warm interval of the model: at least 30 s and shorter than the cache lifetime, empty = as the provider, the global one or automatic",
+      ),
     },
   },
   {
     field: "count",
-    name: "保活次数",
+    name: t("Keep-warm requests"),
     hint: {
-      provider: "供应商保活次数上限（0~10000，留空继承全局）",
-      model: "模型保活次数上限（0~10000，留空继承供应商/全局）",
+      provider: t("Most keep-warm requests of the provider, 0 to 10000, empty = the global limit"),
+      model: t("Most keep-warm requests of the model, 0 to 10000, empty = as the provider or the global limit"),
     },
   },
 ];

@@ -28,7 +28,6 @@ export const composer = {
   "The chosen channel takes no task rules. Saved rules can still be read or switched off. They apply again on a channel that takes them.":
     "当前所选通道不接收任务约束。已保存的约束仍可查看或停用，切到兼容通道后才会生效。",
   "Switched off.": "已停用",
-  "Saved.": "已保存",
   "Only for a main model that is reached through its API": "仅对兼容的原生 API 主模型生效",
   "Task rules": "任务约束",
   "Task rules of the session": "会话任务约束",

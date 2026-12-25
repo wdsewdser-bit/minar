@@ -15,6 +15,7 @@ import { providers } from "./zh/providers.ts";
 import { revert } from "./zh/revert.ts";
 import { runs } from "./zh/runs.ts";
 import { sessions } from "./zh/sessions.ts";
+import { settings } from "./zh/settings.ts";
 import { subagents } from "./zh/subagents.ts";
 import { timeline } from "./zh/timeline.ts";
 import { usage } from "./zh/usage.ts";
@@ -38,6 +39,7 @@ export const zh = {
   ...revert,
   ...runs,
   ...sessions,
+  ...settings,
   ...subagents,
   ...timeline,
   ...usage,

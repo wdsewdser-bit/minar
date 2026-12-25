@@ -1,5 +1,6 @@
 import { createMemo, createSignal, onMount } from "solid-js";
 import { confirmDialog } from "../../../components/ConfirmDialog.tsx";
+import { t } from "../../../i18n/translate.ts";
 import { errorText } from "../../../lib/errors.ts";
 import type { DecisionSettings } from "../../../rpc/wire.ts";
 import { isMethodUnsupported } from "../../../state/selectors.ts";
@@ -33,8 +34,8 @@ export function createDecisionDraft(props: DecisionSource) {
     } catch (reason) {
       setError(
         isMethodUnsupported(props.advertisedMethods ?? [], props.unsupportedMethods, "decision.get")
-          ? "当前服务暂不支持智能选档决策设置"
-          : "智能决策设置读取失败：" + errorText(reason),
+          ? t("This server has no settings for automatic decisions")
+          : t("The settings of the automatic decisions could not be read: {error}", { error: errorText(reason) }),
       );
     } finally {
       setLoading(false);
@@ -45,14 +46,16 @@ export function createDecisionDraft(props: DecisionSource) {
   const dirtyLabels = createMemo(() => {
     const [next, before] = [draft(), saved()];
     if (!next || !before) return [];
-    return [...changedDecisionLabels(next, before), ...(newKeys().trim() ? ["决策 API 密钥"] : [])];
+    return [...changedDecisionLabels(next, before), ...(newKeys().trim() ? [t("Keys of the decision API")] : [])];
   });
   const refresh = async () => {
     const lose = () =>
       confirmDialog({
-        title: "放弃未保存的改动？",
-        text: "智能决策设置有未保存的改动，刷新会用服务端配置覆盖草稿。",
-        confirm: "放弃并刷新",
+        title: t("Discard the unsaved changes?"),
+        text: t(
+          "The settings of the automatic decisions have unsaved changes. Refreshing replaces them with the settings of the server.",
+        ),
+        confirm: t("Discard and refresh"),
       });
     if (dirtyLabels().length && !(await lose())) return;
     setNewKeys("");
@@ -67,8 +70,9 @@ export function createDecisionDraft(props: DecisionSource) {
       setDraft((current) => (current === submitted ? settings : current));
     };
     // The reason may name the key.
-    const describeError = () => "保存失败，请检查连接或改用环境变量引用";
-    return [{ key: "decision", label: dirtyLabels().join("、"), run, describeError }];
+    const describeError = () =>
+      t("Not saved. Check the connection, or use the name of an environment variable instead");
+    return [{ key: "decision", label: dirtyLabels().join(t(", ")), run, describeError }];
   };
   const deleteKey = async (keyId: string) => {
     const next = await props.deleteDecisionKey!(keyId);

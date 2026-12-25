@@ -1,4 +1,5 @@
 import { createMemo, createSignal } from "solid-js";
+import { t } from "../../../i18n/translate.ts";
 import { applyPreset, detectPreset, normalizeFeatures, validateHandoffThresholds } from "../../../state/features.ts";
 import { isMethodUnsupported } from "../../../state/selectors.ts";
 import type { FeaturePreset, HarnessFeatures } from "../../../types.ts";
@@ -15,11 +16,11 @@ export interface FeatureSource {
 
 /** The features that are no switch. */
 const VALUE_LABELS: ReadonlyArray<readonly [key: keyof HarnessFeatures, label: string]> = [
-  ["anti_slump_mode", "防滑坡接手方式"],
-  ["tool_surface_mode", "工具面模式"],
-  ["image_ttl_turns", "历史图片跨窗留存轮数"],
-  ["handoff_soft_remind_percent", "换窗软提醒阈值"],
-  ["handoff_force_percent", "自动换窗阈值"],
+  ["anti_slump_mode", t("How the low tier gets help")],
+  ["tool_surface_mode", t("Tool surface")],
+  ["image_ttl_turns", t("Turns whose images are kept")],
+  ["handoff_soft_remind_percent", t("Reminder before a new window")],
+  ["handoff_force_percent", t("Automatic new window")],
 ];
 
 /** The features of this machine, chosen one by one or all at once with a preset. */
@@ -33,9 +34,10 @@ export function createFeatureDraft(props: FeatureSource) {
   const dirtyLabels = createMemo(() => {
     const change = request();
     if (!change) return [];
-    if (change.kind === "preset") return [`预设：${PRESET_META.find((p) => p.id === change.preset)!.zh}`];
+    if (change.kind === "preset")
+      return [t("Preset: {name}", { name: PRESET_META.find((p) => p.id === change.preset)!.name })];
     return [
-      ...FEATURE_FLAGS_META.filter((flag) => flag.key in change.patch).map((flag) => flag.zh),
+      ...FEATURE_FLAGS_META.filter((flag) => flag.key in change.patch).map((flag) => flag.name),
       ...VALUE_LABELS.filter(([key]) => key in change.patch).map(([, label]) => label),
     ];
   });
@@ -49,7 +51,7 @@ export function createFeatureDraft(props: FeatureSource) {
       await props.onSaveFeatures(change, next);
       setDraft((current) => (current === submitted ? undefined : current));
     };
-    return [{ key: "features", label: dirtyLabels().join("、"), run }];
+    return [{ key: "features", label: dirtyLabels().join(t(", ")), run }];
   };
   const active = () => props.activePreset ?? detectPreset(props.features);
   return {

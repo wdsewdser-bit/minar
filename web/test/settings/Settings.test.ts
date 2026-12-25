@@ -81,7 +81,7 @@ test("every section shows its cards", () => {
   assert.ok(!/make\.?fun|autofun/i.test(advancedHtml), "advanced Settings must never render make.fun/autofun");
   const featuresHtml = htmlOf(() => Settings({ ...baseProps, section: "features" }));
   for (const flag of FEATURE_FLAGS_META)
-    assert.ok((featuresHtml + advancedHtml).includes(flag.descZh.replaceAll("<", "&lt;")), `${flag.key} is explained`);
+    assert.ok((featuresHtml + advancedHtml).includes(flag.about.replaceAll("<", "&lt;")), `${flag.key} is explained`);
 
   const decisionHtml = htmlOf(() => Settings({ ...baseProps, section: "decision" }));
   assert.ok(decisionHtml.includes("定时自动化任务"));

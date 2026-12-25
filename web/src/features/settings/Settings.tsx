@@ -1,6 +1,6 @@
 import { createEffect, createSignal, type JSX, Show } from "solid-js";
 import { SettingsRow } from "../../components/SettingsCard.tsx";
-import { language } from "../../i18n/translate.ts";
+import { language, t } from "../../i18n/translate.ts";
 import { createFieldDrafts } from "../../lib/fieldDrafts.ts";
 import { parseContextWindowInput, parseOutputLimitInput } from "../../lib/format/tokens.ts";
 import { languagePref } from "../../lib/prefs.ts";
@@ -78,7 +78,7 @@ export interface SettingsProps
 
 function formGroup(label: string, form: () => OpenForm | undefined): DraftGroup {
   const run = async () => {
-    throw new Error("这张表单要单独保存，请点表单里的“保存并检测”");
+    throw new Error(t("This form is saved on its own: use “Save and check” in the form"));
   };
   return {
     dirtyLabels: () => (form() ? [label] : []),
@@ -97,7 +97,7 @@ export function Settings(props: SettingsProps) {
   const features = createFeatureDraft(props);
   const contextWindow = createTokenLimitDraft({
     key: "global_context_window",
-    label: "全局默认上下文上限",
+    label: t("Global default of the context limit"),
     parse: parseContextWindowInput,
     standard: 256_000,
     saved: () => props.globalContextWindow,
@@ -105,7 +105,7 @@ export function Settings(props: SettingsProps) {
   });
   const maxOutput = createTokenLimitDraft({
     key: "default_max_output_tokens",
-    label: "全局默认最大输出上限",
+    label: t("Global default of the output limit"),
     parse: parseOutputLimitInput,
     saved: () => props.globalMaxOutputTokens,
     save: () => props.setGlobalMaxOutput,
@@ -133,7 +133,7 @@ export function Settings(props: SettingsProps) {
     channel,
     keepalive,
     quota,
-    formGroup("供应商编辑表单", providerForm),
+    formGroup(t("Form of the provider"), providerForm),
   ]);
   createEffect(() => props.onDirtyChange?.(bar.dirtyLabels().length > 0));
 
@@ -238,7 +238,12 @@ export function Settings(props: SettingsProps) {
                   devices={devices()}
                   logoutSlot={
                     <Show when={props.logout}>
-                      <SettingsRow title="注销" desc="撤销这台设备的登录凭据并断开连接，再次使用需要重新登录或配对。">
+                      <SettingsRow
+                        title={t("Log out on this device")}
+                        desc={t(
+                          "Revoke the login of this device and disconnect it. To use it again, log in or pair it again.",
+                        )}
+                      >
                         {props.logout}
                       </SettingsRow>
                     </Show>
