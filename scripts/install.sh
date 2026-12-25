@@ -254,6 +254,17 @@ uninstall() {
   echo "Minar is removed. Settings and sessions are still in ~/.harness."
 }
 
+# The line that puts the commands on the PATH, for the file that a terminal of this system reads.
+path_line() {
+  case $(uname -s):${SHELL:-} in
+    Darwin:*) file='~/.zprofile' ;;
+    *:*/zsh) file='~/.zshrc' ;;
+    *) file='~/.bashrc' ;;
+  esac
+  echo "To find the commands harness and minar, run this line once and open a new terminal:"
+  echo "  echo 'export PATH=\"$BIN:\$PATH\"' >> $file"
+}
+
 main() {
   version=
   archive=
@@ -285,7 +296,7 @@ main() {
     echo "Start it with: harness serve"
   fi
   remove_unused
-  case :$PATH: in *:"$BIN":*) ;; *) echo "Add $BIN to PATH to find the commands harness and minar." ;; esac
+  case :$PATH: in *:"$BIN":*) ;; *) path_line ;; esac
 }
 
 # At the end, so that an incomplete download does nothing.
