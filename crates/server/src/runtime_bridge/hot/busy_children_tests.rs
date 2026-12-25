@@ -15,6 +15,9 @@ fn fixture_script() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hot-busy-bridge.mjs")
 }
 
+/// What the parent says to a child while it runs.
+const MESSAGE: &str = "Look at b.rs too";
+
 /// Each of these tests keeps a dozen processes busy. All at the same time they would starve one another.
 static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
@@ -126,6 +129,19 @@ impl Busy {
         self.f
             .until("both children go on", || self.finished("A") > before.0 + 1 && self.finished("B") > before.1 + 1)
             .await;
+    }
+
+    /// Let the child ask for a new window. Returns the first message that it gets there.
+    async fn next_window(&self, child: &str) -> String {
+        let children = self.f.events(&self.parent, "subagent.started");
+        let id = &children.iter().find(|started| started["subagent_name"] == child).unwrap()["child_id"];
+        let switches = || self.f.events(id.as_str().unwrap(), "context.bridge_handoff").len();
+        let before = switches();
+        std::fs::write(self.workspace.join(format!("window-{child}")), "").unwrap();
+        self.f.until("the next window of the child", || switches() > before).await;
+        let unanswered = self.workspace.join(format!("unanswered-{child}")).exists();
+        assert!(!unanswered, "the window of {child} changes at the end of the batch that asked for it");
+        std::fs::read_to_string(self.workspace.join(format!("prompt-{child}.txt"))).unwrap()
     }
 
     /// Drain the old brain, and run `during` at the same time.
@@ -318,7 +334,50 @@ async fn children_that_were_handed_over_hear_that_the_quota_is_nearly_used_up() 
     let children: Vec<_> = new.registry.hot_child_actors().into_iter().map(|(child, ..)| child).collect();
     assert_eq!(children.len(), 2);
     busy.f.until("both children are told", || children.iter().all(|child| told(child))).await;
+    let prompt = busy.next_window("A").await;
+    assert!(prompt.contains("Wrap up now."), "the next window knows the notice too: {prompt}");
     busy.assert_nothing_lost(&["A", "B"]).await;
+}
+
+/// The old process gave each child a message, B the answer to its question. In the new one both still get the window
+/// that they ask for, and it knows the message.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_before_the_switch_does_not_cost_a_child_its_next_window() {
+    let busy = Busy::start().await;
+    std::fs::write(busy.workspace.join("question-B"), "").unwrap();
+    busy.f.runs_finish(&busy.parent, 2).await; // The parent has read the question.
+    for child in ["A", "B"] {
+        let tell = json!({"action":"send", "names":[child], "task":MESSAGE});
+        let told = busy.f.subagent(&busy.parent, tell).await;
+        assert!(told.output.contains("\"delivered\""), "{}", told.output);
+    }
+    let manifest = busy.fence(async {}).await;
+    busy.take_over(&manifest).await;
+    for child in ["A", "B"] {
+        let prompt = busy.next_window(child).await;
+        assert!(prompt.contains(MESSAGE), "the next window of {child} knows the message: {prompt}");
+    }
+    busy.go_on().await;
+    busy.assert_nothing_lost(&["A", "B"]).await;
+}
+
+/// A model reads a message together with the results of its tools. After the last one it is too late for that, and the
+/// session that sent the message has to know.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_during_the_last_answer_comes_back_with_the_report() {
+    let busy = Busy::start().await;
+    let [hold, held] = ["think-A-last", "thinking-A-last"].map(|name| busy.workspace.join(name));
+    std::fs::write(&hold, "").unwrap();
+    std::fs::write(busy.workspace.join("stop"), "").unwrap();
+    busy.f.until("A begins its last answer", || held.exists()).await;
+    let told = busy.f.subagent(&busy.parent, json!({"action":"send", "names":["A"], "task":MESSAGE})).await;
+    assert!(told.output.contains("\"delivered\""), "{}", told.output);
+    std::fs::remove_file(hold).unwrap();
+    busy.assert_nothing_lost(&["A", "B"]).await;
+    let cards = busy.f.events(&busy.parent, "input.enqueued").into_iter().map(|card| card.to_string());
+    let about: Vec<_> = cards.filter(|card| card.contains(MESSAGE)).collect();
+    assert_eq!(about.len(), 1, "{about:?}");
+    assert!(about[0].contains("RESULTS_A:") && about[0].contains("it ended before it read"), "{about:?}");
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 4)]

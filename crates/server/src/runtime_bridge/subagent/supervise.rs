@@ -30,6 +30,7 @@ struct Watch<'a> {
     timed_out: bool,
     stopped: Option<&'static str>,
     failure: Option<String>,
+    unread: Vec<String>,
 }
 
 impl SessionToolRunner {
@@ -53,6 +54,7 @@ impl SessionToolRunner {
             timed_out: false,
             stopped: None,
             failure: None,
+            unread: Vec::new(),
         };
         let outcome = match watch.turns(pending, first).await {
             Ok(outcome) => outcome,
@@ -76,6 +78,7 @@ impl Watch<'_> {
         let leads = self.saved.recipe.team_lead && self.saved.recipe.team_job.is_some();
         loop {
             let mut outcome = self.turn(first).await?;
+            self.unread.extend(self.registry.bridge_mcp().unread_messages(&self.saved.child_id).await);
             self.record(&mut outcome, pending);
             let ended = self.stopped.is_some() || self.failure.is_some() || outcome.status != RunStatus::Succeeded;
             if ended || !leads {
@@ -316,6 +319,7 @@ impl Watch<'_> {
             partial,
             child_session: true,
             resume_fallback_reason: self.saved.resume_fallback_reason.clone(),
+            unread: self.unread.clone(),
         }
     }
 

@@ -4,6 +4,7 @@ use super::*;
 use crate::runtime_bridge::quota_automation::child::tests::Running;
 use crate::runtime_bridge::subagent::ask::ASKED;
 use crate::runtime_bridge::subagent::control::{FROM_PARENT, SEND_ANSWER_AFTER};
+use crate::runtime_bridge::subagent::message::unread_note;
 
 const MESSAGE: &str = "Look at b.rs too";
 pub(super) const QUESTION: &str = "Is a.rs or b.rs the right one?";
@@ -445,4 +446,13 @@ async fn a_main_session_has_no_parent_to_ask() {
     let last = requests(&provider, &sid).pop().unwrap();
     assert!(has_tool_result(&last, "ask", "ask_parent is for subagents", true), "{:?}", last.messages);
     f.shutdown().await;
+}
+
+/// The server warns a running child about its quota the same way. Nobody has to hear that such a notice came too late.
+#[test]
+fn a_report_names_only_the_unread_messages_of_the_parent() {
+    let notice = "Wrap up now.".to_owned();
+    assert_eq!(unread_note(std::slice::from_ref(&notice)), "");
+    let note = unread_note(&[notice, format!("{FROM_PARENT}\n\n{MESSAGE}")]);
+    assert!(note.ends_with(&format!("]\n{MESSAGE}")) && !note.contains("Wrap up"), "{note}");
 }

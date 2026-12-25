@@ -8,6 +8,7 @@ mod handoff;
 mod history;
 mod ledger;
 mod mistakes;
+mod open_request;
 mod timing;
 
 fn fixture() -> (tempfile::TempDir, WindowTurn) {
