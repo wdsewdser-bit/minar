@@ -98,6 +98,7 @@ test("only results of the host are shortened, also when they come in parallel", 
 test("a failed, cut or compressed command keeps the streams the summary leaves out", async (t) => {
   const results = {
     failed: bashResult({ status: "failed", exit_code: 1, output: "err summary" }),
+    silent: bashResult({ status: "failed", exit_code: 1, stdout: "", stderr: "", output: "exit code 1" }),
     timedOut: bashResult({ status: "timed_out", timed_out: true }),
     cancelled: bashResult({ status: "cancelled", cancelled: true }),
     truncated: bashResult({ stdout_truncated: true }),
@@ -116,6 +117,7 @@ test("a failed, cut or compressed command keeps the streams the summary leaves o
   const keys = (view) => Object.keys(view).filter((key) => !["job_id", "status", "exit_code"].includes(key));
   assert.deepEqual(Object.fromEntries(Object.entries(value).map(([cmd, view]) => [cmd, keys(view)])), {
     failed: ["stdout", "stderr"],
+    silent: ["stdout", "stderr", "output"],
     timedOut: ["timed_out", "stdout", "stderr"],
     cancelled: ["cancelled", "stdout", "stderr"],
     truncated: ["stdout_truncated", "output"],
@@ -190,6 +192,7 @@ test("a read leaves out an outline that repeats the lines, and the long form of 
     return ["content", "outline", "blake3"].filter((key) => key in view);
   };
   assert.deepEqual(kept({}), []);
+  assert.deepEqual(kept({ content: `${readResult().content}\n` }), []);
   assert.deepEqual(kept(symbols), ["content"]);
   assert.deepEqual(kept({ ...symbols, outline: symbols.outline.slice(1) }), ["content", "outline"]);
   assert.deepEqual(kept({ blake3: "0".repeat(64) }), ["blake3"]);

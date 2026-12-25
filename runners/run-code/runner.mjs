@@ -81,7 +81,6 @@ function cutShort(code, message) {
     error: { code, message },
     logs,
     duration_ms: durationMs,
-    revoked_late_timers: 0,
     ...(logsTruncated ? { logs_truncated: true, dropped_log_calls: 0, dropped_error_calls: 0 } : {}),
   });
 }

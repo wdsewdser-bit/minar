@@ -74,6 +74,13 @@ test("a timeout ends a script that hangs and one that loops", async (t) => {
   assert.equal((await runner.run("return 'still-alive';")).value, "still-alive");
 });
 
+test("the time limit of a call ends with the call", async (t) => {
+  const runner = await startRunner(t);
+  await runner.exec("quick", "return 1;", 50);
+  const { value } = await runner.run("await new Promise((resolve) => setTimeout(resolve, 150)); return 2;");
+  assert.equal(value, 2);
+});
+
 test("an endless loop after an await ends with its timeout or a cancel, and the runner stays", async (t) => {
   const spinning = Promise.withResolvers();
   const runner = await startRunner(t, ({ args }) => {
@@ -90,7 +97,12 @@ test("an endless loop after an await ends with its timeout or a cancel, and the 
   assert.deepEqual(afterPromise.logs, ["before-spin"]);
   assert.equal(runner.child.pid, pid);
 
-  await runner.fails("TIMEOUT", 'await h.read("spin.txt"); while (true) {}', 80);
+  const wordy = await runner.fails(
+    "TIMEOUT",
+    'await h.read("spin.txt"); console.log("a".repeat(300_000)); while (true) {}',
+    80,
+  );
+  assert.equal(wordy.logs_truncated, true);
 
   const cancelled = runner.exec("spin-cancel", 'await h.read("spin-cancel.txt"); while (true) {}');
   await spinning.promise;
@@ -172,15 +184,15 @@ test("callbacks that come after the end of a call reach no tool", async (t) => {
 
 test("timers that never ran are reported when the script has no other output", async (t) => {
   const runner = await startRunner(t);
-  const lost = await runner.run('setTimeout(() => console.log("late"), 1000);');
-  assert.equal(lost.revoked_late_timers, 1);
-  assert.equal(lost.warnings.length, 1);
-  assert.match(lost.warnings[0], /1 timer\(s\) .*never ran.*await/);
-
-  const raced = await runner.run(
-    "return await Promise.race([Promise.resolve(7), new Promise((r) => setTimeout(r, 1000))]);",
-  );
-  assert.deepEqual([raced.value, raced.revoked_late_timers, raced.warnings], [7, 1, undefined]);
+  const { warnings } = await runner.run('setTimeout(() => console.log("late"), 1000);');
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /1 timer\(s\) .*never ran.*await/);
+  for (const quiet of [
+    "return await Promise.race([7, new Promise((resolve) => setTimeout(resolve, 1000))]);",
+    "await new Promise((resolve) => setTimeout(resolve, 1));",
+  ]) {
+    assert.equal("warnings" in (await runner.run(quiet)), false, quiet);
+  }
 });
 
 test("a result waits for the calls the script did not await, and their failure is its failure", async (t) => {
@@ -251,13 +263,24 @@ test("a failed or never issued h.* call is reported even when the script did not
   assert.match(failed.error.message, /anchor not found[\s\S]*await/);
   assert.equal(failed.error.detail.path, "a.txt");
 
-  // The edit is attempted only after the script has returned.
+  // The edit is attempted only after the script has returned. It gets no answer, or this loop would never end.
   const issued = runner.rpcCalls.length;
   const never = await runner.fails(
     "CALL_NOT_AWAITED",
-    `["a.txt"].forEach(async (f) => { for (let i = 0; i < 9; i++) await null; await h.edit(f, [], "r1"); }); return "done";`,
+    `
+      const persistent = async (path) => {
+        for (;;) {
+          await null;
+          try {
+            return await h.edit(path, [], "r1");
+          } catch {}
+        }
+      };
+      ["a.txt"].forEach((path) => Promise.resolve().then(() => null).then(() => persistent(path)));
+      return "done";
+    `,
   );
-  assert.match(never.error.message, /h\.edit/);
+  assert.match(never.error.message, /^h\.edit was called after the script had returned/);
   assert.equal(runner.rpcCalls.length, issued);
 
   // The reads land, but the code waiting for them never resumes.

@@ -45,8 +45,6 @@ function bridge(...args) {
   }
 }
 
-const callId = bridge("callId");
-
 const ERROR_CLASSES = new _Map(
   [EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError].map((Class) => [Class.name, Class]),
 );
@@ -63,8 +61,4 @@ function makeCodedError(code, message, detail) {
   const err = errorNamed(code, message, code);
   if (detail !== undefined) err.detail = detail;
   return err;
-}
-
-function makeRevokedError() {
-  return makeCodedError("CALL_REVOKED", "call '" + callId + "' has finished or been cancelled; late IPC is forbidden");
 }

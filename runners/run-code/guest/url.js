@@ -106,8 +106,6 @@ const GuestURL = class URL {
             : function set(value) {
                 ask("urlSet", this.#id, name, `${value}`);
               },
-        enumerable: true,
-        configurable: true,
       });
     }
   }

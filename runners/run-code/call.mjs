@@ -19,7 +19,6 @@ export function createCall(callId, code) {
     phase: "running",
     /** The script may still loop in this worker. */
     isLoose: false,
-    flushed: false,
     drainTarget: null,
 
     logs: [],
@@ -31,7 +30,6 @@ export function createCall(callId, code) {
 
     timers: new Map(),
     timerSeq: 0,
-    revokedLateTimers: 0,
     pendingRpc: new Map(),
     lateCalls: [],
     toolResultViews: new WeakMap(),
@@ -46,12 +44,6 @@ export function createCall(callId, code) {
 /** Whether the script may still change something. */
 export function isCallMutable(state) {
   return state.phase === "running";
-}
-
-export function requireMutable(state) {
-  if (!isCallMutable(state)) {
-    throw Object.assign(new Error("call is draining or ended"), { code: "CALL_REVOKED" });
-  }
 }
 
 /** Calls back into the sandbox. An error in there must not end the warm worker. */

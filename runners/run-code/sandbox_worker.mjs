@@ -19,9 +19,8 @@ function countTools(tools) {
   return [...counts].map(([tool, n]) => (n > 1 ? `${tool} x${n}` : tool)).join(", ");
 }
 
-/** Ends the call and sends its result, `{ ok: true, value }` or `{ ok: false, error }`. Only the first end counts. */
+/** Ends the call and sends its result, `{ ok: true, value }` or `{ ok: false, error }`. */
 function finish(state, outcome, drainedRpcs = []) {
-  if (state.phase === "ended") return;
   state.phase = "ended";
   clearTimeout(state.timer);
   clearTimers(state);
@@ -32,7 +31,6 @@ function finish(state, outcome, drainedRpcs = []) {
     ...outcome,
     logs: state.logs,
     duration_ms: Number((process.hrtime.bigint() - state.startNs) / 1_000_000n),
-    revoked_late_timers: state.revokedLateTimers,
     ...(drainedRpcs.length > 0 ? { drained_rpcs: drainedRpcs } : {}),
     // Cut short by a timeout or cancel.
     ...(state.isLoose ? { abandoned: true } : {}),
@@ -87,7 +85,6 @@ function returnOutcome(state, returned) {
  */
 function notAwaitedError(state) {
   for (const error of state.unhandled.values()) {
-    if (error.code === "CALL_REVOKED") continue; // reported below with the tool names
     return {
       ...error,
       message: `${error.message}\nNothing awaited this, so the script went on without it. ${AWAIT_HINT}`,
@@ -102,7 +99,7 @@ function notAwaitedError(state) {
 
 /** Ends a call whose script is done, once the tool calls that were still running are done too. */
 function completeDrain(state) {
-  if (state.phase === "ended" || !state.flushed || state.pendingRpc.size > 0) return;
+  if (state.phase === "ended" || state.pendingRpc.size > 0) return;
   const { returned, outcome, settledRpcs } = state.drainTarget;
   state.isLoose = false;
   if (returned) {
@@ -125,7 +122,6 @@ function onScriptSettled(state, returned, value) {
   if (state.phase !== "running") return;
   state.phase = "draining";
   const waitingTimers = state.timers.size;
-  state.revokedLateTimers += waitingTimers;
   clearTimers(state);
   const outcome = returned
     ? returnOutcome(state, value)
@@ -138,10 +134,7 @@ function onScriptSettled(state, returned, value) {
   }
   state.drainTarget = { returned, outcome, settledRpcs: [] };
   // One macrotask later the microtask queue is empty: late calls and unhandled rejections have surfaced.
-  setImmediate(() => {
-    state.flushed = true;
-    completeDrain(state);
-  });
+  setImmediate(completeDrain, state);
 }
 
 function buildSandbox(state) {

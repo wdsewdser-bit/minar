@@ -13,7 +13,7 @@ for (const Class of [
   GuestURL,
   GuestURLSearchParams,
 ]) {
-  _Object.defineProperty(Class.prototype, _Symbol.toStringTag, { value: Class.name, configurable: true });
+  _Object.defineProperty(Class.prototype, _Symbol.toStringTag, { value: Class.name });
   globalThis[Class.name] = Class;
 }
 _Object.assign(globalThis, {

@@ -357,6 +357,13 @@ test("URLs are parsed, changed and written as in node", (t) =>
       return [before, [...url.searchParams], Object.is(url.searchParams, url.searchParams), JSON.stringify({ url }), `${url}`, Object.keys(url)];
     },
     () => [failure(() => new URL("nope")), failure(() => new URL()), failure(() => new URLSearchParams().get()), failure(() => new URLSearchParams().append("a"))],
+    () => {
+      try {
+        return new URL();
+      } catch (error) {
+        return Object.keys(error);
+      }
+    },
     () =>
       each(
         [
@@ -494,7 +501,7 @@ test("structuredClone copies what it can, and refuses the rest as in node", (t) 
       own.cause = own;
       return [named, odd, caused, own, new EvalError(), new URIError("e"), new ReferenceError("f"), new AggregateError([], "g")].map((error) => {
         const copy = structuredClone(error);
-        return [copy, Object.getPrototypeOf(copy).name, copy.stack === error.stack, Object.keys(copy), "message" in Object.getOwnPropertyDescriptors(copy)];
+        return [copy, Object.getPrototypeOf(copy).name, copy.stack === error.stack, Object.keys(copy), Object.hasOwn(copy, "message"), Object.hasOwn(copy, "cause")];
       });
     },
     () => {
@@ -608,12 +615,12 @@ test("timers and microtasks run in the order and with the arguments of node", (t
               resolve();
             }
           },
-          20,
+          2,
           "a",
           "b",
         );
       });
-      await new Promise((resolve) => setTimeout(resolve, 5, "ignored"));
+      await new Promise((resolve) => setTimeout(resolve, 20, "ignored"));
       return [seen, await new Promise((resolve) => setTimeout(resolve, 0, "given"))];
     },
   ]));

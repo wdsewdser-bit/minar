@@ -4,8 +4,7 @@ let abortSignal;
 const GuestAbortSignal = class AbortSignal {
   #aborted = false;
   #reason;
-  // Each listener, and whether it is called only once.
-  #listeners = new _Map();
+  #listeners = new _Set();
   #onabort = null;
   #callOnabort = (event) => {
     if (typeof this.#onabort === "function") this.#onabort(event);
@@ -24,10 +23,8 @@ const GuestAbortSignal = class AbortSignal {
     this.#onabort = handler ?? null;
     this.addEventListener("abort", this.#callOnabort);
   }
-  addEventListener(type, listener, options) {
-    if (type === "abort" && listener && !this.#listeners.has(listener)) {
-      this.#listeners.set(listener, _Boolean(options?.once));
-    }
+  addEventListener(type, listener) {
+    if (type === "abort" && listener) this.#listeners.add(listener);
   }
   removeEventListener(type, listener) {
     if (type === "abort") this.#listeners.delete(listener);
@@ -48,10 +45,9 @@ const GuestAbortSignal = class AbortSignal {
       signal.#aborted = true;
       signal.#reason = reason;
       const event = { type: "abort", target: signal };
-      for (const [listener, once] of [...signal.#listeners]) {
+      for (const listener of [...signal.#listeners]) {
         // One that ran before may have removed this one.
         if (!signal.#listeners.has(listener)) continue;
-        if (once) signal.#listeners.delete(listener);
         try {
           if (typeof listener === "function") listener.call(signal, event);
           else listener.handleEvent(event);

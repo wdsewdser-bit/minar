@@ -23,12 +23,12 @@ export class RunnerHarness {
       if (line.trim()) this.receive(JSON.parse(line));
     });
     this.readyPromise = this.waitFor("ready");
-    this.child.on("exit", (code) => {
-      for (const { reject } of this.waiters.values()) {
-        reject(new Error(`runner exited early: ${code}, stderr=${this.stderr}`));
-      }
-      this.waiters.clear();
-    });
+    this.child.on("exit", (code) => this.giveUp(`runner exited early: ${code}, stderr=${this.stderr}`));
+  }
+
+  giveUp(reason) {
+    for (const { reject } of this.waiters.values()) reject(new Error(reason));
+    this.waiters.clear();
   }
 
   send(obj) {
@@ -42,6 +42,7 @@ export class RunnerHarness {
       return;
     }
     const key = msg.type === "exec_result" ? `exec:${msg.call_id}` : msg.type;
+    if (msg.type === "exec_result" && !this.waiters.has(key)) this.giveUp(`${msg.call_id} ended twice`);
     this.waiters.get(key)?.resolve(msg);
     this.waiters.delete(key);
   }

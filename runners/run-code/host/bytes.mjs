@@ -1,6 +1,6 @@
 // Text to bytes and back. Bytes cross the bridge as base64.
 import { held, hold } from "../call.mjs";
-import { answering, changing } from "./answer.mjs";
+import { answering } from "./answer.mjs";
 
 const textEncoder = new TextEncoder();
 
@@ -28,7 +28,7 @@ export const bytesOperations = {
     const { read, written } = textEncoder.encodeInto(text, room);
     return { read, written, b64: room.toString("base64", 0, written) };
   }),
-  textDecoderNew: changing((state, label, options) => {
+  textDecoderNew: answering((state, label, options) => {
     const decoder = new TextDecoder(label, optionsOf(options));
     const { encoding, fatal, ignoreBOM } = decoder;
     return { id: hold(state, decoder), encoding, fatal, ignoreBOM };

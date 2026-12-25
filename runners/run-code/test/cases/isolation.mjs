@@ -71,6 +71,7 @@ test("nothing a script gets hold of leads to Node", async (t) => {
       waysOut: Object.entries({ ...ofTheSandbox, ...foreign }).filter(([, object]) => leadsOut(object)).map(([name]) => name),
       globals: [typeof process, typeof require, typeof __harnessBridge, typeof setTimeout(() => {}, 1000)],
       evaluated: [eval("1 + 1"), new Function("return typeof process")()],
+      "WebAssembly gives": (await thrownBy(() => new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])))).name,
     };
   `);
   assert.deepEqual(value, {
@@ -78,6 +79,7 @@ test("nothing a script gets hold of leads to Node", async (t) => {
     waysOut: [],
     globals: ["undefined", "undefined", "undefined", "number"],
     evaluated: [2, "undefined"],
+    "WebAssembly gives": "CompileError",
   });
 });
 

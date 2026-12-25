@@ -74,6 +74,26 @@ test("lone surrogates leave the runner as U+FFFD instead of unparsable JSON", as
   for (const line of rawLines) assert.doesNotMatch(line, /(?<!\\)(?:\\\\)*\\ud[89a-f]/i);
 });
 
+test("an error has its own code, or else its name, and brings its details as data", async (t) => {
+  const runner = await startRunner(t);
+  for (const [thrown, code, message, detail] of [
+    ['Object.assign(new TypeError("a"), { code: "E_OWN", detail: { path: "x" } })', "E_OWN", "a", { path: "x" }],
+    ['Object.assign(new TypeError("b"), { code: 5, detail: 5n })', "TypeError", "b", "5"],
+    ['{ name: "", toString: () => "c" }', "EXEC_ERROR", "c", undefined],
+    [
+      'Object.defineProperty(new Error("d"), "message", { get() { throw 1; } })',
+      "Error",
+      "execution failed",
+      undefined,
+    ],
+    ['"e"', "EXEC_ERROR", "e", undefined],
+    ["null", "EXEC_ERROR", "null", undefined],
+  ]) {
+    const { error } = await runner.fails(code, `throw ${thrown};`);
+    assert.deepEqual([error.message, error.detail], [message, detail], thrown);
+  }
+});
+
 test("an error names the line of the script, without the frames of the runner", async (t) => {
   const runner = await startRunner(t, () => {
     throw toolError("NOT_FOUND", "no such file");

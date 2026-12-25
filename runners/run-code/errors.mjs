@@ -41,7 +41,7 @@ export function serializeError(err, wrapperEnd) {
     message = typeof err.message === "string" ? err.message : String(err);
   } catch {}
   try {
-    if (typeof err.stack === "string") stack = readStack(err.stack, message, wrapperEnd).frames.join("\n") || undefined;
+    stack = readStack(err.stack, message, wrapperEnd).frames.join("\n") || undefined;
   } catch {}
   try {
     detail = safeJsonClone(err.detail);

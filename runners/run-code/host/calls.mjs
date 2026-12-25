@@ -10,8 +10,6 @@ const MAX_LOG_CHARS = 256 * 1024;
 let rpcSeq = 0;
 
 export const callOperations = {
-  callId: (state) => state.callId,
-
   log(state, level, text) {
     if (!isCallMutable(state)) return;
     const room = MAX_LOG_CHARS - state.logChars;
@@ -29,16 +27,15 @@ export const callOperations = {
     sendToParent({ type: "log_line", call_id: state.callId, line, truncated });
   },
 
-  /** Asks for a call of a host tool, or says that the script came too late for it. */
+  /** Asks for a call of a host tool. One that comes after the end of the script is not made, and gets no answer. */
   rpc(state, tool, args, callback) {
     if (!isCallMutable(state)) {
-      if (state.phase === "draining") state.lateCalls.push(tool);
-      return false;
+      state.lateCalls.push(tool);
+      return;
     }
     const reqId = `req_${workerData.workerGen}_${++rpcSeq}`;
     state.pendingRpc.set(reqId, { tool, callback });
     sendToParent({ type: "rpc_call", req_id: reqId, call_id: state.callId, tool, args: JSON.parse(args) });
-    return true;
   },
 
   /** Remembers which tool a result comes from: the model may get it shortened. */

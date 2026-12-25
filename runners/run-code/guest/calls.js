@@ -12,7 +12,7 @@ function invokeHost(tool, payload) {
   // The answer comes far from the script, so remember which line has asked.
   const place = new _Error();
   return new _Promise((resolve, reject) => {
-    const accepted = bridge("rpc", tool, payloadJson, (resultJson, errorJson) => {
+    bridge("rpc", tool, payloadJson, (resultJson, errorJson) => {
       if (errorJson !== undefined) {
         const { code, message, detail } = _JSON_parse(errorJson);
         const err = makeCodedError(code, message, detail);
@@ -26,6 +26,5 @@ function invokeHost(tool, payload) {
       else bridge("registerToolResult", tool, result);
       resolve(result);
     });
-    if (!accepted) reject(makeRevokedError());
   });
 }
