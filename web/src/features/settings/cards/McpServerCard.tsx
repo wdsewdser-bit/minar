@@ -112,11 +112,6 @@ export function McpServerCard(props: { mcp: McpDraft; name: string; locked: bool
             )}
           </Show>
           <div class="row mcp-actions">
-            <Show when={props.name === "anode"}>
-              <button type="button" class="btn-secondary btn-sm" disabled={props.locked} onClick={mcp.useExample}>
-                重置 Anode 默认示例
-              </button>
-            </Show>
             <span class="spacer" />
             <button
               type="button"

@@ -2,32 +2,6 @@ import { errorText } from "../../../lib/errors.ts";
 import { omitKey } from "../../../lib/record.ts";
 import type { McpConfig, McpServerConfig, McpServerStatus } from "../../../rpc/wire.ts";
 
-export const ANODE_DEFAULT_SERVER: McpServerConfig = {
-  enabled: false,
-  command: "anode.exe",
-  args: ["mcp"],
-  env: {},
-  timeout_secs: 120,
-  allowed_tools: [
-    "anode_guide",
-    "seat_status",
-    "seat_lease",
-    "seat_capabilities",
-    "seat_run",
-    "seat_windows",
-    "seat_observe",
-    "seat_element",
-    "seat_wait",
-    "seat_screenshot",
-    "seat_click",
-    "seat_type",
-    "seat_key",
-    "seat_exec",
-    "seat_job",
-  ],
-  blocked_tools: ["seat_stop", "host_real_input"],
-};
-
 export function validateMcpServerName(name: string): string | null {
   const trimmed = name.trim();
   if (!trimmed) return "服务器名称不能为空";
