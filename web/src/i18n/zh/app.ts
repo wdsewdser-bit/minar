@@ -21,7 +21,6 @@ export const app = {
   "Inspector: changes, context, jobs, ledger, automation ({key})":
     "工作台检查器：变更 / 上下文 / 作业 / 账本 / 自动化（{key}）",
   "Session options": "会话选项",
-  "Pair this device first, or wait for the connection": "先配对或等待重新连接",
   "Sidebar with the sessions": "会话侧栏",
   "Command palette": "全局命令面板",
   "Hide the sidebar": "收起侧栏",
@@ -60,7 +59,6 @@ export const app = {
   "Connect to Minar": "连接到 Minar",
   "On the phone, scan the QR code that the computer shows under Devices and pairing. Once is enough. You can also enter the pairing code here.":
     "手机请扫电脑“手机配对”页上的二维码，配对一次即可；也可以在这里输入配对码。",
-  "Pairing code": "配对码",
   "Pairing code XXXX-XXXX": "手机配对码 XXXX-XXXX",
   "Master key or pairing code": "电脑主密钥或配对码",
   "Pairing…": "正在配对…",
@@ -69,8 +67,6 @@ export const app = {
   "Stop while offline": "断线停止",
   "The connection is coming back. You can already stop the turn": "消息连接正在恢复，仍可停止当前回合",
   "Saved. Check: {state} ({reason}), {models} models": "已保存；检测：{state}（{reason}），模型 {models} 个",
-  reachable: "可连通",
-  "not available": "不可用",
   "Saved. There is no result of a check yet": "已保存；尚未取得检测结果",
   "This turn": "当前回合",
   "{running} running · {total} in all ": "{running} 个运行中 · 共 {total} 个 ",
@@ -139,12 +135,10 @@ export const app = {
   Idle: "空闲",
   "Running{time}{activity}": "运行中{time}{activity}",
   "{tier} · {model} · effort: {effort}": "{tier} · {model} · 思考：{effort}",
-  "no model chosen": "未选模型",
   Workspace: "工作区",
   "Session ID": "会话 ID",
   "Tier of the session": "基准档位",
   "Tier now": "当前档位",
   "Model now": "生效模型",
-  Effort: "思考",
   State: "状态",
 };

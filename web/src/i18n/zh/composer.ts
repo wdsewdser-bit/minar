@@ -53,11 +53,7 @@ export const composer = {
   "Switching off only stops sending them from now on. Nothing of the session is deleted.":
     "停用只停止今后附带这条约束，不删除已有会话记录。",
   "Read again (drops the draft)": "重新读取（放弃草稿）",
-  Tier: "档位",
-  "Tier for this session": "会话档位",
   "Automatic (base {tier})": "自动（基准 {tier}）",
-  "Not set up": "未配置",
-  "Model and effort": "模型与思考",
   "Base tier of Automatic": "自动回退基准",
   "Permission mode": "权限模式",
   "While a turn runs": "运行中发送",

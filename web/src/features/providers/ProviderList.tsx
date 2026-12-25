@@ -1,6 +1,7 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { confirmDialog } from "../../components/ConfirmDialog.tsx";
 import { Icon } from "../../components/Icon.tsx";
+import { t } from "../../i18n/translate.ts";
 import { zhOnly } from "../../lib/text.ts";
 import type { ProviderSave, ProviderStatus } from "../../rpc/wire.ts";
 import type { ProviderDeleteResult } from "../../types.ts";
@@ -52,9 +53,9 @@ export function ProviderList(props: {
   const toggleForm = async (id: string) => {
     const lose = () =>
       confirmDialog({
-        title: "放弃未保存的改动？",
-        text: "这份供应商配置有未保存的改动，收起会丢弃草稿。",
-        confirm: "放弃并收起",
+        title: t("Discard the unsaved changes?"),
+        text: t("The settings of this provider have unsaved changes. Hiding them discards the draft."),
+        confirm: t("Discard and hide"),
       });
     if (editDirty() && !(await lose())) return;
     setEditing(editing() === id ? "" : id);
@@ -62,16 +63,21 @@ export function ProviderList(props: {
   return (
     <>
       <div class="note-box">
-        原生 API 直连上游，不经过 CPA。直接填写的密钥只保存在运行服务的电脑上，保存后不会回显。
+        {t(
+          "A native API is called directly, without CPA. A key you type in is saved only on the computer that runs the server and is never shown again.",
+        )}
       </div>
       <Show when={props.checkError}>
         <p class="inline-alert" role="alert">
-          检测失败：{zhOnly(props.checkError)}
+          {t("The check failed: {error}", { error: zhOnly(props.checkError) })}
         </p>
       </Show>
       <div class="provider-list">
         {/* A refresh brings new objects. Rows made from them would rebuild the cards and drop an open form. */}
-        <For each={props.items.map((p) => p.provider_id)} fallback={<p class="empty-hint">尚未取得供应商列表</p>}>
+        <For
+          each={props.items.map((p) => p.provider_id)}
+          fallback={<p class="empty-hint">{t("The list of providers is not here yet")}</p>}
+        >
           {(id) => (
             <Show when={props.items.find((p) => p.provider_id === id)}>
               {(p) => (
@@ -104,13 +110,13 @@ export function ProviderList(props: {
           fallback={
             <button type="button" class="btn-secondary add-provider" onClick={() => setAdding(true)}>
               <Icon name="plus" size={14} />
-              添加原生 API 供应商
+              {t("Add a provider with a native API")}
             </button>
           }
         >
           <div class="card provider-card editing">
             <div class="provider-head">
-              <strong>添加原生 API 供应商</strong>
+              <strong>{t("Add a provider with a native API")}</strong>
             </div>
             <ProviderForm
               initial={EMPTY_PROVIDER_DRAFT}

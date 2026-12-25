@@ -10,7 +10,6 @@ export const timeline = {
   "Loading the full output of the tool…": "正在加载完整工具输出…",
   "The full output of the tool is not loaded": "完整工具输出尚未加载",
   "There is no provider to use yet, so no conversation can start.": "还没有可用的供应商，暂时无法发起对话。",
-  "Set up a provider": "去配置供应商",
   "Loading the messages…": "正在加载历史消息…",
   Offline: "离线",
   "The messages of this session are not on this device yet. They load when the connection is back. Sessions that you opened before can still be read.":
@@ -202,7 +201,6 @@ export const timeline = {
   "This is the reading of the whole account. It includes other sessions of the same time and is not what this turn alone has used.":
     "这是账号级读数，包含同时段其他会话的消耗，不等于本回合单独扣除的额度。",
   "5-hour quota": "5小时额度",
-  "Weekly quota": "周额度",
   "Weekly Sonnet quota": "Sonnet 周额度",
   "Weekly Opus quota": "Opus 周额度",
   "Weekly app quota": "应用周额度",

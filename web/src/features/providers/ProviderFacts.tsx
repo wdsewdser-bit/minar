@@ -1,76 +1,93 @@
 import { Show } from "solid-js";
+import { count, rich, t } from "../../i18n/translate.ts";
 import { formatTime } from "../../lib/format/time.ts";
 import type { ProviderStatus } from "../../rpc/wire.ts";
 import { isNativeApi } from "./providerDraft.ts";
 import { providerAvailability } from "./providerStatus.ts";
 
-const CONNECTIVITY: Record<string, string> = { unchecked: "未检测", reachable: "可连通", unreachable: "不可连通" };
+const CONNECTIVITY: Record<string, string> = {
+  unchecked: t("not checked"),
+  reachable: t("reachable"),
+  unreachable: t("not reachable"),
+};
 
 const CONVERSATION: Record<string, string> = {
-  unverified: "待验证",
-  checking: "检测中",
-  unknown: "未确认",
-  ready: "已验证",
-  auth_invalid: "认证无效",
-  unavailable: "不可用",
+  unverified: t("to be confirmed"),
+  checking: t("checking"),
+  unknown: t("Not confirmed"),
+  ready: t("confirmed"),
+  auth_invalid: t("login not valid"),
+  unavailable: t("not available"),
 };
 
 const SOURCE: Record<string, string> = {
-  fallback: "回退列表",
-  discovered: "已发现",
+  fallback: t("fallback list"),
+  discovered: t("found"),
   sdk: "SDK",
-  config: "配置",
-  api: "接口拉取",
+  config: t("from the settings"),
+  api: t("from the provider"),
 };
 
 /** What the server knows about a provider: address, last check, key, login and models. */
 export function ProviderFacts(props: { provider: ProviderStatus }) {
   return (
     <dl class="facts">
-      <dt>地址</dt>
+      <dt>{t("Address")}</dt>
       <dd class="mono wrap">{props.provider.base_url || "—"}</dd>
-      <dt>检测时间</dt>
+      <dt>{t("Last check")}</dt>
       <dd>
         {props.provider.checked_at_ms
           ? formatTime(props.provider.checked_at_ms)
           : providerAvailability(props.provider) === "checking"
-            ? "检测中"
+            ? t("checking")
             : "—"}
       </dd>
-      <dt>连通性</dt>
+      <dt>{t("Connection")}</dt>
       <dd>
-        {CONNECTIVITY[props.provider.connectivity ?? "unchecked"] ?? props.provider.connectivity} · 对话{" "}
+        {t("{state} · replies: ", {
+          state: CONNECTIVITY[props.provider.connectivity ?? "unchecked"] ?? props.provider.connectivity,
+        })}
         {CONVERSATION[props.provider.conversation_status ?? "unverified"] ?? props.provider.conversation_status}
       </dd>
       <Show when={isNativeApi(props.provider.kind)}>
-        <dt>密钥</dt>
+        <dt>{t("Key")}</dt>
         <dd>
-          {props.provider.api_key_env ? "环境变量 " + props.provider.api_key_env : "直接填写"} ·{" "}
-          {props.provider.key_set ? "已设置" : <span class="warn-text">未设置</span>}
+          {props.provider.api_key_env
+            ? t("environment variable {name}", { name: props.provider.api_key_env })
+            : t("typed in directly")}{" "}
+          · {props.provider.key_set ? t("set") : <span class="warn-text">{t("not set")}</span>}
         </dd>
       </Show>
       <Show when={props.provider.kind === "agy" || props.provider.kind.startsWith("claude")}>
-        <dt>账户</dt>
-        <dd>{props.provider.account ?? "账户未知"}</dd>
-        <dt>登录</dt>
+        <dt>{t("Account")}</dt>
+        <dd>{props.provider.account ?? t("Account unknown")}</dd>
+        <dt>{t("Login")}</dt>
         <dd>
-          请在电脑终端登录：<code>{props.provider.kind === "agy" ? "agy login" : "claude auth login"}</code>；退出：
-          <code>{props.provider.kind === "agy" ? "agy logout" : "claude auth logout"}</code>，然后重新检测。
+          {rich("Log in on a terminal of this computer: {command}. Log out: ", {
+            command: <code>{props.provider.kind === "agy" ? "agy login" : "claude auth login"}</code>,
+          })}
+          {rich("{command}, then check again.", {
+            command: <code>{props.provider.kind === "agy" ? "agy logout" : "claude auth logout"}</code>,
+          })}
         </dd>
       </Show>
-      <dt>模型来源</dt>
+      <dt>{t("Source of the models")}</dt>
       <dd>{SOURCE[props.provider.models_source] ?? props.provider.models_source}</dd>
-      <dt>模型</dt>
+      <dt>{t("Models")}</dt>
       <dd>
-        {props.provider.models.length} 个
+        {count(props.provider.models.length, "{n} model", "{n} models")}
         <Show when={props.provider.discover_models === false}>
-          <span class="muted">（自动获取已关闭，仅手动模型）</span>
+          <span class="muted">{t(" (fetching is off: only models added by hand)")}</span>
         </Show>
-        <span class="muted">（启用与隐藏在“模型档位 · 可用模型”里设置）</span>
+        <span class="muted">{t(" (show and hide them in “Models and tiers · Available models”)")}</span>
       </dd>
       <Show when={props.provider.models_supplemental?.length}>
-        <dt>补充</dt>
-        <dd>{props.provider.models_supplemental?.join(", ")}：列表未收录，按已知可用加入</dd>
+        <dt>{t("Added")}</dt>
+        <dd>
+          {rich("{models}: not in the list, added because they are known to work", {
+            models: props.provider.models_supplemental?.join(", "),
+          })}
+        </dd>
       </Show>
     </dl>
   );

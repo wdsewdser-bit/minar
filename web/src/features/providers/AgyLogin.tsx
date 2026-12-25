@@ -1,5 +1,6 @@
 import { createSignal, For, Show } from "solid-js";
 import { SettingsRow } from "../../components/SettingsCard.tsx";
+import { rich, t } from "../../i18n/translate.ts";
 import {
   type AccountCardProps,
   AccountPool,
@@ -22,10 +23,12 @@ interface AgyStatus extends PoolStatus<AgyAccount> {
 }
 
 const LOGIN_STATE: Record<string, string> = {
-  pending_browser: "已启动 AGY 浏览器登录，请在弹出的 Google 登录页完成授权。",
-  pending_manual: "请打开下方 Google 授权页完成登录，并将回调授权码粘贴到输入框提交。",
-  pending_plan: "该 Google 账号下有多个 AGY 计划，请在下方选择要绑定的计划。",
-  complete: "AGY 账号已添加到本地隔离目录。",
+  pending_browser: t("The AGY login is open in the browser. Finish it on the Google page."),
+  pending_manual: t(
+    "Open the Google page below and log in, then paste the code it gives you into the field and submit it.",
+  ),
+  pending_plan: t("This Google account has several AGY plans. Choose the one to use below."),
+  complete: t("The AGY account was added, in a folder of its own."),
 };
 
 export function AgyLogin(props: AccountCardProps) {
@@ -35,16 +38,18 @@ export function AgyLogin(props: AccountCardProps) {
   const loginState = () => pool.status()?.login_state ?? "idle";
   const state = () => {
     if (loginState() !== "idle")
-      return LOGIN_STATE[loginState()] ?? (loginState().replace(/^failed:\s*/, "") || "AGY 登录失败");
+      return LOGIN_STATE[loginState()] ?? (loginState().replace(/^failed:\s*/, "") || t("The AGY login failed"));
     return pool.status()?.accounts.length
       ? ""
-      : "当前使用全局默认 agy 凭据；点击下方按钮用浏览器逐个登录即可开启多号轮换。";
+      : t(
+          "The login of the agy program on this computer is in use. To rotate between accounts, log in to more of them with the button below, one after another.",
+        );
   };
   /** Named plans, or numbers when the CLI only said how many there are. */
   const plans = () => {
     const status = pool.status();
     if (status?.plan_options?.length) return status.plan_options;
-    return Array.from({ length: Math.max(status?.plan_max ?? 0, 1) }, (_, index) => `计划 ${index + 1}`);
+    return Array.from({ length: Math.max(status?.plan_max ?? 0, 1) }, (_, index) => t("Plan {n}", { n: index + 1 }));
   };
 
   const add = (method: "browser" | "manual") =>
@@ -60,25 +65,29 @@ export function AgyLogin(props: AccountCardProps) {
   const cancel = () =>
     pool.run(async (call) => {
       await call("cancel_login");
-      return "已取消当前 AGY 登录。";
+      return t("The AGY login was cancelled.");
     });
 
   return (
     <AccountPool
-      title="AGY 账号池（agy_gateway）"
-      sub="每个账号单独保存在 ~/.harness/agy-accounts/ 下，切换账号不会改动本机 agy 自己的登录。未添加任何账号时沿用本机的 agy 登录。"
-      aria-label="AGY 账号池"
+      title={t("AGY account pool (agy_gateway)")}
+      sub={t(
+        "Each account has its own folder in ~/.harness/agy-accounts/. Switching accounts does not touch the login of agy itself. Without any account here, the login of agy is used.",
+      )}
+      aria-label={t("AGY account pool")}
       name="AGY"
       pool={pool}
       card={props}
       state={state()}
-      rotation="遇到 429 限额或 401 失效时，自动标记当前账号冷却并切换到下一个可用账号，保留全部会话历史。"
+      rotation={t(
+        "When an account reaches its limit (429) or its login ends (401), it is paused and the next one goes on. Conversations stay as they are.",
+      )}
       nameOf={(account) => account.email}
       details={(account) => (
         <>
-          <div class="row-d mono">槽位：{account().slot}</div>
+          <div class="row-d mono">{t("Slot: {slot}", { slot: account().slot })}</div>
           <Show when={account().last_error}>
-            <div class="row-d">最近错误：{account().last_error}</div>
+            <div class="row-d">{rich("Last error: {error}", { error: account().last_error })}</div>
           </Show>
         </>
       )}
@@ -91,7 +100,7 @@ export function AgyLogin(props: AccountCardProps) {
         onCancel={pool.pending() ? () => void cancel() : undefined}
       />
       <Show when={loginState() === "pending_plan"}>
-        <SettingsRow title="选择 AGY 计划" desc="请选择此 Google 账号对应的 AGY 计划：">
+        <SettingsRow title={t("Choose an AGY plan")} desc={t("Choose the AGY plan of this Google account:")}>
           <div class="settings-actions">
             <For each={plans()}>
               {(plan, index) => (
@@ -99,7 +108,7 @@ export function AgyLogin(props: AccountCardProps) {
                   type="button"
                   class="btn-primary btn-sm"
                   disabled={pool.busy()}
-                  onClick={() => void submit(String(index() + 1), "已选择订阅计划，正在完成登录…")}
+                  onClick={() => void submit(String(index() + 1), t("Plan chosen, finishing the login…"))}
                 >
                   {plan}
                 </button>
@@ -111,7 +120,7 @@ export function AgyLogin(props: AccountCardProps) {
       <Show when={loginState() === "pending_manual"}>
         <LoginCode
           busy={pool.busy()}
-          onSubmit={(code) => void submit(code, "已提交授权码，正在等待 AGY 完成凭据落盘…")}
+          onSubmit={(code) => void submit(code, t("Code submitted, waiting until AGY has saved the login…"))}
         />
       </Show>
       <Show when={credentials.pasting()}>
@@ -146,15 +155,17 @@ function AddAccount(props: {
   };
   return (
     <SettingsRow
-      title="添加 / 重登账号"
-      desc="支持浏览器直登、手动粘贴授权码，或直接导入 CPA / AGY 导出的 OAuth JSON 凭证（可一次多选多个文件）。同一邮箱会自动覆盖更新。"
+      title={t("Add an account or log in again")}
+      desc={t(
+        "Log in with the browser, paste a code, or import OAuth JSON files that CPA or AGY exported (several at once are fine). An account with the same e-mail address is replaced.",
+      )}
       note={
         <Show when={loginPage()}>
           <p>
             <a href={loginPage()} target="_blank" rel="noopener noreferrer">
               {props.status?.browser_opened_by_cli
-                ? "打开 Google 授权页（浏览器未自动弹出时点此）"
-                : "打开 Google 授权页"}
+                ? t("Open the Google page (if the browser did not open it)")
+                : t("Open the Google page")}
             </a>
           </p>
         </Show>
@@ -162,13 +173,13 @@ function AddAccount(props: {
     >
       <div class="settings-actions">
         <button type="button" class="btn-primary btn-sm" disabled={props.busy} onClick={() => props.onAdd("browser")}>
-          用浏览器添加账号
+          {t("Add an account with the browser")}
         </button>
         <button type="button" class="btn-secondary btn-sm" disabled={props.busy} onClick={() => props.onAdd("manual")}>
-          手动粘贴码添加（远程）
+          {t("Add an account with a code (remote)")}
         </button>
         <button type="button" class="btn-secondary btn-sm" disabled={props.busy} onClick={() => fileInput?.click()}>
-          导入 CPA 凭证（JSON）
+          {t("Import CPA credentials (JSON)")}
         </button>
         <button
           type="button"
@@ -177,7 +188,7 @@ function AddAccount(props: {
           disabled={props.busy}
           onClick={() => props.credentials.setPasting((open) => !open)}
         >
-          {props.credentials.pasting() ? "收起粘贴框" : "粘贴 JSON"}
+          {props.credentials.pasting() ? t("Hide the field") : t("Paste JSON")}
         </button>
         <input
           ref={fileInput}
@@ -189,7 +200,7 @@ function AddAccount(props: {
         />
         <Show when={props.onCancel}>
           <button type="button" class="btn-ghost btn-sm" disabled={props.busy} onClick={() => props.onCancel?.()}>
-            取消登录
+            {t("Cancel the login")}
           </button>
         </Show>
       </div>
@@ -201,7 +212,11 @@ function AddAccount(props: {
 function LoginCode(props: { busy: boolean; onSubmit: (code: string) => void }) {
   const [code, setCode] = createSignal("");
   return (
-    <SettingsRow stack title="粘贴回调授权码" desc="在授权页完成登录后，把页面给出的授权码或完整回调 URL 粘贴到这里。">
+    <SettingsRow
+      stack
+      title={t("Paste the code of the login")}
+      desc={t("After the login, paste the code from the page here, or the whole address it sent you to.")}
+    >
       <form
         class="settings-entry"
         onSubmit={(event) => {
@@ -210,14 +225,14 @@ function LoginCode(props: { busy: boolean; onSubmit: (code: string) => void }) {
         }}
       >
         <input
-          aria-label="授权码或回调 URL"
-          placeholder="粘贴授权码或回调 URL"
+          aria-label={t("Code or callback URL")}
+          placeholder={t("Paste the code or the callback URL")}
           autocomplete="off"
           value={code()}
           onInput={(event) => setCode(event.currentTarget.value)}
         />
         <button type="submit" class="btn-primary btn-sm" disabled={props.busy || !code().trim()}>
-          提交授权码
+          {t("Submit the code")}
         </button>
       </form>
     </SettingsRow>
@@ -228,12 +243,14 @@ function PastedCredentials(props: { busy: boolean; credentials: AgyImport }) {
   return (
     <SettingsRow
       stack
-      title="粘贴 CPA / AGY 凭证 JSON"
-      desc="支持 CPA 导出的 antigravity-*.json 或 AGY StoredToken JSON，提交后自动调用 agy 校验并落槽。"
+      title={t("Paste the CPA or AGY credentials as JSON")}
+      desc={t(
+        "An antigravity-*.json exported by CPA, or the StoredToken JSON of AGY. agy checks it, then it is saved as an account.",
+      )}
     >
       <textarea
         class="code-input"
-        aria-label="凭证 JSON"
+        aria-label={t("Credentials (JSON)")}
         rows={4}
         spellcheck={false}
         placeholder='{"access_token":"...","refresh_token":"...","email":"...","expired":"..."}'
@@ -247,7 +264,7 @@ function PastedCredentials(props: { busy: boolean; credentials: AgyImport }) {
           disabled={props.busy || !props.credentials.text().trim()}
           onClick={() => void props.credentials.importText()}
         >
-          校验并导入
+          {t("Check and import")}
         </button>
       </div>
     </SettingsRow>

@@ -1,5 +1,6 @@
 import { batch, createSignal, For, Show } from "solid-js";
 import { Dialog } from "../../components/Dialog.tsx";
+import { t } from "../../i18n/translate.ts";
 import type { ProviderDeleteResult } from "../../types.ts";
 import { providerDeleteError } from "./providerStatus.ts";
 
@@ -7,8 +8,13 @@ type Reference = ProviderDeleteResult["references"][number];
 
 const referenceText = (r: Reference) =>
   r.kind === "tier"
-    ? `档位 ${r.tier ?? "?"}（${r.scope === "project" ? "项目" : "本机"}）${r.primary ? "主模型" : ""}${r.fallback ? "备选" : ""}`
-    : `会话「${r.title || r.session_id}」`;
+    ? t("Tier {tier} ({scope}){main}{second}", {
+        tier: r.tier ?? "?",
+        scope: r.scope === "project" ? t("project") : t("this computer"),
+        main: r.primary ? t(", main model") : "",
+        second: r.fallback ? t(", second model") : "",
+      })
+    : t("Session “{title}”", { title: r.title || r.session_id || "?" });
 
 function References(props: { items: Reference[] }) {
   return (
@@ -48,7 +54,7 @@ export function ProviderDeletion(props: {
   };
   return (
     <Dialog
-      title={deleted() ? "供应商已删除" : `删除供应商「${props.id}」？`}
+      title={deleted() ? t("Provider deleted") : t("Delete the provider “{id}”?", { id: props.id })}
       busy={busy()}
       onClose={props.onClose}
       footer={
@@ -56,15 +62,15 @@ export function ProviderDeletion(props: {
           when={!deleted()}
           fallback={
             <button type="button" class="btn-primary" onClick={props.onClose}>
-              知道了
+              {t("OK")}
             </button>
           }
         >
           <button type="button" class="btn-secondary" disabled={busy()} onClick={props.onClose}>
-            取消
+            {t("Cancel")}
           </button>
           <button type="button" class="btn-danger" disabled={busy()} onClick={() => void confirm()}>
-            {busy() ? "处理中…" : references() ? "仍然删除" : "确认删除"}
+            {busy() ? t("One moment…") : references() ? t("Delete anyway") : t("Delete it")}
           </button>
         </Show>
       }
@@ -78,20 +84,32 @@ export function ProviderDeletion(props: {
         when={deleted()}
         fallback={
           <>
-            <p>删除后会移除该供应商配置并清理它在本机保存的密钥变量（不会撤销远端账号）。</p>
+            <p>
+              {t(
+                "This removes the settings of the provider and the key saved on this computer. The account at the provider is not touched.",
+              )}
+            </p>
             <Show when={!references()}>
-              <p class="muted">删除前会先检查是否有档位或会话在用它。</p>
+              <p class="muted">{t("Before that, it is checked whether a tier or a session uses it.")}</p>
             </Show>
             <Show when={references()?.length}>
-              <p>以下档位和会话仍引用它。删除后它们会显示“已失效”，发送前需要重新选择模型，不会自动换成别的供应商：</p>
+              <p>
+                {t(
+                  "These tiers and sessions still use it. Afterwards they show “no longer available” and need another model before anything can be sent. No other provider takes over by itself:",
+                )}
+              </p>
               <References items={references()!} />
             </Show>
           </>
         }
       >
-        <p>已删除「{props.id}」。</p>
+        <p>{t("“{id}” was deleted.", { id: props.id })}</p>
         <Show when={references()?.length}>
-          <p class="inline-alert">以下档位或会话仍指向它，已标为“已失效”，请到“模型档位”或会话里重新选择：</p>
+          <p class="inline-alert">
+            {t(
+              "These tiers or sessions still point to it and are marked “no longer available”. Choose another model in “Models and tiers” or in the session:",
+            )}
+          </p>
           <References items={references()!} />
         </Show>
       </Show>

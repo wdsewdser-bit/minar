@@ -1,5 +1,6 @@
 import { Show } from "solid-js";
 import { Choices } from "../../components/Choices.tsx";
+import { t } from "../../i18n/translate.ts";
 import type { TierBindingInfo } from "../../types.ts";
 
 export interface SessionTiersProps {
@@ -19,11 +20,11 @@ export function SessionTiers(props: SessionTiersProps) {
     <Show when={props.tiers.length > 0}>
       <div class="mt-sec">
         <div class="mt-h">
-          <span>档位</span>
-          <span class="muted">换档会改用该档绑定的模型</span>
+          <span>{t("Tier")}</span>
+          <span class="muted">{t("Choosing a tier also chooses the model that is set for it")}</span>
         </div>
         <Choices
-          label="会话档位"
+          label={t("Tier for this session")}
           class="mt-levels"
           manual
           options={props.tierAutoEnabled ? ["auto", ...names()] : names()}
@@ -36,10 +37,10 @@ export function SessionTiers(props: SessionTiersProps) {
                 ? undefined
                 : props.tierReady(id)
                   ? props.tiers.find((x) => x.tier === id)?.primary.model_id
-                  : "未配置",
+                  : t("Not set up"),
           })}
         >
-          {(id) => (id === "auto" ? "自动" : id)}
+          {(id) => (id === "auto" ? t("Automatic") : id)}
         </Choices>
       </div>
     </Show>
