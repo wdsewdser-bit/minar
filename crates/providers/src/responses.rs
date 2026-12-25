@@ -1,9 +1,8 @@
-//! OpenAI Responses API native adapter (SPEC 3.2, W07).
+//! The Responses API of OpenAI.
 //!
-//! Supported features:
 //! - Thinking levels by model: `Off` goes out as `"none"`, a level the model lacks is refused.
-//! - Asks for the summary and encrypted_content and keeps the native `reasoning` items. Only those of the active turn go
-//!   back (see `optional_part`), or all of them if stripping is turned off.
+//! - Asks for the summary and encrypted_content and keeps the native `reasoning` items. Only those of the active turn
+//!   go back (see `optional_part`), or all of them if stripping is turned off.
 //! - Quota buckets survive normalization; optional OpenAI write counts are not inferred.
 //! - An early end of the stream is an error, and open tool calls are dropped.
 
@@ -36,7 +35,6 @@ use crate::{
 };
 
 /// Configuration of the adapter. `Debug` hides `api_key`.
-/// Configuration for `ResponsesProvider` (custom `Debug` redacts `api_key`, SEC1).
 #[derive(Clone)]
 pub struct ResponsesConfig {
     pub base_url: String,
@@ -974,7 +972,6 @@ impl SseEventDecoder for ResponsesStreamDecoder {
             }
             "response.failed" | "error" => {
                 // response.failed has the error in response.error, the error event has message and code itself.
-                // response.failed nests the error under response.error; a top-level error event carries message and code itself.
                 let field = |name: &str| {
                     [val.pointer("/response/error"), val.get("error"), Some(&val)]
                         .into_iter()

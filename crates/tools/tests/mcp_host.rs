@@ -6,7 +6,7 @@ use harness_tools::jobs::CancelToken;
 use harness_tools::mcp::{
     qualify_mcp_tool_name, validate_mcp_config, McpConfig, McpConnectionState, McpHost, McpServerConfig,
 };
-use harness_tools::windows_process::is_process_alive;
+use harness_tools::process_tree::is_process_alive;
 use serde_json::json;
 
 fn fake_server_script() -> PathBuf {
@@ -32,18 +32,13 @@ fn make_server(tag: &str, srv_arg: &str, state_file: Option<&Path>) -> McpServer
 }
 
 #[test]
-fn anode_default_example_matches_spec_and_validates() {
-    let cfg = McpConfig::default_with_anode_example();
-    assert!(validate_mcp_config(&cfg).is_ok());
-    let anode = cfg.servers.get("anode").expect("anode example present");
-    assert!(!anode.enabled);
-    assert!(anode.command.is_empty());
-    assert_eq!(anode.args, vec!["mcp"]);
-    assert!(anode.env.is_empty());
-    assert_eq!(anode.timeout_secs, 120);
-    assert_eq!(anode.allowed_tools.len(), 15);
-    assert!(anode.blocked_tools.contains(&"seat_stop".to_owned()));
-    assert!(anode.blocked_tools.contains(&"host_real_input".to_owned()));
+fn a_server_that_is_switched_off_needs_no_command() {
+    let config = |enabled: bool| -> McpConfig {
+        serde_json::from_value(json!({"servers": {"docs": {"enabled": enabled, "command": ""}}})).unwrap()
+    };
+    assert_eq!(config(false).servers["docs"].timeout_secs, 120);
+    assert!(validate_mcp_config(&config(false)).is_ok());
+    assert!(validate_mcp_config(&config(true)).is_err());
 }
 
 /// A server with one tool, "demo". `on_message` handles everything but the start.
@@ -198,7 +193,7 @@ async fn e2e_fake_node_mcp_list_call_reconnect_and_byte_stability() {
     let snap3 = host.reconnect_server_sync(Some("a")).unwrap();
     let bytes3 = serde_json::to_vec(&snap3.tool_schema_values).unwrap();
     assert_ne!(bytes1, bytes3, "tool table must change when server tool list changes");
-    assert!(snap3.by_qualified_name.contains_key(&qualify_mcp_tool_name("a", "extra_op")));
+    assert!(snap3.tools.iter().any(|tool| tool.qualified_name == qualify_mcp_tool_name("a", "extra_op")));
 
     let pid_a_now = host.statuses().iter().find(|s| s.name == "a").unwrap().pid.unwrap();
 

@@ -132,7 +132,7 @@ where
 /// Sequence numbers of the session's stored messages. When they cannot be read the set is empty,
 /// and a note that points at one of them is stored as unverified.
 fn stored_message_seqs(store: &Store, session: &str) -> BTreeSet<u64> {
-    store.read_with(|c| harness_store::part_compaction::session_seqs(c, session, u64::MAX)).unwrap_or_else(|err| {
+    store.read_with(|c| harness_store::part_packing::session_seqs(c, session, u64::MAX)).unwrap_or_else(|err| {
         eprintln!(
             "session {session}: could not read the stored sequence numbers, note evidence stays unverified: {err}"
         );

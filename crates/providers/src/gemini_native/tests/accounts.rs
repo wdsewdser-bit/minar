@@ -253,12 +253,8 @@ async fn slow_upstream_header_timeout_caps_at_one_retry_and_notifies_observer() 
     assert_eq!(recorded[0].reason, "上游响应超时");
 }
 
+/// The gateway gives up after 300 s; its error has to arrive before this side stops listening.
 #[test]
-fn is_upstream_header_timeout_recognizes_agy_timeout_and_idle_ladder() {
+fn the_idle_limit_is_longer_than_that_of_the_gateway() {
     assert_eq!(DEFAULT_AGY_GATEWAY_IDLE_TIMEOUT, Duration::from_secs(330));
-    let err = ProviderError::Transport {
-        message: "Gemini gateway HTTP 504 [AGY_TIMEOUT]: Timed out waiting for Gemini".into(),
-        retryable: true,
-    };
-    assert!(crate::stream::is_header_timeout(&err));
 }

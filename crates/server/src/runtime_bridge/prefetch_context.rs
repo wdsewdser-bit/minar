@@ -392,7 +392,7 @@ pub(super) fn write_prefetch_outcome_with_meta(
         stream_id,
         "prefetch.outcome",
         Some(run_id),
-        report.payload_with_meta(input_id, run_id, status, meta),
+        report.payload(input_id, run_id, status, meta),
         None,
         auth::now_ms(),
     );

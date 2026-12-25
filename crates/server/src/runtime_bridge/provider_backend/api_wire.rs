@@ -68,11 +68,6 @@ fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
     }
 }
 
-/// Take only the system/developer text actually present on the prepared API wire.
-pub(super) fn wire_system_prompt(payload: &Value) -> Option<String> {
-    makefun_atif::wire_system_prompt(payload)
-}
-
 impl Step {
     /// Sends a prepared request. With a keeper the answer runs through it and survives a hot switch.
     pub(super) async fn send(

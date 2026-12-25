@@ -55,7 +55,6 @@ test("a compact replay restores texts, timeline, jobs, ledger, quota and revert"
     row(14, "context.usage", context),
     row(15, "note.recorded", { note_id: "n", kind: "progress", content: "ledger note" }),
     row(16, "pin.changed", { target_kind: "message", target_id: "assistant", pinned: true }),
-    row(17, "quota.updated", { quota_bucket_id: "q", provider_id: "p", label: "quota" }),
     { ...row(18, "run.finished", { status: "completed" }), run_id: "r" },
     { ...row(19, "file.change", { path: "private.txt" }), operation_id: "both" },
     { ...row(20, "context.activated", { reason: "revert" }), operation_id: "both" },

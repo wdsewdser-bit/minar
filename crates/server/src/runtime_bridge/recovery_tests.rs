@@ -319,9 +319,9 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn part_compaction_preserves_history_resume_and_startup_watermark() {
-    use crate::replay::{Cursor, Subscribe};
-    use harness_store::part_compaction as parts;
+async fn part_packing_preserves_history_resume_and_startup_watermark() {
+    use crate::replay::{Cursor, HistoryRequest, Subscribe};
+    use harness_store::part_packing as parts;
     let f = Fixture::new();
     let sid = f.create();
     let store = &f.service.store;
@@ -361,18 +361,16 @@ async fn part_compaction_preserves_history_resume_and_startup_watermark() {
         mode: mode.into(),
         cursor,
     };
-    let key = dispatcher.begin(&f.admin, request("baseline", None)).unwrap().subscription.key;
+    let key = dispatcher.begin(&f.admin, request("baseline", None), Default::default()).unwrap().subscription.key;
     let gseq = |seq| snapshot.iter().find(|e| e.seq == seq).unwrap().gseq;
+    let page = |after, before, limit| {
+        dispatcher.history_page(HistoryRequest { session: &sid, after, before, limit, ..Default::default() }).unwrap()
+    };
     let mut expected = Vec::new();
     for after in seqs[0] - 1..=seqs[3] {
         for before in seqs[0]..=seqs[3] + 1 {
             for limit in [1, 2, 32] {
-                expected.push((
-                    after,
-                    before,
-                    limit,
-                    dispatcher.history_page(&sid, after, Some(before), limit).unwrap(),
-                ));
+                expected.push((after, before, limit, page(after, Some(before), limit)));
             }
         }
     }
@@ -382,7 +380,7 @@ async fn part_compaction_preserves_history_resume_and_startup_watermark() {
             log_epoch: dispatcher.log_epoch.clone(),
             gseq: gseq(seq).to_string(),
         };
-        let replay = dispatcher.begin(&f.admin, request("resume", Some(cursor))).unwrap();
+        let replay = dispatcher.begin(&f.admin, request("resume", Some(cursor)), Default::default()).unwrap();
         replay
             .notifications
             .iter()
@@ -398,18 +396,14 @@ async fn part_compaction_preserves_history_resume_and_startup_watermark() {
             .collect::<Vec<_>>()
     };
     let before: Vec<_> = seqs.iter().map(|&seq| resumed_text(seq)).collect();
-    let complete = dispatcher.history_page(&sid, 0, None, 32).unwrap();
-    persistence::compact_turn_parts(dispatcher, &sid, "error").unwrap();
+    let complete = page(0, None, 32);
+    persistence::pack_turn_parts(dispatcher, &sid, "error").unwrap();
     assert_eq!(rows("error"), 1);
-    assert_eq!(dispatcher.history_page(&sid, 0, None, 32).unwrap(), complete);
+    assert_eq!(page(0, None, 32), complete);
     assert_eq!(rows("next"), 2);
     assert_eq!(store.list_events(&sid, 0, u32::MAX).unwrap(), snapshot);
-    for (after, before, limit, page) in expected {
-        assert_eq!(
-            dispatcher.history_page(&sid, after, Some(before), limit).unwrap(),
-            page,
-            "{after}/{before}/{limit}"
-        );
+    for (after, before, limit, old) in expected {
+        assert_eq!(page(after, Some(before), limit), old, "{after}/{before}/{limit}");
     }
     for (i, &seq) in seqs.iter().enumerate() {
         assert_eq!(resumed_text(seq), before[i]);
@@ -432,7 +426,7 @@ async fn part_compaction_preserves_history_resume_and_startup_watermark() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ordinary_terminal_is_visible_with_compaction_or_a_preserved_retry_marker() {
+async fn ordinary_terminal_is_visible_with_packing_or_a_preserved_retry_marker() {
     let f = Fixture::new();
     let sid = f.create();
     let store = &f.service.store;
@@ -477,12 +471,12 @@ async fn ordinary_terminal_is_visible_with_compaction_or_a_preserved_retry_marke
     finish("success");
     assert_eq!(state("success"), (1, 1, 0));
     seed("retry");
-    store.write_with(|tx,_|{tx.execute_batch("CREATE TEMP TRIGGER fail_compaction BEFORE DELETE ON event WHEN old.type='message.part' BEGIN SELECT RAISE(ABORT,'injected failure'); END;")?;Ok(())}).unwrap();
+    store.write_with(|tx,_|{tx.execute_batch("CREATE TEMP TRIGGER fail_packing BEFORE DELETE ON event WHEN old.type='message.part' BEGIN SELECT RAISE(ABORT,'injected failure'); END;")?;Ok(())}).unwrap();
     finish("retry");
     assert_eq!(state("retry"), (2, 1, 1));
     store
         .write_with(|tx, _| {
-            tx.execute_batch("DROP TRIGGER fail_compaction")?;
+            tx.execute_batch("DROP TRIGGER fail_packing")?;
             Ok(())
         })
         .unwrap();
@@ -491,7 +485,7 @@ async fn ordinary_terminal_is_visible_with_compaction_or_a_preserved_retry_marke
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ordinary_terminal_survives_a_compaction_that_rolls_back_the_outer_transaction() {
+async fn ordinary_terminal_survives_a_packing_that_rolls_back_the_outer_transaction() {
     let f = Fixture::new();
     let sid = f.create();
     let store = &f.service.store;
@@ -512,7 +506,7 @@ async fn ordinary_terminal_survives_a_compaction_that_rolls_back_the_outer_trans
     }
     let before = store.list_events(&sid, 0, u32::MAX).unwrap();
     store.write_with(|tx, _| {
-        tx.execute_batch("CREATE TEMP TRIGGER rollback_compaction BEFORE DELETE ON event WHEN old.type='message.part' BEGIN SELECT RAISE(ROLLBACK,'injected transaction rollback'); END;")?;
+        tx.execute_batch("CREATE TEMP TRIGGER rollback_packing BEFORE DELETE ON event WHEN old.type='message.part' BEGIN SELECT RAISE(ROLLBACK,'injected transaction rollback'); END;")?;
         Ok(())
     }).unwrap();
     persistence::persist_terminal(
@@ -539,7 +533,7 @@ async fn ordinary_terminal_survives_a_compaction_that_rolls_back_the_outer_trans
     assert_eq!(terminal.seq, before.last().unwrap().seq + 1);
     assert_eq!(terminal.payload_json["status"], "cancelled");
     assert_eq!(terminal.payload_json["reason"], "test rollback");
-    assert_eq!(store.read_with(harness_store::part_compaction::pending_runs).unwrap(), vec![(sid.clone(), run.into())]);
+    assert_eq!(store.read_with(harness_store::part_packing::pending_runs).unwrap(), vec![(sid.clone(), run.into())]);
     let physical = store
         .read_with(|c| {
             Ok(c.query_row(
@@ -555,7 +549,7 @@ async fn ordinary_terminal_survives_a_compaction_that_rolls_back_the_outer_trans
 /// A long turn is folded in several short writes, so other writes never wait for all of it.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_long_turn_is_folded_in_several_short_writes() {
-    use harness_store::part_compaction as parts;
+    use harness_store::part_packing as parts;
     let f = Fixture::new();
     let sid = f.create();
     let store = &f.service.store;
@@ -597,7 +591,7 @@ async fn a_long_turn_is_folded_in_several_short_writes() {
         let before = store.list_events(&sid, 0, u32::MAX).unwrap();
         let writes = store.write_generation();
         if run == "committed" {
-            persistence::compact_turn_parts(dispatcher, &sid, run).unwrap();
+            persistence::pack_turn_parts(dispatcher, &sid, run).unwrap();
         } else {
             persistence::commit_run_finished(
                 dispatcher,
@@ -619,7 +613,7 @@ async fn a_long_turn_is_folded_in_several_short_writes() {
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn history_pages_widen_rows_filter_child_types_and_defer_tool_content() {
-    use crate::replay::{HISTORY_PAGE_ROWS, PAGE_BYTES};
+    use crate::replay::{HistoryRequest, HISTORY_PAGE_ROWS, PAGE_BYTES};
     let f = Fixture::new();
     let sid = f.create();
     let dispatcher = &f.service.dispatcher;
@@ -628,7 +622,8 @@ async fn history_pages_widen_rows_filter_child_types_and_defer_tool_content() {
     let read_all = |child: bool, limit: usize| {
         let (mut after, mut pages, mut out) = (0u64, 0, Vec::new());
         loop {
-            let page = dispatcher.history_page_with_window(&sid, after, None, limit, false, false, child).unwrap();
+            let request = HistoryRequest { session: &sid, after, limit, child_view: child, ..Default::default() };
+            let page = dispatcher.history_page(request).unwrap();
             pages += 1;
             assert!(serde_json::to_vec(&page).unwrap().len() <= PAGE_BYTES);
             let events = page["events"].as_array().unwrap().clone();
@@ -665,7 +660,7 @@ async fn history_pages_widen_rows_filter_child_types_and_defer_tool_content() {
     append("run.finished", json!({"status":"succeeded"}));
 
     // A: the byte cap still ends pages under the wider row cap.
-    let first = dispatcher.history_page_with_window(&sid, 0, None, 500, false, false, false).unwrap();
+    let first = dispatcher.history_page(HistoryRequest { session: &sid, limit: 500, ..Default::default() }).unwrap();
     let n = first["events"].as_array().unwrap().len();
     assert!(n > 32, "row cap widened beyond the baseline page: {n}");
     let (full, full_pages) = read_all(false, 500);

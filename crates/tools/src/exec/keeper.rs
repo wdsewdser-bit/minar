@@ -1,7 +1,8 @@
 //! Bash state stays with the brain; the keeper owns the process tree and byte tails.
 use super::*;
-use crate::windows_process::{decode_raw_output, ProcessTreeOutcome};
+use crate::process_tree::{decode_raw_output, ProcessTreeOutcome};
 use harness_process::keeper::{KeeperProcesses, OutputStream, ProcessOutput, SpawnProcess};
+use harness_types::clock::now_ms;
 use std::io;
 use std::sync::{Arc, Mutex};
 
@@ -101,7 +102,7 @@ struct Capture {
 }
 
 impl Capture {
-    fn decoded(&self) -> crate::windows_process::DecodedOutput {
+    fn decoded(&self) -> crate::process_tree::DecodedOutput {
         if !self.truncated {
             return decode_raw_output(&self.data);
         }
@@ -175,7 +176,7 @@ impl KeeperBash {
                     } else {
                         ExecStatus::Failed
                     },
-                    at_ms: crate::jobs::now_unix_ms(),
+                    at_ms: now_ms(),
                 });
             }
         }
@@ -213,7 +214,7 @@ impl KeeperBash {
             self.exit = Some(exit);
         }
         let drained = self.stdout.eof && self.stderr.eof;
-        let now = crate::jobs::now_unix_ms();
+        let now = now_ms();
         let keeping = self.retain_background && matches!(exit.status, ExecStatus::Succeeded | ExecStatus::Failed);
         let wait_ms = if keeping { self.cleanup_ms.min(150) } else { self.cleanup_ms };
         if !drained && ((!keeping && progress) || now.saturating_sub(exit.at_ms) < wait_ms as i64) {
@@ -303,7 +304,7 @@ fn start(
                 .map(|owner| harness_process::keeper::ShellBackground { root: owner.root, session: owner.session }),
         },
     );
-    let started_ms = crate::jobs::now_unix_ms();
+    let started_ms = now_ms();
     let process = host.spawn(spec)?;
     Ok(KeeperBash {
         id,
@@ -570,7 +571,7 @@ mod tests {
         KeeperBash {
             id: JobId::new("job-exec-unsteady"),
             pid: 42,
-            started_ms: crate::jobs::now_unix_ms(),
+            started_ms: now_ms(),
             max_capture_bytes: 1024,
             cleanup_ms: 2000,
             compress: false,
@@ -632,7 +633,7 @@ mod tests {
         let mut old = KeeperBash {
             id: JobId::new("job-exec-original"),
             pid: 42,
-            started_ms: crate::jobs::now_unix_ms(),
+            started_ms: now_ms(),
             max_capture_bytes: 1024,
             cleanup_ms: 2000,
             compress: false,

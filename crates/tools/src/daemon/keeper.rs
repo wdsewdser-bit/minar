@@ -3,6 +3,8 @@ use super::*;
 use crate::exec::keeper::unanswered;
 use harness_process::keeper::{KeeperProcesses, OutputStream, ProcessOutput};
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 
 #[cfg(test)]
 mod tests;
@@ -212,7 +214,7 @@ impl Remote {
         entry.status.state = state;
         entry.status.exit_code = exit_code;
         entry.status.pid = None;
-        entry.status.stopped_at_ms = Some(now_unix_ms());
+        entry.status.stopped_at_ms = Some(now_ms());
         if capture.explicit_stop {
             self.local.emit_daemon_changed(&entry.status);
         } else {
@@ -312,7 +314,7 @@ impl KeeperDaemons {
             exit_code: None,
             cleanup_incomplete: false,
             warnings: vec![],
-            started_at_ms: now_unix_ms(),
+            started_at_ms: now_ms(),
             stopped_at_ms: None,
         };
         *slot = Some(Entry {

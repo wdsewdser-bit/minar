@@ -167,7 +167,8 @@ pub fn quota_reset_from_message(message: &str, now: i64) -> Option<i64> {
             return Some(at);
         }
     }
-    // AGY / Gemini relative duration messages: "Resets in 2h30m.", "quota will reset after 45m", "quotaResetDelay: 1h5m".
+    // AGY / Gemini relative duration messages: "Resets in 2h30m.", "quota will reset after 45m", "quotaResetDelay:
+    // 1h5m".
     let lower = message.to_ascii_lowercase();
     for marker in ["resets in ", "reset in ", "reset after ", "resets after ", "quotaresetdelay"] {
         if let Some(pos) = lower.find(marker) {

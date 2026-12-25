@@ -623,7 +623,8 @@ fn anthropic_a2_turn_and_tool_loop_thinking_retention_and_clear_thinking() {
     let m4_blocks = p_server["messages"][3]["content"].as_array().unwrap();
     assert!(m4_blocks.iter().any(|b| b["type"] == "thinking" && b["signature"] == "sig_active"));
 
-    // No edit on the server, but stripping: only m2 before active_turn_start loses its thinking, the active loop m4 keeps it
+    // No edit on the server, but stripping: only m2 before active_turn_start loses its thinking, the active loop m4
+    // keeps it
     let mut cfg_client = anthropic_test_config();
     cfg_client.strip_historical_thinking = true;
     cfg_client.emit_clear_thinking_edit = false;

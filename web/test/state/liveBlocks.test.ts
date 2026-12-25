@@ -109,12 +109,10 @@ for (const page of pages()) {
 
 for (const page of pages()) {
   test(`an old revision and a finished message leave the page alone: ${page.name}`, () => {
-    page.feed(ev(1, "message.started", { message_id: "m", role: "assistant" }), live("5", { text: "final text" }));
+    page.feed(live("5", { text: "final text" }));
     page.feed(live("3", { text: "stale" }));
     assert.equal(block(page).text, "final text");
-    assert.equal(block(page).role, "assistant");
-    page.feed(ev(2, "message.finalized", { message_id: "m", role: "assistant" }), live("6", { text: "zombie" }));
-    page.feed(ev(3, "message.started", { message_id: "m", role: "assistant" }));
+    page.feed(ev(1, "message.finalized", { message_id: "m", role: "assistant" }), live("6", { text: "zombie" }));
     assert.equal(block(page), undefined);
     assert.equal(page.state().sessions.s.messages[0].text, "final text");
   });

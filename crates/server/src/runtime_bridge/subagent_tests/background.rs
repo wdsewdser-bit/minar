@@ -1163,7 +1163,7 @@ async fn queued_dispatch_uses_invocation_origin_even_before_its_run_row_exists()
     assert!(!result.is_error, "{}", result.output);
     let bridge = "actual-bridge-run";
     let mcp = registry.agy_mcp();
-    mcp.set_bridge_turn(&sid, bridge.into(), &CancellationToken::new(), CancellationToken::new());
+    mcp.set_bridge_turn(&sid, bridge.into(), &CancellationToken::new(), CancellationToken::new(), None);
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (endpoint, token, _) = mcp.session_env(&sid).unwrap();
     let addr = endpoint.trim_start_matches("http://").trim_end_matches("/mcp/tool");

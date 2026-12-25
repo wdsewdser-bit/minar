@@ -104,7 +104,7 @@ use tool_dispatch::off_worker;
 pub(crate) use tool_dispatch::HIGH_CONTEXT_STALL_MESSAGE;
 mod image_gen;
 mod run_code_host;
-use harness_server_export::{makefun_atif, makefun_deliver};
+use harness_server_export::makefun::deliver as makefun_deliver;
 mod team_receipts;
 use run_code_host::format_run_code_failure_json;
 use run_code_host::SessionRunCodeHost;
@@ -185,7 +185,8 @@ pub struct ProviderRegistry {
     keeper_tools: Mutex<Option<keeper_tools::KeeperToolServices>>,
     background_on_session_end: Mutex<harness_tools::BackgroundOnSessionEnd>,
     background_breakaway: AtomicBool,
-    pub(crate) mcp_settings_write: Mutex<()>,
+    /// Why the stored MCP settings cannot be used. Locked while the settings change.
+    pub(crate) mcp_settings_error: Mutex<Option<String>>,
     /// 由 RuntimeService 注入，用于持久化后端原生会话引用。
     /// Injected by RuntimeService to persist backend-native resume refs.
     store: Mutex<Option<Store>>,
@@ -410,9 +411,9 @@ impl RuntimeService {
         svc.backfill_legacy_session_titles()?;
         svc.recover_interrupted(None, "宿主重启中断，可重试")?;
         // Each call below releases the writer transaction and dispatcher gate before the next run.
-        for (sid, run) in svc.store.read_with(harness_store::part_compaction::pending_runs)? {
-            if let Err(error) = persistence::compact_turn_parts(&svc.dispatcher, &sid, &run) {
-                eprintln!("startup part compaction failed for {sid}/{run}: {error}");
+        for (sid, run) in svc.store.read_with(harness_store::part_packing::pending_runs)? {
+            if let Err(error) = persistence::pack_turn_parts(&svc.dispatcher, &sid, &run) {
+                eprintln!("startup part packing failed for {sid}/{run}: {error}");
             }
         }
         job_notifications::recover_bridge_jobs(&svc.store, &svc.dispatcher)?;

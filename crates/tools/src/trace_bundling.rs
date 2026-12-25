@@ -16,6 +16,7 @@ use serde_json::{Map, Value};
 
 use crate::exec::combine_streams;
 use crate::files::{compute_blake3, resolve_workspace_path};
+use crate::output_limit::first_chars;
 use crate::output_summary::{strip_ansi, MAX_FAILURE_SNIPPET_CHARS};
 
 pub const DEFAULT_TRACE_MAX_FRAMES: usize = 5;
@@ -220,14 +221,9 @@ fn bundle_frames(
                 break;
             }
             let raw_src = all_lines[line_no - 1].trim_end_matches('\r');
-            let clamped: String = if raw_src.chars().count() > MAX_FAILURE_SNIPPET_CHARS {
-                let mut s: String = raw_src.chars().take(MAX_FAILURE_SNIPPET_CHARS).collect();
-                s.push('…');
-                s
-            } else {
-                raw_src.to_owned()
-            };
-            let formatted = format!("{line_no}: {clamped}");
+            let shown = first_chars(raw_src, MAX_FAILURE_SNIPPET_CHARS);
+            let cut = if shown.len() < raw_src.len() { "…" } else { "" };
+            let formatted = format!("{line_no}: {shown}{cut}");
             let line_bytes = formatted.len() + 1;
             if total_bytes + frame_bytes + line_bytes > opts.max_total_bytes {
                 truncated = true;

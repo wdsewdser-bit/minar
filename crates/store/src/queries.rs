@@ -3,7 +3,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::part_compaction::{push_records, EventBounds, EVENT_COLS};
+use crate::part_packing::{push_records, EventBounds, EVENT_COLS};
 use crate::writer::Store;
 use crate::StoreError;
 

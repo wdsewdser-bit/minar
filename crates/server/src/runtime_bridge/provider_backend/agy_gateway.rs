@@ -31,7 +31,7 @@ pub(super) async fn start(
     step.remember_parent(&request, None, None);
     let provider: Arc<dyn RequestProvider> = gateway;
     let wire = provider.prepare_with_capability_table(request, &step.plan.cap_table)?;
-    let prompt = wire_system_prompt(&wire.payload);
+    let prompt = harness_providers::wire_system_prompt(&wire.payload);
     if let Some(dispatch) = &dispatch {
         dispatch.begin()?;
     }

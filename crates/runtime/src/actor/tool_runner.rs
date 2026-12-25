@@ -140,8 +140,6 @@ pub struct WindowBoundary {
     pub forced: bool,
     /// No room to wait for another step.
     pub hard: bool,
-    /// Always false: a running turn takes no new input. The server still reads it.
-    pub has_steer: bool,
     /// Why a voluntary switch cannot be taken now.
     pub blocked: Option<String>,
 }

@@ -1,6 +1,5 @@
-//! OpenAI Chat Completions & DeepSeek compatible native adapter (SPEC 3.2, W07).
+//! The Chat Completions API of OpenAI and of the services that speak it, DeepSeek among them.
 //!
-//! Supported features:
 //! - Two dialects: DeepSeek gets its `reasoning_content` back while a tool loop runs, OpenAI never does.
 //! - Thinking levels by model: OpenAI sends `Off` as `"none"` where the model has it; `deepseek-reasoner` has no `Off`.
 //! - DeepSeek uses the quota bucket `deepseek:api`, only the listed free models the free one. Unknown cache writes stay
@@ -44,7 +43,6 @@ pub enum ChatCompletionsDialect {
 }
 
 /// Configuration of the adapter. `Debug` hides `api_key`.
-/// Configuration for `ChatCompletionsProvider` (custom `Debug` redacts `api_key`, SEC1).
 #[derive(Clone)]
 pub struct ChatCompletionsConfig {
     pub dialect: ChatCompletionsDialect,

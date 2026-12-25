@@ -16,7 +16,7 @@
 //!   exploration, by its conclusions. What came before the checkpoint keeps its bytes.
 //! - **compact**: the command of a user who asks for a handoff or a squash.
 //!
-//! `harness_store::part_compaction` is something else: it packs the streamed parts of a finished message into one row.
+//! `harness_store::part_packing` is something else: it packs the streamed parts of a finished message into one row.
 
 pub mod actor;
 mod input_dispatch;

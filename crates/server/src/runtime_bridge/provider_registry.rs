@@ -54,7 +54,7 @@ impl ProviderRegistry {
             background_on_session_end: Default::default(),
             background_breakaway: Default::default(),
             store: Mutex::new(None),
-            mcp_settings_write: Mutex::new(()),
+            mcp_settings_error: Mutex::new(None),
             config_model_overrides: Mutex::new(BTreeMap::new()),
             prefetch_controls: Default::default(),
             makefun: Default::default(),
@@ -204,12 +204,10 @@ impl ProviderRegistry {
             .filter(harness_runtime::cache_keepalive::Settings::valid)
             .unwrap_or_default();
         *self.cache_keepalive.settings.lock().expect("cache settings") = keeper;
-        let _write = self.mcp_settings_write.lock().expect("MCP settings write");
-        let mcp_cfg = crate::mcp_settings::load_mcp_config_from_store(&store);
-        *self.store.lock().expect("registry_store") = Some(store);
+        *self.store.lock().expect("registry_store") = Some(store.clone());
         // Reset lazy agy_gateway so next access binds StoreImageResolver with the newly attached store.
         *self.agy_gateway.lock().expect("agy_gateway") = None;
-        self.mcp_host.apply_config_background(mcp_cfg);
+        self.start_stored_mcp_servers(&store);
     }
 
     pub(crate) fn store(&self) -> Option<Store> {
@@ -373,7 +371,9 @@ impl RuntimeService {
         json!({ "items": items })
     }
 
-    pub(crate) async fn refresh_catalog_sessions(&self) -> Result<()> {
+    /// Gives every running session the current models. One session must not keep the others from them, nor turn a
+    /// change that is already saved into an error.
+    pub(crate) async fn refresh_catalog_sessions(&self) {
         let sessions: Vec<_> = self
             .sessions
             .lock()
@@ -381,24 +381,29 @@ impl RuntimeService {
             .iter()
             .map(|(sid, s)| (sid.clone(), s.workspace_id.clone(), s.handle.clone()))
             .collect();
-        for (sid, ws, handle) in sessions {
-            // An actor that has ended reads the new catalog when its session is opened again.
-            let Ok(snap) = handle.snapshot().await else { continue };
-            let mut cfg = self.load_tier_config(&sid, snap.baseline.tier, Some(&ws))?;
-            self.keep_selected_model(&self.session_selector(&sid, snap.baseline.tier)?, &mut cfg.enabled_pool);
-            handle.refresh_tier_bindings(cfg.tier_bindings, cfg.enabled_pool).await.map_err(|_| Error::internal())?;
+        for (sid, workspace_id, actor) in sessions {
+            // An actor that has ended reads the new models when its session is opened again.
+            let Ok(snapshot) = actor.snapshot().await else { continue };
+            let tier = snapshot.baseline.tier;
+            let config = self.load_tier_config(&sid, tier, Some(&workspace_id));
+            match config.and_then(|config| Ok((config, self.session_selector(&sid, tier)?))) {
+                Ok((mut config, selector)) => {
+                    self.keep_selected_model(&selector, &mut config.enabled_pool);
+                    let _ = actor.refresh_tier_bindings(config.tier_bindings, config.enabled_pool).await;
+                }
+                Err(error) => eprintln!("session {sid} keeps its old models: {error}"),
+            }
         }
-        Ok(())
     }
     pub async fn provider_save(&self, device: &Device, params: Value) -> Result<Value> {
         let result = self.registry.provider_save(device, params).await?;
-        self.refresh_catalog_sessions().await?;
+        self.refresh_catalog_sessions().await;
         Ok(result)
     }
     pub async fn provider_check(&self, device: &Device, params: Value) -> Result<Value> {
         device.require(harness_types::DeviceScope::Manage)?;
         let result = self.registry.recheck_provider(params["provider_id"].as_str().ok_or_else(Error::invalid)?).await?;
-        self.refresh_catalog_sessions().await?;
+        self.refresh_catalog_sessions().await;
         Ok(result)
     }
 

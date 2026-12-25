@@ -33,7 +33,6 @@ function fixture(...samples: ResponseSample[]): RunReceipt {
     attempts_truncated: false,
     excluded_purposes: [],
     coverage: { total: 1, complete: 1, partial: 0, unknown: 0 },
-    charges: { basis: "not_reconciled", billed_usd: null, estimated_usd: null, subscription_units: null },
     totals: { cache_read: { tokens: 800, reported_attempts: 1 } } as RunReceipt["totals"],
     diagnostics: {
       version: 1,

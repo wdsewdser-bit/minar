@@ -500,7 +500,7 @@ async fn explicit_model_survives_failed_turn_catalog_refresh_revert_and_window_c
     }
     send_failing(&f, &sid, "failed-explicit").await;
     assert_eq!(f.events(&sid, "run.finished")[0]["status"], "failed");
-    f.service.refresh_catalog_sessions().await.unwrap();
+    f.service.refresh_catalog_sessions().await;
     f.service
         .session_context_mutate(
             &f.admin,
@@ -577,6 +577,7 @@ async fn failed_api_run_finalizes_once_and_retry_discards_abandoned_text() {
                     mode: "baseline".into(),
                     cursor: None,
                 },
+                Default::default(),
             )
             .unwrap();
         assert!(replay
@@ -697,7 +698,7 @@ async fn a_paired_device_can_revert_the_files_and_both() {
     let sid = f.create();
     let now = auth::now_ms();
     let (code, _) = auth::Auth::new(f.service.store.clone())
-        .create_pair_short(
+        .create_pair(
             &f.admin,
             vec![
                 harness_types::DeviceScope::Read,
@@ -707,10 +708,11 @@ async fn a_paired_device_can_revert_the_files_and_both() {
             ],
             120,
             now,
+            None,
         )
         .unwrap();
     let auth = auth::Auth::new(f.service.store.clone());
-    let (_, token) = auth.consume(&code, "own phone", "web", false, now).unwrap();
+    let (_, token) = auth.consume(&code, "own phone", "web", auth::PairSource::Lan, now).unwrap();
     let phone = auth.by_token(&token, now).unwrap();
     assert!(phone.scopes.contains(&harness_types::DeviceScope::Exec));
     f.service

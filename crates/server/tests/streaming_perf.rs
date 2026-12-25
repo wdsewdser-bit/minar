@@ -1,6 +1,6 @@
 use harness_server::{
     auth::{self, Allowlist},
-    replay::{LiveBlock, Subscribe},
+    replay::{LiveBlock, Subscribe, SubscribeOptions},
     Server,
 };
 use harness_store::{Store, StoreConfig};
@@ -131,7 +131,7 @@ fn seven_concurrent_streams_on_large_histories_stay_indexed_and_fast() {
     // Subscribe tail on all 7 sessions.
     let mut sub = server
         .dispatcher
-        .begin_with_live_deltas(
+        .begin(
             &admin,
             Subscribe {
                 session_ids: sessions.iter().map(|s| s.as_str().to_owned()).collect(),
@@ -139,7 +139,7 @@ fn seven_concurrent_streams_on_large_histories_stay_indexed_and_fast() {
                 mode: "baseline".into(),
                 cursor: None,
             },
-            true,
+            SubscribeOptions { live_deltas: true, ..Default::default() },
         )
         .unwrap()
         .subscription;

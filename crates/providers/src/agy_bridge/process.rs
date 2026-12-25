@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::config::HARNESS_MCP_SERVER_NAME;
 use super::protocol::{is_signed_out, tail_utf8_bytes};
-use super::resident_stream::{spawn_system_resident, SpawnedAgyResident};
+use super::resident::{spawn_system_resident, SpawnedAgyResident};
 
 /// Starts `agy`. Tests use a fake one.
 pub trait AgyCommandRunner: Send + Sync + 'static {
@@ -28,7 +28,6 @@ pub trait AgyCommandRunner: Send + Sync + 'static {
         }
         self.usage(agy_bin)
     }
-    /// Quota of one account. `account_dir` is its own login directory, `None` the default login of this machine.
     /// Quota of one account: `account_dir` is its isolated login, `None` the default login of the machine.
     fn usage_for_account(
         &self,
@@ -197,8 +196,6 @@ const BROWSER_OPENERS: &[&str] = if cfg!(windows) {
 
 /// A signed-out AGY opens the browser by itself, which nobody wants during a turn: PATH starts with a program that does
 /// nothing.
-/// Signed out, AGY opens a browser by itself. No one asked for a sign-in during a turn: on PATH it first finds
-/// programs that do nothing.
 pub(super) fn without_browser() -> Option<(String, String)> {
     static SHIMS: Mutex<Option<PathBuf>> = Mutex::new(None);
     let mut shims = SHIMS.lock().ok()?;
@@ -379,8 +376,8 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
         cancel: &CancellationToken,
         timeout: Duration,
     ) -> Result<String, ProviderError> {
-        // Not `--print=/usage`: signed out, that opens a browser and waits, while `usage` just fails. No child processes either.
-        // Not `--print=/usage`: signed out, that opens a browser and waits for a sign-in, while `usage` only reports it; nor may it start any other process.
+        // Not `--print=/usage`: signed out, that opens a browser and waits, while `usage` just fails. No child
+        // processes either.
         run_command(
             || {
                 let mut cmd = harness_process::command(agy_bin);

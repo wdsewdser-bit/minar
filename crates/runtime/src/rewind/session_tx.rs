@@ -191,7 +191,7 @@ impl SessionTx<'_, '_> {
             },
         )?;
         if let Some(seq) = note.evidence_seq {
-            harness_store::part_compaction::materialize_seq(self.tx, self.session_id.as_str(), seq)?;
+            harness_store::part_packing::materialize_seq(self.tx, self.session_id.as_str(), seq)?;
         }
         self.tx
             .prepare_cached(

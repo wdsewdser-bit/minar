@@ -78,8 +78,6 @@ impl ClaudeBridge {
     }
 
     /// Refreshes the quota cache in the background, one refresh at a time. Callers read `cached_usage` right away.
-    /// Single-flight background refresh of the quota cache. Callers read `cached_usage`
-    /// right away instead of waiting up to the bridge RPC timeout on the request path.
     pub fn request_usage_refresh(self: &Arc<Self>) {
         struct Clear(Arc<AtomicBool>);
         impl Drop for Clear {

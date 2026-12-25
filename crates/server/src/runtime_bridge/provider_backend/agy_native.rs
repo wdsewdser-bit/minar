@@ -87,7 +87,7 @@ fn pin_tools(
         tool_activity: agy_mcp.tool_activity(&sid),
         on_turn_tool_cancel: Some(Arc::new(move |tool_cancel| {
             let control = Some(input_control.clone());
-            agy_mcp.set_bridge_turn_with_control(&sid, run.clone(), &cancel, tool_cancel, control);
+            agy_mcp.set_bridge_turn(&sid, run.clone(), &cancel, tool_cancel, control);
             agy_mcp.set_bridge_window(&sid, window.clone());
         })),
     };

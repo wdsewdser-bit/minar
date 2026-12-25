@@ -124,7 +124,7 @@ pub(super) fn resolve_target_from_store(
                     drop(cp_rows);
                     drop(cp_stmt);
 
-                    let cut_gseq = harness_store::part_compaction::gseq_at_seq(conn, sid.as_str(), target_seq)?;
+                    let cut_gseq = harness_store::part_packing::gseq_at_seq(conn, sid.as_str(), target_seq)?;
                     Ok(ResolvedTargetInfo {
                         checkpoint_id: None,
                         through_seq: target_seq,

@@ -126,7 +126,7 @@ impl RuntimeService {
             selection.baseline_tier = tier;
         }
         if let Some(Some(thinking)) = patch.thinking {
-            selection.baseline_effort = thinking;
+            selection.baseline_thinking = thinking;
         }
         if patch.baseline_tier.is_some() || matches!(patch.thinking, Some(Some(_))) {
             selection.tier_auto = false;
@@ -274,7 +274,6 @@ impl Update {
         let reply = json!({
             "seq": event.seq.to_string(),
             "effective_at": "next_turn",
-            "next_epoch_required": false,
         });
         insert_dedupe_in_tx(tx, &request.cmd, event.gseq, &reply.to_string())?;
         Ok((reply, family))

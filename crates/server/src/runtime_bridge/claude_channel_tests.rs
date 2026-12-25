@@ -140,6 +140,7 @@ async fn e_reasoning_delta_reaches_live_web_snapshot_before_finalization() {
                 mode: "baseline".into(),
                 cursor: None,
             },
+            Default::default(),
         )
         .unwrap();
     let blocks: Vec<_> =

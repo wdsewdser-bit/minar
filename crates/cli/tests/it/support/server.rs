@@ -34,6 +34,7 @@ pub struct TestServer {
     runtime: Option<Arc<RuntimeService>>,
     shutdown: Option<oneshot::Sender<()>>,
     done: Option<oneshot::Receiver<()>>,
+    /// Last, so that the store has closed its files before the directory is removed.
     dir: Option<tempfile::TempDir>,
 }
 
@@ -181,7 +182,7 @@ impl TestServer {
     }
 }
 
-/// The server has ended and let go of its files before the directory is removed.
+/// The server has ended before its files go.
 impl Drop for TestServer {
     fn drop(&mut self) {
         drop(self.shutdown.take());
@@ -199,9 +200,5 @@ impl Drop for TestServer {
                 }
             });
         });
-        drop(runtime);
-        if let Some(dir) = self.dir.take() {
-            let _ = dir.close();
-        }
     }
 }

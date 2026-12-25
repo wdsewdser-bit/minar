@@ -7,12 +7,12 @@ mod config;
 mod process;
 mod protocol;
 mod resident;
-mod resident_stream;
+mod transcript;
 
 use bridge::AgySessionState;
 pub use bridge::*;
 pub use config::*;
 pub use process::*;
 pub use protocol::*;
-pub use resident::*;
-pub use resident_stream::{ResidentStdin, SpawnedAgyResident};
+pub use resident::{ResidentStdin, SpawnedAgyResident};
+pub use transcript::transcript_file_path;

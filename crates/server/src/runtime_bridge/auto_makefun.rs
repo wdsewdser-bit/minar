@@ -95,7 +95,7 @@ impl Settings {
         if let Some(path) = &self.root {
             return Ok(PathBuf::from(path));
         }
-        let home = crate::harness_home().map_err(|_| Error::rpc(-32603, "HARNESS_HOME_UNAVAILABLE"))?;
+        let home = harness_process::harness_home().ok_or_else(|| Error::rpc(-32603, "HARNESS_HOME_UNAVAILABLE"))?;
         std::path::absolute(home.join("makefun")).map_err(|_| Error::rpc(-32603, "MAKEFUN_WORKSPACE"))
     }
 }

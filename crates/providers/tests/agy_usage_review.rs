@@ -347,7 +347,8 @@ async fn polling_keeps_a_sample_for_minutes_and_a_refresh_does_not_wait() {
         tokio::time::advance(Duration::from_secs(5)).await;
     }
     assert_eq!(probes(), 20);
-    // A manual refresh ignores the cache; an explicit query (explaining a rate limit) wants a sample from the last half minute.
+    // A manual refresh ignores the cache; an explicit query (explaining a rate limit) wants a sample from the last half
+    // minute.
     assert!(starts_probe(&|| bridge.refresh_usage_for(None).refreshing));
     bridge.query_usage().await.unwrap();
     assert_eq!(probes(), 21);

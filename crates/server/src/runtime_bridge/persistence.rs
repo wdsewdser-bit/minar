@@ -317,13 +317,12 @@ pub(super) async fn write_in_order(
 }
 
 /// One write per page, so other sessions' writes go in between instead of waiting for a whole long turn.
-pub(super) fn compact_turn_parts(dispatcher: &Dispatcher, sid: &str, run: &str) -> Result<()> {
+pub(super) fn pack_turn_parts(dispatcher: &Dispatcher, sid: &str, run: &str) -> Result<()> {
     dispatcher.commit(|store| {
         let mut after = Some(0);
         while let Some(from) = after {
             let (sid, run) = (sid.to_owned(), run.to_owned());
-            after =
-                store.write_with(move |tx, _| harness_store::part_compaction::compact_pending(tx, &sid, &run, from))?;
+            after = store.write_with(move |tx, _| harness_store::part_packing::pack_pending(tx, &sid, &run, from))?;
         }
         Ok(())
     })
@@ -339,8 +338,8 @@ pub(super) fn commit_run_finished(
     at_ms: i64,
 ) -> Result<()> {
     commit_event(dispatcher, sid, "run.finished", Some(run), payload, None, at_ms)?;
-    if let Err(error) = compact_turn_parts(dispatcher, sid, run) {
-        eprintln!("part compaction failed for {sid}/{run}; will retry at startup: {error}");
+    if let Err(error) = pack_turn_parts(dispatcher, sid, run) {
+        eprintln!("part packing failed for {sid}/{run}; will retry at startup: {error}");
     }
     Ok(())
 }

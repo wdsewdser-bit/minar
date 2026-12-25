@@ -175,15 +175,14 @@ impl RuntimeService {
                 append_projected_in_tx(tx, &NewEvent { event_id: &id, stream_id: &sid, kind: &kind, at_ms: now, operation_id: None, run_id: run.as_deref(), payload: &payload })?;
             }
             tx.execute("UPDATE run SET state='cancelled',ended_at_ms=?1 WHERE state IN ('starting','running','gated','stopping') AND (?2 IS NULL OR session_id=?2)",(now,&session))?;
-            tx.execute("UPDATE inbox SET state='cancelled' WHERE state='pending' AND (?1 IS NULL OR session_id=?1)",[&session])?;
             tx.execute("UPDATE session SET state='idle',active_tier=baseline_tier,updated_at_ms=?1 WHERE state='running' AND (?2 IS NULL OR id=?2)",(now,&session))?;
             Ok(())
         }).map_err(Error::from))?;
         if let Some(sid) = memory_session.as_deref() {
-            let pending = self.store.read_with(|c| harness_store::part_compaction::pending_runs_for(c, Some(sid)))?;
+            let pending = self.store.read_with(|c| harness_store::part_packing::pending_runs_for(c, Some(sid)))?;
             for (sid, run) in pending {
-                if let Err(error) = persistence::compact_turn_parts(&self.dispatcher, &sid, &run) {
-                    eprintln!("recovery part compaction failed for {sid}/{run}: {error}");
+                if let Err(error) = persistence::pack_turn_parts(&self.dispatcher, &sid, &run) {
+                    eprintln!("recovery part packing failed for {sid}/{run}: {error}");
                 }
             }
         }

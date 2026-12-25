@@ -1,4 +1,5 @@
 use super::{cdp::AttachState, domain, valid_url, Browser, Result};
+use crate::output_limit::first_chars;
 use base64::Engine;
 use harness_store::Store;
 use serde_json::{json, Value};
@@ -37,9 +38,6 @@ pub(super) struct Page {
 }
 fn str_arg<'a>(s: &'a Value, k: &str) -> Result<&'a str> {
     s[k].as_str().ok_or_else(|| format!("Missing string: {k}"))
-}
-fn trim(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
 }
 impl Browser {
     pub(super) async fn attach(
@@ -223,7 +221,7 @@ impl Browser {
                 r
             };
             let value = n["value"]["value"].as_str().unwrap_or("");
-            let details = if value.is_empty() { String::new() } else { format!(" value={}", trim(value, 120)) };
+            let details = if value.is_empty() { String::new() } else { format!(" value={}", first_chars(value, 120)) };
             let states = n["properties"]
                 .as_array()
                 .into_iter()
@@ -235,7 +233,7 @@ impl Browser {
                 })
                 .map(|v| format!(" {}={}", v["name"].as_str().unwrap_or(""), v["value"]["value"]))
                 .collect::<String>();
-            rows.push((reference, format!("{role} {}{details}{states}", trim(name, 240))));
+            rows.push((reference, format!("{role} {}{details}{states}", first_chars(name, 240))));
         }
         let total = rows.len();
         let mut used = 0;
@@ -243,7 +241,7 @@ impl Browser {
         let mut lines = Vec::new();
         let mut next = offset;
         for (reference, line) in rows.into_iter().skip(offset) {
-            let full = trim(&format!("[{reference}] {line}"), limit.saturating_sub(1));
+            let full = first_chars(&format!("[{reference}] {line}"), limit.saturating_sub(1)).to_owned();
             let count = full.chars().count() + 1;
             if used + count > limit {
                 break;
@@ -559,8 +557,8 @@ for(const type of ['input','change'])this.dispatchEvent(new Event(type,{bubbles:
 fn thrown_text(details: &Value) -> String {
     let thrown = &details["exception"];
     match thrown["description"].as_str().or_else(|| thrown["value"].as_str()) {
-        Some(text) => trim(text, 2000),
-        None => trim(&details.to_string(), 2000),
+        Some(text) => first_chars(text, 2000).to_owned(),
+        None => first_chars(&details.to_string(), 2000).to_owned(),
     }
 }
 

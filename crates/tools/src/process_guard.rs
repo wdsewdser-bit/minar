@@ -3,7 +3,7 @@
 //! Callers (daemon, MCP stdio servers, background-job registries) own their state;
 //! this module only holds the parts they previously each re-implemented.
 
-use crate::windows_process::{bounded_wait_child, terminate_process_tree_toolhelp, JobObject};
+use crate::process_tree::{bounded_wait_child, terminate_process_tree_toolhelp, JobObject};
 use std::{io, path::Path, process::Child, time::Instant};
 
 /// Terminate the whole tree rooted at `root_pid`: through its Job Object / process group when

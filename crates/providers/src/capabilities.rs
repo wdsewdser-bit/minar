@@ -1,7 +1,5 @@
-//! What is known about each model of each provider.
-//! Unified model and per-channel capability table (SPEC 3.2, W07).
+//! What is known about each model of each provider. Everything else asks here:
 //!
-//! Single source of truth:
 //! - Built-in entries (`Builtin`), what a provider reports (`Dynamic`) and what the user sets (`Override`, which wins).
 //! - Per model: id, display name, provider, context window, thinking levels, vision, prices and cache TTL.
 //! - Names that only differ in the level (`-off` to `-max`) are one model here and get the level back in the request.
@@ -67,7 +65,6 @@ impl Default for CapabilityTable {
 
 impl CapabilityTable {
     /// The default table, built once per process.
-    /// Return a process-wide cached default capability table via `OnceLock`.
     pub fn shared() -> &'static Self {
         DEFAULT_CAPABILITY_TABLE.get_or_init(|| Self::with_claude_models(&CLAUDE_MODELS))
     }

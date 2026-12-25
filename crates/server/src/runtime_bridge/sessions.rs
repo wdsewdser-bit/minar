@@ -209,7 +209,7 @@ impl RuntimeService {
         let use_ultra_default = ultra && inherited_selection.is_none() && params["baseline_tier"].is_null();
         if let Some(s) = &inherited_selection {
             params["baseline_tier"] = json!(s.baseline_tier);
-            params["thinking"] = json!(s.baseline_effort);
+            params["thinking"] = json!(s.baseline_thinking);
         } else if use_ultra_default {
             params["baseline_tier"] = json!(session_settings::ultra_default_tiers(&self.store)?.main);
         }

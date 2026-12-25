@@ -1,4 +1,3 @@
-//! report 工具附图：只读会话工作区内的图片文件，复制进 blob 存储，展示不依赖原文件之后的变化。
 //! Report images: workspace-only image files copied into blob storage so later file edits do not change what was shown.
 use crate::images::sniff_image;
 use harness_store::Store;
@@ -6,12 +5,12 @@ use harness_types::ToolImage;
 use serde_json::Value;
 use std::path::Path;
 
-/// 防呆上限，不是产品限制 / A sanity guard, not a product limit.
+/// A sanity guard, not a product limit.
 pub const MAX_REPORT_IMAGES: usize = 32;
-/// 单张上限 / Per-image size limit.
+/// Per-image size limit.
 pub const MAX_REPORT_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
-/// 解析 report 的 images 参数；缺省或 null 表示不附图 / Parse the optional images argument.
+/// Parse the optional images argument.
 pub fn parse_report_image_paths(value: Option<&Value>) -> Result<Vec<String>, String> {
     let Some(value) = value.filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
     let items = value
@@ -35,7 +34,7 @@ pub fn parse_report_image_paths(value: Option<&Value>) -> Result<Vec<String>, St
         .collect()
 }
 
-/// 校验并复制图片进 blob 存储 / Validate each path and copy its bytes into the blob store.
+/// Validate each path and copy its bytes into the blob store.
 pub fn load_report_images(workspace_root: &Path, store: &Store, paths: &[String]) -> Result<Vec<ToolImage>, String> {
     if paths.len() > MAX_REPORT_IMAGES {
         return Err(format!(

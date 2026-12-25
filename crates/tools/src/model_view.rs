@@ -275,8 +275,8 @@ pub fn compact_file_mutation_ack(path: &str, rev: Option<&str>, diff: &str) -> V
     ack
 }
 
-/// JS 宿主视图投影：只追加 trace_bundling / receipt_facts 的结构化辅助字段，
-/// 绝不删除或改写 stdout/stderr/error_context/content 等原字段（双视图硬约束）。
+/// The view of a result for the script: adds the fields of trace_bundling and receipt_facts,
+/// and never removes or changes stdout, stderr, error_context or content.
 pub fn project_tool_result_js_additive<'a>(
     tool_name: &str,
     raw_value: &'a Value,

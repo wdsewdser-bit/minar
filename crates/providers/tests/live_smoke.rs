@@ -1,5 +1,4 @@
 //! Smoke test of the real APIs. Skipped unless HARNESS_LIVE_SMOKE=1.
-//! Live API smoke tests (skipped by default unless HARNESS_LIVE_SMOKE=1).
 
 use std::future::poll_fn;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,13 +22,11 @@ fn is_live_smoke_enabled() -> bool {
 }
 
 /// A trimmed environment variable, None if it is missing or empty.
-/// Read and trim an env var; returns None if missing or blank.
 fn read_nonempty_env(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
 /// The root of an OpenAI compatible service, without a final '/' or '/v1':
-/// Normalize an OpenAI-compatible root URL by stripping trailing '/' and '/v1'.
 ///
 /// ChatCompletionsProvider::start and ResponsesProvider::start append
 /// /v1/chat/completions and /v1/responses to config.base_url themselves,
@@ -40,7 +37,6 @@ fn normalize_base_url(raw: &str) -> String {
 }
 
 /// Replaces the API key in a text by sk-***.
-/// Redact any API key occurrences in text with sk-***.
 fn sanitize_secret(text: &str, api_key: Option<&str>) -> String {
     let mut out = text.to_owned();
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
@@ -71,7 +67,6 @@ fn sanitize_secret(text: &str, api_key: Option<&str>) -> String {
 }
 
 /// A long system prompt that is always the same (over 6000 tokens, more than any provider needs for a cache).
-/// Build a deterministic long system prompt (~6000+ tokens, above min cacheable thresholds).
 fn build_long_system_prompt() -> String {
     let mut s = String::with_capacity(24 * 1024);
     s.push_str("Follow the deterministic reference rules below carefully.\n");
@@ -178,7 +173,6 @@ async fn collect_round(mut stream: ModelStream) -> Result<RoundOutcome, Provider
 }
 
 /// Whether an error can mean that the model or server refuses Off, so that Low is worth a try.
-/// Check whether an error indicates ThinkingLevel::Off is unsupported and Low should be tried.
 fn is_thinking_off_unsupported(err: &ProviderError) -> bool {
     match err {
         ProviderError::CapabilityUnsupported { .. } => true,
@@ -236,7 +230,6 @@ async fn execute_two_round_smoke<P: RequestProvider>(
     );
 
     // Round 1: Off first, Low if the model or server does not have it.
-    // Round 1: prefer ThinkingLevel::Off; fall back to lowest non-Off tier (Low) if unsupported.
     let mut chosen_thinking = ThinkingLevel::Off;
     let req1_off = make_prepared_request(
         tag,
@@ -277,7 +270,6 @@ async fn execute_two_round_smoke<P: RequestProvider>(
     print_round_usage(tag, 1, &round1.usage);
 
     // Round 2: with the first question and answer, ask for the code word.
-    // Round 2: include round 1 user/assistant history and ask for the codeword.
     let assistant_msg_1 =
         make_message("smoke_a1", 2, Role::Assistant, round1.text, provider_id, model_id, round1.native_items);
     let user_msg_2 = make_message(
@@ -307,7 +299,6 @@ async fn execute_two_round_smoke<P: RequestProvider>(
     println!("[live-smoke] {tag} round2 answer={}", sanitize_secret(round2.text.trim(), Some(api_key)));
 
     // The second answer must have ORANGE in it, in any case.
-    // Assert round 2 answer contains ORANGE (case-insensitive).
     assert!(
         round2.text.to_ascii_uppercase().contains("ORANGE"),
         "[live-smoke] {tag} round2 answer did not contain ORANGE: {}",
@@ -315,7 +306,6 @@ async fn execute_two_round_smoke<P: RequestProvider>(
     );
 
     // Round 2 must read from the cache; with *_CACHE_OPTIONAL=1 a cache_read of 0 is only printed.
-    // Verify round 2 cache_read; if *_CACHE_OPTIONAL=1 and cache_read == 0, only log unobservable.
     let cache_optional = std::env::var(cache_optional_env).as_deref() == Ok("1");
     if round2.usage.cache_read_tokens == 0 {
         if cache_optional {
@@ -327,7 +317,6 @@ async fn execute_two_round_smoke<P: RequestProvider>(
 }
 
 /// Chat Completions (DeepSeek dialect): two rounds and the cache.
-/// Live 2-round prompt-cache smoke test using ChatCompletionsProvider (DeepSeek dialect).
 #[tokio::test]
 async fn live_smoke_chat_completions() {
     if !is_live_smoke_enabled() {
@@ -361,7 +350,6 @@ async fn live_smoke_chat_completions() {
 }
 
 /// OpenAI Responses: two rounds and the cache.
-/// Live 2-round prompt-cache smoke test using ResponsesProvider.
 #[tokio::test]
 async fn live_smoke_responses() {
     if !is_live_smoke_enabled() {

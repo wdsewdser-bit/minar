@@ -74,6 +74,19 @@ fn a_new_config_file_is_current_and_reads_back_the_same() {
     assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "and gets no backup");
 }
 
+/// The settings page creates the file when it is gone, only with what it saved and without a version.
+#[test]
+fn a_file_without_a_version_is_completed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    let own = json!({"id":"own","kind":"responses","base_url":"http://127.0.0.1:8788/v1","api_key_env":"OWN_KEY","models":["m1"]});
+    fs::write(&path, json!({ "providers": [own] }).to_string()).unwrap();
+    let config = AppConfig::load(None, dir.path()).unwrap();
+    assert_eq!(config.providers[0].id, "own");
+    assert_eq!(config.to_tier_bindings(), AppConfig::default().to_tier_bindings());
+    assert_eq!(read_json(&path)["schema_version"], AppConfig::CURRENT_SCHEMA_VERSION);
+}
+
 #[test]
 fn a_config_file_that_cannot_be_read_is_named_in_the_error() {
     let (dir, path, _) = old_file(20, |_| {});

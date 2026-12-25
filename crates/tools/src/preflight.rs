@@ -23,9 +23,9 @@ use harness_types::{Clock, ManualClock, SystemClock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::jobs::CancelToken;
+use crate::jobs::{AbortHook, CancelToken};
 use crate::journal::ChangeOperation;
-use crate::windows_process::{run_command_in_job, ProcessTreeRunConfig, ProcessTreeStatus, DEFAULT_MAX_CAPTURE_BYTES};
+use crate::process_tree::{run_command_in_job, ProcessTreeRunConfig, ProcessTreeStatus, DEFAULT_MAX_CAPTURE_BYTES};
 
 pub const DEFAULT_SYNTAX_TOOL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -40,19 +40,18 @@ pub(crate) fn has_syntax_check(path: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreflightStatus {
-    /// 预检全部通过 / Preflight checks passed.
+    /// Preflight checks passed.
     Passed,
-    /// 检出真实语法或编译错误 / Real syntax or compiler error detected.
+    /// Real syntax or compiler error detected.
     Failed,
-    /// 工具超时、缺少可靠语言检查器或遇到不确定语法结构时标 skipped（不阻塞且允许折叠）。
     /// Marked skipped on timeout, missing reliable checker, or uncertain syntax (non-blocking).
     Skipped,
-    /// 开关关闭或未运行 / Preflight disabled or not executed.
+    /// Preflight disabled or not executed.
     NotRun,
 }
 
 impl PreflightStatus {
-    /// 返回规范数据库枚举字符串 / Return canonical DB string value.
+    /// Return canonical DB string value.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Passed => "passed",
@@ -63,7 +62,7 @@ impl PreflightStatus {
     }
 }
 
-/// 批次内被修改的文件摘要 / Summary of a file touched within a batch.
+/// Summary of a file touched within a batch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TouchedFile {
     pub path_display: String,
@@ -71,7 +70,7 @@ pub struct TouchedFile {
     pub operation: ChangeOperation,
 }
 
-/// 单条预检诊断信息 / Single diagnostic entry emitted by Tier 1 or Tier 2 checker.
+/// Single diagnostic entry emitted by Tier 1 or Tier 2 checker.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreflightDiagnostic {
     pub tier: u8,
@@ -82,7 +81,7 @@ pub struct PreflightDiagnostic {
     pub message: String,
 }
 
-/// 单层检查器的原始执行结果 / Raw execution result of a single preflight tier.
+/// Raw execution result of a single preflight tier.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TierCheckResult {
     Passed,
@@ -91,7 +90,7 @@ pub enum TierCheckResult {
     TimedOut,
 }
 
-/// 双层预检完整产出 / Complete batch preflight outcome.
+/// Complete batch preflight outcome.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreflightOutcome {
     pub status: PreflightStatus,
@@ -100,31 +99,28 @@ pub struct PreflightOutcome {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<PreflightDiagnostic>,
     pub elapsed_ms: u64,
-    /// 是否允许后续执行 Rewind-Squash 折叠（仅 Failed 时禁止）/ Whether Rewind-Squash is allowed.
+    /// Whether Rewind-Squash is allowed.
     pub allow_squash: bool,
 }
 
-/// 语言自带语法检查工具的单文件执行结果 / Single-file outcome from a native syntax tool.
+/// Single-file outcome from a native syntax tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SyntaxToolOutcome {
-    /// 确认语法合法 / Confirmed syntactically valid.
+    /// Confirmed syntactically valid.
     Passed,
-    /// 确认存在真实语法错误 / Confirmed real syntax error.
+    /// Confirmed real syntax error.
     Failed { line: Option<usize>, message: String },
-    /// 工具超时、组件缺失或出现非语法类失败原因：直接标 skipped，绝不误报 Failed 且不退回保守报错。
     /// Timed out, missing component, or non-syntax failure -> treat as Skipped without failing.
     Skipped,
-    /// 机器上未安装对应二进制或该语言未配置工具（可进入保守检查或直接标 skipped）。
     /// Binary missing or language has no native runner configured.
     Unavailable,
 }
 
-/// 可注入的语言自带语法检查执行器（便于测试 mock node/rustfmt，无需真实子进程）。
 /// Injectable native syntax tool runner (allows deterministic mocking of node/rustfmt in tests).
 pub trait SyntaxToolRunner: Send + Sync + 'static {
     fn check_syntax(&self, workspace_root: &Path, ext_lower: &str, file_path: &Path) -> SyntaxToolOutcome;
 
-    /// 带显式剩余超时预算的语法检查（校验绝对 deadline，超时不返回 Passed）/ Bounded-timeout syntax check enforcing deadline.
+    /// Bounded-timeout syntax check enforcing deadline.
     fn check_syntax_with_timeout(
         &self,
         workspace_root: &Path,
@@ -163,7 +159,7 @@ pub trait SyntaxToolRunner: Send + Sync + 'static {
     }
 }
 
-/// 外部子进程限时执行结果 / Result of bounded-timeout external command execution.
+/// Result of bounded-timeout external command execution.
 #[derive(Clone, Debug)]
 pub enum CommandExecOutcome {
     Completed { status: ExitStatus, stderr: String },
@@ -172,15 +168,13 @@ pub enum CommandExecOutcome {
     SpawnFailed,
 }
 
-/// 带超时上限与 stdin 投喂的跨平台子进程执行器；
-/// 在 Windows 上放入 Job Object（KILL_ON_JOB_CLOSE），超时强杀父子孙整棵进程树并回收。
 /// Cross-platform bounded-timeout command runner; on Windows runs inside a Job Object
 /// (KILL_ON_JOB_CLOSE) so timeout terminates and reaps the entire process tree (including grandchildren).
 pub fn run_command_with_timeout(cmd: Command, stdin_bytes: Option<&[u8]>, timeout: Duration) -> CommandExecOutcome {
     run_command_with_timeout_clock(cmd, stdin_bytes, timeout, Arc::new(SystemClock))
 }
 
-/// 可注入时钟的带超时外部进程执行 / Execute an external command with an injectable clock timeout.
+/// Execute an external command with an injectable clock timeout.
 pub fn run_command_with_timeout_clock(
     cmd: Command,
     stdin_bytes: Option<&[u8]>,
@@ -194,7 +188,7 @@ pub fn run_command_with_timeout_clock(
         return run_command_with_deadline(cmd, stdin_bytes, Instant::now() + timeout);
     }
     let cancel = CancelToken::new();
-    let mut hooks = crate::windows_process::ProcessControlHooks::default();
+    let mut hooks = crate::process_tree::ProcessControlHooks::default();
     hooks.clock = clock;
     let config = ProcessTreeRunConfig {
         timeout,
@@ -247,7 +241,6 @@ fn run_command_capture_cancel(
     match run_command_in_job(cmd, config, cancel, None) {
         Ok(out) => {
             if cancel.is_cancelled() || (Instant::now() >= deadline && out.status == ProcessTreeStatus::Completed) {
-                // 即使子进程刚在截止线前后退出，超过 deadline 或已取消一律按超时处理。
                 // Even if the child exited right around the deadline/cancel, never classify as Completed.
                 return InternalCommandExecOutcome::TimedOut;
             }
@@ -268,12 +261,12 @@ fn run_command_capture_cancel(
     }
 }
 
-/// 带绝对截止时间的外部进程执行 / Execute an external command bounded by an absolute deadline.
+/// Execute an external command bounded by an absolute deadline.
 pub fn run_command_with_deadline(cmd: Command, stdin_bytes: Option<&[u8]>, deadline: Instant) -> CommandExecOutcome {
     run_command_with_deadline_cancel(cmd, stdin_bytes, deadline, &CancelToken::new())
 }
 
-/// 带绝对截止时间与取消令牌的外部进程执行 / Execute an external command bounded by deadline and cancel token.
+/// Execute an external command bounded by deadline and cancel token.
 pub fn run_command_with_deadline_cancel(
     cmd: Command,
     stdin_bytes: Option<&[u8]>,
@@ -290,7 +283,6 @@ pub fn run_command_with_deadline_cancel(
     }
 }
 
-/// 解析 CLI 输出决定是语法错误还是直接放行（便于测试和工具输出分类）。
 /// Classify rustfmt stderr: Failed only on clear parser syntax errors; otherwise Skipped.
 pub fn classify_rustfmt_output(status_success: bool, stderr: &str) -> SyntaxToolOutcome {
     if status_success {
@@ -316,7 +308,6 @@ pub fn classify_rustfmt_output(status_success: bool, stderr: &str) -> SyntaxTool
     SyntaxToolOutcome::Skipped
 }
 
-/// 分类 node --check 输出：仅明确包含 SyntaxError 时判 Failed，其余非 0 退出放行为 Skipped。
 /// Classify node --check stderr: Failed only on explicit SyntaxError; otherwise Skipped.
 pub fn classify_node_output(status_success: bool, stderr: &str) -> SyntaxToolOutcome {
     if status_success {
@@ -331,7 +322,6 @@ pub fn classify_node_output(status_success: bool, stderr: &str) -> SyntaxToolOut
     SyntaxToolOutcome::Skipped
 }
 
-/// 从 file_path 向上至 workspace_root 读取最近的 Cargo.toml edition，未找到时回退 "2021"。
 /// Resolve Rust edition from nearest Cargo.toml up to workspace_root (defaulting to "2021").
 pub fn detect_rust_edition(workspace_root: &Path, file_path: &Path) -> String {
     let mut dir = file_path.parent();
@@ -374,7 +364,6 @@ fn parse_edition_from_cargo_toml(content: &str) -> Option<String> {
     None
 }
 
-/// 将外部文件路径转换为安全 CLI 参数（防止 '-' 开头文件名被当作选项注入）。
 /// Make a file path safe against '-' flag injection (prepend './' when starting with '-').
 pub fn safe_cli_path_arg(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
@@ -399,8 +388,6 @@ impl Default for SystemSyntaxToolRunner {
         Self { timeout: DEFAULT_SYNTAX_TOOL_TIMEOUT }
     }
 }
-
-impl SystemSyntaxToolRunner {}
 
 impl SyntaxToolRunner for SystemSyntaxToolRunner {
     fn check_syntax(&self, workspace_root: &Path, ext_lower: &str, file_path: &Path) -> SyntaxToolOutcome {
@@ -448,7 +435,6 @@ impl SyntaxToolRunner for SystemSyntaxToolRunner {
     }
 }
 
-/// 始终返回 Unavailable 的工具执行器（用于测试中强制验证无外部工具时的保守词法放行逻辑）。
 /// Runner that always reports Unavailable (useful in tests to verify fallback skipped-on-uncertainty behavior).
 #[derive(Clone, Debug, Default)]
 pub struct UnavailableSyntaxToolRunner;
@@ -459,25 +445,11 @@ impl SyntaxToolRunner for UnavailableSyntaxToolRunner {
     }
 }
 
-struct CancelHookGuard {
-    cancel: CancelToken,
-    hook_id: Option<u64>,
-}
-
-impl Drop for CancelHookGuard {
-    fn drop(&mut self) {
-        if let Some(id) = self.hook_id.take() {
-            self.cancel.unregister_abort_hook(id);
-        }
-    }
-}
-
-fn link_child_cancel(parent: &CancelToken) -> (CancelToken, CancelHookGuard) {
+fn link_child_cancel(parent: &CancelToken) -> (CancelToken, AbortHook) {
     let child = CancelToken::new();
     let child_hook = child.clone();
-    let hook_id = parent.register_abort_hook(move || child_hook.cancel());
-    let guard = CancelHookGuard { cancel: parent.clone(), hook_id };
-    (child, guard)
+    let link = parent.on_cancel(move || child_hook.cancel());
+    (child, link)
 }
 
 fn join_bounded_worker(handle: std::thread::JoinHandle<()>, done_rx: &mpsc::Receiver<()>, grace: Duration) {
@@ -509,10 +481,9 @@ fn run_with_deadline_cancel<T: Send + 'static>(
     let (tx, rx) = mpsc::sync_channel::<Option<T>>(2);
     let (done_tx, done_rx) = mpsc::sync_channel::<()>(0);
     let cancel_wake_tx = tx.clone();
-    let wake_hook_id = worker_cancel.register_abort_hook(move || {
+    let _wake_guard = worker_cancel.on_cancel(move || {
         let _ = cancel_wake_tx.try_send(None);
     });
-    let _wake_guard = CancelHookGuard { cancel: worker_cancel.clone(), hook_id: wake_hook_id };
     let thread_cancel = worker_cancel.clone();
     let Ok(handle) = std::thread::Builder::new().name(thread_name.to_owned()).spawn(move || {
         let _done = done_tx;
@@ -601,7 +572,7 @@ try {
             };
             SyntaxToolOutcome::Failed {
                 line: line.parse::<usize>().ok().filter(|n| *n > 0),
-                message: message.chars().take(512).collect(),
+                message: crate::output_limit::first_chars(message, 512).to_owned(),
             }
         }
         _ => SyntaxToolOutcome::Skipped,
@@ -684,7 +655,6 @@ fn run_rustfmt_syntax_check_deadline(
         return SyntaxToolOutcome::Skipped;
     }
 
-    // 经 stdin 喂源码，不传磁盘文件路径，彻底避免 rustfmt 因 mod xxx; 找不到子模块或参数注入报错。
     // Feed source via stdin (never pass file path) so unresolved mod xxx never triggers false failures.
     let mut cmd = harness_process::command("rustfmt");
     cmd.args(["--edition", edition.as_str(), "--emit", "stdout"]);
@@ -717,7 +687,6 @@ fn parse_rustfmt_error_line(stderr: &str) -> Option<usize> {
     None
 }
 
-/// 可注入的双层预检检查器 Trait（测试中可替换假检查器，避免真跑 cargo）。
 /// Injectable two-tier preflight checker trait (mockable in tests without invoking cargo).
 pub trait PreflightChecker: Send + Sync + 'static {
     /// Only independent syntax checks can attribute results to individual
@@ -729,10 +698,10 @@ pub trait PreflightChecker: Send + Sync + 'static {
         None
     }
 
-    /// Tier 1（快速语法检查，遵循“拿不准就放行”原则）/ Tier 1 fast conservative syntax check.
+    /// Tier 1 fast conservative syntax check.
     fn check_tier1(&self, workspace_root: &Path, touched_files: &[TouchedFile]) -> TierCheckResult;
 
-    /// 带整体超时预算的 Tier 1 预检（校验绝对 deadline，超时不返回 Passed）/ Bounded-timeout Tier 1 check enforcing deadline.
+    /// Bounded-timeout Tier 1 check enforcing deadline.
     fn check_tier1_with_timeout(
         &self,
         workspace_root: &Path,
@@ -757,7 +726,6 @@ pub trait PreflightChecker: Send + Sync + 'static {
         }
     }
 
-    /// 带外部绝对截止时间与共享诊断收集槽的 Tier 1 预检（用于超时时保留此前已检出的失败诊断）。
     /// Bounded Tier 1 check with explicit deadline and partial-diagnostics sink so timeouts never discard prior failures.
     #[doc(hidden)]
     fn check_tier1_until(
@@ -829,7 +797,7 @@ pub trait PreflightChecker: Send + Sync + 'static {
         true
     }
 
-    /// Tier 2（编译/类型检查，带超时预算）/ Tier 2 compiler/type check with timeout budget.
+    /// Tier 2 compiler/type check with timeout budget.
     fn check_tier2(&self, workspace_root: &Path, touched_files: &[TouchedFile], timeout: Duration) -> TierCheckResult;
 
     /// Cancel-aware Tier 2 compiler/type check.
@@ -848,7 +816,6 @@ pub trait PreflightChecker: Send + Sync + 'static {
     }
 }
 
-/// 支持注入语言工具执行器与整阶段超时上限的可配置预检器。
 /// Configurable preflight checker supporting injectable SyntaxToolRunner, total Tier 1 timeout budget,
 /// and opt-in Tier 2 compile checks (`cargo check` / `tsc --noEmit`).
 #[derive(Clone)]
@@ -892,7 +859,7 @@ impl SyntaxPreflightChecker {
         }
     }
 
-    /// 构造带整体 Tier 1 超时上限的预检器 / Construct a checker with an explicit Tier 1 total timeout budget.
+    /// Construct a checker with an explicit Tier 1 total timeout budget.
     pub fn with_timeouts(tool_runner: Arc<dyn SyntaxToolRunner>, total_timeout: Duration) -> Self {
         Self {
             tool_runner,
@@ -1084,8 +1051,6 @@ impl PreflightChecker for SyntaxPreflightChecker {
     }
 }
 
-/// 默认内置预检器：Tier 1 优先调用系统语言工具并在找不到工具时使用“拿不准就放行”的保守词法检查；
-/// Tier 2 默认关闭（通过 `DefaultPreflightChecker::with_tier2_compile()` 或 `SyntaxPreflightChecker::with_tier2_compile(true)` 显式启用）。
 /// Default built-in checker delegating Tier 1 to SyntaxPreflightChecker::default();
 /// Tier 2 compile preflight is opt-in via `DefaultPreflightChecker::with_tier2_compile()`.
 #[derive(Clone, Debug, Default)]
@@ -1441,7 +1406,6 @@ fn run_tier2_compile_check(
     }
 }
 
-/// 运行带显式 Tier 1 + Tier 2 超时预算的批次级双层静默预检门禁。
 /// Execute the two-tier batch preflight gate with explicit Tier 1 and Tier 2 timeout budgets.
 fn record_tier1_diagnostic(
     diagnostics: &mut Vec<PreflightDiagnostic>,
@@ -1784,7 +1748,6 @@ fn run_tier1_files_until_deadline(
     if !diagnostics.is_empty() {
         TierCheckResult::Failed { diagnostics }
     } else if time_left().is_zero() {
-        // 最后一个文件返回后仍必须校验 deadline，超时绝不返回 Passed。
         // Always check deadline after the last file returns so overrun never yields Passed.
         TierCheckResult::TimedOut
     } else if any_skipped {
@@ -1794,7 +1757,6 @@ fn run_tier1_files_until_deadline(
     }
 }
 
-/// 使用独立工作线程限时隔离自定义 PreflightChecker 的双层预检入口（供 ToolGateway 使用）。
 /// Thread-isolated bounded preflight gate for Arc<dyn PreflightChecker> (protects against uncooperative checkers).
 pub fn run_preflight_gate(
     checker: Arc<dyn PreflightChecker>,
@@ -1871,7 +1833,6 @@ pub fn run_preflight_gate_with_cancel(
                 };
             }
             _ if !prior_failures.is_empty() => {
-                // 超时或截断发生前若已产生明确失败诊断，必须判 Failed 禁止放行 squash。
                 // Even if Tier 1 timed out on a later file, any already-discovered failure must fail the gate.
                 diagnostics.extend(prior_failures);
                 return PreflightOutcome {
@@ -1945,9 +1906,6 @@ enum LexicalBalance {
     Error { line: usize, message: String },
 }
 
-/// 保守词法括号检查（仅作无外部工具时的兜底）：
-/// 遇到任何不确定结构（Rust 原始字符串、Rust 单引号生命周期/字符字面量、JS 模板字符串与潜在 '/' 正则）
-/// 一律返回 Uncertain -> 标 skipped，绝不误报 Failed。
 /// Conservative lexical delimiter fallback when native tool is unavailable:
 /// yields Uncertain (skipped) on any ambiguous construct (Rust raw strings/single-quote, JS template/regex).
 fn check_delimiter_balance_conservative(src: &str, is_rust: bool, is_js: bool) -> LexicalBalance {

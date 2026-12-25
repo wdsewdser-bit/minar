@@ -1,6 +1,7 @@
 //! 供应商管理持久化与运行时检测 / Persistent provider management and runtime health checks.
 use crate::{
     auth::Device,
+    config_file::ConfigFile,
     runtime_bridge::{ProviderEntry, ProviderRegistry},
     Error, Result,
 };
@@ -92,6 +93,11 @@ fn signs_in(p: &ProviderConfig) -> bool {
     p.kind == "chatgpt" || (!native(p) && p.api_key_env.is_empty())
 }
 
+/// The providers that the config file lists: all but the built-in ChatGPT login.
+fn configurable(specs: &BTreeMap<String, ProviderConfig>) -> impl Iterator<Item = &ProviderConfig> {
+    specs.values().filter(|p| p.id != "chatgpt")
+}
+
 fn keyring_error(error: KeyStoreError) -> Error {
     eprintln!("[providers] a key is not available: {error}");
     Error::rpc(-32000, "本机无法读取或保存密钥，原因见服务端日志；也可以改用环境变量")
@@ -106,11 +112,9 @@ impl ProviderRegistry {
         let mut specs = self.catalog.specs.lock().unwrap();
         let p = specs.get(id).cloned().ok_or_else(Error::not_found)?;
         // References and selections are deliberately retained; a tombstone prevents fallback.
-        let path = self.catalog.path.lock().unwrap().clone().ok_or_else(Error::internal)?;
-        let mut value: Value = serde_json::from_slice(&std::fs::read(&path).map_err(|_| Error::internal())?)?;
-        value["providers"] = json!(specs.values().filter(|p| p.id != id && p.id != "chatgpt").collect::<Vec<_>>());
-        let tmp = path.with_extension("json.provider-delete-tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&value)?).map_err(|_| Error::internal())?;
+        let path = self.catalog.config_path()?;
+        let mut config = ConfigFile::read(&path)?;
+        config.value["providers"] = json!(configurable(&specs).filter(|p| p.id != id).collect::<Vec<_>>());
         // Remove stored user credentials, not any upstream OAuth account/subscription login.
         // A key still read by another provider or by the decision backend stays.
         let decision_prefix = self.decision.stored_config().api_key_env;
@@ -133,9 +137,9 @@ impl ProviderRegistry {
             tx.execute("DELETE FROM meta WHERE key=?1", [auth_key])?;
             Ok(())
         })?;
-        // The database tombstone has committed even if the following file rename fails.
+        // The database tombstone has committed even if the file cannot be written.
         self.revoke_provider_keeper(id);
-        std::fs::rename(&tmp, &path).map_err(|_| Error::internal())?;
+        config.save()?;
         specs.remove(id);
         self.catalog.mirror_discovery(&specs);
         save.by_id.remove(id);
@@ -339,18 +343,16 @@ impl ProviderRegistry {
         next.get_mut(id).ok_or_else(Error::not_found)?.models = models.to_vec();
         let path = self.catalog.path.lock().unwrap().clone();
         if let Some(path) = path.filter(|p| p.is_file()) {
-            let mut value: Value = serde_json::from_slice(&std::fs::read(&path).map_err(|_| Error::internal())?)?;
-            value["providers"] = json!(next.values().filter(|p| p.id != "chatgpt").collect::<Vec<_>>());
-            let tmp = path.with_extension("json.provider-models-tmp");
-            std::fs::write(&tmp, serde_json::to_string_pretty(&value)?).map_err(|_| Error::internal())?;
-            std::fs::rename(&tmp, &path).map_err(|_| Error::internal())?;
+            let mut config = ConfigFile::read(&path)?;
+            config.value["providers"] = json!(configurable(&next).collect::<Vec<_>>());
+            config.save()?;
         }
         *specs = next;
         self.catalog.mirror_discovery(&specs);
         Ok(())
     }
 
-    pub(crate) async fn refresh_claude_catalog(&self) {
+    pub(crate) async fn refresh_claude_catalog(self: &Arc<Self>) {
         let ids: Vec<_> = self
             .catalog
             .specs
@@ -365,23 +367,34 @@ impl ProviderRegistry {
         }
     }
 
-    pub async fn check_provider(&self, id: &str) -> Result<Value> {
+    pub async fn check_provider(self: &Arc<Self>, id: &str) -> Result<Value> {
         self.check_provider_inner(id, false).await
     }
 
-    async fn check_provider_inner(&self, id: &str, recheck: bool) -> Result<Value> {
-        let (mut p, generation, direct_key) = {
-            let save = self.catalog.save_lock.lock().unwrap();
-            let p = self.catalog.specs.lock().unwrap().get(id).cloned().ok_or_else(Error::not_found)?;
-            let key = if direct(&p) { self.catalog.key(&p) } else { None };
-            (p, save.by_id.get(id).copied().ok_or_else(Error::not_found)?, key)
-        };
+    async fn check_provider_inner(self: &Arc<Self>, id: &str, recheck: bool) -> Result<Value> {
+        let (registry, wanted) = (Arc::clone(self), id.to_owned());
+        let (p, generation, key) = crate::blocking(move || {
+            let save = registry.catalog.save_lock.lock().unwrap();
+            let p = registry.catalog.specs.lock().unwrap().get(&wanted).cloned().ok_or_else(Error::not_found)?;
+            let generation = save.by_id.get(&wanted).copied().ok_or_else(Error::not_found)?;
+            let key = registry.catalog.key(&p);
+            Ok((p, generation, key))
+        })
+        .await?;
         if p.kind == "chatgpt" {
             return Ok(self.check_chatgpt().await);
         }
         let channel = self.claude_bridge().map(|bridge| bridge.channel()).unwrap_or_default();
-        let key = direct_key.or_else(|| user_env::key(&p.api_key_env));
-        let mut state = inspect_with_key(&p, self.clock.as_ref(), recheck, channel, key.clone()).await;
+        let state = inspect_with_key(&p, self.clock.as_ref(), recheck, channel, key.clone()).await;
+        let registry = Arc::clone(self);
+        crate::blocking(move || registry.publish_check(Checked { p, generation, key, channel, state, recheck })).await
+    }
+
+    /// Makes the result of a check visible, unless the provider was saved meanwhile.
+    fn publish_check(&self, checked: Checked) -> Result<Value> {
+        let Checked { mut p, generation, key, channel, mut state, recheck } = checked;
+        let id = p.id.clone();
+        let id = id.as_str();
         let mut save = self.catalog.save_lock.lock().unwrap();
         if save.by_id.get(id) != Some(&generation) {
             return self.catalog.state_of(id).ok_or_else(|| Error::rpc(-32000, "PROVIDER_CONFIG_CHANGED"));
@@ -394,16 +407,8 @@ impl ProviderRegistry {
             None
         } else {
             self.catalog.auth_failures.lock().unwrap().get(id).cloned().or_else(|| {
-                self.store().and_then(|s| {
-                    s.read_with(|c| {
-                        let mut q = c.prepare("SELECT value_json FROM meta WHERE key=?1")?;
-                        let mut rows = q.query([format!("provider_auth:{id}")])?;
-                        Ok(if let Some(r) = rows.next()? { Some(r.get::<_, String>(0)?) } else { None })
-                    })
-                    .ok()
-                    .flatten()
-                    .and_then(|v| serde_json::from_str(&v).ok())
-                })
+                let stored = self.store()?.read_with(|c| harness_store::meta::get(c, &format!("provider_auth:{id}")));
+                stored.ok().flatten()
             })
         };
         if let Some(failure) = failure.filter(|v| v["fingerprint"].as_str() == Some(fingerprint.as_str())) {
@@ -449,31 +454,16 @@ impl ProviderRegistry {
         self.catalog.states.lock().unwrap().insert(id.into(), state.clone());
         Ok(state)
     }
-    pub async fn recheck_provider(&self, id: &str) -> Result<Value> {
+    pub async fn recheck_provider(self: &Arc<Self>, id: &str) -> Result<Value> {
         self.catalog.auth_failures.lock().unwrap().remove(id);
         if let Some(store) = self.store() {
             let key = format!("provider_auth:{id}");
-            store.write_with(move |tx, _| {
-                tx.execute("DELETE FROM meta WHERE key=?1", [key])?;
-                Ok(())
-            })?;
+            crate::blocking(move || Ok(store.write_with(move |tx, _| harness_store::meta::delete(tx, &key))?)).await?;
         }
         self.check_provider_inner(id, true).await
     }
-    pub async fn check_all(self: &Arc<Self>) {
-        let ids: Vec<_> = self.catalog.specs.lock().unwrap().keys().cloned().collect();
-        let jobs = ids
-            .into_iter()
-            .map(|id| {
-                let registry = Arc::clone(self);
-                tokio::spawn(async move { registry.check_provider(&id).await })
-            })
-            .collect::<Vec<_>>();
-        for job in jobs {
-            let _ = job.await;
-        }
-    }
-    pub async fn provider_save(&self, device: &Device, params: Value) -> Result<Value> {
+
+    pub async fn provider_save(self: &Arc<Self>, device: &Device, params: Value) -> Result<Value> {
         device.require(harness_types::DeviceScope::Manage)?;
         // api_key is write-only: never part of ProviderConfig or a serialized response.
         let mut p: ProviderConfig = serde_json::from_value(params["provider"].clone()).map_err(|_| Error::invalid())?;
@@ -482,7 +472,8 @@ impl ProviderRegistry {
             Some(Value::String(s)) if s.trim().is_empty() => None,
             Some(Value::String(s)) if s.trim().bytes().all(|b| b.is_ascii_graphic()) => Some(s.trim()),
             _ => return Err(Error::invalid()),
-        };
+        }
+        .map(str::to_owned);
         if supplied.is_some() {
             p.api_key_env.clear();
         }
@@ -508,77 +499,77 @@ impl ProviderRegistry {
         if p.custom_models.len() > 200 || p.model_extra_body.len() > 200 || !p.validate_custom() {
             return Err(Error::rpc(-32602, "自定义模型 ID 或请求参数无效：参数必须是 JSON 对象，且不能含 model/messages/input/tools/stream/stream_options/tool_choice 等受保护键"));
         }
-        {
-            let mut save = self.catalog.save_lock.lock().unwrap();
-            let path = self.catalog.path.lock().unwrap().clone().ok_or_else(Error::internal)?;
-            let mut value: Value = if path.is_file() {
-                serde_json::from_str(&std::fs::read_to_string(&path).map_err(|_| Error::internal())?)?
-            } else {
-                json!({"schema_version":17})
-            };
-            let mut providers = self.catalog.specs.lock().unwrap().clone();
-            if providers
-                .get(&p.id)
-                .is_some_and(|v| v.kind == "chatgpt" || v.kind == "agy" || v.kind.starts_with("claude"))
-            {
-                return Err(Error::invalid());
-            }
-            let old = providers.get(&p.id);
-            let was_direct = old.is_some_and(direct);
-            let credential = if direct(&p) || was_direct {
-                let slot = ProviderKeySlot::new(&path, &p.id).map_err(keyring_error)?;
-                let previous = slot.load().map_err(keyring_error)?;
-                if direct(&p) && supplied.is_none() {
-                    if !was_direct || previous.is_none() {
-                        return Err(Error::rpc(-32602, "请填写密钥或环境变量名"));
-                    }
-                    if old.is_some_and(|old| !old.same_origin(&p)) {
-                        return Err(Error::rpc(-32602, "更换供应商主机或端口时请重新填写密钥"));
-                    }
-                    None // Blank on edit: do not rotate or rewrite the credential.
-                } else {
-                    Some((slot, previous))
-                }
-            } else {
-                None
-            };
-            providers.insert(p.id.clone(), p.clone());
-            value["providers"] = json!(providers.values().filter(|p| p.id != "chatgpt").collect::<Vec<_>>());
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|_| Error::internal())?;
-            }
-            let tmp = path.with_extension("json.provider-save-tmp");
-            std::fs::write(&tmp, serde_json::to_string_pretty(&value)?).map_err(|_| Error::internal())?;
-            if let Some((slot, _)) = &credential {
-                slot.update(supplied).map_err(keyring_error)?;
-            }
-            if std::fs::rename(&tmp, &path).is_err() {
-                if let Some((slot, previous)) = credential {
-                    slot.update(previous.as_deref()).map_err(keyring_error)?;
-                }
-                return Err(Error::internal());
-            }
-            // Don't replay the previous route while discovery is in flight. Even
-            // saving the same key reference can replace its freshly loaded value.
-            self.revoke_provider_keeper(&p.id);
-            {
-                let mut specs = self.catalog.specs.lock().unwrap();
-                *specs = providers;
-                self.catalog.mirror_discovery(&specs);
-                self.catalog.states.lock().unwrap().remove(&p.id);
-                save.advance(&p.id);
-            }
-            if let Some(store) = self.store() {
-                let key = format!("provider_deleted:{}", p.id);
-                store.write_with(move |tx, _| {
-                    tx.execute("DELETE FROM meta WHERE key=?1", [key])?;
-                    Ok(())
-                })?;
-            }
-        }
+        let (registry, id) = (Arc::clone(self), p.id.clone());
+        crate::blocking(move || registry.store_provider(p, supplied)).await?;
         // 添加后立即检测与拉取，不等待首条消息失败 / Check and discover immediately, before the first message.
-        self.check_provider(&p.id).await
+        self.check_provider(&id).await
     }
+
+    /// Writes a provider into the config file and its key into the keyring of the system.
+    fn store_provider(&self, p: ProviderConfig, supplied: Option<String>) -> Result<()> {
+        let mut save = self.catalog.save_lock.lock().unwrap();
+        let path = self.catalog.config_path()?;
+        let mut config = ConfigFile::read(&path)?;
+        let mut providers = self.catalog.specs.lock().unwrap().clone();
+        let old = providers.get(&p.id);
+        if old.is_some_and(|v| v.kind == "chatgpt" || v.kind == "agy" || v.kind.starts_with("claude")) {
+            return Err(Error::invalid());
+        }
+        let was_direct = old.is_some_and(direct);
+        let credential = if direct(&p) || was_direct {
+            let slot = ProviderKeySlot::new(&path, &p.id).map_err(keyring_error)?;
+            let previous = slot.load().map_err(keyring_error)?;
+            if direct(&p) && supplied.is_none() {
+                if !was_direct || previous.is_none() {
+                    return Err(Error::rpc(-32602, "请填写密钥或环境变量名"));
+                }
+                if old.is_some_and(|old| !old.same_origin(&p)) {
+                    return Err(Error::rpc(-32602, "更换供应商主机或端口时请重新填写密钥"));
+                }
+                None // Blank on edit: do not rotate or rewrite the credential.
+            } else {
+                Some((slot, previous))
+            }
+        } else {
+            None
+        };
+        providers.insert(p.id.clone(), p.clone());
+        config.value["providers"] = json!(configurable(&providers).collect::<Vec<_>>());
+        if let Some((slot, _)) = &credential {
+            slot.update(supplied.as_deref()).map_err(keyring_error)?;
+        }
+        if let Err(error) = config.save() {
+            if let Some((slot, previous)) = credential {
+                slot.update(previous.as_deref()).map_err(keyring_error)?;
+            }
+            return Err(error);
+        }
+        // Don't replay the previous route while discovery is in flight. Even
+        // saving the same key reference can replace its freshly loaded value.
+        self.revoke_provider_keeper(&p.id);
+        {
+            let mut specs = self.catalog.specs.lock().unwrap();
+            *specs = providers;
+            self.catalog.mirror_discovery(&specs);
+            self.catalog.states.lock().unwrap().remove(&p.id);
+            save.advance(&p.id);
+        }
+        if let Some(store) = self.store() {
+            let key = format!("provider_deleted:{}", p.id);
+            store.write_with(move |tx, _| harness_store::meta::delete(tx, &key))?;
+        }
+        Ok(())
+    }
+}
+
+/// What a check of a provider found, and what it was made with.
+struct Checked {
+    p: ProviderConfig,
+    generation: u64,
+    key: Option<String>,
+    channel: harness_providers::claude_bridge::ClaudeChannel,
+    state: Value,
+    recheck: bool,
 }
 
 /// 已注册的密钥来源（弱引用）：脱敏用，makefun_deliver 从这里取供应商 key。
@@ -628,6 +619,9 @@ pub(crate) fn known_secrets() -> Vec<String> {
 }
 
 impl Catalog {
+    pub(crate) fn config_path(&self) -> Result<PathBuf> {
+        self.path.lock().unwrap().clone().ok_or_else(Error::internal)
+    }
     fn mirror_discovery(&self, specs: &BTreeMap<String, ProviderConfig>) {
         *self.discovery_off.lock().unwrap() =
             specs.values().filter(|p| !p.discover_models).map(|p| p.id.clone()).collect();

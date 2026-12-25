@@ -11,9 +11,10 @@ test("events are applied once, in their global order, and replace their live blo
   let state = createInitialState();
 
   // Out-of-order events, including > 2^53 gseq
-  const e2 = orderedEvent("9007199254740995", "2", "message.started", {
-    message_id: "msg-1",
-    role: "assistant",
+  const e2 = orderedEvent("9007199254740995", "2", "pin.changed", {
+    target_kind: "message",
+    target_id: "msg-1",
+    pinned: true,
   });
   const e1 = orderedEvent("9007199254740993", "1", "session.created", {
     title: "Test Session",
@@ -30,7 +31,6 @@ test("events are applied once, in their global order, and replace their live blo
   assert.equal(sess.events.length, 2);
   assert.equal(sess.events[0].gseq, "9007199254740993");
   assert.equal(sess.events[1].gseq, "9007199254740995");
-  assert.ok(sess.liveBlocks["msg-1"]);
 
   // Live output updates the live block
   state = reduceState(state, {

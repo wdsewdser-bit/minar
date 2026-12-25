@@ -1,4 +1,3 @@
-//! 工作区文件读写、搜索（h.read / h.grep / h.edit / h.write）、BLAKE3 修订校验与 similar 内存 Diff。
 //! Workspace file ops (h.read / h.grep / h.edit / h.write), BLAKE3 rev CAS, and similar in-memory diff.
 
 use std::collections::{HashMap, HashSet};
@@ -11,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 use std::time::Duration;
 
+use harness_process::path_for_node;
 use harness_types::RejectionCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -65,10 +65,15 @@ static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 type PathWriteLocks = Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>;
 static PATH_WRITE_LOCKS: LazyLock<PathWriteLocks> = LazyLock::new(Mutex::default);
 
+/// Nothing is at this path. Unix has an error of its own for a path that goes through a file.
+pub(crate) fn is_absent(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+}
+
 fn canonical_lock_parent(path: &Path) -> io::Result<PathBuf> {
     let path = if path.as_os_str().is_empty() { Path::new(".") } else { path };
     match fs::canonicalize(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => match (path.parent(), path.file_name()) {
+        Err(error) if is_absent(&error) => match (path.parent(), path.file_name()) {
             (Some(parent), Some(leaf)) => Ok(canonical_lock_parent(parent)?.join(leaf)),
             _ => Err(error),
         },
@@ -98,7 +103,7 @@ pub fn file_write_lock(path: &Path) -> Result<Arc<Mutex<()>>, ToolsError> {
     Ok(lock)
 }
 
-/// 规范化后的工作区受控路径 / Normalized path confined inside workspace root.
+/// Normalized path confined inside workspace root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspacePath {
     pub abs: PathBuf,
@@ -106,29 +111,11 @@ pub struct WorkspacePath {
     pub key: String,
 }
 
-/// 计算原始字节的 BLAKE3 全哈希（64 位十六进制）与短修订号（前 8 位）。
 /// Compute full 64-char hex BLAKE3 digest and 8-char short revision (rev_short).
 pub fn compute_blake3(bytes: &[u8]) -> (String, String) {
     let full = blake3::hash(bytes).to_hex().to_string();
     let short = full[..8].to_owned();
     (full, short)
-}
-
-/// 剥离 Windows "\\?\" Verbatim 前缀，保持跨形式绝对路径可比性。
-/// Strip Windows "\\?\" verbatim prefixes so canonical and standard paths compare uniformly.
-fn strip_verbatim_prefix(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    for unc_prefix in [r"\\?\UNC\", r"\??\UNC\"] {
-        if let Some(rest) = s.strip_prefix(unc_prefix) {
-            return PathBuf::from(format!(r"\\{rest}"));
-        }
-    }
-    for prefix in [r"\\?\", r"\??\"] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            return PathBuf::from(rest);
-        }
-    }
-    path.to_path_buf()
 }
 
 #[derive(Clone, Debug)]
@@ -191,12 +178,11 @@ fn strip_root_prefix_preserve_steps(path: &Path, base: &Path) -> Option<Vec<Path
     Some(steps)
 }
 
-/// 将路径解析并限制在 workspace_root 之内，逐组件与逐跳追踪软链（含多跳悬挂软链与软链前后 '..' 真实解析）。
 /// Resolve user_path inside workspace_root, chasing symlinks (including multi-hop dangling links and physical '..') up to 40 hops.
 pub fn resolve_workspace_path(workspace_root: &Path, user_path: &str) -> Result<WorkspacePath, ToolsError> {
     resolve_workspace_path_impl(workspace_root, user_path).map_err(|e| match e {
         ToolsError::PathEscape { path, root: None } => {
-            ToolsError::PathEscape { path, root: Some(strip_verbatim_prefix(workspace_root).display().to_string()) }
+            ToolsError::PathEscape { path, root: Some(path_for_node(workspace_root).display().to_string()) }
         }
         other => other,
     })
@@ -210,8 +196,8 @@ fn cached_workspace_roots(workspace_root: &Path) -> Result<(PathBuf, PathBuf), T
             return Ok(hit.clone());
         }
     }
-    let root_canon = strip_verbatim_prefix(&fs::canonicalize(workspace_root)?);
-    let root_lexical = strip_verbatim_prefix(&normalize_lexical(workspace_root));
+    let root_canon = path_for_node(&fs::canonicalize(workspace_root)?).into_owned();
+    let root_lexical = path_for_node(&normalize_lexical(workspace_root)).into_owned();
     let pair = (root_canon, root_lexical);
     if let Ok(mut guard) = CACHE.write() {
         if guard.len() >= 64 {
@@ -233,20 +219,19 @@ fn resolve_workspace_path_impl(workspace_root: &Path, user_path: &str) -> Result
     let candidate = Path::new(user_path);
 
     let initial_steps: Vec<PathStep> = if candidate.is_absolute() {
-        let clean_cand = strip_verbatim_prefix(candidate);
+        let clean_cand = path_for_node(candidate);
         if let Some(steps) = strip_root_prefix_preserve_steps(&clean_cand, &root_canon)
             .or_else(|| strip_root_prefix_preserve_steps(&clean_cand, &root_lexical))
         {
             steps
         } else {
-            let norm_candidate = strip_verbatim_prefix(&normalize_lexical(candidate));
+            let norm_candidate = path_for_node(&normalize_lexical(candidate)).into_owned();
             let rel = strip_prefix_case_aware(&norm_candidate, &root_canon)
                 .or_else(|()| strip_prefix_case_aware(&norm_candidate, &root_lexical))
                 .map_err(|()| ToolsError::PathEscape { path: user_path.to_owned(), root: None })?;
             rel.into_iter().map(PathStep::Segment).collect()
         }
     } else {
-        // 相对路径保留 ParentDir('..')，等待前序软链组件展开后再按真实路径弹栈。
         // Preserve ParentDir ('..') until preceding symlink components expand physically.
         components_to_steps(candidate.components(), user_path)?
     };
@@ -282,7 +267,7 @@ fn resolve_workspace_path_impl(workspace_root: &Path, user_path: &str) -> Result
                             cur_rel.pop();
 
                             if link_target.is_absolute() {
-                                let clean_target = strip_verbatim_prefix(&link_target);
+                                let clean_target = path_for_node(&link_target);
                                 let target_steps = strip_root_prefix_preserve_steps(&clean_target, &root_canon)
                                     .or_else(|| strip_root_prefix_preserve_steps(&clean_target, &root_lexical))
                                     .ok_or_else(|| ToolsError::PathEscape { path: user_path.to_owned(), root: None })?;
@@ -294,16 +279,15 @@ fn resolve_workspace_path_impl(workspace_root: &Path, user_path: &str) -> Result
                                 push_steps_reversed(&mut queue, target_steps);
                             }
                         } else {
-                            let canon = strip_verbatim_prefix(&fs::canonicalize(&cur)?);
+                            let canon = path_for_node(&fs::canonicalize(&cur)?).into_owned();
                             let canon_rel = strip_prefix_case_aware(&canon, &root_canon)
                                 .map_err(|()| ToolsError::PathEscape { path: user_path.to_owned(), root: None })?;
                             cur = canon;
                             cur_rel = canon_rel;
                         }
                     }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        // 尚未存在的末端组件：仍保持在后续 '..' / verify_existing_ancestor 控制下。
-                    }
+                    // Not there yet: a later '..' and verify_existing_ancestor still check it.
+                    Err(err) if is_absent(&err) => {}
                     Err(err) => return Err(ToolsError::Io(err)),
                 }
             }
@@ -312,7 +296,7 @@ fn resolve_workspace_path_impl(workspace_root: &Path, user_path: &str) -> Result
 
     verify_existing_ancestor(&root_canon, &cur, user_path)?;
 
-    let final_rel = strip_prefix_case_aware(&strip_verbatim_prefix(&cur), &root_canon)
+    let final_rel = strip_prefix_case_aware(&path_for_node(&cur), &root_canon)
         .map_err(|()| ToolsError::PathEscape { path: user_path.to_owned(), root: None })?;
 
     let display = if final_rel.is_empty() { ".".to_owned() } else { final_rel.join("/") };
@@ -331,7 +315,7 @@ fn verify_existing_ancestor(root_canon: &Path, abs: &Path, raw_user_path: &str) 
     let meta = loop {
         match fs::symlink_metadata(&probe) {
             Ok(m) => break Some(m),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(err) if is_absent(&err) => {
                 if !probe.pop() {
                     break None;
                 }
@@ -345,7 +329,7 @@ fn verify_existing_ancestor(root_canon: &Path, abs: &Path, raw_user_path: &str) 
         if m.is_symlink() {
             return Err(ToolsError::PathEscape { path: raw_user_path.to_owned(), root: None });
         }
-        let canon = strip_verbatim_prefix(&fs::canonicalize(&probe)?);
+        let canon = path_for_node(&fs::canonicalize(&probe)?).into_owned();
         if strip_prefix_case_aware(&canon, root_canon).is_err() {
             return Err(ToolsError::PathEscape { path: raw_user_path.to_owned(), root: None });
         }
@@ -394,7 +378,7 @@ fn strip_prefix_case_aware(path: &Path, base: &Path) -> Result<Vec<String>, ()> 
     Ok(rel)
 }
 
-/// h.read 调用参数 / Parameters for h.read.
+/// Parameters for h.read.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadOptions {
     #[serde(default)]
@@ -405,14 +389,13 @@ pub struct ReadOptions {
     pub outline_only: bool,
 }
 
-/// 大纲模式单条符号摘要 / Single symbol outline entry when outline_only is true.
+/// Single symbol outline entry when outline_only is true.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutlineEntry {
     pub line: usize,
     pub text: String,
 }
 
-/// h.read 返回结构（携带 BLAKE3 完整摘要与前 8 位短修订号）。
 /// Result of h.read carrying full BLAKE3 digest and 8-char rev_short.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadResult {
@@ -466,13 +449,12 @@ impl Read for HashReader {
     }
 }
 
-/// 读取文件切片或符号大纲，并返回当前磁盘 BLAKE3 修订号。
 /// Read a file line slice or symbol outline along with its disk BLAKE3 revision.
 pub fn read_file(workspace_root: &Path, user_path: &str, opts: ReadOptions) -> Result<ReadResult, ToolsError> {
     read_file_with_cancel(workspace_root, user_path, opts, None)
 }
 
-/// 可取消的文件读取版本 / Cancellable variant of read_file.
+/// Cancellable variant of read_file.
 pub fn read_file_with_cancel(
     workspace_root: &Path,
     user_path: &str,
@@ -626,7 +608,7 @@ fn without_bom(line: usize, text: &str) -> &str {
     }
 }
 
-/// h.edit 单块行锚点替换请求 / Single line-anchored edit hunk for h.edit.
+/// Single line-anchored edit hunk for h.edit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditHunk {
     pub start: usize,
@@ -635,9 +617,6 @@ pub struct EditHunk {
     pub new_text: String,
 }
 
-/// 把 h.edit 的原始 edits/expected_rev 解析成行号块与 rev。
-/// edit_by_string 开启时允许 {old, new} 唯一字符串块（可与行号块混用）并可省略 expected_rev，
-/// 由宿主读当前文件定位行号、取 rev；写盘仍走 prepare_edit + CAS。
 /// Resolve raw h.edit args; with edit_by_string, {old, new} hunks are located by unique match.
 pub fn resolve_edit_args(
     workspace_root: &Path,
@@ -652,8 +631,6 @@ pub fn resolve_edit_args(
         other => return Err(ToolsError::InvalidArgument(format!("edits must be an array of hunks, got {other}"))),
     };
     let is_string_hunk = |h: &Value| h.get("old").is_some() && h.get("start").is_none();
-    // 行号块的行号来自模型此前看到的版本，必须由模型给出 expected_rev；
-    // 只有全部是字符串块时才允许由宿主取 rev，不放宽原有行号契约。
     // Line hunks always require the caller's expected_rev; only all-string edits may omit it.
     let has_line_hunk = raw.iter().any(|h| !is_string_hunk(h));
     if expected_rev.is_none() && (!edit_by_string || has_line_hunk) {
@@ -700,14 +677,13 @@ pub fn resolve_edit_args(
         }
         let p = positions[0];
         let start = hay[..p].matches('\n').count() + 1;
-        // 末行 = 片段最后一个字符所在行；按字节减一会切进多字节字符中间 / End line is the line of the needle's last char; byte-minus-one would split a multi-byte char.
+        // End line is the line of the needle's last char; byte-minus-one would split a multi-byte char.
         let end = hay[..p + needle.len()].matches('\n').count() + 1 - usize::from(needle.ends_with('\n'));
         hunks.push(EditHunk { start, end, old_anchor: old, new_text: new });
     }
     Ok((hunks, expected_rev.unwrap_or(rev_short)))
 }
 
-/// 校验 expected_rev 与行锚点唯一性，计算新内容与内存 unified diff。
 /// Validate expected_rev and unique line-range anchors, then compute new bytes and unified diff.
 pub fn prepare_edit(
     workspace_root: &Path,
@@ -745,8 +721,7 @@ pub fn prepare_edit(
         ));
     }
 
-    // 校验所有块行号合法且互不重叠 / Validate all hunk bounds and ensure non-overlapping ranges.
-    // 行号记错但锚点在全文唯一时，按锚点重新定位（模型连续编辑后常忘了行号已移动）。
+    // Validate all hunk bounds and ensure non-overlapping ranges.
     // Relocate a hunk whose anchor misses its range but occurs exactly once in the file.
     let relocated: Vec<EditHunk> = edits
         .iter()
@@ -840,7 +815,7 @@ pub fn prepare_edit(
         replacements.push((hunk.start - 1, hunk.end, updated_slice));
     }
 
-    // 顺序重组替换后的全文 / Reassemble updated text from non-overlapping line slices.
+    // Reassemble updated text from non-overlapping line slices.
     let mut out_text = String::new();
     let mut cursor = 0usize;
     for (s_idx, e_idx, replacement) in replacements {
@@ -871,7 +846,7 @@ pub fn prepare_edit(
     })
 }
 
-/// h.write 调用参数 / Parameters for h.write.
+/// Parameters for h.write.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WriteOptions {
     #[serde(default)]
@@ -894,7 +869,6 @@ pub struct PreparedWrite {
     pub unified_diff: String,
 }
 
-/// 校验 h.write 乐观并发前提，计算内存 unified diff。
 /// Validate h.write CAS preconditions and generate in-memory unified diff.
 pub fn prepare_write(
     workspace_root: &Path,
@@ -913,7 +887,6 @@ pub(crate) fn prepare_write_bytes(
     encoded: Option<Vec<u8>>,
 ) -> Result<PreparedWrite, ToolsError> {
     let wp = resolve_workspace_path(workspace_root, user_path)?;
-    // 模型常把可选的 expected_rev 填成空串：视同未提供。
     // Models often send the optional expected_rev as "": treat blank as absent.
     let mut opts = opts;
     if opts.expected_rev.as_deref().is_some_and(|s| s.trim().is_empty()) {
@@ -1007,7 +980,7 @@ pub(crate) fn prepare_write_bytes(
     })
 }
 
-/// 使用 similar crate 在内存中生成统一 Diff / Generate in-memory unified diff with similar crate.
+/// Generate in-memory unified diff with similar crate.
 pub fn build_unified_diff(path_display: &str, before: &str, after: &str) -> String {
     crate::text_codec::diff_lines(before, after)
         .unified_diff()
@@ -1016,14 +989,11 @@ pub fn build_unified_diff(path_display: &str, before: &str, after: &str) -> Stri
         .to_string()
 }
 
-/// 原子写入磁盘文件（供内部显式回滚复原使用，外部哈希已在 rollback_entries 中校验）。
 /// Atomically write bytes to disk (used by internal rollback after external-modification check).
 pub fn atomic_write_bytes(abs_path: &Path, bytes: &[u8]) -> Result<(), ToolsError> {
     atomic_write_bytes_inner(abs_path, None, false, bytes)
 }
 
-/// 带 rename 前置无条件 CAS 校验的原子写入：即使上层传入 force: true（只放行修订号前置检查），
-/// 落盘前仍必须核实磁盘真实状态与已采样的写前快照 expected_before_blake3 一致，防止无快照覆盖外部数据。
 /// Atomic write with unconditional pre-rename CAS re-check against the sampled pre-write snapshot.
 pub fn atomic_write_bytes_cas(
     abs_path: &Path,
@@ -1151,7 +1121,6 @@ fn atomic_write_bytes_inner(
         file_step("before_atomic_path_lock");
         let lock = file_write_lock(abs_path)?;
         let _path_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        // 在 rename 前最后一刻无条件复核目标与写前快照一致，关闭 prepare I/O 窗口期的 TOCTOU 竞态。
         // Unconditionally re-verify disk state matches expected_before_blake3 right before rename.
         let _existing = match (verify_cas, expected_before_blake3) {
             (true, Some(expected)) => Some(check_atomic_replacement(abs_path, expected)?),
@@ -1324,7 +1293,7 @@ pub(crate) fn copy_mode(from: &Path, to: &Path) -> Result<(), ToolsError> {
     Ok(())
 }
 
-/// 原子删除磁盘文件（不存在则忽略）/ Remove a file on disk if it exists.
+/// Remove a file on disk if it exists.
 pub fn atomic_remove_file(abs_path: &Path) -> Result<(), ToolsError> {
     match harness_process::retry_while_held(|| fs::remove_file(abs_path)) {
         Ok(()) => Ok(()),
@@ -1450,8 +1419,6 @@ fn replace_anchor_with_eol_fallback(range_text: &str, old_anchor: &str, new_text
     Some(out)
 }
 
-/// 锚点在 [start, end] 内找不到（含越界、含 CRLF 归一后仍找不到），但在全文恰好出现一次时，
-/// 返回覆盖这次出现的新行范围；其余情况返回 None，保持原行为。
 /// Returns the line span of the anchor's single whole-file occurrence when it misses the given range.
 fn relocate_unique_anchor(hunk: &EditHunk, lines: &[&str], total_lines: usize) -> Option<(usize, usize)> {
     if hunk.old_anchor.is_empty() || total_lines == 0 {
@@ -1638,7 +1605,7 @@ mod tests {
     #[test]
     fn string_edit_contract_failure_overlap_and_mixed_eol() {
         let tmp = TempDir::new().expect("tempdir");
-        // 1. 多块中任一块失败：整体报错，文件字节不变，不产生部分修改。
+        // 1. One hunk of several fails: the whole edit fails and the file keeps its bytes.
         let initial: &[u8] = b"a = 1\nb = 2\nc = 3\n";
         fs::write(tmp.path().join("m.py"), initial).unwrap();
         let (_, rev) = compute_blake3(initial);
@@ -1663,7 +1630,7 @@ mod tests {
         assert!(bad_line.is_err());
         assert_eq!(fs::read(tmp.path().join("m.py")).unwrap(), initial);
 
-        // 2. 同一行两个互不相交的子串：定位成功，但按行区间重叠被拒绝。
+        // 2. Two separate strings in one line: both are found, but their line ranges overlap, so the edit is refused.
         fs::write(tmp.path().join("o.py"), b"x = 1; y = 2\n").unwrap();
         let (h, r) = resolve_edit_args(
             tmp.path(),
@@ -1676,21 +1643,21 @@ mod tests {
         let err = prepare_edit(tmp.path(), "o.py", h, &r).unwrap_err();
         assert!(err.to_string().contains("overlapping"), "{err}");
 
-        // 3. 混合 CRLF/LF：只改命中区域，范围外字节原样保留，不整体换行。
+        // 3. Mixed CRLF and LF: only the match changes, every other byte stays as it is.
         let mixed: &[u8] = b"a\r\nb\nc = 1\r\nd\ne\r\n";
         fs::write(tmp.path().join("e.py"), mixed).unwrap();
         let (h, r) =
             resolve_edit_args(tmp.path(), "e.py", json!([{"old": "c = 1", "new": "c = 2"}]), None, true).unwrap();
         let out = prepare_edit(tmp.path(), "e.py", h, &r).unwrap().after_bytes;
         assert_eq!(out, b"a\r\nb\nc = 2\r\nd\ne\r\n".to_vec());
-        // 跨 LF 与 CRLF 行的多行 old（用 LF 书写）也只影响命中的两行。
+        // An `old` written with LF that spans an LF and a CRLF line changes just these two lines.
         let (h, r) =
             resolve_edit_args(tmp.path(), "e.py", json!([{"old": "b\nc = 1\nd", "new": "B\nD"}]), None, true).unwrap();
         let out = prepare_edit(tmp.path(), "e.py", h, &r).unwrap().after_bytes;
         assert!(out.starts_with(b"a\r\n") && out.ends_with(b"e\r\n"), "{:?}", String::from_utf8_lossy(&out));
         assert_eq!(fs::read(tmp.path().join("e.py")).unwrap(), mixed);
 
-        // 4. old 以多字节字符结尾（中文、全角标点）不能崩，末行仍按最后一个字符所在行算。
+        // 4. An `old` that ends with a multi-byte character must not panic; the last line is the one of that character.
         fs::write(tmp.path().join("z.md"), "标题\n第一行。\n第二行”\n尾\n").unwrap();
         let (h, r) =
             resolve_edit_args(tmp.path(), "z.md", json!([{"old": "第一行。", "new": "改过。"}]), None, true).unwrap();
@@ -1714,7 +1681,7 @@ mod tests {
         let initial = b"a = 1\r\nb = 2\r\ndef save():\r\n    pass\r\nb = 2\r\n";
         fs::write(tmp.path().join("s.py"), initial).unwrap();
         let (_, rev) = compute_blake3(initial);
-        // 关闭时保持原契约：字符串块与缺 rev 都报错。
+        // Switched off, the old contract holds: string hunks and a missing rev are errors.
         assert!(resolve_edit_args(
             tmp.path(),
             "s.py",
@@ -1731,7 +1698,7 @@ mod tests {
             false
         )
         .is_err());
-        // 开启：唯一字符串定位到行号，rev 由宿主取；多行 old 用 LF 也能对上 CRLF 文件。
+        // Switched on, a unique string is located and the host takes the rev; an `old` with LF fits a CRLF file.
         let (h, r) = resolve_edit_args(
             tmp.path(),
             "s.py",
@@ -1747,7 +1714,7 @@ mod tests {
             String::from_utf8(prepared.after_bytes).unwrap(),
             "a = 1\r\nb = 2\r\ndef store():\r\n    return 1\r\nb = 2\r\n"
         );
-        // 不唯一时拒绝并给出行号；与行号块混用可行；显式 rev 仍走 CAS。
+        // An ambiguous string is refused with its line numbers; line hunks can be mixed in; an explicit rev is still checked.
         let err = resolve_edit_args(tmp.path(), "s.py", json!([{"old": "b = 2", "new": "c"}]), None, true).unwrap_err();
         assert!(err.to_string().contains("found 2"), "{err}");
         let (h, r2) = resolve_edit_args(
@@ -1759,7 +1726,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!((h[0].start, h[1].start, r2.as_str()), (1, 3, rev.as_str()));
-        // 含行号块却不传 rev：开关开启时也必须拒绝（混用或纯行号都一样）。
+        // A line hunk without a rev is refused even then, alone or mixed.
         let mixed = resolve_edit_args(
             tmp.path(),
             "s.py",
@@ -1797,7 +1764,7 @@ mod tests {
         let initial = b"a = 1\r\nb = 2\r\n\r\ndef save():\r\n    pass\r\n";
         fs::write(&file, initial).unwrap();
         let (_, rev) = compute_blake3(initial);
-        // 模型以为 def 在第 3 行（实际第 4 行）；锚点全文唯一，应自动定位。
+        // The model takes the def for line 3 (it is line 4); the anchor is unique in the file, so it is found.
         let prepared = prepare_edit(
             tmp.path(),
             "shift.py",
@@ -1814,7 +1781,7 @@ mod tests {
             String::from_utf8(prepared.after_bytes).unwrap(),
             "a = 1\r\nb = 2\r\n\r\ndef store():\r\n    pass\r\n"
         );
-        // 越界行号同样按唯一锚点定位；多行锚点用 LF 写也能对上 CRLF 文件。
+        // A line number past the end is found by its unique anchor as well; an anchor with LF fits a CRLF file.
         let prepared = prepare_edit(
             tmp.path(),
             "shift.py",
@@ -1862,7 +1829,7 @@ mod tests {
         let is_mismatch = |err: &ToolsError| {
             format!("{err:?}").contains("AnchorMismatch") || format!("{err}").contains("anchor mismatch")
         };
-        // "}\n}" 在第 2 行与第 3 行各出现一次（互相重叠），不能当作唯一。
+        // "}\n}" occurs at line 2 and at line 3, overlapping: that is not unique.
         let err = resolve_edit_args(tmp.path(), "o.rs", json!([{"old": "}\n}", "new": "X"}]), None, true).unwrap_err();
         assert!(err.to_string().contains("found 2"), "{err}");
         let err = prepare_edit(
@@ -1873,7 +1840,7 @@ mod tests {
         )
         .expect_err("overlapping duplicate anchor must be rejected");
         assert!(is_mismatch(&err), "{err:?}");
-        // CRLF 文件 + LF 锚点走换行回退路径，同样拒绝；范围外重定位也不得选中其一。
+        // A CRLF file with an LF anchor takes the fallback for line ends and is refused too, also with a wrong range.
         let crlf = b"a\r\n}\r\n}\r\n}\r\n";
         fs::write(tmp.path().join("c.rs"), crlf).unwrap();
         let (_, rev) = compute_blake3(crlf);
@@ -1975,7 +1942,7 @@ mod tests {
             vec![EditHunk {
                 start: 1,
                 end: 3,
-                // 首行在第 8 行附近，但整段锚点全文都对不上：不会被重定位，仍要给出附近行提示。
+                // The first line is near line 8, but the whole anchor fits nowhere: no new place is taken, the nearby lines are named.
                 old_anchor: "fn target_fn() {\n    missing();".to_owned(),
                 new_text: "fn other() {}".to_owned(),
             }],

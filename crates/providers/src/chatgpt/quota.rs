@@ -95,10 +95,9 @@ impl QuotaSnapshot {
         self.windows.push(window);
         self.observed_at_ms = Some(now);
     }
-    /// backend-client/src/client/rate_limit_resets.rs + client.rs window mapping.
-    /// Each /wham/usage is a full snapshot: with a valid window it replaces everything. After a change of plan (Pro has only
-    /// the weekly window) no old window stays behind.
-    /// Each /wham/usage response is a full snapshot; replace wholesale so a plan change leaves no stale windows.
+    /// Each /wham/usage is a full snapshot: with a valid window it replaces everything. After a change of plan (Pro has
+    /// only the weekly window) no old window stays behind. The windows are read as `rate_limit_resets.rs` and
+    /// `client.rs` in the backend-client of the Codex CLI read them.
     pub fn observe_usage(&mut self, value: &serde_json::Value, now: i64) {
         self.observe_credits(CreditsSnapshot::from_json(&value["credits"], now));
         let mut fresh = QuotaSnapshot::default();
@@ -176,8 +175,8 @@ impl QuotaSnapshot {
             }
         }
         for limit in limits {
-            // The headers of this answer replace a limit as a whole: a position they lack (Pro has no 5 hours) keeps no old value.
-            // Replace per limit: a slot absent from this response (e.g. Pro has no 5h) must not linger.
+            // The headers of this answer replace a limit as a whole: a position they lack (Pro has no 5 hours) keeps no
+            // old value.
             let mut fresh = QuotaSnapshot::default();
             for kind in ["primary", "secondary"] {
                 let get = |suffix: &str| {

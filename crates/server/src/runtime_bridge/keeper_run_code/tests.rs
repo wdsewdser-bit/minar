@@ -1,5 +1,5 @@
 //! Exercise the real fence, rollback and adoption with controlled split Node frames.
-//! The CLI hot_deploy_e2e suite covers real clocks, Node and OS process trees.
+//! The tests `hot_deploy` of harness-cli cover real clocks, Node and process trees.
 use super::*;
 use crate::runtime_bridge::test_support::Fixture;
 use harness_process::keeper::{OutputChunk, OutputStream, ProcessStatus, SpawnProcess};
@@ -134,9 +134,20 @@ fn an_unanswered_poll_does_not_end_the_script() {
 #[test]
 fn a_frame_written_in_time_counts_after_the_deadline() {
     let wire = Wire { unanswered: 2.into(), ..Default::default() };
-    let mut guest = Guest { deadline_ms: 0, ..guest(&wire, READY) };
+    let mut guest = Guest { started_ms: -5000, deadline_ms: 0, ..guest(&wire, READY) };
     guest.wait_ready(&wire, &CancellationToken::new(), Duration::from_secs(60)).unwrap();
-    assert!(matches!(guest.look(&wire), Err(ToolsError::RunCode { code, .. }) if code == "TIMEOUT"));
+    let error = guest.look(&wire).unwrap_err().to_string();
+    assert_eq!(error, "TIMEOUT: run_code exceeded timeout of 5000ms");
+}
+
+#[test]
+fn a_frame_that_cannot_be_read_ends_the_script_and_stray_output_does_not() {
+    let wire = Wire::default();
+    let mut guest = guest(&wire, b"stray output\n{\"type\":\"exec_result\n");
+    let looks: Vec<_> = (0..3).map(|_| guest.next(&wire)).collect();
+    assert!(matches!(looks[..2], [Ok(None), Ok(None)]));
+    let error = looks[2].as_ref().unwrap_err().to_string();
+    assert!(error.starts_with("RUNNER_PROTOCOL_ERROR") && error.contains("writes it already made remain"), "{error}");
 }
 
 #[test]

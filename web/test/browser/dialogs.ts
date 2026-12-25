@@ -6,6 +6,11 @@ test("nested layers of a page", { timeout: SCENARIO_MS }, async (t) => {
   await inBrowser(t, "test/replay/dialogs.tsx", async (evaluate, keyboard, tab) => {
     const focused = () => evaluate("document.activeElement.id || document.activeElement.ariaLabel");
     const layers = () => evaluate("document.querySelectorAll('[role=dialog]').length");
+    /** Opens the page again. It draws its buttons only after it has loaded. */
+    const visit = async () => {
+      await tab.reload();
+      await until(() => evaluate("Boolean(document.getElementById('background'))"), "the buttons of the page");
+    };
     const open = async (id: string, count: number) => {
       await evaluate(`${id}.focus(); ${id}.click()`);
       await until(async () => (await layers()) === count, `${count} open layers`);
@@ -14,30 +19,33 @@ test("nested layers of a page", { timeout: SCENARIO_MS }, async (t) => {
     for (const width of [1440, 390]) {
       await t.test(`the focus stays in the top layer, Escape closes one layer, at ${width} px`, async () => {
         await tab.resize(width, 844);
-        await tab.reload();
+        await visit();
         await open("background", 1);
         await until(async () => (await focused()) === "关闭", "the focus moves into the sheet");
         await keyboard.press("Tab", { shift: true });
-        assert.equal(await focused(), "logout", "from the first control to the last");
+        await until(async () => (await focused()) === "logout", "from the first control to the last");
         await keyboard.press("Tab");
-        assert.equal(await focused(), "关闭", "and back");
+        await until(async () => (await focused()) === "关闭", "and back");
 
         await open("logout", 2);
         await until(async () => (await focused()) === "confirm", "the focus moves into the dialog");
         await evaluate("background.focus()");
         assert.equal(await focused(), "confirm", "the page below does not take the focus");
         await keyboard.press("Escape");
-        assert.equal(await layers(), 1);
-        assert.equal(await focused(), "logout", "the focus returns to the button that opened the dialog");
+        await until(async () => (await layers()) === 1, "the dialog closes");
+        await until(
+          async () => (await focused()) === "logout",
+          "the focus returns to the button that opened the dialog",
+        );
         await keyboard.press("Escape");
-        assert.equal(await layers(), 0);
-        assert.equal(await focused(), "background");
+        await until(async () => (await layers()) === 0, "the sheet closes");
+        await until(async () => (await focused()) === "background", "the focus returns to the page");
       });
     }
 
     await t.test("a click beside a layer closes it, a press that began inside it does not", async () => {
       await tab.resize(1440, 844);
-      await tab.reload();
+      await visit();
       const middle = (id: string): Promise<[number, number]> =>
         evaluate(
           `{ const r = document.getElementById("${id}").getBoundingClientRect(); [r.x + r.width / 2, r.y + r.height / 2] }`,
@@ -63,7 +71,7 @@ test("nested layers of a page", { timeout: SCENARIO_MS }, async (t) => {
     });
 
     await t.test("Back closes one layer at a time and stays on the page", async () => {
-      await tab.reload();
+      await visit();
       await evaluate("history.replaceState({ base: true }, '')");
       const url = await evaluate("location.href");
       await open("background", 1);
@@ -96,7 +104,7 @@ test("nested layers of a page", { timeout: SCENARIO_MS }, async (t) => {
     const layersGone = () => until(() => evaluate("!history.state?.minarModal"), "the entries of the layers are gone");
 
     await t.test("a dialog that is still being downloaded says so, and gives way to the real one", async () => {
-      await tab.reload();
+      await visit();
       await evaluate("usage.focus()");
       assert.equal(await evaluate("usage.click(), document.querySelector('[role=dialog]')"), null, "no flash");
       await until(async () => /正在加载用量明细/.test(await dialogText()), "the dialog that waits");
@@ -114,7 +122,7 @@ test("nested layers of a page", { timeout: SCENARIO_MS }, async (t) => {
     });
 
     await t.test("a dialog can be closed while it is being downloaded, and does not come back", async () => {
-      await tab.reload();
+      await visit();
       await open("usage", 1);
       await keyboard.press("Escape");
       assert.equal(await layers(), 0);
@@ -125,7 +133,7 @@ test("nested layers of a page", { timeout: SCENARIO_MS }, async (t) => {
     });
 
     await t.test("a dialog whose download failed can be tried again", async () => {
-      await tab.reload();
+      await visit();
       await open("usage", 1);
       await evaluate("download.fail()");
       await until(async () => /用量明细没有加载出来.*offline/s.test(await dialogText()), "the reason");

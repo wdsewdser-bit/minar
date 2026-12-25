@@ -41,7 +41,7 @@ async fn a_client_signs_in_once_and_again_when_its_token_is_worth_nothing() {
     std::fs::write(&saved, "interrupted while it was wri").unwrap();
     assert_eq!(device(&sign_in(&client).await).unwrap(), id);
 
-    auth.revoke(&auth.local_admin().unwrap(), &id, now_ms()).unwrap();
+    auth.revoke(&auth.local_admin().unwrap(), &id, now_ms(), None).unwrap();
     assert_ne!(device(&sign_in(&client).await).unwrap(), id, "a revoked device came back");
 }
 

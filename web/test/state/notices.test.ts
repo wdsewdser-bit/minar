@@ -37,11 +37,11 @@ test("AGY 启动阶段并入状态行，输出开始或回合结束后消失 / p
   assert.match(runPhaseLabel(started, "run-2") ?? "", /AGY 启动中/);
   assert.equal(runPhaseLabel(started, null), null);
   assert.equal(
-    runPhaseLabel([...started, ev("3", "message.started", { message_id: "m", role: "assistant" })], "run-2"),
+    runPhaseLabel([...started, ev("3", "message.finalized", { message_id: "m", role: "assistant" })], "run-2"),
     null,
   );
   assert.match(
-    runPhaseLabel([...started, ev("3", "message.started", { message_id: "u", role: "user" })], "run-2") ?? "",
+    runPhaseLabel([...started, ev("3", "message.finalized", { message_id: "u", role: "user" })], "run-2") ?? "",
     /AGY 启动中/,
   );
   assert.equal(runPhaseLabel(started, "run-3"), null);

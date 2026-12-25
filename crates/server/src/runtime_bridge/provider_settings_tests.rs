@@ -3,6 +3,36 @@
 use super::test_support::{command, Fixture};
 use super::*;
 
+/// The settings of one session cannot be read. That session keeps its models, the others get the new ones.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_broken_session_does_not_keep_the_others_from_new_models() {
+    let f = Fixture::new();
+    let create = |id: &str| {
+        let created = f.service.session_create(&f.admin, command(id, json!({"workspace_id":"isolated"}))).unwrap();
+        created["session_id"].as_str().unwrap().to_owned()
+    };
+    let broken = create("broken");
+    let sound: Vec<String> = (0..6).map(|n| create(&format!("sound-{n}"))).collect();
+    for sid in sound.iter().chain([&broken]) {
+        f.service.ensure_session(sid).unwrap();
+    }
+    f.service
+        .store
+        .write_with(move |tx, _| {
+            tx.execute("UPDATE session SET settings_json='{\"explicit_model\":7}' WHERE id=?1", [&broken])?;
+            tx.execute("UPDATE tier_binding SET primary_model_id='two'", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+    f.service.refresh_catalog_sessions().await;
+
+    for sid in &sound {
+        let snapshot = f.service.ensure_session(sid).unwrap().snapshot().await.unwrap();
+        assert_eq!(snapshot.baseline.model_id, "two");
+    }
+}
+
 // Uses only fixture keys in an isolated config-path namespace, never real credentials.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_direct_key_is_write_only_persistent_replaceable_and_deleted() {
@@ -84,7 +114,24 @@ async fn provider_save_requires_manage_preserves_config_and_checks_immediately()
     assert!(saved["providers"][0].get("api_key").is_none());
 }
 
-// /models 成功不证明可对话；401 置灰，显式检测仅清回待验证，不发对话探测。
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_config_file_that_the_settings_page_creates_leaves_its_version_to_the_next_start() {
+    let f = Fixture::new();
+    let provider = json!({"id":"fixture","kind":"chat_completions","base_url":"http://127.0.0.1:1/v1","api_key_env":"HARNESS_KEY_W16D_UNSET","models":["fixture-flash"]});
+    for name in ["provider", "decision"] {
+        let path = f._dir.path().join(name).join("config.json");
+        f.service.registry.configure_catalog(path.clone(), vec![]);
+        if name == "provider" {
+            f.service.provider_save(&f.admin, json!({ "provider": provider })).await.unwrap();
+        } else {
+            f.service.registry.decision_set(&f.admin, json!({"config":{"prefetch_backend":"low"}})).unwrap();
+        }
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved["providers"].is_array() || saved["decision_api"].is_object());
+        assert_eq!(saved["schema_version"], Value::Null);
+    }
+}
+
 // Successful model discovery is not chat authorization; 401 disables selection, recheck returns to unverified without chat probes.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actual_auth_failure_disables_provider_and_recheck_only_fetches_models() {

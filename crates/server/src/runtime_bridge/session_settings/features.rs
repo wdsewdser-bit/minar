@@ -178,7 +178,6 @@ impl RuntimeService {
         let now = auth::now_ms();
         let acceptance = json!({
             "revision": now.to_string(),
-            "next_epoch_required": false,
         });
         let acceptance_str = serde_json::to_string(&acceptance)?;
         let cmd_clone = cmd.clone();
@@ -335,7 +334,7 @@ impl RuntimeService {
                 }
             }
             if has_model_overrides {
-                self.refresh_catalog_sessions().await?;
+                self.refresh_catalog_sessions().await;
             }
         }
         if scope == "session" {

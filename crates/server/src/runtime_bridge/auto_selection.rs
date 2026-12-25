@@ -92,7 +92,7 @@ mod tests {
             .unwrap();
         let inherited = load(&f.service.store, created["session_id"].as_str().unwrap()).unwrap();
         assert_eq!(inherited.baseline_tier, Tier::Low);
-        assert_eq!(inherited.baseline_effort, ThinkingLevel::Low);
+        assert_eq!(inherited.baseline_thinking, ThinkingLevel::Low);
         f.shutdown().await;
     }
 
@@ -117,7 +117,7 @@ mod tests {
         f.service.session_update(&f.admin,command("manual-high",json!({"session_id":sid,"expected_seq":f.seq(&sid),"patch":{"baseline_tier":"high","thinking":"high"}}))).await.unwrap();
         let s = load(&f.service.store, &sid).unwrap();
         assert!(!s.tier_auto && !s.effort_auto);
-        assert_eq!(s.baseline_effort, ThinkingLevel::High);
+        assert_eq!(s.baseline_thinking, ThinkingLevel::High);
         let mut automatic = s.clone();
         automatic.effort_auto = true;
         f.service
@@ -149,7 +149,7 @@ mod tests {
             .unwrap();
         let locked = load(&f.service.store, &sid).unwrap();
         assert!(!locked.effort_auto);
-        assert_eq!(locked.baseline_effort, ThinkingLevel::High);
+        assert_eq!(locked.baseline_thinking, ThinkingLevel::High);
         let created = f
             .service
             .session_create(

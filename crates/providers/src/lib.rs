@@ -1,8 +1,8 @@
-//! harness-providers: native API adapters, SSE parsing, the capability table and the traits of the backends.
+//! The model channels: native APIs, the Claude and AGY bridges, SSE parsing, the capability table and the traits of the
+//! backends.
 
 pub mod agy_accounts;
 pub mod agy_bridge;
-pub mod agy_fork;
 pub mod agy_gateway_sidecar;
 pub mod agy_usage;
 pub mod anthropic;
@@ -87,7 +87,7 @@ pub(crate) use quota_bucket::PreparedBucketStore;
 pub use quota_reset::{parse_quota_reset_time, quota_backoff_ms, quota_reset_from_message};
 pub use request_body::RequestBody;
 pub use request_parts::{
-    build_request_key, compute_wire_hash, encode_base64, extract_tool_definitions, ToolDefinition,
+    build_request_key, compute_wire_hash, encode_base64, extract_tool_definitions, wire_system_prompt, ToolDefinition,
 };
 pub(crate) use request_parts::{cache_cohort, prefetched_text, prompt_cache_key, resolve_image_base64};
 pub use responses::{ResponsesConfig, ResponsesProvider, ResponsesStreamDecoder};
@@ -137,7 +137,6 @@ pub trait BackendControl: Send + Sync + 'static {
 }
 
 /// Reads the bytes of an image: a `Block::Image` only has a `BlobRef`. An image must not silently become a description.
-/// Image blob resolver trait: fetches raw bytes for `Block::Image` so adapters never silently downgrade images to text.
 pub trait ImageResolver: Send + Sync + 'static {
     fn resolve(&self, blob: &BlobRef) -> Result<Vec<u8>, ProviderError>;
 }

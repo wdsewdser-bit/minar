@@ -1,7 +1,7 @@
 //! Rebuilds the context of a session from its events and content-addressed blobs alone.
 
 use super::*;
-use harness_store::part_compaction::EventBounds;
+use harness_store::part_packing::EventBounds;
 use harness_store::EventRecord;
 
 fn decode_message_from_blob(

@@ -81,6 +81,48 @@ fn a_runner_that_never_starts_says_that_nothing_ran() {
 }
 
 #[test]
+fn cancelling_ends_the_wait_for_a_runner_that_does_not_start() {
+    let (dir, _ws, mut gw) = new_gateway_harness();
+    let mut runner = RunCodeRunner::new(runner_after(&dir, "await new Promise(() => setInterval(() => {}, 1000));"));
+    let cancel = CancelToken::new();
+    let stop = cancel.clone();
+    let user = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(500));
+        stop.cancel();
+    });
+    let started = std::time::Instant::now();
+    let error = runner.exec("no-start", "return 1", Some(30_000), Some(cancel), &mut gw).unwrap_err();
+    user.join().unwrap();
+    assert!(matches!(error, ToolsError::Cancelled(_)), "{error}");
+    // Without the cancel it waits for the whole start limit of a minute.
+    assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_runner_that_dies_in_the_middle_of_a_program_says_why() {
+    let (dir, _ws, mut gw) = new_gateway_harness();
+    let script = dir.path().join("runner.mjs");
+    fs::write(
+        &script,
+        r#"
+        import { writeSync } from "node:fs";
+        import readline from "node:readline";
+        console.log(JSON.stringify({ type: "ready" }));
+        readline.createInterface({ input: process.stdin }).on("line", () => {
+            writeSync(2, "last GCs\nFATAL ERROR: heap out of memory\n");
+            process.exit(134);
+        });
+    "#,
+    )
+    .unwrap();
+    let mut runner = RunCodeRunner::new(RunCodeConfig { runner_script: Some(script), ..RunCodeConfig::default() });
+    let error = runner.exec("crash", "return 1;", Some(20_000), None, &mut gw).unwrap_err().to_string();
+    let reason = "run_code runner exited unexpectedly: last GCs | FATAL ERROR: heap out of memory";
+    assert_eq!(error, format!("RUNNER_CRASHED: {reason}"));
+    assert!(!runner.is_running());
+}
+
+#[test]
 fn half_an_emoji_in_logs_value_or_arguments_does_not_lose_the_result() {
     let (_dir, ws, mut gw) = new_gateway_harness();
     let mut runner = RunCodeRunner::new(RunCodeConfig::default());
@@ -652,7 +694,8 @@ fn evidence_slice_in_run_code_covers_range_bounds_clip_acl_corruption_truncation
                     { shell: "__BASH_SHELL__" }
                 );
                 const fullByObj = await h.evidence_slice({ ref: b.output_ref, offset: 0, limit: 100 });
-                // "alpha-" is 6 bytes, "你" is 6..9, "好" is 9..12. limit: 8 from offset 0 lands inside "你", so snaps to 6 ("alpha-").
+                // "alpha-" is 6 bytes, the two Chinese characters take 3 bytes each. limit: 8 from offset 0 lands inside the first,
+                // so it snaps to 6 ("alpha-").
                 const s1 = await h.evidence_slice({ ref: b.output_ref.blake3, offset: 0, limit: 8 });
                 const s2 = await h.evidence_slice({ ref: s1.ref, offset: s1.offset + s1.len, limit: 7 });
                 const s3 = await h.evidence_slice({ ref: s1.ref, offset: s2.offset + s2.len, limit: 100 });

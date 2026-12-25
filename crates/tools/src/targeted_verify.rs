@@ -245,95 +245,34 @@ fn check_exact_evidence(
     ExactVerification { missing_targets, nonpassing_targets, incomplete_reason }
 }
 
+/// An argument of the call; `None` if it is absent or null.
+fn argument<'a, T: Deserialize<'a>>(args: &'a Value, name: &str, expected: &str) -> Result<Option<T>, ToolsError> {
+    Option::deserialize(&args[name])
+        .map_err(|_| ToolsError::InvalidArgument(format!("verify_targets '{name}' must be {expected}")))
+}
+
 pub(crate) fn parse_verify_targets_args(
     args: &Value,
     cancel: Option<CancelToken>,
 ) -> Result<VerifyTargetsOptions, ToolsError> {
-    let obj = args
-        .as_object()
-        .ok_or_else(|| ToolsError::InvalidArgument("verify_targets requires an object argument".to_owned()))?;
-    let targets_arr = obj.get("targets").and_then(Value::as_array).ok_or_else(|| {
-        ToolsError::InvalidArgument("verify_targets requires a non-empty 'targets' string array".to_owned())
-    })?;
-    if targets_arr.is_empty() {
-        return Err(ToolsError::InvalidArgument("verify_targets 'targets' array must not be empty".to_owned()));
+    let targets: Vec<String> = argument(args, "targets", "a string array")?.unwrap_or_default();
+    if targets.is_empty() {
+        let message = "verify_targets requires a non-empty 'targets' string array";
+        return Err(ToolsError::InvalidArgument(message.to_owned()));
     }
-    let mut targets = Vec::with_capacity(targets_arr.len());
-    for item in targets_arr {
-        let s = item.as_str().ok_or_else(|| {
-            ToolsError::InvalidArgument("verify_targets 'targets' entries must be strings".to_owned())
-        })?;
-        targets.push(s.to_owned());
+    if args.get("pytest_bin").is_some() {
+        let message = "verify_targets uses the host's pytest executable; omit pytest_bin";
+        return Err(ToolsError::InvalidArgument(message.to_owned()));
     }
-
-    let require_exact = match obj.get("require_exact") {
-        None => false,
-        Some(Value::Bool(value)) => *value,
-        Some(_) => {
-            return Err(ToolsError::InvalidArgument("verify_targets 'require_exact' must be a boolean".to_owned()))
-        }
-    };
-    let proof_paths = match obj.get("proof_paths") {
-        None => None,
-        Some(value) => Some(serde_json::from_value::<Vec<String>>(value.clone()).map_err(|_| {
-            ToolsError::InvalidArgument("verify_targets 'proof_paths' must be a string array".to_owned())
-        })?),
-    };
-
-    let cwd = match obj.get("cwd") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(_) => return Err(ToolsError::InvalidArgument("verify_targets 'cwd' must be a string".to_owned())),
-    };
-
-    let timeout_ms = match obj.get("timeout_ms") {
-        None | Some(Value::Null) => None,
-        Some(Value::Number(n)) => {
-            let v = n.as_u64().ok_or_else(|| {
-                ToolsError::InvalidArgument("verify_targets 'timeout_ms' must be a positive integer".to_owned())
-            })?;
-            Some(v)
-        }
-        Some(_) => {
-            return Err(ToolsError::InvalidArgument("verify_targets 'timeout_ms' must be an integer".to_owned()))
-        }
-    };
-
-    let baseline_failures = match obj.get("baseline_failures") {
-        None | Some(Value::Null) => None,
-        Some(Value::Array(arr)) => {
-            let mut list = Vec::with_capacity(arr.len());
-            for item in arr {
-                let s = item.as_str().ok_or_else(|| {
-                    ToolsError::InvalidArgument("verify_targets 'baseline_failures' entries must be strings".to_owned())
-                })?;
-                list.push(s.to_owned());
-            }
-            Some(list)
-        }
-        Some(_) => {
-            return Err(ToolsError::InvalidArgument(
-                "verify_targets 'baseline_failures' must be a string array".to_owned(),
-            ))
-        }
-    };
-
-    if obj.contains_key("pytest_bin") {
-        return Err(ToolsError::InvalidArgument(
-            "verify_targets uses the host's pytest executable; omit pytest_bin".to_owned(),
-        ));
-    }
-
     Ok(VerifyTargetsOptions {
         targets,
-        require_exact,
-        proof_paths,
-        cwd,
-        timeout_ms,
-        max_capture_bytes: None,
-        baseline_failures,
+        require_exact: argument(args, "require_exact", "a boolean")?.unwrap_or_default(),
+        proof_paths: argument(args, "proof_paths", "a string array")?,
+        cwd: argument(args, "cwd", "a string")?,
+        timeout_ms: argument(args, "timeout_ms", "a positive integer")?,
+        baseline_failures: argument(args, "baseline_failures", "a string array")?,
         cancel,
-        pytest_bin: None,
+        ..Default::default()
     })
 }
 

@@ -31,16 +31,11 @@ const BATCH_BUDGET: Duration = Duration::from_secs(24);
 
 /// Each instance owns its profile: HARNESS_BROWSER_PROFILE, else `<HARNESS_HOME or ~/.harness>/browser-profile`.
 pub fn default_profile() -> Option<PathBuf> {
-    profile_from(|key| std::env::var_os(key))
+    profile_in(std::env::var_os("HARNESS_BROWSER_PROFILE"), harness_process::harness_home())
 }
-fn profile_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-    if let Some(profile) = var("HARNESS_BROWSER_PROFILE") {
-        return Some(profile.into());
-    }
-    var("HARNESS_HOME")
-        .map(PathBuf::from)
-        .or_else(|| var("USERPROFILE").or_else(|| var("HOME")).map(|home| PathBuf::from(home).join(".harness")))
-        .map(|home| home.join("browser-profile"))
+fn profile_in(named: Option<std::ffi::OsString>, home: Option<PathBuf>) -> Option<PathBuf> {
+    let named = named.filter(|path| !path.is_empty()).map(PathBuf::from);
+    named.or_else(|| Some(home?.join("browser-profile")))
 }
 
 #[derive(Clone)]
@@ -66,17 +61,6 @@ enum Reply {
     Done(Value),
     Cancelled,
     Wake,
-}
-struct CancelHookGuard {
-    cancel: CancelToken,
-    hook_id: Option<u64>,
-}
-impl Drop for CancelHookGuard {
-    fn drop(&mut self) {
-        if let Some(id) = self.hook_id.take() {
-            self.cancel.unregister_abort_hook(id);
-        }
-    }
 }
 pub struct BrowserCall {
     pub value: Value,
@@ -207,8 +191,7 @@ impl BrowserService {
                     r.started.store(true, Ordering::Release);
                     let cancel_notify = Arc::new(tokio::sync::Notify::new());
                     let notify_hook = cancel_notify.clone();
-                    let hook_id = r.cancel.register_abort_hook(move || notify_hook.notify_waiters());
-                    let _cancel_guard = CancelHookGuard { cancel: r.cancel.clone(), hook_id };
+                    let _cancel_guard = r.cancel.on_cancel(move || notify_hook.notify_waiters());
                     if browser.as_mut().is_some_and(|b| b.process.exited()) { browser = None; }
                     let mut completed = Vec::new();
                     let mut error = None;
@@ -436,10 +419,9 @@ impl BrowserSession {
         }
         let (reply, rx) = mpsc::channel();
         let wake_tx = reply.clone();
-        let hook_id = cancel.register_abort_hook(move || {
+        let _cancel_guard = cancel.on_cancel(move || {
             let _ = wake_tx.send(Reply::Wake);
         });
-        let _cancel_guard = CancelHookGuard { cancel: cancel.clone(), hook_id };
         let started = Arc::new(AtomicBool::new(false));
         self.lease
             .service
@@ -590,17 +572,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_profile_follows_instance_home() {
-        fn env<'a>(pairs: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<std::ffi::OsString> + 'a {
-            move |key| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| std::ffi::OsString::from(v))
-        }
-        let user = [("USERPROFILE", "u"), ("HOME", "u")];
-        assert_eq!(profile_from(env(&user)), Some(PathBuf::from("u").join(".harness").join("browser-profile")));
-        let moved = [("HARNESS_HOME", "h2"), ("USERPROFILE", "u"), ("HOME", "u")];
-        assert_eq!(profile_from(env(&moved)), Some(PathBuf::from("h2").join("browser-profile")));
-        let explicit = [("HARNESS_BROWSER_PROFILE", "p"), ("HARNESS_HOME", "h2")];
-        assert_eq!(profile_from(env(&explicit)), Some(PathBuf::from("p")));
-        assert_eq!(profile_from(env(&[])), None);
+    fn the_profile_is_in_the_home_of_the_instance_unless_it_is_named() {
+        let of_home = Some(PathBuf::from("home").join("browser-profile"));
+        assert_eq!(profile_in(None, Some("home".into())), of_home);
+        assert_eq!(profile_in(Some("".into()), Some("home".into())), of_home);
+        assert_eq!(profile_in(Some("own".into()), Some("home".into())), Some("own".into()));
+        assert_eq!(profile_in(None, None), None);
     }
 
     #[test]

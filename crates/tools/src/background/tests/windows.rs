@@ -105,7 +105,7 @@ fn hot_child_fixture() {
     let owner =
         BackgroundOwner { root: root.into(), session: "hot".into(), policy: Default::default(), breakaway: true };
     let job = JobObject::retention_candidate().unwrap();
-    let child = crate::windows_process::spawn_in_job_with_breakaway(&mut runs_a_minute(), &job, true).unwrap();
+    let child = crate::process_tree::spawn_in_job_with_breakaway(&mut runs_a_minute(), &job, true).unwrap();
     owner.retain_child(&job, &child).unwrap();
     platform::let_go(child);
 }

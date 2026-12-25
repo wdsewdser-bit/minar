@@ -802,7 +802,7 @@ async fn chatgpt_quota_wrap_is_ignored_after_account_switch_but_resume_runs() {
     assert_eq!(started.len(), 2);
     assert!(started[0].messages.iter().all(|m| m.native_items.iter().all(|i| i.kind != "job_notification")));
     let switched = serde_json::to_string(&started[0].messages).unwrap();
-    assert!(switched.contains("已切换 ChatGPT 订阅账号"));
+    assert!(switched.contains("The notice to wrap up for the quota of the old ChatGPT account is withdrawn"));
     assert!(!switched.contains("quota recovery test"));
     assert!(started[1].messages.iter().any(|m| m.native_items.iter().any(|i| i.kind == "job_notification")));
     f.shutdown().await;
@@ -1446,7 +1446,10 @@ async fn persistent_quota_handoff_rejection_reserves_once_then_wakes_fresh_nativ
     assert_eq!(wait_reset(&rt2.store, &sid), None);
     let cards = notices(&f, &sid, "quota.resume");
     assert_eq!(cards.len(), 1);
-    assert!(cards[0]["notification"]["summary"].as_str().unwrap().contains("新的 GPT-6.3 Astra 持久"));
+    assert!(cards[0]["notification"]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("in a new persistent (∞) turn of GPT-6.3 Astra"));
     {
         let reqs = f.model.requests.lock().unwrap();
         assert_eq!(reqs.len(), 2);
@@ -1455,7 +1458,7 @@ async fn persistent_quota_handoff_rejection_reserves_once_then_wakes_fresh_nativ
         assert_eq!(reqs[1].thinking, ThinkingLevel::Persistent);
         assert_eq!(reqs[1].model_id, harness_providers::chatgpt::persistent::MODEL);
         let prompt = serde_json::to_string(&reqs[1].messages).unwrap();
-        assert!(prompt.contains("不要重放"));
+        assert!(prompt.contains("Do not repeat an action that ran"));
         assert!(prompt.contains("continue-work"));
     }
     assert!(f.events(&sid, "cache.keepalive").is_empty());

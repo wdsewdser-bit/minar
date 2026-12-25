@@ -361,7 +361,7 @@ async fn exercise_persistent_hot_verdict(switched: bool) {
     assert_eq!(reqs[1].thinking, ThinkingLevel::Persistent);
     assert_eq!(reqs[0].run_id != reqs[1].run_id, switched);
     let next = serde_json::to_string(&reqs[1].messages).unwrap();
-    assert_eq!(next.contains("不要重跑已执行的工具"), switched);
+    assert_eq!(next.contains("Do not repeat tools that have already run"), switched);
     assert_eq!(
         f.events(&sid, "tool.state")
             .iter()

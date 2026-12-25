@@ -195,7 +195,7 @@ impl RuntimeService {
         runner.set_job_wake_notify(Arc::clone(&job_wake));
         runner.attach_observations(observations.clone());
         let runner = Arc::new(runner);
-        self.offer_tools(session_id, &stored, &runner);
+        self.offer_tools(session_id, &stored, &runner)?;
 
         let backend = Arc::new(SessionBackend {
             registry: Arc::clone(&self.registry),
@@ -344,10 +344,10 @@ impl RuntimeService {
     }
 
     /// Give the session its place on the MCP server, where the command line agents call its tools.
-    fn offer_tools(&self, session_id: &str, stored: &StoredSession, runner: &Arc<SessionToolRunner>) {
+    fn offer_tools(&self, session_id: &str, stored: &StoredSession, runner: &Arc<SessionToolRunner>) -> Result<()> {
         let mcp = self.registry.agy_mcp();
         let features = &stored.features;
-        mcp.register_session(session_id, stored.workspace_root.clone(), Arc::clone(runner) as Arc<dyn ToolRunner>);
+        mcp.register_session(session_id, stored.workspace_root.clone(), Arc::clone(runner) as Arc<dyn ToolRunner>)?;
         mcp.set_browser_enabled(session_id, features.enable_browser);
         mcp.set_subagents_enabled(session_id, features.enable_subagents);
         mcp.set_skeletal_handoff_enabled(session_id, features.enable_skeletal_handoff);
@@ -356,6 +356,7 @@ impl RuntimeService {
             mcp.set_disable_subagent(session_id, true);
             mcp.set_is_subagent(session_id, true);
         }
+        Ok(())
     }
 }
 
