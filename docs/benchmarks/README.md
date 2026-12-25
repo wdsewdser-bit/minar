@@ -1,200 +1,260 @@
-# Minar 评测结果
+[简体中文](../zh-CN/benchmarks/README.md)
 
-[短任务逐题数据](./short-results.json) · [长任务数据：Opus 5.6](./long-results-opus56.json) · [第二套长任务数据：Opus 5.6](./kiln-results-opus56.json) · [第二套长任务数据：Sonnet 5.6](./kiln-results-sonnet56.json) · [长任务数据：早期](./long-results.json) · [项目首页](../../README.md) · [安全假设](../../SECURITY.md)
+# Benchmark results
 
-> Each row represents one trial. Costs are normalized estimates, not charges. Incomplete trials are neither failures nor zero-cost completions.
+What do long coding tasks cost with Minar, and are they solved as well as with Claude Code? This page lists every run, how it was measured and where the
+difference comes from.
 
-## 一眼看完
+Data files: [first long task, Opus 5.6](./long-results-opus56.json) · [second long task, Opus 5.6](./kiln-results-opus56.json) · [second long task, Sonnet
+5.6](./kiln-results-sonnet56.json) · [short tasks](./short-results.json) · [first long task, early runs](./long-results.json)
 
-- **第一套长任务（TinyLedger），Claude Opus 5.6，每组 3 轮**：Minar 平均 **$14.23**，Claude Code 平均 **$16.38**，低约 **13%**。两边每轮都是满分，Minar 最贵的一轮也低于 Claude Code 最便宜的一轮。
-- **第二套长任务（77 张工单），Claude Opus 5.6，每组 3 轮**：Minar 新版便宜约 **13%**（$15.56 对 $17.96），但**得分略低**：原始分 0.977 对 0.988，修正评分后 0.984 对 0.993。
-- **同一套 77 张工单，换成 Claude Sonnet 5.6**：Minar 便宜约 **5%**（$7.94 对 $8.40），最贵的一轮也没超过 Claude Code 最便宜的一轮，得分持平（原始分 0.985 对 0.979）。
-- **短任务，30 题**：通过数接近（25–27 题），费用有高有低，**看不出 Minar 稳定更省**。
-- 两套长任务都是我们自己出的，每组只有 3 轮，第一套只测了 Opus 5.6，省多少也会随模型变化；第一套在调优时用过。**不能推广成“任何任务都省 13%”**。
+> One entry in the data files is one run. Costs are estimates at one price list, not charges. A run that did not finish is neither a failure nor a run
+> without cost.
 
-## 题库
+## Summary
 
-| 题库 | 来源 | 主要考什么 | 现状 |
-| --- | --- | --- | --- |
-| 短任务 30 题 | Terminal-Bench 2.0 选 10 题，SWE-bench Verified 选 20 题 | 终端操作、在真实开源项目里修 bug | 已出结果 |
-| TinyLedger V6s | 自建 | 一个会话里连续开发，反复换窗后还能不能做对 | 已出结果 |
-| 第二套长任务 | 自建，改编自四个公开测试集 | 换一种工作方式，检查结论是不是只在 TinyLedger 上成立 | 已出结果 |
+- **First long task (TinyLedger), Claude Opus 5.6, three runs each**: Minar costs **$14.23** on average and Claude Code **$16.38**: about **13%** less.
+  Every run on both sides has the full score. The most expensive run of Minar is cheaper than the cheapest run of Claude Code.
+- **Second long task (77 tickets), Claude Opus 5.6, three runs each**: the later build of Minar is about **13%** cheaper ($15.56 against $17.96), but its
+  **score is slightly lower**: 0.977 against 0.988 in the raw score, 0.984 against 0.993 in the corrected score.
+- **The same 77 tickets with Claude Sonnet 5.6**: Minar is about **5%** cheaper ($7.94 against $8.40). Its most expensive run costs no more than the
+  cheapest run of Claude Code. The scores are level (raw score 0.985 against 0.979).
+- **30 short tasks**: the numbers of solved tasks are close (25 to 27) and the costs go both ways. **They show no stable saving with Minar**.
+- Both long tasks are our own, and each group has only three runs. The first task was measured with Opus 5.6 only, and the saving depends on the model. The
+  first task was also used while Minar was tuned. **This does not mean that every task costs 13% less**.
 
-### TinyLedger V6s 是什么
+## The tasks
 
-从零写一个记账程序，在同一个会话里做完两类工作，共五段，交替进行：
+| Tasks | Source | What they test |
+| --- | --- | --- |
+| 30 short tasks | 10 from Terminal-Bench 2.0, 20 from SWE-bench Verified | Work in a terminal, bug fixes in real open source projects |
+| TinyLedger V6s | Our own | Long development in one session: is the work still right after many window changes? |
+| Second long task | Our own, adapted from four public test suites | A different way of working: do the results hold outside TinyLedger? |
 
-1. **写代码**：100 个里程碑，每段 20 个。后面的里程碑会回头改早期的接口，比如第 94 个要重构第 9 个写的模块，同时不能改变原来的行为。
-2. **查事故**：24 波历史结算事故，每波 16 份互不相同的账目记录，共 384 份、约 2.1 MB。要核对版本、撤销、补发和差额，交出正确结论才能进入下一波。
+### TinyLedger V6s
 
-全程还有 **49 条约束**，其中 40 条专门检查做到后面是否还记得前面的要求。材料总量远超 256k 的上下文窗口，一轮要换窗或压缩 8–11 次。所以它考的不只是写代码，还有**换窗后能不能不丢要求、不重复劳动**。
+Write a bookkeeping program from nothing. One session has two kinds of work, which alternate in five parts:
 
-**评分**：`(0.4 × 里程碑通过率 + 0.4 × 约束通过率) × 事故完成比例 + 0.2 × 事故全部正确且能处理没见过的案例`，满分 1。评分测试不给被测工具看。参考答案必须得 1，空项目必须得 0，题目才算可用。
+1. **Writing code**: 100 milestones, 20 in each part. Later milestones change interfaces of earlier ones. Milestone 94, for example, restructures the
+   module written for milestone 9 and must not change what it does.
+2. **Finding the cause of incidents**: 24 waves of incidents in past settlements. Each wave has 16 different account records: 384 in total, about 2.1 MB.
+   Versions, reversals, reissues and differences have to be checked. The next wave starts only after the right conclusion.
 
-### 第二套长任务
+There are also **49 constraints**. 40 of them test whether early requirements are still remembered late in the task. The material is far larger than the
+context window of 256k: one run changes or compacts its window 8 to 11 times. So the task tests more than writing code. It tests **whether requirements
+survive a window change and whether work is done twice**.
 
-只用一套题调优，容易变成只对这套题有效，所以另做了一套形式不同的：接手一个有缺陷的 Python + TypeScript 项目，按顺序处理 77 张工单，包括修 bug、按规格做功能、中途改需求和从日志里查事故。
+**Score** = (0.4 × milestones passed + 0.4 × constraints passed) × share of finished incidents + 0.2 × all incidents right and unseen cases handled. The
+maximum is 1. The tested program never sees the scoring tests. The task is usable only if the reference solution gets 1 and an empty project gets 0.
 
-- **改编自公开测试集**：[JSONPath](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite)、[mustache](https://github.com/mustache/spec)、[JSON Schema](https://github.com/json-schema-org/JSON-Schema-Test-Suite) 和 [node-semver](https://github.com/npm/node-semver)。规则经过改动，照背原规格拿不到高分。
-- **分四项给分**：功能 0.30、修 bug 0.30、改需求后不破坏旧功能 0.15、记住长期约定 0.25。
-- **约定分散给出**：有的在开头，有的在中途的工单或文档里，还有几条会被后来的工单改掉，避免偏向某一种记忆方式。
+### Second long task
 
-用便宜模型试跑短版（20 张工单）时，**Minar 的得分低于 Claude Code**：换窗后它看不到用户原话，做到第 13 张就提前收工。这个缺陷已修复，修复后 3 轮都做完了全部 20 张。试跑期间题目本身也修过，因此不公布试跑分数，只公布正式对照。
+Tuning with a single task can lead to something that works for this task only. So the second task has a different form: take over a faulty Python and
+TypeScript project and work through 77 tickets in order. The tickets ask for bug fixes, features built to a specification, requirements that change on the
+way, and incidents to be found in logs.
 
-## 怎么测
+- **Adapted from public test suites**: [JSONPath](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite),
+  [mustache](https://github.com/mustache/spec), [JSON Schema](https://github.com/json-schema-org/JSON-Schema-Test-Suite) and
+  [node-semver](https://github.com/npm/node-semver). The rules were changed, so knowing the original specification by heart does not give a high score.
+- **Four parts of the score**: features 0.30, bug fixes 0.30, old features still work after a change of requirements 0.15, long-term rules remembered 0.25.
+- **The rules arrive at different times**: some at the start, some in later tickets and documents, and a few are changed by later tickets. So no single way
+  of remembering has an advantage.
 
-- **条件一致**：同一道题、同一个模型（Claude Opus 5.6 或 Sonnet 5.6，都是 medium）、256k 窗口、同样的订阅登录方式，都关闭子代理。每轮都在全新的容器里开始。
-- **自动评分**：做完后由独立的测试程序打分，不靠模型自评，也不逐份人工改分。第二套长任务的评分规则在看到成绩后修正过两处，所以原始分和修正分都公布。
-- **重复 3 轮**：同一配置每轮也会差 $1–2，所以逐轮列出，不只挑最好的一次。
-- **费用统一折算**：按 token 用量乘同一份单价，缓存写入一律按 5 分钟档计价。这不是实际账单，也不等于订阅额度的消耗。Claude Code 压缩上下文时额外调用模型的用量也算在内。
+In trial runs of a short version (20 tickets) with a cheap model, **Minar scored lower than Claude Code**: after a window change it did not see the words
+of the user any more and stopped at ticket 13. This defect is fixed, and all 20 tickets were done in the three runs after the fix. The task itself was also
+corrected during the trial runs. So their scores are not published, only the final comparison.
 
-## 长任务结果：Opus 5.6
+## How it was measured
 
-12 轮原始分数全部为 1。token 单位为百万，费用单位为美元。
+- **Same conditions**: the same task, the same model (Claude Opus 5.6 or Sonnet 5.6, both at medium effort), a window of 256k, the same kind of
+  subscription sign-in, and no subagents on either side. Every run starts in a fresh container.
+- **Automatic scoring**: a separate test program scores the result. No model judges itself, and nobody changes single scores by hand. Two scoring rules of
+  the second long task were corrected after results were known. So the raw score and the corrected score are both published.
+- **Three runs**: one configuration differs by $1 to $2 from run to run. So every run is listed, not only the best one.
+- **One price list**: the tokens of both sides are multiplied by the same prices, and every cache write has the price of a write for 5 minutes. This is not
+  a real bill and does not show how much of a subscription was used. The extra model calls of Claude Code for compacting are included.
 
-| 配置 | 三轮费用 | 平均费用 | 平均响应数 | 缓存写 | 缓存读 | 输出 | 平均用时（秒） |
+## First long task: Opus 5.6
+
+All 12 runs have a raw score of 1. Tokens are in millions, costs in US dollars.
+
+| Configuration | Cost of the three runs | Mean cost | Mean responses | Cache write | Cache read | Output | Mean time (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Claude Code 2.1.357 | 17.08 / 15.36 / 16.70 | **16.38** | 98 | 1.67 | 12.40 | 0.261 | 2384 |
-| Minar 改动前 | 15.52 / 16.76 / 14.75 | **15.67** | 101 | 1.87 | 9.11 | 0.226 | 2078 |
-| Minar 只改返回格式 | 15.05 / 14.73 / 15.22 | **15.00** | 87 | 1.76 | 8.09 | 0.229 | 2155 |
-| Minar 三项全改 | 14.38 / 14.17 / 14.14 | **14.23** | 83 | 1.74 | 5.44 | 0.223 | 1871 |
+| Minar before the changes | 15.52 / 16.76 / 14.75 | **15.67** | 101 | 1.87 | 9.11 | 0.226 | 2078 |
+| Minar with plain tool results only | 15.05 / 14.73 / 15.22 | **15.00** | 87 | 1.76 | 8.09 | 0.229 | 2155 |
+| Minar with all three changes | 14.38 / 14.17 / 14.14 | **14.23** | 83 | 1.74 | 5.44 | 0.223 | 1871 |
 
-- **三项全改对改动前**：便宜约 9%，三轮费用区间不重叠。
-- **只改返回格式**：便宜约 4%，但和改动前的区间重叠，单看这一项证据偏弱。另外两项没有单独测过，不能说各省了多少。
-- **改动前对 Claude Code**：平均便宜约 4%，区间重叠，只能算基本持平。
-- Claude Code 的响应数不含压缩调用，费用和 token 包含。各组不是全部同时跑，并发数也不同，**用时只作参考**。
-- “三项全改”测的是当时的构建。之后主线又合入了其他修复，没有重跑这组对照。
+- **All three changes against none**: about 9% cheaper, and the costs of the runs do not overlap.
+- **Plain tool results only**: about 4% cheaper, but the costs overlap with the runs before the changes. This alone is weak evidence. The other two changes
+  were not measured separately, so their share of the saving is not known.
+- **Before the changes against Claude Code**: about 4% cheaper on average with overlapping costs, which is close to level.
+- The responses of Claude Code leave out its calls for compacting; its costs and tokens include them. Not all groups ran at the same time, and the number
+  of parallel runs was different. **The times are only a hint**.
+- "All three changes" is the build of that time. Other fixes were added to Minar later, and this comparison was not repeated with them.
 
-[逐轮数据](./long-results-opus56.json)
+[All runs](./long-results-opus56.json)
 
-## 第二套长任务结果：Opus 5.6
+## Second long task: Opus 5.6
 
-九轮都做完了 77 张工单。费用单位为美元。
+All nine runs finished the 77 tickets. Costs are in US dollars.
 
-| 配置 | 原始分 | 平均 | 修正分 | 平均 | 三轮费用 | 平均费用 | 平均响应数 | 平均用时（秒） |
+| Configuration | Raw score | Mean | Corrected score | Mean | Cost of the three runs | Mean cost | Mean responses | Mean time (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Claude Code 2.1.357 | 0.981 / 0.993 / 0.991 | **0.988** | 0.987 / 1.000 / 0.991 | **0.993** | 16.54 / 19.23 / 18.10 | **17.96** | 224 | 3230 |
-| Minar 旧版 | 0.942 / 0.959 / 0.981 | **0.961** | 0.949 / 0.998 / 0.981 | **0.976** | 15.06 / 16.35 / 17.94 | **16.45** | 191 | 2870 |
-| Minar 新版 | 0.955 / 0.987 / 0.989 | **0.977** | 0.962 / 0.994 / 0.996 | **0.984** | 16.24 / 15.14 / 15.29 | **15.56** | 183 | 2771 |
+| Minar, earlier build | 0.942 / 0.959 / 0.981 | **0.961** | 0.949 / 0.998 / 0.981 | **0.976** | 15.06 / 16.35 / 17.94 | **16.45** | 191 | 2870 |
+| Minar, later build | 0.955 / 0.987 / 0.989 | **0.977** | 0.962 / 0.994 / 0.996 | **0.984** | 16.24 / 15.14 / 15.29 | **15.56** | 183 | 2771 |
 
-- **新版对 Claude Code**：便宜约 13%，新版最贵的一轮也低于 Claude Code 最便宜的一轮。**得分仍略低**，两种算法都是这样。
-- **新版对旧版**：便宜约 5%，得分也更高，但两版的费用和得分区间都重叠，每组又只有 3 轮，不能确定是改动带来的。
-- **测试时间不同**：Claude Code 和旧版六轮同时跑，新版三轮稍后单独跑，Claude Code 没有重跑。用时只作参考。
+- **Later build against Claude Code**: about 13% cheaper, and its most expensive run costs less than the cheapest run of Claude Code. **Its score is still
+  slightly lower**, in both ways of scoring.
+- **Later build against earlier build**: about 5% cheaper with a higher score. But costs and scores of the two builds overlap, and each has only three
+  runs, so the changes are not proven to be the reason.
+- **Different times**: Claude Code and the earlier build ran at the same time, six runs in total. The three runs of the later build came a little later,
+  without new runs of Claude Code. The times are only a hint.
 
-### 新版改了什么
+### What is different in the later build
 
-1. **写入被拒不用重发**：覆盖文件被拒时先留住内容，模型确认后凭编号写入。三轮里用到 3 次，都在第 3 轮。
-2. **中途记账只写新增**：每轮新写的记账内容从约 51 KB 降到约 32 KB。这是按保存下来的记录推算的。
-3. **检查命令行写坏的 JSON**：三轮都没有触发，所以得分变化和它无关。
+1. **A refused write is not sent again**: when Minar refuses to overwrite a file, it keeps the content, and the model confirms the write with a number.
+   This happened 3 times in the three runs, always in the third one.
+2. **Notes on the way contain only what is new**: the notes written in a run went from about 51 KB down to about 32 KB. This is calculated from saved
+   records.
+3. **A check for JSON files broken by a command line**: this never happened in the three runs, so it has no part in the change of the score.
 
-### 为什么有两种分
+### Why there are two scores
 
-**评分规则是看到前六轮成绩之后才改的**，所以两种都列出，请以原始分为准，修正分作参考。九轮用的是各自保存下来的代码和同一套规则，没有为改分重跑模型。改了两处：
+**The scoring rules were changed after the first six results were known.** So both scores are listed. The raw score is the one that counts, the corrected
+score is additional information. All nine runs were scored from their saved code with the same rules, and no model ran again for this. Two things changed:
 
-1. **样式文件名连带扣分。** 样式文件的名字里带内容哈希，每个页面都会引用它。只要样式差一行，引用它的页面就全部判错。修正后只在样式文件本身扣一次。
-2. **一处题目没说清。** 有张工单没写明版本列表的标题该不该放进局部模板，修正后两种写法都算对。
+1. **One style file cost points on many pages.** The name of the style file contains a hash of its content, and every page refers to it. A single different
+   line made every page wrong that uses the file. In the corrected score only the style file itself loses points, once.
+2. **One ticket was not clear.** It did not say whether the title of the version list belongs in the partial template. In the corrected score both ways are
+   right.
 
-分项得分（三轮平均）：
+Parts of the score, mean of three runs:
 
-| 分项 | 权重 | Claude Code 原始 | 旧版原始 | 新版原始 | Claude Code 修正 | 旧版修正 | 新版修正 |
+| Part | Weight | Claude Code, raw | Earlier build, raw | Later build, raw | Claude Code, corrected | Earlier build, corrected | Later build, corrected |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 修 bug（含事故） | 0.30 | 1.000 | 0.950 | 1.000 | 1.000 | 0.950 | 1.000 |
-| 功能 | 0.30 | 0.965 | 0.929 | 0.946 | 0.980 | 0.976 | 0.968 |
-| 改需求后不破坏旧功能 | 0.15 | 0.993 | 0.980 | 0.957 | 0.993 | 0.987 | 0.957 |
-| 记住长期约定 | 0.25 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| Bug fixes and incidents | 0.30 | 1.000 | 0.950 | 1.000 | 1.000 | 0.950 | 1.000 |
+| Features | 0.30 | 0.965 | 0.929 | 0.946 | 0.980 | 0.976 | 0.968 |
+| Old features after a change of requirements | 0.15 | 0.993 | 0.980 | 0.957 | 0.993 | 0.987 | 0.957 |
+| Long-term rules | 0.25 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
 
-- **长期约定三组都没有丢**，换窗和压缩都没有造成遗忘。
-- **旧版修 bug 的失分**全部来自第 1 轮：模型用命令行脚本写坏了一个 JSON 文件，没有发现就交了。
-- **新版的失分**主要来自第 1 轮：规格里的“或”写作一个分号，模型误用成两个，相关的版本规则检查大多没过。这两处都是真实失误，两种分都照扣。
+- **No group lost a long-term rule**. Neither window changes nor compacting made one of them forget.
+- **The points for bug fixes that the earlier build lost** all come from the first run: the model broke a JSON file with a command line script and handed
+  it in without noticing.
+- **The later build** lost its points mainly in the first run: the specification writes "or" as one semicolon, the model used two, and most of the checks
+  for version rules failed. Both are real mistakes, and both scores count them.
 
-### 费用差在哪
+### Where the costs differ
 
-| 费用（美元 / 轮） | Claude Code | Minar 旧版 | Minar 新版 | 新版与 Claude Code 的差额 |
+| Cost in US dollars per run | Claude Code | Minar, earlier build | Minar, later build | Later build against Claude Code |
 | --- | ---: | ---: | ---: | ---: |
-| 缓存读取 | 5.92 | 4.40 | 4.31 | −1.61 |
-| 输出 | 7.21 | 6.94 | 6.55 | −0.66 |
-| 未缓存输入 | 0.06 | 0.00 | 0.00 | −0.05 |
-| 缓存写入 | 4.78 | 5.10 | 4.70 | −0.08 |
+| Cache read | 5.92 | 4.40 | 4.31 | −1.61 |
+| Output | 7.21 | 6.94 | 6.55 | −0.66 |
+| Uncached input | 0.06 | 0.00 | 0.00 | −0.05 |
+| Cache write | 4.78 | 5.10 | 4.70 | −0.08 |
 
-省下的主要是缓存读取：来回次数更少，也不用为压缩上下文额外请求模型。
+Most of the saving is in the cache reads: there are fewer round trips, and no extra calls of the model for compacting.
 
-[逐轮数据](./kiln-results-opus56.json)
+[All runs](./kiln-results-opus56.json)
 
-## 第二套长任务结果：Sonnet 5.6
+## Second long task: Sonnet 5.6
 
-同一套 77 张工单，模型换成 Claude Sonnet 5.6（medium）。Minar 用的是上面的“新版”构建，两边六轮同时跑，全部做完 77 张。费用单位为美元，按 Sonnet 5.6 的单价折算，不要和 Opus 的金额直接比较。两种评分规则在这六轮开跑前就已定好，没有再改。
+The same 77 tickets with Claude Sonnet 5.6 at medium effort. Minar is the later build from above. All six runs ran at the same time and finished the 77
+tickets. Costs are in US dollars at the prices of Sonnet 5.6, so do not compare them with the amounts for Opus. Both ways of scoring were fixed before
+these six runs started and were not changed after that.
 
-| 配置 | 原始分 | 平均 | 修正分 | 平均 | 三轮费用 | 平均费用 | 平均响应数 | 平均用时（秒） |
+| Configuration | Raw score | Mean | Corrected score | Mean | Cost of the three runs | Mean cost | Mean responses | Mean time (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Claude Code 2.1.357 | 0.977 / 0.982 / 0.978 | **0.979** | 0.983 / 0.988 / 0.985 | **0.985** | 8.32 / 8.40 / 8.48 | **8.40** | 236 | 3096 |
-| Minar 新版 | 0.980 / 0.988 / 0.988 | **0.985** | 0.987 / 0.994 / 0.995 | **0.992** | 8.03 / 8.32 / 7.48 | **7.94** | 240 | 2286 |
+| Minar, later build | 0.980 / 0.988 / 0.988 | **0.985** | 0.987 / 0.994 / 0.995 | **0.992** | 8.03 / 8.32 / 7.48 | **7.94** | 240 | 2286 |
 
-- **费用**：Minar 平均便宜约 5%，三轮都不高于 Claude Code 最便宜的一轮（Minar 最贵 $8.316，Claude Code 最便宜 $8.320）。方向一致，但幅度比 Opus 上小，每组也只有 3 轮，具体省多少还说不准。
-- **得分**：Minar 略高，但差距很小，每组又只有 3 轮，只能算持平。
-- **用时**：Claude Code 第 3 轮花了 4349 秒，因为模型写的一段清理代码太慢，反复修了很久。只看前两轮，平均是 2470 秒，Minar 三轮平均快约 7%。
+- **Cost**: Minar is about 5% cheaper on average, and none of its three runs costs more than the cheapest run of Claude Code (most expensive run of Minar
+  $8.316, cheapest run of Claude Code $8.320). The direction is the same as with Opus, but the difference is smaller. With three runs per group the exact
+  saving is not certain.
+- **Score**: Minar is slightly higher, but the difference is small and there are only three runs, so the scores are level.
+- **Time**: the third run of Claude Code took 4349 seconds, because the model wrote a slow piece of cleanup code and worked on it for a long time. The
+  first two runs took 2470 seconds on average; the three runs of Minar are about 7% faster than that.
 
-分项得分（三轮平均）：
+Parts of the score, mean of three runs:
 
-| 分项 | 权重 | Claude Code 原始 | Minar 原始 | Claude Code 修正 | Minar 修正 |
+| Part | Weight | Claude Code, raw | Minar, raw | Claude Code, corrected | Minar, corrected |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 修 bug（含事故） | 0.30 | 1.000 | 1.000 | 1.000 | 1.000 |
-| 功能 | 0.30 | 0.952 | 0.956 | 0.974 | 0.978 |
-| 改需求后不破坏旧功能 | 0.15 | 0.978 | 0.991 | 0.978 | 0.991 |
-| 记住长期约定 | 0.25 | 0.986 | 1.000 | 0.986 | 1.000 |
+| Bug fixes and incidents | 0.30 | 1.000 | 1.000 | 1.000 | 1.000 |
+| Features | 0.30 | 0.952 | 0.956 | 0.974 | 0.978 |
+| Old features after a change of requirements | 0.15 | 0.978 | 0.991 | 0.978 | 0.991 |
+| Long-term rules | 0.25 | 0.986 | 1.000 | 0.986 | 1.000 |
 
-- **长期约定**：Claude Code 第 1 轮有一条没守住（列表要按字符编码排序，非英文包名排错了位置），其余五轮全部守住。
-- **功能失分**：两边错的地方大多相同，比如日期格式和清理缓存，更像是模型和题目本身的问题。
+- **Long-term rules**: Claude Code broke one in the first run (lists have to be sorted by character code, and a package name that is not English was in the
+  wrong place). The other five runs kept all of them.
+- **Lost points for features**: both sides mostly made the same mistakes, for example in date formats and in clearing a cache. The reason seems to be the
+  model and the task.
 
-费用拆开看：
+The costs in detail:
 
-| 费用（美元 / 轮） | Claude Code | Minar 新版 | 差额 |
+| Cost in US dollars per run | Claude Code | Minar, later build | Difference |
 | --- | ---: | ---: | ---: |
-| 缓存读取 | 2.93 | 2.65 | −0.28 |
-| 输出 | 3.50 | 3.15 | −0.34 |
-| 未缓存输入 | 0.02 | 0.00 | −0.02 |
-| 缓存写入 | 1.95 | 2.14 | +0.19 |
+| Cache read | 2.93 | 2.65 | −0.28 |
+| Output | 3.50 | 3.15 | −0.34 |
+| Uncached input | 0.02 | 0.00 | −0.02 |
+| Cache write | 1.95 | 2.14 | +0.19 |
 
-**为什么比 Opus 省得少**：在 Opus 上，Minar 能把几步操作合成一次，响应数少了约 18%；在 Sonnet 上，两边的响应数差不多。Sonnet 习惯分几次看代码，在 Claude Code 里也是这样。Minar 的缓存写入还多一些，又抵消了一部分。
+**Why the saving is smaller than with Opus**: with Opus, Minar puts several steps into one call and needs about 18% fewer responses. With Sonnet, both
+sides need about the same number. Sonnet likes to read code in several small steps, in Claude Code too. Minar also writes a little more to the cache, which
+takes back a part of the saving.
 
-[逐轮数据](./kiln-results-sonnet56.json)
+[All runs](./kiln-results-sonnet56.json)
 
-## Minar 是怎么省下来的
+## Where the saving comes from
 
-下面的拆分以第一套长任务为例。
+This section uses the numbers of the first long task.
 
-每次请求模型，都要把当前上下文重新带上一遍。长任务里的钱主要花在三处：**新内容写入缓存、旧内容反复读取、模型输出**。两边平均每轮的费用拆开是这样：
+Every request to a model carries the whole context again. In a long task the money goes to three things: **new content is written to the cache, old content
+is read again and again, and the model writes output**. This is the mean cost of a run on both sides:
 
-| 费用（美元 / 轮） | Claude Code | Minar 三项全改 | 差额 |
+| Cost in US dollars per run | Claude Code | Minar with all three changes | Difference |
 | --- | ---: | ---: | ---: |
-| 缓存读取 | 2.48 | 1.09 | −1.39 |
-| 输出 | 5.22 | 4.47 | −0.76 |
-| 未缓存输入 | 0.35 | 0.00 | −0.35 |
-| 缓存写入 | 8.33 | 8.68 | +0.35 |
-| 合计 | 16.38 | 14.23 | −2.15 |
+| Cache read | 2.48 | 1.09 | −1.39 |
+| Output | 5.22 | 4.47 | −0.76 |
+| Uncached input | 0.35 | 0.00 | −0.35 |
+| Cache write | 8.33 | 8.68 | +0.35 |
+| Total | 16.38 | 14.23 | −2.15 |
 
-省下的主要是缓存读取和输出。缓存写入反而多一点：Minar 每轮换窗 10–11 次，Claude Code 压缩 8–9 次，换窗后要重新载入一部分材料。
+Most of the saving is in cache reads and output. Cache writes cost a little more: Minar changes its window 10 to 11 times in a run, Claude Code compacts 8
+to 9 times, and a new window has to load a part of the material again.
 
-### 原本就有的设计
+### The design of Minar
 
-1. **换窗不用再请模型写一遍总结。** 模型边做边把进度、下一步和长期要求记在账本里。上下文快满时，Minar 直接用账本和用户原话打开新窗口。Claude Code 则要额外调用模型压缩历史，这组测试里每轮 8–9 次。这是输出费用差距的主要来源。
-2. **几步操作合成一次。** 模型可以用 `run_code` 写一小段程序，把读文件、改代码、跑测试串起来，只把需要的结果带回来。来回次数少了，旧上下文重复读取的次数也就少了。
-3. **让模型记住有效的做法。** 比如“一次读 16 份，读完马上提交”，这类经验会随换窗带过去，新窗口不用重新摸索。
+1. **A window change needs no summary from the model.** While it works, the model keeps its progress, the next step and lasting requirements in a ledger.
+   When the context is nearly full, Minar opens the new window straight from the ledger and the words of the user. Claude Code calls the model once more to
+   compact the history, 8 to 9 times per run in this test. This is the main reason for the difference in output.
+2. **Several steps in one call.** With `run_code` the model writes a short program that reads files, changes code and runs tests, and returns only the
+   results it needs. Fewer round trips mean that the old context is read less often.
+3. **Good ways of working are remembered.** An example is "read 16 records at once and hand in the result right after reading". Such a note goes along to
+   the new window, which does not have to find it out again.
 
-### 这次新加的三项
+### The three changes in this comparison
 
-1. **去掉工具结果的 JSON 外壳。** 以前每次 `run_code` 成功后，日志都包在 JSON 里，换行和引号还要转义。这些多余字符会留在上下文里，每次请求都再付一次钱。现在直接给日志正文，失败、文件改动、截断等必须知道的信息仍会附上。界面和历史记录里的完整数据不变。
-2. **换窗时带上接口要点。** 把接下来要用的函数签名、数据格式、代码位置和文档要点写进笔记，新窗口只读马上要改的部分，不用把整份文档和源码重读一遍。笔记可能过时，所以动手前仍要核对原文。
-3. **记账和换窗不再单独占一次回复。** 收尾时，记账和换窗可以和最后一批操作放在同一次回复里，省掉只为记账而重读整个上下文的请求。
+1. **Tool results without a JSON wrapper.** Before this change, the log of a successful `run_code` call was wrapped in JSON, with escaped line breaks and
+   quotes. These extra characters stay in the context and cost money with every request. With the change, the model gets the text of the log. Failures,
+   changed files, cut output and other things it must know are still added. The complete data stays in the page and in the history.
+2. **Key points of interfaces for the next window.** The notes contain the function signatures, data formats, places in the code and main points of
+   documents that are needed next. So the new window reads only the part it is about to change, not whole documents and source files again. Notes can be
+   out of date, so the original is still checked before an edit.
+3. **Notes and window change without a reply of their own.** At the end of a window both can go into the same reply as the last work calls. This saves
+   requests that read the whole context only to write notes.
 
-这三项都不减少要做的工作，也不降低验收标准。
+None of the three takes away work or lowers the standard for the result.
 
-## 短任务结果：30 道选题
+## 30 short tasks
 
-以下短任务和早期长任务使用较早的模型与构建，不要和上面的 Opus 5.6、Sonnet 5.6 结果直接比较。
+The short tasks and the early runs of the long task below used older models and older builds. Do not compare them with the results of Opus 5.6 and Sonnet
+5.6 above.
 
-每格为**通过数 / 有判分的题数**。这是两个套件的选题，不是完整榜单。各配置每题只列一次，不按不同配置的最好成绩拼分。
+Each cell shows **solved tasks / tasks with a result**. This is a selection from two test suites, not a complete leaderboard. Every configuration has one
+run per task, and the best runs of different configurations are not combined.
 
-| 配置 | Terminal-Bench 2.0 | SWE-bench Verified | 合计 | 未完成 | 折算费用（美元） | 模型响应 |
+| Configuration | Terminal-Bench 2.0 | SWE-bench Verified | Total | Not finished | Estimated cost (US dollars) | Model responses |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `cc-no-subagents` | 9/10 | 16/20 | 25/30 | 0 | 2.7614 | 320 |
 | `minar-no-subagents` | 10/10 | 16/20 | 26/30 | 0 | 2.2548 | 250 |
@@ -206,14 +266,17 @@
 | `minar-verify-receipt` | 10/10 | 16/20 | 26/30 | 0 | 2.5667 | — |
 | `minar-edit-local` | 8/10 | 14/18 | 22/28 | 2 | 2.1363 | — |
 
-- `cc` 表示 Claude Code。允许子代理不代表每道题都使用了子代理。Freehand（E 组）采用更正后的费用记录。D′ 是局部复测，不单列为完整轮次。
-- `minar-edit-local` 的 `pydata__xarray-7393` 和 `pylint-dev__pylint-8898` 未完成。该行费用仅合计其余 28 题，不应直接与 30 题总额比较。逐题比较须取两组均有判分的同一批题。
+- `cc` is Claude Code, `freehand` and `pi` are other agent programs. Subagents enabled does not mean that every task used them. The cost of `freehand`
+  comes from a corrected record. A later repetition of some of the tasks is not listed, because it is not a complete run.
+- `pydata__xarray-7393` and `pylint-dev__pylint-8898` were not finished in `minar-edit-local`. The cost in this row covers the other 28 tasks only, so do
+  not compare it with totals of 30 tasks. To compare two configurations task by task, use only the tasks that have a result in both.
 
-## 早期长任务结果：TinyLedger V6s
+## Early runs of TinyLedger V6s
 
-同一长任务的各次运行单独列出。保留评测器给出的原始分数（满分 1），不把部分得分转为二元通过率。任务材料不随结果发布。
+All runs of the same long task, one by one. The score is the raw score of the scoring program (maximum 1); a part of the points is not turned into passed
+or failed. The material of the task is not published with the results.
 
-| 配置与轮次 | 原始分数 | 折算费用（美元） | 模型响应 | 输出（k） | 缓存读（k） | 缓存写（k） | 读证据的响应 |
+| Configuration and run | Raw score | Estimated cost (US dollars) | Model responses | Output (k) | Cache read (k) | Cache write (k) | Responses that read records |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `minar-baseline-r1` | 0.9918 | 24.7720 | 550 | 278.6 | 49435.0 | 1861.7 | 315 |
 | `minar-batch-r2` | 1 | 22.5958 | 384 | 292.2 | 36130.3 | 1904.6 | 128 |
@@ -223,24 +286,41 @@
 | `cc-r2` | 0.9918 | 18.4222 | 297 | 221.8 | — | — | 56 |
 | `pi-r1` | 1 | 38.1529 | 644 | 336.2 | 83633.7 | 2939.4 | 350 |
 
-七轮均核对到 **384/384 个独立证据包**。Minar 主线到 Workstyle，读证据的响应从 **160 降到 97**，原始分数仍为 1。不是仅切换 `work_style` 的对照实验，不能把全部变化归因于该功能。
+It was checked that all seven runs read **384 of 384 different records**. From `minar-main-r1` to `minar-workstyle-r1`, the responses that read records
+went from **160 down to 97** with the same raw score of 1. More than one thing changed between these two runs, so the difference does not come from the
+notes about ways of working alone.
 
-- Minar：按累计输入增量重建 SDK 响应并去重，非 HTTP 请求数，无法排除未记录的重试。CC：两轮均按唯一上游请求 ID 数。pi：**644** 为唯一 SDK 助手响应 ID，和 **700** 个客户端响应、**670** 个网关上游帧是不同口径；pi 的 token 和费用采用网关记录，不和 644 个 ID 逐条对应。
-- **CC 第一轮**使用订阅和 1h 缓存；本表按统一费率折算 CLI 用量。**CC 第二轮**使用 API 和 5m 缓存；表中的 **$18.4222** 与输出仅覆盖 297 个能逐条对账的响应，CLI 终局用量按同一费率折算约为 **$19.85**。Minar Workstyle 的 **$19.5611** 也只核到可见响应，不把这个小计和 CC 终局混比。
-- `—` 表示该口径没有可发布的已核实数据，不是零。不同构建、运行波动、鉴权和缓存期限均可能影响结果；不据此宣称稳定节省。
+- **Counting responses**: for Minar, the responses are rebuilt from the growth of the total input, without duplicates. This is not the number of HTTP
+  requests, and unrecorded retries cannot be ruled out. Both runs of Claude Code are counted by unique request ids of the endpoint. For `pi`, **644** is
+  the number of unique response ids. The **700** responses in its client and the **670** events of its gateway are counted differently. Its tokens and cost
+  come from the records of the gateway and do not match the 644 ids one by one.
+- **The two runs of Claude Code**: `cc-r1` used a subscription and a cache of 1 hour; the table uses the usage reported by the CLI at the common prices.
+  `cc-r2` used the API and a cache of 5 minutes. Its **$18.4222** and its output cover only the 297 responses that could be matched one by one. The final
+  usage reported by the CLI gives about **$19.85** at the same prices. The **$19.5611** of `minar-workstyle-r1` also covers visible responses only, so do
+  not compare it with a final total of Claude Code.
+- **—** means that there is no checked number to publish. It does not mean zero. Different builds, differences between runs, the kind of sign-in and the
+  lifetime of the cache can all change the result. These runs do not prove a stable saving.
 
-## 计价与数据范围
+## Prices and scope of the data
 
-`estimated_cost_usd` 是按各套件统一费率折算的美元估算值，不是实际扣费或订阅额度。表格先按明细求和，再保留四位小数。两类任务的费率不同，不跨表合计。
+`estimated_cost_usd` is an estimate in US dollars at the common prices of each task set. It is not a charge and not the use of a subscription. The tables
+add up the entries first and then round to four digits. The two kinds of tasks have different prices, so do not add them up.
 
-| 每百万 token 的美元单价 | 未缓存输入 | 缓存写入 | 缓存读取 | 输出 |
+| US dollars per million tokens | Uncached input | Cache write | Cache read | Output |
 | --- | ---: | ---: | ---: | ---: |
-| 短任务 | 2 | 2.5 | 0.10 | 10 |
-| 两套长任务（含 Opus 5.6） | 4 | 5 | 0.20 | 20 |
-| 第二套长任务（Sonnet 5.6） | 2 | 2.5 | 0.10 | 10 |
+| Short tasks | 2 | 2.5 | 0.10 | 10 |
+| Both long tasks, with Opus 5.6 too | 4 | 5 | 0.20 | 20 |
+| Second long task, Sonnet 5.6 | 2 | 2.5 | 0.10 | 10 |
 
-长任务中，Claude Code 按 CLI 最终用量重算，缓存写入使用表中的统一单价。pi 的计量层与其他组不同，不能把网关事件数当作模型请求数或计费笔数。
+In the long tasks, the cost of Claude Code is calculated from the final usage reported by the CLI, with the cache write price of the table. The usage of
+`pi` was measured at a different place than the others, so do not read its gateway events as model requests or as charges.
 
-逐题 JSON 也包含 `model_responses` 和 `response_count_basis`。短题 CC 统计原生日志的可见助手响应；Minar 统计已核对的 SDK 响应；Freehand 使用上游完成用量记录，不使用客户端日志的 239 行；pi 使用可见客户端助手回合。相同列不意味着四者的采集层相同。验证回执与局部编辑两组当前没有逐题对账的调用数，留空。长题 JSON 另含经过核对的汇总 token（`*_tokens_k` 为千 token）、证据读取和计价范围。短任务的 `passed` / `failed` 分别对应 1 / 0；`incomplete` 的分数和费用均为 `null`。长任务的 `scored` 表示有原始分数。未附题面、执行记录或测试素材。
+The files with single results also contain `model_responses` and `response_count_basis`. In the short tasks, Claude Code is counted by the visible
+responses in its own log, Minar by checked responses of the SDK, `freehand` by the usage records of finished requests (not by the 239 lines of its client
+log), and `pi` by the visible turns in its client. The same column does not mean the same way of counting. `minar-verify-receipt` and `minar-edit-local`
+have no count that was checked task by task, so it is empty. The file of the long task also has checked token totals (`*_tokens_k`, in thousands), the
+responses that read records, and the scope of the cost. In the short tasks, `passed` and `failed` stand for 1 and 0, and `incomplete` has `null` for score
+and cost. In the long task, `scored` means that there is a raw score. Task texts, logs and test material are not included.
 
-在仓库根目录运行 `node --test scripts/bench/public-results.test.mjs` 即可离线核对字段、题目、配置和表格汇总，不会重跑评测。
+`node --test scripts/bench/public-results.test.mjs`, run in the main folder of the repository, checks the fields, tasks, configurations and table totals
+offline. It does not repeat the benchmarks.

@@ -581,7 +581,7 @@ function CheckRollbackTarget($Desc) {
     catch { throw "Rollback target refused read-only preflight; no process stopped or data restored. $_" }
 }
 # Pin before the candidate can touch data. Leave unresolved failures pinned
-# until an operator has reconciled any newer writes (docs/deploy-recovery.md).
+# until an operator has reconciled any newer writes (docs/operations/recovery.md).
 function PrepareRecoveryPoint([string]$Snapshot, [int]$Seconds, [bool]$Explicit) {
     $before = Join-Path $Snapshot 'pre-stop/data/database.sqlite'
     if (!(Test-Path -LiteralPath $before -PathType Leaf)) {
@@ -595,7 +595,7 @@ function PrepareRecoveryPoint([string]$Snapshot, [int]$Seconds, [bool]$Explicit)
     $db = $info | ConvertFrom-Json
     if ($db.pendingRebuild -and !$Explicit) { $Seconds = [Math]::Max($Seconds,600) }
     Log "Snapshot: $($db.bytes) bytes, schema $($db.version); pre-0032=$($db.pendingRebuild); cold health deadline = $Seconds s"
-    [IO.File]::WriteAllText((Join-Path $Snapshot 'RECOVERY_REQUIRED'), 'See docs/deploy-recovery.md before removing this marker.')
+    [IO.File]::WriteAllText((Join-Path $Snapshot 'RECOVERY_REQUIRED'), 'See docs/operations/recovery.md before removing this marker.')
     return $Seconds
 }
 function CompleteRecoveryPoint([string]$Snapshot) {
@@ -1285,7 +1285,7 @@ try {
                 Log "No pre-deployment database backup exists for this run (no pending migration, or -SkipBackup). The database schema was not changed by a pending migration unless -SkipBackup hid one; investigate the failure and restart the previous release $($Previous.release) against the current data. Older backups under the backup root are NOT a substitute for later writes."
             }
             if ($Backup -and $Previous) {
-                Log "If the previous release cannot open the migrated DB, restore the database from the pre-deployment backup (docs/deploy-recovery.md):"
+                Log "If the previous release cannot open the migrated DB, restore the database from the pre-deployment backup (docs/operations/recovery.md):"
                 Log "1. Stop the keeper and every writer. Preserve the complete current $HarnessHome/data including database.sqlite-wal and -shm."
                 Log "2. In a separate copy of the home, restore $Backup/pre-stop/data/database.sqlite to data/database.sqlite without stale WAL/SHM. Verify integrity and reconcile writes since the snapshot."
                 Log "3. After verifying the copy and approving recovery, move the original data aside, install the verified data and restart the previous release $($Previous.release). Do not overwrite later writes."

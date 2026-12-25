@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use harness_types::message::{Block, NoteTag, Role};
+use harness_types::text::clip_chars;
 
 use super::gate::PreflightGateStatus;
 use super::{RewindSquashInput, SquashedFileDiff};
@@ -28,7 +29,7 @@ pub(super) fn format_system_squash_summary(
     let rationale = if rationales.is_empty() {
         "无额外操作说明".to_string()
     } else {
-        clip_chars(&rationales.join("；"), SQUASH_RATIONALE_MAX_CHARS)
+        clip_chars(&rationales.join("；"), SQUASH_RATIONALE_MAX_CHARS, "…")
     };
     let mut lines = vec![
         format!("已完成微事务 [#{}~#{}]:", input.from_seq, through_seq),
@@ -95,14 +96,6 @@ fn collect_squash_rationales(input: &RewindSquashInput) -> Vec<String> {
         }));
     }
     rationales
-}
-
-pub(super) fn clip_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        format!("{}…", s.chars().take(max).collect::<String>())
-    }
 }
 
 const EXCERPT_AFTER_MARK: &str = "\n+++ snapshot after\n";
@@ -196,12 +189,12 @@ fn merge_path_changes(group: Vec<SquashedFileDiff>) -> (SquashedFileDiff, usize)
             } else {
                 format!(
                     "before: {} | after: {}",
-                    clip_chars(&before, SQUASH_EXCERPT_SIDE_CHARS),
-                    clip_chars(&after, SQUASH_EXCERPT_SIDE_CHARS)
+                    clip_chars(&before, SQUASH_EXCERPT_SIDE_CHARS, "…"),
+                    clip_chars(&after, SQUASH_EXCERPT_SIDE_CHARS, "…")
                 )
             }
         }
-        _ => clip_chars(&one_line(&last.unified_diff_excerpt), SQUASH_EXCERPT_SIDE_CHARS * 2),
+        _ => clip_chars(&one_line(&last.unified_diff_excerpt), SQUASH_EXCERPT_SIDE_CHARS * 2, "…"),
     };
     let merged = SquashedFileDiff {
         path: first.path.clone(),
@@ -246,7 +239,7 @@ fn format_file_diff_lines(file_diffs: &[SquashedFileDiff], preflight_tag: &str) 
         let head = format!(
             "- 快照变更摘要 (Snapshot Diff): {} {} (+{}/-{}, pre_rev: {} -> post_rev: {}{}, {})",
             d.operation,
-            clip_chars(&d.path, 300),
+            clip_chars(&d.path, 300, "…"),
             d.lines_added,
             d.lines_removed,
             d.pre_rev_short,

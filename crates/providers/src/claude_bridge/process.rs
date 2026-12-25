@@ -1,13 +1,16 @@
+mod credential;
 mod mcp_config;
 mod quota;
 mod rpc;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use harness_types::ProviderError;
+
+use credential::Credential;
 
 pub(crate) use mcp_config::{build_mcp_bundle, McpBundle};
 pub(crate) use quota::{apply_turn_sample, update_quota_cache, QuotaCache};
@@ -60,29 +63,6 @@ pub fn claude_api_key_mode() -> bool {
     std::env::var_os("HARNESS_CLAUDE_API_KEY_FILE").is_some()
 }
 
-pub(super) fn read_claude_api_key(path: &Path) -> Result<String, ProviderError> {
-    let invalid = || ProviderError::Protocol { message: "Claude API key file is unreadable or invalid".into() };
-    let raw = std::fs::read_to_string(path).map_err(|_| invalid())?;
-    parse_claude_api_key(&raw)
-}
-
-pub(super) fn parse_claude_api_key(raw: &str) -> Result<String, ProviderError> {
-    let invalid = || ProviderError::Protocol { message: "Claude API key file is unreadable or invalid".into() };
-    let key = raw.trim_end_matches(['\r', '\n']);
-    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(invalid());
-    }
-    Ok(key.to_owned())
-}
-
-#[test]
-fn claude_api_key_file_fails_closed() {
-    for bad in ["", "  ", "dummy\nsecond"] {
-        assert!(parse_claude_api_key(bad).is_err());
-    }
-    assert_eq!(parse_claude_api_key("offline-example\r\n").unwrap(), "offline-example");
-}
-
 impl ClaudeBridgeRunner for SystemClaudeBridgeRunner {
     fn spawn(
         &self,
@@ -107,168 +87,145 @@ impl SystemClaudeBridgeRunner {
         Self::spawn_system(node_bin, script_path, cwd, env_vars, true)
     }
 
-    pub(super) fn spawn_system(
+    fn spawn_system(
         node_bin: &Path,
         script_path: &Path,
         cwd: &Path,
         env_vars: &[(String, String)],
-        #[cfg_attr(not(windows), allow(unused_variables))] require_job: bool,
+        own_job: bool,
     ) -> Result<SpawnedClaudeBridge, ProviderError> {
         if !script_path.is_file() {
             return Err(ProviderError::Protocol {
                 message: format!("claude-bridge script not found: {}", script_path.display()),
             });
         }
-        let api_file = std::env::var_os("HARNESS_CLAUDE_API_KEY_FILE");
-        let oauth_file = std::env::var_os("HARNESS_CLAUDE_OAUTH_TOKEN_FILE");
-        if api_file.is_some() && oauth_file.is_some() {
-            return Err(ProviderError::Protocol { message: "choose only one mounted Claude credential".into() });
-        }
-        let api_key = api_file.map(|file| read_claude_api_key(Path::new(&file))).transpose()?;
-        let oauth_token = oauth_file
-            .map(|file| {
-                read_claude_api_key(Path::new(&file)).map_err(|_| ProviderError::Protocol {
-                    message: "Claude OAuth token file is unreadable or invalid".into(),
-                })
-            })
-            .transpose()?;
-        let cleaned_script = harness_process::path_for_node(script_path);
-        let node_bin = harness_process::path_for_node(node_bin);
-        // The Node process is in a kill-on-close job object too, together with the claude process it starts.
-        let build_cmd = || {
-            let mut cmd = harness_process::command(node_bin.as_os_str());
-            cmd.arg(cleaned_script.as_os_str());
-            for key in [
-                "ANTHROPIC_AUTH_TOKEN",
-                "ANTHROPIC_API_KEY",
-                "ANTHROPIC_BASE_URL",
-                "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-                "ANTHROPIC_DEFAULT_OPUS_MODEL",
-                "ANTHROPIC_DEFAULT_SONNET_MODEL",
-                "ANTHROPIC_MODEL",
-                "ANTHROPIC_SMALL_FAST_MODEL",
-                "CLAUDE_CODE_SUBAGENT_MODEL",
-            ] {
-                cmd.env_remove(key);
-            }
-            if cwd.is_dir() {
-                cmd.current_dir(harness_process::path_for_node(cwd).as_ref());
-            }
-            for (k, v) in env_vars {
-                if k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR") {
-                    cmd.env(k, harness_process::path_for_node(Path::new(v)).as_os_str());
-                } else {
-                    cmd.env(k, v);
-                }
-            }
-            if let Some(token) = &oauth_token {
-                // Resolve mounted benchmark credentials only at the bridge boundary.
-                // Never put them on a process command line or into provider logs.
-                for name in [
-                    "HARNESS_CLAUDE_OAUTH_TOKEN_FILE",
-                    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
-                    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
-                    "ANTHROPIC_AUTH_TOKEN",
-                    "ANTHROPIC_API_KEY",
-                    "HARNESS_CLAUDE_API_KEY_MODE",
-                    "CLAUDE_CODE_USE_BEDROCK",
-                    "CLAUDE_CODE_USE_VERTEX",
-                    "CLAUDE_CODE_USE_FOUNDRY",
-                ] {
-                    cmd.env_remove(name);
-                }
-                cmd.env("CLAUDE_CODE_OAUTH_TOKEN", token);
-            }
-            if let Some(key) = &api_key {
-                for name in [
-                    "CLAUDE_CODE_OAUTH_TOKEN",
-                    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
-                    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
-                    "ANTHROPIC_AUTH_TOKEN",
-                    "ANTHROPIC_BASE_URL",
-                    "CLAUDE_CODE_USE_BEDROCK",
-                    "CLAUDE_CODE_USE_VERTEX",
-                    "CLAUDE_CODE_USE_FOUNDRY",
-                    "HARNESS_CLAUDE_API_KEY_FILE",
-                ] {
-                    cmd.env_remove(name);
-                }
-                cmd.env("ANTHROPIC_API_KEY", key).env("HARNESS_CLAUDE_API_KEY_MODE", "1");
-            }
-            cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-            cmd
-        };
-
-        #[cfg(windows)]
-        let mut job = None;
-        #[cfg(windows)]
-        let spawn = if require_job {
-            crate::process_job::spawn_child_own_job(build_cmd).map(|(child, own)| {
-                job = Some(own);
-                child
-            })
-        } else {
-            crate::process_job::spawn_child(build_cmd)
-        };
-        #[cfg(not(windows))]
-        let spawn = crate::process_job::spawn_child(build_cmd);
-        let mut child: Child = spawn.map_err(|e| ProviderError::Transport {
-            message: format!("failed to spawn claude-bridge ({} {}): {e}", node_bin.display(), script_path.display()),
-            retryable: false,
+        let credential = Credential::mounted()?;
+        let failed = |message: String| ProviderError::Transport { message, retryable: false };
+        let command = || bridge_command(node_bin, script_path, cwd, env_vars, credential.as_ref());
+        let (mut child, tree) = ProcessTree::spawn(command, own_job).map_err(|e| {
+            let node_bin = harness_process::path_for_node(node_bin);
+            failed(format!("failed to spawn claude-bridge ({} {}): {e}", node_bin.display(), script_path.display()))
         })?;
-
-        let pid = child.id();
-        let stdin = child.stdin.take().ok_or_else(|| ProviderError::Transport {
-            message: "claude-bridge stdin pipe unavailable".to_owned(),
-            retryable: false,
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| ProviderError::Transport {
-            message: "claude-bridge stdout pipe unavailable".to_owned(),
-            retryable: false,
-        })?;
+        let pid = tree.pid;
+        let stdin = child.stdin.take().ok_or_else(|| failed("claude-bridge stdin pipe unavailable".into()))?;
+        let stdout = child.stdout.take().ok_or_else(|| failed("claude-bridge stdout pipe unavailable".into()))?;
         let stderr = child.stderr.take();
 
-        let child_arc = Arc::new(Mutex::new(Some(child)));
-        let child_reap = Arc::clone(&child_arc);
+        let child = Arc::new(Mutex::new(Some(child)));
+        let running = Arc::clone(&child);
         std::thread::spawn(move || {
             if let Some(stderr) = stderr {
-                drain_claude_stderr(BufReader::new(stderr), |line, truncated| {
-                    let suffix = if truncated { " [truncated]" } else { "" };
-                    let safe = redact_claude_stderr_line(line, api_key.as_deref(), oauth_token.as_deref());
-                    eprintln!("[claude-bridge {pid}] {safe}{suffix}");
-                });
+                log_stderr(pid, stderr, credential.as_ref());
             }
-            if let Some(mut c) = child_reap.lock().expect("child").take() {
-                if let Ok(status) = c.wait() {
+            if let Some(mut child) = running.lock().expect("child").take() {
+                if let Ok(status) = child.wait() {
                     eprintln!("[claude-bridge {pid}] exited: {status}");
                 }
             }
         });
-
-        let child_kill = Arc::clone(&child_arc);
-        let kill_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let kill = move || {
             // Tell a requested kill apart from a crash.
             eprintln!("[claude-bridge {pid}] kill requested");
-            #[cfg(windows)]
-            if let Some(job) = &job {
-                // The reaper thread usually owns `Child`; confirm exit through the job.
-                let _ = job.terminate(1);
-                if !job.wait_until_empty(std::time::Duration::from_secs(2)) {
-                    eprintln!("[claude-bridge {pid}] job still has processes after terminate");
-                }
-            } else {
-                harness_process::kill_process_tree(pid);
+            tree.kill();
+            if let Some(mut child) = child.lock().expect("child").take() {
+                let _ = child.kill();
+                let _ = child.wait();
             }
-            #[cfg(not(windows))]
-            harness_process::kill_process_tree(pid);
-            if let Some(mut c) = child_kill.lock().expect("child").take() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-        });
-
-        Ok(SpawnedClaudeBridge { stdin: Box::new(stdin), stdout: Box::new(stdout), kill: kill_fn })
+        };
+        Ok(SpawnedClaudeBridge { stdin: Box::new(stdin), stdout: Box::new(stdout), kill: Arc::new(kill) })
     }
+}
+
+/// `node main.mjs` with the environment of the caller, and with nothing of the user's own Claude settings that would
+/// change the account, the address or the models.
+fn bridge_command(
+    node_bin: &Path,
+    script_path: &Path,
+    cwd: &Path,
+    env_vars: &[(String, String)],
+    credential: Option<&Credential>,
+) -> Command {
+    let mut command = harness_process::command(harness_process::path_for_node(node_bin).as_os_str());
+    command.arg(harness_process::path_for_node(script_path).as_os_str());
+    for key in [
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_SMALL_FAST_MODEL",
+        "CLAUDE_CODE_SUBAGENT_MODEL",
+    ] {
+        command.env_remove(key);
+    }
+    if cwd.is_dir() {
+        command.current_dir(harness_process::path_for_node(cwd).as_ref());
+    }
+    for (name, value) in env_vars {
+        if name.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR") {
+            command.env(name, harness_process::path_for_node(Path::new(value)).as_os_str());
+        } else {
+            command.env(name, value);
+        }
+    }
+    if let Some(credential) = credential {
+        credential.give_to(&mut command);
+    }
+    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+}
+
+/// The bridge with every process it starts, such as the Claude program.
+struct ProcessTree {
+    pid: u32,
+    #[cfg(windows)]
+    job: Option<harness_tools::JobObject>,
+}
+
+impl ProcessTree {
+    /// With `own_job` the tree gets a Windows job object of its own, or the start fails. Other systems have none.
+    fn spawn(
+        command: impl Fn() -> Command,
+        #[cfg_attr(not(windows), allow(unused_variables))] own_job: bool,
+    ) -> std::io::Result<(Child, Self)> {
+        #[cfg(windows)]
+        if own_job {
+            let (child, job) = crate::process_job::spawn_child_own_job(command)?;
+            let tree = Self { pid: child.id(), job: Some(job) };
+            return Ok((child, tree));
+        }
+        let child = crate::process_job::spawn_child(command)?;
+        let tree = Self {
+            pid: child.id(),
+            #[cfg(windows)]
+            job: None,
+        };
+        Ok((child, tree))
+    }
+
+    fn kill(&self) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            // The thread that reads stderr usually owns the `Child`; the job confirms the exit.
+            let _ = job.terminate(1);
+            if !job.wait_until_empty(std::time::Duration::from_secs(2)) {
+                eprintln!("[claude-bridge {}] job still has processes after terminate", self.pid);
+            }
+            return;
+        }
+        harness_process::kill_process_tree(self.pid);
+    }
+}
+
+/// Copies what the bridge complains about to our own log, until it ends.
+fn log_stderr(pid: u32, stderr: ChildStderr, credential: Option<&Credential>) {
+    drain_claude_stderr(BufReader::new(stderr), |line, truncated| {
+        let suffix = if truncated { " [truncated]" } else { "" };
+        let safe = redact_claude_stderr_line(line, credential.map(Credential::secret));
+        eprintln!("[claude-bridge {pid}] {safe}{suffix}");
+    });
 }
 
 /// Preserve local stderr diagnostics, including arbitrary Node loader errors.
@@ -317,11 +274,10 @@ fn claude_stderr_preserves_loader_errors_after_invalid_utf8_and_large_lines() {
 
 pub(super) fn redact_claude_stderr_line<'a>(
     line: &'a str,
-    api_key: Option<&str>,
-    oauth_token: Option<&str>,
+    secrets: impl IntoIterator<Item = &'a str>,
 ) -> std::borrow::Cow<'a, str> {
     let mut out = std::borrow::Cow::Borrowed(line);
-    for secret in [api_key, oauth_token].into_iter().flatten() {
+    for secret in secrets {
         if !secret.is_empty() && out.contains(secret) {
             out = std::borrow::Cow::Owned(out.replace(secret, "[REDACTED]"));
         }

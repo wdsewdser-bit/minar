@@ -3,7 +3,7 @@ use super::*;
 use harness_process::keeper::KeeperProcesses;
 use harness_tools::{
     browser::{BrowserHandoff, BrowserService, BrowserSession},
-    daemon::DaemonHandoff,
+    daemon::{DaemonHandoff, DaemonManager},
     jobs::KeeperBashHandoff,
 };
 use std::time::Duration;
@@ -119,6 +119,9 @@ impl RuntimeService {
                 run_code.push((sid.clone(), saved));
             }
         }
+        for (child, waiting) in self.registry.waiting_daemons() {
+            daemons.push((child, waiting.detach_for_handoff().map_err(|e| e.to_string())?));
+        }
         Ok(Some(KeeperToolHandoff { browser, daemons, bash, run_code, finished_calls: Vec::new() }))
     }
 
@@ -166,9 +169,9 @@ impl RuntimeService {
         }
         let runners: HashMap<_, _> = self.hot_sessions().into_iter().map(|(sid, _, runner)| (sid, runner)).collect();
         for (sid, state) in handoff.daemons {
-            let restored = self.keeper_handoff_runner(&runners, &sid).and_then(|runner| {
-                runner.gateway.lock().expect("gateway").daemons().attach_after_go(state).map_err(|e| e.to_string())
-            });
+            let restored = self
+                .daemons_after_switch(&runners, &sid, &keeper)
+                .and_then(|daemons| daemons.attach_after_go(state).map_err(|e| e.to_string()));
             if let Err(error) = restored {
                 lost.push(format!("daemons of {sid}: {error}"));
             }
@@ -206,6 +209,32 @@ impl RuntimeService {
         } else {
             Err(lost.join("; "))
         }
+    }
+
+    /// The daemons of a running session, or of a child that waits for an answer.
+    fn daemons_after_switch(
+        &self,
+        runners: &HashMap<String, Arc<SessionToolRunner>>,
+        sid: &str,
+        keeper: &KeeperToolServices,
+    ) -> std::result::Result<Arc<DaemonManager>, String> {
+        if !runners.contains_key(sid) {
+            // The switch was given up, and the child still waits here.
+            if let Some(waiting) = self.registry.waiting_daemons().get(sid).cloned() {
+                return Ok(waiting);
+            }
+            let stored = self.stored_session(sid).map_err(|e| e.to_string())?;
+            if stored.child.is_some() {
+                let daemons = Arc::new(DaemonManager::new(stored.workspace_root, Some(self.store.clone())));
+                daemons.set_keeper(keeper.process.clone());
+                daemons.attach_session(WorkspaceId::new(stored.workspace_id), SessionId::new(sid), None);
+                self.registry.add_waiting_daemons(sid, Arc::clone(&daemons));
+                return Ok(daemons);
+            }
+        }
+        let runner = self.keeper_handoff_runner(runners, sid)?;
+        let daemons = runner.gateway.lock().expect("gateway").share_daemons();
+        Ok(daemons)
     }
 
     fn keeper_handoff_runner(

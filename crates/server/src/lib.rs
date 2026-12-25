@@ -327,8 +327,10 @@ impl Server {
             let scheduler = runtime.clone();
             let scheduler_stop = stop_rx.clone();
             tasks.push(tokio::spawn(async move {
-                supervise::supervised("the automation scheduler", scheduler_stop, |stop| scheduler.run_makefun(stop))
-                    .await;
+                supervise::supervised("the automation scheduler", scheduler_stop, |stop| {
+                    scheduler.run_automations(stop)
+                })
+                .await;
                 Ok(())
             }));
             let quota_stop = stop_rx.clone();

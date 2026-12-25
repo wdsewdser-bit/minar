@@ -82,16 +82,16 @@ const ALLOWED: &[Allowed] = &[
         reason: "only the Claude SDK starts another turn by itself after a turn with a high context",
     },
     Allowed {
-        channels: API,
+        channels: &[AgyCli, AgyGateway, Anthropic, Responses, Chat, ChatGpt],
         when: Case::switches_only_between_turns,
         differences: &["context: /properties/action/enum differs", "context: description differs"],
         reason: "only the Claude SDK has a switch that keeps a turn in its window",
     },
     Allowed {
-        channels: &[ClaudeInteractive, AgyCli],
+        channels: &[ClaudeInteractive],
         when: Case::switches_inside_a_turn,
         differences: &["context: /properties/action/enum differs", "context: description differs"],
-        reason: "a command line cannot change its window inside a turn",
+        reason: "the command line of Claude cannot change its window inside a turn",
     },
     Allowed {
         channels: API,

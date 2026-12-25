@@ -1,0 +1,21 @@
+name: 提出建议
+description: 你希望 Minar 做到的事
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你想做什么？
+      description: 请说明使用场景，不只是解决办法
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: 你希望 Minar 怎么做？
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: 现在你是怎么做的？

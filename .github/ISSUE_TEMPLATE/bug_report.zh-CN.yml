@@ -1,0 +1,60 @@
+name: 报告问题
+description: 某个功能不正常
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请先去掉日志和截图里的密钥、令牌、姓名和本机路径。安全问题不要写在这里，见[安全说明](https://github.com/wdsewdser-bit/minar/blob/main/SECURITY.zh-CN.md)。
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么？
+      description: 你期望的结果是什么，实际又是什么？
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 怎样重现？
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: "`harness --version` 的输出"
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: 系统
+      options:
+        - Windows
+        - Linux
+        - macOS
+    validations:
+      required: true
+  - type: dropdown
+    id: channel
+    attributes:
+      label: 会话用的是哪个通道？
+      options:
+        - Claude
+        - ChatGPT
+        - AGY
+        - API 密钥
+        - 没有用到，或不清楚
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 提示信息和日志
+      description: 服务日志在 `~/.harness` 的 `logs` 文件夹里
+      render: text

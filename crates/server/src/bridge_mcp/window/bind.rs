@@ -33,7 +33,9 @@ impl BridgeMcpServer {
     fn api_window_of(&self, sid: &str, run: &str) -> Option<(SessionMcpRegistration, Arc<WindowTurn>)> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
         let reg = sessions.get(sid)?;
-        let turn = reg.api_window.as_ref().filter(|w| w.api_run(run))?;
+        // A command line client calls its tools over MCP, and that looks for the window in the other place.
+        let of_client = reg.window.as_ref().filter(|w| w.kind() == WindowKind::ApiInTurn);
+        let turn = reg.api_window.as_ref().or(of_client).filter(|w| w.api_run(run))?;
         Some((reg.clone(), Arc::clone(turn)))
     }
 
@@ -45,7 +47,9 @@ impl BridgeMcpServer {
     ) -> BoxFuture<Option<WindowVerdict>> {
         let active = self.api_window_of(sid, run);
         Box::pin(async move {
-            let (reg, turn) = active?;
+            let (mut reg, turn) = active?;
+            // Only a run that goes on asks. The token here may be that of a provider step that has ended.
+            reg.turn_cancel = Default::default();
             Some(turn.boundary(&reg, &boundary).await)
         })
     }
@@ -94,6 +98,18 @@ impl BridgeMcpServer {
         })
     }
 
+    /// Lets the model of a command line client open a new window before its turn is over. Each window of a run is a step
+    /// of its own, but the counters are those of the run.
+    pub(crate) fn window_in_turn(&self, turn: WindowTurn, features: &harness_types::HarnessFeatures) -> WindowTurn {
+        let sessions = self.inner.sessions.lock().expect("mcp_sessions");
+        let Some(reg) = sessions.get(&turn.session) else { return turn };
+        let turn = turn.with_in_turn(Some(features), reg.access.is_subagent);
+        match reg.window.as_ref().filter(|w| w.in_turn && w.api_run(&turn.run)) {
+            Some(previous) => turn.inherit(previous),
+            None => turn,
+        }
+    }
+
     /// Adds the tools of the window to those of a turn whose model calls the tools itself. Returns the new list, and
     /// whether it offers `mistake_note`. The list of a fork has the window of its parent already and keeps its order.
     pub(crate) fn pin_window_tools(
@@ -124,7 +140,11 @@ impl BridgeMcpServer {
         let (window, activity, tools) = {
             let sessions = self.inner.sessions.lock().expect("mcp_sessions");
             let reg = sessions.get(session)?;
-            (reg.window.clone().filter(|w| !w.is_automatic())?, reg.activity.clone(), Arc::clone(&reg.tool_runner))
+            (
+                reg.window.clone().filter(|w| w.kind() == WindowKind::ClaudeSdk)?,
+                reg.activity.clone(),
+                Arc::clone(&reg.tool_runner),
+            )
         };
         (!activity.is_active() && !tools.blocks_window_handoff()).then_some(window)
     }

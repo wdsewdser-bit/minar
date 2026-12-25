@@ -35,7 +35,7 @@ impl RuntimeService {
                 }
                 let old: String = tx.query_row(
                     "SELECT COALESCE((SELECT json_object('tier',tier,'primary_provider_id',primary_provider_id,'primary_model_id',primary_model_id,'default_thinking',default_thinking,'fallback_provider_id',fallback_provider_id,'fallback_model_id',fallback_model_id,'fallback_thinking',fallback_thinking) FROM tier_binding WHERE scope='machine' AND owner_id='default' AND tier=?1),'null')",
-                    [tier_to_str(b.tier)],
+                    [b.tier.as_str()],
                     |r| r.get(0),
                 )?;
                 backups.push(old);

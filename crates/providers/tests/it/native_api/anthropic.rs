@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use super::builders::{anthropic_test_config, base_prepared_request, sample_message};
 use crate::support::fake_transport::FakeTransport;
 use crate::support::recorded_streams::{collect_model_events, in_chunks, recorded};
+use crate::support::scripted_api::{header, ScriptedApi};
 
 #[tokio::test]
 async fn anthropic_recorded_stream_parses_thinking_native_item_tool_and_usage() {
@@ -445,43 +446,19 @@ fn anthropic_cache_control_ttl_1h_vs_default_5m() {
 #[tokio::test]
 async fn anthropic_compatible_directory_falls_back_without_changing_messages_url() {
     use harness_providers::catalog::{assemble_with_key, inspect_with_key, ProviderConfig};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        for (i, path) in ["GET /anthropic/v1/models", "GET /v1/models", "GET /models", "POST /anthropic/v1/messages"]
-            .iter()
-            .enumerate()
-        {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut headers = Vec::new();
-            while !headers.ends_with(b"\r\n\r\n") {
-                headers.push(stream.read_u8().await.unwrap());
-            }
-            let headers = String::from_utf8(headers).unwrap();
-            assert!(headers.starts_with(&format!("{path} ")));
-            assert!(headers.contains("x-api-key: sk-fixture"));
-            assert_eq!(headers.contains("authorization: Bearer sk-fixture"), matches!(i, 1 | 2));
-            let (status, body) = match i {
-                0 | 1 => ("404 Not Found", vec![]),
-                2 => ("200 OK", br#"{"object":"list","data":[{"id":"deepseek-flash","context_window":1048576,"max_output_tokens":393216}]}"#.to_vec()),
-                _ => {
-                    let size: usize = headers.lines().find_map(|s| s.strip_prefix("content-length: ")).unwrap().parse().unwrap();
-                    let mut body = vec![0; size];
-                    stream.read_exact(&mut body).await.unwrap();
-                    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["model"], "deepseek-flash");
-                    ("200 OK", recorded("anthropic_stream.sse"))
-                }
-            };
-            let reply = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-            stream.write_all(reply.as_bytes()).await.unwrap();
-            stream.write_all(&body).await.unwrap();
-        }
-    });
+    let models =
+        r#"{"object":"list","data":[{"id":"deepseek-flash","context_window":1048576,"max_output_tokens":393216}]}"#;
+    let api = ScriptedApi::new([
+        ("404 Not Found", String::new()),
+        ("404 Not Found", String::new()),
+        ("200 OK", models.into()),
+        ("200 OK", String::from_utf8(recorded("anthropic_stream.sse")).unwrap()),
+    ])
+    .await;
     let p = ProviderConfig {
         id: "anthropic".into(),
         kind: "anthropic".into(),
-        base_url: format!("http://{addr}/anthropic/"),
+        base_url: format!("{}/anthropic/", api.url),
         api_key_env: String::new(),
         models: vec![],
         ..Default::default()
@@ -499,7 +476,15 @@ async fn anthropic_compatible_directory_falls_back_without_changing_messages_url
     let stream = provider.start(wire, CancellationToken::new()).await.unwrap();
     let events = collect_model_events(stream).await;
     assert!(events.iter().any(|e| matches!(e, Ok(ModelEvent::Finished { .. }))));
-    server.await.unwrap();
+    let requests = api.requests().await;
+    let paths = ["GET /anthropic/v1/models", "GET /v1/models", "GET /models", "POST /anthropic/v1/messages"];
+    for (i, (request, path)) in requests.iter().zip(paths).enumerate() {
+        assert!(request.starts_with(&format!("{path} ")), "{request}");
+        assert_eq!(header(request, "x-api-key").as_deref(), Some("sk-fixture"));
+        assert_eq!(header(request, "authorization").is_some_and(|v| v == "Bearer sk-fixture"), matches!(i, 1 | 2));
+    }
+    let sent: Value = serde_json::from_str(requests[3].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(sent["model"], "deepseek-flash");
 }
 
 #[tokio::test]

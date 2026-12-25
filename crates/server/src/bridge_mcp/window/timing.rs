@@ -33,7 +33,7 @@ impl WindowTurn {
     /// The context tool: how full the window is, or the request for a new one.
     pub(super) fn context_tool(&self, state: &mut State, input: &Value) -> Result<Value, String> {
         let action = required(input, "action", 10)?;
-        if self.is_automatic() && !self.in_turn {
+        if self.kind() == WindowKind::CliAutomatic {
             if action != "status" {
                 return Err("Window switches are automatic; use context(action:status)".into());
             }
@@ -124,6 +124,29 @@ impl WindowTurn {
                 window.tokens = tokens;
             }
         }
+        // The actor counts the requests of an API window. A command line client, which has a catalog, sends them by itself.
+        if !self.catalog.is_empty() {
+            if let Ok((requests, opening)) = self.client_requests() {
+                window.requests = requests;
+                window.opening_tokens = opening;
+            }
+        }
+    }
+
+    /// How many requests the client has sent in the current window, and the size of the first one.
+    fn client_requests(&self) -> Result<(u64, Option<u64>), String> {
+        self.store
+            .read_with(|c| {
+                // SQLite takes a column beside a single MIN from the row of that minimum.
+                Ok(c.query_row(
+                    "SELECT COUNT(*), json_extract(payload_json,'$.context_tokens'), MIN(seq) FROM event
+                WHERE stream_id=?1 AND run_id=?2 AND type='context.usage' AND seq>COALESCE((SELECT MAX(seq) FROM event
+                    WHERE stream_id=?1 AND run_id=?2 AND type=?3),0)",
+                    (&self.session, &self.run, API_WINDOW),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .map_err(|e| e.to_string())
     }
 
     /// Input size of the latest request, for windows recorded before this controller observed them.

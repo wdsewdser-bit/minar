@@ -1,26 +1,28 @@
+[简体中文](zh-CN/cli.md)
+
 # Command line
 
-One program, `harness` (`harness.exe` on Windows), is the server, the terminal interface and the command-line client.
-Everything you do here shows up in the web interface too: all clients work on the same sessions.
+One program, `harness` (`harness.exe` on Windows), is the server, the terminal interface and the command-line client. Everything you do here shows up in
+the web interface too: all clients work on the same sessions.
 
-```text
-harness                 terminal interface (same as harness tui)
-harness serve           start the server
-harness chat            line-by-line chat
-harness run "PROMPT"    one task, then exit
-harness sessions        list sessions
-harness session ...     create, change or read one session
-harness settings        show the settings
-harness chatgpt ...     sign in to ChatGPT
-harness cache-keepalive show or change the cache keep-alive
-harness backup verify   check a backup copy
-harness vacuum          shrink the database
-harness ops ...         list, clean or roll back releases (Windows)
-harness deploy --hot    switch to a staged release
-harness keeper ...      the process behind managed deployments
-harness --help          short help
-harness --version       version
-```
+| Command | What it does |
+|---|---|
+| `harness` | Terminal interface, the same as `harness tui` |
+| `harness serve` | Start the server |
+| `harness chat` | Chat line by line |
+| `harness run "PROMPT"` | Do one task and exit |
+| `harness sessions` | List the sessions |
+| `harness session` | Create, change or read one session |
+| `harness settings` | Show the settings |
+| `harness chatgpt` | Sign in to ChatGPT |
+| `harness cache-keepalive` | Show or change the cache keep-alive |
+| `harness backup verify` | Check a backup copy |
+| `harness vacuum` | Shrink the database |
+| `harness ops` | List, clean or roll back releases (Windows) |
+| `harness deploy --hot` | Switch to a prepared release |
+| `harness keeper` | The process behind managed deployments; the scripts start it |
+| `harness --help` | Short help |
+| `harness --version` | Version |
 
 ## Which server is used
 
@@ -31,14 +33,28 @@ Client commands (`tui`, `chat`, `run`, `sessions`, `session`, `settings`, `chatg
 | `--url URL` | Server to use. Without it: `HARNESS_URL`, then `http://127.0.0.1:8787` |
 | `--no-autostart` | Do not start a server when none is running |
 
-- **Local server.** If nothing answers on the default local port, the client starts `harness serve --no-open` in the background
-  and writes its output to `logs/cli-serve.out` and `logs/cli-serve.err` in the Minar home directory. Sign-in is automatic.
-- **Remote server.** The first command asks for a pairing code. Create one in the web interface of that server.
-  The credential is stored in `cli-token` in the Minar home directory and belongs to one address. For a second server, point
-  `HARNESS_CLI_TOKEN_FILE` to another file.
+- **Local server.** If nothing answers on the default local port, the client starts a server in the background: `harness serve --no-open`, or the release
+  that the [deployment scripts](operations/deploy-windows.md) set up for this port. Sign-in is automatic.
+- **Remote server.** The first command asks for a pairing code. Create one in the web interface of that server. The credential is stored in `cli-token` in
+  the Minar home directory and belongs to one address. For a second server, point `HARNESS_CLI_TOKEN_FILE` to another file.
 
-The address must be a plain `http` or `https` origin: no path, user name or password. Over plain `http` to another machine the client
-warns you, because pairing codes and tokens travel unencrypted.
+### Stop a server in the background
+
+A server that a client started goes on when you close the terminal. Its output is in `logs/cli-serve.out` and `logs/cli-serve.err` in the Minar home
+directory, its process ID in `logs/cli-serve-8787.pid`, where 8787 is the port. End this process to stop it:
+
+```bash
+kill $(cat ~/.harness/logs/cli-serve-8787.pid)                      # Linux, macOS
+```
+
+```powershell
+Stop-Process -Id (Get-Content ~/.harness/logs/cli-serve-8787.pid)   # Windows
+```
+
+### Address of a server
+
+The address must be a plain `http` or `https` origin: no path, user name or password. Over plain `http` to another machine the client warns you, because
+pairing codes and tokens travel unencrypted.
 
 ## `harness serve`
 
@@ -52,19 +68,21 @@ Starts the server on `127.0.0.1:8787` and opens the web interface in your defaul
 | `--auth-dir DIR` | `~/.harness` | Main key of this computer |
 | `--config FILE` | `config.json` in the auth directory | Configuration file |
 | `--web-dist DIR` | found automatically | Folder of the web build |
-| `--lan` | off | Also listen on the private network addresses of this computer |
+| `--lan` | off | Also listen on the private network addresses of this computer, or only on the stored ones if there are any |
 | `--lan-address IP` | | Listen on this private IPv4 address. Can be repeated, up to 8 addresses |
-| `--save-lan` | off | Store the network choice in `config.json` |
+| `--save-lan` | off | Store the addresses of this start in `config.json`. Later starts then listen on them without an option. To change them, name the new ones with `--lan-address` |
 | `--host HOST` | | Accept this extra host name in requests. Can be repeated |
 | `--origin ORIGIN` | | Accept requests from this extra web origin. Can be repeated |
 | `--keeper-ipc ENDPOINT` | | Connect to a keeper. Set by the deployment scripts |
 
-`~` stands for your home directory. `HARNESS_HOME` replaces `~/.harness`. See [Getting started](getting-started.md#use-it-from-your-phone)
-for the local network and [Security](../SECURITY.md) before you open the server to other machines.
+`~` stands for your home directory. `HARNESS_HOME` replaces `~/.harness`. See [Getting started](getting-started.md#use-it-from-your-phone) for the local
+network and [Security](../SECURITY.md) before you open the server to other machines.
 
 ## `harness tui`
 
 Full-screen terminal interface. Without options it opens the most recent session. In a script or a pipe use `run` or `chat`.
+
+If the connection to the server is lost, the screen and your draft stay, and the client connects again by itself.
 
 | Option | What it does |
 |---|---|
@@ -74,7 +92,8 @@ Full-screen terminal interface. Without options it opens the most recent session
 
 | Key | What it does |
 |---|---|
-| Enter, Shift+Enter | Send, new line |
+| Enter | Send. During a turn the message waits in the queue |
+| Shift+Enter, Alt+Enter, Ctrl+J | New line. Many terminals on Linux and macOS send a plain Enter for Shift+Enter: use one of the other two there |
 | Alt+Up, Alt+Down | Switch session |
 | Ctrl+N | New session |
 | Page Up, Page Down | Scroll |
@@ -83,6 +102,7 @@ Full-screen terminal interface. Without options it opens the most recent session
 | F3, F4, F5 | Choose model, thinking effort, tier |
 | F6 | Show the settings (read-only) |
 | Tab, then 1, 2 or 3 | Answer an approval: once, always, reject |
+| Esc | Close the open box |
 | Ctrl+C | Stop the turn. Press again to quit |
 | Ctrl+Q | Quit |
 
@@ -116,13 +136,15 @@ harness run "Summarize the open changes" --json --no-stream
 
 Without `--json` the last answer goes to standard output. Progress, approvals and warnings go to standard error.
 
-An approval request waits for `/approve once`, `/approve always` or `/approve reject` on standard input. When standard input is closed,
-the request is rejected, so a script never hangs. To run without questions, create the session with a fitting policy first
-(see [`session`](#harness-session)).
+The command follows the task to its end. When the server continues it by itself, in a new context window or because a background job reports back, the
+command waits for that too.
 
-**JSON lines.** Every line is a JSON-RPC notification. Lines with `"method":"event"` carry a stored event: its name is in
-`params.type` (for example `run.started`, `tool.state`, `message.finalized`, `permission.requested`, `run.finished`) and its content in `params.data`.
-Lines with `stream.snapshot` and `stream.delta` carry the text while it is written.
+An approval request waits for `/approve once`, `/approve always` or `/approve reject` on standard input. When standard input is closed, the request is
+rejected, so a script never hangs. To run without questions, create the session with a fitting policy first (see [`session`](#harness-session)).
+
+**JSON lines.** Every line is a JSON-RPC notification. Lines with `"method":"event"` carry a stored event: its name is in `params.type` (for example
+`run.started`, `tool.state`, `message.finalized`, `permission.requested`, `run.finished`) and its content in `params.data`. Lines with `stream.snapshot`
+and `stream.delta` carry the text while it is written.
 
 **Exit codes**
 
@@ -137,7 +159,8 @@ Lines with `stream.snapshot` and `stream.delta` carry the text while it is writt
 
 ## `harness sessions`
 
-Prints up to 500 sessions as tab-separated lines: ID, state, archived, last active, title and directory.
+Prints the sessions as tab-separated lines, the one used last first. The first line names the columns: ID, state, archived, last active, title and
+directory. The list ends after 500 sessions; the web interface finds older ones.
 
 ## `harness session`
 
@@ -172,8 +195,8 @@ harness settings
 harness settings providers --json
 ```
 
-Shows the settings of the server; it changes nothing, and keys are hidden. Sections: `features`, `tiers`, `decision`, `providers`, `mcp`,
-`devices`, `usage`, `appearance`. Change settings in the web interface.
+Shows the settings of the server; it changes nothing, and keys are hidden. Sections: `features`, `tiers`, `decision`, `providers`, `mcp`, `devices`,
+`usage`, `appearance`. Change settings in the web interface.
 
 ## `harness chatgpt`
 
@@ -192,6 +215,13 @@ Without an argument it prints the settings of the [cache keep-alive](context.md#
 harness cache-keepalive '{"max_idle_keepalives":0}'
 ```
 
+PowerShell 7 takes this line as it is. The older shells of Windows need a backslash before each inner quotation mark, also for `--features-json`:
+
+```powershell
+harness cache-keepalive '{\"max_idle_keepalives\":0}'    # Windows PowerShell 5.1
+harness cache-keepalive "{\"max_idle_keepalives\":0}"    # cmd.exe
+```
+
 ## Maintenance commands
 
 | Command | What it does |
@@ -205,8 +235,9 @@ harness cache-keepalive '{"max_idle_keepalives":0}'
 | `harness keeper status ENDPOINT [ID]` | State of the keeper, or of one deployment |
 | `harness keeper preflight RELEASE DATA_DIR CONFIG` | Checks whether a release can be switched to without a restart |
 | `harness keeper run ENDPOINT --brain RELEASE -- SERVE_OPTIONS` | Starts a keeper that supervises the server |
+| `harness build-commit` | Prints the commit the program was built from. The deployment scripts use it |
 
 `ops` works on Windows only and runs scripts of the repository: start it inside a checkout or pass `--repo PATH`. It also takes `--home PATH`,
 `--release-root PATH` and `--port PORT`. See [Deploying on Windows](operations/deploy-windows.md).
 
-These commands exit with 0 on success and 1 on failure. `backup verify` uses 2 for wrong usage.
+Exit code 0 means success, 2 wrong usage, any other code a failure.

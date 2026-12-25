@@ -5,6 +5,11 @@ use std::time::Duration;
 pub(super) const CLI_PROBE_TIMEOUT: &str =
     "CLI 检测超时，请检查安装和登录 / CLI check timed out; check installation and login";
 
+/// The program did not answer in time, which says nothing about its state.
+pub(super) fn timed_out(reason: &str) -> bool {
+    reason.starts_with(CLI_PROBE_TIMEOUT)
+}
+
 pub(super) struct CliProbeOutput {
     pub(super) status: std::process::ExitStatus,
     pub(super) stdout: Vec<u8>,

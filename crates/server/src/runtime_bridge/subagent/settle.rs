@@ -29,11 +29,15 @@ impl api::Report {
         self.cancelled && !self.timed_out
     }
 
-    /// A child that waits for an answer ended its run with the question, which then is its report.
+    /// A child that waits for an answer ended its run with the question.
+    pub(super) fn question(&self) -> Option<&str> {
+        let reason = self.raw_error.as_deref().or(self.output.as_ref().err().map(String::as_str))?;
+        reason.strip_prefix(RUN_FINISHED_REASON_ASK_PREFIX).filter(|_| !self.cancelled && !self.timed_out)
+    }
+
+    /// Makes the question the report.
     fn take_question(&mut self) -> bool {
-        let reason = self.raw_error.as_deref().or(self.output.as_ref().err().map(String::as_str));
-        let question = reason.and_then(|reason| reason.strip_prefix(RUN_FINISHED_REASON_ASK_PREFIX)).map(str::to_owned);
-        let Some(question) = question.filter(|_| !self.cancelled && !self.timed_out) else { return false };
+        let Some(question) = self.question().map(str::to_owned) else { return false };
         (self.output, self.raw_error, self.partial) = (Ok(question), None, false);
         true
     }

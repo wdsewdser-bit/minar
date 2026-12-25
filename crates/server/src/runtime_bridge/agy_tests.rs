@@ -9,6 +9,7 @@ mod children;
 mod conversation;
 mod gateway;
 mod rewind;
+mod windows;
 
 struct AgyScript {
     lines: Vec<String>,
@@ -20,6 +21,7 @@ pub(super) struct AgyMock {
     scripts: Mutex<VecDeque<AgyScript>>,
     calls: Mutex<Vec<String>>,
     stdin: Mutex<Vec<String>>,
+    env: Mutex<Vec<HashMap<String, String>>>,
     killed: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -29,6 +31,7 @@ impl AgyMock {
             scripts: Mutex::new(VecDeque::new()),
             calls: Mutex::new(Vec::new()),
             stdin: Mutex::new(Vec::new()),
+            env: Mutex::new(Vec::new()),
             killed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
@@ -96,10 +99,11 @@ impl AgyCommandRunner for AgyMock {
         args: &[String],
         _cwd: &Path,
         stdin_payload: &str,
-        _env_vars: &[(String, String)],
+        env_vars: &[(String, String)],
     ) -> std::result::Result<SpawnedAgyTurn, ProviderError> {
         self.calls.lock().unwrap().push(args.join(" "));
         self.stdin.lock().unwrap().push(stdin_payload.to_owned());
+        self.env.lock().unwrap().push(env_vars.iter().cloned().collect());
         let script =
             self.scripts.lock().unwrap().pop_front().unwrap_or(AgyScript { lines: Vec::new(), hold: Duration::ZERO });
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -187,6 +191,28 @@ fn parent_runner(f: &Fixture, sid: &str) -> SessionToolRunner {
 
 pub(super) fn register_mcp(registry: &ProviderRegistry, sid: &str) {
     registry.bridge_mcp().register_session(sid, PathBuf::from("."), Arc::new(NoopTools)).unwrap();
+}
+
+/// Calls a tool the way the MCP server of a process does that was started with this environment.
+async fn call_tool(env: &HashMap<String, String>, tool: &str, arguments: Value) -> Value {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let address = env["HARNESS_MCP_ENDPOINT"].trim_start_matches("http://").trim_end_matches("/mcp/tool");
+    let body = json!({"name": tool, "arguments": arguments}).to_string();
+    let head = [
+        "POST /mcp/tool HTTP/1.1".to_owned(),
+        format!("Host: {address}"),
+        "Content-Type: application/json".to_owned(),
+        format!("X-Harness-Mcp-Token: {}", env["HARNESS_MCP_TOKEN"]),
+        format!("X-Harness-Mcp-Catalog: {}", env["HARNESS_MCP_CATALOG"]),
+        format!("Content-Length: {}", body.len()),
+        "Connection: close\r\n\r\n".to_owned(),
+    ];
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream.write_all((head.join("\r\n") + &body).as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).await.unwrap();
+    let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+    serde_json::from_str(body).unwrap_or_else(|error| panic!("{error}: {reply}"))
 }
 
 pub(super) fn user_message(text: &str) -> Message {

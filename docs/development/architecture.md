@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/development/architecture.md)
+
 # Architecture
 
 This page is a map of the code for people who want to change Minar. It shows which programs run, what each part of the code does, and what happens between
@@ -59,7 +61,7 @@ flowchart TB
 
 On Windows, the deployment script can start one more program, the keeper. It owns the child processes and the open connections to the models. During a hot
 update the old server stops at a safe point and the new one takes over while the work goes on. The keeper never opens the database. See [Deploying on
-Windows](../operations/deploy-windows.md).
+Windows](../operations/deploy-windows.md). The keeper also runs on Linux and macOS, but there is no script that sets it up there.
 
 ## Code
 
@@ -68,18 +70,21 @@ The server and the terminal commands are written in Rust. Each crate depends onl
 | Crate | Folder | Contents |
 |---|---|---|
 | `harness-types` | `crates/types` | Shared data types: messages, events, methods of the interface, feature switches, tiers |
-| `harness-process` | `crates/process` | Starting child processes, and the interface to the keeper |
+| `harness-process` | `crates/process` | Starting child processes, finding the home directory and the files of the installation, the interface to the keeper |
 | `harness-store` | `crates/store` | The SQLite database, its migrations, large contents, usage records |
 | `harness-context` | `crates/context` | Builds the text a model receives. Pure functions: no files, no network, no clock |
 | `harness-tools` | `crates/tools` | File tools, commands, background work, browser, `run_code`, MCP client |
-| `harness-providers` | `crates/providers` | The channels: API protocols, ChatGPT sign-in, Claude and AGY |
+| `harness-providers` | `crates/providers` | The channels: API protocols, ChatGPT sign-in, Claude and AGY. Also the saved keys |
 | `harness-runtime` | `crates/runtime` | Runs a session: tiers, steps, windows, going back, cache keepalive |
 | `harness-server-core` | `crates/server-core` | Sign-in and pairing, network addresses, error types, system health |
-| `harness-server-export` | `crates/server-export` | Sends stored events to clients, also after a break; measures prefetch and handoffs |
+| `harness-server-export` | `crates/server-export` | Reads stored events for clients, also after a break; measures the prefetch |
 | `harness-server` | `crates/server` | HTTP and WebSocket interface; connects everything above |
 | `harness-cli` | `crates/cli` | The program `harness`: commands, configuration, terminal client, keeper |
 
 `crates/server-fixture-test` holds only a helper for tests.
+
+A module with several parts is a file `<name>.rs` and a folder `<name>` beside it. The file is the entry. In most files the first lines say what the code
+does.
 
 These folders inside the crates are worth knowing:
 
@@ -89,14 +94,14 @@ These folders inside the crates are worth knowing:
 | `crates/runtime/src/rewind` | Going back, undoing file changes, and making a window smaller |
 | `crates/server/src/rpc` | The methods of the interface, one file per topic |
 | `crates/server/src/runtime_bridge` | What these methods do: turns, tools, approvals, subagents, automations, usage |
-| `crates/server/src/agy_mcp` | The endpoint behind the tool proxy, for Claude and AGY |
+| `crates/server/src/bridge_mcp` | The endpoint behind the tool proxy, for Claude and AGY |
 | `crates/store/migrations` | The structure of the database, as numbered SQL files |
 
 The rest is not Rust:
 
 | Folder | Contents |
 |---|---|
-| `web` | The web UI: SolidJS, TypeScript, Vite |
+| `web` | The web UI: SolidJS, TypeScript, Vite. `web/src/features` has one folder per topic, for example the timeline or the settings |
 | `bridge`, `runners`, `sidecars` | The Node.js programs from the table above. The AGY gateway also has a part in Go |
 | `scripts` | Deployment, maintenance and checks |
 | `scripts/bench` | Tools for measurements, see [Benchmark tools](benchmarks-tools.md) |
@@ -125,7 +130,8 @@ Everything that happens is an event: a message, a tool call, an approval, a file
 number in it. Tables such as sessions, messages and usage are updated in the same transaction as the event, so they always agree.
 
 - The server writes through one connection. Eight more connections only read.
-- Contents of more than 32 KiB are not in the database. They are files in the folder `blobs`, named by the BLAKE3 hash of their content. A file is packed with gzip if that saves at least a tenth. The row keeps the length of the content, and a file that is shorter than that is packed.
+- Contents of more than 32 KiB are not in the database. They are files in the folder `blobs`, named by the BLAKE3 hash of their content. A file is packed
+  with gzip if that saves at least a tenth. The row keeps the length of the content, and a file that is shorter than that is packed.
 - Clients subscribe to a session. They first receive its current state and then every new event. After a break they continue where they stopped.
 - The server applies missing migrations when it starts. It remembers a checksum of each one and does not start if an applied migration was changed. So a
   released migration file must never be edited: add a new one.
@@ -146,7 +152,8 @@ A request passes these checks, in this order:
 
 1. **Address.** The server listens on this computer and, if you allow it, on private addresses of your network. Which of the two a request came in on is
    decided by the connection, never by a header.
-2. **Device.** Every client has a token. A device in your network gets one by pairing. Its rights are read, send, approve, manage and run.
+2. **Device.** Every client has a token. A device in your network gets one by pairing. Its rights are any of `read`, `send`, `approve`, `manage` and
+   `exec`.
 3. **Approval.** Actions of the assistant that need your consent wait for it.
 
 This protects against mistakes and strangers in the network. It does not isolate a hostile model from your computer: see [SECURITY.md](../../SECURITY.md).

@@ -4,6 +4,7 @@ mod ending;
 mod hot_deploy;
 mod names;
 mod parser;
+mod process;
 mod rewind;
 mod scripted_bridge;
 mod self_check;

@@ -173,9 +173,9 @@ function validate(raw, long) {
 
 const opus56Groups = {
   cc: "Claude Code 2.1.357",
-  "minar-base": "Minar 改动前",
-  "minar-text-output": "Minar 只改返回格式",
-  "minar-all-three": "Minar 三项全改",
+  "minar-base": "Minar before the changes",
+  "minar-text-output": "Minar with plain tool results only",
+  "minar-all-three": "Minar with all three changes",
 };
 const opus56Prices = { uncached_input_tokens: 4, cache_write_tokens: 5, cache_read_tokens: 0.2, output_tokens: 20 };
 const opus56Fields = [
@@ -214,8 +214,8 @@ function validateOpus56(raw) {
   return rows;
 }
 
-const kilnGroups = { cc: "Claude Code 2.1.357", minar: "Minar 旧版", "minar-new": "Minar 新版" };
-const sonnet56Groups = { cc: "Claude Code 2.1.357", minar: "Minar 新版" };
+const kilnGroups = { cc: "Claude Code 2.1.357", minar: "Minar, earlier build", "minar-new": "Minar, later build" };
+const sonnet56Groups = { cc: "Claude Code 2.1.357", minar: "Minar, later build" };
 const sonnet56Prices = { uncached_input_tokens: 2, cache_write_tokens: 2.5, cache_read_tokens: 0.1, output_tokens: 10 };
 const kilnParts = { feature: 0.3, bugfix: 0.3, noreg: 0.15, memory: 0.25 };
 const kilnScores = [
@@ -377,10 +377,10 @@ test("the Opus 5.6 tables reconcile against the published trials", () => {
     assert.ok(lines.includes("| " + cells.join(" | ") + " |"), "summary out of date: " + id);
   }
   const labels = {
-    cache_read_tokens: "缓存读取",
-    output_tokens: "输出",
-    uncached_input_tokens: "未缓存输入",
-    cache_write_tokens: "缓存写入",
+    cache_read_tokens: "Cache read",
+    output_tokens: "Output",
+    uncached_input_tokens: "Uncached input",
+    cache_write_tokens: "Cache write",
   };
   for (const [field, label] of Object.entries(labels)) {
     const [cc, minar] = ["cc", "minar-all-three"].map((id) => (mean(id, field) * opus56Prices[field]) / 1e6);
@@ -418,7 +418,12 @@ function reconcileKiln(rows, groups, prices) {
       "summary",
     );
   }
-  const parts = { bugfix: "修 bug（含事故）", feature: "功能", noreg: "改需求后不破坏旧功能", memory: "记住长期约定" };
+  const parts = {
+    bugfix: "Bug fixes and incidents",
+    feature: "Features",
+    noreg: "Old features after a change of requirements",
+    memory: "Long-term rules",
+  };
   for (const [field, label] of Object.entries(parts)) {
     has(
       [
@@ -430,10 +435,10 @@ function reconcileKiln(rows, groups, prices) {
     );
   }
   const labels = {
-    cache_read_tokens: "缓存读取",
-    output_tokens: "输出",
-    uncached_input_tokens: "未缓存输入",
-    cache_write_tokens: "缓存写入",
+    cache_read_tokens: "Cache read",
+    output_tokens: "Output",
+    uncached_input_tokens: "Uncached input",
+    cache_write_tokens: "Cache write",
   };
   for (const [field, label] of Object.entries(labels)) {
     const costs = ids.map((id) => (mean(id, field) * prices[field]) / 1e6);

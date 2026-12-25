@@ -79,6 +79,18 @@ struct State {
     degraded: bool,
 }
 
+/// Who changes the window of a session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WindowKind {
+    /// The Claude SDK does, after the model has asked for it.
+    ClaudeSdk,
+    /// The actor does, between two steps of a turn: it runs the tools of a native API, or it ends the step of a client
+    /// that runs them by itself (AGY).
+    ApiInTurn,
+    /// The server does, between two turns of a client that cannot open one before its turn is over.
+    CliAutomatic,
+}
+
 #[derive(Clone)]
 pub(crate) struct WindowTurn {
     pub(super) catalog: String,
@@ -250,9 +262,12 @@ impl WindowTurn {
         }
     }
 
-    /// The actor opens the next window. The other windows belong to a bridge of the Claude SDK, which does it itself.
-    pub(crate) fn is_automatic(&self) -> bool {
-        self.backend == "automatic"
+    pub(super) fn kind(&self) -> WindowKind {
+        match (self.in_turn, self.backend.as_str()) {
+            (true, _) => WindowKind::ApiInTurn,
+            (false, "automatic") => WindowKind::CliAutomatic,
+            (false, _) => WindowKind::ClaudeSdk,
+        }
     }
 
     pub(super) fn api_run(&self, run: &str) -> bool {
@@ -393,7 +408,7 @@ impl WindowTurn {
 
     /// Where a window belongs. The page shows the advice of an API window. The one of a Claude window is for the model.
     fn source(&self) -> &'static str {
-        if self.in_turn {
+        if self.kind() == WindowKind::ApiInTurn {
             "api"
         } else {
             "claude_sdk"
@@ -407,7 +422,7 @@ impl WindowTurn {
 
     fn persist(&self, window: &Window) -> Result<(), String> {
         // Never write native window state into Claude's resume slot.
-        if self.is_automatic() {
+        if self.kind() != WindowKind::ClaudeSdk {
             return Ok(());
         }
         let key = format!("claude_window:{}", self.session);
@@ -451,11 +466,11 @@ impl WindowTurn {
                 Err(err) => lines.push(format!("History record unavailable: {err}")),
             }
         }
-        if self.in_turn {
+        if self.kind() == WindowKind::ApiInTurn {
             self.refresh_api(window);
         }
         let level = self.level(window.tokens);
-        if self.is_automatic() && !self.in_turn {
+        if self.kind() == WindowKind::CliAutomatic {
             // The CLI owns this loop: in-turn switching is not implemented for the CLI-owned loop.
             if let Ok(tokens) = self.last_context_tokens() {
                 let current = self.level(tokens);
@@ -516,9 +531,12 @@ impl WindowTurn {
     async fn execute_tool(&self, reg: &SessionMcpRegistration, name: &str, input: Value) -> Result<Value, String> {
         let mut state = self.state.lock().await;
         if state.degraded || reg.turn_cancel.lock().expect("turn_cancel").is_cancelled() {
-            return Err(
-                if self.is_automatic() { "No active context window" } else { "No active Claude SDK window" }.into()
-            );
+            return Err(if self.kind() != WindowKind::ClaudeSdk {
+                "No active context window"
+            } else {
+                "No active Claude SDK window"
+            }
+            .into());
         }
         if matches!(name, "history" | "ledger_read") {
             // Both only read the store. A long search must not hold up what the other tools of the turn record here.
@@ -535,7 +553,7 @@ impl WindowTurn {
             .await
             .map_err(|e| e.to_string())?;
         }
-        if self.in_turn {
+        if self.kind() == WindowKind::ApiInTurn {
             self.refresh_api(&mut state.window);
         }
         match name {

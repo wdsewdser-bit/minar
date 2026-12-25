@@ -195,6 +195,14 @@ impl AgyStreamParser {
         }
     }
 
+    /// The usage of the turn as its result tells it. A turn that failed may end with an empty summary: then the sum of
+    /// its requests stands, which is known already.
+    pub(super) fn result_usage(&self, result: &Value) -> Option<TokenUsage> {
+        let usage = self.map_usage(result.get("usage").filter(|usage| usage.is_object())?);
+        let counts = usage.total_input_tokens() > 0 || usage.output_tokens > 0 || usage.reasoning_tokens > Some(0);
+        (counts || result["status"] == "SUCCESS").then_some(usage)
+    }
+
     fn emit_text_delta(&mut self, text: &str, out: &mut Vec<Result<BackendEvent, ProviderError>>) {
         if text.is_empty() {
             return;
@@ -406,8 +414,7 @@ impl AgyStreamParser {
                     return out;
                 };
                 self.maybe_capture_conv(res.get("conversation_id").and_then(Value::as_str), &mut out);
-                let summary_usage =
-                    res.get("usage").filter(|u| !self.scoped_usage || u.is_object()).map(|u| self.map_usage(u));
+                let summary_usage = self.result_usage(res);
 
                 let denied = res.get("denied_actions").and_then(Value::as_array).cloned().unwrap_or_default();
                 if !denied.is_empty() {
@@ -443,8 +450,7 @@ impl AgyStreamParser {
                         .or_else(|| res.get("response").and_then(Value::as_str))
                         .unwrap_or(status)
                         .to_owned();
-                    let failure_usage = if self.scoped_usage { summary_usage } else { None };
-                    self.emit_turn_failure(status, &err_msg, failure_usage, &mut out);
+                    self.emit_turn_failure(status, &err_msg, summary_usage, &mut out);
                     return out;
                 }
 

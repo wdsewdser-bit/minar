@@ -587,6 +587,7 @@ impl SessionToolRunner {
         });
         mcp.set_team_job(child_id, team_job.clone());
         mcp.set_tool_activity(child_id, execution.activity.clone());
+        registry.return_daemons(&runner);
         Ok((handle, runner))
     }
 }

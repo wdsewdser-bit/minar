@@ -1,46 +1,12 @@
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::agy_models::agy_models_from;
 use super::cli_probe::{probe_cli, CliProbeOutput, CLI_PROBE_TIMEOUT};
 use super::inspect::{show_agy_models, show_claude_models};
 use super::*;
-
-/// An API that gives these answers in turn, each on a connection of its own, and keeps what it was asked.
-struct Api {
-    url: String,
-    requests: tokio::task::JoinHandle<Vec<String>>,
-}
-
-impl Api {
-    async fn with(answers: Vec<(&'static str, &'static str)>) -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let requests = tokio::spawn(async move {
-            let mut requests = Vec::new();
-            for (status, body) in answers {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    request.push(stream.read_u8().await.unwrap());
-                }
-                requests.push(String::from_utf8(request).unwrap());
-                let length = body.len();
-                let answer =
-                    format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}");
-                stream.write_all(answer.as_bytes()).await.unwrap();
-            }
-            requests
-        });
-        Self { url, requests }
-    }
-
-    async fn requests(self) -> Vec<String> {
-        tokio::time::timeout(Duration::from_secs(30), self.requests).await.expect("a request is missing").unwrap()
-    }
-}
+use crate::scripted_api::ScriptedApi;
 
 async fn inspect_with(p: &ProviderConfig, key: &str) -> Value {
     inspect_with_key(p, &harness_types::SystemClock, false, crate::ClaudeChannel::default(), Some(key.into())).await
@@ -153,7 +119,7 @@ async fn a_cli_check_that_takes_too_long_ends_with_every_process_it_started() {
 
 #[tokio::test]
 async fn an_anthropic_service_without_a_model_list_keeps_the_configured_model() {
-    let api = Api::with(vec![("404 Not Found", ""); 3]).await;
+    let api = ScriptedApi::new(vec![("404 Not Found", ""); 3]).await;
     let p = ProviderConfig {
         id: "fixture".into(),
         kind: "anthropic".into(),
@@ -185,7 +151,7 @@ async fn an_anthropic_model_list_is_read_page_by_page() {
         (("200 OK", WITHOUT_CURSOR), json!(["first", "second"]), Some("缺少分页游标")),
         (("200 OK", SAME_CURSOR), json!(["first", "second"]), Some("游标重复")),
     ] {
-        let api = Api::with(vec![FIRST, second]).await;
+        let api = ScriptedApi::new(vec![FIRST, second]).await;
         let p = ProviderConfig {
             id: "fixture".into(),
             kind: "anthropic".into(),
@@ -210,7 +176,7 @@ async fn an_anthropic_model_list_is_read_page_by_page() {
 
 #[tokio::test]
 async fn models_come_from_the_api_and_a_missing_key_is_named() {
-    let api = Api::with(vec![("200 OK", r#"{"data":[{"id":"fixture-flash"}]}"#)]).await;
+    let api = ScriptedApi::new(vec![("200 OK", r#"{"data":[{"id":"fixture-flash"}]}"#)]).await;
     let mut p = ProviderConfig {
         id: "fixture".into(),
         kind: "chat_completions".into(),
@@ -241,7 +207,7 @@ async fn nothing_that_repeats_the_key_is_shown() {
             Value::Null,
         ),
     ] {
-        let api = Api::with(vec![(status, body)]).await;
+        let api = ScriptedApi::new(vec![(status, body)]).await;
         let p = ProviderConfig {
             id: "fixture".into(),
             kind: "responses".into(),
@@ -386,6 +352,11 @@ fn agy_models_command_failure_returns_chinese_error() {
     let err_msg = spawn_err.unwrap_err();
     assert!(err_msg.contains("不可用"), "expected Chinese error, got: {err_msg}");
 
+    // With and without the note that the program could not be stopped.
+    for reason in [CLI_PROBE_TIMEOUT.to_owned(), format!("{CLI_PROBE_TIMEOUT}；进程树清理未确认")] {
+        assert!(agy_models_from(Err(reason)).unwrap_err().contains("拉取超时"));
+    }
+
     let empty_err = agy_models_from(Ok(CliProbeOutput {
         status: std::process::ExitStatus::default(),
         stdout: b"claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n".to_vec(),
@@ -396,7 +367,7 @@ fn agy_models_command_failure_returns_chinese_error() {
 #[tokio::test]
 async fn without_a_model_list_the_address_only_has_to_answer() {
     for (answer, available) in [("503 Service Unavailable", false), ("404 Not Found", true)] {
-        let api = Api::with(vec![(answer, "")]).await;
+        let api = ScriptedApi::new(vec![(answer, "")]).await;
         let cfg = ProviderConfig {
             id: "custom-ds".into(),
             kind: "deepseek".into(),

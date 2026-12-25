@@ -48,6 +48,17 @@ impl ToolActivity {
         let _ = rx.wait_for(|state| state.active == 0).await;
     }
 
+    /// Waits until no tool runs, and none has begun or ended for `quiet`.
+    pub async fn wait_quiet(&self, quiet: Duration) {
+        let mut state = self.0.subscribe();
+        loop {
+            let _ = state.wait_for(|state| state.active == 0).await;
+            if tokio::time::timeout(quiet, state.changed()).await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// Active host work pauses the idle clock. A fresh bridge attachment must not grant
     /// an idle child a second full timeout; subsequent genuine progress resets it normally.
     pub fn idle_elapsed(&self) -> Option<Duration> {
@@ -127,5 +138,20 @@ mod tests {
         let begun = Instant::now();
         activity.wait_idle_timeout(Duration::from_secs(600)).await;
         assert!(begun.elapsed() >= Duration::from_secs(600), "{:?}", begun.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_begins_again_with_every_tool_and_never_while_one_runs() {
+        let (activity, begun) = (ToolActivity::default(), Instant::now());
+        let long = activity.start();
+        let tools = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(long);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(activity.start());
+        };
+        tokio::join!(tools, activity.wait_quiet(Duration::from_millis(400)));
+        let waited = begun.elapsed().as_millis();
+        assert!((5_700..5_710).contains(&waited), "{waited} ms");
     }
 }

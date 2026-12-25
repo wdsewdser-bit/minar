@@ -198,14 +198,17 @@ impl ResidentTurn<'_> {
         self.run.events.send_all(self.thinking.rest().await);
         if result["status"] != "SUCCESS" {
             let message = result["error"].as_str().unwrap_or("AGY resident returned an error").to_owned();
+            let usage = self.parser.result_usage(result).filter(|_| self.confirmed);
+            let usage = usage.map(|usage| self.parser.usage_event(usage, true));
             if !is_rate_limit_text(&message) {
+                self.run.events.send_all(usage.map(Ok));
                 return Err(Failure::NotReplayed(message));
             }
             return Err(Failure::RateLimited(RateLimited {
                 message,
                 had_side_effects: self.parser.had_tool_step || self.run.tool_generation() != self.tools_before,
                 last_tool: self.parser.last_active_tool,
-                usage: None,
+                usage,
                 killed: false,
             }));
         }

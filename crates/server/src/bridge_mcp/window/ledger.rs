@@ -226,7 +226,7 @@ impl WindowTurn {
 
     /// What an entry claims has to be in the records of this session.
     fn check_claims(&self, entry: &Entry, continue_after_turn: bool) -> Result<(), String> {
-        if continue_after_turn && self.is_automatic() {
+        if continue_after_turn && self.kind() != WindowKind::ClaudeSdk {
             return Err("continue_after_turn requires Claude SDK".into());
         }
         if continue_after_turn && (entry.status != "in_progress" || self.rollover_budget.is_some()) {
@@ -264,7 +264,7 @@ impl WindowTurn {
         };
         if let Some(actor) = &reg.actor {
             actor.upgrade().ok_or("No session actor")?.record_note(note).await.map_err(|e| e.to_string())?;
-        } else if self.is_automatic() && reg.access.is_subagent && !self.catalog.is_empty() {
+        } else if self.kind() != WindowKind::ClaudeSdk && reg.access.is_subagent && !self.catalog.is_empty() {
             // Standalone AGY children have their own stream but no in-memory tower.
             let session = harness_types::SessionId::new(&self.session);
             harness_runtime::rewind::execute_store_record_note(&self.store, &session, &note)
@@ -368,7 +368,7 @@ impl WindowTurn {
         // also mirror the verified mistake note into the session's ledger_note table &
         // TowerEngine state so Skeletal Handoff carries it into the next epoch without
         // mutating the active epoch's KV-cache prefix.
-        if self.is_automatic() && result.get("recorded") == Some(&json!(true)) {
+        if self.kind() != WindowKind::ClaudeSdk && result.get("recorded") == Some(&json!(true)) {
             if let (Some(body), Some(seq)) = (note_body, result.get("seq").and_then(Value::as_u64)) {
                 let entry = LedgerNoteEntry {
                     id: format!("bridge-mistake-{}-{}", self.run, seq),

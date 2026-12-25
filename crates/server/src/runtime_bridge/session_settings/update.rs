@@ -296,7 +296,7 @@ impl Update {
                     serde_json::to_string(selector)?,
                     &target.model_id,
                     target.provider_id.as_str(),
-                    thinking_to_str(target.thinking),
+                    target.thinking.as_str(),
                     id,
                 ),
             )?;
@@ -314,7 +314,7 @@ impl Update {
             tx.execute(
                 "UPDATE session SET baseline_tier=?1, active_tier=CASE WHEN state='idle' THEN ?1 ELSE active_tier END,
                      updated_at_ms=?2 WHERE id=?3",
-                (tier_to_str(tier), now, id),
+                (tier.as_str(), now, id),
             )?;
         }
         if let Some(features) = &self.features {

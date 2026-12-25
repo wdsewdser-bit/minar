@@ -371,6 +371,14 @@ pub(super) fn commit_persistent_event(
     Ok(())
 }
 
+/// A command may be sent again for a day; a clock may be ahead by a minute.
+pub(crate) fn check_command_age(created_at_ms: i64, now: i64) -> Result<()> {
+    if created_at_ms > now + 60_000 || created_at_ms < now - 24 * 3600 * 1000 {
+        return Err(Error::rpc(-32010, "COMMAND_EXPIRED"));
+    }
+    Ok(())
+}
+
 pub(super) fn parse_idempotent_command(device: &Device, method: &str, params: &Value) -> Result<IdempotentCommand> {
     let command = params.get("command").ok_or_else(Error::invalid)?;
     let id = command
@@ -380,9 +388,7 @@ pub(super) fn parse_idempotent_command(device: &Device, method: &str, params: &V
         .ok_or_else(Error::invalid)?;
     let at = command.get("created_at_ms").and_then(Value::as_i64).ok_or_else(Error::invalid)?;
     let now = auth::now_ms();
-    if at > now + 60_000 || at < now - 24 * 3600 * 1000 {
-        return Err(Error::rpc(-32010, "COMMAND_EXPIRED"));
-    }
+    check_command_age(at, now)?;
     let expected_seq = params.get("expected_seq").and_then(Value::as_str).map(decimal).transpose()?;
     // The timestamp of a command is retry metadata, not a business parameter.
     let mut business_params = params.clone();

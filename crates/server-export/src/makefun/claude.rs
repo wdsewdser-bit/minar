@@ -9,6 +9,8 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use super::atif::{iso, ChangeRow};
+use harness_types::clock::days_from_civil;
+use harness_types::text::clip_chars;
 
 const MAX_RESULT_CHARS: usize = 1_000_000;
 
@@ -71,15 +73,6 @@ impl Item {
     }
 }
 
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
 pub fn parse_ms(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     if b.len() < 19 {
@@ -108,14 +101,6 @@ fn content_text(v: &Value) -> String {
             .collect::<Vec<_>>()
             .join("\n\n"),
         _ => String::new(),
-    }
-}
-
-fn clip(s: String) -> String {
-    if s.chars().count() > MAX_RESULT_CHARS {
-        s.chars().take(MAX_RESULT_CHARS).collect()
-    } else {
-        s
     }
 }
 
@@ -255,7 +240,7 @@ impl Transcript {
         call.end_ms = Some(call.end_ms.map_or(ts, |end| end.max(ts)));
         reply.results.push(ToolResult {
             call_id: call.id.clone(),
-            text: clip(content_text(&block["content"])),
+            text: clip_chars(&content_text(&block["content"]), MAX_RESULT_CHARS, ""),
             is_error: block["is_error"] == true,
             at_ms: ts,
         });

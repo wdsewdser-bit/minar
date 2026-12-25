@@ -133,6 +133,7 @@ mod usage_receipt;
 #[cfg(test)]
 use turns::cancel_with_agy_fallback;
 mod persistence;
+pub(crate) use persistence::check_command_age;
 pub(crate) use persistence::commit_event;
 use persistence::commit_persistent_event;
 use persistence::insert_dedupe_in_tx;
@@ -191,10 +192,12 @@ pub struct ProviderRegistry {
     store: Mutex<Option<Store>>,
     config_model_overrides: Mutex<BTreeMap<String, BTreeMap<String, harness_providers::ModelCapabilityOverride>>>,
     prefetch_controls: Arc<Mutex<HashMap<String, (String, CancellationToken)>>>,
-    makefun: automation::AutomationEngine,
+    automation: automation::AutomationEngine,
     subagent_runs: Mutex<HashMap<String, subagent_background::LiveRun>>,
     /// The child of every message that is on its way to one.
     child_messages: Mutex<Vec<String>>,
+    /// The daemons of the children that wait for an answer, by child.
+    waiting_daemons: Mutex<HashMap<String, Arc<harness_tools::daemon::DaemonManager>>>,
     subagent_projections: Mutex<HashMap<String, Arc<Mutex<sessions::SubagentEventProjection>>>>,
     pending_submissions: Mutex<std::sync::Weak<Mutex<HashMap<String, usize>>>>,
     pub clock: Arc<dyn harness_types::Clock>,
@@ -532,6 +535,9 @@ impl RuntimeService {
     pub async fn shutdown(&self) {
         self.resume_frozen_commands();
         self.registry.stop_child_keepers();
+        let registry = Arc::clone(&self.registry);
+        off_worker(move || registry.waiting_daemons().keys().for_each(|child| _ = registry.end_waiting_daemons(child)))
+            .await;
         let sessions: Vec<_> = {
             let mut map = self.sessions.lock().expect("sessions");
             map.drain().map(|(_, st)| st).collect()

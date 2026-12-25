@@ -167,7 +167,7 @@ impl TurnTools {
             }
             None => {
                 let window;
-                (catalog, window) = step.window_between_turns(catalog).await;
+                (catalog, window) = step.window_of_client(catalog, None).await;
                 window
             }
         };
@@ -418,7 +418,7 @@ async fn turn_options(
 
     let live = claude.claude_session_id(sid);
     let native = live.as_deref().or(course.resumed()).filter(|_| !course.reset && course.rewind.is_none());
-    let own_window = tools.window.as_ref().filter(|window| !window.is_automatic());
+    let own_window = tools.window.as_ref().filter(|_| tools.window_catalog.is_some());
     // Never fall back to sending a safety retry in the blocked native window.
     if plan.safety_switch && (own_window.is_none() || native.is_none()) {
         return Err(ProviderError::Protocol {

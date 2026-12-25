@@ -155,7 +155,7 @@ impl RuntimeService {
         })?;
 
         if new_makefun {
-            self.registry.makefun.wake.notify_one();
+            self.registry.automation.wake.notify_one();
         }
         if features != before {
             self.follow_live(&before, &features).await;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::runtime_bridge::test_support::Fixture;
+use crate::runtime_bridge::test_support::{Fixture, SERVE};
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_server_is_started_read_restarted_and_stopped() {
@@ -9,11 +9,10 @@ async fn a_server_is_started_read_restarted_and_stopped() {
         let params = json!({ "session_id": sid, "daemon_id": "web", "action": action, "cmd": cmd });
         f.service.daemon_control(&f.admin, params)
     };
-    let serve = if cfg!(windows) { "echo ready && ping -n 60 127.0.0.1 >nul" } else { "echo ready && sleep 60" };
     assert_eq!(control("logs", None).unwrap_err().code, Error::not_found().code);
-    let started = control("start", Some(serve)).unwrap();
+    let started = control("start", Some(SERVE)).unwrap();
     assert_eq!((&started["ok"], &started["daemon"]["state"]), (&json!(true), &json!("running")));
-    assert_eq!(control("start", Some(serve)).unwrap_err().message, "DAEMON_ALREADY_RUNNING");
+    assert_eq!(control("start", Some(SERVE)).unwrap_err().message, "DAEMON_ALREADY_RUNNING");
     f.until("the first line of the server", || {
         control("logs", None).unwrap()["lines"][0].as_str().is_some_and(|line| line.trim() == "ready")
     })
@@ -21,7 +20,7 @@ async fn a_server_is_started_read_restarted_and_stopped() {
 
     // Without a command a restart runs the same one again.
     let restarted = control("restart", None).unwrap();
-    assert_eq!((&restarted["daemon"]["cmd"], &restarted["daemon"]["state"]), (&json!(serve), &json!("running")));
+    assert_eq!((&restarted["daemon"]["cmd"], &restarted["daemon"]["state"]), (&json!(SERVE), &json!("running")));
     assert_ne!(restarted["daemon"]["pid"], started["daemon"]["pid"]);
     assert_eq!(control("stop", None).unwrap()["daemon"]["state"], "stopped");
     let listed = f.service.daemon_list(json!({ "session_id": sid })).unwrap();

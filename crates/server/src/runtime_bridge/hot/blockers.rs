@@ -1,6 +1,7 @@
 //! What keeps this process from handing its work over.
 
 use super::*;
+use crate::runtime_bridge::subagent::waiting_daemons::count_running;
 
 /// At most five entries, then a count of the rest, so a deploy reason stays one readable line.
 pub(super) fn blocker_detail(items: &[String]) -> String {
@@ -17,7 +18,7 @@ pub(super) fn rendezvous_error(items: &[String]) -> String {
 
 impl RuntimeService {
     // A real browser process / running daemon cannot settle just because its owner is idle.
-    pub(super) fn persistent_hot_blocker(&self) -> Option<String> {
+    pub(in crate::runtime_bridge) fn persistent_hot_blocker(&self) -> Option<String> {
         for (sid, _, runner) in self.hot_sessions() {
             if runner.browser.local_process_active() {
                 return Some(format!("brain owns a running browser: session_id={sid}"));
@@ -29,7 +30,9 @@ impl RuntimeService {
                 return Some(format!("brain owns a running daemon: session_id={sid}"));
             }
         }
-        None
+        let waiting = self.registry.waiting_daemons();
+        let own = waiting.iter().find(|(_, daemons)| !daemons.keeper_owned() && count_running(daemons) > 0);
+        own.map(|(sid, _)| format!("brain owns a running daemon: session_id={sid}"))
     }
 
     /// Non-blocking snapshot of hot-deploy readiness and running background workload counts
@@ -47,7 +50,7 @@ impl RuntimeService {
         let active_sessions = self.sessions.lock().unwrap().len();
         let running_subagents = self.registry.subagent_runs.lock().unwrap().len();
         let mut running_background_jobs = 0usize;
-        let mut running_daemons = 0usize;
+        let mut running_daemons: usize = self.registry.waiting_daemons().values().map(|own| count_running(own)).sum();
         for (sid, _, runner) in &sessions {
             running_background_jobs += runner
                 .jobs

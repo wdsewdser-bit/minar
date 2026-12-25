@@ -92,18 +92,21 @@ impl Step {
         self.plan.keeper.parents.lock().expect("cache parents").insert(self.ids.session.clone(), snapshot);
     }
 
-    /// The tools of a turn with those of its window, when only the actor can open a new one, between two turns.
-    pub(super) async fn window_between_turns(
+    /// The tools of a turn with those of its window, on a channel whose client runs the loop of its model by itself. With
+    /// `in_turn`, the settings of the session, the model may ask for a new window before the turn is over: the actor then
+    /// ends the step of the client. Otherwise the next window begins with the next turn.
+    pub(super) async fn window_of_client(
         &self,
         catalog: PinnedBridgeCatalog,
+        in_turn: Option<&HarnessFeatures>,
     ) -> (PinnedBridgeCatalog, Option<Arc<WindowTurn>>) {
         let Some(store) = self.store() else { return (catalog, None) };
         let (plan, sid) = (&self.plan, &self.ids.session);
-        let mistake_notes = machine_mistake_notes_enabled(store);
-        let pinned = plan.bridge_mcp.pin_window_tools(sid, &catalog, WindowMode::BetweenTurns, mistake_notes);
+        let mode = if in_turn.is_some() { WindowMode::Actor } else { WindowMode::BetweenTurns };
+        let pinned = plan.bridge_mcp.pin_window_tools(sid, &catalog, mode, machine_mistake_notes_enabled(store));
         let Some((catalog, mistake_notes)) = pinned else { return (self.keep_catalog(catalog).await, None) };
         let catalog = self.keep_catalog(catalog).await;
-        let window = WindowTurn::automatic(
+        let mut window = WindowTurn::automatic(
             catalog.id.clone(),
             sid.clone(),
             self.ids.run.clone(),
@@ -112,6 +115,9 @@ impl Step {
             self.context_window(),
         )
         .with_mistake_trial(mistake_notes);
+        if let Some(features) = in_turn {
+            window = plan.bridge_mcp.window_in_turn(window, features);
+        }
         (catalog, Some(Arc::new(window)))
     }
 

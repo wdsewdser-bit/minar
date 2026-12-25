@@ -1,3 +1,5 @@
+[简体中文](zh-CN/context.md)
+
 # Context
 
 A model can hold only a limited amount of text. This page explains how Minar keeps a long conversation going, what survives, and what you can do so that
@@ -24,8 +26,8 @@ Two lines decide when it happens:
 
 | Line | Claude | Other channels | What happens there |
 |---|---|---|---|
-| `换窗软提醒阈值（%）` (soft) | 75 % | 65 % | The assistant is asked to write down its progress and to change windows at the next good moment |
-| `自动换窗阈值（%）` (upper) | 90 % | 75 % | Minar changes the window at the next safe point. While Claude is working on a turn, it asks Claude to do so, and does it itself only when the window is full |
+| `换窗软提醒阈值（%）` (soft) | 75% | 65% | The assistant is asked to write down its progress and to change windows at the next good moment |
+| `自动换窗阈值（%）` (upper) | 90% | 75% | Minar changes the window at the next safe point. While Claude is working on a turn, it asks Claude to do so, and does it itself only when the window is full |
 
 You can change both [in the settings](configuration.md#feature-switches). Lower values make each step cheaper, but the assistant has to look up details
 more often. The tab `上下文` of the inspector (`Ctrl+J`) shows how full the window is.
@@ -53,8 +55,8 @@ prove that something is done. A new window starts from these notes.
 You find it in the inspector, tab `账本`, with one card per task.
 
 - **Read along.** The cards show what the assistant believes to be true. If something is wrong, say so in the chat.
-- **Add a note.** `+ 新增约束` opens a small form. Choose the type (`约束` a rule, `进展` progress, `决策` a decision, `推理` a reason), write the note
-  and press `保存记录`. The assistant reads it when the next window starts. If it has to know right away, write it in the chat as well.
+- **Add a note.** `+ 新增约束` opens a small form. Choose the type (`约束` a rule, `进展` progress, `决策` a decision, `推理` a reason), write the note and press
+  `保存记录`. The assistant reads it when the next window starts. If it has to know right away, write it in the chat as well.
 - **Tidy up.** A single note can be marked as done (`完成`), opened again (`重开`) or deleted (`删除`).
 
 ### Standing requirements
@@ -67,8 +69,8 @@ session there is also the [task constraint](features.md#task-constraint).
 
 ## Pins
 
-A pinned message is part of every new window. Open the menu of the message and choose `钉住`; `取消钉住` removes the pin. The tab `账本` lists all pins
-under `已钉住`.
+A pinned message is part of every new window. Open the menu of the message and choose `钉住`; `取消钉住` removes the pin. The tab `账本` lists all pins under
+`已钉住`.
 
 Pin what must not get lost, such as a specification or a list of rules, but not everything: pins take up space in every window. A very long message is
 carried as an excerpt, together with the number under which the assistant finds the full text.
@@ -82,7 +84,7 @@ one again. A question like "What did we agree on for the date format?" works aft
 
 Images and screenshots stay in view until the window changes. After that:
 
-- **API providers and ChatGPT**: images that are older than three turns are replaced by one line of text. Images in pinned messages stay. The setting
+- **API providers and ChatGPT**: an image is replaced by one line of text once it is three turns old. Images in pinned messages stay. The setting
   `历史图片跨窗留存轮数` (`image_ttl_turns`) changes the number of turns.
 - **Claude**: a new window starts with text. The assistant can open its earlier screenshots again. If it still needs an image from you, attach it again.
 
@@ -91,11 +93,8 @@ Images and screenshots stay in view until the window changes. After that:
 Many projects keep rules for assistants in a file such as `CLAUDE.md` or `AGENTS.md`. Whether the assistant knows them depends on the channel:
 
 - **Claude with a subscription** reads the `CLAUDE.md` of the project by itself.
-- **On all other channels**, and on Claude with an API key, Minar does not read such files. Say it in your first message:
-
-  ```text
-  Read AGENTS.md first and add its rules to your standing requirements.
-  ```
+- **On all other channels**, and on Claude with an API key, Minar does not read such files. Say it in your first message: "Read `AGENTS.md` first and add
+  its rules to your standing requirements."
 
 ## Cache keepalive
 
@@ -120,7 +119,7 @@ Minar sends nothing when
 - a turn is running, because its requests keep the cache alive
 - less than 1,024 tokens are cached
 - three requests in a row failed or found no cache
-- 90 % of a subscription limit is used
+- 90% of a subscription limit is used
 - the cache has already expired. The next message builds it again.
 
 A session that waits for a subscription limit to reset is kept alive until it continues, even if that takes more requests than the maximum.
@@ -129,7 +128,11 @@ AGY and the interactive Claude CLI have no cache keepalive.
 
 ### Values for single providers and models
 
-The JSON field takes these entries. Use the IDs of the provider and the model; an entry for a model wins over one for its provider.
+The quickest way is `共享模型池` in the settings: every provider and every model there has three small fields for how long its cache lives, the time between two
+requests, and how often in a row. Point at a field to see what it does.
+
+The JSON field holds the same values, plus those of models that are not in the pool. Use the IDs of the provider and the model; an entry for a model wins
+over one for its provider.
 
 | Field | Value |
 |---|---|

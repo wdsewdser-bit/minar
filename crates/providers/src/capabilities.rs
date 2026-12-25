@@ -31,7 +31,7 @@ pub use entry::{
 pub(crate) use levels::claude_thinking_budget;
 pub use levels::{
     advertised_upper_effort, derive_display_name, fold_model_id, levels_from_thinking_mode,
-    resolve_openai_reasoning_effort, should_fold_variants, split_effort_variant, thinking_level_suffix,
+    resolve_openai_reasoning_effort, should_fold_variants, split_effort_variant,
 };
 
 /// Cache TTL of a native API in seconds (5m at Anthropic).

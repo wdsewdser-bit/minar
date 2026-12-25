@@ -422,7 +422,7 @@ export async function main(argv) {
     compare: ["base", "candidate", "change"],
     repeat: ["base", "candidate", "change"],
   }[mode];
-  if (!flags) throw new Error("use plan, actual, compare or repeat (see scripts/bench/eval-manifest.md)");
+  if (!flags) throw new Error("use plan, actual, compare or repeat (see docs/development/benchmarks-tools.md)");
   const options = Object.fromEntries(
     flags.map((f) => [f, { type: "string", multiple: mode === "repeat" && f !== "change" }]),
   );

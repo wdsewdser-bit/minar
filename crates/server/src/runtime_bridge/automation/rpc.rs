@@ -122,7 +122,7 @@ impl RuntimeService {
                 Ok(json!({ "automation": shown }))
             })
         })?;
-        self.registry.makefun.wake.notify_one();
+        self.registry.automation.wake.notify_one();
         Ok(out)
     }
 
@@ -150,7 +150,7 @@ impl RuntimeService {
                 Ok(json!({ "id": id, "deleted": deleted }))
             })
         })?;
-        self.registry.makefun.wake.notify_one();
+        self.registry.automation.wake.notify_one();
         Ok(out)
     }
 
@@ -158,7 +158,7 @@ impl RuntimeService {
     pub async fn automation_run(&self, device: &Device, params: Value) -> Result<Value> {
         device.require(harness_types::DeviceScope::Send)?;
         let cmd = parse_idempotent_command(device, "automation.run", &params)?;
-        let _one_at_a_time = self.registry.makefun.manual_run.lock().await;
+        let _one_at_a_time = self.registry.automation.manual_run.lock().await;
         if let Some(replayed) = persistence::lookup_dedupe_async(&self.store, &cmd).await? {
             return Ok(replayed);
         }
