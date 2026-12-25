@@ -33,9 +33,13 @@ const HISTORY_ROWS: &str = "FROM event e LEFT JOIN message m
       AND e.seq BETWEEN ?3 AND ?4";
 const TASK_ID_MAX_BYTES: usize = 100;
 const TITLE_MAX_BYTES: usize = 240;
-const TEXT_MAX_BYTES: usize = 1_800;
-const NEXT_STEP_MAX_BYTES: usize = 1_200;
-const STANDING_MAX_BYTES: usize = 3_000;
+// Fixed, not scaled to the window: what must be remembered depends on the task.
+// In real multi-day sessions the earlier limits (1800/1200/1200/3000) made the
+// model shorten its notes to fit; Chinese text takes three bytes per character.
+const TEXT_MAX_BYTES: usize = 3_600;
+const NEXT_STEP_MAX_BYTES: usize = 2_400;
+const WORK_STYLE_MAX_BYTES: usize = 3_000;
+const STANDING_MAX_BYTES: usize = 6_000;
 /// Shown in the field description and again when a write is refused as too long.
 const STANDING_FULL_HINT: &str = "near the limit, do not drop any: merge rules that matter only for one kind of work and have a source into one line saying what to read before that work ('before editing X, read A and B'), with a file path or history [#N] as the source. Keep rules for every step, and rules without a source, in full.";
 const ANCHOR_PATH_MAX_BYTES: usize = 350;
@@ -76,7 +80,7 @@ pub(super) fn definitions() -> Vec<Value> {
         ),
         def(
             "ledger_append",
-            "Append a durable task update. in_progress requires next_step; done requires successful tool evidence numbers from [#N]. For a pending edit give workspace-relative anchors (path and unique exact text). To record a settled decision prefix text with 'Decision: '. For a checkpoint in the middle of a window, set add: true and send only what is new. Before a window switch, record in work_style what the next window would otherwise have to relearn; carry forward what still applies. Rules that later work must keep go in standing, not only in work_style: before a switch, check that it holds every lasting rule you read in this window.",
+            "Append a durable task update. in_progress requires next_step; done requires successful tool evidence numbers from [#N]. For a pending edit give workspace-relative anchors (path and unique exact text). To record a settled decision prefix text with 'Decision: '. For a checkpoint in the middle of a window, set add: true and send only what is new. Before a window switch, record in work_style what the next window would otherwise have to relearn; carry forward what still applies. Rules that later work must keep go in standing, not only in work_style: before a switch, check that it holds every lasting rule you read in this window. Size limits are ceilings, not targets: write only what a later window will use.",
             json!({
                 "task_id": byte_string(TASK_ID_MAX_BYTES),
                 "title": byte_string(TITLE_MAX_BYTES),
@@ -85,7 +89,7 @@ pub(super) fn definitions() -> Vec<Value> {
                 "add": {"type":"boolean","description":"true: text, work_style and standing hold only new lines, which are added below what this task already has; do not repeat it. Omit it to replace those fields, for example to condense them or drop outdated lines. Omitted work_style and standing are always kept."},
                 "next_step": byte_string(NEXT_STEP_MAX_BYTES),
                 "continue_after_turn": {"type":"boolean","description":"Only for an unfinished, already authorized next_step: request a fresh window after this turn if context is high. It is honored only when context is already high at call time; otherwise the reply says continue_after_turn_not_armed and no wake will follow, so keep working on next_step in this same turn and do not stop early. Never use when done, blocked or awaiting a decision. Each further wake requires a new checkpoint and concrete progress."},
-                "work_style": {"type":"string","description":format!("Optional notes for the next window, which will not remember this one: reusable experience it would otherwise relearn. Include the working method that worked (what can be batched or run in parallel, what needs ordered execution or its own result) and the observations behind it, such as typical output sizes, pitfalls hit and checks that proved reliable. Record facts and reasons, not a fixed batch size. Also note what upcoming work needs from code and documents already read (key signatures, data shapes, where they are, the gist of finished documents): a new window starts blank and pays for every reread. Keep it brief, without large code excerpts. Maximum {NEXT_STEP_MAX_BYTES} UTF-8 bytes.")},
+                "work_style": {"type":"string","description":format!("Optional notes for the next window, which will not remember this one: reusable experience it would otherwise relearn. Include the working method that worked (what can be batched or run in parallel, what needs ordered execution or its own result) and the observations behind it, such as typical output sizes, pitfalls hit and checks that proved reliable. Record facts and reasons, not a fixed batch size. Also note what upcoming work needs from code and documents already read (key signatures, data shapes, where they are, the gist of finished documents): a new window starts blank and pays for every reread. Keep it brief, without large code excerpts. Maximum {WORK_STYLE_MAX_BYTES} UTF-8 bytes.")},
                 "standing": {"type":"string","description":format!("Optional. In your own words, record the rules that later work must keep and that a fresh window would not know, plus the self-check commands to run at every step. The user's request is carried into fresh windows by itself (whole up to 8 KB), so do not copy its rules here, or write that they always apply, unless it is longer: a later instruction or assigned work item may replace one of them. What gets lost is what you learn on the way: conventions and decisions stated in documents, discussions, tickets, code comments or tool output. Whenever you read one that also binds later work, add it, even if the current step does not touch it: one line each, the concrete rule and its source path. Never write progress. For a long task, start it the first time you record progress. It is carried forward unchanged when you omit it, and shown to you verbatim at the start of every fresh window; writing a new value replaces the old one, so keep every item that still applies and drop what was revoked. Write rules out in full while they fit; {STANDING_FULL_HINT} Maximum {STANDING_MAX_BYTES} UTF-8 bytes.")},
                 "anchors": {"type":"array","items":{"type":"object","properties":{
                     "path": byte_string(ANCHOR_PATH_MAX_BYTES),
@@ -206,7 +210,7 @@ pub(crate) fn tool(name: &str) -> bool {
     )
 }
 
-const LEDGER_BYTES: usize = 24 * 1024;
+const LEDGER_BYTES: usize = 48 * 1024;
 const HANDOFF_BYTES: usize = 96 * 1024;
 const HANDOFF_NEXT: &str = "\n\nNow carry out the next authorized unfinished step in the ledger; if none remains, report the result or blocker to the user. Start from the ledger notes and read only the part you are about to change, whole files only when that is not enough. Notes may be stale: check the exact lines before editing; never edit from a note alone.";
 
@@ -1518,6 +1522,7 @@ impl WindowTurn {
                 }
             }
             "ledger_append" => {
+                let refused_task = input["task_id"].as_str().map(|id| id.chars().take(TASK_ID_MAX_BYTES).collect::<String>());
                 let result = async {
                     // This is a one-turn control, not project memory and not a
                     // durable instruction to every reader of this task ledger.
@@ -1632,7 +1637,7 @@ impl WindowTurn {
                     if add {
                         result["stored_bytes"] = json!({
                             "text": format!("{}/{TEXT_MAX_BYTES}", entry.text.len()),
-                            "work_style": format!("{}/{NEXT_STEP_MAX_BYTES}", entry.work_style.len()),
+                            "work_style": format!("{}/{WORK_STYLE_MAX_BYTES}", entry.work_style.len()),
                             "standing": format!("{}/{STANDING_MAX_BYTES}", entry.standing.len()),
                         });
                     }
@@ -1650,7 +1655,11 @@ impl WindowTurn {
                     }
                     Ok(result)
                 }.await;
-                if result.is_err() { state.batch_ledger_failed = true; }
+                if let Err(error) = &result {
+                    state.batch_ledger_failed = true;
+                    // Refusals were invisible in the event log, so limits that are too tight looked fine.
+                    let _ = self.event("context.bridge_ledger_refused", json!({"task_id":refused_task,"error":error}));
+                }
                 result
             }
             "ledger_read" => {
@@ -2320,7 +2329,7 @@ impl Entry {
                 return Err(format!("Invalid {name}"));
             }
         }
-        check_bytes("work_style", &self.work_style, NEXT_STEP_MAX_BYTES)?;
+        check_bytes("work_style", &self.work_style, WORK_STYLE_MAX_BYTES)?;
         check_bytes("standing", &self.standing, STANDING_MAX_BYTES)
             .map_err(|e| format!("{e}. Nothing was saved. Rewrite it: {STANDING_FULL_HINT}"))?;
         if !matches!(

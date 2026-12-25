@@ -159,9 +159,9 @@ fn ledger_schema_advertises_the_validator_utf8_byte_boundaries() {
     for (property, field, limit) in [
         ("/task_id", "/task_id", 100),
         ("/title", "/title", 240),
-        ("/text", "/text", 1800),
-        ("/next_step", "/next_step", 1200),
-        ("/work_style", "/work_style", NEXT_STEP_MAX_BYTES),
+        ("/text", "/text", TEXT_MAX_BYTES),
+        ("/next_step", "/next_step", NEXT_STEP_MAX_BYTES),
+        ("/work_style", "/work_style", WORK_STYLE_MAX_BYTES),
         ("/standing", "/standing", STANDING_MAX_BYTES),
         ("/anchors/items/properties/path", "/anchors/0/path", 350),
         ("/anchors/items/properties/text", "/anchors/0/text", 600),
@@ -551,12 +551,12 @@ async fn failed_ledger_vetoes_only_this_batch_but_not_the_hard_limit() {
     let boundary = |native| json!({"op":"prepare","native":native});
     let commit = |native, plan: &Value| json!({"op":"commit","native":native,"token":plan["token"]});
     let good = || json!({"task_id":"t","title":"Work","status":"in_progress","text":"checkpoint","next_step":"verify"});
-    let bad = || json!({"task_id":"t","title":"Work","status":"in_progress","text":"字".repeat(601),"next_step":"retry"});
+    let bad = || json!({"task_id":"t","title":"Work","status":"in_progress","text":"字".repeat(TEXT_MAX_BYTES / 3 + 1),"next_step":"retry"});
     // A fresh durable checkpoint must not mask a failed update, in either tool ordering.
     turn.observe(&json!({"native":"old","request":"m0","tokens":50})).await.unwrap();
     assert_eq!(turn.execute_tool(&reg, "ledger_append", good()).await.unwrap()["recorded"], true);
     let error = turn.execute_tool(&reg, "ledger_append", bad()).await.unwrap_err();
-    assert_eq!(error, "text is 1803 UTF-8 bytes; maximum is 1800 bytes");
+    assert_eq!(error, format!("text is {} UTF-8 bytes; maximum is {TEXT_MAX_BYTES} bytes", TEXT_MAX_BYTES + 3));
     assert_eq!(turn.execute_tool(&reg, "context", request()).await.unwrap_err(), LEDGER_BATCH_FAILED);
     assert_eq!(turn.control(&reg, boundary("old")).await.unwrap()["switch"], false);
 
@@ -1036,6 +1036,10 @@ async fn checkpoint_can_add_lines_and_omitted_notes_are_kept() {
     assert!(now.get("add").is_none());
     let err = turn.execute_tool(&reg, "ledger_append", entry(json!({"text":"x".repeat(TEXT_MAX_BYTES), "add":true}))).await.unwrap_err();
     assert!(err.contains("Nothing was saved") && err.contains("without add"), "{err}");
+    let refused: String = turn.store.read_with(|c| Ok(c.query_row(
+        "SELECT payload_json FROM event WHERE type='context.bridge_ledger_refused'", [], |r| r.get(0))?)).unwrap();
+    let refused: Value = serde_json::from_str(&refused).unwrap();
+    assert_eq!((&refused["task_id"], &refused["error"]), (&json!("task"), &json!(err)));
     turn.execute_tool(&reg, "ledger_append", entry(json!({"text":"Decision: use B", "add":true}))).await.unwrap();
     assert_eq!(latest()["text"], "Decision: use B");
     turn.execute_tool(&reg, "ledger_append", entry(json!({"text":"All condensed"}))).await.unwrap();
