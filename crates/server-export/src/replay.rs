@@ -4,8 +4,9 @@ use harness_server_core::{
     message_projection, prefetch_contract, text_decode, Error, Result,
 };
 use harness_store::{
+    event_log::{append_in_tx, AppendedEvent, NewEvent},
     part_compaction::{self, coalesce_part, slice_event, EventBounds},
-    Store,
+    Store, StoreError,
 };
 pub use harness_types::events::LiveBlock;
 use harness_types::DeviceScope;
@@ -293,6 +294,21 @@ fn notify(method: &str, params: Value) -> Value {
 fn budget() -> Error {
     Error::rpc(-32008, "BUDGET_EXHAUSTED")
 }
+/// Puts a new session on the global stream, so that the devices that follow it (phones) subscribe to the session too.
+pub fn list_session_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    event_id: &str,
+    session_id: &str,
+    title: &str,
+    at_ms: i64,
+) -> std::result::Result<AppendedEvent, StoreError> {
+    let title: String = title.chars().take(200).collect();
+    let payload = json!({ "session_id": session_id, "title": title });
+    let kind = "session.listed";
+    let event =
+        NewEvent { event_id, stream_id: "global", kind, at_ms, operation_id: None, run_id: None, payload: &payload };
+    append_in_tx(tx, &event)
+}
 /// Historical/reconnected clients get the persisted turn quota reading with the terminal event.
 pub fn project_run_quota_end(store: &Store, event: &mut Value) {
     let (Some(sid), Some(run)) = (event["stream_id"].as_str(), event["run_id"].as_str()) else {
@@ -384,8 +400,8 @@ impl Dispatcher {
 
     pub fn enqueue_stream_part(
         &self,
-        op: impl Fn(&rusqlite::Transaction<'_>) -> std::result::Result<(), harness_store::StoreError> + Send + 'static,
-        done: impl FnOnce(std::result::Result<(), harness_store::StoreError>) + Send + 'static,
+        op: impl Fn(&rusqlite::Transaction<'_>) -> std::result::Result<(), StoreError> + Send + 'static,
+        done: impl FnOnce(std::result::Result<(), StoreError>) + Send + 'static,
     ) -> Result<()> {
         // Do not capture a Store handle in its own writer callback.
         let changes = self.changes.clone();
@@ -542,10 +558,6 @@ impl Dispatcher {
         self.notify_change();
         Ok(result)
     }
-    /// 会话目录变更：在新会话自己的 stream 之外，再往 global 里放一条 session.listed，
-    /// 让订阅了 global 的其他设备（手机）知道要补订阅这个会话。同一会话只写一次。
-    /// Session directory event: besides the session's own stream, mirror a session.listed into
-    /// global so other devices (phones) subscribed to global learn about the new session. Idempotent.
     pub fn remove_session_live(&self, session_id: &str) {
         let mut state = self.state.lock().expect("dispatcher");
         state.live.retain(|_, b| b.session_id != session_id);
@@ -553,13 +565,12 @@ impl Dispatcher {
         self.content_cursor.lock().expect("content cursor").take_if(|c| c.sid == session_id);
         self.notify_change();
     }
+    /// Tells the devices that follow the global stream about a new session, once per session.
     pub fn publish_session_listed(&self, session_id: &str, title: &str, at_ms: i64) -> Result<()> {
         if session_id.is_empty() || session_id == "global" {
             return Err(Error::invalid());
         }
-        let id = session_id.to_owned();
-        let title: String = title.chars().take(200).collect();
-        let event_id = random_secret()?;
+        let (id, title, event_id) = (session_id.to_owned(), title.to_owned(), random_secret()?);
         self.store.write_with(move |tx, _| {
             let exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id='global' AND type='session.listed' AND json_extract(payload_json,'$.session_id')=?1)",
@@ -567,15 +578,7 @@ impl Dispatcher {
                 |r| r.get(0),
             )?;
             if !exists {
-                tx.execute("UPDATE stream SET last_seq=last_seq+1 WHERE id='global'", [])?;
-                let seq: i64 =
-                    tx.query_row("SELECT last_seq FROM stream WHERE id='global'", [], |r| {
-                        r.get(0)
-                    })?;
-                tx.execute(
-                    "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json) VALUES (?1,'global',?2,'session.listed',1,?3,?4)",
-                    (&event_id, seq, at_ms, json!({"session_id": id, "title": title}).to_string()),
-                )?;
+                list_session_in_tx(tx, &event_id, &id, &title, at_ms)?;
             }
             Ok(())
         })?;
@@ -1253,7 +1256,7 @@ impl Dispatcher {
                         let event=event?;
                         let size=if meta.is_some() {serde_json::to_vec(&event)?.len()} else {raw.len()};
                         if bytes+size>PAGE_BYTES-2048 {return Ok((Some(out),last,false,read+1,decoded,requested,floor));}
-                        let gseq=event["gseq"].as_str().and_then(|s|s.parse::<u64>().ok()).ok_or_else(|| harness_store::StoreError::InvalidArgument("invalid stored gseq".into()))?;
+                        let gseq=event["gseq"].as_str().and_then(|s|s.parse::<u64>().ok()).ok_or_else(|| StoreError::InvalidArgument("invalid stored gseq".into()))?;
                         let added=event["data"]["text"].as_str().map_or(0,str::len);
                         if merge && out.last_mut().is_some_and(|previous|coalesce_part(previous,&event)) {
                             bytes+=added;
