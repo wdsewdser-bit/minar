@@ -54,6 +54,7 @@ where
         self.settle_tool_results(&mut turn, executed, skipped).await;
 
         if turn.end_reason.as_deref() == Some("user_steered") {
+            let Some(mut turn) = self.decide_window(turn).await else { return };
             turn.closed_for_steer = true;
             turn.cancel.cancel();
             self.finish_turn(turn, RunStatus::Cancelled, None).await;
@@ -66,6 +67,7 @@ where
         }
         if self.queued_input_needs_its_own_run(&turn) {
             // The tool results are complete; the queued input follows them in the next run.
+            let Some(mut turn) = self.decide_window(turn).await else { return };
             turn.end_reason = Some("batch_boundary".to_string());
             self.finish_turn(turn, RunStatus::Succeeded, None).await;
             return;
@@ -181,14 +183,23 @@ where
         self.continue_after_tools(turn).await;
     }
 
-    async fn continue_after_tools(&mut self, mut turn: ActiveTurn) {
-        if let Err(error) = self.maybe_roll_over(&mut turn, Boundary::Tools).await {
-            self.finish_turn(turn, RunStatus::Failed, Some(error.to_string())).await;
-            return;
-        }
+    async fn continue_after_tools(&mut self, turn: ActiveTurn) {
+        let Some(mut turn) = self.decide_window(turn).await else { return };
         self.state = SessionActorState::Running;
         turn.tool_boundary = true;
         self.go_on(turn).await;
+    }
+
+    /// After a complete batch: opens the new window if the model has asked for it or the old one is full. A run that
+    /// ends here does it too, because the next run knows nothing of the request. `None`: the turn has failed.
+    async fn decide_window(&mut self, mut turn: ActiveTurn) -> Option<ActiveTurn> {
+        match self.maybe_roll_over(&mut turn, Boundary::Tools).await {
+            Ok(_) => Some(turn),
+            Err(error) => {
+                self.finish_turn(turn, RunStatus::Failed, Some(error.to_string())).await;
+                None
+            }
+        }
     }
 }
 

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::runtime_bridge::backend_streams::tests::poll_with_a_busy_writer;
+use harness_runtime::TurnOutcome;
 
 // A recovery trigger carries the exhausted member's account and route, not
 // a model override for the actor that consumes the notification.
@@ -214,9 +215,9 @@ async fn native_completion_is_queued_while_the_turn_runs() {
     f.shutdown().await;
 }
 
-/// The run does not go on to its next model step with a finished command still waiting behind it.
-#[harness_fixture_test::test]
-async fn a_finished_command_is_delivered_after_the_current_tool_batch() {
+/// A run whose first answer makes these calls. A command ends before their results are there, so its notice waits for
+/// the end of the batch. Returns the run, and what the model was sent in all.
+async fn a_command_ends_during(calls: Vec<ModelEvent>) -> (Fixture, String, TurnOutcome, Vec<PreparedRequest>) {
     let f = Fixture::new();
     let sid = f.create();
     let handle = f.service.ensure_session(&sid).unwrap();
@@ -225,11 +226,7 @@ async fn a_finished_command_is_delivered_after_the_current_tool_batch() {
     let release = Arc::new(tokio::sync::Notify::new());
     *f.model.pause_after_first.lock().unwrap() = Some(release.clone());
     f.model.scripts.lock().unwrap().extend([
-        vec![ModelEvent::ToolCall {
-            call_id: CallId::new("read-missing"),
-            name: "read".into(),
-            input: json!({"path":"missing-file"}),
-        }],
+        calls,
         vec![ModelEvent::TextDelta { text: "notice handled".into() }],
         vec![ModelEvent::TextDelta { text: "LATER_STEP_OF_THE_FIRST_RUN".into() }],
     ]);
@@ -237,20 +234,12 @@ async fn a_finished_command_is_delivered_after_the_current_tool_batch() {
     let id =
         jobs.register_bridge_job(JobKind::Exec, "mid-run completion".into(), CancelToken::new(), "detached-origin");
     assert!(jobs.promote(&id).unwrap());
-    jobs.finish_job_with_result(
-        &id,
-        JobState::Succeeded,
-        Some(0),
-        vec![],
-        None,
-        Some("MID_RUN_COMMAND_OUTPUT".into()),
-        0,
-    );
+    let output = Some("MID_RUN_COMMAND_OUTPUT".into());
+    jobs.finish_job_with_result(&id, JobState::Succeeded, Some(0), vec![], None, output, 0);
     queued_behind_the_run(&f, &sid, &handle).await;
     release.notify_one();
     let first = first.await.unwrap().unwrap();
     assert_eq!(first.status, RunStatus::Succeeded);
-    assert_eq!(first.tool_outputs.len(), 1, "the tool batch in flight was completed first");
     assert!(
         first.events.iter().any(|event| matches!(event,
         PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")),
@@ -260,6 +249,19 @@ async fn a_finished_command_is_delivered_after_the_current_tool_batch() {
     wait_round(&mut rounds, 1).await;
     let requests = f.model.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 2, "the first run must not request another model step before the notice");
+    (f, sid, first, requests)
+}
+
+fn call(id: &str, name: &str, input: Value) -> ModelEvent {
+    ModelEvent::ToolCall { call_id: CallId::new(id), name: name.into(), input }
+}
+
+/// The run does not go on to its next model step with a finished command still waiting behind it.
+#[harness_fixture_test::test]
+async fn a_finished_command_is_delivered_after_the_current_tool_batch() {
+    let calls = vec![call("read-missing", "read", json!({"path":"missing-file"}))];
+    let (f, _, first, requests) = a_command_ends_during(calls).await;
+    assert_eq!(first.tool_outputs.len(), 1, "the tool batch in flight was completed first");
     let sent = serde_json::to_string(&requests[1].messages).unwrap();
     let (tool_at, notice_at) = (
         sent.find("read-missing").expect("tool batch kept in context"),
@@ -267,6 +269,20 @@ async fn a_finished_command_is_delivered_after_the_current_tool_batch() {
     );
     assert!(tool_at < notice_at, "the notice follows the finished tool batch");
     assert!(sent.contains("continue that work"), "the model is told it may be mid-task");
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
+async fn a_notice_is_delivered_in_the_window_that_the_model_asked_for_in_the_same_batch() {
+    let ledger =
+        json!({"task_id":"t","title":"Task","status":"in_progress","text":"Did part one","next_step":"Do part two"});
+    let calls = vec![call("save", "ledger_append", ledger), call("switch", "context", json!({"action":"new"}))];
+    let (f, sid, first, requests) = a_command_ends_during(calls).await;
+    assert!(first.tool_outputs.iter().all(|output| !output.is_error), "{:?}", first.tool_outputs);
+    assert_eq!(f.events(&sid, "context.api_window").len(), 1);
+    let sent = serde_json::to_string(&requests[1].messages).unwrap();
+    let (window, notice) = (sent.find("[Harness context handoff"), sent.find("MID_RUN_COMMAND_OUTPUT"));
+    assert!(window.is_some() && window < notice, "{sent}");
     f.shutdown().await;
 }
 

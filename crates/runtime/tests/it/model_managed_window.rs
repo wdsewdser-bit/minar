@@ -1,21 +1,23 @@
 //! Model-managed windows force only past the limit.
 use crate::fake::{FakeBackend, FakeStepScript};
+use crate::support::scripted::BarrierToolRunner;
 use crate::support::{add_session, temp_store};
 use harness_context::HandoffAction;
 use harness_runtime::actor::{BoxFuture, ModelStream, ToolExecResult};
 use harness_runtime::{
-    ContextAssemblyConfig, RuntimeBackend, SessionActorConfig, SessionActorHandle, TierRouterConfig, ToolRunner,
-    TowerEngine, TurnRequest,
+    ContextAssemblyConfig, InputDisposition, InputPolicy, RuntimeBackend, SessionActorConfig, SessionActorHandle,
+    TierRouterConfig, ToolRunner, TowerEngine, TurnRequest, WindowBoundary, WindowVerdict,
 };
 use harness_store::event_log::{append_in_tx, NewEvent};
 use harness_store::Store;
 use harness_types::{
     CallId, ChannelKind, HarnessFeatures, ModelEvent, PreparedRequest, ProviderError, ProviderId, RequestCapabilities,
-    SessionId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget, WorkspaceId,
+    RunId, SessionId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget, WorkspaceId,
 };
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 #[test]
@@ -171,4 +173,84 @@ async fn only_a_run_that_can_open_a_window_itself_waits_until_its_window_is_full
         actor.shutdown().await.unwrap();
         assert_eq!(after == before, waits, "{channel:?}");
     }
+}
+
+/// The model asks for a new window with its tool call, and the controller allows it after the batch.
+struct AsksForWindow(BarrierToolRunner);
+
+impl ToolRunner for AsksForWindow {
+    fn execute(
+        &self,
+        call: CallId,
+        name: String,
+        input: Value,
+        cancel: CancellationToken,
+    ) -> BoxFuture<ToolExecResult> {
+        self.0.execute(call, name, input, cancel)
+    }
+    fn window_boundary(&self, _: &RunId, _: WindowBoundary) -> BoxFuture<Option<WindowVerdict>> {
+        Box::pin(async { Some(WindowVerdict::Switch) })
+    }
+    fn window_switched(&self, _: &RunId, _: Vec<(String, Value)>) -> BoxFuture<Option<String>> {
+        Box::pin(async { Some("NEW_WINDOW".to_owned()) })
+    }
+}
+
+/// While the model asks for a new window, an input arrives: with a policy it is a message, without one a notice. The
+/// model has to read it in the new window.
+async fn the_input_is_read_in_the_new_window(config: SessionActorConfig, policy: Option<InputPolicy>) {
+    let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let asks = BarrierToolRunner::new(started.clone(), release.clone(), ToolExecResult::ok_readonly("asked"));
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![(CallId::new("switch"), "context".into(), json!({"action":"new"}))]),
+        FakeStepScript::text("done"),
+    ]);
+    let actor = SessionActorHandle::spawn(config, backend.clone(), Arc::new(AsksForWindow(asks))).unwrap();
+    let run = actor.submit_turn_channel(TurnRequest::new("long task")).await.unwrap();
+    started.notified().await;
+    let input = TurnRequest::new("NEXT_INPUT");
+    let next_run = match policy {
+        Some(policy) => {
+            let (disposition, prepare, next) = actor.admit_turn(input.clone(), policy).await.unwrap();
+            release.notify_one();
+            (disposition.await.unwrap() == InputDisposition::Prepare).then(|| {
+                prepare.send(input).unwrap();
+                next
+            })
+        }
+        None => {
+            let next = actor.submit_turn_channel(input).await.unwrap();
+            release.notify_one();
+            Some(next)
+        }
+    };
+    run.await.unwrap().unwrap();
+    if let Some(next) = next_run {
+        next.await.unwrap().unwrap();
+    }
+    actor.shutdown().await.unwrap();
+
+    let requests = backend.recorded_requests();
+    assert_eq!(requests.len(), 2, "one before the batch and one after it");
+    let sent = serde_json::to_string(&requests[1].messages).unwrap();
+    let (window, input) = (sent.find("NEW_WINDOW"), sent.find("NEXT_INPUT"));
+    assert!(window.is_some() && window < input, "{sent}");
+}
+
+#[tokio::test]
+async fn a_queued_notice_does_not_take_away_the_window_that_the_model_asked_for() {
+    the_input_is_read_in_the_new_window(config("notice").0, None).await;
+}
+
+#[tokio::test]
+async fn a_steer_does_not_take_away_the_window_that_the_model_asked_for() {
+    the_input_is_read_in_the_new_window(config("steer").0, Some(InputPolicy::Steer)).await;
+}
+
+/// Its message goes out with the next step of the same run.
+#[tokio::test]
+async fn a_message_to_a_child_does_not_take_away_the_window_that_it_asked_for() {
+    let child = config("child").0.with_in_turn_rollovers(2, None, json!({"tools":[]}));
+    the_input_is_read_in_the_new_window(child, Some(InputPolicy::Queue)).await;
 }
