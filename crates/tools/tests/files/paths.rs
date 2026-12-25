@@ -6,7 +6,7 @@ use std::path::Path;
 use harness_tools::{GrepOptions, ReadOptions, ToolsError, WriteOptions};
 use harness_types::RejectionCode;
 
-use super::support::TestFixture;
+use super::support::{forced, TestFixture};
 
 /// A link to a directory; a junction where Windows allows no symbolic link.
 fn link_dir(link: &Path, target: &Path) -> Result<(), String> {
@@ -94,6 +94,34 @@ fn symlink_and_junction_are_skipped_by_grep_and_checked_against_workspace_root()
     // 3. A link inside the workspace is resolved to the real path for reads and writes.
     let read_in = gw.read("link_in/real.rs", ReadOptions::default()).expect("read through inside link succeeds");
     assert_eq!(read_in.path, "inside_target/real.rs");
+}
+
+/// `/tmp` of macOS is a link to `/private/tmp`, and a session has the real name of its workspace.
+#[test]
+fn an_absolute_path_may_name_the_workspace_through_a_link() {
+    let fx = TestFixture::new();
+    fx.seed_file("src/a.txt", b"a\n");
+    fs::write(fx._tmp.path().join("outside.txt"), "outside").unwrap();
+    let links = tempfile::tempdir().unwrap();
+    let alias = links.path().join("alias");
+    link_dir_as_junction(&alias, fx._tmp.path()).unwrap();
+    let workspace = alias.join("workspace");
+    let named = |path: &str| workspace.join(path).to_str().unwrap().to_owned();
+    // The target of this link has the other name as well.
+    link_dir(&fx.workspace_root.join("link"), &workspace.join("src")).unwrap();
+
+    let mut gw = fx.gateway();
+    for path in [named("src/a.txt"), named("src/gone/../a.txt"), "link/a.txt".into(), named("link/a.txt")] {
+        assert_eq!(gw.read(&path, ReadOptions::default()).expect(&path).path, "src/a.txt");
+    }
+    let written = gw.write(&named("new/folder/b.txt"), "b", WriteOptions::default()).unwrap();
+    assert_eq!((written.path.as_str(), fx.read_disk("new/folder/b.txt")), ("new/folder/b.txt", b"b".to_vec()));
+
+    for outside in [alias.join("outside.txt"), alias.join("gone/new.txt"), workspace.join("../outside.txt")] {
+        let refused = gw.write(outside.to_str().unwrap(), "x", forced()).unwrap_err();
+        assert!(matches!(refused, ToolsError::PathEscape { .. }), "{outside:?}: {refused:?}");
+    }
+    assert_eq!(fs::read_to_string(fx._tmp.path().join("outside.txt")).unwrap(), "outside");
 }
 
 #[test]

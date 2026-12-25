@@ -574,9 +574,10 @@ fn render_bash(
                         format!("[bash timed out after {} ms with no captured output]", outcome.duration_ms)
                     }
                     ExecStatus::Cancelled => "[bash cancelled with no captured output]".to_owned(),
-                    ExecStatus::Failed => {
-                        format!("[bash exited with code {:?} and no captured output]", outcome.exit_code)
-                    }
+                    ExecStatus::Failed => match outcome.exit_code {
+                        Some(code) => format!("[bash exited with code {code} and no captured output]"),
+                        None => "[bash ended with no captured output]".to_owned(),
+                    },
                     ExecStatus::Succeeded => unreachable!(),
                 }
             } else {

@@ -288,183 +288,39 @@ class GuestBuffer extends _Uint8Array {
   includes(value, byteOffset = 0, encoding = "utf8") {
     return this.indexOf(value, byteOffset, encoding) !== -1;
   }
+}
 
-  _dv() {
-    return new _DataView(this.buffer, this.byteOffset, this.byteLength);
-  }
-  readUInt8(offset = 0) {
-    return this._dv().getUint8(offset);
-  }
-  readUint8(offset = 0) {
-    return this._dv().getUint8(offset);
-  }
-  readInt8(offset = 0) {
-    return this._dv().getInt8(offset);
-  }
-  readUInt16BE(offset = 0) {
-    return this._dv().getUint16(offset, false);
-  }
-  readUint16BE(offset = 0) {
-    return this._dv().getUint16(offset, false);
-  }
-  readUInt16LE(offset = 0) {
-    return this._dv().getUint16(offset, true);
-  }
-  readUint16LE(offset = 0) {
-    return this._dv().getUint16(offset, true);
-  }
-  readInt16BE(offset = 0) {
-    return this._dv().getInt16(offset, false);
-  }
-  readInt16LE(offset = 0) {
-    return this._dv().getInt16(offset, true);
-  }
-  readUInt32BE(offset = 0) {
-    return this._dv().getUint32(offset, false);
-  }
-  readUint32BE(offset = 0) {
-    return this._dv().getUint32(offset, false);
-  }
-  readUInt32LE(offset = 0) {
-    return this._dv().getUint32(offset, true);
-  }
-  readUint32LE(offset = 0) {
-    return this._dv().getUint32(offset, true);
-  }
-  readInt32BE(offset = 0) {
-    return this._dv().getInt32(offset, false);
-  }
-  readInt32LE(offset = 0) {
-    return this._dv().getInt32(offset, true);
-  }
-  readFloatBE(offset = 0) {
-    return this._dv().getFloat32(offset, false);
-  }
-  readFloatLE(offset = 0) {
-    return this._dv().getFloat32(offset, true);
-  }
-  readDoubleBE(offset = 0) {
-    return this._dv().getFloat64(offset, false);
-  }
-  readDoubleLE(offset = 0) {
-    return this._dv().getFloat64(offset, true);
-  }
-  readBigUInt64BE(offset = 0) {
-    return this._dv().getBigUint64(offset, false);
-  }
-  readBigUint64BE(offset = 0) {
-    return this._dv().getBigUint64(offset, false);
-  }
-  readBigUInt64LE(offset = 0) {
-    return this._dv().getBigUint64(offset, true);
-  }
-  readBigUint64LE(offset = 0) {
-    return this._dv().getBigUint64(offset, true);
-  }
-  readBigInt64BE(offset = 0) {
-    return this._dv().getBigInt64(offset, false);
-  }
-  readBigInt64LE(offset = 0) {
-    return this._dv().getBigInt64(offset, true);
-  }
-  writeUInt8(value, offset = 0) {
-    this._dv().setUint8(offset, value);
-    return offset + 1;
-  }
-  writeUint8(value, offset = 0) {
-    this._dv().setUint8(offset, value);
-    return offset + 1;
-  }
-  writeInt8(value, offset = 0) {
-    this._dv().setInt8(offset, value);
-    return offset + 1;
-  }
-  writeUInt16BE(value, offset = 0) {
-    this._dv().setUint16(offset, value, false);
-    return offset + 2;
-  }
-  writeUint16BE(value, offset = 0) {
-    this._dv().setUint16(offset, value, false);
-    return offset + 2;
-  }
-  writeUInt16LE(value, offset = 0) {
-    this._dv().setUint16(offset, value, true);
-    return offset + 2;
-  }
-  writeUint16LE(value, offset = 0) {
-    this._dv().setUint16(offset, value, true);
-    return offset + 2;
-  }
-  writeInt16BE(value, offset = 0) {
-    this._dv().setInt16(offset, value, false);
-    return offset + 2;
-  }
-  writeInt16LE(value, offset = 0) {
-    this._dv().setInt16(offset, value, true);
-    return offset + 2;
-  }
-  writeUInt32BE(value, offset = 0) {
-    this._dv().setUint32(offset, value, false);
-    return offset + 4;
-  }
-  writeUint32BE(value, offset = 0) {
-    this._dv().setUint32(offset, value, false);
-    return offset + 4;
-  }
-  writeUInt32LE(value, offset = 0) {
-    this._dv().setUint32(offset, value, true);
-    return offset + 4;
-  }
-  writeUint32LE(value, offset = 0) {
-    this._dv().setUint32(offset, value, true);
-    return offset + 4;
-  }
-  writeInt32BE(value, offset = 0) {
-    this._dv().setInt32(offset, value, false);
-    return offset + 4;
-  }
-  writeInt32LE(value, offset = 0) {
-    this._dv().setInt32(offset, value, true);
-    return offset + 4;
-  }
-  writeFloatBE(value, offset = 0) {
-    this._dv().setFloat32(offset, value, false);
-    return offset + 4;
-  }
-  writeFloatLE(value, offset = 0) {
-    this._dv().setFloat32(offset, value, true);
-    return offset + 4;
-  }
-  writeDoubleBE(value, offset = 0) {
-    this._dv().setFloat64(offset, value, false);
-    return offset + 8;
-  }
-  writeDoubleLE(value, offset = 0) {
-    this._dv().setFloat64(offset, value, true);
-    return offset + 8;
-  }
-  writeBigUInt64BE(value, offset = 0) {
-    this._dv().setBigUint64(offset, value, false);
-    return offset + 8;
-  }
-  writeBigUint64BE(value, offset = 0) {
-    this._dv().setBigUint64(offset, value, false);
-    return offset + 8;
-  }
-  writeBigUInt64LE(value, offset = 0) {
-    this._dv().setBigUint64(offset, value, true);
-    return offset + 8;
-  }
-  writeBigUint64LE(value, offset = 0) {
-    this._dv().setBigUint64(offset, value, true);
-    return offset + 8;
-  }
-  writeBigInt64BE(value, offset = 0) {
-    this._dv().setBigInt64(offset, value, false);
-    return offset + 8;
-  }
-  writeBigInt64LE(value, offset = 0) {
-    this._dv().setBigInt64(offset, value, true);
-    return offset + 8;
+// The numbers of a Buffer: their name here, that in DataView, and their size in bytes.
+const BUFFER_NUMBERS = [
+  ["UInt8", "Uint8", 1],
+  ["Int8", "Int8", 1],
+  ["UInt16", "Uint16", 2],
+  ["Int16", "Int16", 2],
+  ["UInt32", "Uint32", 4],
+  ["Int32", "Int32", 4],
+  ["Float", "Float32", 4],
+  ["Double", "Float64", 8],
+  ["BigUInt64", "BigUint64", 8],
+  ["BigInt64", "BigInt64", 8],
+];
+const dataViewOf = (buffer) => new _DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+for (const [kind, type, size] of BUFFER_NUMBERS) {
+  for (const order of size === 1 ? [""] : ["BE", "LE"]) {
+    const [get, set, littleEndian] = ["get" + type, "set" + type, order === "LE"];
+    const methods = {
+      ["read" + kind + order](offset = 0) {
+        return dataViewOf(this)[get](offset, littleEndian);
+      },
+      ["write" + kind + order](value, offset = 0) {
+        dataViewOf(this)[set](offset, value, littleEndian);
+        return offset + size;
+      },
+    };
+    for (const name of _Object_keys(methods)) {
+      const method = { value: methods[name], writable: true, configurable: true };
+      _Object.defineProperty(GuestBuffer.prototype, name, method);
+      // Node has both spellings.
+      _Object.defineProperty(GuestBuffer.prototype, name.replace("UInt", "Uint"), method);
+    }
   }
 }
