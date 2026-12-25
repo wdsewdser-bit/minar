@@ -43,9 +43,10 @@ fn an_instance_with_its_own_home_has_its_own_accounts() {
     let root = |vars: &[(&str, &str)]| {
         accounts_root_in(|name| vars.iter().find(|(key, _)| *key == name).map(|(_, value)| value.into()))
     };
-    assert_eq!(root(&[("HARNESS_HOME", "own"), ("USERPROFILE", "user")]), Path::new("own").join("agy-accounts"));
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    assert_eq!(root(&[("HARNESS_HOME", "own"), (home, "user")]), Path::new("own").join("agy-accounts"));
     assert_eq!(root(&[("AGY_GW_ACCOUNTS_ROOT", "set"), ("HARNESS_HOME", "own")]), Path::new("set"));
-    assert_eq!(root(&[("USERPROFILE", "user")]), Path::new("user").join(".harness").join("agy-accounts"));
+    assert_eq!(root(&[(home, "user")]), Path::new("user").join(".harness").join("agy-accounts"));
 }
 
 #[test]
