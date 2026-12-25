@@ -122,7 +122,7 @@ impl WindowTurn {
     /// A command line client does not say when its model answers again, but it runs no tool for a while before that.
     /// `idle` is how long none ran until this call. A failed ledger write only blocks a switch in its own reply.
     pub(in crate::bridge_mcp) async fn begin_client_call(&self, idle: Option<std::time::Duration>) {
-        if self.in_turn && self.is_automatic() && idle.is_some_and(|idle| idle >= REPLY_QUIET) {
+        if self.kind() == WindowKind::ApiInTurn && idle.is_some_and(|idle| idle >= REPLY_QUIET) {
             self.state.lock().await.batch_ledger_failed = false;
         }
     }
@@ -131,7 +131,7 @@ impl WindowTurn {
     /// end first. It asks its model again as soon as it has every result of the reply: the caller keeps this one back
     /// until the other calls are done. `Some`: the window stays, and why.
     pub(in crate::bridge_mcp) async fn end_client_step(&self, reg: &SessionMcpRegistration) -> Option<String> {
-        let step = reg.turn_jobs.as_ref().filter(|_| self.in_turn && self.is_automatic())?;
+        let step = reg.turn_jobs.as_ref().filter(|_| self.kind() == WindowKind::ApiInTurn)?;
         // The request counts once the step ends for it. Until then the user may stop the turn.
         self.state.lock().await.requested = false;
         reg.activity.wait_quiet(REPLY_QUIET).await;
