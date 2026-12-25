@@ -7,7 +7,7 @@ use crate::features::{HarnessFeatures, ToolSurfaceMode};
 pub fn effort_tool_schema() -> Value {
     json!({
         "name": "effort",
-        "description": "Adjust the model tier, explicit model alias, or processing intensity for the next request, current turn, or pinned baseline.",
+        "description": "Set the model, tier or effort level of the next model request (default duration: once). Use pinned for subsequent turns until changed.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -24,7 +24,8 @@ pub fn effort_tool_schema() -> Value {
                 },
                 "duration": {
                     "type": "string",
-                    "enum": ["once", "turn", "pinned"]
+                    "enum": ["once", "turn", "pinned"],
+                    "default": "once"
                 },
                 "reason": {
                     "type": "string"

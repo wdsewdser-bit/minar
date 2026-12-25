@@ -829,3 +829,25 @@ async fn set_effort_once_during_ending_step_does_not_pollute_current_turn_and_ap
     let reqs = backend.recorded_requests();
     assert_eq!(reqs.iter().map(|r| r.tier).collect::<Vec<_>>(), vec![Tier::Low, Tier::High, Tier::Low]);
 }
+
+/// The description of the tool says so, on every channel.
+#[tokio::test]
+async fn effort_without_a_duration_changes_only_the_next_request() {
+    let backend = Arc::new(FakeBackend::default());
+    let choice = json!({"tier": "high", "reason": "a hard step"});
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![(CallId("c1".into()), "effort".into(), choice.clone())]),
+        FakeStepScript::tool_calls(vec![(CallId("c2".into()), "read".into(), json!({"path": "src/lib.rs"}))]),
+        FakeStepScript::text("done"),
+    ]);
+    let actor =
+        spawn_actor(Tier::Low, HarnessFeatures::default(), Arc::clone(&backend), Arc::new(FakeToolRunner::new()));
+
+    actor.submit_turn(TurnRequest::new("go")).await.expect("turn");
+    let tiers: Vec<_> = backend.recorded_requests().iter().map(|request| request.tier).collect();
+    assert_eq!(tiers, [Tier::Low, Tier::High, Tier::Low]);
+
+    // A bridge calls the tool through this handler.
+    let answer: serde_json::Value = serde_json::from_str(&actor.bridge_effort_handler()(choice).await.output).unwrap();
+    assert_eq!(answer["duration"], "once");
+}

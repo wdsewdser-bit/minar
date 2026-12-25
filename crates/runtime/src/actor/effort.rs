@@ -231,7 +231,7 @@ pub(super) fn parse_effort_selector(input: &Value) -> Result<ModelSelector, Stri
     let duration = match obj.get("duration") {
         Some(v) if !v.is_null() => serde_json::from_value::<OverrideDuration>(v.clone())
             .map_err(|e| format!("INVALID_ARGUMENT: invalid 'duration': {e}"))?,
-        _ => OverrideDuration::Turn,
+        _ => OverrideDuration::Once,
     };
 
     Ok(ModelSelector { tier, explicit_model, thinking, duration })

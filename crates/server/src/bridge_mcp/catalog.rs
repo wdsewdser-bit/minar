@@ -196,10 +196,7 @@ impl BridgeMcpServer {
         }
         if reg.tool_runner.readonly_tool_access().is_none() {
             if options.effort && reg.effort_handler.is_some() {
-                let mut effort = effort_tool_schema();
-                effort["description"] = json!("Set model/tier/thinking for the next model request (default duration: once). Use pinned for subsequent turns until changed.");
-                effort["parameters"]["properties"]["duration"]["default"] = json!("once");
-                tools.push(mcp_definition(&effort));
+                tools.push(mcp_definition(&effort_tool_schema()));
             }
             tools.extend(
                 defs.filter(|tool| tool["name"].as_str().is_some_and(harness_tools::mcp::is_mcp_tool_name))

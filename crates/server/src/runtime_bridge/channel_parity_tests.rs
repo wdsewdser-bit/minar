@@ -30,8 +30,6 @@ enum Channel {
 use Channel::*;
 
 const OTHERS: &[Channel] = &[ClaudeInteractive, AgyCli, AgyGateway, Anthropic, Responses, Chat, ChatGpt];
-/// The channels where this service sends the requests of the model itself.
-const API: &[Channel] = &[AgyGateway, Anthropic, Responses, Chat, ChatGpt];
 
 /// One set of switches that the sessions of a comparison share.
 struct Case {
@@ -81,12 +79,6 @@ const ALLOWED: &[Allowed] = &[
         when: Case::switches_only_between_turns,
         differences: &["context: /properties/action/enum differs", "context: description differs"],
         reason: "only the Claude SDK has a switch that keeps a turn in its window",
-    },
-    Allowed {
-        channels: API,
-        when: Case::any,
-        differences: &["effort: /properties/duration/default is missing", "effort: description differs"],
-        reason: "the bridges rewrite the definition",
     },
     Allowed {
         channels: &[ClaudeInteractive, AgyCli],

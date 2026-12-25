@@ -125,16 +125,9 @@ impl SessionActorHandle {
     /// Bridge tools set effort through the actor mailbox without keeping the actor alive.
     pub fn bridge_effort_handler(&self) -> impl Fn(Value) -> BoxFuture<ToolExecResult> + Send + Sync + 'static {
         let tx = self.tx.downgrade();
-        move |mut input| {
+        move |input| {
             let tx = tx.clone();
             Box::pin(async move {
-                // A bridge cannot change the already-running provider request. By default,
-                // apply the tool's override once, to the next model request.
-                if let Some(arguments) = input.as_object_mut() {
-                    if arguments.get("duration").is_none_or(Value::is_null) {
-                        arguments.insert("duration".to_owned(), json!("once"));
-                    }
-                }
                 let result = match (parse_effort_selector(&input), tx.upgrade()) {
                     (Ok(selector), Some(tx)) => set_effort(&tx, selector).await.map_err(|err| err.to_string()),
                     (Ok(_), None) => Err(RuntimeError::ActorClosed.to_string()),
