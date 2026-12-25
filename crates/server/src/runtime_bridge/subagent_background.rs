@@ -61,6 +61,11 @@ pub(super) fn failure_reason(raw: &str, model: Option<&str>, timed_out: bool, in
     format!("{category}：{}", if excerpt.trim().is_empty() { "无更多错误详情" } else { &excerpt })
 }
 
+/// The call that answers a child.
+pub(super) fn how_to_reply(child: &str) -> String {
+    format!(r#"subagent(action: "send", names: ["{child}"], task: your answer)"#)
+}
+
 fn notification(job: &Job, event: &Value, output: &str, changes: usize) -> Value {
     let name =
         event["subagent_name"].as_str().map(str::to_owned).unwrap_or_else(|| sessions::legacy_child_name(&job.child));
@@ -69,6 +74,7 @@ fn notification(job: &Job, event: &Value, output: &str, changes: usize) -> Value
     let error = event["failure_reason"].as_str();
     let (label, detail) = match status {
         "succeeded" => ("成功", output.trim().chars().take(200).collect::<String>()),
+        "waiting" => ("在等你的回复", output.trim().chars().take(200).collect()),
         "interrupted" => ("已中断", error.unwrap_or("被中断：未记录具体原因").to_owned()),
         "paused" => ("被中断（未完成）", error.unwrap_or("换窗上限中断").to_owned()),
         _ => ("失败", error.unwrap_or("模型报错：未记录具体原因").to_owned()),

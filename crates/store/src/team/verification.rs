@@ -360,11 +360,15 @@ pub(super) fn extend_card(conn: &Connection, card: &mut Value) -> Result<(), Sto
     let child = card["child"].as_str().expect("host card");
     let (owner, state, acc, job, resident): (String, String, Option<String>, String, Option<String>) = conn
         .query_row_cached(
-        "SELECT owner,card_state,acceptance,job_id,(SELECT phase FROM team_residents r WHERE r.child=team_cards.child)
+            "SELECT owner,
+                CASE WHEN state='succeeded' AND card_state<>'accepted'
+                      AND (SELECT json_extract(result_json,'$.status') FROM job WHERE id=team_cards.job_id)='waiting'
+                     THEN 'waiting' ELSE card_state END,
+                acceptance,job_id,(SELECT phase FROM team_residents r WHERE r.child=team_cards.child)
              FROM team_cards WHERE child=?1",
-        [child],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    )?;
+            [child],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
     let mut s=conn.prepare_cached("SELECT a.read_seq FROM team_artifact a JOIN team_card c ON c.job_id=a.job_id WHERE a.job_id=?1
         AND (a.read_seq=c.accepted_read OR EXISTS (SELECT 1 FROM team_fact f WHERE f.producer=c.child AND f.evidence_seq=a.read_seq)) ORDER BY a.read_seq")?;
     let artifacts = s.query_map([&job], |r| Ok(evidence_handle(child, r.get(0)?)))?.collect::<Result<Vec<_>, _>>()?;
@@ -413,6 +417,10 @@ pub(super) fn settlement_reminders(tx: &Transaction<'_>, job: &str, payload: &mu
     let Some((child, label, state, command, exact)) = card else { return Ok(()) };
     if exact {
         tx.execute("DELETE FROM meta WHERE key=?1", [exact_candidate_key(job)])?;
+    }
+    // A question ends the run, not the work. Each reminder comes only once, so it waits for the end of the work.
+    if payload["status"] == "waiting" {
+        return Ok(());
     }
     let mut s=tx.prepare("SELECT d.child,coalesce(d.label,d.child),d.needs_key FROM team_cards d WHERE d.needs_producer=?1 AND d.state='running'
         AND NOT EXISTS (SELECT 1 FROM team_fact f WHERE f.kind='fact' AND NOT f.owner_fallback AND f.evidence_seq IS NOT NULL AND f.producer=?1 AND f.contract_key=d.needs_key)")?;

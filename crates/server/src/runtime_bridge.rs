@@ -315,6 +315,8 @@ pub struct SessionToolRunner {
     team_job: Option<String>,
     api_child: Option<Arc<subagent::api::Execution>>,
     child_event_session_id: Option<String>,
+    /// Of a dispatched child: its way to its parent. `subagent_registry` would let it dispatch, too.
+    parent_registry: Option<std::sync::Weak<ProviderRegistry>>,
     window_server: std::sync::Weak<crate::bridge_mcp::BridgeMcpServer>,
     subagent_registry: Option<std::sync::Weak<ProviderRegistry>>,
     child_slots: Option<Arc<tokio::sync::Semaphore>>,

@@ -104,6 +104,26 @@ async fn check_running_child_quota_wake(with_team_history: bool) {
     assert!(f.events(&child, "run.started").is_empty());
 }
 
+#[harness_fixture_test::test]
+async fn a_member_that_asks_waits_for_its_answer_and_not_for_the_quota() {
+    let (f, root, _, reset, _) = fixture().await;
+    let rt = &f.service;
+    let account = current_account(&rt.registry, PROVIDER, MODEL).unwrap();
+    fixture_lead(&f, &root, "member", false);
+    for (status, waits) in [("paused", Some(reset)), ("waiting", None)] {
+        let account = account.clone();
+        rt.store
+            .write_with(move |tx, _| {
+                tx.execute(WAIT, ("member", account, PROVIDER, MODEL, reset, false))?;
+                Ok(())
+            })
+            .unwrap();
+        team::settle(&rt.store, "member", status).unwrap();
+        assert_eq!(wait_reset(&rt.store, "member"), waits, "{status}");
+    }
+    f.shutdown().await;
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_due_card_can_start_an_idle_api_lead_but_not_a_private_native_lead() {
     let (f, root, _, reset, _) = fixture().await;

@@ -1,6 +1,6 @@
 //! What a session can do with a child while it works: give it a message, or stop it.
 
-use super::message::{deliver, Outcome};
+use super::message::{deliver, Message, Outcome};
 use super::wait::{child_names, find_child};
 use super::*;
 use crate::runtime_bridge::tool_dispatch::card_output;
@@ -10,6 +10,8 @@ use crate::runtime_bridge::tool_dispatch::card_output;
 pub(in crate::runtime_bridge) const SEND_ANSWER_AFTER: Duration = Duration::from_secs(20);
 const STOP_ANSWER_AFTER_MS: u64 = 30_000;
 const NO_CHILDREN: &str = "This session cannot have subagents";
+const NOT_RUNNING: &str =
+    "The child is not running. Send to it alone: that starts its next run with the message as its task.";
 const UNKNOWN_ACTION: &str =
     "INVALID_ARGUMENT: subagent 'action' must be list, wait, send or stop (omit to dispatch or resume)";
 pub(in crate::runtime_bridge) const FROM_PARENT: &str = "[Message from the session that dispatched you, sent while you work. Take it into account and go on with your task, unless it says otherwise.]";
@@ -63,19 +65,6 @@ impl Drop for OnTheWay {
     }
 }
 
-/// One message of a session to one of its children.
-struct Message {
-    id: String,
-    /// The tool call that sends it.
-    call: String,
-    parent: String,
-    origin_run: Option<String>,
-    child: String,
-    name: String,
-    provider: String,
-    text: String,
-}
-
 impl Message {
     fn receipt(&self, state: &str, note: Option<&str>) -> Value {
         let mut receipt = json!({"name":self.name, "child_id":self.child, "state":state});
@@ -96,26 +85,13 @@ impl Message {
         }
     }
 
-    /// Shows the message in both sessions, with what became of it.
-    fn record(&self, dispatcher: &Dispatcher, outcome: &Outcome) {
+    fn record_delivery(&self, dispatcher: &Dispatcher, outcome: &Outcome) {
         let (state, reason) = match outcome {
             Outcome::Told => ("delivered", None),
             Outcome::Ended => ("ended", None),
-            Outcome::Failed(reason) => ("failed", Some(reason)),
+            Outcome::Failed(reason) => ("failed", Some(reason.as_str())),
         };
-        let event = json!({
-            "message_id": self.id,
-            "call_id": self.call,
-            "child_id": self.child,
-            "child_name": self.name,
-            "direction": "to_child",
-            "text": self.text,
-            "state": state,
-            "reason": reason,
-        });
-        for session in [&self.parent, &self.child] {
-            observe_event(dispatcher, session, "subagent.message", None, event.clone(), None, auth::now_ms());
-        }
+        self.record(dispatcher, "to_child", state, reason);
     }
 
     /// Tells the session in a turn of its own that the child never read a message it believes to be queued.
@@ -125,22 +101,9 @@ impl Message {
             Outcome::Ended => "它先结束了",
             Outcome::Failed(reason) => reason,
         };
-        let payload = json!({
-            "version": 1,
-            "job_id": self.id,
-            "job_kind": "subagent_message",
-            "status": "not_delivered",
-            "origin_run_id": self.origin_run,
-            "summary": format!("子代理 {} 没有收到你的插话：{why}。原文见 result，需要时用 send 重发。", self.name),
-            "name": self.name,
-            "child_id": self.child,
-            "output": self.text,
-        });
-        let id = format!("notif-{}", self.id);
-        let kind = harness_store::job_notifications::SUBAGENT_MESSAGE_KIND;
-        match store.enqueue_job_notification(&id, &self.parent, kind, &payload.to_string(), auth::now_ms()) {
-            Ok(_) => registry.bridge_mcp().wake_jobs(&self.parent),
-            Err(error) => eprintln!("could not report an unread message to subagent {}: {error}", self.child),
+        let summary = format!("子代理 {} 没有收到你的插话：{why}。原文见 result，需要时用 send 重发。", self.name);
+        if let Err(error) = self.notify_parent(store, registry, "not_delivered", summary) {
+            eprintln!("could not report an unread message to subagent {}: {error}", self.child);
         }
     }
 }
@@ -266,28 +229,26 @@ impl SessionToolRunner {
         }
         let sends = children.iter().map(|child| async {
             let field = |key: &str| child[key].as_str().unwrap_or_default().to_owned();
-            let unique = auth::random_secret().unwrap_or_else(|_| auth::now_ms().to_string());
             let message = Message {
-                id: format!("msg-{unique}"),
+                id: Message::new_id(),
                 call: call.to_string(),
                 parent: self.session_id.clone(),
                 origin_run: origin.map(ToString::to_string),
                 child: field("child_id"),
                 name: field("name"),
-                provider: field("provider"),
                 text: text.to_owned(),
             };
             if child["status"] == "running" {
-                self.send_to(&registry, message).await
+                self.send_to(&registry, message, field("provider")).await
             } else {
-                message.receipt("ended", Some("The child has ended. Resume it by name to give it the message."))
+                message.receipt("ended", Some(NOT_RUNNING))
             }
         });
         Ok(Sent::Answer(json!({"items":futures_util::future::join_all(sends).await})))
     }
 
     /// The delivery goes on without its caller: a stopped turn does not take back a message that a child may have read.
-    async fn send_to(&self, registry: &Arc<ProviderRegistry>, message: Message) -> Value {
+    async fn send_to(&self, registry: &Arc<ProviderRegistry>, message: Message, provider: String) -> Value {
         let on_the_way = OnTheWay::new(registry, &message.child);
         let queued = message.receipt(
             "queued",
@@ -298,10 +259,10 @@ impl SessionToolRunner {
         let (reply, mut answer) = oneshot::channel();
         tokio::spawn(async move {
             let text = format!("{FROM_PARENT}\n\n{}", message.text);
-            let outcome = deliver(&on_the_way.0, &message.child, &message.provider, text).await;
+            let outcome = deliver(&on_the_way.0, &message.child, &provider, text).await;
             // Off the runtime worker: both write to the database.
             off_worker(move || {
-                message.record(&dispatcher, &outcome);
+                message.record_delivery(&dispatcher, &outcome);
                 if reply.send(message.answer(&outcome)).is_err() {
                     message.report_unread(&store, &on_the_way.0, &outcome);
                 }

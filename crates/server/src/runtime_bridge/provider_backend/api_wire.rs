@@ -55,8 +55,10 @@ fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
             // Drop legacy stubs; the session window installs the executable history schema below.
             tools.retain(|tool| {
                 tool["name"].as_str().is_some_and(|name| {
-                    matches!(name, "effort" | "subagent" | "report" | "report_blocker" | "report_safety_block")
-                        || is_supported_gateway_tool(name)
+                    matches!(
+                        name,
+                        "effort" | "subagent" | "report" | "report_blocker" | "report_safety_block" | "ask_parent"
+                    ) || is_supported_gateway_tool(name)
                         || harness_tools::mcp::is_mcp_tool_name(name)
                 })
             });

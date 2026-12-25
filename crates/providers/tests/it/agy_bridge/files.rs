@@ -191,10 +191,19 @@ async fn agy_launch_refreshes_catalog_and_per_tool_permissions() {
         if run == "readonly" {
             assert_eq!(
                 allow,
-                &["read", "grep", "glob", "report_blocker", "report_safety_block", "session_logs", "run_code"]
-                    .iter()
-                    .map(|name| json!(format!("mcp(harness/{name})")))
-                    .collect::<Vec<_>>()
+                &[
+                    "read",
+                    "grep",
+                    "glob",
+                    "report_blocker",
+                    "report_safety_block",
+                    "ask_parent",
+                    "session_logs",
+                    "run_code"
+                ]
+                .iter()
+                .map(|name| json!(format!("mcp(harness/{name})")))
+                .collect::<Vec<_>>()
             );
             let md = std::fs::read_to_string(tmp.join("agents/harness-ses-catalog/agent.md")).unwrap();
             assert!(

@@ -3,6 +3,7 @@ mod agy_child;
 mod anti_slump;
 #[path = "subagent_api.rs"]
 pub(super) mod api;
+pub(super) mod ask;
 mod child_guard;
 pub(super) mod control;
 mod execution;
@@ -55,7 +56,8 @@ pub(in crate::runtime_bridge) fn build_writable_subagent_schema(
     if let Some(tools) = schema["tools"].as_array_mut() {
         tools.retain(|t| {
             t["name"].as_str().is_some_and(|n| {
-                (matches!(n, "report" | "report_blocker" | "report_safety_block") || is_supported_gateway_tool(n))
+                (matches!(n, "report" | "report_blocker" | "report_safety_block" | "ask_parent")
+                    || is_supported_gateway_tool(n))
                     && !matches!(n, "subagent" | "effort")
             })
         });

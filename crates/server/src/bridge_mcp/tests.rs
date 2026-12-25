@@ -47,7 +47,8 @@ impl ToolRunner for EchoToolRunner {
     }
 }
 
-async fn raw_post(addr: &str, token: &str, body_json: &str) -> (u16, String) {
+/// A tool call over HTTP, as a command line makes it: the status and the body of the answer.
+pub(crate) async fn raw_post(addr: &str, token: &str, body_json: &str) -> (u16, String) {
     let req = format!(
         "POST /mcp/tool HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-Harness-Mcp-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_json}",
         body_json.len()

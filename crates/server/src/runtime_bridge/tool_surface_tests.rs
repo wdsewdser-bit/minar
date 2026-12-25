@@ -45,17 +45,18 @@ async fn ultra_saver_publishes_the_spec_of_run_code_with_an_optional_rationale()
     for req in &reqs {
         assert_eq!(req.tools_schema["mode"], "compact_2");
         let tools = req.tools_schema["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
         assert_eq!(tools[0]["name"], "run_code");
         assert_eq!(tools[0]["parameters"]["properties"]["background"]["type"], "boolean");
         assert_eq!(tools[1]["name"], "effort");
         assert_eq!(tools[2]["name"], "subagent");
         assert_eq!(tools[3]["name"], "report_blocker");
         assert_eq!(tools[4]["name"], "report_safety_block");
-        assert_eq!(tools[5]["name"], "report");
-        assert_eq!(tools[6]["name"], "job");
+        assert_eq!(tools[5]["name"], "ask_parent");
+        assert_eq!(tools[6]["name"], "report");
+        assert_eq!(tools[7]["name"], "job");
         assert_eq!(
-            tools[7..].iter().map(|t| t["name"].as_str().unwrap()).collect::<Vec<_>>(),
+            tools[8..].iter().map(|t| t["name"].as_str().unwrap()).collect::<Vec<_>>(),
             ["context", "ledger_append", "ledger_read", "history"]
         );
     }
@@ -130,8 +131,10 @@ fn rationale_is_optional_in_both_tool_surfaces_regardless_of_thinking_strip() {
             let schema = harness_types::features::tool_surface_for_features(&features);
             for tool in schema["tools"].as_array().unwrap() {
                 let required = tool["parameters"]["required"].as_array().cloned().unwrap_or_default();
-                if matches!(tool["name"].as_str(), Some("effort" | "report" | "report_blocker" | "report_safety_block"))
-                {
+                if matches!(
+                    tool["name"].as_str(),
+                    Some("effort" | "report" | "report_blocker" | "report_safety_block" | "ask_parent")
+                ) {
                     assert!(!required.iter().any(|x| x == "rationale"));
                     continue;
                 }

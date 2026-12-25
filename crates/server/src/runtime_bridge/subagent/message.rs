@@ -1,9 +1,71 @@
-//! Hands a text to a running child as an input of its own.
+//! A message between a session and one of its children, and its way into a running child.
 //!
-//! It never travels inside a tool result: a model rightly distrusts instructions there.
+//! A child gets it as an input of its own, never inside a tool result: a model rightly distrusts instructions there.
 
 use super::*;
 use harness_runtime::{InputDisposition, InputPolicy};
+
+/// One message between a session and one of its children.
+pub(super) struct Message {
+    pub id: String,
+    /// The tool call that sends it.
+    pub call: String,
+    pub parent: String,
+    /// The run of the parent it belongs to. A revert of that run takes back the notice about the message.
+    pub origin_run: Option<String>,
+    pub child: String,
+    pub name: String,
+    pub text: String,
+}
+
+impl Message {
+    pub fn new_id() -> String {
+        let unique = auth::random_secret().unwrap_or_else(|_| auth::now_ms().to_string());
+        format!("msg-{unique}")
+    }
+
+    /// Shows the message in both sessions, with what became of it.
+    pub fn record(&self, dispatcher: &Dispatcher, direction: &str, state: &str, reason: Option<&str>) {
+        let event = json!({
+            "message_id": self.id,
+            "call_id": self.call,
+            "child_id": self.child,
+            "child_name": self.name,
+            "direction": direction,
+            "text": self.text,
+            "state": state,
+            "reason": reason,
+        });
+        for session in [&self.parent, &self.child] {
+            observe_event(dispatcher, session, "subagent.message", None, event.clone(), None, auth::now_ms());
+        }
+    }
+
+    /// Tells the parent about the message in a turn of its own.
+    pub fn notify_parent(
+        &self,
+        store: &Store,
+        registry: &ProviderRegistry,
+        status: &str,
+        summary: String,
+    ) -> std::result::Result<(), harness_store::StoreError> {
+        let payload = json!({
+            "version": 1,
+            "job_id": self.id,
+            "job_kind": "subagent_message",
+            "status": status,
+            "origin_run_id": self.origin_run,
+            "summary": summary,
+            "name": self.name,
+            "child_id": self.child,
+            "output": self.text,
+        });
+        let (id, kind) = (format!("notif-{}", self.id), harness_store::job_notifications::SUBAGENT_MESSAGE_KIND);
+        store.enqueue_job_notification(&id, &self.parent, kind, &payload.to_string(), auth::now_ms())?;
+        registry.bridge_mcp().wake_jobs(&self.parent);
+        Ok(())
+    }
+}
 
 /// How one attempt to reach a child ended.
 pub(in crate::runtime_bridge) enum Outcome {

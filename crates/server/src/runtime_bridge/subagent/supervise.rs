@@ -3,7 +3,7 @@
 use super::hot_child::{HotChild, OwnedChild};
 use super::*;
 use harness_runtime::rollover::ROLLOVER_PAUSE_PREFIX;
-use harness_runtime::{TurnOutcome, RUN_FINISHED_REASON_BLOCKER_PREFIX, RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX};
+use harness_runtime::{stopped_by_model, TurnOutcome};
 
 const CHILD_CANCELLED: &str = "子代理已取消 / cancelled";
 
@@ -183,11 +183,7 @@ impl Watch<'_> {
 
     /// A pause at the window limit and a stop by the model itself are reasons of the run, not errors.
     fn record_error(&self, outcome: &TurnOutcome) {
-        let own_reason = |error: &str| {
-            error.contains(ROLLOVER_PAUSE_PREFIX)
-                || error.starts_with(RUN_FINISHED_REASON_BLOCKER_PREFIX)
-                || error.starts_with(RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX)
-        };
+        let own_reason = |error: &str| error.contains(ROLLOVER_PAUSE_PREFIX) || stopped_by_model(error);
         let Some(error) = self.stopped.or(outcome.error.as_deref()).filter(|error| !own_reason(error)) else {
             return;
         };

@@ -3,15 +3,15 @@
     "epoch_and_prefix_hash_per_turn": [
       [
         1,
-        "51ec63accd78c97aeab67658d8bb8758d2d66aca7a50b72f4fc6f5d2c933162d"
+        "db68e9f0148768dc56204276713104d9b3197e407410f9e29c7418bd75a1ef19"
       ],
       [
         1,
-        "51ec63accd78c97aeab67658d8bb8758d2d66aca7a50b72f4fc6f5d2c933162d"
+        "db68e9f0148768dc56204276713104d9b3197e407410f9e29c7418bd75a1ef19"
       ],
       [
         2,
-        "0825a0609c2a64978bb91bb32a6af8a539dd7b06d41146f3cebeb050aeecf348"
+        "416696ef203bcb7a1867e21719380df33d35b04d7cda13efa401645ec3461776"
       ]
     ],
     "requests": [
@@ -61,7 +61,7 @@
         ],
         "step": "pinned-run-1-step-1",
         "system_layers": [
-          "1559 bytes, blake3 c0d5650c6522e51a840ee925c531a304453c7d6a06e6401ad8d763debc39eb80",
+          "1571 bytes, blake3 a4c00de75721c49ee39cda5cf07bea8bc44c0af0e8450b376d38c428d871b4b4",
           "269 bytes, blake3 ff107100ef77a104ad61bb9a588016ce98906b3d5511fa4abdef6fa048797ab3",
           "35 bytes, blake3 f4d00483674109faa5c9b0c2b8f841a28393079531979621d8413a557f182006",
           "30 bytes, blake3 2cae680690f94be7ceba9e30e5d8838699d9ad14b83986ba347c4cf07c0d073c"
@@ -72,7 +72,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "15448 bytes, blake3 af58a749c4236a25100ae2b0f4345c53374a403116d259115e36cf74ffccf641"
+        "tools_schema": "16189 bytes, blake3 87a7fb5ccfcc34900f3bd8adf0c1e3603f4bd6286ddd4eefd666878a5462564d"
       },
       {
         "max_output_tokens": 4096,
@@ -189,7 +189,7 @@
         ],
         "step": "pinned-run-1-step-2",
         "system_layers": [
-          "1559 bytes, blake3 c0d5650c6522e51a840ee925c531a304453c7d6a06e6401ad8d763debc39eb80",
+          "1571 bytes, blake3 a4c00de75721c49ee39cda5cf07bea8bc44c0af0e8450b376d38c428d871b4b4",
           "269 bytes, blake3 ff107100ef77a104ad61bb9a588016ce98906b3d5511fa4abdef6fa048797ab3",
           "35 bytes, blake3 f4d00483674109faa5c9b0c2b8f841a28393079531979621d8413a557f182006",
           "30 bytes, blake3 2cae680690f94be7ceba9e30e5d8838699d9ad14b83986ba347c4cf07c0d073c"
@@ -200,7 +200,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "15448 bytes, blake3 af58a749c4236a25100ae2b0f4345c53374a403116d259115e36cf74ffccf641"
+        "tools_schema": "16189 bytes, blake3 87a7fb5ccfcc34900f3bd8adf0c1e3603f4bd6286ddd4eefd666878a5462564d"
       },
       {
         "max_output_tokens": 4096,
@@ -361,7 +361,7 @@
         ],
         "step": "pinned-run-2-step-1",
         "system_layers": [
-          "1559 bytes, blake3 c0d5650c6522e51a840ee925c531a304453c7d6a06e6401ad8d763debc39eb80",
+          "1571 bytes, blake3 a4c00de75721c49ee39cda5cf07bea8bc44c0af0e8450b376d38c428d871b4b4",
           "269 bytes, blake3 ff107100ef77a104ad61bb9a588016ce98906b3d5511fa4abdef6fa048797ab3",
           "35 bytes, blake3 f4d00483674109faa5c9b0c2b8f841a28393079531979621d8413a557f182006"
         ],
@@ -371,7 +371,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "15448 bytes, blake3 af58a749c4236a25100ae2b0f4345c53374a403116d259115e36cf74ffccf641"
+        "tools_schema": "16189 bytes, blake3 87a7fb5ccfcc34900f3bd8adf0c1e3603f4bd6286ddd4eefd666878a5462564d"
       },
       {
         "max_output_tokens": 4096,
@@ -399,7 +399,7 @@
         ],
         "step": "pinned-run-3-step-1",
         "system_layers": [
-          "1559 bytes, blake3 c0d5650c6522e51a840ee925c531a304453c7d6a06e6401ad8d763debc39eb80",
+          "1571 bytes, blake3 a4c00de75721c49ee39cda5cf07bea8bc44c0af0e8450b376d38c428d871b4b4",
           "269 bytes, blake3 ff107100ef77a104ad61bb9a588016ce98906b3d5511fa4abdef6fa048797ab3",
           "422 bytes, blake3 27e4ae587ba1340ef428043ad25c33dabb0a184d48443e949ffa516cc62b21eb"
         ],
@@ -409,7 +409,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "15448 bytes, blake3 af58a749c4236a25100ae2b0f4345c53374a403116d259115e36cf74ffccf641"
+        "tools_schema": "16189 bytes, blake3 87a7fb5ccfcc34900f3bd8adf0c1e3603f4bd6286ddd4eefd666878a5462564d"
       }
     ]
   },
@@ -417,15 +417,15 @@
     "epoch_and_prefix_hash_per_turn": [
       [
         1,
-        "51ec63accd78c97aeab67658d8bb8758d2d66aca7a50b72f4fc6f5d2c933162d"
+        "db68e9f0148768dc56204276713104d9b3197e407410f9e29c7418bd75a1ef19"
       ],
       [
         1,
-        "51ec63accd78c97aeab67658d8bb8758d2d66aca7a50b72f4fc6f5d2c933162d"
+        "db68e9f0148768dc56204276713104d9b3197e407410f9e29c7418bd75a1ef19"
       ],
       [
         2,
-        "0825a0609c2a64978bb91bb32a6af8a539dd7b06d41146f3cebeb050aeecf348"
+        "416696ef203bcb7a1867e21719380df33d35b04d7cda13efa401645ec3461776"
       ]
     ],
     "requests": [
@@ -475,7 +475,7 @@
         ],
         "step": "pinned-run-1-step-1",
         "system_layers": [
-          "1559 bytes, blake3 c0d5650c6522e51a840ee925c531a304453c7d6a06e6401ad8d763debc39eb80",
+          "1571 bytes, blake3 a4c00de75721c49ee39cda5cf07bea8bc44c0af0e8450b376d38c428d871b4b4",
           "269 bytes, blake3 ff107100ef77a104ad61bb9a588016ce98906b3d5511fa4abdef6fa048797ab3",
           "35 bytes, blake3 f4d00483674109faa5c9b0c2b8f841a28393079531979621d8413a557f182006",
           "30 bytes, blake3 2cae680690f94be7ceba9e30e5d8838699d9ad14b83986ba347c4cf07c0d073c"
@@ -486,7 +486,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "15448 bytes, blake3 af58a749c4236a25100ae2b0f4345c53374a403116d259115e36cf74ffccf641"
+        "tools_schema": "16189 bytes, blake3 87a7fb5ccfcc34900f3bd8adf0c1e3603f4bd6286ddd4eefd666878a5462564d"
       },
       {
         "max_output_tokens": 4096,
@@ -603,7 +603,7 @@
         ],
         "step": "pinned-run-1-step-2",
         "system_layers": [
-          "1559 bytes, blake3 c0d5650c6522e51a840ee925c531a304453c7d6a06e6401ad8d763debc39eb80",
+          "1571 bytes, blake3 a4c00de75721c49ee39cda5cf07bea8bc44c0af0e8450b376d38c428d871b4b4",
           "269 bytes, blake3 ff107100ef77a104ad61bb9a588016ce98906b3d5511fa4abdef6fa048797ab3",
           "35 bytes, blake3 f4d00483674109faa5c9b0c2b8f841a28393079531979621d8413a557f182006",
           "30 bytes, blake3 2cae680690f94be7ceba9e30e5d8838699d9ad14b83986ba347c4cf07c0d073c"
@@ -614,7 +614,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "15448 bytes, blake3 af58a749c4236a25100ae2b0f4345c53374a403116d259115e36cf74ffccf641"
+        "tools_schema": "16189 bytes, blake3 87a7fb5ccfcc34900f3bd8adf0c1e3603f4bd6286ddd4eefd666878a5462564d"
       },
       {
         "max_output_tokens": 4096,
@@ -779,7 +779,7 @@
         ],
         "step": "pinned-run-2-step-1",
         "system_layers": [
-          "1559 bytes, blake3 c0d5650c6522e51a840ee925c531a304453c7d6a06e6401ad8d763debc39eb80",
+          "1571 bytes, blake3 a4c00de75721c49ee39cda5cf07bea8bc44c0af0e8450b376d38c428d871b4b4",
           "269 bytes, blake3 ff107100ef77a104ad61bb9a588016ce98906b3d5511fa4abdef6fa048797ab3",
           "35 bytes, blake3 f4d00483674109faa5c9b0c2b8f841a28393079531979621d8413a557f182006"
         ],
@@ -789,7 +789,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "15448 bytes, blake3 af58a749c4236a25100ae2b0f4345c53374a403116d259115e36cf74ffccf641"
+        "tools_schema": "16189 bytes, blake3 87a7fb5ccfcc34900f3bd8adf0c1e3603f4bd6286ddd4eefd666878a5462564d"
       },
       {
         "max_output_tokens": 4096,
@@ -817,7 +817,7 @@
         ],
         "step": "pinned-run-3-step-1",
         "system_layers": [
-          "1559 bytes, blake3 c0d5650c6522e51a840ee925c531a304453c7d6a06e6401ad8d763debc39eb80",
+          "1571 bytes, blake3 a4c00de75721c49ee39cda5cf07bea8bc44c0af0e8450b376d38c428d871b4b4",
           "269 bytes, blake3 ff107100ef77a104ad61bb9a588016ce98906b3d5511fa4abdef6fa048797ab3",
           "422 bytes, blake3 27e4ae587ba1340ef428043ad25c33dabb0a184d48443e949ffa516cc62b21eb"
         ],
@@ -827,7 +827,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "15448 bytes, blake3 af58a749c4236a25100ae2b0f4345c53374a403116d259115e36cf74ffccf641"
+        "tools_schema": "16189 bytes, blake3 87a7fb5ccfcc34900f3bd8adf0c1e3603f4bd6286ddd4eefd666878a5462564d"
       }
     ]
   }

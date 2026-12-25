@@ -42,13 +42,13 @@ pub mod tower;
 mod user_content;
 
 pub use actor::{
-    AcceptedInputChannels, ActorCompactRequest, ActorRevertRequest, CompactOutcome, ContextStateSnapshot,
-    InputBoundary, InputDisposition, InputPolicy, RuntimeBackend, RuntimeError, SessionActorConfig, SessionActorHandle,
-    SessionActorSnapshot, SessionActorState, ToolExecResult, ToolRunner, TurnOutcome, TurnRequest, WindowBoundary,
-    WindowUsageSource, WindowVerdict, DEFAULT_MAX_PENDING_TURNS, MAX_SAFETY_RETRIES,
-    RUN_FINISHED_REASON_BLOCKER_PREFIX, RUN_FINISHED_REASON_CANCELLED, RUN_FINISHED_REASON_EMPTY_RESPONSE,
-    RUN_FINISHED_REASON_FAILED, RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX, RUN_FINISHED_REASON_SUCCEEDED,
-    RUN_FINISHED_REASON_TRUNCATED,
+    stopped_by_model, AcceptedInputChannels, ActorCompactRequest, ActorRevertRequest, CompactOutcome,
+    ContextStateSnapshot, InputBoundary, InputDisposition, InputPolicy, RuntimeBackend, RuntimeError,
+    SessionActorConfig, SessionActorHandle, SessionActorSnapshot, SessionActorState, ToolExecResult, ToolRunner,
+    TurnOutcome, TurnRequest, WindowBoundary, WindowUsageSource, WindowVerdict, DEFAULT_MAX_PENDING_TURNS,
+    MAX_SAFETY_RETRIES, RUN_FINISHED_REASON_ASK_PREFIX, RUN_FINISHED_REASON_BLOCKER_PREFIX,
+    RUN_FINISHED_REASON_CANCELLED, RUN_FINISHED_REASON_EMPTY_RESPONSE, RUN_FINISHED_REASON_FAILED,
+    RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX, RUN_FINISHED_REASON_SUCCEEDED, RUN_FINISHED_REASON_TRUNCATED,
 };
 pub use behavior_gate::{
     apply_hint_to_output, ActionSignature, BehaviorGate, BehaviorSoftReject, GatePhase, PendingRetryGrant,

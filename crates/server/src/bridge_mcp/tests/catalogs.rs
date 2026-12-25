@@ -138,7 +138,7 @@ async fn catalog_matches_shared_schema_and_applies_session_capabilities() {
     // Compact mode does not expose legacy workspace tools.
     assert_eq!(
         tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
-        ["report_blocker", "report_safety_block", "run_code", "report"]
+        ["report_blocker", "report_safety_block", "ask_parent", "run_code", "report"]
     );
     let mut classic_features = harness_types::HarnessFeatures::ultra_saver();
     classic_features.tool_surface_mode = harness_types::features::ToolSurfaceMode::ClassicTools;
@@ -155,15 +155,14 @@ async fn catalog_matches_shared_schema_and_applies_session_capabilities() {
             "glob",
             "report_blocker",
             "report_safety_block",
+            "ask_parent",
             "run_code",
             "report"
         ]
     );
-    for tool in tools
-        .iter()
-        .chain(classic.tools.iter())
-        .filter(|t| !matches!(t["name"].as_str(), Some("report" | "report_blocker" | "report_safety_block")))
-    {
+    for tool in tools.iter().chain(classic.tools.iter()).filter(|t| {
+        !matches!(t["name"].as_str(), Some("report" | "report_blocker" | "report_safety_block" | "ask_parent"))
+    }) {
         assert!(tool["inputSchema"]["properties"]["rationale"]["minLength"].is_null());
         assert_eq!(tool["inputSchema"]["properties"]["rationale"]["type"], "string");
         assert!(!tool["inputSchema"]["required"].as_array().is_some_and(|fields| fields.contains(&json!("rationale"))));
@@ -181,7 +180,7 @@ async fn catalog_matches_shared_schema_and_applies_session_capabilities() {
     let tools = catalog["tools"].as_array().unwrap();
     assert_eq!(
         tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
-        ["read", "grep", "glob", "report_blocker", "report_safety_block", "run_code"]
+        ["read", "grep", "glob", "report_blocker", "report_safety_block", "ask_parent", "run_code"]
     );
     assert!(!tools.last().unwrap()["description"].as_str().unwrap().contains("h.session_logs"));
 }
