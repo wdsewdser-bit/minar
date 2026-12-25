@@ -13,8 +13,8 @@ mod subagents;
 pub(crate) use child_history::build_child_history_fallback_summary;
 pub(super) use child_history::finalized_text;
 pub(super) use children::{
-    insert_api_child_session, insert_bridge_child_session, is_api_child, is_child_session, lookup_resumable_child,
-    next_run_seq_for_stream, touch_resumed_child_session, ChildSessionMeta, ResumableChild,
+    insert_child_session, is_child_session, lookup_resumable_child, touch_resumed_child_session, ChildRun,
+    ChildSessionMeta, ResumableChild,
 };
 pub(super) use create::{derive_session_title, is_placeholder_session_title};
 pub(super) use delete::is_archived;

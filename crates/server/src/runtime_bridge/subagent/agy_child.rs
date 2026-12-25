@@ -12,7 +12,7 @@ impl SessionToolRunner {
             Some(fork) => fork.prefix.1.clone(),
             None => settings.schema_with_mcp(&features, &self.mcp_tools_schema()),
         };
-        match self.open_agy_session(&dispatch, &features) {
+        match dispatch.store_child(self, &features, None) {
             Ok((seq, name)) => {
                 dispatch.terminal.child_name = name;
                 set_dispatch_seq(&registry, child_id, seq);
@@ -149,44 +149,6 @@ impl SessionToolRunner {
         features.enable_browser = child.browser.enabled();
         child.features = Arc::new(Mutex::new(features.clone()));
         (child, features)
-    }
-
-    /// Writes the session row of the child, or refreshes it for a resume. Returns the dispatch number and the name.
-    fn open_agy_session(
-        &self,
-        dispatch: &api::Dispatch<'_>,
-        features: &HarnessFeatures,
-    ) -> Result<(Option<u64>, String)> {
-        let (plan, route) = (dispatch.plan, &dispatch.route);
-        let job = dispatch.background.as_ref().and_then(|bg| bg.job.clone());
-        if !plan.insert_row {
-            return sessions::touch_resumed_child_session(
-                &self.dispatcher,
-                &plan.child_id,
-                &route.provider_id,
-                &route.model_id,
-                route.tier,
-                route.thinking,
-                features,
-                plan.readonly,
-                None,
-                &plan.request.task,
-                &plan.request.task_summary,
-                job,
-            );
-        }
-        sessions::insert_bridge_child_session(
-            &self.dispatcher,
-            &self.session_id,
-            &plan.child_id,
-            &route.provider_id,
-            &route.model_id,
-            route.tier,
-            route.thinking,
-            features,
-            dispatch.session_meta(),
-            job,
-        )
     }
 
     fn record_agy_start(&self, dispatch: &api::Dispatch<'_>, run_id: &str) {

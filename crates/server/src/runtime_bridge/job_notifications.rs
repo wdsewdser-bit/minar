@@ -31,7 +31,7 @@ impl RuntimeService {
         let sessions: BTreeSet<_> =
             self.store.list_undelivered_job_notifications(None)?.into_iter().map(|row| row.session_id).collect();
         for sid in sessions {
-            if sessions::is_api_child(&self.store, &sid)? {
+            if sessions::is_child_session(&self.store, &sid)? {
                 continue;
             }
             if let Err(error) = self.ensure_session(&sid) {
