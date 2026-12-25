@@ -164,7 +164,7 @@ impl Options {
                     return Err(Error::usage(format!(
                         "Unknown settings section '{}'. Available: {}",
                         clean(sec),
-                        settings::SECTION_NAMES.join(", ")
+                        settings::section_names()
                     )));
                 }
             }
@@ -298,7 +298,7 @@ mod tests {
     fn settings_arguments() {
         assert!(parse_arguments("settings", &[]).is_ok());
         assert!(parse_arguments("settings", &["--json"]).is_ok());
-        for sec in settings::SECTION_NAMES {
+        for sec in settings::INDIVIDUAL_SECTIONS.iter().map(|section| section.key()) {
             assert!(parse_arguments("settings", &[sec]).is_ok());
             assert!(parse_arguments("settings", &[sec, "--json", "--no-autostart"]).is_ok());
         }
