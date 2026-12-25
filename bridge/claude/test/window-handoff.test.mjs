@@ -7,7 +7,7 @@ import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { listen } from "../../test/listen.mjs";
 import { ClaudeBridgeSession } from "../session.mjs";
-import { exercise, selfCheckFn, server, usage } from "./window-fixture.mjs";
+import { exercise, failedTurn, selfCheckFn, server, usage } from "./window-fixture.mjs";
 
 test("exhausted delegation stops at the tool boundary and retains the latest cache baseline", async () => {
   const { calls, ops, events, summary } = await exercise({ exhausted: true });
@@ -111,7 +111,36 @@ test("failed window candidate resumes the old native session without replaying c
 });
 
 test("candidate at the hard limit is rejected before activation and ends the run explicitly", async () => {
-  await exercise({ limit: 305 });
+  const { calls, ops, error } = await failedTurn({ limit: 305 });
+  assert.equal(error.code, "HANDOFF_PREFIX_TOO_LARGE");
+  assert.equal(calls.length, 2);
+  assert.equal(
+    ops.some((op) => op.op === "commit"),
+    false,
+  );
+  assert.equal(ops.find((op) => op.op === "failed")?.continuing_old_window, false);
+});
+
+test("a tool of the new window waits until the host has activated that window", async () => {
+  const { earlyTool } = await exercise({ earlyTool: true });
+  assert.deepEqual(await earlyTool, { answer: {}, activated: true });
+  const rejected = await exercise({ earlyTool: true, rejectCommit: true });
+  const { answer } = await rejected.earlyTool;
+  assert.equal(answer.hookSpecificOutput.permissionDecision, "deny");
+});
+
+test("a lost answer to the activation is asked for again, and the third one ends the turn", async () => {
+  const commits = (run) => run.ops.filter((op) => op.op === "commit").length;
+  const run = await exercise({ lostCommits: 2 });
+  assert.equal(commits(run), 3);
+  assert.equal(run.summary.session_id, "new-native");
+  assert.equal(run.events.filter((e) => e.event === "window_handoff").length, 1);
+  // The host may have activated the new window. The old one must not go on beside it.
+  const lost = await failedTurn({ lostCommits: 3 });
+  assert.equal(commits(lost), 3);
+  assert.equal(lost.calls.length, 2);
+  assert.equal(lost.error.code, "HANDOFF_COMMIT_UNCERTAIN");
+  assert.equal(lost.ops.find((op) => op.op === "failed").continuing_old_window, false);
 });
 
 test("a failed requested switch does not disable a later hard-limit switch", async () => {
@@ -136,7 +165,8 @@ test("a completed-turn wake starts in a fresh candidate without first resuming t
 });
 
 test("a completed-turn candidate failure does not send the continuation to the old window", async () => {
-  const { calls, ops } = await exercise({ automatic: true, failCandidate: true });
+  const { calls, ops, error } = await failedTurn({ automatic: true, failCandidate: true });
+  assert.equal(error.code, "AUTO_HANDOFF_FAILED");
   assert.equal(calls.length, 1);
   assert.equal(ops.find((op) => op.op === "failed")?.continuing_old_window, false);
   assert.equal(
@@ -177,7 +207,7 @@ test("a declined safety or automatic switch reports why instead of a bare failur
     [{ safety: true }, "SAFETY_HANDOFF_UNAVAILABLE"],
     [{ automatic: true }, "AUTO_HANDOFF_SKIPPED"],
   ]) {
-    const { calls, events, error } = await exercise({ ...mode, declined: { switch: false, reason } });
+    const { calls, events, error } = await failedTurn({ ...mode, declined: { switch: false, reason } });
     assert.equal(calls.length, 0, "the old window must not be resumed");
     assert.equal(error.code, code);
     const { data } = events.find((e) => e.event === "error");
@@ -188,7 +218,7 @@ test("a declined safety or automatic switch reports why instead of a bare failur
     assert.doesNotMatch(data.message, /429/);
   }
   // Hosts older than the reason field answer only {switch:false}.
-  const { events } = await exercise({ safety: true, declined: { switch: false } });
+  const { events } = await failedTurn({ safety: true, declined: { switch: false } });
   const { data } = events.find((e) => e.event === "error");
   assert.match(data.message, /Reason: not reported by the Harness\./);
   assert.equal("reason" in data.details, false);
@@ -196,7 +226,8 @@ test("a declined safety or automatic switch reports why instead of a bare failur
 
 test("a failed safety-switch candidate never falls back to the safety-blocked old window", async () => {
   for (const mode of [{ failCandidate: true }, { rejectCommit: true }]) {
-    const { calls, ops, events } = await exercise({ safety: true, ...mode });
+    const { calls, ops, events, error } = await failedTurn({ safety: true, ...mode });
+    assert.equal(error.code, "SAFETY_HANDOFF_FAILED");
     assert.equal(calls.length, 1, "must never retry in old safety-blocked window");
     assert.equal(calls[0].resume, undefined);
     assert.equal(ops.find((op) => op.op === "failed")?.continuing_old_window, false);

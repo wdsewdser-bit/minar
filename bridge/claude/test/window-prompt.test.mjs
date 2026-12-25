@@ -2,20 +2,20 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { exercise, pixel } from "./window-fixture.mjs";
+import { AUTO_CONTINUATION, CONTINUATION, exercise, pixel } from "./window-fixture.mjs";
 
 test("candidate commit carries only UTF-8 text size and number of submitted images", async () => {
   const { ops } = await exercise({ automatic: true, withImage: true });
   const metric = ops.find((op) => op.op === "commit").first_sdk_request;
   assert.deepEqual(metric, {
-    text_utf8_bytes: Buffer.byteLength("已换窗。只做账本中的 next_step，不要重做已完成的工作。"),
+    text_utf8_bytes: Buffer.byteLength(AUTO_CONTINUATION),
     image_count: 1,
   });
 });
 
 const textBlock = (text) => ({ type: "text", text });
 const request = textBlock("Original request, replaced by the prepared handoff");
-const continuation = textBlock("Continue, earlier action already completed");
+const continuation = textBlock(CONTINUATION);
 const previous = textBlock("[Image from an earlier message, not part of this one]");
 const toolShot = (path) =>
   textBlock(`[Image produced by the assistant's tools earlier, not sent by the user: ${path}]`);
@@ -113,7 +113,7 @@ test("image-only input keeps the first image and recreates references exactly on
 test("commit keeps optional metrics at 2 MiB and drops only metrics one byte over", async () => {
   const cap = 2 * 1024 * 1024;
   const first_sdk_request = {
-    text_utf8_bytes: Buffer.byteLength("已换窗。只做账本中的 next_step，不要重做已完成的工作。"),
+    text_utf8_bytes: Buffer.byteLength(AUTO_CONTINUATION),
     image_count: 0,
   };
   const wire = (system_prompt) => ({
