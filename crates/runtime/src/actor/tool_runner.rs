@@ -67,7 +67,7 @@ impl ToolExecResult {
             .find_map(|(source, text)| (!self.is_error && source == "report_blocker").then_some(text.as_str()))
     }
 
-    /// A successful report_blocker / report_safety_block result: (tool name, text, durable run.finished reason).
+    /// A successful result that ends the run: (tool name, text, durable run.finished reason).
     pub fn reported_stop(&self) -> Option<ReportedStop> {
         self.harness_notes.iter().find_map(|(source, text)| {
             if self.is_error {
@@ -82,6 +82,7 @@ impl ToolExecResult {
                     text.clone(),
                     format!("{RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX}{text}"),
                 )),
+                "ask_parent" => Some(("ask_parent", text.clone(), format!("{RUN_FINISHED_REASON_ASK_PREFIX}{text}"))),
                 _ => None,
             }
         })

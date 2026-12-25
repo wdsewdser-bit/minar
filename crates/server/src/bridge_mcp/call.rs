@@ -21,6 +21,7 @@ const ALLOWED_MCP_TOOLS: &[&str] = &[
     "patch_proof",
     "report_blocker",
     "report_safety_block",
+    "ask_parent",
 ];
 
 const QUEUED_INPUT_REFUSAL: &str = "QUEUED_USER_INPUT_WAITING: A newer user message is queued and waiting. Do not start additional tool calls; conclude your reply concisely now so the queued message can be delivered immediately.";
@@ -186,7 +187,8 @@ fn authorize<'a>(
     // A session that only reads may still use its window and its team, and a lead may start members.
     let closed_to_readers = !(team_tool || window_tool || access.team_lead && tool == "subagent")
         && readonly.is_some_and(|logs| {
-            !matches!(tool, "run_code" | "report_blocker" | "report_safety_block") && !readonly_tool_allowed(tool, logs)
+            !matches!(tool, "run_code" | "report_blocker" | "report_safety_block" | "ask_parent")
+                && !readonly_tool_allowed(tool, logs)
         });
     let allowed = known && !switched_off && !closed_to_readers;
     allowed.then_some(Rights { effort, window, window_tool, team_tool, deployer })

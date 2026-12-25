@@ -102,6 +102,7 @@ impl SessionToolRunner {
             team_job: None,
             api_child: None,
             child_event_session_id: None,
+            parent_registry: None,
             window_server: Default::default(),
             subagent_registry: None,
             child_slots: None,
@@ -339,6 +340,9 @@ impl ToolRunner for SessionToolRunner {
             let result = report::report_safety_block(&input);
             return Box::pin(async move { result });
         }
+        if name == "ask_parent" {
+            return Box::pin(self.clone().ask_parent(call_id, input));
+        }
         let evidence = self
             .api_child
             .as_ref()
@@ -374,7 +378,7 @@ impl SessionToolRunner {
         control: Option<Arc<harness_runtime::TurnInputControl>>,
     ) -> BoxFuture<ToolExecResult> {
         use crate::bridge_mcp::jobs;
-        if matches!(name.as_str(), "report_blocker" | "report_safety_block") {
+        if matches!(name.as_str(), "report_blocker" | "report_safety_block" | "ask_parent") {
             return self.execute(call_id, name, input, cancel);
         }
         if matches!(name.as_str(), "subagent" | "team") && !self.features.lock().expect("features").enable_subagents {

@@ -286,6 +286,50 @@ test("a message to a subagent that has ended is its next task, and shows as a di
   assert.match(textOf(cards(root)[0]), /派发/);
 });
 
+test("the question of a subagent is open until the subagent goes on", (t) => {
+  const [item, setItem] = createSignal({ call_id: "d1" });
+  const live = { lookup: item, now: () => 0 };
+  const asks = dispatch("d1", { state: "completed", status: "waiting", summary: "Which branch?" });
+  const root = within(t, SubagentLive, live, () => [asks]);
+  setFoldOpen("tool:d1", true);
+  const card = () => textOf(cards(root)[0]);
+  assert.match(card(), /等待回复.*子代理的问题.*Which branch\?/s);
+  setItem({ call_id: "d2" });
+  assert.match(card(), /已回复/);
+});
+
+test("what a subagent tells the main session is a line in the log of either", (t) => {
+  const text = "The port is taken.\nI use the next one.";
+  const args = { text, mode: "continue" };
+  const told = {
+    message_id: "msg-1",
+    call_id: "a1",
+    child_name: "scan",
+    direction: "to_parent",
+    text,
+    state: "delivered",
+  };
+  const refused = call("a2", { name: "ask_parent", state: "failed", arguments: args, error: "its parent has ended" });
+  const root = mounted(t, ToolActivity, {
+    events: [call("a1", { name: "ask_parent", arguments: args }), { type: "subagent.message", data: told }, refused],
+  });
+  setFoldOpen("tool:a2", true);
+  const own = cards(root).map(textOf);
+  assert.equal(own.length, 2);
+  assert.match(own[0], /上报.*The port is taken\./s);
+  assert.match(own[1], /上报.*未送达.*its parent has ended/s);
+
+  // The main session has ended its turn. The message stands below it.
+  restartEvents();
+  const events = [
+    nextEvent("input.enqueued", { message_id: "u1", input_id: "i1", text: "q1" }),
+    nextEvent("run.started", { input_ids: ["i1"] }, "r1"),
+    nextEvent("run.finished", { status: "succeeded" }, "r1"),
+    nextEvent("subagent.message", told),
+  ];
+  assert.match(sessionHtml(MessageList, events, null), /上报.*scan：The port is taken\./s);
+});
+
 test("a group counts the subagents at work, not the calls that wait for them", (t) => {
   const calls = { d1: dispatch("d1"), w1: action("w1", "wait", { state: "running" }) };
   const root = mounted(t, ToolGroup, {

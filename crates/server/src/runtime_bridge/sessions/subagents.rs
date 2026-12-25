@@ -443,6 +443,7 @@ fn subagent_status(ev: &Value, state: &str, active: bool) -> &'static str {
         "completed" | "succeeded" if ev["timed_out"] != true => "succeeded",
         "completed" | "succeeded" | "failed" | "timed_out" => "failed",
         "paused" => "paused",
+        "waiting" => "waiting",
         _ => "interrupted",
     }
 }

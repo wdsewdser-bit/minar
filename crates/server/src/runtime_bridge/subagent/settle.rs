@@ -1,6 +1,7 @@
 //! The end of a delegation: what the caller reads, what the cards show, and what is released.
 
 use super::*;
+use harness_runtime::RUN_FINISHED_REASON_ASK_PREFIX;
 
 /// What is known about a delegation before its child ends. A hot switch hands it on as JSON.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -27,6 +28,15 @@ impl api::Report {
     fn stopped(&self) -> bool {
         self.cancelled && !self.timed_out
     }
+
+    /// A child that waits for an answer ended its run with the question, which then is its report.
+    fn take_question(&mut self) -> bool {
+        let reason = self.raw_error.as_deref().or(self.output.as_ref().err().map(String::as_str));
+        let question = reason.and_then(|reason| reason.strip_prefix(RUN_FINISHED_REASON_ASK_PREFIX)).map(str::to_owned);
+        let Some(question) = question.filter(|_| !self.cancelled && !self.timed_out) else { return false };
+        (self.output, self.raw_error, self.partial) = (Ok(question), None, false);
+        true
+    }
 }
 
 /// How a child ended, in the words of its caller.
@@ -39,10 +49,16 @@ struct Verdict {
     failure_reason: Option<String>,
 }
 
+impl Verdict {
+    /// The child asked something and waits for the answer.
+    const WAITING: Self = Self { status: "waiting", paused: false, error: None, failure_reason: None };
+}
+
 struct Settled {
     result: ToolExecResult,
     meta: SubagentRunMeta,
-    succeeded: bool,
+    /// More work for the child is likely, so its cache is worth keeping.
+    keep_cache: bool,
     /// The background job has ended with this call, so its lead gets a notice.
     wake: bool,
 }
@@ -67,7 +83,7 @@ impl SessionToolRunner {
         let (runner, job) = (self.clone(), bg_job.cloned());
         let settled = off_worker(move || runner.settle(terminal, report, job.as_ref(), resident, duration_ms)).await;
         if let Some(mut guard) = live_guard {
-            guard.child.keep_cache |= settled.wake && settled.succeeded;
+            guard.child.keep_cache |= settled.wake && settled.keep_cache;
             let registry = guard.child.registry.clone();
             guard.close().await;
             if settled.wake {
@@ -81,18 +97,21 @@ impl SessionToolRunner {
     fn settle(
         &self,
         terminal: Terminal,
-        report: api::Report,
+        mut report: api::Report,
         job: Option<&subagent_background::Job>,
         resident: bool,
         duration_ms: u64,
     ) -> Settled {
+        let asks = report.take_question();
         let (stopped, is_error) = (report.stopped(), report.output.is_err());
-        let verdict = self.verdict(&report, job, terminal.resolved_model.as_deref());
+        let verdict =
+            if asks { Verdict::WAITING } else { self.verdict(&report, job, terminal.resolved_model.as_deref()) };
         if let Some(child) = &terminal.dispatched_child {
             self.remember_rollover_context(child, verdict.paused, terminal.done_when.as_deref());
         }
         let output = report.output.unwrap_or_else(delegation_failed);
-        let (parent_output, report_handle, output_truncated) = parent_report(&self.store, &self.session_id, &output);
+        let (mut parent_output, report_handle, output_truncated) =
+            parent_report(&self.store, &self.session_id, &output);
         let now = auth::now_ms();
         let shared = json!({
             "call_id": terminal.call_id,
@@ -172,6 +191,11 @@ impl SessionToolRunner {
                 eprintln!("team quota settlement for {child}: {error}");
             }
         }
+        if asks {
+            let child = terminal.dispatched_child.as_ref().filter(|_| terminal.child_name.is_empty());
+            let reply = subagent_background::how_to_reply(child.unwrap_or(&terminal.child_name));
+            parent_output.push_str(&format!("\n\n[subagent_question: it waits for your answer; reply with {reply}]"));
+        }
         let text = self.with_child_identity(parent_output, &terminal, report.resume_fallback_reason.as_deref());
         Settled {
             result: ToolExecResult {
@@ -186,7 +210,7 @@ impl SessionToolRunner {
                 timed_out: report.timed_out,
                 partial: report.partial,
             },
-            succeeded: verdict.status == "succeeded",
+            keep_cache: matches!(verdict.status, "succeeded" | "waiting"),
             wake,
         }
     }

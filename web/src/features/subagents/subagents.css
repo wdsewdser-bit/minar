@@ -151,6 +151,8 @@
 
 .team-tag.card-ready_to_verify,
 .team-tag.card-needs_work,
+.team-tag.card-waiting,
+.subagent-badge.state-waiting,
 .subagent-badge.state-paused {
   background: var(--attn-soft);
   color: var(--attn);

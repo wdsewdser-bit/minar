@@ -12,7 +12,7 @@ impl SessionToolRunner {
         let (runner, features) = self.agy_child_runner(&registry, child_id, settings, dispatch.approvals.take());
         let schema = match &dispatch.route.fork {
             Some(fork) => fork.prefix.1.clone(),
-            None => settings.schema_with_mcp(&features, &self.mcp_tools_schema()),
+            None => dispatch.own_tools(settings, &features, &self.mcp_tools_schema()),
         };
         match dispatch.store_child(self, &features, None) {
             Ok((seq, name)) => {
@@ -138,6 +138,7 @@ impl SessionToolRunner {
         // A job table of its own: the end of the child cancels all jobs in it, and those of the parent go on.
         child.jobs = Default::default();
         child.readonly_tool_access = settings.readonly.then_some(true);
+        child.parent_registry = self.subagent_registry.clone();
         child.subagent_registry = None;
         child.slump_context = Default::default();
         child.observations = Default::default();
@@ -212,11 +213,8 @@ impl SessionToolRunner {
         }
         let failure = output.as_ref().err().map(String::as_str);
         // The model stopped itself: that is the reason of the run, not an error.
-        let blocker = failure.filter(|reason| {
-            reason.starts_with(harness_runtime::RUN_FINISHED_REASON_BLOCKER_PREFIX)
-                || reason.starts_with(harness_runtime::RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX)
-        });
-        let error = failure.filter(|_| blocker.is_none()).or(timed_out.then_some(CHILD_TIMED_OUT));
+        let own_stop = failure.filter(|reason| harness_runtime::stopped_by_model(reason));
+        let error = failure.filter(|_| own_stop.is_none()).or(timed_out.then_some(CHILD_TIMED_OUT));
         if let Some(error) = error {
             let code = match (cancelled, timed_out) {
                 (true, _) => "CANCELLED",
@@ -234,7 +232,7 @@ impl SessionToolRunner {
             });
             record("error.recorded", error);
         }
-        let reason = match blocker {
+        let reason = match own_stop {
             Some(reason) => reason,
             None if cancelled => "cancelled",
             None if timed_out => "timeout",
@@ -478,14 +476,14 @@ impl SessionToolRunner {
         if let Some(conv_id) = agy.session_conversation_id(child_id) {
             checkpoints::persist_backend_resume(&self.store, &entry.kind, child_id, &conv_id, run_id);
         }
-        let mut blocker = None;
+        let mut own_stop = None;
         for (_, _, result) in registry.bridge_mcp().take_completed(child_id) {
             *total_changes += result.applied_file_changes;
-            if blocker.is_none() {
-                blocker = result.reported_stop().map(|(_, _, reason)| reason);
+            if own_stop.is_none() {
+                own_stop = result.reported_stop().map(|(_, _, reason)| reason);
             }
         }
-        if let Some(reason) = blocker {
+        if let Some(reason) = own_stop {
             return Err(reason);
         }
         if let Some(error) = stream_error {

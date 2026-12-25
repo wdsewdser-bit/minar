@@ -57,7 +57,7 @@ async function turn(p, env) {
     const discovery = spawnSync(server.command, server.args, {env:{...process.env,...env}, input:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'})+'\n',encoding:'utf8'});
     if(discovery.status !== 0) throw Error(discovery.stderr);
     const listed = JSON.parse(discovery.stdout.trim()).result?.tools;
-    const names = ['glob','grep','read','report_blocker','report_safety_block','run_code','session_logs', ...(team ? ['team'] : [])];
+    const names = ['ask_parent','glob','grep','read','report_blocker','report_safety_block','run_code','session_logs', ...(team ? ['team'] : [])];
     if (team !== !!p.team_updates_endpoint) throw Error('wrong team injection scope');
     if(JSON.stringify(listed?.map(t=>t.name).sort()) !== JSON.stringify(names)) throw Error('child tool table missing: '+discovery.stdout);
     const runTool = listed.find(t => t.name === 'run_code');
@@ -172,6 +172,29 @@ async function turn(p, env) {
             })
             .unwrap();
     }
+    bridge.shutdown(Duration::from_secs(2)).await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claude_child_that_asks_goes_on_with_the_answer_in_the_same_conversation() {
+    let f = Fixture::new();
+    let turn = r#"
+async function turn(p, env) {
+  if (JSON.stringify(p.prompt).includes('It is b.rs')) return reply('cb-child', 'u2', 'GOES_ON_IN:' + resumed);
+  const asked = await call(env, 'ask_parent', { text: 'Is a.rs or b.rs the right one?' }, 'cb-ask');
+  reply('cb-child', 'u1', 'ASKED:' + asked.output);
+}
+"#;
+    let (bridge, sid) = scripted_claude_bridge(&f, turn).await;
+    let dispatch = json!({"name":"scan", "task":"scan", "context":"fresh", "background":false});
+    let result = f.subagent(&sid, dispatch).await;
+    let question = result.output.contains("Is a.rs or b.rs the right one?");
+    assert!(!result.is_error && question && result.output.contains("[subagent_question:"), "{}", result.output);
+    let answer = json!({"resume":"scan", "task":"It is b.rs", "background":false});
+    let result = f.subagent(&sid, answer).await;
+    assert!(!result.is_error && result.output.contains("GOES_ON_IN:cb-child"), "{}", result.output);
+    let ends: Vec<_> = f.events(&sid, "subagent.completed").iter().map(|e| e["status"].clone()).collect();
+    assert_eq!(ends, ["waiting", "succeeded"]);
     bridge.shutdown(Duration::from_secs(2)).await;
 }
 

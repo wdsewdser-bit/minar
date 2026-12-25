@@ -131,6 +131,8 @@ export interface ChildSessionViewData {
   finished: boolean;
   terminalStatus?: string;
   terminalReason?: string;
+  /** What the subagent asked the main session at the end of the round. */
+  question?: string;
   modelLabel?: string;
   lastSeq: string;
   /** Rounds before the latest resume, oldest first. */
@@ -163,9 +165,13 @@ interface ChildRoundAcc {
   finished: boolean;
   terminalStatus?: string;
   terminalReason?: string;
+  question?: string;
   modelLabel?: string;
   lastSeq: string;
 }
+
+/** The reason of a run that a subagent ended with a question: the server puts this before the question. */
+const ASK_PREFIX = "asks_parent: ";
 
 function createChildRoundAcc(): ChildRoundAcc {
   return {
@@ -233,7 +239,12 @@ function applyChildRoundEvent(acc: ChildRoundAcc, e: DurableEvent): void {
     acc.finished = true;
     acc.terminalStatus = asStr(d.status) ?? acc.terminalStatus;
     const reason = asStr(d.reason);
-    if (reason && !acc.terminalReason && reason !== "completed" && reason !== "succeeded") acc.terminalReason = reason;
+    if (reason?.startsWith(ASK_PREFIX)) {
+      acc.terminalStatus = "waiting";
+      acc.question = reason.slice(ASK_PREFIX.length);
+    } else if (reason && !acc.terminalReason && reason !== "completed" && reason !== "succeeded") {
+      acc.terminalReason = reason;
+    }
   }
 }
 
@@ -254,6 +265,7 @@ function finalizeChildRound(acc: ChildRoundAcc): ChildSessionViewData {
     finished: acc.finished,
     terminalStatus: acc.terminalStatus,
     terminalReason: acc.terminalReason,
+    question: acc.question,
     modelLabel: acc.modelLabel,
     lastSeq: acc.lastSeq,
     earlier: [],

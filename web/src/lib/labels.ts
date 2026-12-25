@@ -15,10 +15,11 @@ const STATE_LABELS: Record<string, string> = {
   timed_out: "已超时",
   uncertain: "结果未确认",
   quota_ended: "额度耗尽",
-  // Only subagents report the last three.
+  // Only subagents report the last four.
   paused: "被中断（未完成）",
   pending_delivery: "结果待送达",
   not_running: "没有在运行",
+  waiting: "等待回复",
 };
 
 /** A state that this version does not know is shown as the server wrote it. */
@@ -32,7 +33,16 @@ export const messageLabel = (state: string): string => MESSAGE_LABELS[state] ?? 
 /** The dot in front of a step. */
 export type StateMark = "running" | "failed" | "stopped" | "done";
 
-const STOPPED = new Set(["skipped", "cancelled", "stopped", "interrupted", "uncertain", "quota_ended", "paused"]);
+const STOPPED = new Set([
+  "skipped",
+  "cancelled",
+  "stopped",
+  "interrupted",
+  "uncertain",
+  "quota_ended",
+  "paused",
+  "waiting",
+]);
 
 export function stateMark(state: string): StateMark {
   if (state === "running" || state === "failed") return state;

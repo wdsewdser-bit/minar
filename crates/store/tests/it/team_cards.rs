@@ -254,9 +254,15 @@ fn strict_card_candidate_is_provisional_and_consumed_with_its_terminal_job() {
 }
 fn settle(c: &mut Connection, j: &BackgroundSubagentJob, state: &str) {
     let tx = c.transaction().unwrap();
-    let _ = settle_background_subagent_in_tx(&tx, j, state, json!({"call_id":j.call}), json!({"output":"report"}), 10)
-        .unwrap();
+    let payload = json!({"status":state,"output":"report"});
+    let _ = settle_background_subagent_in_tx(&tx, j, state, json!({"call_id":j.call}), payload, 10).unwrap();
     tx.commit().unwrap();
+}
+/// What the owner was told, oldest first.
+fn notices(c: &Connection) -> Vec<String> {
+    let mut stmt = c.prepare("SELECT payload FROM job_notification WHERE session_id='owner' ORDER BY rowid").unwrap();
+    let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
 }
 fn state(c: &Connection, child: &str) -> String {
     c.query_row("SELECT card_state FROM team_cards WHERE child=?1", [child], |r| r.get(0)).unwrap()
@@ -434,10 +440,30 @@ fn unfinished_contract_gap_and_acceptance_gap_do_not_repeat_across_resumes() {
     settle(&mut c, &p, "succeeded");
     let next = resume(&mut c, &p, "fresh-attempt");
     settle(&mut c, &next, "succeeded");
-    let mut stmt = c.prepare("SELECT payload FROM job_notification WHERE session_id='owner' ORDER BY rowid").unwrap();
-    let notices = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    let notices = notices(&c);
     assert!(notices[0].contains("interface") && notices[0].contains("test fixture"));
     assert!(!notices[1].contains("interface") && !notices[1].contains("test fixture"));
+}
+
+#[test]
+fn a_question_leaves_the_card_open_and_the_reminders_for_the_end_of_the_work() {
+    let mut c = db();
+    let asks = checked(&mut c, "writer");
+    job(&mut c, "board", "reader", Some(("writer", "interface")));
+    let card = |c: &Connection| {
+        let board = team::read_board(c, "board", "owner").unwrap();
+        let cards = board["cards"].as_array().unwrap();
+        cards.iter().find(|card| card["child"] == "writer").unwrap()["card_state"].clone()
+    };
+    settle(&mut c, &asks, "waiting");
+    assert_eq!(card(&c), "waiting");
+    let answered = resume(&mut c, &asks, "answered");
+    assert_eq!(card(&c), "running");
+    settle(&mut c, &answered, "succeeded");
+    assert_eq!(card(&c), "needs_work");
+    let notices = notices(&c);
+    assert!(!notices[0].contains("interface") && !notices[0].contains("test fixture"), "{}", notices[0]);
+    assert!(notices[1].contains("interface") && notices[1].contains("test fixture"), "{}", notices[1]);
 }
 
 #[test]

@@ -28,7 +28,7 @@ pub(crate) mod jobs;
 mod registration;
 pub(crate) mod team;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod turn;
 pub(crate) mod window;
 

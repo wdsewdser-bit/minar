@@ -48,7 +48,7 @@ function SubagentBody(props: { tool: ToolData; onOpen?: () => void }) {
       </Show>
       <DeferredOutput tool={props.tool} />
       <div class="subagent-section subagent-conclusion">
-        <strong>{failed() ? "失败原因" : "子代理结论"}</strong>
+        <strong>{failed() ? "失败原因" : props.tool.state === "waiting" ? "子代理的问题" : "子代理结论"}</strong>
         {/* An answer is prose; a failure is shown as it was reported. */}
         <Show when={!failed() && answer() != null} fallback={<pre>{String(answer() ?? "等待子代理结论")}</pre>}>
           <div class="subagent-prose">
@@ -94,6 +94,8 @@ export function SubagentCard(props: { tool: ToolData; now: number }) {
       Math.max(live?.now() ?? 0, props.now),
     );
   const summary = () => subagentSummary(props.tool);
+  /** A question is open until the child goes on, which gives it a newer call in the list. */
+  const answered = () => props.tool.state === "waiting" && child() !== undefined && !dispatch();
   const open = () => {
     const id = props.tool.child_session === true && text(props.tool.child_id);
     return openChild && id ? () => openChild(id) : undefined;
@@ -108,7 +110,7 @@ export function SubagentCard(props: { tool: ToolData; now: number }) {
         text={
           <>
             <span class="s">{summary()}</span>
-            <StateChip tool={props.tool} alone={!summary()} />
+            <StateChip tool={props.tool} text={answered() ? "已回复" : undefined} alone={!summary()} />
           </>
         }
         extra={
