@@ -280,9 +280,6 @@ fn find_all(lines: &[String], pat: &[String], from: usize, eof: bool, level: u8)
         return vec![];
     }
     let last = lines.len() - pat.len();
-    if from > last {
-        return vec![];
-    }
     (from..=last)
         .filter(|&i| (!eof || i == last) && pat.iter().enumerate().all(|(k, p)| line_eq(&lines[i + k], p, level)))
         .collect()

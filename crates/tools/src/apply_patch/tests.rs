@@ -83,6 +83,7 @@ fn a_line_that_differs_only_in_spaces_or_typography_is_found() {
     ] {
         assert_eq!(patched(src, body).unwrap(), out);
     }
+    assert!(patched("ab\n", "-a b\n+z\n").is_err());
 }
 
 /// The message of a refused hunk has what the next patch needs, so that the file need not be read again.
@@ -92,7 +93,7 @@ fn a_hunk_that_fits_nowhere_shows_the_closest_lines() {
     let twice = numbered(20) + "start\nend\n" + &numbered(20) + "start\nend\n";
     let long = format!("a\n{}\n{}\nd\n", "b".repeat(400), "c".repeat(400));
     let cut = format!("1: a\n2: {}\n...", "b".repeat(400));
-    let cases: [(&str, &str, &str, usize, &str); 5] = [
+    let cases: [(&str, &str, &str, usize, &str); 6] = [
         // The first line that differs, and one line more on both sides.
         (
             "0\nalpha\nbeta\ngamma\ndelta\n5\n",
@@ -100,6 +101,14 @@ fn a_hunk_that_fits_nowhere_shows_the_closest_lines() {
             " (first mismatch at line 3: expected \"WRONG\", actual \"beta\")",
             2,
             "1: 0\n2: alpha\n3: beta\n4: gamma\n5: delta",
+        ),
+        // The first line of the hunk may be the wrong one.
+        (
+            "1\n2\nkept\n4\n",
+            "-WRONG\n kept\n",
+            " (first mismatch at line 2: expected \"WRONG\", actual \"2\")",
+            2,
+            "1: 1\n2: 2\n3: kept\n4: 4",
         ),
         // Of two equally good places the one near the line that the header names.
         (
@@ -188,6 +197,11 @@ fn added_lines_go_where_the_hunk_says() {
         let result = patched(src, &format!("{header}\n+new\n"));
         assert_eq!(result.unwrap_err().rejection_code(), Some(RejectionCode::AnchorMismatch), "{header}");
     }
+    let error = patched(src, "-a\n+A\n@@ -9,0 +10 @@\n+new\n").unwrap_err();
+    assert!(error.to_string().contains("hunk 2 of f: only added lines"), "{error}");
+    assert_eq!(*error.rejection_detail().unwrap(), json!({ "path": "f", "hunk": 2 }));
+    // The next hunk is looked for behind them.
+    assert_eq!(patched("x\na\nx\n", "@@ -2,0 +3 @@\n+new\n@@\n-x\n+X\n").unwrap(), "x\na\nnew\nX\n");
 }
 
 #[test]
