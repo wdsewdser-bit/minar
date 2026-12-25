@@ -195,16 +195,14 @@ pub(crate) fn parse_pytest_with_exact_evidence(
     static FILE_LINE_RE: OnceLock<Regex> = OnceLock::new();
     static COLLECTED_RE: OnceLock<Regex> = OnceLock::new();
 
+    // The parameters of a test may hold spaces: test_a.py::test_b[x - y]
+    const ID: &str = r"(\S+?\.py(?:::[^\s\[]+)+(?:\[.*?\])?)";
+    const STATUS: &str = "(PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)";
     let verbose_re = VERBOSE_TEST_RE.get_or_init(|| {
-        Regex::new(
-            r"^(\S+?\.py(?:::\S+)+)\s+(PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)(?:\s+\(.*\))?(?:\s+\[\s*\d+%\])?\s*$",
-        )
-        .expect("verbose_re")
+        Regex::new(&format!(r"^{ID}\s+{STATUS}(?:\s+\(.*\))?(?:\s+\[\s*\d+%\])?\s*$")).expect("verbose_re")
     });
-    let verbose_prefix_re = VERBOSE_PREFIX_RE.get_or_init(|| {
-        Regex::new(r"^(PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)\s+(\S+?\.py(?:::\S+)+)(?:\s+-\s+(.*))?$")
-            .expect("verbose_prefix_re")
-    });
+    let verbose_prefix_re = VERBOSE_PREFIX_RE
+        .get_or_init(|| Regex::new(&format!(r"^{STATUS}\s+{ID}(?:\s+-\s+(.*))?$")).expect("verbose_prefix_re"));
     let block_header_re =
         BLOCK_HEADER_RE.get_or_init(|| Regex::new(r"^_{3,}\s+(.+?)\s+_{3,}$").expect("block_header_re"));
     let file_line_re = FILE_LINE_RE
@@ -613,5 +611,30 @@ fn resolve_block_test_id(
         format!("{lp}::{colon_title}")
     } else {
         normalize_summary_path(&colon_title, rootdir)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pytest_id_may_hold_spaces_and_dashes_in_its_parameters() {
+        let text = "\
+============================= test session starts =============================
+collected 3 items
+
+test_a.py::test_y[a b] PASSED                                            [ 33%]
+test_a.py::test_y[a - b] FAILED                                          [ 66%]
+test_a.py::TestK::test_z[x] SKIPPED (no [gpu] here)                      [100%]
+
+=========================== short test summary info ===========================
+FAILED test_a.py::test_y[a - b] - assert [1] == [2]
+==================== 1 failed, 1 passed, 1 skipped in 0.12s ====================
+";
+        let parsed = parse_pytest_detailed(text, Some(1), false).unwrap();
+        assert_eq!(parsed.passed_tests, ["test_a.py::test_y[a b]"]);
+        assert_eq!(parsed.failed_tests, ["test_a.py::test_y[a - b]"]);
+        assert_eq!(parsed.skipped_tests, ["test_a.py::TestK::test_z[x]"]);
     }
 }
