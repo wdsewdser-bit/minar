@@ -165,7 +165,7 @@ test("PowerShell reads the real probe with a spaced home path and rejects an unr
   const { home, db } = fixture(t);
   db.exec("INSERT INTO job VALUES ('subagent','running')");
   await powerShellOutput(`
-    ${load("instance-tools.ps1")}
+    ${load("deploy/lib/instance.ps1")}
     ${functionsOf("deploy.ps1", ["Read-DeployBusy"])}
     $HarnessHome=${quote(home)}
     $counts=Read-DeployBusy 30000

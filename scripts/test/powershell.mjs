@@ -19,7 +19,7 @@ export const headCommit = () => execFileSync("git", ["rev-parse", "HEAD"], { cwd
 /** A PowerShell string literal. */
 export const quote = (text) => `'${text.replaceAll("'", "''")}'`;
 
-/** PowerShell code that loads a script of functions, for example "instance-tools.ps1". */
+/** PowerShell code that loads a script of functions, for example "deploy/lib/instance.ps1". */
 export const load = (file) => `. ${quote(path.join(scripts, file))}\n`;
 
 /** PowerShell code that parses a script into the variable `$ast` without running it. */

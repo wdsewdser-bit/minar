@@ -7,8 +7,7 @@ param(
     [switch]$Detached   # internal: set on the rerun outside the caller's job object
 )
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'instance-tools.ps1')
-foreach ($part in @('common','keeper')) { . (Join-Path $PSScriptRoot "deploy/lib/$part.ps1") }
+foreach ($part in @('common','instance','keeper')) { . (Join-Path $PSScriptRoot "deploy/lib/$part.ps1") }
 
 # What the functions of deploy/lib read from the script that loads them.
 $Utf8 = New-Object Text.UTF8Encoding($false)

@@ -159,7 +159,7 @@ test(
       const release = tempDir("build id");
       writeFileSync(manifest(release), JSON.stringify(meta));
       return runPowerShell(`
-      ${load("instance-tools.ps1")}
+      ${load("deploy/lib/instance.ps1")}
       ${functionsOf("deploy.ps1", ["RunningKeeper", "WaitReleaseHealth"])}
       $Port = ${new URL(origin).port}; $SmokeTimeoutSeconds = 5
       $started = [pscustomobject]@{process = (Get-Process -Id $PID); stderr = 'unused.err'}

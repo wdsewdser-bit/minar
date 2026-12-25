@@ -23,7 +23,7 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'instance-tools.ps1')
+. (Join-Path $PSScriptRoot 'deploy/lib/instance.ps1')
 $Repo = Split-Path $PSScriptRoot -Parent
 if (!$TargetDir) { $TargetDir = Join-Path $Repo 'target' }
 $TargetDir = [IO.Path]::GetFullPath($TargetDir)

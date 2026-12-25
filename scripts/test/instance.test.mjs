@@ -9,7 +9,7 @@ test("a server counts as responsive only when /healthz answers in time", windows
   const deadlocked = await serve(t, () => {});
   const ports = [healthy, failing, deadlocked].map((origin) => new URL(origin).port);
   const out = await powerShellOutput(`
-    ${load("instance-tools.ps1")}
+    ${load("deploy/lib/instance.ps1")}
     $free = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $free.Start(); $closed = $free.LocalEndpoint.Port; $free.Stop()
     foreach ($port in @(${ports.join(", ")}, $closed)) { Test-HarnessResponsive $port 1000 }
   `);

@@ -37,7 +37,7 @@ function fixture(t) {
     /** `Publish-WebOnly $commit $owner` with a brain that serves the overlay as the server does. Returns what the code passes to `Result`. */
     async run(code) {
       const out = await powerShellOutput(
-        `${load("deploy-web-only.ps1")}
+        `${load("deploy/lib/web-only.ps1")}
 $Repo = ${quote(repository)}
 $HarnessHome = ${quote(path.join(root, "home"))}
 $ReleaseRoot = ${quote(path.join(root, "releases"))}

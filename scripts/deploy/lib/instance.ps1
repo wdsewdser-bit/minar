@@ -1,4 +1,4 @@
-# Shared Windows instance helpers. Dot-source from deploy.ps1, harness-service.ps1 or acceptance.ps1.
+# Starting, finding and checking a server process on this computer.
 function QuoteArg([string]$Value) {
     if ($Value.Contains('"') -or $Value.Contains([char]10) -or $Value.Contains([char]13)) { throw 'Quotes/newlines are not supported in paths/arguments' }
     return '"' + $Value.TrimEnd('\') + '"'
@@ -159,7 +159,7 @@ function Assert-HarnessListener($Running, [int]$InstancePort) {
     if ($p.StartTime.ToUniversalTime().Ticks -ne $Running.ticks) { throw 'PID changed after readiness' }
 }
 function Invoke-HarnessSmoke([int]$InstancePort, [string]$HomeDirectory, [string]$ExpectedCommit = '', [switch]$RequireClaudeReady = $true) {
-    $smokeArgs = @((Join-Path $PSScriptRoot 'instance-smoke.mjs'), "$InstancePort", (Join-Path $HomeDirectory 'auth.key'))
+    $smokeArgs = @((Join-Path $PSScriptRoot '../../instance-smoke.mjs'), "$InstancePort", (Join-Path $HomeDirectory 'auth.key'))
     if ($ExpectedCommit) { $smokeArgs += $ExpectedCommit }
     if (!$RequireClaudeReady) { $smokeArgs += '--skip-claude-ready' }
     & node @smokeArgs | Out-Host

@@ -19,7 +19,7 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'instance-tools.ps1')
+. (Join-Path $PSScriptRoot 'deploy/lib/instance.ps1')
 
 $env:GIT_TERMINAL_PROMPT = '0'
 $env:npm_config_yes = 'true'

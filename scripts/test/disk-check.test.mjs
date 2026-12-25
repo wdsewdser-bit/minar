@@ -118,7 +118,7 @@ test("-Clean keeps the releases of every home that uses the release root", { ski
     await once(child.stdout, "data");
     out = await disk.run(
       "-Clean -KeepLatest 1",
-      `${load("instance-tools.ps1")}
+      `${load("deploy/lib/instance.ps1")}
 foreach ($name in 'deleted-home', 'other-home', 'other-home') { Register-HarnessHome ${quote(disk.releases)} (Join-Path ${quote(disk.root)} $name) }
 $held = [IO.File]::Open(${quote(path.join(release(held), "harness.txt"))}, 'Open', 'Read', 'None')`,
     );

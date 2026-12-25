@@ -291,7 +291,7 @@ test(
       $null = [IO.Directory]::CreateDirectory($nm)
       [IO.File]::WriteAllText((Join-Path $nm 'vite.txt'), 'cached-vite')
     }
-    ${load("deploy-web-only.ps1")}
+    ${load("deploy/lib/web-only.ps1")}
     $link1 = Install-WebOnlyCachedModules ${quote(web1)}
     $link2 = Install-WebOnlyCachedModules ${quote(web2)}
     if ($script:ciCalls -ne 1) { throw "expected 1 npm ci, got $script:ciCalls" }

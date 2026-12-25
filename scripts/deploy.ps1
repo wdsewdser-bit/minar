@@ -26,8 +26,7 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'instance-tools.ps1')
-foreach ($part in @('common','keeper','build','backup','idle','cli')) { . (Join-Path $PSScriptRoot "deploy/lib/$part.ps1") }
+foreach ($part in @('common','instance','keeper','build','backup','idle','cli')) { . (Join-Path $PSScriptRoot "deploy/lib/$part.ps1") }
 # 会冷启动服务的路径要脱离调用者的作业对象 / Cold starts must not stay in the caller's job object.
 if (!$DryRun -and !$StageOnly -and !$Hot -and !$WebOnly) {
     $detachedExit = Invoke-HarnessOutsideJob $PSCommandPath $PSBoundParameters (Join-Path $HarnessHome 'logs')
@@ -41,7 +40,7 @@ if (!$WebOnly) {
         Write-Host "[$([DateTime]::UtcNow.ToString('o'))] WARNING: Disk check failed: $_" -ForegroundColor Yellow
     }
 } else {
-    . (Join-Path $PSScriptRoot 'deploy-web-only.ps1')
+    . (Join-Path $PSScriptRoot 'deploy/lib/web-only.ps1')
 }
 $env:GIT_TERMINAL_PROMPT = '0'
 $env:npm_config_yes = 'true'
