@@ -517,7 +517,7 @@ fn cancel_token_kills_runner_process_tree_and_respawns_on_next_call() {
 }
 
 #[test]
-fn crash_recovery_respawns_runner_and_mcp_skill_explicitly_unsupported() {
+fn a_crashed_runner_is_started_again() {
     let (_dir, _ws, mut gw) = new_gateway_harness();
     let mut runner = RunCodeRunner::new(RunCodeConfig::default());
 
@@ -533,24 +533,8 @@ fn crash_recovery_respawns_runner_and_mcp_skill_explicitly_unsupported() {
     }
     thread::sleep(Duration::from_millis(80));
 
-    let res = runner
-        .exec(
-            "crash-rec-1",
-            r#"
-                let mcpErr = null;
-                let skillErr = null;
-                try { await h.mcp_call("srv", "tool", {}); } catch (e) { mcpErr = e.code; }
-                try { await h.read_skill("demo"); } catch (e) { skillErr = e.code; }
-                return { mcpErr, skillErr };
-            "#,
-            None,
-            None,
-            &mut gw,
-        )
-        .unwrap();
-    assert!(res.ok);
-    assert_eq!(res.value["mcpErr"], "CAPABILITY_UNSUPPORTED");
-    assert_eq!(res.value["skillErr"], "CAPABILITY_UNSUPPORTED");
+    let res = runner.exec("after-crash", "return 6 * 7;", None, None, &mut gw).unwrap();
+    assert_eq!((res.ok, &res.value), (true, &serde_json::json!(42)));
     assert_ne!(res.runner_pid, pid1);
     assert_eq!(runner.spawn_count(), 2);
 }

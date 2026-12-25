@@ -46,10 +46,7 @@ pub fn classic_read_preview(tool: &str, input: &Value, raw: &Value) -> Option<Va
     if !matches!(tool, "read" | "h.read") {
         return None;
     }
-    if input.get("force").and_then(Value::as_bool) == Some(true)
-        || input.get("force_full").and_then(Value::as_bool) == Some(true)
-        || input.get("fresh").and_then(Value::as_bool) == Some(true)
-    {
+    if input.get("force").and_then(Value::as_bool) == Some(true) {
         return None;
     }
     let numbered = raw.get("numbered_content")?.as_str()?;

@@ -89,7 +89,7 @@ impl UuidV7State {
     }
 }
 
-pub(crate) fn persistent_id(prefix: &str, _legacy_seq: u64) -> String {
+pub(crate) fn persistent_id(prefix: &str) -> String {
     static STATE: std::sync::Mutex<UuidV7State> =
         std::sync::Mutex::new(UuidV7State { millis: 0, random: 0, initialized: false });
     let millis = SystemTime::now().duration_since(UNIX_EPOCH).expect("UUIDv7 clock precedes Unix epoch").as_millis();
@@ -233,10 +233,8 @@ impl ChangeJournal {
     /// Bootstrap default device/workspace/session rows in store and attach audit context.
     pub fn bootstrap_default_session(&mut self, workspace_root: &Path) -> Result<(WorkspaceId, SessionId), ToolsError> {
         let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let workspace_id =
-            WorkspaceId::new(persistent_id(&format!("tools-ws-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
-        let session_id =
-            SessionId::new(persistent_id(&format!("tools-sess-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let workspace_id = WorkspaceId::new(persistent_id(&format!("tools-ws-{seq}")));
+        let session_id = SessionId::new(persistent_id(&format!("tools-sess-{seq}")));
         let now_ms = now_unix_ms();
 
         let root_display = workspace_root.to_string_lossy().replace('\\', "/");
@@ -255,10 +253,7 @@ impl ChangeJournal {
             policy_json: json!({}),
             settings_json: json!({}),
             created_at_ms: now_ms,
-            event_id: EventId::new(persistent_id(
-                &format!("ev-tools-sess-{seq}"),
-                JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed),
-            )),
+            event_id: EventId::new(persistent_id(&format!("ev-tools-sess-{seq}"))),
             command: None,
         })?;
 
@@ -296,8 +291,7 @@ impl ChangeJournal {
             None => None,
         };
         let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let change_id =
-            ChangeId::new(persistent_id(&format!("chg-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let change_id = ChangeId::new(persistent_id(&format!("chg-{seq}")));
 
         if let Some(ctx) = &self.session_ctx {
             let ev_seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -315,10 +309,7 @@ impl ChangeJournal {
                     after_bytes: None,
                     unified_diff: String::new(),
                     phase: ChangePhase::Prepared.as_str().to_owned(),
-                    event_id: EventId::new(persistent_id(
-                        &format!("ev-fc-prep-{ev_seq}"),
-                        JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed),
-                    )),
+                    event_id: EventId::new(persistent_id(&format!("ev-fc-prep-{ev_seq}"))),
                     at_ms: now_unix_ms(),
                 },
                 bridge_origin.clone(),
@@ -378,8 +369,7 @@ impl ChangeJournal {
         if let Some(ctx) = &self.session_ctx {
             let entry = &self.entries[entry_idx];
             let ev_seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-            let event_id =
-                EventId::new(persistent_id(&format!("ev-fc-{ev_seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
+            let event_id = EventId::new(persistent_id(&format!("ev-fc-{ev_seq}")));
             let now_ms = now_unix_ms();
             match self.store.complete_prepared_file_change(CompletePreparedFileChangeRequest {
                 change_id: entry.change_id.clone(),
@@ -445,10 +435,7 @@ impl ChangeJournal {
 
         if let Some(ctx) = &self.session_ctx {
             let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-            let ev_id = EventId::new(persistent_id(
-                &format!("ev-fc-uncertain-{seq}"),
-                JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed),
-            ));
+            let ev_id = EventId::new(persistent_id(&format!("ev-fc-uncertain-{seq}")));
             let now_ms = now_unix_ms();
             let transitioned = self
                 .store
@@ -515,20 +502,14 @@ impl ChangeJournal {
             let _ = self.store.append_event_idempotent(
                 IdempotentCommand {
                     device_id,
-                    command_id: CommandId::new(persistent_id(
-                        &format!("cmd-preflight-{batch_id}-{seq}"),
-                        JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed),
-                    )),
+                    command_id: CommandId::new(persistent_id(&format!("cmd-preflight-{batch_id}-{seq}"))),
                     method: "file.preflight".to_owned(),
                     params_hash,
                     expected_seq: None,
                     created_at_ms: now_ms,
                 },
                 AppendEventRequest {
-                    event_id: EventId::new(persistent_id(
-                        &format!("ev-preflight-{batch_id}-{seq}"),
-                        JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed),
-                    )),
+                    event_id: EventId::new(persistent_id(&format!("ev-preflight-{batch_id}-{seq}"))),
                     stream_id: StreamId::new(ctx.session_id.as_str()),
                     event_type: "file.preflight".to_owned(),
                     event_version: 1,
@@ -721,10 +702,7 @@ impl ChangeJournal {
                     after_bytes: restored_before_bytes,
                     unified_diff: String::new(),
                     phase: ChangePhase::Restored.as_str().to_owned(),
-                    event_id: EventId::new(persistent_id(
-                        &format!("ev-fc-restore-{seq}"),
-                        JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed),
-                    )),
+                    event_id: EventId::new(persistent_id(&format!("ev-fc-restore-{seq}"))),
                     at_ms: now_unix_ms(),
                 })?;
             }
@@ -764,7 +742,7 @@ mod uuidv7_tests {
         let mut history = std::collections::BTreeSet::new();
         for _ in 0..2 {
             let workers: Vec<_> = (0..8)
-                .map(|_| std::thread::spawn(|| (0..1_000).map(|_| persistent_id("same-prefix", 0)).collect::<Vec<_>>()))
+                .map(|_| std::thread::spawn(|| (0..1_000).map(|_| persistent_id("same-prefix")).collect::<Vec<_>>()))
                 .collect();
             for worker in workers {
                 for id in worker.join().unwrap() {

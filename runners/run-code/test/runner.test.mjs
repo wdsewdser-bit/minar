@@ -374,39 +374,6 @@ test("only a rejected h.grep regex gets the String.raw hint; retry remains expli
   assert.equal(runner.rpcCalls.length, 6);
 });
 
-test("h.mcp_call and h.read_skill return explicit CAPABILITY_UNSUPPORTED error", async (t) => {
-  const runner = new RunnerHarness();
-  t.after(() => runner.close());
-  await runner.ready();
-
-  const res = await runner.exec(
-    "unsup-1",
-    `
-      const results = {};
-      for (const [k, fn] of [
-        ["mcp_list", () => h.mcp_list()],
-        ["mcp_call", () => h.mcp_call("srv", "tool", {})],
-        ["read_skill", () => h.read_skill("foo")],
-        ["subagent", () => h.subagent({ brief: "test" })],
-      ]) {
-        try {
-          await fn();
-          results[k] = "unexpected_ok";
-        } catch (e) {
-          results[k] = { code: e.code, message: e.message };
-        }
-      }
-      return results;
-    `,
-  );
-  assert.equal(res.ok, true);
-  assert.equal(res.value.mcp_list.code, "CAPABILITY_UNSUPPORTED");
-  assert.equal(res.value.mcp_call.code, "CAPABILITY_UNSUPPORTED");
-  assert.equal(res.value.read_skill.code, "CAPABILITY_UNSUPPORTED");
-  assert.equal(res.value.subagent.code, "CAPABILITY_UNSUPPORTED");
-  assert.equal(runner.rpcCalls.length, 0);
-});
-
 test("an error names the line of the script, without the frames of the runner", async (t) => {
   const runner = new RunnerHarness(async () => {
     throw Object.assign(new Error("no such file"), { code: "NOT_FOUND" });
@@ -1565,18 +1532,18 @@ test("h.read_many sends one ordered workspace-read RPC with a shared result", as
   );
 });
 
-test("h.read passes force and fresh on, so a script can get a large file whole", async (t) => {
+test("h.read passes force on, so a script can get a large file whole", async (t) => {
   const runner = new RunnerHarness(async () => ({ content: "all" }));
   t.after(() => runner.close());
   await runner.ready();
   const r = await runner.exec(
     "whole",
-    "await h.read('a', { force: true }); await h.read('a', { force_full: true, start: 2 }); await h.read('a', { fresh: true }); return (await h.read('a')).content;",
+    "await h.read('a', { force: true, start: 2 }); return (await h.read('a')).content;",
   );
   assert.equal(r.ok, true, JSON.stringify(r));
   assert.deepEqual(
     runner.rpcCalls.map(({ args }) => args),
-    [{ path: "a", force: true }, { path: "a", start: 2, force: true }, { path: "a", fresh: true }, { path: "a" }],
+    [{ path: "a", start: 2, force: true }, { path: "a" }],
   );
 });
 

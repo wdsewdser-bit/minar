@@ -294,7 +294,7 @@ impl KeeperDaemons {
                 return Err(ToolsError::DaemonAlreadyRunning { id: id.to_string() });
             }
         }
-        let key = crate::journal::persistent_id("notif-daemon", 0);
+        let key = crate::journal::persistent_id("notif-daemon");
         let process = self.remote.host.spawn(crate::exec::keeper::shell_process_spec(
             command,
             cmd,

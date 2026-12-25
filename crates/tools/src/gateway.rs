@@ -141,13 +141,6 @@ pub struct BatchReport {
     pub diagnostics: Vec<PreflightDiagnostic>,
 }
 
-/// 闭包式批次执行结果 / Return wrapper for closure-based batch execution.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BatchOutcome<T> {
-    pub value: T,
-    pub report: BatchReport,
-}
-
 /// Take the write lease of a workspace. Another job of the session holds it for the moment of one write, so wait for a
 /// quarter of a second; a verification holds it for minutes, and then the call is refused.
 pub fn write_lease<'a>(lock: &'a Mutex<()>, refused: &str, detail: Value) -> Result<MutexGuard<'a, ()>, ToolsError> {
@@ -1478,43 +1471,6 @@ impl ToolGateway {
         self.journal.rollback_batch(batch_id)
     }
 
-    /// 闭包式执行事务性多文件修改批次：
-    /// 若闭包内报错则先回滚已写步骤（保留外部修改）并返回原错误；
-    /// 若闭包成功则自动触发 commit_batch 执行双层静默预检门禁。
-    ///
-    /// Execute a transactional multi-file batch via closure:
-    /// rolls back partial writes on closure error, or runs commit_batch preflight gate on success.
-    pub fn execute_batch<T, F>(&mut self, options: BatchOptions, f: F) -> Result<BatchOutcome<T>, ToolsError>
-    where
-        F: FnOnce(&mut BatchSession<'_>) -> Result<T, ToolsError>,
-    {
-        self.begin_batch(options)?;
-        let res = {
-            let mut session = BatchSession { gateway: self };
-            f(&mut session)
-        };
-        match res {
-            Ok(value) => {
-                let report = self.commit_batch()?;
-                Ok(BatchOutcome { value, report })
-            }
-            Err(err) => {
-                let rb = self.rollback_batch()?;
-                if !rb.all_restored {
-                    return Err(ToolsError::rejected(
-                        RejectionCode::RestoreExternalModified,
-                        format!("batch aborted ({err}) and rollback refused to overwrite externally modified file(s)"),
-                        json!({
-                            "cause": err.to_string(),
-                            "rollback": rb,
-                        }),
-                    ));
-                }
-                Err(err)
-            }
-        }
-    }
-
     /// Copy only the handles required for I/O; never wait on a process under the gateway lock.
     pub fn independent_call(
         &self,
@@ -1720,10 +1676,8 @@ impl ToolGateway {
                     end: Option<usize>,
                     #[serde(default)]
                     outline_only: bool,
-                    #[serde(default, alias = "force_full")]
-                    force: bool,
                     #[serde(default)]
-                    fresh: bool,
+                    force: bool,
                 }
                 let a: Args = serde_json::from_value(args)?;
                 let res = self.read_with_cancel(
@@ -1732,7 +1686,7 @@ impl ToolGateway {
                     cancel.as_ref(),
                 )?;
                 let mut value = serde_json::to_value(res)?;
-                if !(a.force || a.fresh) {
+                if !a.force {
                     let cap = 32 * 1024;
                     for key in ["content", "numbered_content"] {
                         if let Some(text) =
@@ -1813,35 +1767,6 @@ impl ToolGateway {
             "patch_proof" | "h.patch_proof" => self.patch_proof_from_args(&args),
             other => Err(ToolsError::InvalidArgument(format!("unknown tool name: {other}"))),
         }
-    }
-}
-
-/// 活动批次作用域句柄，暴露 h.read / h.grep / h.edit / h.write。
-/// Scoped handle for an active batch exposing h.read / h.grep / h.edit / h.write.
-pub struct BatchSession<'a> {
-    gateway: &'a mut ToolGateway,
-}
-
-impl<'a> BatchSession<'a> {
-    pub fn read(&self, path: &str, opts: ReadOptions) -> Result<ReadResult, ToolsError> {
-        self.gateway.read(path, opts)
-    }
-
-    pub fn grep(&self, pattern: &str, opts: GrepOptions) -> Result<GrepResult, ToolsError> {
-        self.gateway.grep(pattern, opts)
-    }
-
-    pub fn edit(
-        &mut self,
-        path: &str,
-        edits: Vec<EditHunk>,
-        expected_rev: &str,
-    ) -> Result<FileMutationResult, ToolsError> {
-        self.gateway.edit(path, edits, expected_rev)
-    }
-
-    pub fn write(&mut self, path: &str, content: &str, opts: WriteOptions) -> Result<FileMutationResult, ToolsError> {
-        self.gateway.write(path, content, opts)
     }
 }
 
@@ -1964,43 +1889,20 @@ mod tests {
     }
 
     #[test]
-    fn read_honors_force_force_full_and_fresh_flags() {
+    fn a_forced_read_is_never_clipped() {
         let (_tmp, ws, mut gw) = test_gateway();
         let body = format!("HEAD\n{}\nTAIL\n", "a".repeat(40_000));
         std::fs::write(ws.join("big.txt"), body.as_bytes()).unwrap();
 
-        // Default read clips > 32 KiB.
         let clipped = gw.call_tool("h.read", json!({ "path": "big.txt" })).unwrap();
         assert_eq!(clipped["output_truncated"], true);
         assert!(clipped["content"].as_str().unwrap().len() < body.len());
 
-        // force: true, force_full: true, and fresh: true bypass the 32 KiB clipping shortcut.
-        for flag in [
-            json!({ "path": "big.txt", "force": true }),
-            json!({ "path": "big.txt", "force_full": true }),
-            json!({ "path": "big.txt", "fresh": true }),
-        ] {
-            let full = gw.call_tool("read", flag.clone()).unwrap();
-            assert!(full.get("output_truncated").is_none(), "flag {flag} must bypass truncation");
-            assert_eq!(full["content"].as_str().unwrap(), body);
-        }
-
-        // fresh: true reflects immediate disk updates and bypasses classic_read_preview truncation.
-        let updated = format!("UPDATED\n{}\nEND\n", "b".repeat(40_000));
-        std::fs::write(ws.join("big.txt"), updated.as_bytes()).unwrap();
-        let fresh_val = gw.call_tool("h.read", json!({ "path": "big.txt", "fresh": true })).unwrap();
-        assert_eq!(fresh_val["content"].as_str().unwrap(), updated);
-        assert!(crate::model_view::classic_read_preview(
-            "h.read",
-            &json!({ "path": "big.txt", "fresh": true }),
-            &fresh_val,
-        )
-        .is_none());
-        assert!(crate::model_view::classic_read_preview(
-            "read",
-            &json!({ "path": "big.txt", "force": true }),
-            &fresh_val,
-        )
-        .is_none());
+        let forced = json!({ "path": "big.txt", "force": true });
+        let full = gw.call_tool("read", forced.clone()).unwrap();
+        assert!(full.get("output_truncated").is_none());
+        assert_eq!(full["content"].as_str().unwrap(), body);
+        assert!(crate::model_view::classic_read_preview("read", &forced, &full).is_none());
+        assert!(crate::model_view::classic_read_preview("read", &json!({ "path": "big.txt" }), &full).is_some());
     }
 }

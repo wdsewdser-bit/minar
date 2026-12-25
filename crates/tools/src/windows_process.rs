@@ -25,7 +25,10 @@ pub const DEFAULT_MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 /// Default hard deadline for cleanup phase (1.5s); hands off to background reaper on overrun.
 pub const DEFAULT_CLEANUP_TIMEOUT: Duration = Duration::from_millis(1500);
 
-/// 一路进程输出的文本；`lossy` 表示有字节无法解码，以 U+FFFD 代替。
+/// Added when a tree was ended by walking the process list, not by its job object.
+pub(crate) const UNTRACKED_DESCENDANTS: &str =
+    "ToolHelp fallback: detached descendants could not be tracked and may still run";
+
 /// The text of one stream of a process; `lossy` when bytes that no code page knows became U+FFFD.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedOutput {
@@ -1378,7 +1381,7 @@ mod win_impl {
             // ToolHelp 快照无法追踪已断链的孙进程，降级模式终止后不得报告清理完成。
             // ToolHelp snapshots cannot track detached grandchildren; never report clean completion in fallback mode.
             cleanup_incomplete = true;
-            warnings.push("ToolHelp fallback cannot track detached descendants (降级模式进程树追踪不完整)".to_owned());
+            warnings.push(UNTRACKED_DESCENDANTS.to_owned());
         }
 
         let exit_status = if outcome_status == ProcessTreeStatus::Completed { exit_status } else { None };

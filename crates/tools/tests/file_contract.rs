@@ -61,7 +61,23 @@ impl TestFixture {
     }
 }
 
-/// 可注入的假双层预检器（不执行真实 cargo 进程）/ Injectable mock two-tier preflight checker.
+/// Runs `work` as one batch: an error undoes what it wrote, success ends in the check.
+fn in_batch<T>(
+    gw: &mut ToolGateway,
+    options: BatchOptions,
+    work: impl FnOnce(&mut ToolGateway) -> Result<T, ToolsError>,
+) -> Result<harness_tools::BatchReport, ToolsError> {
+    gw.begin_batch(options)?;
+    match work(gw) {
+        Ok(_) => gw.commit_batch(),
+        Err(error) => {
+            assert!(gw.rollback_batch()?.all_restored);
+            Err(error)
+        }
+    }
+}
+
+/// A checker with fixed answers for both tiers; it starts no process.
 struct FakePreflightChecker {
     tier1_result: TierCheckResult,
     tier2_result: TierCheckResult,
@@ -450,37 +466,36 @@ fn cross_file_batch_preflight_runs_once_at_commit_and_respects_feature_toggle() 
     let features = HarnessFeatures { enable_silent_preflight: true, ..Default::default() };
     let mut gw = ToolGateway::with_checker(&fx.workspace_root, store, features, checker.clone());
 
-    let outcome = gw
-        .execute_batch(BatchOptions::with_two_tier(), |batch| {
-            let ra = batch.read("src/a.rs", ReadOptions::default())?;
-            let rb = batch.read("src/b.rs", ReadOptions::default())?;
-            batch.edit(
-                "src/a.rs",
-                vec![EditHunk { start: 1, end: 1, old_anchor: "1".to_owned(), new_text: "10".to_owned() }],
-                &ra.rev_short,
-            )?;
-            // 批次中途尚未运行预检 / Preflight must NOT run mid-batch.
-            assert_eq!(checker.tier1_count(), 0);
-            assert_eq!(checker.tier2_count(), 0);
+    let report = in_batch(&mut gw, BatchOptions::with_two_tier(), |batch| {
+        let ra = batch.read("src/a.rs", ReadOptions::default())?;
+        let rb = batch.read("src/b.rs", ReadOptions::default())?;
+        batch.edit(
+            "src/a.rs",
+            vec![EditHunk { start: 1, end: 1, old_anchor: "1".to_owned(), new_text: "10".to_owned() }],
+            &ra.rev_short,
+        )?;
+        // 批次中途尚未运行预检 / Preflight must NOT run mid-batch.
+        assert_eq!(checker.tier1_count(), 0);
+        assert_eq!(checker.tier2_count(), 0);
 
-            batch.edit(
-                "src/b.rs",
-                vec![EditHunk { start: 1, end: 1, old_anchor: "{ 2 }".to_owned(), new_text: "{ 20 }".to_owned() }],
-                &rb.rev_short,
-            )?;
-            batch.write("src/c.rs", "pub fn c() -> i32 { 30 }\n", WriteOptions::default())?;
-            Ok(())
-        })
-        .expect("cross-file batch preflight passes");
+        batch.edit(
+            "src/b.rs",
+            vec![EditHunk { start: 1, end: 1, old_anchor: "{ 2 }".to_owned(), new_text: "{ 20 }".to_owned() }],
+            &rb.rev_short,
+        )?;
+        batch.write("src/c.rs", "pub fn c() -> i32 { 30 }\n", WriteOptions::default())?;
+        Ok(())
+    })
+    .expect("cross-file batch preflight passes");
 
     assert_eq!(checker.tier1_count(), 1);
     assert_eq!(checker.tier2_count(), 1);
     assert_eq!(checker.batches(), vec![vec!["src/a.rs".to_owned(), "src/b.rs".to_owned(), "src/c.rs".to_owned()]]);
-    let pf = outcome.report.preflight.expect("preflight outcome present");
+    let pf = report.preflight.expect("preflight outcome present");
     assert_eq!(pf.status, PreflightStatus::Passed);
-    assert!(outcome.report.squash_allowed);
-    assert_eq!(outcome.report.rejection_code, None);
-    assert!(outcome.report.diagnostics.is_empty());
+    assert!(report.squash_allowed);
+    assert_eq!(report.rejection_code, None);
+    assert!(report.diagnostics.is_empty());
 
     // 验证 HarnessFeatures 开关关闭（vanilla_classic）时完全跳过预检，即使注入失败检查器也不拦截。
     // Verify disabling enable_silent_preflight (vanilla_classic) skips preflight completely.
@@ -501,19 +516,18 @@ fn cross_file_batch_preflight_runs_once_at_commit_and_respects_feature_toggle() 
         HarnessFeatures::vanilla_classic(),
         failing_checker.clone(),
     );
-    let off_outcome = gw_off
-        .execute_batch(BatchOptions::with_two_tier(), |batch| {
-            let ra = batch.read("src/a.rs", ReadOptions::default())?;
-            batch.edit(
-                "src/a.rs",
-                vec![EditHunk { start: 1, end: 1, old_anchor: "10".to_owned(), new_text: "11".to_owned() }],
-                &ra.rev_short,
-            )?;
-            Ok(())
-        })
-        .expect("vanilla_classic skips preflight");
+    let off_report = in_batch(&mut gw_off, BatchOptions::with_two_tier(), |batch| {
+        let ra = batch.read("src/a.rs", ReadOptions::default())?;
+        batch.edit(
+            "src/a.rs",
+            vec![EditHunk { start: 1, end: 1, old_anchor: "10".to_owned(), new_text: "11".to_owned() }],
+            &ra.rev_short,
+        )?;
+        Ok(())
+    })
+    .expect("vanilla_classic skips preflight");
     assert_eq!(failing_checker.tier1_count(), 0);
-    assert!(off_outcome.report.preflight.is_none());
+    assert!(off_report.preflight.is_none());
     assert_eq!(fx.read_disk("src/a.rs"), b"pub fn a() -> i32 { 11 }\n");
 }
 
@@ -532,38 +546,37 @@ fn batch_preflight_failure_keeps_writes_disallows_squash_and_reports_diagnostics
         fx.seed_file("src/b.rs", orig_b);
         let features = HarnessFeatures { enable_silent_preflight: true, ..Default::default() };
         let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), features);
-        let outcome = gw
-            .execute_batch(BatchOptions::default(), |batch| {
-                let ra = batch.read("src/a.rs", ReadOptions::default())?;
-                let rb = batch.read("src/b.rs", ReadOptions::default())?;
-                batch.edit(
-                    "src/a.rs",
-                    vec![EditHunk { start: 2, end: 2, old_anchor: "    1".to_owned(), new_text: "    100".to_owned() }],
-                    &ra.rev_short,
-                )?;
-                // src/b.rs 引入未闭合 '{' / Introduce unclosed '{' in src/b.rs.
-                batch.edit(
-                    "src/b.rs",
-                    vec![EditHunk {
-                        start: 1,
-                        end: 3,
-                        old_anchor: "pub fn b() -> i32 {\n    2\n}".to_owned(),
-                        new_text: "pub fn b() -> i32 {\n    200".to_owned(),
-                    }],
-                    &rb.rev_short,
-                )?;
-                batch.write("src/created_tmp.rs", "pub fn tmp() {}\n", WriteOptions::default())?;
-                Ok(())
-            })
-            .expect("SPEC 1.8/4.4: preflight failure keeps writes landed and returns NO_SQUASH report");
+        let report = in_batch(&mut gw, BatchOptions::default(), |batch| {
+            let ra = batch.read("src/a.rs", ReadOptions::default())?;
+            let rb = batch.read("src/b.rs", ReadOptions::default())?;
+            batch.edit(
+                "src/a.rs",
+                vec![EditHunk { start: 2, end: 2, old_anchor: "    1".to_owned(), new_text: "    100".to_owned() }],
+                &ra.rev_short,
+            )?;
+            // src/b.rs 引入未闭合 '{' / Introduce unclosed '{' in src/b.rs.
+            batch.edit(
+                "src/b.rs",
+                vec![EditHunk {
+                    start: 1,
+                    end: 3,
+                    old_anchor: "pub fn b() -> i32 {\n    2\n}".to_owned(),
+                    new_text: "pub fn b() -> i32 {\n    200".to_owned(),
+                }],
+                &rb.rev_short,
+            )?;
+            batch.write("src/created_tmp.rs", "pub fn tmp() {}\n", WriteOptions::default())?;
+            Ok(())
+        })
+        .expect("SPEC 1.8/4.4: preflight failure keeps writes landed and returns NO_SQUASH report");
 
-        assert_eq!(outcome.report.rejection_code, Some(RejectionCode::PreflightFailedNoSquash));
-        assert!(!outcome.report.squash_allowed);
-        let pf = outcome.report.preflight.expect("preflight outcome");
+        assert_eq!(report.rejection_code, Some(RejectionCode::PreflightFailedNoSquash));
+        assert!(!report.squash_allowed);
+        let pf = report.preflight.expect("preflight outcome");
         assert_eq!(pf.status, PreflightStatus::Failed);
         assert!(!pf.allow_squash);
-        assert!(!outcome.report.diagnostics.is_empty());
-        assert_eq!(outcome.report.diagnostics[0].path.as_deref(), Some("src/b.rs"));
+        assert!(!report.diagnostics.is_empty());
+        assert_eq!(report.diagnostics[0].path.as_deref(), Some("src/b.rs"));
 
         // 磁盘必须保留写后新内容，绝不回滚 / Disk must retain post-write content.
         assert_eq!(fx.read_disk("src/a.rs"), b"pub fn a() -> i32 {\n    100\n}\n");
@@ -593,42 +606,36 @@ fn batch_preflight_failure_keeps_writes_disallows_squash_and_reports_diagnostics
         ));
         let features = HarnessFeatures { enable_silent_preflight: true, ..Default::default() };
         let mut gw = ToolGateway::with_checker(&fx.workspace_root, fx.open_store(), features, checker);
-        let outcome = gw
-            .execute_batch(BatchOptions::with_two_tier(), |batch| {
-                let ra1 = batch.read("src/a.rs", ReadOptions::default())?;
-                let e1 = batch.edit(
-                    "src/a.rs",
-                    vec![EditHunk { start: 2, end: 2, old_anchor: "    1".to_owned(), new_text: "    10".to_owned() }],
-                    &ra1.rev_short,
-                )?;
-                // 同一批次内再次修改 src/a.rs / Second edit to src/a.rs within same batch.
-                batch.edit(
-                    "src/a.rs",
-                    vec![EditHunk { start: 2, end: 2, old_anchor: "    10".to_owned(), new_text: "    20".to_owned() }],
-                    &e1.after_rev_short,
-                )?;
-                let rb = batch.read("src/b.rs", ReadOptions::default())?;
-                batch.edit(
-                    "src/b.rs",
-                    vec![EditHunk {
-                        start: 2,
-                        end: 2,
-                        old_anchor: "    2".to_owned(),
-                        new_text: "    \"bad\"".to_owned(),
-                    }],
-                    &rb.rev_short,
-                )?;
-                batch.write("src/new_file.rs", "pub fn x() {}\n", WriteOptions::default())?;
-                Ok(())
-            })
-            .expect("tier 2 failure keeps writes and marks NO_SQUASH");
+        let report = in_batch(&mut gw, BatchOptions::with_two_tier(), |batch| {
+            let ra1 = batch.read("src/a.rs", ReadOptions::default())?;
+            let e1 = batch.edit(
+                "src/a.rs",
+                vec![EditHunk { start: 2, end: 2, old_anchor: "    1".to_owned(), new_text: "    10".to_owned() }],
+                &ra1.rev_short,
+            )?;
+            // 同一批次内再次修改 src/a.rs / Second edit to src/a.rs within same batch.
+            batch.edit(
+                "src/a.rs",
+                vec![EditHunk { start: 2, end: 2, old_anchor: "    10".to_owned(), new_text: "    20".to_owned() }],
+                &e1.after_rev_short,
+            )?;
+            let rb = batch.read("src/b.rs", ReadOptions::default())?;
+            batch.edit(
+                "src/b.rs",
+                vec![EditHunk { start: 2, end: 2, old_anchor: "    2".to_owned(), new_text: "    \"bad\"".to_owned() }],
+                &rb.rev_short,
+            )?;
+            batch.write("src/new_file.rs", "pub fn x() {}\n", WriteOptions::default())?;
+            Ok(())
+        })
+        .expect("tier 2 failure keeps writes and marks NO_SQUASH");
 
-        assert_eq!(outcome.report.rejection_code, Some(RejectionCode::PreflightFailedNoSquash));
-        assert!(!outcome.report.squash_allowed);
-        assert_eq!(outcome.report.diagnostics.len(), 1);
-        assert_eq!(outcome.report.diagnostics[0].tier, 2);
-        assert_eq!(outcome.report.diagnostics[0].line, Some(2));
-        assert!(outcome.report.diagnostics[0].message.contains("mismatched types"));
+        assert_eq!(report.rejection_code, Some(RejectionCode::PreflightFailedNoSquash));
+        assert!(!report.squash_allowed);
+        assert_eq!(report.diagnostics.len(), 1);
+        assert_eq!(report.diagnostics[0].tier, 2);
+        assert_eq!(report.diagnostics[0].line, Some(2));
+        assert!(report.diagnostics[0].message.contains("mismatched types"));
 
         // 写后内容保留在磁盘 / Writes remain landed on disk.
         assert_eq!(fx.read_disk("src/a.rs"), b"pub fn a() -> i32 {\n    20\n}\n");
@@ -638,7 +645,7 @@ fn batch_preflight_failure_keeps_writes_disallows_squash_and_reports_diagnostics
         // 验证 journal 快照仍保留，且显式调用 rollback_committed_batch 可按字节精确恢复！
         // Verify journal snapshots remain intact and explicit rollback_committed_batch restores exact bytes.
         let rb_report =
-            gw.rollback_committed_batch(outcome.report.batch_id).expect("explicit rollback_committed_batch succeeds");
+            gw.rollback_committed_batch(report.batch_id).expect("explicit rollback_committed_batch succeeds");
         assert!(rb_report.all_restored);
         assert!(rb_report.conflicts.is_empty());
         assert_eq!(fx.read_disk("src/a.rs"), orig_a);
@@ -658,31 +665,30 @@ fn batch_preflight_timeout_marked_skipped_without_failing_or_rolling_back() {
     let features = HarnessFeatures { enable_silent_preflight: true, ..Default::default() };
     let mut gw = ToolGateway::with_checker(&fx.workspace_root, fx.open_store(), features, checker.clone());
 
-    let outcome = gw
-        .execute_batch(BatchOptions::with_two_tier(), |batch| {
-            let ra = batch.read("src/a.rs", ReadOptions::default())?;
-            let rb = batch.read("src/b.rs", ReadOptions::default())?;
-            batch.edit(
-                "src/a.rs",
-                vec![EditHunk { start: 1, end: 1, old_anchor: "1".to_owned(), new_text: "99".to_owned() }],
-                &ra.rev_short,
-            )?;
-            batch.edit(
-                "src/b.rs",
-                vec![EditHunk { start: 1, end: 1, old_anchor: "{ 2 }".to_owned(), new_text: "{ 88 }".to_owned() }],
-                &rb.rev_short,
-            )?;
-            Ok(())
-        })
-        .expect("timeout must be marked skipped and NOT fail or roll back");
+    let report = in_batch(&mut gw, BatchOptions::with_two_tier(), |batch| {
+        let ra = batch.read("src/a.rs", ReadOptions::default())?;
+        let rb = batch.read("src/b.rs", ReadOptions::default())?;
+        batch.edit(
+            "src/a.rs",
+            vec![EditHunk { start: 1, end: 1, old_anchor: "1".to_owned(), new_text: "99".to_owned() }],
+            &ra.rev_short,
+        )?;
+        batch.edit(
+            "src/b.rs",
+            vec![EditHunk { start: 1, end: 1, old_anchor: "{ 2 }".to_owned(), new_text: "{ 88 }".to_owned() }],
+            &rb.rev_short,
+        )?;
+        Ok(())
+    })
+    .expect("timeout must be marked skipped and NOT fail or roll back");
 
-    let pf = outcome.report.preflight.expect("preflight outcome");
+    let pf = report.preflight.expect("preflight outcome");
     assert_eq!(pf.tier1_status, PreflightStatus::Passed);
     assert_eq!(pf.tier2_status, PreflightStatus::Skipped);
     assert_eq!(pf.status, PreflightStatus::Skipped);
     assert!(pf.allow_squash);
-    assert!(outcome.report.squash_allowed);
-    assert_eq!(outcome.report.rejection_code, None);
+    assert!(report.squash_allowed);
+    assert_eq!(report.rejection_code, None);
 
     // 写入保留落地且放行折叠，绝不误杀回滚 / Writes remain applied on disk and squash is allowed.
     assert_eq!(fx.read_disk("src/a.rs"), b"pub fn a() -> i32 { 99 }\n");
@@ -937,7 +943,7 @@ fn repeated_tool_sessions_and_preflights_reuse_one_internal_device() {
         // Exercise the same no-input fallback as a runtime-attached gateway.
         gw.attach_session(workspace_id, session_id.clone());
         for j in 0..2 {
-            gw.execute_batch(BatchOptions::with_two_tier(), |g| {
+            in_batch(&mut gw, BatchOptions::with_two_tier(), |g| {
                 g.write(&format!("change-{j}.rs"), "fn main() {}\n", WriteOptions::default())
             })
             .unwrap();
@@ -1047,16 +1053,15 @@ fn two_phase_journal_persists_prepared_preflight_event_and_rolls_back_on_store_f
     let (_ws_id, sess_id) = gw.bootstrap_session().expect("bootstrap session");
 
     let big_content = "x".repeat(40_000);
-    let err = gw
-        .execute_batch(BatchOptions::default(), |g| {
-            g.write("src/small.rs", &big_content, WriteOptions { expected_rev: None, force: true })
-        })
-        .expect_err("post-write put_blob > 32KiB must fail with StorageFull");
+    let err = in_batch(&mut gw, BatchOptions::default(), |g| {
+        g.write("src/small.rs", &big_content, WriteOptions { expected_rev: None, force: true })
+    })
+    .expect_err("post-write put_blob > 32KiB must fail with StorageFull");
     assert!(matches!(err, ToolsError::Store(_)), "expected store error, got {err:?}");
     // 磁盘不足要直说，不能让模型照“请重试”空转 / A full disk must be named, never reported as a transient failure.
     let text = err.to_string();
     assert!(text.contains("空间不足") && text.contains("1024 MB") && !text.contains("暂时出错"), "{text}");
-    // 写盘后持久化失败，execute_batch 错误路径借助落盘前入列的 batch.entry_indices 回滚工作区磁盘字节。
+    // The change was journaled before the write, so the batch can undo it although storing the new bytes failed.
     assert_eq!(fx.read_disk("src/small.rs"), b"orig");
 
     let events = gw.journal().store().list_events(sess_id.as_str(), 0, 100).expect("list events");
