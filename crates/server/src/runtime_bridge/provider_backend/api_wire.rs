@@ -22,7 +22,8 @@ pub(super) async fn prepare_tools(
             step.plan.dispatcher.clone(),
             step.context_window(),
         )
-        .with_mistake_trial(machine_mistake_notes_enabled(store));
+        .with_mistake_trial(machine_mistake_notes_enabled(store))
+        .with_route(request.provider_id.0.clone(), request.model_id.clone(), step.plan.auto_handoff.clone());
         let features = session_features(store, sid).ok().flatten();
         bridge_mcp.bind_api_window(sid, &mut request.tools_schema, turn, features.as_ref());
     }

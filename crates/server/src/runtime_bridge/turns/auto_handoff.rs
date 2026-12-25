@@ -4,7 +4,14 @@ use super::*;
 
 /// Tell clients that wait for a continuation (the CLI) that none was scheduled.
 /// Only runs that wrote a ledger entry can be continued, so only they get the event.
-fn note_handoff_skipped(store: &Store, dispatcher: &Dispatcher, sid: &str, run: &str, message: Option<&str>) {
+fn note_handoff_skipped(
+    store: &Store,
+    dispatcher: &Dispatcher,
+    sid: &str,
+    run: &str,
+    source: &str,
+    message: Option<&str>,
+) {
     let had_ledger =
         store
             .read_with(|c| {
@@ -14,7 +21,7 @@ fn note_handoff_skipped(store: &Store, dispatcher: &Dispatcher, sid: &str, run: 
             })
             .unwrap_or(false);
     if had_ledger {
-        let mut payload = json!({"source":"claude_sdk"});
+        let mut payload = json!({"source":source});
         if let Some(message) = message {
             payload["message"] = json!(message);
         }
@@ -36,7 +43,9 @@ pub(in crate::runtime_bridge) async fn consider_auto_handoff(
     outcome: &harness_runtime::TurnOutcome,
 ) {
     use crate::bridge_mcp::window::AUTO_WAKE_DELAY;
-    let Some(window) = registry.bridge_mcp.idle_claude_window(sid) else { return };
+    let Some(window) = registry.bridge_mcp.idle_window(sid) else {
+        return note_handoff_skipped(store, dispatcher, sid, run, "context", None);
+    };
     let wake = match window.plan_auto_handoff(run, input, outcome.status, &outcome.assistant_text).await {
         Ok(Some(wake)) => wake,
         Ok(None) => {
@@ -45,12 +54,12 @@ pub(in crate::runtime_bridge) async fn consider_auto_handoff(
             } else {
                 None
             };
-            note_handoff_skipped(store, dispatcher, sid, run, message);
+            note_handoff_skipped(store, dispatcher, sid, run, window.source(), message);
             return;
         }
         Err(error) => {
             eprintln!("automatic handoff check for {sid}: {error}");
-            note_handoff_skipped(store, dispatcher, sid, run, None);
+            note_handoff_skipped(store, dispatcher, sid, run, window.source(), None);
             return;
         }
     };
@@ -58,7 +67,7 @@ pub(in crate::runtime_bridge) async fn consider_auto_handoff(
     // Serialize against user input acceptance and rewinds. Check again at delivery.
     let _gate = update_gate.lock().await;
     let queued = !rewinding.lock().expect("rewinding").contains(sid)
-        && registry.bridge_mcp.idle_claude_window(sid).is_some_and(|w| Arc::ptr_eq(&w, &window))
+        && registry.bridge_mcp.idle_window(sid).is_some_and(|w| Arc::ptr_eq(&w, &window))
         && wake.enqueue(store, sid).unwrap_or_else(|error| {
             eprintln!("automatic handoff enqueue for {sid}: {error}");
             false
@@ -71,7 +80,7 @@ pub(in crate::runtime_bridge) async fn consider_auto_handoff(
             sid,
             "context.bridge_auto_handoff_cancelled",
             Some(run),
-            json!({"source":"claude_sdk"}),
+            json!({"source":window.source()}),
             None,
             auth::now_ms(),
         );

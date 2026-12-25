@@ -53,6 +53,10 @@ pub struct TurnRequest {
     /// (account, provider, model) selected by the server for this autonomous wake.
     #[serde(skip)]
     pub job_notification_route: Option<(String, String, String)>,
+    /// The turn goes on with the work of the last one in a new window. This is the first message there: the task ledger
+    /// and what belongs to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_window: Option<String>,
 }
 
 impl TurnRequest {
@@ -74,6 +78,7 @@ impl TurnRequest {
             job_notification_meta: None,
             job_notification_ids: Vec::new(),
             job_notification_route: None,
+            new_window: None,
         }
     }
 

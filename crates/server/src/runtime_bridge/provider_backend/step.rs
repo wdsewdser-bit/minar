@@ -47,7 +47,8 @@ impl Step {
         if let Some(dispatch) = dispatch {
             step.place_inputs(dispatch, request);
         }
-        if step.plan.auto_handoff.is_some() && !step.plan.channel.is_claude() {
+        let by_bridge = step.plan.auto_handoff.as_ref().is_some_and(|wake| !wake.by_actor);
+        if by_bridge && step.plan.channel != ChannelKind::ClaudeSdk {
             return Err(ProviderError::Protocol { message: "Automatic handoff requires Claude SDK".into() });
         }
         step.join_team();
@@ -123,7 +124,12 @@ impl Step {
             plan.dispatcher.clone(),
             self.context_window(),
         )
-        .with_mistake_trial(mistake_notes);
+        .with_mistake_trial(mistake_notes)
+        .with_route(
+            self.identity.provider_id.clone(),
+            self.identity.model_id.clone(),
+            plan.auto_handoff.clone(),
+        );
         if let Some(features) = features {
             window = if in_turn {
                 plan.bridge_mcp.window_in_turn(window, features)

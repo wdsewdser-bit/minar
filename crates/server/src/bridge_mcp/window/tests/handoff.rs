@@ -423,6 +423,7 @@ async fn a_declined_safety_or_automatic_switch_says_why() {
         finished_seq: 0,
         provider_id: "test".into(),
         model_id: "model".into(),
+        by_actor: false,
     });
     turn.event("input.enqueued", json!({"input_id":"later","role":"user"})).unwrap();
     let plan = turn.control(&reg, json!({"op":"prepare_auto"})).await.unwrap();

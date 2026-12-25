@@ -307,6 +307,7 @@ impl WindowTurn {
             && self.limit == next.limit
             && self.mistake_trial == next.mistake_trial
             && self.numbered_experience == next.numbered_experience
+            && self.route == next.route
     }
 
     pub(crate) fn new(
@@ -384,9 +385,11 @@ impl WindowTurn {
         Arc::get_mut(&mut self.state).expect("a new controller shares its state with nobody").get_mut()
     }
 
-    /// Keeps the counters when the controller is rebuilt within one turn, for example for a new limit of the model.
+    /// Keeps the counters when the controller is rebuilt within one turn, for example for a new limit of the model, and
+    /// what the turn was started for.
     pub(super) fn inherit(mut self, previous: &Self) -> Self {
         self.state = Arc::clone(&previous.state);
+        self.after_turn = self.after_turn.or_else(|| previous.after_turn.clone());
         self
     }
 
@@ -420,7 +423,7 @@ impl WindowTurn {
 
     pub(crate) async fn bridge_options(&self, endpoint: &str, native: Option<&str>) -> Value {
         let mut options = json!({"catalog_id":self.catalog,"endpoint":endpoint.replace("/mcp/tool","/mcp/window"),"nonce":self.nonce,
-            "after_turn":self.after_turn.is_some(),"on_resume":self.rollover_budget.is_some()});
+            "after_turn":self.after_turn.as_ref().is_some_and(|wake| !wake.by_actor),"on_resume":self.rollover_budget.is_some()});
         if let Some(native) = native.filter(|_| self.rollover_budget.is_some()) {
             if let Some(tokens) = self.resume_input_tokens(&self.state.lock().await.window, native).ok().flatten() {
                 options["resume_input_tokens"] = json!(tokens);
@@ -430,7 +433,7 @@ impl WindowTurn {
     }
 
     /// Where a window belongs. The page shows the advice of an API window. The one of a Claude window is for the model.
-    fn source(&self) -> &'static str {
+    pub(crate) fn source(&self) -> &'static str {
         if self.kind() == WindowKind::ApiInTurn {
             "api"
         } else {

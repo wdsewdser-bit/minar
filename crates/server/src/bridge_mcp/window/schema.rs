@@ -110,7 +110,7 @@ pub(super) fn extend(
             def["description"] = json!("Inspect context usage. Window switches are automatic. Keep ledger_append up to date with progress and next_step before the window fills; use ledger_read and history after a switch.");
             def["inputSchema"]["properties"]["action"]["enum"] = json!(["status"]);
         }
-        if mode != WindowMode::ClaudeSdk {
+        if mode == WindowMode::BetweenTurns {
             def["inputSchema"]["properties"].as_object_mut().unwrap().remove("continue_after_turn");
         }
         if schema_key != "inputSchema" {

@@ -30,12 +30,12 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
 });
 "#;
 
-/// A session on one channel, and where the bridge of Claude writes down its turns.
+/// A session on one channel, and the directory where the bridge of Claude writes down its turns.
 struct Session<'a> {
     channels: &'a Channels,
     channel: Channel,
     sid: String,
-    turns: PathBuf,
+    dir: PathBuf,
 }
 
 impl<'a> Session<'a> {
@@ -45,7 +45,7 @@ impl<'a> Session<'a> {
             channels.use_script(channel, &dir, MODEL);
         }
         let sid = channels.open(channel, "rule", false).await;
-        Self { channels, channel, sid, turns: dir.join("turns.jsonl") }
+        Self { channels, channel, sid, dir }
     }
 
     /// The user confirms a rule, or withdraws it. That is possible only while nothing runs.
@@ -68,7 +68,7 @@ impl<'a> Session<'a> {
 
     /// Runs a turn and returns all that its model got.
     async fn got(&self, text: &str) -> String {
-        let Channels { f, agy, gateway_got, .. } = self.channels;
+        let Channels { f, agy, .. } = self.channels;
         if self.channel == AgyCli {
             agy.push(vec![agy_init_line(&self.sid), agy_result_line(&self.sid, "ok")], Duration::ZERO);
         }
@@ -77,14 +77,7 @@ impl<'a> Session<'a> {
         f.service.turn_send(&f.admin, command(&format!("{}-{turns}", self.sid), turn)).await.unwrap();
         f.runs_finish(&self.sid, turns + 1).await;
         assert_eq!(f.events(&self.sid, "run.finished")[turns]["status"], "succeeded", "{:?}: {text}", self.channel);
-        match self.channel {
-            ClaudeSdk | ClaudeInteractive => {
-                std::fs::read_to_string(&self.turns).unwrap().lines().last().unwrap().to_owned()
-            }
-            AgyCli => agy.stdin.lock().unwrap().last().unwrap().clone(),
-            AgyGateway => gateway_got.lock().unwrap().last().unwrap().clone(),
-            _ => serde_json::to_string(f.model.requests.lock().unwrap().last().unwrap()).unwrap(),
-        }
+        self.channels.last_got(self.channel, &self.dir)
     }
 }
 
@@ -119,7 +112,7 @@ async fn a_conversation_that_the_client_lost_is_told_the_rule_again() {
     session.confirm(Some(FIRST)).await;
     assert_eq!(found(&session.got("one").await), [1, 0, 0]);
     // Harness asks a new process for the conversation of the old one. It answers in another.
-    channels.use_script(ClaudeSdk, session.turns.parent().unwrap(), MODEL);
+    channels.use_script(ClaudeSdk, &session.dir, MODEL);
     assert_eq!(found(&session.got("two").await), [0, 0, 0]);
     let lost = |warning: &Value| warning["code"] == "BACKEND_CONTEXT_RESET";
     assert!(channels.f.events(&session.sid, "provider.warning").iter().any(lost));

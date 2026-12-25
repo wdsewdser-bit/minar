@@ -172,7 +172,7 @@ impl TurnTools {
                 window_catalog = Some(tools);
                 Some(Arc::new(turn.map_err(protocol_error)?))
             }
-            None if plan.auto_handoff.is_some() => {
+            None if plan.auto_handoff.as_ref().is_some_and(|wake| !wake.by_actor) => {
                 return Err(protocol_error("Automatic handoff requires an enabled Claude SDK window".into()));
             }
             None => {

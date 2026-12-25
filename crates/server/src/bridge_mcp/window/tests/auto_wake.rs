@@ -1,7 +1,7 @@
 //! The turn that goes on by itself after a window with a high context.
 
 use super::*;
-use crate::bridge_mcp::window::auto_wake::{allows_automatic_handoff, AUTO_WAKE_MAX_DEPTH};
+use crate::bridge_mcp::window::auto_wake::{allows_automatic_handoff, AutoHandoff, AUTO_WAKE_MAX_DEPTH};
 
 #[tokio::test]
 async fn automatic_handoff_requires_an_unambiguous_normal_end_and_latest_actionable_ledger() {
@@ -273,6 +273,64 @@ async fn explicit_checkpoint_never_overrides_a_decision_pause_or_no_progress() {
     assert!(turn.plan_auto_handoff("r", "inp", RunStatus::Succeeded, "Tests prepared.").await.unwrap().is_none());
     turn.after_turn.as_mut().unwrap().depth = AUTO_WAKE_MAX_DEPTH;
     assert!(turn.plan_auto_handoff("r", "inp", RunStatus::Succeeded, "Tests prepared.").await.unwrap().is_none());
+}
+
+/// A turn over an API that has ended with a high context and asks for another one. `wake` is what it was started for.
+async fn ended_api_turn(claude: &mut WindowTurn, run: &str, wake: Option<AutoHandoff>) -> WindowTurn {
+    claude.run = run.into();
+    let turn = api_turn(claude).with_route("test".into(), "model".into(), wake);
+    turn.event("input.enqueued", json!({"input_id":run})).unwrap();
+    turn.event("context.usage", json!({"context_tokens":75})).unwrap();
+    turn.event("run.finished", json!({"status":"succeeded","reason":"succeeded"})).unwrap();
+    let mut state = turn.state.lock().await;
+    state.continue_after_turn = true;
+    state.window.requests = turn.cooldown;
+    drop(state);
+    turn
+}
+
+async fn goes_on(turn: &WindowTurn) -> Option<AutoHandoff> {
+    use harness_types::events::RunStatus;
+    turn.plan_auto_handoff(&turn.run, &turn.run, RunStatus::Succeeded, "Half of it is done.").await.unwrap()
+}
+
+/// The actor opens these windows. No bridge reports a switch in them.
+#[tokio::test]
+async fn a_continuation_over_an_api_goes_on_only_after_a_new_step_and_three_times_at_most() {
+    let (_dir, mut claude) = fixture();
+    let first = ended_api_turn(&mut claude, "first", None).await;
+    record_auto_ledger(&first, "one", "in_progress", "Run tests");
+    let mut wake = goes_on(&first).await.expect("the user has started this turn");
+    assert!(wake.by_actor);
+
+    for (run, depth) in [("second", 2), ("third", AUTO_WAKE_MAX_DEPTH)] {
+        let turn = ended_api_turn(&mut claude, run, Some(wake.clone())).await;
+        let record = |id: &str, step: &str| record_auto_ledger(&turn, &format!("{run} {id}"), "in_progress", step);
+        turn.event(ACTION, json!({"is_error":false})).unwrap();
+        record("same", if depth == 2 { "Run tests" } else { "Work after second" });
+        assert!(goes_on(&turn).await.is_none(), "{run}: the same step again");
+
+        let turn = ended_api_turn(&mut claude, &format!("{run} again"), Some(wake.clone())).await;
+        let record =
+            |id: &str| record_auto_ledger(&turn, &format!("{run} {id}"), "in_progress", &format!("Work after {run}"));
+        record("idle");
+        assert!(goes_on(&turn).await.is_none(), "{run}: it has done nothing");
+        turn.event(ACTION, json!({"is_error":true})).unwrap();
+        record("failed");
+        assert!(goes_on(&turn).await.is_none(), "{run}: its only action has failed");
+        turn.event(ACTION, json!({"is_error":false})).unwrap();
+        record("done");
+        turn.state.lock().await.window.requests = 1;
+        assert!(goes_on(&turn).await.is_none(), "{run}: the window is as good as new");
+        turn.state.lock().await.window.requests = turn.cooldown;
+        wake = goes_on(&turn).await.expect("a new step after an action");
+        assert_eq!((wake.depth, wake.by_actor), (depth, true));
+    }
+
+    let last = ended_api_turn(&mut claude, "last", Some(wake)).await;
+    last.event(ACTION, json!({"is_error":false})).unwrap();
+    record_auto_ledger(&last, "last", "in_progress", "Work without an end");
+    assert!(goes_on(&last).await.is_none(), "the user has to look at it");
 }
 
 /// A progress report may say "confirmed", "blocked" or "whether"; only a close that asks the user stops it.

@@ -102,6 +102,8 @@ where
         let Some(mut engine) = self.tower_engine.clone() else {
             return false;
         };
+        // The first message of the window that a turn asked for carries the task ledger.
+        engine.set_ledger_in_handoff(turn.request.new_window.is_some());
         let store = Arc::clone(&self.store);
         let session_id = self.session_id.clone();
         let features = self.features.clone();
@@ -122,7 +124,8 @@ where
         })
         .await;
         let error = match result {
-            Ok((engine, Ok(outcome))) => {
+            Ok((mut engine, Ok(outcome))) => {
+                engine.set_ledger_in_handoff(false);
                 self.tower_engine = Some(engine);
                 turn.add_stored_events(outcome.persisted_events);
                 self.adopt_checkpoint(outcome.sealed_checkpoint);

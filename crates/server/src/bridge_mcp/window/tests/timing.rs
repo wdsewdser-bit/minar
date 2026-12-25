@@ -334,6 +334,17 @@ async fn experimental_cost_advice_is_once_at_an_eligible_checkpoint_never_a_swit
     assert!(reopened.state.lock().await.window.cost_hint_sent);
 }
 
+/// After a turn the service counts what the next one begins with. That can be a new window already.
+#[tokio::test]
+async fn the_count_after_a_turn_is_no_request_of_that_turn() {
+    let (_dir, claude) = fixture();
+    let client = WindowTurn { catalog: "client".into(), ..api_turn(&claude) };
+    client.event("context.usage", json!({"context_tokens":75})).unwrap();
+    client.event("context.usage", json!({"context_tokens":5,"settled":true})).unwrap();
+    let status = client.execute_tool(&review_registration(), "context", json!({"action":"status"})).await.unwrap();
+    assert_eq!((&status["input_tokens"], &status["requests_in_window"]), (&json!(75), &json!(1)));
+}
+
 #[tokio::test]
 async fn native_and_claude_windows_give_the_same_reminders_once_per_level() {
     let (_dir, mut claude) = fixture();

@@ -62,10 +62,16 @@ struct Backend {
 impl Backend {
     /// Every answer of the model fills this many tokens of its window.
     fn new(channel: ChannelKind, input_tokens: u64) -> Arc<Self> {
+        Self::answers(channel, &[input_tokens; 3])
+    }
+    /// One answer of the model for each of these fillings of its window.
+    fn answers(channel: ChannelKind, input_tokens: &[u64]) -> Arc<Self> {
         let model = FakeBackend::new(RequestCapabilities::claude_subscription());
-        let mut answer = FakeStepScript::text("done");
-        answer.events.insert(0, Ok(ModelEvent::ContextSnapshot { input_tokens }));
-        model.push_scripts([answer.clone(), answer.clone(), answer]);
+        model.push_scripts(input_tokens.iter().map(|&input_tokens| {
+            let mut answer = FakeStepScript::text("done");
+            answer.events.insert(0, Ok(ModelEvent::ContextSnapshot { input_tokens }));
+            answer
+        }));
         Arc::new(Self { model, channel })
     }
 }
@@ -172,6 +178,31 @@ async fn only_a_run_that_can_open_a_window_itself_waits_until_its_window_is_full
         let after = actor.context_snapshot().await.unwrap().epoch_no;
         actor.shutdown().await.unwrap();
         assert_eq!(after == before, waits, "{channel:?}");
+    }
+}
+
+/// The first turn may have left its full window at its end. Then the second one begins in that new window.
+#[tokio::test]
+async fn a_turn_that_brings_the_first_message_of_a_new_window_begins_in_one() {
+    let caps = RequestCapabilities::claude_subscription();
+    let engine = TowerEngine::new(ContextAssemblyConfig::default());
+    let limit = engine.evaluate_handoff(1, &HarnessFeatures::default(), &caps, None).effective_limit;
+    for (percent, changed_at_the_end) in [(50, 0), (95, 1)] {
+        let backend = Backend::answers(ChannelKind::Responses, &[limit * percent / 100, 1]);
+        let tools = Arc::new(Tools(AtomicBool::new(false)));
+        let actor = SessionActorHandle::spawn(config("continued").0, backend.clone(), tools).unwrap();
+        let start = actor.context_snapshot().await.unwrap().epoch_no;
+        actor.submit_turn(TurnRequest::new("FIRST_INPUT")).await.unwrap();
+        let between = actor.context_snapshot().await.unwrap().epoch_no;
+        let next = TurnRequest { new_window: Some("NEW_WINDOW".into()), ..TurnRequest::new("NEXT_INPUT") };
+        actor.submit_turn(next).await.unwrap();
+        let end = actor.context_snapshot().await.unwrap().epoch_no;
+        actor.shutdown().await.unwrap();
+        assert_eq!((between - start, end - start), (changed_at_the_end, 1), "{percent} %");
+        let sent = serde_json::to_string(&backend.model.recorded_requests()[1].messages).unwrap();
+        for part in ["NEXT_INPUT", "NEW_WINDOW"] {
+            assert_eq!(sent.matches(part).count(), 1, "{percent} %: {part} in {sent}");
+        }
     }
 }
 

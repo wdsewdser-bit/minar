@@ -175,6 +175,15 @@ impl WindowTurn {
             ..State::default()
         };
         drop(state);
+        self.first_message_of_actor(reg, retained).await
+    }
+
+    /// The first message of a window that the actor opens. The model calls in `retained` are still there.
+    pub(super) async fn first_message_of_actor(
+        &self,
+        reg: &SessionMcpRegistration,
+        retained: &[(String, Value)],
+    ) -> String {
         match self.handoff_prompt(reg, retained).await {
             Ok(prompt) => prompt,
             Err(error) => {

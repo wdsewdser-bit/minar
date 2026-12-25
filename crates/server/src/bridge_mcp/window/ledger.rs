@@ -296,10 +296,14 @@ impl WindowTurn {
 
     /// What an entry claims has to be in the records of this session.
     fn check_claims(&self, entry: &Entry, continue_after_turn: bool) -> Result<(), String> {
-        if continue_after_turn && self.kind() != WindowKind::ClaudeSdk {
-            return Err("continue_after_turn requires Claude SDK".into());
+        if continue_after_turn && self.kind() == WindowKind::BetweenTurns {
+            return Err(
+                "continue_after_turn is off: by its settings this session changes the window without being asked"
+                    .into(),
+            );
         }
-        if continue_after_turn && (entry.status != "in_progress" || self.rollover_budget.is_some()) {
+        let child = self.child || self.rollover_budget.is_some();
+        if continue_after_turn && (entry.status != "in_progress" || child) {
             return Err("continue_after_turn requires a main-session in_progress entry".into());
         }
         if let Some(seq) = entry.progress_seq {

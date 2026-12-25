@@ -133,16 +133,32 @@ impl BridgeMcpServer {
         Some((reg.pin(tools), mistake_notes))
     }
 
-    pub(crate) fn idle_claude_window(&self, session: &str) -> Option<Arc<WindowTurn>> {
+    /// The window that the last turn of a session worked in, if another one may follow it without the user. `None` while
+    /// something of that turn still runs.
+    pub(crate) fn idle_window(&self, session: &str) -> Option<Arc<WindowTurn>> {
         let (window, activity, tools) = {
             let sessions = self.inner.sessions.lock().expect("mcp_sessions");
             let reg = sessions.get(session)?;
-            (
-                reg.window.clone().filter(|w| w.kind() == WindowKind::ClaudeSdk)?,
-                reg.activity.clone(),
-                Arc::clone(&reg.tool_runner),
-            )
+            let window = reg.window.as_ref().or(reg.api_window.as_ref());
+            let window = window.filter(|w| w.kind() != WindowKind::BetweenTurns)?;
+            (Arc::clone(window), reg.activity.clone(), Arc::clone(&reg.tool_runner))
         };
         (!activity.is_active() && !tools.blocks_window_handoff()).then_some(window)
+    }
+
+    /// The first message of the window that the actor opens for this continuation. It has the ledger and the latest actions
+    /// of the run that asked for it.
+    pub(crate) async fn first_message_of_wake(
+        &self,
+        session: &str,
+        wake: &AutoHandoff,
+        store: &Store,
+        dispatcher: &Dispatcher,
+        features: &harness_types::HarnessFeatures,
+    ) -> Option<String> {
+        let reg = self.inner.sessions.lock().expect("mcp_sessions").get(session).filter(|_| wake.by_actor)?.clone();
+        let (run, store, dispatcher) = (wake.origin_run.clone(), store.clone(), dispatcher.clone());
+        let origin = WindowTurn::automatic(String::new(), session.to_owned(), run, store, dispatcher, None);
+        Some(origin.with_features(features).first_message_of_actor(&reg, &[]).await)
     }
 }

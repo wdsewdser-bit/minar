@@ -305,8 +305,11 @@ impl Drain {
             Admission::Turn(turn) => *turn,
             Admission::NoTurn(end) => return Ok(end),
         };
-        let AdmittedTurn { request, kind, notices, pending } = turn;
+        let AdmittedTurn { mut request, kind, notices, pending } = turn;
         let continuation = request.input_id.clone().filter(|_| kind == AUTO_WAKE_KIND);
+        if continuation.is_some() {
+            request.new_window = self.first_message(&request).await;
+        }
         match submit_notification(&self.handle, request, &kind, gate).await? {
             SubmitOutcome::Turn(outcome) => self.finish(outcome, pending, continuation).await?,
             SubmitOutcome::Deferred if kind == "job.subagent" => {
@@ -320,6 +323,14 @@ impl Drain {
         }
         drop(notices);
         Ok(if self.blocking(|drain| drain.paused()).await? { Delivery::Stop } else { Delivery::Done })
+    }
+
+    /// The first message of the new window that a continuation begins in, if the actor opens it.
+    async fn first_message(&self, request: &TurnRequest) -> Option<String> {
+        let wake = AutoHandoff::of(request.job_notification_meta.as_ref()?)?;
+        let features = self.features.lock().expect("features").clone();
+        let bridge_mcp = &self.registry.bridge_mcp;
+        bridge_mcp.first_message_of_wake(&self.sid, &wake, &self.store, &self.dispatcher, &features).await
     }
 
     /// The checks and the durable admission of one turn. The caller holds the admission gate.

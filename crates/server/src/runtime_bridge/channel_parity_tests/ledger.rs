@@ -68,6 +68,9 @@ async fn claude_keeps_a_ledger_where_the_window_changes_only_between_two_turns()
         let kept = (&entry["next_step"], &entry["work_style"]);
         assert_eq!(kept, (&json!("Measure the other half."), &json!("The first run is slow.")), "{channel:?}: {got}");
 
+        // A client that waits for another turn hears that none comes. This is the last event.
+        let skipped = || !f.events(&sid, "context.bridge_auto_handoff_skipped").is_empty();
+        f.until("the news that the turn does not go on", skipped).await;
         let window = json!({"session_id": sid, "expected_seq": f.seq(&sid), "mode": "skeletal_handoff"});
         let window = command(&format!("{sid}-window"), window);
         f.service.session_context_mutate(&f.admin, "session.compact", window).await.unwrap();
