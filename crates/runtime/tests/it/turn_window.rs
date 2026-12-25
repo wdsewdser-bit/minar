@@ -14,9 +14,10 @@ use tempfile::TempDir;
 use crate::support::open_store_with_session;
 
 struct Fixture {
-    _dir: TempDir,
     store: Arc<Store>,
     sid: SessionId,
+    /// Last, so that the database is closed before the directory is deleted.
+    _dir: TempDir,
 }
 
 impl Fixture {

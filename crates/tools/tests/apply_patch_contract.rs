@@ -10,9 +10,10 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 
 struct Fx {
-    _tmp: TempDir,
     ws: PathBuf,
     gw: ToolGateway,
+    /// Last, so that the database is closed before the directory is deleted.
+    _tmp: TempDir,
 }
 
 fn fx() -> Fx {
@@ -23,7 +24,7 @@ fn fx() -> Fx {
     fs::create_dir_all(&ws).unwrap();
     let store = Store::open(StoreConfig::new(&store_root)).unwrap();
     let gw = ToolGateway::new(&ws, store, HarnessFeatures::default());
-    Fx { _tmp: tmp, ws, gw }
+    Fx { ws, gw, _tmp: tmp }
 }
 
 fn run(f: &mut Fx, patch: &str) -> Result<Value, harness_tools::ToolsError> {
