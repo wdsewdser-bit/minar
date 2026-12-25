@@ -100,7 +100,8 @@ export function toolCalls(events: DurableEvent[]): Map<string, ToolData> {
       calls.set(`tier-${String(e.data.input_id ?? e.gseq)}`, { name: "tier", ...e.data });
     }
     if (e.type.startsWith("prefetch.")) {
-      mergePrefetch(calls, e);
+      // While the feature is off, every turn says so.
+      if (e.data.reason_code !== "disabled") mergePrefetch(calls, e);
       continue;
     }
     if (e.type === "subagent.message") {

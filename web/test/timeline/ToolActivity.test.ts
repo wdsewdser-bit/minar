@@ -162,6 +162,15 @@ test("pass decisions have one quiet collapsed replayable timeline entry", () => 
   assert.equal(toolActivity([{ ...event, data: { ...event.data, action: "prefetch" } }]).length, 0);
 });
 
+test("a prefetch that is turned off has no entry", () => {
+  const event = (reason_code: string) => ({
+    type: "prefetch.completed",
+    data: { input_id: "i1", call_id: "prefetch-i1", action: "skipped", reason_code, duration_ms: 0 },
+  });
+  assert.equal(toolActivity([event("disabled")]).length, 0);
+  assert.equal(toolActivity([event("explicit_skip")]).length, 1);
+});
+
 test("prefetch uses its own trigger label", () => {
   const html = renderToString(() =>
     ToolActivity({
