@@ -11,12 +11,11 @@ use harness_store::{Store, StoreConfig};
 use harness_tools::files::atomic_write_bytes_cas;
 use harness_tools::{
     classify_node_output, classify_rustfmt_output, compute_blake3, detect_rust_edition, glob_workspace_with_cancel,
-    grep_workspace_with_cancel, read_file_with_cancel, resolve_workspace_path, run_command_with_timeout,
-    run_preflight_gate, safe_cli_path_arg, BatchOptions, CancelToken, ChangeJournal, ChangeOperation, ChangePhase,
-    CommandExecOutcome, DefaultPreflightChecker, EditHunk, GlobOptions, GrepOptions, PreflightChecker,
-    PreflightDiagnostic, PreflightStatus, ReadOptions, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner,
-    SystemSyntaxToolRunner, TierCheckResult, ToolGateway, ToolsError, TouchedFile, UnavailableSyntaxToolRunner,
-    WriteOptions,
+    grep_workspace_with_cancel, read_file_with_cancel, resolve_workspace_path, run_command_until, run_preflight_gate,
+    safe_cli_path_arg, BatchOptions, CancelToken, ChangeJournal, ChangeOperation, ChangePhase, CommandExecOutcome,
+    EditHunk, GlobOptions, GrepOptions, PreflightChecker, PreflightDiagnostic, PreflightStatus, ReadOptions,
+    SyntaxCheck, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner, SystemSyntaxToolRunner, TierCheckResult,
+    TierLimit, ToolGateway, ToolsError, TouchedFile, WriteOptions,
 };
 use harness_types::{HarnessFeatures, RejectionCode, RevertMode, SessionId, WorkspaceId};
 use serde_json::json;
@@ -108,31 +107,48 @@ impl FakePreflightChecker {
 }
 
 impl PreflightChecker for FakePreflightChecker {
-    fn check_tier1(&self, _workspace_root: &Path, touched_files: &[TouchedFile]) -> TierCheckResult {
+    fn check_tier1(&self, _root: &Path, touched_files: &[TouchedFile], _limit: &TierLimit) -> TierCheckResult {
         self.tier1_calls.fetch_add(1, Ordering::SeqCst);
         let paths = touched_files.iter().map(|f| f.path_display.clone()).collect();
         self.seen_touched_batches.lock().unwrap().push(paths);
         self.tier1_result.clone()
     }
 
-    fn check_tier2(
-        &self,
-        _workspace_root: &Path,
-        _touched_files: &[TouchedFile],
-        _timeout: Duration,
-    ) -> TierCheckResult {
+    fn check_tier2(&self, _root: &Path, _files: &[TouchedFile], _limit: &TierLimit) -> TierCheckResult {
         self.tier2_calls.fetch_add(1, Ordering::SeqCst);
         self.tier2_result.clone()
     }
 }
 
 /// The gate of a batch without a compile tier.
-fn syntax_gate<C>(checker: &C, root: &Path, files: &[TouchedFile]) -> harness_tools::PreflightOutcome
-where
-    C: PreflightChecker + Clone + 'static,
-{
+fn syntax_gate(
+    checker: &SyntaxPreflightChecker,
+    root: &Path,
+    files: &[TouchedFile],
+) -> harness_tools::PreflightOutcome {
     let limit = Duration::from_secs(10);
-    run_preflight_gate(Arc::new(checker.clone()), root, files, limit, true, limit)
+    let checker: Arc<dyn PreflightChecker> = Arc::new(checker.clone());
+    run_preflight_gate(&checker, root, files, limit, true, limit)
+}
+
+/// A machine without any syntax tool.
+struct NoTools;
+
+impl SyntaxToolRunner for NoTools {
+    fn check_syntax(&self, _check: &SyntaxCheck) -> SyntaxToolOutcome {
+        SyntaxToolOutcome::Unavailable
+    }
+}
+
+/// What the tool of this machine says about a file of the workspace.
+fn system_check(fx: &TestFixture, ext: &str, rel: &str) -> SyntaxToolOutcome {
+    SystemSyntaxToolRunner.check_syntax(&SyntaxCheck {
+        workspace_root: &fx.workspace_root,
+        file: &fx.workspace_root.join(rel),
+        ext,
+        deadline: std::time::Instant::now() + Duration::from_secs(10),
+        cancel: &CancelToken::new(),
+    })
 }
 
 fn journal_of(fx: &TestFixture, workspace: &WorkspaceId, session: &SessionId) -> ChangeJournal {
@@ -776,10 +792,10 @@ fn preflight_tier1_skip_on_uncertainty_never_false_positives_and_supports_inject
         fail_ext: &'static str,
     }
     impl SyntaxToolRunner for MockToolRunner {
-        fn check_syntax(&self, _workspace_root: &Path, ext_lower: &str, _file_path: &Path) -> SyntaxToolOutcome {
-            if ext_lower == self.fail_ext {
+        fn check_syntax(&self, check: &SyntaxCheck) -> SyntaxToolOutcome {
+            if check.ext == self.fail_ext {
                 SyntaxToolOutcome::Failed { line: Some(3), message: "mock native syntax error".to_owned() }
-            } else if matches!(ext_lower, "rs" | "js" | "ts") {
+            } else if matches!(check.ext, "rs" | "js" | "ts") {
                 SyntaxToolOutcome::Passed
             } else {
                 SyntaxToolOutcome::Unavailable
@@ -834,7 +850,7 @@ impl<'x> Holder<'x> {
     // 1. The check without any tool: lifetimes, raw strings, template strings and unknown languages (.py, .ts)
     //    are all Skipped and may be folded;
     //    a certain error (a [ that is not closed in a fn) is reported with its line.
-    let fallback_checker = SyntaxPreflightChecker::with_runner(Arc::new(UnavailableSyntaxToolRunner));
+    let fallback_checker = SyntaxPreflightChecker::with_runner(Arc::new(NoTools));
 
     for rel in ["src/life_fixture.rs", "src/raw_stmt.rs", "src/raw_fn.rs", "src/tpl.js", "src/script.py", "src/app.ts"]
     {
@@ -858,7 +874,7 @@ impl<'x> Holder<'x> {
     assert_eq!(fallback_bad.diagnostics[0].line, Some(2));
 
     // 2. The default checker uses node and rustfmt, and without them falls back without ever a false Failed:
-    let default_checker = DefaultPreflightChecker;
+    let default_checker = SyntaxPreflightChecker::default();
     for rel in ["src/life_fixture.rs", "src/js_single.js", "src/raw_fn.rs"] {
         let out = syntax_gate(&default_checker, &fx.workspace_root, &[tf(rel)]);
         assert_ne!(
@@ -1391,8 +1407,7 @@ fn preflight_rustfmt_stdin_respects_cargo_edition_and_allows_missing_mod() {
     ));
 
     // With a rustfmt that knows 2024 on this machine, a real run over stdin must not fail for missing_sub or for gen.
-    let runner = SystemSyntaxToolRunner::default();
-    let outcome = runner.check_syntax(&fx.workspace_root, "rs", &file_path);
+    let outcome = system_check(&fx, "rs", "src/lib.rs");
     assert!(
         matches!(outcome, SyntaxToolOutcome::Passed | SyntaxToolOutcome::Skipped | SyntaxToolOutcome::Unavailable),
         "rustfmt stdin on missing_sub + edition 2024 must never false-positive fail: {outcome:?}"
@@ -1413,15 +1428,14 @@ fn preflight_tool_runner_timeout_and_dash_prefixed_filename_handling() {
         SyntaxToolOutcome::Failed { .. }
     ));
 
-    let runner = SystemSyntaxToolRunner::default();
-    let ok_outcome = runner.check_syntax(&fx.workspace_root, "js", &fx.workspace_root.join("-v.js"));
+    let ok_outcome = system_check(&fx, "js", "-v.js");
     if ok_outcome != SyntaxToolOutcome::Unavailable {
         assert_eq!(
             ok_outcome,
             SyntaxToolOutcome::Passed,
             "'-v.js' valid JS must pass under node --check with '--' & './' protection"
         );
-        let bad_outcome = runner.check_syntax(&fx.workspace_root, "js", &fx.workspace_root.join("-bad.js"));
+        let bad_outcome = system_check(&fx, "js", "-bad.js");
         assert!(
             matches!(bad_outcome, SyntaxToolOutcome::Failed { .. }),
             "'-bad.js' invalid JS must fail under node --check: {bad_outcome:?}"
@@ -1441,7 +1455,8 @@ fn preflight_tool_runner_timeout_and_dash_prefixed_filename_handling() {
         c.arg("5");
         c
     };
-    let timeout_res = run_command_with_timeout(slow_cmd, None, Duration::from_millis(80));
+    let timeout_res =
+        run_command_until(slow_cmd, None, std::time::Instant::now() + Duration::from_millis(80), &CancelToken::new());
     assert!(
         matches!(timeout_res, CommandExecOutcome::TimedOut),
         "slow external checker must return TimedOut instead of hanging: {timeout_res:?}"
@@ -1629,7 +1644,7 @@ fn round3_relative_dotdot_after_symlink_not_collapsed_lexically() {
 fn round3_preflight_missing_mod_submodule_not_failed() {
     let fx = TestFixture::new();
     let features = HarnessFeatures { enable_silent_preflight: true, ..Default::default() };
-    let checker = Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(SystemSyntaxToolRunner::default())));
+    let checker = Arc::new(SyntaxPreflightChecker::default());
     let mut gw = ToolGateway::with_checker(&fx.workspace_root, fx.open_store(), features, checker);
     gw.begin_batch(BatchOptions::default()).expect("begin batch");
     gw.write("src/lib.rs", "pub mod missing_sub;\npub fn ok() {}\n", WriteOptions::default())
@@ -1653,7 +1668,7 @@ fn round3_preflight_rust_2024_gen_syntax_not_failed() {
     assert_eq!(detect_rust_edition(&fx.workspace_root, &fx.workspace_root.join("src/lib.rs")), "2024");
 
     let features = HarnessFeatures { enable_silent_preflight: true, ..Default::default() };
-    let checker = Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(SystemSyntaxToolRunner::default())));
+    let checker = Arc::new(SyntaxPreflightChecker::default());
     let mut gw = ToolGateway::with_checker(&fx.workspace_root, fx.open_store(), features, checker);
     gw.begin_batch(BatchOptions::default()).expect("begin batch");
     gw.write("src/lib.rs", "pub fn g() { let _ = gen { yield 1; }; }\n", WriteOptions::default())
@@ -1677,7 +1692,7 @@ fn unsupported_python_is_skipped_with_reason_not_tier2_success() {
         &fx.workspace_root,
         fx.open_store(),
         HarnessFeatures::ultra_saver(),
-        Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(UnavailableSyntaxToolRunner))),
+        Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(NoTools))),
     );
     gw.begin_batch(BatchOptions::with_two_tier()).unwrap();
     gw.write("broken.py", "def f()\n    pass\n", WriteOptions::default()).unwrap();
@@ -1709,7 +1724,7 @@ fn default_preflight_persists_a_real_syntax_pass_without_a_compiler() {
 
     // The direct gate and ToolGateway's thread-bounded gate report the same tiers.
     let direct = syntax_gate(
-        &DefaultPreflightChecker,
+        &SyntaxPreflightChecker::default(),
         &fx.workspace_root,
         &[TouchedFile {
             path_display: "valid.json".into(),
@@ -1751,7 +1766,7 @@ fn default_preflight_accepts_jsonc_and_bom_json_without_false_failure() {
     fx.seed_file("empty_comma.json", b"{,}");
     let gate = |rel: &str| {
         syntax_gate(
-            &DefaultPreflightChecker,
+            &SyntaxPreflightChecker::default(),
             &fx.workspace_root,
             &[TouchedFile {
                 path_display: rel.to_owned(),
@@ -1798,10 +1813,9 @@ fn default_preflight_accepts_jsonc_and_bom_json_without_false_failure() {
 fn js_without_a_package_type_is_parsed_not_passed_unread() {
     let fx = TestFixture::new();
     fx.seed_file("package.json", br#"{"name":"demo"}"#);
-    let runner = SystemSyntaxToolRunner::default();
     let check = |rel: &str, source: &str| {
         fx.seed_file(rel, source.as_bytes());
-        runner.check_syntax(&fx.workspace_root, "js", &fx.workspace_root.join(rel))
+        system_check(&fx, "js", rel)
     };
     if check("a.js", "const ok = 1;\n") == SyntaxToolOutcome::Unavailable {
         return;
@@ -1876,7 +1890,7 @@ fn round3_preflight_missing_rustfmt_component_or_unavailable_returns_skipped() {
 
     struct MissingComponentRunner;
     impl SyntaxToolRunner for MissingComponentRunner {
-        fn check_syntax(&self, _workspace_root: &Path, _ext_lower: &str, _file_path: &Path) -> SyntaxToolOutcome {
+        fn check_syntax(&self, _check: &SyntaxCheck) -> SyntaxToolOutcome {
             classify_rustfmt_output(false, "error: the 'rustfmt' binary is not installed for this toolchain")
         }
     }
@@ -1894,9 +1908,9 @@ fn round3_preflight_missing_rustfmt_component_or_unavailable_returns_skipped() {
     assert_eq!(rep_missing.preflight.as_ref().expect("outcome").status, PreflightStatus::Skipped);
     assert!(rep_missing.squash_allowed);
 
-    // 2. No tool at all (UnavailableSyntaxToolRunner) -> no false Failed.
+    // 2. No tool at all (NoTools) -> no false Failed.
     let fx2 = TestFixture::new();
-    let checker_unavail = Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(UnavailableSyntaxToolRunner)));
+    let checker_unavail = Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(NoTools)));
     let mut gw_unavail = ToolGateway::with_checker(&fx2.workspace_root, fx2.open_store(), features, checker_unavail);
     gw_unavail.begin_batch(BatchOptions::default()).expect("begin batch unavailable");
     gw_unavail.write("src/unavail.rs", "pub fn x() {}\n", WriteOptions::default()).expect("write unavail.rs");
@@ -1910,7 +1924,7 @@ fn round3_preflight_missing_rustfmt_component_or_unavailable_returns_skipped() {
 fn round3_preflight_subprocess_timeout_killed_and_marked_skipped() {
     struct SlowSubprocessRunner;
     impl SyntaxToolRunner for SlowSubprocessRunner {
-        fn check_syntax(&self, _workspace_root: &Path, _ext_lower: &str, _file_path: &Path) -> SyntaxToolOutcome {
+        fn check_syntax(&self, _check: &SyntaxCheck) -> SyntaxToolOutcome {
             #[cfg(windows)]
             let mut cmd = {
                 let mut c = harness_process::command("ping");
@@ -1924,9 +1938,16 @@ fn round3_preflight_subprocess_timeout_killed_and_marked_skipped() {
                 c
             };
             let _ = &mut cmd;
-            match run_command_with_timeout(cmd, None, Duration::from_millis(60)) {
+            match run_command_until(
+                cmd,
+                None,
+                std::time::Instant::now() + Duration::from_millis(60),
+                &CancelToken::new(),
+            ) {
                 CommandExecOutcome::TimedOut => SyntaxToolOutcome::Skipped,
-                CommandExecOutcome::Completed { status, stderr } => classify_rustfmt_output(status.success(), &stderr),
+                CommandExecOutcome::Completed { status, stderr, .. } => {
+                    classify_rustfmt_output(status.success(), &stderr)
+                }
                 CommandExecOutcome::NotFound | CommandExecOutcome::SpawnFailed => SyntaxToolOutcome::Unavailable,
             }
         }
@@ -1954,8 +1975,7 @@ fn round3_preflight_dash_prefixed_filename_not_treated_as_option() {
 
     let fx = TestFixture::new();
     let features = HarnessFeatures { enable_silent_preflight: true, ..Default::default() };
-    let runner = Arc::new(SystemSyntaxToolRunner::default());
-    let checker = Arc::new(SyntaxPreflightChecker::with_runner(runner.clone()));
+    let checker = Arc::new(SyntaxPreflightChecker::default());
     let mut gw = ToolGateway::with_checker(&fx.workspace_root, fx.open_store(), features, checker);
     gw.begin_batch(BatchOptions::default()).expect("begin batch");
     gw.write("-v.js", "const ok = 1;\n", WriteOptions::default()).expect("write -v.js");
@@ -1970,11 +1990,11 @@ fn round3_preflight_dash_prefixed_filename_not_treated_as_option() {
     assert!(report.squash_allowed);
 
     // With node on this machine, a correct '-v.js' is Passed and a wrong '-bad.js' is still Failed.
-    let direct_ok = runner.check_syntax(&fx.workspace_root, "js", &fx.workspace_root.join("-v.js"));
+    let direct_ok = system_check(&fx, "js", "-v.js");
     if direct_ok != SyntaxToolOutcome::Unavailable {
         assert_eq!(direct_ok, SyntaxToolOutcome::Passed);
         fx.seed_file("-bad.js", b"const broken = (\n");
-        let direct_bad = runner.check_syntax(&fx.workspace_root, "js", &fx.workspace_root.join("-bad.js"));
+        let direct_bad = system_check(&fx, "js", "-bad.js");
         assert!(matches!(direct_bad, SyntaxToolOutcome::Failed { .. }));
     }
 }
@@ -2603,8 +2623,8 @@ struct BrokenFiles {
 }
 
 impl SyntaxToolRunner for BrokenFiles {
-    fn check_syntax(&self, _root: &Path, _ext: &str, file: &Path) -> SyntaxToolOutcome {
-        let name = file.file_name().unwrap().to_str().unwrap().to_owned();
+    fn check_syntax(&self, check: &SyntaxCheck) -> SyntaxToolOutcome {
+        let name = check.file.file_name().unwrap().to_str().unwrap().to_owned();
         let mut seen = self.seen.lock().unwrap();
         seen.running += 1;
         seen.most_at_once = seen.most_at_once.max(seen.running);
@@ -2678,7 +2698,7 @@ fn native_python_and_typescript_syntax_checks_parse_without_running_files() {
                 path_display: rel,
                 operation: ChangeOperation::Replace,
             };
-            syntax_gate(&DefaultPreflightChecker, &fx.workspace_root, &[file])
+            syntax_gate(&SyntaxPreflightChecker::default(), &fx.workspace_root, &[file])
         };
         let valid = check(good);
         let invalid = check(bad);
