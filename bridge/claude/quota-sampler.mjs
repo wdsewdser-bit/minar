@@ -26,7 +26,6 @@ async function inTime(promise) {
 export class QuotaSampler {
   #emit;
   #minMs;
-  #resultMinMs;
   #backoffMaxMs;
   #reading = { ...UNKNOWN_QUOTA };
   #changed = null;
@@ -37,10 +36,9 @@ export class QuotaSampler {
   #samples = new Map();
   #drains = new Map();
 
-  constructor({ emit, minMs = 60_000, resultMinMs = 60_000, backoffMaxMs = 60 * 60_000 }) {
+  constructor({ emit, minMs = 60_000, backoffMaxMs = 60 * 60_000 }) {
     this.#emit = emit;
     this.#minMs = minMs;
-    this.#resultMinMs = resultMinMs;
     this.#backoffMaxMs = backoffMaxMs;
   }
 
@@ -69,16 +67,15 @@ export class QuotaSampler {
     return true;
   }
 
-  #pauseMs(afterResult) {
-    const base = afterResult ? this.#resultMinMs : this.#minMs;
-    if (!this.#failures) return base;
-    return Math.max(base, Math.min(this.#backoffMaxMs, this.#minMs * 2 ** (this.#failures - 1)));
+  #pauseMs() {
+    if (!this.#failures) return this.#minMs;
+    return Math.max(this.#minMs, Math.min(this.#backoffMaxMs, this.#minMs * 2 ** (this.#failures - 1)));
   }
 
-  async poll(query, afterResult = false) {
+  async poll(query) {
     if (this.#poll) return this.#poll;
     if (typeof query?.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET !== "function") return this.#reading;
-    if (this.#polledAt && Date.now() - this.#polledAt < this.#pauseMs(afterResult)) return this.#reading;
+    if (this.#polledAt && Date.now() - this.#polledAt < this.#pauseMs()) return this.#reading;
     this.#polledAt = Date.now();
     this.#poll = this.#pollNow(query);
     try {

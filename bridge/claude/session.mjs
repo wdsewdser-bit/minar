@@ -125,7 +125,6 @@ export class ClaudeBridgeSession {
     this.#quota = new QuotaSampler({
       emit: (frame) => this.emit("quota", frame),
       minMs: options.quotaMinIntervalMs,
-      resultMinMs: options.quotaResultMinIntervalMs,
       backoffMaxMs: options.quotaBackoffMaxMs,
     });
     this.cache = new CacheKeepalive(this, {
@@ -155,8 +154,8 @@ export class ClaudeBridgeSession {
   }
 
   /** Asks the running query for the usage of the account, if the last time is long enough ago. */
-  async queryUsage(afterResult = false) {
-    return this.#quota.poll(this.#run.query, afterResult);
+  async queryUsage() {
+    return this.#quota.poll(this.#run.query);
   }
 
   async queryUsageFrame() {
@@ -514,7 +513,6 @@ export class ClaudeBridgeSession {
       teamResume: params.team_resume === true,
       teamRoot: params.team_root === true,
       pollQuota: params.poll_quota !== false,
-      legacyQuotaResultPoll: params.poll_quota === undefined,
       quotaRunId,
       env: params.env,
     });
@@ -1137,12 +1135,6 @@ export class ClaudeBridgeSession {
               boundary_at_ms: resultAt,
             });
           }
-        } else if (
-          !interactive &&
-          p.legacyQuotaResultPoll &&
-          ((msg?.type === "system" && msg.subtype === "init") || msg?.type === "result")
-        ) {
-          await this.queryUsage(msg.type === "result");
         } else if (!interactive && p.pollQuota && msg?.type === "system" && msg.subtype === "init") {
           void this.queryUsage();
         }
