@@ -136,9 +136,8 @@ impl RuntimeBackend for FakeBackend {
         self.capabilities.clone()
     }
 
-    fn arm_safety_window_switch(&self, _session: &harness_types::SessionId) -> bool {
+    fn arm_safety_window_switch(&self, _session: &harness_types::SessionId) {
         *self.safety_window_arms.lock().expect("arms lock") += 1;
-        true
     }
 
     fn channel(&self, _: &harness_types::SessionId, _: &harness_types::ProviderId) -> Option<ChannelKind> {

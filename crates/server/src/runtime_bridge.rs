@@ -657,6 +657,8 @@ mod revert_target_tests;
 #[cfg(test)]
 mod run_code_tests;
 #[cfg(test)]
+mod safety_tests;
+#[cfg(test)]
 mod session_list_tests;
 #[cfg(test)]
 mod session_restore_tests;

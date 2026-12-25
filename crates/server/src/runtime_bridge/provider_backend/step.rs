@@ -1,8 +1,9 @@
 //! A step on its way to a channel: the run it belongs to, how it is announced, and what every channel does alike.
 
 use super::*;
+use crate::bridge_mcp::{window::WindowTurn, PinnedBridgeCatalog};
 use harness_runtime::StepDispatch;
-use harness_types::UsageBillingProfile as Profile;
+use harness_types::{UsageBillingProfile as Profile, WindowMode};
 
 /// An announced step. A channel turns it and its request into the events of an answer.
 pub(super) struct Step {
@@ -44,7 +45,7 @@ impl Step {
             step.place_inputs(dispatch, request);
         }
         if !step.plan.channel.is_claude() {
-            if step.plan.auto_handoff.is_some() || step.plan.safety_switch {
+            if step.plan.auto_handoff.is_some() {
                 return Err(ProviderError::Protocol { message: "Automatic handoff requires Claude SDK".into() });
             }
             step.plan.bridge_mcp.update_access(&step.ids.session, |access| {
@@ -73,7 +74,7 @@ impl Step {
         &self,
         request: &PreparedRequest,
         no_fork: Option<&str>,
-        catalog: Option<crate::bridge_mcp::PinnedBridgeCatalog>,
+        catalog: Option<PinnedBridgeCatalog>,
     ) {
         let snapshot = crate::cache_keepalive::ParentTurnSnapshot {
             provider_id: request.provider_id.0.clone(),
@@ -89,6 +90,36 @@ impl Step {
             catalog,
         };
         self.plan.keeper.parents.lock().expect("cache parents").insert(self.ids.session.clone(), snapshot);
+    }
+
+    /// The tools of a turn with those of its window, for a client that calls the tools itself while the actor opens the
+    /// windows. With `in_turn`, the settings of the session, its model may ask for one before the turn is over.
+    pub(super) async fn window_of_actor(
+        &self,
+        catalog: PinnedBridgeCatalog,
+        in_turn: Option<&HarnessFeatures>,
+    ) -> (PinnedBridgeCatalog, Option<Arc<WindowTurn>>) {
+        let Some(store) = self.store() else { return (catalog, None) };
+        let (plan, sid) = (&self.plan, &self.ids.session);
+        let mistake_notes = machine_mistake_notes_enabled(store);
+        let mode = if in_turn.is_some() { WindowMode::Actor } else { WindowMode::BetweenTurns };
+        let pinned = plan.bridge_mcp.pin_window_tools(sid, &catalog, mode, mistake_notes);
+        let Some((catalog, mistake_notes)) = pinned else { return (self.keep_catalog(catalog).await, None) };
+        let catalog = self.keep_catalog(catalog).await;
+        let window = WindowTurn::automatic(
+            catalog.id.clone(),
+            sid.clone(),
+            self.ids.run.clone(),
+            store.clone(),
+            plan.dispatcher.clone(),
+            self.context_window(),
+        )
+        .with_mistake_trial(mistake_notes);
+        let window = match in_turn {
+            Some(features) => plan.bridge_mcp.window_in_turn(sid, window, features),
+            None => window,
+        };
+        (catalog, Some(Arc::new(window)))
     }
 
     /// The answer as the actor reads it: who answers comes first and is stored with the message. The live message

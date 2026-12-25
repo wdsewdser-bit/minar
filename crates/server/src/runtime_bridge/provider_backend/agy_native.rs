@@ -2,7 +2,7 @@
 //! context or of the route opens a new one.
 
 use super::*;
-use crate::bridge_mcp::{window::WindowTurn, CatalogOptions};
+use crate::bridge_mcp::CatalogOptions;
 
 /// What a new conversation offers its model. A conversation keeps the revision it was opened with, because a change costs
 /// the cache of every request so far. The revisions, each with everything of the one before:
@@ -33,7 +33,7 @@ pub(super) async fn start(
     let found = Found::of(&step, &agy, &request)?;
     let surface = tool_surface(&step, found.continues).await;
     let in_turn = (surface >= 1).then_some(&features);
-    let (mcp_env, workspace) = pin_tools(&step, &mut request, in_turn, input_control, cancel.clone())?;
+    let (mcp_env, workspace) = pin_tools(&step, &mut request, in_turn, input_control, cancel.clone()).await?;
     let conversation = go_on(&step, &agy, &mut request, found).await?;
 
     let resident = features.agy_resident;
@@ -100,7 +100,7 @@ async fn tool_surface(step: &Step, continues: bool) -> u64 {
 }
 
 /// The tools of this turn as the MCP server of the tool offers them, and the workspace they work in.
-fn pin_tools(
+async fn pin_tools(
     step: &Step,
     request: &mut PreparedRequest,
     in_turn: Option<&HarnessFeatures>,
@@ -112,16 +112,7 @@ fn pin_tools(
     let (endpoint, token, workspace) = bridge_mcp.session_env(&sid).map_err(protocol_error)?;
     let options = CatalogOptions { effort: true, jobs: true, claude_sdk: false };
     let catalog = bridge_mcp.pin_catalog(&sid, &request.tools_schema, options).map_err(protocol_error)?;
-    let (catalog, window) = match step.store() {
-        Some(store) => {
-            let (store, dispatcher) = (store.clone(), step.plan.dispatcher.clone());
-            let notes = machine_mistake_notes_enabled(&store);
-            let limit = step.context_window();
-            let turn = WindowTurn::automatic(String::new(), sid.clone(), run.clone(), store, dispatcher, limit);
-            bridge_mcp.bind_agy_window(&sid, catalog, turn.with_mistake_trial(notes), in_turn)
-        }
-        None => (catalog, None),
-    };
+    let (catalog, window) = step.window_of_actor(catalog, in_turn).await;
     harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
     let env = AgyMcpSessionEnv {
         catalog_id: Some(catalog.id),

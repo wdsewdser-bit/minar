@@ -281,10 +281,13 @@ async fn subagent_tool_rejects_empty_task_and_lists_named_children_in_all_states
 }
 
 #[harness_fixture_test::test]
-async fn upstream_safeguard_notice_keeps_model_tag_and_original_excerpt_without_retry() {
+async fn upstream_safeguard_notice_keeps_model_tag_and_original_excerpt_after_the_last_retry() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let original = format!("safeguards flagged / Details: [reasoning_extraction] {}", "原".repeat(160));
-    provider.push_med_error(ProviderError::Protocol { message: original.clone() });
+    let tries = harness_runtime::MAX_SAFETY_RETRIES as usize + 1;
+    for _ in 0..tries {
+        provider.push_med_error(ProviderError::Protocol { message: original.clone() });
+    }
     provider.push_low(tool_call_events(
         "safeguard-child",
         "subagent",
@@ -305,8 +308,8 @@ async fn upstream_safeguard_notice_keeps_model_tag_and_original_excerpt_without_
     let requests = provider.take_requests();
     let child_requests: Vec<_> =
         requests.iter().filter(|r| r.session_id.as_str() == failed["child_id"].as_str().unwrap()).collect();
-    assert_eq!(child_requests.len(), 1, "an upstream filter must not retry or switch models");
-    assert_eq!(child_requests[0].model_id, "model-med");
+    assert_eq!(child_requests.len(), tries);
+    assert!(child_requests.iter().all(|r| r.model_id == "model-med"), "a refusal must not switch models");
     f.shutdown().await;
 }
 
