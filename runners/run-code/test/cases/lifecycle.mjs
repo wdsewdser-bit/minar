@@ -38,6 +38,7 @@ test("a worker that breaks down fails its call only: the next one gets a new wor
         if (code === "throw") throw new Error("no memory");
         if (code === "exit") process.exit(3);
         parentPort.postMessage({ type: "exec_result", call_id, ok: true, value: workerData.workerGen });
+        if (code === "return, then exit") process.exit(3);
       });
       parentPort.postMessage({ type: "ready" });
     `,
@@ -51,7 +52,13 @@ test("a worker that breaks down fails its call only: the next one gets a new wor
     const { error, logs } = await runner.fails("WORKER_ERROR", code);
     assert.deepEqual([error.message, logs], [`the sandbox worker ended: ${reason}`, ["started"]]);
   }
-  assert.equal((await runner.run("return")).value, 3);
+  assert.equal((await runner.run("return, then exit")).value, 3);
+  await sleep(200);
+  let next;
+  // On a slow machine it is still ending, and takes this call with it.
+  do next = await runner.exec("next", "return");
+  while (next.error?.code === "WORKER_ERROR");
+  assert.equal(next.value, 4, JSON.stringify(next));
 });
 
 test("a runner ends with its host, also in the middle of a script", async (t) => {

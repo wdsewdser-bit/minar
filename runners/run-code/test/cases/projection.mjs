@@ -158,13 +158,14 @@ test("what a script changed in a result is shown", async (t) => {
   );
 });
 
-test("a result that contains itself can be logged but not returned", async (t) => {
+test("what cannot be JSON can be logged but not returned", async (t) => {
   const runner = await startRunner(t, () => readResult());
   const { logs, error } = await runner.fails(
     "SERIALIZATION_ERROR",
-    'const r = await h.read("sample.rs"); r.self = r; console.log(r); return r;',
+    `const r = await h.read("sample.rs"); r.self = r; console.log(r);
+     const no = () => { throw 1; }; console.log({ toJSON: no, toString: no }); return r;`,
   );
-  assert.deepEqual(logs, ["[object Object]"]);
+  assert.deepEqual(logs, ["[object Object]", "[Unformattable]"]);
   assert.match(error.message, /circular structure[\s\S]*'self'/);
 });
 

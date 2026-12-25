@@ -9,11 +9,8 @@ function paramsInit(init) {
   if (init === undefined || init === null) return [];
   if (init !== _Object(init)) return `${init}`;
   if (init[_Symbol.iterator] === undefined) return _Object_keys(init).map((name) => [name, `${init[name]}`]);
-  return _Array.from(init, (pair) => {
-    const texts = pair === _Object(pair) && pair[_Symbol.iterator] ? textsOf([...pair]) : [];
-    if (texts.length !== 2) throw new _TypeError("Each query pair must be an iterable [name, value] tuple");
-    return texts;
-  });
+  // The host refuses what is no pair.
+  return _Array.from(init, (pair) => (pair === _Object(pair) && pair[_Symbol.iterator] ? textsOf([...pair]) : []));
 }
 
 const GuestURLSearchParams = class URLSearchParams {

@@ -94,7 +94,7 @@ test("Buffer is made of texts, lists, views and memory as in node", (t) =>
     () => {
       const [ab, cd] = [Buffer.from("ab"), new Uint8Array([1, 2])];
       return each(
-        [[[]], [[], -1], [[ab, cd]], [[ab, cd], 3], [[ab, cd], 2], [[ab, cd], 6], [[ab], -1], [[ab], 1.5], [[ab], "2"], ["ab"], [["ab"]], [[ab, null]]],
+        [[[]], [[], -1], [[ab, cd]], [[ab, cd], 3], [[ab, cd], 2], [[ab, cd], 6], [[ab], -1], [[ab], 1.5], [[ab], "2"], ["ab"], [""], [["ab"]], [[ab, null]]],
         (args) => Buffer.concat(...args),
       );
     },
