@@ -197,6 +197,9 @@ impl Busy {
             Some(text[from..].split(';').next()?.to_owned())
         };
         self.f.until("the results reach the parent", || children.iter().all(|child| output(child).is_some())).await;
+        // Without its conversation the parent would read its first message again, and start two more children.
+        let warnings = self.f.events(&self.parent, "provider.warning");
+        assert_eq!(self.f.events(&self.parent, "subagent.started").len(), 2, "the parent was told {warnings:?}");
         for child in children {
             let (log, read) = (self.log(child), output(child).unwrap());
             assert_eq!(log, (1..=log.len()).collect::<Vec<_>>(), "commands of {child} that ran; it read {read}");

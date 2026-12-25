@@ -70,7 +70,7 @@ pub(super) fn argv_through_file(argv: Vec<String>) -> std::io::Result<(Vec<Strin
         return Ok((argv, None));
     }
     let dir = unique_temp_dir()?;
-    let (loader, file) = (dir.0.join("argv-loader.mjs"), dir.0.join("argv.json"));
+    let (loader, file) = (dir.path().join("argv-loader.mjs"), dir.path().join("argv.json"));
     std::fs::write(&loader, ARGV_LOADER)?;
     std::fs::write(&file, serde_json::to_vec(&argv)?)?;
     Ok((vec![text(&loader), text(&file)], Some(dir)))

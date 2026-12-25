@@ -2,20 +2,13 @@
 
 use super::*;
 
-/// Temp dir guard: removed on drop, secret file and bundle included.
-pub(super) struct TempDir(pub(super) PathBuf);
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
+/// A new directory that goes away with the value, the secret file and the bundle included. Only its owner can read it.
 pub(super) fn unique_temp_dir() -> std::io::Result<TempDir> {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("minar-makefun-deliver-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    Ok(TempDir(dir))
+    let mut dir = tempfile::Builder::new();
+    dir.prefix("minar-makefun-deliver-");
+    #[cfg(unix)]
+    dir.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    dir.tempdir()
 }
 
 /// One value per line (the format of the kit's --redact-secret-file): no duplicates, no very short values, a value with line breaks becomes

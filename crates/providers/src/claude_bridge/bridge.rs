@@ -13,7 +13,6 @@ use serde_json::json;
 
 use super::{
     ActiveClaudeTurn, ClaudeSessionEntry, ClaudeSessionState, QuotaCache, RunningKills, SystemClaudeBridgeRunner,
-    TailStripGuard,
 };
 use crate::{ClaudeBridgeConfig, ClaudeBridgeRunner, ClaudeChannel, ClaudeSelfCheckReport};
 
@@ -120,7 +119,7 @@ impl ClaudeBridge {
             let map = self.sessions.lock().expect("sessions");
             map.get(session_id).cloned()?
         };
-        entry.state.try_lock().ok().and_then(|g| g.claude_session_id.clone())
+        entry.native_id()
     }
 
     pub fn session_safe_rewind_anchor(&self, session_id: &str) -> Option<String> {
@@ -164,27 +163,22 @@ impl ClaudeBridge {
         let entry = map
             .entry(session_id.to_owned())
             .or_insert_with(|| {
-                Arc::new(ClaudeSessionEntry {
-                    state: tokio::sync::Mutex::new(ClaudeSessionState {
-                        model_id: model_id.to_owned(),
-                        thinking: ThinkingLevel::Medium,
-                        workspace_root: workspace_root.to_owned(),
-                        system_layers: system_layers.to_vec(),
-                        claude_session_id: None,
-                        safe_rewind_anchors: Vec::new(),
-                        last_safe_rewind_anchor: None,
-                        last_assistant_uuid: None,
-                        start_gate: Arc::new(tokio::sync::Mutex::new(())),
-                        startup_warnings: Vec::new(),
-                        process: None,
-                        process_channel: ClaudeChannel::default(),
-                        adopted_bridge: None,
-                        process_self_check: None,
-                        mcp_config_file: None,
-                    }),
-                    tail_strip_guard: Mutex::new(TailStripGuard::default()),
-                    cache_baseline: Mutex::new(None),
-                })
+                Arc::new(ClaudeSessionEntry::new(ClaudeSessionState {
+                    model_id: model_id.to_owned(),
+                    thinking: ThinkingLevel::Medium,
+                    workspace_root: workspace_root.to_owned(),
+                    system_layers: system_layers.to_vec(),
+                    safe_rewind_anchors: Vec::new(),
+                    last_safe_rewind_anchor: None,
+                    last_assistant_uuid: None,
+                    start_gate: Arc::new(tokio::sync::Mutex::new(())),
+                    startup_warnings: Vec::new(),
+                    process: None,
+                    process_channel: ClaudeChannel::default(),
+                    adopted_bridge: None,
+                    process_self_check: None,
+                    mcp_config_file: None,
+                }))
             })
             .clone();
         if let Ok(mut g) = entry.state.try_lock() {

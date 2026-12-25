@@ -114,6 +114,8 @@ fn a_powershell_command_ends_with_the_exit_code_of_its_last_program() {
         ("cmd /c exit 7; 'fine again'", 0),
         ("Get-Item nothing-here", 1),
         ("exit 5", 5),
+        // Fails where PowerShell 7 started the tests, as on the machines of GitHub, if its modules come first.
+        ("New-Guid", 0),
     ] {
         assert_eq!(run(command).exit_code, Some(code), "{command}");
     }

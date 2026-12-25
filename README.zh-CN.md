@@ -1,4 +1,4 @@
-<!-- source: README.md 43d896baff27 -->
+<!-- source: README.md 921836c39ed7 -->
 
 [English](README.md)
 
@@ -8,7 +8,7 @@ Minar 是运行在你自己电脑上的编程助手。你在浏览器、终端�
 
 Minar 是为一个人和这个人的设备做的。网页界面有英文和中文，终端界面和命令行是英文。
 
-<!-- screenshot -->
+![一个会话：中间是对话，右边是改动的文件](docs/images/session-zh.png)
 
 ## 它能做什么
 

@@ -203,9 +203,10 @@ export function buildSdkOptions(overrides = {}) {
   // Non-interactive CC defaults to omitted: request public summaries, not hidden reasoning. The API refuses its
   // "highlights" outside of sessions that Anthropic hosts, which would leave no thinking at all.
   // extraArgs preserves the existing adaptive/budget semantics of maxThinkingTokens.
-  if (maxThinkingTokens !== 0) opts.extraArgs["thinking-display"] = "summarized";
-  const adaptive = maxThinkingTokens === undefined || maxThinkingTokens === null;
-  if (titles && adaptive && channel !== INTERACTIVE && THINKS_IN_SILENCE.test(model)) askForTitles(opts.env);
+  const thinks = maxThinkingTokens !== 0;
+  if (thinks) opts.extraArgs["thinking-display"] = "summarized";
+  // The Harness gives a budget with every level. For these models Claude Code turns any budget into adaptive thinking.
+  if (titles && thinks && channel !== INTERACTIVE && THINKS_IN_SILENCE.test(model)) askForTitles(opts.env);
   if (resume) opts.resume = resume;
   if (resumeSessionAt) opts.resumeSessionAt = resumeSessionAt;
   if (pathToClaudeCodeExecutable) opts.pathToClaudeCodeExecutable = pathToClaudeCodeExecutable;

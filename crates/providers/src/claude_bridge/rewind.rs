@@ -76,13 +76,10 @@ impl ClaudeBridge {
             let mismatch = || ProviderError::CapabilityUnsupported { capability: CACHE_PREFIX_CHANGED.into() };
             let gate = entry.state.lock().await.start_gate.clone();
             let _gate = gate.lock().await;
+            if active.lock().expect("active turns").contains_key(&session)
+                || entry.native_id().is_some_and(|id| id != baseline.native_id)
             {
-                let state = entry.state.lock().await;
-                if active.lock().expect("active turns").contains_key(&session)
-                    || state.claude_session_id.as_ref().is_some_and(|id| id != &baseline.native_id)
-                {
-                    return Err(mismatch());
-                }
+                return Err(mismatch());
             }
             if baseline.channel == ClaudeChannel::InteractiveCli
                 || selected.lock().expect("channel state").channel != baseline.channel

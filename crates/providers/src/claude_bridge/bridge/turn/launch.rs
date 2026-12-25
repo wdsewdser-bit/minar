@@ -51,7 +51,7 @@ impl TurnStart {
         state.last_assistant_uuid = batch.last_assistant_uuid;
         state.safe_rewind_anchors = batch.safe_rewind_anchors;
         state.last_safe_rewind_anchor = batch.last_safe_rewind_anchor;
-        state.claude_session_id = batch.parser.claude_session_id.clone();
+        self.turn.entry.set_native_id(batch.parser.claude_session_id.clone());
         state.process = Some(Arc::clone(&client));
         state.adopted_bridge = Some(AdoptedBridge::default());
         state.mcp_config_file = batch.mcp_file;
@@ -165,8 +165,8 @@ impl TurnStart {
             state.system_layers.clone_from(&request.system_layers);
         }
         let Some(stored) = request.options.restore_session_id.as_deref().map(str::trim) else { return Ok(()) };
-        match state.claude_session_id.as_deref() {
-            None if !stored.is_empty() => state.claude_session_id = Some(stored.to_owned()),
+        match self.turn.entry.native_id().as_deref() {
+            None if !stored.is_empty() => self.turn.entry.set_native_id(Some(stored.to_owned())),
             Some(native) if native != stored && request.options.resume_session_at.is_some() => {
                 return Err(ProviderError::Protocol {
                     message: "UNSAFE_REWIND_ANCHOR: the native Claude session changed before rewind".to_owned(),
@@ -185,10 +185,10 @@ impl TurnStart {
         if interactive && (!options.image_content.is_empty() || options.resume_session_at.is_some()) {
             return unsupported("Interactive Claude CLI does not support images or rewind; select an SDK channel");
         }
-        let Some(native) = state.claude_session_id.as_deref() else { return Ok(()) };
+        let Some(native) = self.turn.entry.native_id() else { return Ok(()) };
         let started_in_other = state.process_self_check.is_some()
             && (state.process_channel == ClaudeChannel::InteractiveCli) != interactive;
-        if started_in_other || (!interactive && has_interactive_transcript(native, &state.workspace_root)) {
+        if started_in_other || (!interactive && has_interactive_transcript(&native, &state.workspace_root)) {
             return unsupported("This native conversation belongs to another Claude profile; go back to the earlier channel or start a new session");
         }
         Ok(())
@@ -222,7 +222,7 @@ impl TurnStart {
     /// other turns and the keep-alive out meanwhile.
     async fn adopted_bridge_is_idle(&self, state: &ClaudeSessionState) -> bool {
         let (Some(adopted), Some(client), Some(native)) =
-            (&state.adopted_bridge, &state.process, &state.claude_session_id)
+            (&state.adopted_bridge, &state.process, self.turn.entry.native_id())
         else {
             return false;
         };
@@ -231,7 +231,7 @@ impl TurnStart {
             return false;
         }
         let Ok(status) = client.call_rpc("status", json!({}), self.turn.config.rpc_timeout).await else { return false };
-        if status["session_id"].as_str() != Some(native) {
+        if status["session_id"].as_str() != Some(native.as_str()) {
             return false;
         }
         let ready = match status["hot_replace_ready"].as_bool() {

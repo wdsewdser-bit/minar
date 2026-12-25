@@ -39,5 +39,7 @@ test("disks, limits and the database are read from any answer", () => {
   assert.equal(info.dockSeverity, "critical");
   assert.equal(info.hotDeployReady, false);
   assert.equal(info.schemaVersion, 35);
+  // The line in the side bar is cut at its end when it is narrow: the state comes first.
+  assert.equal(info.dockSummary, "Waiting · C: 800 MB free · v35");
   assert.match(info.blockingReason ?? "", /1 foreground bash running/);
 });

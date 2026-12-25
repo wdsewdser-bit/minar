@@ -61,6 +61,15 @@ mod review_tests {
         assert!(client.install_turn_channel().is_ok());
     }
 
+    #[tokio::test]
+    async fn the_native_conversation_is_known_while_a_turn_holds_the_session() {
+        let bridge = ClaudeBridge::new(ClaudeBridgeConfig::default());
+        let entry = bridge.ensure_session_entry("session", "", "", &[]);
+        let _held = entry.state.lock().await;
+        entry.set_native_id(Some("native".to_owned()));
+        assert_eq!(bridge.claude_session_id("session").as_deref(), Some("native"), "a checkpoint would not save it");
+    }
+
     /// A client on real pipes that nobody reads yet. The kill closes them, as the end of the process does.
     fn piped_client() -> (Arc<BridgeProcessClient>, Arc<Mutex<Option<PipeReader>>>) {
         let (requests, stdin) = std::io::pipe().unwrap();

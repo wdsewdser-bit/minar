@@ -9,7 +9,7 @@ can use them side by side.
 Minar is made for one person and the devices of this person. The web interface is in English and Chinese; the terminal interface and the command
 line are in English.
 
-<!-- screenshot -->
+![A session: the conversation in the middle, the changed files on the right](docs/images/session-en.png)
 
 ## What it does
 

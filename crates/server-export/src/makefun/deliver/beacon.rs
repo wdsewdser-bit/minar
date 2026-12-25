@@ -68,7 +68,7 @@ pub(super) fn ensure_beacon_delivery(
         Some(b) => (b, false),
         None => {
             let tmp = unique_temp_dir().map_err(|e| format!("无法创建临时目录：{e}"))?;
-            git(&tmp.0, &["init", "-q", "-b", "main"])?;
+            git(tmp.path(), &["init", "-q", "-b", "main"])?;
             let argv: Vec<String> = vec![
                 kit_cli.to_string_lossy().into_owned(),
                 "init".into(),
@@ -79,8 +79,8 @@ pub(super) fn ensure_beacon_delivery(
                 "--keypair".into(),
                 cfg.keypair.to_string_lossy().into_owned(),
             ];
-            let out =
-                run_step(&cfg.node, &argv, &tmp.0, deadline, cancelled).map_err(|e| format!("无法启动 node：{e}"))?;
+            let out = run_step(&cfg.node, &argv, tmp.path(), deadline, cancelled)
+                .map_err(|e| format!("无法启动 node：{e}"))?;
             if out.timed_out {
                 return Err(format!("init 超时（合计上限 {} 秒），已终止", cfg.timeout.as_secs()));
             }
@@ -92,9 +92,13 @@ pub(super) fn ensure_beacon_delivery(
             }
             // init commits the beacon root first and LICENSE on top of it. Only the first root commit is the beacon; the LICENSE commit is dropped,
             // because the history of the work has its own.
-            git(repo, &["fetch", "-q", &tmp.0.to_string_lossy(), "HEAD"])?;
-            let sha =
-                git(&tmp.0, &["rev-list", "--max-parents=0", "HEAD"])?.lines().next().unwrap_or("").trim().to_owned();
+            git(repo, &["fetch", "-q", &tmp.path().to_string_lossy(), "HEAD"])?;
+            let sha = git(tmp.path(), &["rev-list", "--max-parents=0", "HEAD"])?
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_owned();
             if beacon_root_of(repo, &sha).as_deref() != Some(sha.as_str()) {
                 return Err("kit init 产生的提交不是 beacon 根".to_owned());
             }
@@ -109,7 +113,7 @@ pub(super) fn ensure_beacon_delivery(
     let prefix = &beacon[..beacon.len().min(12)];
     let map_ref = |orig: &str| format!("refs/makefun/map/{prefix}/{orig}");
     let index_tmp = unique_temp_dir().map_err(|e| format!("无法创建临时目录：{e}"))?;
-    let index_file = index_tmp.0.join("index");
+    let index_file = index_tmp.path().join("index");
     let index_s = index_file.to_string_lossy().into_owned();
     let order = git(repo, &["rev-list", "--reverse", "--topo-order", head])?;
     let mut mapped = 0usize;

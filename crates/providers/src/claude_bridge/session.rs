@@ -47,6 +47,8 @@ pub(super) struct CacheServer {
 pub const CACHE_PREFIX_CHANGED: &str = "cache_prefix_changed";
 
 pub(super) struct ClaudeSessionEntry {
+    /// The native conversation. The server asks for it at every checkpoint, whoever holds `state` then.
+    native_id: Mutex<Option<String>>,
     pub(super) cache_baseline: Mutex<Option<ClaudeCacheBaseline>>,
     pub(super) state: tokio::sync::Mutex<ClaudeSessionState>,
     // Readable even while a turn holds the async state lock during RPC startup.
@@ -54,6 +56,23 @@ pub(super) struct ClaudeSessionEntry {
 }
 
 impl ClaudeSessionEntry {
+    pub(super) fn new(state: ClaudeSessionState) -> Self {
+        Self {
+            native_id: Mutex::default(),
+            cache_baseline: Mutex::default(),
+            state: tokio::sync::Mutex::new(state),
+            tail_strip_guard: Mutex::default(),
+        }
+    }
+
+    pub(super) fn native_id(&self) -> Option<String> {
+        self.native_id.lock().expect("native id").clone()
+    }
+
+    pub(super) fn set_native_id(&self, id: Option<String>) {
+        *self.native_id.lock().expect("native id") = id;
+    }
+
     pub(super) fn apply_capabilities(&self, mut caps: RequestCapabilities) -> RequestCapabilities {
         if self.tail_strip_guard.lock().expect("tail_strip_guard").is_degraded() {
             caps.can_tail_strip_thinking = false;
@@ -68,7 +87,6 @@ pub(super) struct ClaudeSessionState {
     pub(super) thinking: ThinkingLevel,
     pub(super) workspace_root: String,
     pub(super) system_layers: Vec<String>,
-    pub(super) claude_session_id: Option<String>,
     pub(super) safe_rewind_anchors: Vec<String>,
     pub(super) last_safe_rewind_anchor: Option<String>,
     pub(super) last_assistant_uuid: Option<String>,

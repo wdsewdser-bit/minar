@@ -101,7 +101,7 @@
   position: relative;
   flex: 1 0 auto;
   height: 100%;
-  padding: 0 2px;
+  padding: 0 1px;
   font-size: var(--fs-xs);
   color: var(--mute);
   display: inline-flex;
@@ -149,9 +149,9 @@
   line-height: 13px;
 }
 
-/* Only 10 px are free behind the last label: a wider count moves over it. */
+/* Only 9 px are free behind the last label: a wider count moves over it. */
 .insp-tab:last-child .tab-cnt {
-  transform: translateX(min(0px, 18px - 100%));
+  transform: translateX(min(0px, 17px - 100%));
 }
 
 .insp-tab.active .tab-cnt {

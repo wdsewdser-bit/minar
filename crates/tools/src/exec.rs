@@ -1,6 +1,6 @@
 //! Controlled h.bash process-tree execution, feature-gated exit-0 compression, and +-10-line error/stack extraction.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -249,6 +249,9 @@ fn shell_command(cmd_str: &str, cwd: &Path, shell: BashShell, pipefail: bool) ->
 if (-not $?) {{ $code = Get-Variable LASTEXITCODE -ValueOnly -ErrorAction Ignore; if ($code) {{ exit $code }}; exit 1 }}"
             );
             c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+            if let Some(inherited) = std::env::var_os("PSModulePath").filter(|_| cfg!(windows)) {
+                c.env("PSModulePath", without_powershell_7(&inherited));
+            }
             c
         }
         BashShell::Auto => {
@@ -270,6 +273,14 @@ if (-not $?) {{ $code = Get-Variable LASTEXITCODE -ValueOnly -ErrorAction Ignore
     command.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
     command.current_dir(cwd);
     Ok(command)
+}
+
+/// The folders where Windows PowerShell looks for its modules. PowerShell 7 puts its own folder in front, and every
+/// program started from it, like Minar, hands that on. Windows PowerShell cannot load what it finds there, and then has
+/// no Get-FileHash, New-Guid or Get-Acl.
+fn without_powershell_7(module_path: &OsStr) -> OsString {
+    let folders = std::env::split_paths(module_path).filter(|folder| !folder.with_file_name("pwsh.dll").is_file());
+    std::env::join_paths(folders).unwrap_or_else(|_| module_path.to_owned())
 }
 
 #[cfg(windows)]
@@ -704,5 +715,15 @@ mod tests {
         assert!(has_bash(Some(&path(&[without.path(), with.path()]))));
         assert!(!has_bash(Some(&path(&[without.path()]))));
         assert!(has_bash(None), "without a PATH the system looks in its own places");
+    }
+
+    #[test]
+    fn windows_powershell_does_not_look_into_the_modules_of_powershell_7() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = |name: &str| dir.path().join(name).join("Modules");
+        std::fs::create_dir(dir.path().join("7")).unwrap();
+        std::fs::write(dir.path().join("7/pwsh.dll"), "").unwrap();
+        let path = |names: &[&str]| std::env::join_paths(names.iter().map(|name| folder(name))).unwrap();
+        assert_eq!(without_powershell_7(&path(&["user", "7", "system"])), path(&["user", "system"]));
     }
 }
