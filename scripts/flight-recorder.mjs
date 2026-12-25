@@ -90,7 +90,6 @@ function emptyBucket() {
     cache_write_total: 0,
     output_total: 0,
     reasoning_output_subset: 0,
-    tokens_saved_by_squash: 0,
     cache_hit_rate: null,
   };
 }
@@ -104,7 +103,6 @@ function accumulateBucket(bucket, row) {
   bucket.cache_write_total += num(row.cache_write_total);
   bucket.output_total += num(row.output_total);
   bucket.reasoning_output_subset += num(row.reasoning_output_subset);
-  bucket.tokens_saved_by_squash += num(row.tokens_saved_by_squash);
   bucket.cache_hit_rate = calcCacheHitRate(bucket.cache_read, bucket.input_uncached, bucket.cache_write_total);
 }
 
@@ -250,7 +248,6 @@ export function generateFlightReport({ dbPath = DEFAULT_DB_PATH, sessionId = nul
           u.cache_write_total,
           u.output_total,
           u.reasoning_output_subset,
-          u.tokens_saved_by_squash,
           u.native_json,
           u.finalized_at_ms,
           r.session_id,
@@ -293,7 +290,6 @@ export function generateFlightReport({ dbPath = DEFAULT_DB_PATH, sessionId = nul
         cache_write_total: num(cacheWriteTotal),
         output_total: num(row.output_total),
         reasoning_output_subset: num(row.reasoning_output_subset),
-        tokens_saved_by_squash: num(row.tokens_saved_by_squash),
         cache_hit_rate: calcCacheHitRate(row.cache_read, row.input_uncached, cacheWriteTotal),
         prefix_hash: prefixHash,
       };
@@ -425,7 +421,7 @@ export function formatMarkdown(report) {
   lines.push("");
   const ou = overall.usage;
   lines.push(
-    `- Token 合计: input_uncached=${ou.input_uncached}, cache_read=${ou.cache_read}, cache_write(5m/1h/total)=${ou.cache_write_5m}/${ou.cache_write_1h}/${ou.cache_write_total}, output=${ou.output_total}, reasoning=${ou.reasoning_output_subset}, squash_saved=${ou.tokens_saved_by_squash}`,
+    `- Token 合计: input_uncached=${ou.input_uncached}, cache_read=${ou.cache_read}, cache_write(5m/1h/total)=${ou.cache_write_5m}/${ou.cache_write_1h}/${ou.cache_write_total}, output=${ou.output_total}, reasoning=${ou.reasoning_output_subset}`,
   );
   lines.push(`- 整体缓存命中率: ${fmtRate(ou.cache_hit_rate)}`);
   const oe = overall.events;
