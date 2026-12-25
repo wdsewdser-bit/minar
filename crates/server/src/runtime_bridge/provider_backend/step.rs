@@ -133,16 +133,11 @@ impl Step {
         Box::pin(identity.chain(live.into_stream()))
     }
 
-    /// Images go only to a model and a channel that can see them. Elsewhere a line of text stands for each.
+    /// The images of tools go only to a model and a channel that can see them. Elsewhere a line of text stands for each.
     fn place_images(&self, request: &mut PreparedRequest) {
         let plan = &self.plan;
-        let model_sees = match plan.channel {
-            ChannelKind::AgyGateway => plan.store.is_some(),
-            channel => tool_images::visible_with_table(&plan.cap_table, &plan.entry, channel, &request.model_id),
-        };
-        let bridge_sees = self.child.as_ref().is_none_or(|child| child.claude.is_none())
-            || plan.claude_bridge.as_ref().is_none_or(|bridge| bridge.capabilities().supports_vision);
-        let visible = model_sees && bridge_sees;
+        let delivery = tool_images::delivery(&plan.cap_table, &plan.entry, plan.channel, &request.model_id);
+        let visible = delivery != ImageDelivery::Nowhere;
         if !visible {
             tool_images::downgrade(request);
         }

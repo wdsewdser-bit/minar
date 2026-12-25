@@ -8,18 +8,25 @@ use serde_json::{json, Value};
 fn id(session: &str, image: &ToolImage) -> String {
     format!("att_tool_{}", blake3::hash(format!("{session}:{}", image.blob.blake3).as_bytes()).to_hex())
 }
-pub fn visible_with_table(
+/// Where `model` sees an image on this channel. The one rule for what a user attaches, for the results of tools in a
+/// request, and for the results that a client gets from the tool server.
+pub fn delivery(
     table: &harness_providers::CapabilityTable,
     entry: &ProviderEntry,
     channel: ChannelKind,
     model: &str,
-) -> bool {
-    if channel.image_delivery() == ImageDelivery::Nowhere {
-        return false;
+) -> ImageDelivery {
+    let sees_images = match (table.resolve(&entry.id, &entry.kind, model), &entry.provider) {
+        (Some(model), _) => model.supports_vision(),
+        (None, Some(provider)) => provider.capabilities().supports_vision,
+        // Claude and AGY have no provider object. All of their models see images.
+        (None, None) => channel.is_claude() || channel.is_agy(),
+    };
+    if sees_images {
+        channel.image_delivery()
+    } else {
+        ImageDelivery::Nowhere
     }
-    table.resolve(&entry.id, &entry.kind, model).map(|m| m.supports_vision()).unwrap_or_else(|| {
-        entry.provider.as_ref().map(|p| p.capabilities().supports_vision).unwrap_or(channel.is_claude())
-    })
 }
 pub fn downgrade(request: &mut PreparedRequest) {
     for message in &mut request.messages {
@@ -135,22 +142,32 @@ pub fn mcp_content(store: Option<&Store>, result: &ToolExecResult, vision: bool)
 }
 
 #[cfg(test)]
-mod gateway_tests {
+mod tests {
     use super::*;
+
     #[test]
-    fn agy_images_follow_the_gateway_switch() {
-        let table = harness_providers::capabilities::CapabilityTable::default();
-        let entry = ProviderEntry {
-            id: "agy".into(),
-            kind: "agy".into(),
-            base_url: String::new(),
-            models: vec![],
-            has_key: true,
-            provider: None,
-        };
-        assert!(!visible_with_table(&table, &entry, ChannelKind::AgyCli, "gemini-3-pro"));
-        // Gateway on: resolution falls through to the normal model lookup.
-        let expected = table.resolve("agy", "agy", "gemini-3-pro").map(|m| m.supports_vision()).unwrap_or(false);
-        assert_eq!(visible_with_table(&table, &entry, ChannelKind::AgyGateway, "gemini-3-pro"), expected);
+    fn the_channel_and_the_model_decide_together_where_an_image_goes() {
+        let mut table = harness_providers::capabilities::CapabilityTable::default();
+        let blind = harness_providers::ModelCapabilityOverride { supports_vision: Some(false), ..Default::default() };
+        for kind in ["claude", "agy"] {
+            table.apply_override(kind, kind, "blind", &blind);
+        }
+        for (kind, channel, sees) in [
+            ("claude", ChannelKind::ClaudeSdk, ImageDelivery::Everywhere),
+            ("claude", ChannelKind::ClaudeInteractive, ImageDelivery::ToolResults),
+            ("agy", ChannelKind::AgyGateway, ImageDelivery::Everywhere),
+            ("agy", ChannelKind::AgyCli, ImageDelivery::Nowhere),
+        ] {
+            let entry = ProviderEntry {
+                id: kind.into(),
+                kind: kind.into(),
+                base_url: String::new(),
+                models: vec![],
+                has_key: true,
+                provider: None,
+            };
+            assert_eq!(delivery(&table, &entry, channel, "a model of tomorrow"), sees, "{channel:?}");
+            assert_eq!(delivery(&table, &entry, channel, "blind"), ImageDelivery::Nowhere, "{channel:?}");
+        }
     }
 }

@@ -46,7 +46,7 @@ pub enum InputBoundary {
 /// Who can open a new context window, and when.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowMode {
-    /// The actor, also inside a turn.
+    /// The actor, also inside a turn: between two of its own steps, or after it has ended the step of a client.
     Actor,
     /// The bridge of the Claude SDK, also inside a turn.
     ClaudeSdk,
@@ -110,11 +110,12 @@ impl ChannelKind {
         }
     }
 
-    pub fn window_mode(self) -> WindowMode {
+    /// `in_turn`: whether the session lets the window of a running turn change.
+    pub fn window_mode(self, in_turn: bool) -> WindowMode {
         match self {
+            _ if !in_turn => WindowMode::BetweenTurns,
             Self::ClaudeSdk => WindowMode::ClaudeSdk,
-            Self::ClaudeInteractive | Self::AgyCli => WindowMode::BetweenTurns,
-            Self::AgyGateway | Self::Anthropic | Self::Responses | Self::Chat | Self::ChatGpt => WindowMode::Actor,
+            _ => WindowMode::Actor,
         }
     }
 

@@ -20,8 +20,9 @@ where
 
     /// Whether a bridge of the Claude SDK opens the windows inside its turns, as in its latest run.
     pub(super) fn model_managed_window(&self, provider: &ProviderId) -> bool {
-        let mode = self.backend.channel(&self.session_id, provider).map(ChannelKind::window_mode);
-        if mode != Some(WindowMode::ClaudeSdk) || !self.features.enable_claude_in_turn_handoff {
+        let in_turn = self.features.changes_window_in_turn();
+        let mode = self.backend.channel(&self.session_id, provider).map(|channel| channel.window_mode(in_turn));
+        if mode != Some(WindowMode::ClaudeSdk) {
             return false;
         }
         let latest_mode = self.store.read_with(|c| {
@@ -47,7 +48,7 @@ where
             .as_mut()
             .filter(|t| t.run_id.as_str() == run_id && !t.cancel.is_cancelled())
             .ok_or_else(|| unavailable("The run is not active"))?;
-        if !self.features.enable_claude_in_turn_handoff || !self.features.enable_skeletal_handoff {
+        if !self.features.changes_window_in_turn() {
             return Err(unavailable("Claude in-turn handoff is disabled"));
         }
         let engine = self.tower_engine.as_mut().ok_or_else(|| unavailable("Context tower is unavailable"))?;

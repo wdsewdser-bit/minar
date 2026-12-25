@@ -11,7 +11,14 @@ where
 {
     pub(super) async fn continue_after_step_output(&mut self, mut turn: ActiveTurn, output: StepModelOutput) {
         let (_, stop) = self.absorb_native_tools(&mut turn).await;
-        let (assistant_len, reasoning_len) = (turn.assistant_text.len(), turn.reasoning_text.len());
+        // The calls of a blocked step never run, also when it is not tried again.
+        if output.safety_blocked
+            && stop.is_none()
+            && self.safety_retry_or_stop(&mut turn, &output.text, &output.reasoning_text, None).await
+        {
+            self.go_on(turn).await;
+            return;
+        }
         append_paragraph(&mut turn.reasoning_text, &output.reasoning_text);
         append_paragraph(&mut turn.assistant_text, &output.text);
         if let Some(stop) = stop {
@@ -19,14 +26,7 @@ where
             return;
         }
         if output.safety_blocked {
-            // The calls of a blocked step never run, also when it is not tried again.
-            if !self.safety_retry_or_stop(&mut turn, &output.text, &output.reasoning_text, None) {
-                self.finish_turn(turn, RunStatus::Failed, Some("safety_block: 回复被拦截".into())).await;
-                return;
-            }
-            turn.assistant_text.truncate(assistant_len);
-            turn.reasoning_text.truncate(reasoning_len);
-            self.go_on(turn).await;
+            self.finish_turn(turn, RunStatus::Failed, Some("safety_block: 回复被拦截".into())).await;
             return;
         }
         if output.tool_calls.is_empty() {

@@ -3,7 +3,7 @@
 use super::*;
 use harness_types::backend::StableDeveloperPrefix;
 use harness_types::text::clip_chars;
-use harness_types::{is_agy_kind, is_claude_kind, ChannelKind};
+use harness_types::{is_agy_kind, is_claude_kind, ChannelKind, ImageDelivery};
 use stored_settings::{machine_features, session_features};
 
 mod agy_gateway;
