@@ -2,11 +2,16 @@
 // Runs the scripts of a session, one at a time, each in a worker thread. This thread stays free while a script loops.
 // The host sends one JSON object per line and gets its answers the same way.
 import readline from "node:readline";
+import { setFlagsFromString } from "node:v8";
 import { Worker } from "node:worker_threads";
 
 /** What is left to a script to end by itself when its time is up, or when the host has cancelled it. */
 const GRACE_MS = 50;
 const WORKER_URL = new URL("./sandbox_worker.mjs", import.meta.url);
+
+// The permission checks stand behind h.*, so no script may get to Node itself. A script can lay hands on an object of
+// the worker, an error of import() for one, but its constructors then compile nothing. The sandbox has a switch of its own.
+setFlagsFromString("--disallow-code-generation-from-strings");
 
 let worker = null;
 let workerGen = 0;

@@ -1,6 +1,6 @@
 // What the sandbox keeps for itself before the script can change it: the bridge to the host, the originals of the
 // built-ins, and the errors it throws.
-const bridge = globalThis.__harnessBridge;
+const hostBridge = globalThis.__harnessBridge;
 delete globalThis.__harnessBridge;
 
 const _Error = Error;
@@ -34,6 +34,15 @@ const _String = String;
 const _Boolean = Boolean;
 const _Date = Date;
 const _RegExp = RegExp;
+
+/** Asks the host. An error of the host must not get to the script: its constructor would lead out of the sandbox. */
+function bridge(...args) {
+  try {
+    return hostBridge(...args);
+  } catch (err) {
+    throw new _Error(`run_code: ${err?.message}`);
+  }
+}
 
 const callId = bridge("callId");
 

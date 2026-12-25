@@ -145,13 +145,10 @@ function onScriptSettled(state, returned, value) {
 }
 
 function buildSandbox(state) {
-  const context = vm.createContext(
-    {},
-    {
-      name: `run_code:${state.callId}`,
-      codeGeneration: { strings: true, wasm: false },
-    },
-  );
+  const context = vm.createContext(vm.constants.DONT_CONTEXTIFY, {
+    name: `run_code:${state.callId}`,
+    codeGeneration: { strings: true, wasm: false },
+  });
   Object.defineProperty(context, "__harnessBridge", {
     value: createBridge(state),
     configurable: true,
