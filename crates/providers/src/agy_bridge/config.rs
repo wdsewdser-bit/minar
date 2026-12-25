@@ -54,7 +54,7 @@ impl Default for AgyBridgeConfig {
         Self {
             context_windows: std::collections::BTreeMap::new(),
             usage_timeout: Duration::from_secs(20),
-            // A probe takes about 200 MB; cache keepalive trusts samples of up to 5 minutes, so leave time to refresh.
+            // A probe is a process that takes about 200 MB.
             usage_cache_ttl: Duration::from_secs(180),
             startup_timeout: Duration::from_secs(20),
             idle_timeout: Duration::from_secs(30 * 60),

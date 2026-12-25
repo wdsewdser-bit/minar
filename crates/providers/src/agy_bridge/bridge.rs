@@ -1,5 +1,4 @@
 mod control;
-mod keepalive;
 mod turn;
 mod usage;
 
@@ -19,7 +18,6 @@ use super::{
 };
 use crate::bridge_turn::TurnControl;
 use crate::{AgyBridgeConfig, AgyCommandRunner};
-use keepalive::AgyLaunch;
 use turn::KnownVersion;
 
 #[derive(Clone, Debug)]
@@ -57,7 +55,6 @@ struct ActiveResident {
 
 /// Runs turns on the official `agy` command line client.
 pub struct AgyBridge {
-    keepalive_launches: Arc<Mutex<HashMap<String, AgyLaunch>>>,
     config: AgyBridgeConfig,
     runner: Arc<dyn AgyCommandRunner>,
     usage_probe: Arc<crate::agy_usage::UsageProbe>,
@@ -89,7 +86,6 @@ impl AgyBridge {
         Self {
             config,
             runner,
-            keepalive_launches: Default::default(),
             usage_probe,
             account_usage: Default::default(),
             version: Arc::default(),
@@ -295,7 +291,6 @@ impl AgyBridge {
         self.close_resident_session(session_id);
         self.disabled_residents.lock().expect("disabled_residents").remove(session_id);
         self.sessions.lock().expect("sessions").remove(session_id);
-        self.keepalive_launches.lock().expect("keepalive launches").remove(session_id);
         if let Some(dir) = self.config.agents_dir.as_deref() {
             let _ = remove_session_agent(dir, session_id);
         }

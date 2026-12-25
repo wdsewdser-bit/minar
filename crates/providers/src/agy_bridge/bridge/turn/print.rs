@@ -16,7 +16,7 @@ use crate::AgyStreamParser;
 
 const THINKING_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// How long a killed process may take to go.
-pub(in crate::agy_bridge) const REAP_LIMIT: Duration = Duration::from_secs(2);
+pub(super) const REAP_LIMIT: Duration = Duration::from_secs(2);
 
 impl RunningTurn {
     pub(super) async fn run_print(&mut self) {
@@ -62,7 +62,6 @@ impl RunningTurn {
                 return None;
             }
         };
-        self.remember_launch(args.clone());
         let turn = &self.turn;
         let mut parser = AgyStreamParser::new(&turn.model_id, &self.launch.version, turn.config.brain_dir.clone());
         parser.conversation_id = conversation;

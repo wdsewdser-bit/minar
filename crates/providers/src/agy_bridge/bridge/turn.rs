@@ -14,7 +14,6 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::super::resident_stream::{kill_and_remove_resident, run_resident_turn_attempt, Residents};
 use super::super::{bucket_for_model, build_turn_argv, AgySessionState, ResidentTurnOutcome};
-use super::keepalive::AgyLaunch;
 use super::{ActiveAgyTurn, AgyBridge};
 use crate::agy_usage::UsageProbe;
 use crate::bridge_turn::{TurnEvents, TurnSignals};
@@ -22,7 +21,7 @@ use crate::{
     AgyBridgeConfig, AgyCommandRunner, AgyMcpSessionEnv, AgyQuotaSnapshot, AgyTurnOptions, BackendStream, BoxFuture,
 };
 
-pub(super) use print::REAP_LIMIT;
+use print::REAP_LIMIT;
 pub(super) use setup::KnownVersion;
 
 /// A turn and what it needs from the bridge until its last event.
@@ -43,7 +42,6 @@ struct Turn {
     active_turns: Arc<Mutex<HashMap<String, ActiveAgyTurn>>>,
     residents: Residents,
     live_pids: Arc<Mutex<HashSet<u32>>>,
-    keepalive_launches: Arc<Mutex<HashMap<String, AgyLaunch>>>,
 }
 
 impl Turn {
@@ -116,9 +114,6 @@ impl RunningTurn {
     async fn run_resident(&mut self, retire: &AtomicBool) -> bool {
         let (turn, launch) = (&self.turn, &self.launch);
         let conversation = turn.conversation();
-        if let Ok(args) = self.args(conversation.as_deref()) {
-            self.remember_launch(args);
-        }
         let outcome = run_resident_turn_attempt(
             &turn.config,
             &turn.runner,
@@ -164,14 +159,6 @@ impl RunningTurn {
 
     fn args(&self, conversation: Option<&str>) -> Result<Vec<String>, ProviderError> {
         build_turn_argv(&self.turn.model_id, &self.launch.agent_name, conversation, &self.launch.settings)
-    }
-
-    /// Keeps what a request needs that only keeps the cache of this conversation warm.
-    fn remember_launch(&self, args: Vec<String>) {
-        let Launch { cwd, env, version, .. } = &self.launch;
-        let launch = AgyLaunch { args, cwd: cwd.clone(), env: env.clone(), version: version.clone() };
-        let mut launches = self.turn.keepalive_launches.lock().expect("keepalive launches");
-        launches.insert(self.turn.session_id.clone(), launch);
     }
 
     fn fail_rate_limited(&self, limited: RateLimited, quota: Option<&AgyQuotaSnapshot>) {
@@ -313,7 +300,6 @@ impl AgyBridge {
             active_turns: Arc::clone(&self.active_turns),
             residents: Arc::clone(&self.resident_sessions),
             live_pids: Arc::clone(&self.live_pids),
-            keepalive_launches: Arc::clone(&self.keepalive_launches),
         };
         let start = setup::TurnStart {
             turn,
