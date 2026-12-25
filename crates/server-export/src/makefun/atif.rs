@@ -1,10 +1,10 @@
 //! Minar 会话 -> ATIF-v1.8 轨迹：让 make.fun kit 认得 Minar 自己记录的回合（尤其是中途换了通道、没有 Claude SDK jsonl 的那段）。
 //! Minar sessions -> ATIF-v1.8 trajectories that the make.fun kit can read (turns on channels with no Claude SDK jsonl).
 //! 只导出已保存的内容：思考取 Minar 里存的 reasoning 块，工具参数原样；不读任何 Claude 会话文件。
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use rusqlite::Connection;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 const SCHEMA: &str = "ATIF-v1.8";
 const MAX_OBSERVATION_CHARS: usize = 8000;
@@ -121,244 +121,46 @@ fn tool_result_text(b: &Value) -> String {
     }
 }
 
-/// 纯函数：把一个会话里非 Claude 通道的回合做成一条 ATIF 轨迹；没有可导出的回合返回 None。
-/// Claude 通道的回合不导出（它们在 Claude 的 jsonl 里），保证同一段时间不重复。
+/// The trajectory of a session without the turns of Claude: those are in the transcripts of Claude, and no time may be
+/// exported twice. None when there is nothing to export.
 pub fn build_atif(input: &ExportInput) -> Option<Value> {
-    let mut steps: Vec<Value> = Vec::new();
-    let mut pending: HashMap<String, usize> = HashMap::new();
-    let mut last_ts = 0i64;
-    let mut models: Vec<String> = Vec::new();
-    let mut providers: Vec<String> = Vec::new();
-    let (mut first, mut last) = (i64::MAX, 0i64);
-    let mut step_ms: Vec<i64> = Vec::new();
-    // 用量按提供方配对：只有该提供方的请求数与模型消息数一致时才配（不猜）。
-    let mut usage_q: HashMap<String, std::collections::VecDeque<&UsageRow>> = HashMap::new();
-    let mut msg_count: HashMap<String, usize> = HashMap::new();
-    for r in &input.rows {
-        if r.body["synthetic_inflight"] == true {
-            continue;
-        }
-        if let Some(p) = eligible_provider(r) {
-            *msg_count.entry(p).or_default() += 1;
-        }
-    }
-    for u in &input.usage {
-        usage_q.entry(u.provider.clone()).or_default().push_back(u);
-    }
-    // Exact counts pair in order; otherwise a reply takes the one unused request of its provider
-    // that finished within 5 s of it, and none when that is ambiguous.
-    let exact: std::collections::HashSet<String> =
-        usage_q.iter().filter(|(p, q)| msg_count.get(*p) == Some(&q.len())).map(|(p, _)| p.clone()).collect();
-    let mut prompts = input.system_prompts.iter();
-    let mut next_prompt = prompts.next();
+    let mut requests = Requests::new(input);
+    let mut out = Trajectory::default();
+    let mut prompts = input.system_prompts.iter().peekable();
     // The first instruction precedes all user/agent steps, even if the request was
     // sent after the initial user input was recorded. Later changes follow request time.
-    if let Some(prompt) = next_prompt {
-        let ts = input.rows.first().map_or(prompt.at_ms, |r| prompt.at_ms.min(r.at_ms));
-        steps.push(json!({"step_id":1,"timestamp":iso(ts),"source":"system",
-            "message":prompt.message,"extra":{"system_prompt":true}}));
-        step_ms.push(ts);
-        first = first.min(ts);
-        last_ts = ts;
-        next_prompt = prompts.next();
+    if let Some(prompt) = prompts.next() {
+        out.push_prompt(prompt, input.rows.first().map_or(prompt.at_ms, |row| prompt.at_ms.min(row.at_ms)));
     }
-    for (row_index, row) in input.rows.iter().enumerate() {
-        while let Some(prompt) = next_prompt.filter(|p| p.before_row <= row_index) {
-            let ts = prompt.at_ms.max(last_ts);
-            steps.push(json!({"step_id":steps.len()+1,"timestamp":iso(ts),"source":"system",
-                "message":prompt.message,"extra":{"system_prompt":true}}));
-            step_ms.push(ts);
-            last_ts = ts;
-            last = last.max(ts);
-            next_prompt = prompts.next();
+    for (index, row) in input.rows.iter().enumerate() {
+        while let Some(prompt) = prompts.next_if(|prompt| prompt.before_row <= index) {
+            out.push_prompt(prompt, prompt.at_ms);
         }
-        let blocks = blocks_of(&row.body);
         match row.role.as_str() {
-            "assistant" => {
-                let src = &row.body["source"];
-                if src["kind"] != "model" {
-                    continue;
-                }
-                let provider = src["provider_id"].as_str().unwrap_or("");
-                if is_claude(provider) {
-                    continue;
-                }
-                let model = src["model_id"].as_str().unwrap_or("").to_owned();
-                let reasoning = join_text(&blocks, &["reasoning", "thinking"]);
-                let text = join_text(&blocks, &["text"]);
-                let calls: Vec<Value> = blocks
-                    .iter()
-                    .filter(|b| b["type"] == "tool_use")
-                    .map(|b| {
-                        json!({
-                            "tool_call_id": b["call_id"].as_str().unwrap_or(""),
-                            "function_name": b["name"].as_str().unwrap_or("unknown"),
-                            "arguments": if b["input"].is_object() { b["input"].clone() } else { json!({}) },
-                        })
-                    })
-                    .collect();
-                if reasoning.is_empty() && text.is_empty() && calls.is_empty() {
-                    continue;
-                }
-                let call_t = calls.iter().filter_map(|c| input.call_ms.get(c["tool_call_id"].as_str()?).copied()).min();
-                let own_usage = (row.body["synthetic_inflight"] == true)
-                    .then(|| &row.body["synthetic_usage"])
-                    .filter(|u| u.is_object())
-                    .map(|u| UsageRow {
-                        at_ms: u["at_ms"].as_i64().unwrap_or(0),
-                        provider: provider.to_owned(),
-                        prompt: u["prompt"].as_i64().unwrap_or(0),
-                        completion: u["completion"].as_i64().unwrap_or(0),
-                        cached: u["cached"].as_i64().unwrap_or(0),
-                    });
-                let usage = if row.body["synthetic_inflight"] == true {
-                    own_usage.as_ref()
-                } else {
-                    usage_q.get_mut(provider).and_then(|q| {
-                        if exact.contains(provider) {
-                            q.pop_front()
-                        } else {
-                            let near: Vec<usize> = q
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, u)| (u.at_ms - row.at_ms).abs() <= 5_000)
-                                .map(|(i, _)| i)
-                                .collect();
-                            (near.len() == 1).then(|| near[0]).and_then(|i| q.remove(i))
-                        }
-                    })
-                };
-                // 真实时间：请求完成时间 > 工具调用开始时间 > 消息落库时间。
-                let ts = usage.map(|u| u.at_ms).or(call_t).unwrap_or(row.at_ms).max(last_ts);
-                last_ts = ts;
-                first = first.min(ts);
-                last = last.max(ts);
-                let mut step = Map::new();
-                step.insert("step_id".into(), json!(steps.len() + 1));
-                step.insert("timestamp".into(), json!(iso(ts)));
-                step.insert("source".into(), json!("agent"));
-                if !model.is_empty() {
-                    step.insert("model_name".into(), json!(model));
-                }
-                step.insert("message".into(), json!(text));
-                if !reasoning.is_empty() {
-                    step.insert("reasoning_content".into(), json!(reasoning));
-                }
-                if let Some(u) = usage {
-                    step.insert("metrics".into(), json!({ "prompt_tokens": u.prompt, "completion_tokens": u.completion, "cached_tokens": u.cached }));
-                }
-                if let Some(tier) = src["tier"].as_str() {
-                    step.insert("reasoning_effort".into(), json!(tier));
-                }
-                if !calls.is_empty() {
-                    for c in &calls {
-                        pending.insert(c["tool_call_id"].as_str().unwrap_or("").to_owned(), steps.len());
-                    }
-                    step.insert("tool_calls".into(), json!(calls));
-                }
-                step.insert(
-                    "extra".into(),
-                    json!({ "model_provider": provider, "message_id": row.body["id"].as_str().unwrap_or("") }),
-                );
-                if !model.is_empty() && !models.contains(&model) {
-                    models.push(model);
-                }
-                if !providers.iter().any(|p| p == provider) {
-                    providers.push(provider.to_owned());
-                }
-                steps.push(Value::Object(step));
-                step_ms.push(ts);
-            }
-            "tool" => {
-                for b in blocks.iter().filter(|b| b["type"] == "tool_result") {
-                    let Some(id) = b["call_id"].as_str() else { continue };
-                    let Some(&idx) = pending.get(id) else { continue };
-                    let step = steps[idx].as_object_mut().expect("step object");
-                    let obs = step.entry("observation").or_insert_with(|| json!({ "results": [] }));
-                    let end = input.call_end_ms.get(id).copied().unwrap_or(row.at_ms).max(step_ms[idx]);
-                    last_ts = last_ts.max(end);
-                    last = last.max(end);
-                    obs["results"].as_array_mut().expect("results").push(json!({
-                        "source_call_id": id,
-                        "content": tool_result_text(b),
-                        "extra": { "timestamp": iso(end), "is_error": b["is_error"] == true },
-                    }));
-                }
-            }
-            "user" => {
-                let kind = row.body["source"]["kind"].as_str().unwrap_or("");
-                if kind == "core_synthetic" {
-                    continue;
-                }
-                let text = join_text(&blocks, &["text"]);
-                if text.trim().is_empty() {
-                    continue;
-                }
-                let ts = row.at_ms.max(last_ts);
-                last_ts = ts;
-                first = first.min(ts);
-                last = last.max(ts);
-                steps.push(json!({
-                    "step_id": steps.len() + 1,
-                    "timestamp": iso(ts),
-                    "source": "user",
-                    "message": text,
-                    "extra": { "message_id": row.body["id"].as_str().unwrap_or("") },
-                }));
-                step_ms.push(ts);
-            }
+            "assistant" => out.push_reply(row, input, &mut requests),
+            "tool" => out.attach_results(row, input),
+            "user" => out.push_input(row),
             _ => {}
         }
     }
-    while let Some(prompt) = next_prompt {
-        let ts = prompt.at_ms.max(last_ts);
-        steps.push(json!({"step_id":steps.len()+1,"timestamp":iso(ts),"source":"system",
-            "message":prompt.message,"extra":{"system_prompt":true}}));
-        step_ms.push(ts);
-        last_ts = ts;
-        last = last.max(ts);
-        next_prompt = prompts.next();
+    for prompt in prompts {
+        out.push_prompt(prompt, prompt.at_ms);
     }
-    if !steps.iter().any(|s| s["source"] == "agent") {
+    if !out.steps.iter().any(|step| step["source"] == "agent") {
         return None;
     }
     // The kit fails an upload whose session has replies but no usage at all. A child whose
     // usage was never recorded under its own runs and that changed no file adds nothing to
     // authorship, so leave it out rather than send unpriced replies.
-    if input.changes.is_empty() && !steps.iter().any(|s| s.get("metrics").is_some()) {
+    if input.changes.is_empty() && !out.steps.iter().any(|step| step.get("metrics").is_some()) {
         return None;
     }
-    // Minar 记录的文件改动：挂到改动发生时正在进行的那一步，作为 write 调用（路径 + 写入后的全文）。
-    // 派生写入：只挂到真正发起它的那次 run_code 调用上（改动发生在该调用的执行窗口内，且窗口内只有这一个调用）；
-    // 定位不到唯一的调用就不导出。不新增 step，也不挂到别的步骤。
-    for ch in &input.changes {
-        let hits: Vec<(&String, usize)> = pending
-            .iter()
-            .filter(|(id, idx)| {
-                let is_run_code = steps[**idx]["tool_calls"].as_array().is_some_and(|cs| {
-                    cs.iter().any(|c| c["tool_call_id"] == id.as_str() && c["function_name"] == "run_code")
-                });
-                let start = input.call_ms.get(*id).copied();
-                let end = input.call_end_ms.get(*id).copied();
-                is_run_code && matches!((start, end), (Some(a), Some(b)) if a <= ch.at_ms && ch.at_ms <= b)
-            })
-            .map(|(id, idx)| (id, *idx))
-            .collect();
-        let [(parent, idx)] = hits.as_slice() else { continue };
-        let (parent, idx) = (parent.to_string(), *idx);
-        let call = json!({
-            "tool_call_id": format!("minar-change-{}", ch.change_id),
-            "function_name": "write",
-            "arguments": { "file_path": ch.path, "content": ch.content },
-            "extra": { "derived_from": "minar file.change event", "change_id": ch.change_id, "parent_call_id": parent, "timestamp": iso(ch.at_ms) },
-        });
-        let step = steps[idx].as_object_mut().expect("step object");
-        step.entry("tool_calls").or_insert_with(|| json!([])).as_array_mut().expect("calls").push(call);
-        last = last.max(ch.at_ms);
+    for change in &input.changes {
+        out.attach_change(change, input);
     }
-    let mut mk = json!({ "cwd": input.cwd, "first_at": iso(first), "last_at": iso(last) });
-    if let Some(p) = &input.parent_session_id {
-        mk["parent_session_id"] = json!(p);
+    let mut extra = json!({ "cwd": input.cwd, "first_at": iso(out.times[0]), "last_at": iso(out.now) });
+    if let Some(parent) = &input.parent_session_id {
+        extra["parent_session_id"] = json!(parent);
     }
     Some(json!({
         "schema_version": SCHEMA,
@@ -366,12 +168,209 @@ pub fn build_atif(input: &ExportInput) -> Option<Value> {
         "agent": {
             "name": "minar",
             "version": harness_server_core::backend_build_commit(),
-            "model_name": models.last().cloned().unwrap_or_default(),
-            "extra": { "cwd": input.cwd, "model_provider": providers.last().cloned().unwrap_or_default(), "model_providers": providers.join(","), "models": models.join(",") },
+            "model_name": out.models.last().cloned().unwrap_or_default(),
+            "extra": {
+                "cwd": input.cwd,
+                "model_provider": out.providers.last().cloned().unwrap_or_default(),
+                "model_providers": out.providers.join(","),
+                "models": out.models.join(","),
+            },
         },
-        "steps": steps,
-        "extra": { "makefun": mk },
+        "steps": out.steps,
+        "extra": { "makefun": extra },
     }))
+}
+
+/// Which request a reply belongs to. A row of usage knows only its provider and when it finished.
+struct Requests<'a> {
+    unused: HashMap<&'a str, VecDeque<&'a UsageRow>>,
+    /// Providers with as many requests as replies.
+    exact: HashSet<&'a str>,
+}
+
+impl<'a> Requests<'a> {
+    fn new(input: &'a ExportInput) -> Self {
+        let mut replies: HashMap<String, usize> = HashMap::new();
+        for provider in input.rows.iter().filter(|row| !is_inflight(row)).filter_map(eligible_provider) {
+            *replies.entry(provider).or_default() += 1;
+        }
+        let mut unused: HashMap<&str, VecDeque<&UsageRow>> = HashMap::new();
+        for usage in &input.usage {
+            unused.entry(&usage.provider).or_default().push_back(usage);
+        }
+        let exact = unused.iter().filter(|(provider, queue)| replies.get(**provider) == Some(&queue.len()));
+        let exact = exact.map(|(provider, _)| *provider).collect();
+        Self { unused, exact }
+    }
+
+    /// Exact counts pair in order; otherwise a reply takes the one unused request of its provider
+    /// that finished within 5 s of it, and none when that is ambiguous.
+    fn take(&mut self, provider: &str, at_ms: i64) -> Option<&'a UsageRow> {
+        let queue = self.unused.get_mut(provider)?;
+        if self.exact.contains(provider) {
+            return queue.pop_front();
+        }
+        let mut near = (0..queue.len()).filter(|at| (queue[*at].at_ms - at_ms).abs() <= 5_000);
+        match (near.next(), near.next()) {
+            (Some(only), None) => queue.remove(only),
+            _ => None,
+        }
+    }
+}
+
+/// The reply of a turn that still runs, made up from its live blocks. It carries its own usage.
+fn is_inflight(row: &MsgRow) -> bool {
+    row.body["synthetic_inflight"] == true
+}
+
+fn inflight_usage(row: &MsgRow, provider: &str) -> Option<UsageRow> {
+    let usage = Some(&row.body["synthetic_usage"]).filter(|usage| usage.is_object())?;
+    let number = |key: &str| usage[key].as_i64().unwrap_or(0);
+    Some(UsageRow {
+        at_ms: number("at_ms"),
+        provider: provider.to_owned(),
+        prompt: number("prompt"),
+        completion: number("completion"),
+        cached: number("cached"),
+    })
+}
+
+/// The steps so far. Time only moves forward: a step is never before the end of what came before it.
+#[derive(Default)]
+struct Trajectory {
+    steps: Vec<Value>,
+    times: Vec<i64>,
+    now: i64,
+    /// The step that made each tool call.
+    callers: HashMap<String, usize>,
+    models: Vec<String>,
+    providers: Vec<String>,
+}
+
+impl Trajectory {
+    fn push(&mut self, at_ms: i64, source: &str, message: &str, more: Value) {
+        self.now = self.now.max(at_ms);
+        let id = self.steps.len() + 1;
+        let mut step = json!({ "step_id": id, "timestamp": iso(self.now), "source": source, "message": message });
+        if let (Value::Object(step), Value::Object(more)) = (&mut step, more) {
+            step.extend(more);
+        }
+        self.steps.push(step);
+        self.times.push(self.now);
+    }
+
+    fn push_prompt(&mut self, prompt: &SystemPromptRow, at_ms: i64) {
+        self.push(at_ms, "system", &prompt.message, json!({ "extra": { "system_prompt": true } }));
+    }
+
+    fn push_input(&mut self, row: &MsgRow) {
+        let text = join_text(&blocks_of(&row.body), &["text"]);
+        if row.body["source"]["kind"] != "core_synthetic" && !text.trim().is_empty() {
+            self.push(row.at_ms, "user", &text, json!({ "extra": { "message_id": message_id(row) } }));
+        }
+    }
+
+    fn push_reply(&mut self, row: &MsgRow, input: &ExportInput, requests: &mut Requests<'_>) {
+        let source = &row.body["source"];
+        let provider = source["provider_id"].as_str().unwrap_or("");
+        if source["kind"] != "model" || is_claude(provider) {
+            return;
+        }
+        let blocks = blocks_of(&row.body);
+        let (reasoning, text) = (join_text(&blocks, &["reasoning", "thinking"]), join_text(&blocks, &["text"]));
+        let calls: Vec<Value> =
+            blocks.iter().filter(|block| block["type"] == "tool_use").map(|block| tool_call(block)).collect();
+        if reasoning.is_empty() && text.is_empty() && calls.is_empty() {
+            return;
+        }
+        let own = inflight_usage(row, provider);
+        let usage = if is_inflight(row) { own.as_ref() } else { requests.take(provider, row.at_ms) };
+        let mut more = json!({ "extra": { "model_provider": provider, "message_id": message_id(row) } });
+        let model = source["model_id"].as_str().unwrap_or("");
+        if !model.is_empty() {
+            more["model_name"] = json!(model);
+        }
+        if !reasoning.is_empty() {
+            more["reasoning_content"] = json!(reasoning);
+        }
+        if let Some(usage) = usage {
+            more["metrics"] = json!({ "prompt_tokens": usage.prompt, "completion_tokens": usage.completion, "cached_tokens": usage.cached });
+        }
+        if let Some(tier) = source["tier"].as_str() {
+            more["reasoning_effort"] = json!(tier);
+        }
+        // The end of the request is the best time there is, then the start of its first call, then when the message was stored.
+        let called = calls.iter().filter_map(|call| input.call_ms.get(call["tool_call_id"].as_str()?).copied()).min();
+        let at_ms = usage.map(|usage| usage.at_ms).or(called).unwrap_or(row.at_ms);
+        for call in &calls {
+            self.callers.insert(call["tool_call_id"].as_str().unwrap_or("").to_owned(), self.steps.len());
+        }
+        if !calls.is_empty() {
+            more["tool_calls"] = json!(calls);
+        }
+        self.push(at_ms, "agent", &text, more);
+        for (list, name) in [(&mut self.models, model), (&mut self.providers, provider)] {
+            if !name.is_empty() && !list.iter().any(|known| known == name) {
+                list.push(name.to_owned());
+            }
+        }
+    }
+
+    fn attach_results(&mut self, row: &MsgRow, input: &ExportInput) {
+        for block in blocks_of(&row.body).iter().filter(|block| block["type"] == "tool_result") {
+            let Some(id) = block["call_id"].as_str() else { continue };
+            let Some(&at) = self.callers.get(id) else { continue };
+            let end = input.call_end_ms.get(id).copied().unwrap_or(row.at_ms).max(self.times[at]);
+            self.now = self.now.max(end);
+            let step = self.steps[at].as_object_mut().expect("step object");
+            let observation = step.entry("observation").or_insert_with(|| json!({ "results": [] }));
+            observation["results"].as_array_mut().expect("results").push(json!({
+                "source_call_id": id,
+                "content": tool_result_text(block),
+                "extra": { "timestamp": iso(end), "is_error": block["is_error"] == true },
+            }));
+        }
+    }
+
+    /// A file that Minar saw changing becomes a write call of the step that caused it: the one run_code call that ran at
+    /// that moment. When none or several did, nobody can say which one it was, and the change is left out.
+    fn attach_change(&mut self, change: &ChangeRow, input: &ExportInput) {
+        let is_run_code = |id: &str, at: usize| {
+            let calls = self.steps[at]["tool_calls"].as_array();
+            calls.is_some_and(|calls| calls.iter().any(|c| c["tool_call_id"] == id && c["function_name"] == "run_code"))
+        };
+        let ran_then = |id: &str| match (input.call_ms.get(id), input.call_end_ms.get(id)) {
+            (Some(start), Some(end)) => (*start..=*end).contains(&change.at_ms),
+            _ => false,
+        };
+        let mut causes = self.callers.iter().filter(|(id, at)| ran_then(id) && is_run_code(id, **at));
+        let (Some((parent, &at)), None) = (causes.next(), causes.next()) else { return };
+        let call = json!({
+            "tool_call_id": format!("minar-change-{}", change.change_id),
+            "function_name": "write",
+            "arguments": { "file_path": change.path, "content": change.content },
+            "extra": {
+                "derived_from": "minar file.change event",
+                "change_id": change.change_id,
+                "parent_call_id": parent,
+                "timestamp": iso(change.at_ms),
+            },
+        });
+        self.steps[at]["tool_calls"].as_array_mut().expect("calls").push(call);
+        self.now = self.now.max(change.at_ms);
+    }
+}
+
+fn message_id(row: &MsgRow) -> &str {
+    row.body["id"].as_str().unwrap_or("")
+}
+
+fn tool_call(block: &Value) -> Value {
+    json!({
+        "tool_call_id": block["call_id"].as_str().unwrap_or(""),
+        "function_name": block["name"].as_str().unwrap_or("unknown"),
+        "arguments": if block["input"].is_object() { block["input"].clone() } else { json!({}) },
+    })
 }
 
 /// 已生效（phase='applied'）的文件改动及写入后的全文；只取落在给定运行窗口内的。
@@ -401,170 +400,163 @@ pub fn load_changes(
     Ok(changes)
 }
 
+/// The events of one type, oldest first: when each was written, and its payload.
+fn events(db: &Connection, session_id: &str, kind: &str) -> rusqlite::Result<Vec<(i64, Value)>> {
+    let mut q = db.prepare("SELECT at_ms, payload_json FROM event WHERE stream_id=?1 AND type=?2 ORDER BY seq")?;
+    let mut rows = q.query([session_id, kind])?;
+    let mut events = Vec::new();
+    while let Some(row) = rows.next()? {
+        if let Ok(payload) = serde_json::from_str(&row.get::<_, String>(1)?) {
+            events.push((row.get(0)?, payload));
+        }
+    }
+    Ok(events)
+}
+
+/// A tool call as its state events tell it.
+struct LiveCall {
+    id: String,
+    name: String,
+    provider: String,
+    start: i64,
+    end: i64,
+    output: String,
+    failed: bool,
+}
+
+/// The calls that no stored message knows. State events carry no run id: the run is the latest one whose window
+/// holds the event.
+fn live_calls(db: &Connection, session_id: &str, known: &HashSet<String>) -> rusqlite::Result<Vec<LiveCall>> {
+    let mut q = db.prepare(
+        "SELECT backend_id, started_at_ms, COALESCE(ended_at_ms, 9000000000000000)
+         FROM run WHERE session_id=?1 ORDER BY started_at_ms",
+    )?;
+    let runs = q.query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let runs = runs.collect::<rusqlite::Result<Vec<(String, i64, i64)>>>()?;
+    let mut calls: Vec<LiveCall> = Vec::new();
+    for (at, event) in events(db, session_id, "tool.state")? {
+        let run = runs.iter().rev().find(|(_, start, end)| (*start..=*end).contains(&at));
+        let provider = run.map_or("", |(backend, ..)| backend);
+        let Some(id) = event["call_id"].as_str() else { continue };
+        if known.contains(id) || is_claude(provider) || provider.is_empty() {
+            continue;
+        }
+        let index = calls.iter().position(|call| call.id == id).unwrap_or_else(|| {
+            calls.push(LiveCall {
+                id: id.to_owned(),
+                name: event["name"].as_str().unwrap_or("unknown").to_owned(),
+                provider: provider.to_owned(),
+                start: at,
+                end: at,
+                output: String::new(),
+                failed: false,
+            });
+            calls.len() - 1
+        });
+        let call = &mut calls[index];
+        call.end = call.end.max(at);
+        let state = event["state"].as_str().unwrap_or("");
+        if state != "running" {
+            call.failed = state == "failed";
+            if let Some(output) = event["output"].as_str() {
+                call.output = output.to_owned();
+            }
+        }
+    }
+    Ok(calls)
+}
+
+/// A call follows the request that produced it by a few ms: pairs each with the usage row just before its start, one
+/// that no finalized message has used. Calls of one request share a step.
+fn by_request(calls: Vec<LiveCall>, usage: &[UsageRow]) -> Vec<(Option<usize>, Vec<LiveCall>)> {
+    let mut groups: Vec<(Option<usize>, Vec<LiveCall>)> = Vec::new();
+    for call in calls {
+        let before = |u: &UsageRow| u.provider == call.provider && (0..=2_000).contains(&(call.start - u.at_ms));
+        let request = usage.iter().enumerate().filter(|(_, u)| before(u)).max_by_key(|(_, u)| u.at_ms).map(|(i, _)| i);
+        match groups.last_mut() {
+            Some((of, group)) if request.is_some() && *of == request => group.push(call),
+            _ => groups.push((request, vec![call])),
+        }
+    }
+    groups
+}
+
+/// The arguments and the output of a call. The bridge action that ended with it has all of both; when several did, only
+/// the output of the state event is certain.
+fn call_and_result(call: &LiveCall, actions: &[(i64, Value)]) -> (Value, Value) {
+    let ended_with = |(at, action): &&(i64, Value)| (at - call.end).abs() <= 100 && action["name"] == call.name;
+    let near: Vec<&Value> = actions.iter().filter(ended_with).map(|(_, action)| action).collect();
+    let input = match near.as_slice() {
+        [action] if action["input"].is_object() => action["input"].clone(),
+        _ => json!({}),
+    };
+    let output = match near.first().and_then(|action| action["output"].as_str()) {
+        Some(output) if call.output.is_empty() => output,
+        _ => &call.output,
+    };
+    (
+        json!({ "type": "tool_use", "call_id": call.id, "name": call.name, "input": input }),
+        json!({ "type": "tool_result", "call_id": call.id, "content": output, "is_error": call.failed }),
+    )
+}
+
 /// Calls whose turn has not been finalized yet: rebuild an assistant/tool row pair per call from
 /// tool.state, context.bridge_action (full input, paired by completion time) and reasoning parts.
 fn synthesize_inflight(
     db: &Connection,
     session_id: &str,
     windows: &[(i64, i64)],
-    known: &std::collections::HashSet<String>,
+    known: &HashSet<String>,
     rows: &mut Vec<MsgRow>,
     call_ms: &mut HashMap<String, i64>,
     call_end_ms: &mut HashMap<String, i64>,
     usage: &mut Vec<UsageRow>,
 ) -> rusqlite::Result<()> {
-    struct Call {
-        id: String,
-        name: String,
-        provider: String,
-        start: i64,
-        end: i64,
-        output: String,
-        failed: bool,
-    }
-    let mut calls: Vec<Call> = Vec::new();
-    {
-        // tool.state events carry no run id: the run is the latest one whose window holds the event.
-        let mut rq = db.prepare("SELECT backend_id, started_at_ms, COALESCE(ended_at_ms, 9000000000000000) FROM run WHERE session_id=?1 ORDER BY started_at_ms")?;
-        let runs = rq
-            .query_map([session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut q =
-            db.prepare("SELECT at_ms, payload_json FROM event WHERE stream_id=?1 AND type='tool.state' ORDER BY seq")?;
-        let it = q.query_map([session_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-        for item in it {
-            let (at, raw) = item?;
-            let backend =
-                runs.iter().rev().find(|(_, a, b)| at >= *a && at <= *b).map(|r| r.0.clone()).unwrap_or_default();
-            let Ok(p) = serde_json::from_str::<Value>(&raw) else { continue };
-            let Some(id) = p["call_id"].as_str() else { continue };
-            if known.contains(id) || is_claude(&backend) || backend.is_empty() {
-                continue;
-            }
-            let pos = match calls.iter().position(|c| c.id == id) {
-                Some(i) => i,
-                None => {
-                    calls.push(Call {
-                        id: id.to_owned(),
-                        name: p["name"].as_str().unwrap_or("unknown").to_owned(),
-                        provider: backend,
-                        start: at,
-                        end: at,
-                        output: String::new(),
-                        failed: false,
-                    });
-                    calls.len() - 1
-                }
-            };
-            let c = &mut calls[pos];
-            c.end = c.end.max(at);
-            let state = p["state"].as_str().unwrap_or("");
-            if state != "running" {
-                c.failed = state == "failed";
-                if let Some(o) = p["output"].as_str() {
-                    c.output = o.to_owned();
-                }
-            }
-        }
-    }
-    calls.retain(|c| windows.iter().any(|(a, b)| c.start >= *a && c.start <= *b));
+    let mut calls = live_calls(db, session_id, known)?;
+    calls.retain(|call| windows.iter().any(|(start, end)| (*start..=*end).contains(&call.start)));
     if calls.is_empty() {
         return Ok(());
     }
-    let mut actions: Vec<(i64, Value)> = Vec::new();
-    {
-        let mut q = db.prepare(
-            "SELECT at_ms, payload_json FROM event WHERE stream_id=?1 AND type='context.bridge_action' ORDER BY seq",
-        )?;
-        for item in q.query_map([session_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
-            let (at, raw) = item?;
-            if let Ok(p) = serde_json::from_str::<Value>(&raw) {
-                actions.push((at, p));
-            }
-        }
-    }
-    let mut parts: Vec<(i64, String)> = Vec::new();
-    {
-        let mut q = db
-            .prepare("SELECT at_ms, payload_json FROM event WHERE stream_id=?1 AND type='message.part' ORDER BY seq")?;
-        for item in q.query_map([session_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
-            let (at, raw) = item?;
-            if let Ok(p) = serde_json::from_str::<Value>(&raw) {
-                if p["kind"] == "reasoning" {
-                    if let Some(t) = p["text"].as_str().filter(|t| !t.is_empty()) {
-                        parts.push((at, t.to_owned()));
-                    }
-                }
-            }
-        }
-    }
-    // A call follows the request that produced it by a few ms: pair each with the unused-by-
-    // finalized-rows usage row just before its start; calls of one request share a step.
-    let mut groups: Vec<(Option<usize>, Vec<Call>)> = Vec::new();
-    for c in calls {
-        let u = usage
-            .iter()
-            .enumerate()
-            .filter(|(_, u)| u.provider == c.provider && u.at_ms <= c.start && c.start - u.at_ms <= 2_000)
-            .max_by_key(|(_, u)| u.at_ms)
-            .map(|(i, _)| i);
-        match (u, groups.last_mut()) {
-            (Some(i), Some((Some(j), g))) if i == *j => g.push(c),
-            _ => groups.push((u, vec![c])),
-        }
-    }
-    let mut prev_start = 0i64;
-    let mut claimed: Vec<usize> = Vec::new();
-    for (u, group) in groups {
+    let actions = events(db, session_id, "context.bridge_action")?;
+    let mut parts = events(db, session_id, "message.part")?;
+    parts.retain(|(_, part)| part["kind"] == "reasoning" && part["text"].as_str().is_some_and(|text| !text.is_empty()));
+    let mut thought_until = 0;
+    let mut claimed: HashSet<usize> = HashSet::new();
+    for (request, group) in by_request(calls, usage) {
         let first = &group[0];
-        let provider = first.provider.clone();
-        let mut blocks: Vec<Value> = parts
-            .iter()
-            .filter(|(at, _)| *at > prev_start && *at <= first.start)
-            .map(|(_, t)| json!({"type":"reasoning","text":t}))
-            .collect();
-        prev_start = first.start;
-        let mut results: Vec<Value> = Vec::new();
-        for c in &group {
-            let near: Vec<&Value> = actions
-                .iter()
-                .filter(|(at, p)| (*at - c.end).abs() <= 100 && p["name"] == c.name.as_str())
-                .map(|(_, p)| p)
-                .collect();
-            let input = match near.as_slice() {
-                [p] if p["input"].is_object() => p["input"].clone(),
-                _ => json!({}),
-            };
-            let output = if c.output.is_empty() {
-                near.first().and_then(|p| p["output"].as_str()).unwrap_or("").to_owned()
-            } else {
-                c.output.clone()
-            };
-            blocks.push(json!({"type":"tool_use","call_id":c.id,"name":c.name,"input":input}));
-            results.push(json!({"type":"tool_result","call_id":c.id,"content":output,"is_error":c.failed}));
-            call_ms.insert(c.id.clone(), c.start);
-            call_end_ms.insert(c.id.clone(), c.end);
+        let thoughts = parts.iter().filter(|(at, _)| *at > thought_until && *at <= first.start);
+        let mut blocks: Vec<Value> =
+            thoughts.map(|(_, part)| json!({ "type": "reasoning", "text": part["text"] })).collect();
+        thought_until = first.start;
+        let mut results = Vec::new();
+        for call in &group {
+            let (made, result) = call_and_result(call, &actions);
+            blocks.push(made);
+            results.push(result);
+            call_ms.insert(call.id.clone(), call.start);
+            call_end_ms.insert(call.id.clone(), call.end);
         }
-        let mut body = json!({"id":format!("inflight-{}", first.id),"synthetic_inflight":true,"source":{"kind":"model","provider_id":provider,"model_id":""},"blocks":blocks});
-        if let Some(i) = u {
-            let r = &usage[i];
-            body["synthetic_usage"] =
-                json!({"at_ms":r.at_ms,"prompt":r.prompt,"completion":r.completion,"cached":r.cached});
-            claimed.push(i);
-        }
-        let end = group.iter().map(|c| c.end).max().unwrap_or(first.start);
-        rows.push(MsgRow { role: "assistant".into(), at_ms: first.start, body });
-        rows.push(MsgRow {
-            role: "tool".into(),
-            at_ms: end,
-            body: json!({"id":format!("inflight-result-{}", first.id),"blocks":results}),
+        let mut body = json!({
+            "id": format!("inflight-{}", first.id),
+            "synthetic_inflight": true,
+            "source": { "kind": "model", "provider_id": first.provider, "model_id": "" },
+            "blocks": blocks,
         });
+        if let Some(index) = request {
+            let used = &usage[index];
+            body["synthetic_usage"] = json!({ "at_ms": used.at_ms, "prompt": used.prompt, "completion": used.completion, "cached": used.cached });
+            claimed.insert(index);
+        }
+        let end = group.iter().map(|call| call.end).max().unwrap_or(first.start);
+        rows.push(MsgRow { role: "assistant".into(), at_ms: first.start, body });
+        let body = json!({ "id": format!("inflight-result-{}", first.id), "blocks": results });
+        rows.push(MsgRow { role: "tool".into(), at_ms: end, body });
     }
-    claimed.sort_unstable();
-    claimed.dedup();
-    for i in claimed.into_iter().rev() {
-        usage.remove(i);
-    }
+    let mut index = 0;
+    usage.retain(|_| {
+        index += 1;
+        !claimed.contains(&(index - 1))
+    });
     Ok(())
 }
 
@@ -657,7 +649,7 @@ pub fn fetch_input(
     }
     // Messages are only finalized in a batch when a turn ends, so a delivery run from inside
     // the turn that wrote the code would see none of it. Rebuild those calls from the events.
-    let known: std::collections::HashSet<String> = rows
+    let known: HashSet<String> = rows
         .iter()
         .flat_map(|r| blocks_of(&r.body))
         .filter(|b| b["type"] == "tool_use")
