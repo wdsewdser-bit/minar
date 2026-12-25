@@ -2,7 +2,7 @@
 
 import { INTERACTIVE } from "./channel.mjs";
 import { BridgeError } from "./errors.mjs";
-import { buildSdkOptions, queryEnv } from "./launch-options.mjs";
+import { asksForTitles, buildSdkOptions, queryEnv } from "./launch-options.mjs";
 import { AsyncInputQueue } from "./pending.mjs";
 import { quotaSampleOrder, usageWindows } from "./quota.mjs";
 import { SessionState } from "./states.mjs";
@@ -10,6 +10,7 @@ import { teamUpdates } from "./team-updates.mjs";
 import { waitForToolResults } from "./transcript.mjs";
 
 const CANDIDATE_START_MS = 90_000;
+export const TITLES_REFUSED = "THINKING_TITLES_REFUSED";
 const STOP = { continue: false, stopReason: "Harness user input waiting at a completed tool batch" };
 
 export class SdkSegment {
@@ -33,6 +34,7 @@ export class SdkSegment {
   #stoppedBatch = null; // the batch of tool calls after which the turn has to end
   #cutAtStop = false;
   #hasResult = false;
+  #titlesOpen = false; // titles were asked for, and the model has not answered yet
   #detached = false; // the reading of the usage goes on after the turn
 
   constructor(session, p, { run, isCurrent, control = null, quota, tasks, onMessage }) {
@@ -123,6 +125,7 @@ export class SdkSegment {
       allowedTools: p.allowedTools,
       env: queryEnv(session.env, p.env, this.#control),
       channel: session.channel,
+      titles: !session.titlesRefused,
       abortController: this.#abort,
       ...(!this.#interactive && {
         hooks: { ...this.#control?.hooks, PostToolBatch: [{ hooks: [(input) => this.#afterBatch(input)] }] },
@@ -132,6 +135,7 @@ export class SdkSegment {
       },
     });
     if (this.#interactive) return openQuery({ prompt: this.#prompt, options });
+    this.#titlesOpen = asksForTitles(options);
     // The keep-alive of the cache has to send exactly these options again, only without the hooks of this turn.
     const { hooks: _hooks, ...cacheOptions } = options;
     session.cache.remember(cacheOptions);
@@ -219,6 +223,7 @@ export class SdkSegment {
   async #onFrame(value, frames) {
     const session = this.#session;
     const p = this.#p;
+    if (this.#titlesOpen) this.#checkTitles(value);
     this.#cutAtStop = isCutAtStop(value);
     const msg = this.#cutAtStop ? { ...value, is_error: false, result: "" } : value;
     const resultAt = msg?.type === "result" ? Date.now() : null;
@@ -273,6 +278,19 @@ export class SdkSegment {
     }
     this.#input.end();
     return true;
+  }
+
+  /**
+   * Titles are a beta that some organizations and gateways do not have. What they answer names no fixed reason, so the
+   * turn asks once more without titles after any refusal of its first request.
+   */
+  #checkTitles({ type, event, message }) {
+    if (type === "stream_event" && event?.type === "message_start") this.#titlesOpen = false;
+    if (type !== "assistant" || message?.model !== "<synthetic>") return;
+    const text = message.content?.find?.((block) => block?.type === "text")?.text ?? "";
+    if (!/^API Error: 4(?:00|22)\b/.test(text)) return;
+    this.#session.titlesRefused = true;
+    throw new BridgeError(TITLES_REFUSED, text);
   }
 
   /** The interactive CLI shows its usage only in the status line of a finished turn. */

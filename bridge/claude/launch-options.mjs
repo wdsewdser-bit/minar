@@ -1,6 +1,6 @@
 // What every Claude process of the Harness is started with: environment, SDK options and command line.
 
-import { claudeChannel, claudeProcessEnv } from "./channel.mjs";
+import { claudeChannel, claudeProcessEnv, INTERACTIVE } from "./channel.mjs";
 import { BridgeError } from "./errors.mjs";
 
 export const LEAN_ENV = Object.freeze({
@@ -8,6 +8,8 @@ export const LEAN_ENV = Object.freeze({
   CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
   CLAUDE_CODE_DISABLE_ATTACHMENTS: "1",
   CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS: "1",
+  // The sessions of the Harness have titles of their own. Claude Code would ask a model for one in every new session.
+  CLAUDE_CODE_DISABLE_TERMINAL_TITLE: "1",
   // The SDK truncates MCP tool descriptions at 4096 chars by default; run_code's own description is longer.
   CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH: "16384",
   // Long calls such as subagents send no progress, so the CLI would abort after 30 silent minutes; Harness owns timeouts (0 disables).
@@ -98,6 +100,28 @@ export const queryEnv = (base, extra, windowControl) => ({
   ...(windowControl && { DISABLE_AUTO_COMPACT: "1" }),
 });
 
+// These models send the summary of a thought only when it is over. Titles come while they think.
+const THINKS_IN_SILENCE = /^(?:claude-(?:opus|sonnet)-5-6|(?:opus|sonnet)$)/;
+const TITLES_BETA = "thinking-display-titles-2026-12-01";
+
+/**
+ * Asks for titles in the place of summaries. Claude Code has no option for them yet; it documents these two variables
+ * for a beta that it does not know. What the user has set in them stays, and his own way of thinking wins.
+ */
+function askForTitles(env) {
+  let body;
+  try {
+    body = JSON.parse(env.CLAUDE_CODE_EXTRA_BODY || "{}");
+  } catch {
+    return;
+  }
+  if (body?.thinking || /^(?:1|true|yes|on)$/i.test(env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS ?? "")) return;
+  env.ANTHROPIC_BETAS = [env.ANTHROPIC_BETAS, TITLES_BETA].filter(Boolean).join(",");
+  env.CLAUDE_CODE_EXTRA_BODY = JSON.stringify({ ...body, thinking: { type: "adaptive", display: "titles" } });
+}
+
+export const asksForTitles = ({ env }) => Boolean(env.ANTHROPIC_BETAS?.includes(TITLES_BETA));
+
 export function buildSdkOptions(overrides = {}) {
   const {
     cwd,
@@ -115,6 +139,7 @@ export function buildSdkOptions(overrides = {}) {
     channel = claudeChannel(),
     allowedTools,
     extraArgs,
+    titles = true, // false once the provider has refused them
     ...rest
   } = overrides;
 
@@ -173,10 +198,12 @@ export function buildSdkOptions(overrides = {}) {
   if (systemPrompt !== undefined && systemPrompt !== null) opts.systemPrompt = systemPrompt;
   if (effort !== undefined && effort !== null) opts.effort = effort;
   if (maxThinkingTokens !== undefined && maxThinkingTokens !== null) opts.maxThinkingTokens = maxThinkingTokens;
-  // Non-interactive CC defaults to omitted: request public summaries, not hidden reasoning. It knows no titles, and
-  // the API refuses its "highlights" outside of sessions that Anthropic hosts, which would leave no thinking at all.
+  // Non-interactive CC defaults to omitted: request public summaries, not hidden reasoning. The API refuses its
+  // "highlights" outside of sessions that Anthropic hosts, which would leave no thinking at all.
   // extraArgs preserves the existing adaptive/budget semantics of maxThinkingTokens.
   if (maxThinkingTokens !== 0) opts.extraArgs["thinking-display"] = "summarized";
+  const adaptive = maxThinkingTokens === undefined || maxThinkingTokens === null;
+  if (titles && adaptive && channel !== INTERACTIVE && THINKS_IN_SILENCE.test(model)) askForTitles(opts.env);
   if (resume) opts.resume = resume;
   if (resumeSessionAt) opts.resumeSessionAt = resumeSessionAt;
   if (pathToClaudeCodeExecutable) opts.pathToClaudeCodeExecutable = pathToClaudeCodeExecutable;
