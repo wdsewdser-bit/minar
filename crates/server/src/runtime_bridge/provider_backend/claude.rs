@@ -40,6 +40,8 @@ pub(super) async fn start(
     }
 
     let interactive = step.plan.channel == ChannelKind::ClaudeInteractive;
+    // The bridge of the SDK changes the window inside its turn. On the command line another step goes on.
+    let mut begins = interactive.then(|| step.reads(&request.messages));
     let tools = TurnTools::pin(&step, &mut request, interactive, agent_turn).await?;
     let offered = tools.window_catalog.clone().unwrap_or_else(|| tools.catalog.clone());
     step.remember_parent(&request, interactive.then_some("claude_interactive_cli_unsupported"), Some(offered));
@@ -59,12 +61,17 @@ pub(super) async fn start(
             cancel,
         )
         .await?;
+    let events = events.inspect(move |event| {
+        if let Some(begins) = begins.take_if(|_| model_answers(event)) {
+            begins();
+        }
+    });
     let resume_ref_of: backend_streams::ResumeRefOf = {
         let sid = step.ids.session.clone();
         Arc::new(move |_raw: &str| claude.claude_session_id(&sid))
     };
     let resumed = course.resumed().map(str::to_owned);
-    let answer = step.cli_events(events, resumed, resume_ref_of, course.conversation.activation);
+    let answer = step.cli_events(Box::pin(events), resumed, resume_ref_of, course.conversation.activation);
     let window = tools.window;
     let events = step.into_events(answer).map(move |event| {
         // Let the bridge capture the last prefix before the delegation is reported as incomplete.
@@ -313,6 +320,10 @@ impl Course {
         // Earlier turns travel as ordinary prompt text, not as a system layer: the system prefix stays stable, and
         // they become normal, cacheable history of the session.
         let continues = !reset && (resume_ref.is_some() || claude.claude_session_id(sid).is_some());
+        // A step that was cut without a word leaves no answer between the messages of the user.
+        if let Some(from) = step.unread_from(&request.messages).filter(|_| continues) {
+            prompt = native_user_text(&request.messages[from..]);
+        }
         let handed_over = activation.is_some().then_some(handed_over);
         let (first_unseen, unseen) =
             unseen_history(&request.messages, handed_over, continues, &plan.entry.kind, step.context_window());

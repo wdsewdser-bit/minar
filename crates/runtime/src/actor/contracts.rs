@@ -239,8 +239,11 @@ pub use harness_types::InputBoundary;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputDisposition {
+    /// The input starts a turn of its own, which the host prepares now.
     Prepare,
+    /// The provider took a request of the running turn that has the input.
     Injected,
+    /// Such a request failed on its way.
     Uncertain,
 }
 

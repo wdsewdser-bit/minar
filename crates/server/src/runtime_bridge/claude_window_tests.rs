@@ -4,6 +4,17 @@ use super::test_support::{command, until, Fixture};
 use super::*;
 use harness_providers::{ClaudeBridge, ClaudeBridgeConfig};
 
+/// Waits for turns that follow each other by themselves. Each has a limit of its own: before the next one starts, the
+/// switch gives the user 5 seconds to cancel it.
+async fn turns_succeed(f: &Fixture, sid: &str, count: usize) {
+    for turns in 1..=count {
+        f.runs_finish(sid, turns).await;
+        let runs = f.events(sid, "run.finished");
+        assert!(runs.iter().all(|run| run["status"] == "succeeded"), "{runs:?}");
+    }
+    assert_eq!(f.events(sid, "run.finished").len(), count);
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn review_claude_handoff_prefix_survives_resume_and_bridge_restart() {
     let f = Fixture::new();
@@ -161,26 +172,7 @@ text = 'Ran HANDOFF_ONLY_TESTS once from the ledger.';
     f.service.turn_send(&f.admin, command("auto-handoff-turn", json!({
         "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Implement handoff and run HANDOFF_ONLY_TESTS."}]
     }))).await.unwrap();
-    let finished = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let runs = f.events(&sid, "run.finished");
-            if runs.len() == 2 || runs.iter().any(|run| run["status"] != "succeeded") {
-                break runs;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "runs={:?} reminders={:?} handoff={:?}",
-            f.events(&sid, "run.finished"),
-            f.events(&sid, "context.bridge_auto_handoff_planned"),
-            f.events(&sid, "context.bridge_handoff_failed")
-        )
-    });
-    assert_eq!(finished.len(), 2, "{finished:?}");
-    assert!(finished.iter().all(|run| run["status"] == "succeeded"), "{finished:?}");
+    turns_succeed(&f, &sid, 2).await;
     let switches = f.events(&sid, "context.bridge_handoff");
     assert_eq!(switches.len(), 1);
     assert_eq!(switches[0]["old_native_session"], "old-native");
@@ -356,26 +348,7 @@ return reply;
         )
         .await
         .unwrap();
-    let finished = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let runs = f.events(&sid, "run.finished");
-            if runs.len() == 3 || runs.iter().any(|run| run["status"] != "succeeded") {
-                break runs;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "runs={:?} reminders={:?} handoff={:?}",
-            f.events(&sid, "run.finished"),
-            f.events(&sid, "context.bridge_auto_handoff_planned"),
-            f.events(&sid, "context.bridge_handoff_failed")
-        )
-    });
-    assert_eq!(finished.len(), 3, "{finished:?}");
-    assert!(finished.iter().all(|run| run["status"] == "succeeded"), "{finished:?}");
+    turns_succeed(&f, &sid, 3).await;
     assert_eq!(f.events(&sid, "context.bridge_handoff").len(), 2);
     assert_eq!(f.events(&sid, "context.bridge_auto_handoff_planned").len(), 2);
     assert_eq!(

@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 use harness_store::{Store, StoreError};
 use harness_types::{InputId, Message, MessageId, NoteTag, PersistentEvent, ProviderError, RunId, SessionId, StepId};
 
+use crate::actor::{InputDisposition, QueuedTurn};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DispatchPhase {
     Claim,
@@ -13,9 +15,10 @@ pub(crate) enum DispatchPhase {
 
 pub(crate) type Committed = (Vec<Message>, Vec<PersistentEvent>, u64, Vec<NoteTag>);
 
+/// The inputs stay here until it is known what became of them.
 pub(crate) enum DispatchState {
-    Prepared,
-    Dispatching,
+    Prepared(Vec<QueuedTurn>),
+    Dispatching(Vec<QueuedTurn>),
     Delivered(Committed),
 }
 
@@ -48,11 +51,11 @@ impl StepDispatch {
 
     pub fn begin(&self) -> Result<(), ProviderError> {
         let mut state = self.state.lock().expect("step dispatch state");
-        if !matches!(*state, DispatchState::Prepared) {
+        let DispatchState::Prepared(inputs) = &mut *state else {
             return Err(ProviderError::Protocol { message: "duplicate input dispatch".into() });
-        }
+        };
         self.persist(DispatchPhase::Claim).map_err(persist_error)?;
-        *state = DispatchState::Dispatching;
+        *state = DispatchState::Dispatching(std::mem::take(inputs));
         Ok(())
     }
 
@@ -60,17 +63,24 @@ impl StepDispatch {
         messages.retain(|message| !self.records.iter().any(|(_, id)| *id == message.id));
     }
 
+    /// The provider took the request. Who waits for the inputs hears it now: the step can last as long as a whole turn
+    /// of a command line client.
     pub(crate) fn confirm(&self) -> Result<(), ProviderError> {
         let mut state = self.state.lock().expect("step dispatch state");
-        if matches!(*state, DispatchState::Prepared) {
-            return Ok(());
+        let inputs = match &mut *state {
+            DispatchState::Prepared(_) => return Ok(()),
+            DispatchState::Dispatching(inputs) => inputs,
+            DispatchState::Delivered(_) => {
+                return Err(ProviderError::Protocol {
+                    message: "adapter did not acknowledge the input dispatch boundary".into(),
+                })
+            }
+        };
+        let committed = self.persist(DispatchPhase::Commit).map_err(persist_error)?;
+        for input in std::mem::take(inputs) {
+            input.settle(InputDisposition::Injected);
         }
-        if !matches!(*state, DispatchState::Dispatching) {
-            return Err(ProviderError::Protocol {
-                message: "adapter did not acknowledge the input dispatch boundary".into(),
-            });
-        }
-        *state = DispatchState::Delivered(self.persist(DispatchPhase::Commit).map_err(persist_error)?);
+        *state = DispatchState::Delivered(committed);
         Ok(())
     }
 

@@ -69,7 +69,7 @@ where
         let segment_notes: Vec<harness_types::NoteTag> =
             messages.iter().flat_map(|m| m.extracted_notes.iter().cloned()).collect();
         let plan = Arc::new(crate::StepDispatch {
-            state: std::sync::Mutex::new(crate::input_dispatch::DispatchState::Prepared),
+            state: std::sync::Mutex::new(crate::input_dispatch::DispatchState::Prepared(selected)),
             store: Arc::clone(&self.store),
             session: self.session_id.clone(),
             run: turn.run_id.clone(),
@@ -78,7 +78,7 @@ where
             segment: messages,
             extracted_notes: segment_notes,
         });
-        turn.dispatching = Some((plan.clone(), selected, segment_rejections));
+        turn.dispatching = Some((plan.clone(), segment_rejections));
         // These inputs do not wait any more, unless the request does not go out.
         if self.pending_turns.is_empty() {
             turn.input_control.clear_queue_waiting();
@@ -204,24 +204,23 @@ where
 
     pub(super) fn settle_step_input(&mut self, turn: &mut ActiveTurn) {
         use crate::input_dispatch::DispatchState;
-        let Some((plan, selected, segment_rejections)) = turn.dispatching.take() else {
+        let Some((plan, segment_rejections)) = turn.dispatching.take() else {
             return;
         };
         let mut state = plan.state.lock().expect("step dispatch state");
-        let disposition = match std::mem::replace(&mut *state, DispatchState::Prepared) {
-            DispatchState::Prepared => {
+        match std::mem::replace(&mut *state, DispatchState::Prepared(Vec::new())) {
+            DispatchState::Prepared(inputs) => {
                 self.pending_cache_request = None;
                 turn.input_control.enqueue(false);
-                if selected.iter().any(|input| input.request.job_notification_meta.is_none()) {
+                if inputs.iter().any(|input| input.request.job_notification_meta.is_none()) {
                     turn.input_control.mark_user_waiting();
                 }
-                for mut input in selected.into_iter().rev() {
+                for mut input in inputs.into_iter().rev() {
                     if let Some(deferred) = &mut input.deferred {
                         deferred.policy = InputPolicy::NextTurn;
                     }
                     self.pending_turns.push_front(input);
                 }
-                return;
             }
             DispatchState::Delivered((messages, events, seq, notes)) => {
                 self.next_msg_seq = self.next_msg_seq.max(seq + 1);
@@ -252,21 +251,16 @@ where
                 } else {
                     turn.messages = messages;
                 }
-                InputDisposition::Injected
             }
-            DispatchState::Dispatching => {
+            DispatchState::Dispatching(inputs) => {
                 self.pending_cache_request = None;
                 match plan.uncertain() {
                     Ok((_, events, _, _)) => turn.events.extend(events),
                     Err(error) => eprintln!("could not settle uncertain input; recovery will use claim: {error}"),
                 }
-                InputDisposition::Uncertain
-            }
-        };
-        drop(state);
-        for input in selected {
-            if let Some(deferred) = input.deferred {
-                let _ = deferred.disposition.send(disposition);
+                for input in inputs {
+                    input.settle(InputDisposition::Uncertain);
+                }
             }
         }
     }

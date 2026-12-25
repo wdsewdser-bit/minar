@@ -24,6 +24,8 @@ pub struct FakeStepScript {
     pub on_start: Option<Arc<Notify>>,
     /// Holds the events back until the test lets go of them.
     pub wait_for_release: Option<Arc<Notify>>,
+    /// Holds the last event back until the test lets go of it.
+    pub open_until: Option<Arc<Notify>>,
 }
 
 fn finished(reason: &str) -> Result<ModelEvent, ProviderError> {
@@ -32,7 +34,7 @@ fn finished(reason: &str) -> Result<ModelEvent, ProviderError> {
 
 impl FakeStepScript {
     pub fn from_events(events: Vec<Result<ModelEvent, ProviderError>>) -> Self {
-        Self { events, on_start: None, wait_for_release: None }
+        Self { events, on_start: None, wait_for_release: None, open_until: None }
     }
 
     pub fn text(content: impl Into<String>) -> Self {
@@ -68,6 +70,12 @@ impl FakeStepScript {
     pub fn with_barriers(mut self, on_start: Arc<Notify>, wait_for_release: Arc<Notify>) -> Self {
         self.on_start = Some(on_start);
         self.wait_for_release = Some(wait_for_release);
+        self
+    }
+
+    /// The model has taken the request, and the step goes on until the test lets go of it.
+    pub fn open_until(mut self, release: Arc<Notify>) -> Self {
+        self.open_until = Some(release);
         self
     }
 }
@@ -182,7 +190,9 @@ impl RuntimeBackend for FakeBackend {
             if cancel.is_cancelled() {
                 return Err(ProviderError::Cancelled);
             }
-            let stream = VecStream { items: VecDeque::from(script.events) };
+            let release =
+                script.open_until.map(|release| Box::pin(async move { release.notified().await }) as BoxFuture<()>);
+            let stream = VecStream { items: VecDeque::from(script.events), release };
             Ok(Box::pin(stream) as ModelStream)
         })
     }
@@ -190,12 +200,18 @@ impl RuntimeBackend for FakeBackend {
 
 struct VecStream {
     items: VecDeque<Result<ModelEvent, ProviderError>>,
+    release: Option<BoxFuture<()>>,
 }
 
 impl Stream for VecStream {
     type Item = Result<ModelEvent, ProviderError>;
 
-    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let last = self.items.len() == 1;
+        if let Some(release) = self.release.as_mut().filter(|_| last) {
+            std::task::ready!(release.as_mut().poll(cx));
+            self.release = None;
+        }
         Poll::Ready(self.items.pop_front())
     }
 }
