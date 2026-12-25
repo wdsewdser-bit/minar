@@ -120,6 +120,20 @@ impl Step {
         (catalog, Some(Arc::new(window)))
     }
 
+    /// Notes, when it is called, that the model has begun to work on these messages.
+    pub(super) fn reads(&self, messages: &[Message]) -> impl FnOnce() + Send + 'static {
+        let (live, last) = (Arc::clone(&self.live_state), messages.last().map(|message| message.id.clone()));
+        move || live.lock().expect("live_state").read = last
+    }
+
+    /// What the user part of the prompt is for a conversation that goes on inside a turn: only what came after the
+    /// messages that its model has read. `None` in the first step, and when a step only runs again.
+    pub(super) fn unread_text(&self, messages: &[Message]) -> Option<String> {
+        let read = self.live_state.lock().expect("live_state").read.clone()?;
+        let at = messages.iter().rposition(|message| message.id == read)?;
+        Some(native_user_text(&messages[at + 1..])).filter(|text| !text.is_empty())
+    }
+
     /// The answer as the actor reads it: who answers comes first and is stored with the message. The live message
     /// grows on the way.
     pub(super) fn into_events(self, answer: ModelStream) -> ModelStream {

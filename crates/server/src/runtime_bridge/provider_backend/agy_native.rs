@@ -44,6 +44,7 @@ pub(super) async fn start(
     if let Some(dispatch) = dispatch.filter(|_| step.child.is_some()) {
         dispatch.begin()?;
     }
+    let begins = step.reads(&request.messages);
     let events = agy
         .run_turn_with_options(
             &sid,
@@ -56,7 +57,7 @@ pub(super) async fn start(
             cancel.clone(),
         )
         .await?;
-    let events = end_for_input(events, input_control, activity, cancel);
+    let events = end_for_input(events, input_control, activity, cancel, begins);
     let events = confirm_news(events, news);
     let resume_ref_of: backend_streams::ResumeRefOf =
         Arc::new(|raw: &str| Some(raw.trim().to_owned()).filter(|s| !s.is_empty()));
@@ -65,15 +66,17 @@ pub(super) async fn start(
 }
 
 /// Ends the turn of the tool between two tool calls when the next step has an input for the model: the tool reads its
-/// prompt only once, at the start.
+/// prompt only once, at the start. Calls `begins` when the model begins to answer: until then, the conversation may not
+/// hold the prompt.
 fn end_for_input(
     events: BackendStream,
     input_control: Arc<harness_runtime::TurnInputControl>,
     activity: ToolActivity,
     cancel: CancellationToken,
+    begins: impl FnOnce() + Send + 'static,
 ) -> BackendStream {
-    let state = (events, input_control, activity, cancel, false);
-    Box::pin(futures_util::stream::unfold(state, |(mut events, control, activity, cancel, mut answered)| async move {
+    let state = (events, input_control, activity, cancel, Some(begins));
+    Box::pin(futures_util::stream::unfold(state, |(mut events, control, activity, cancel, mut begins)| async move {
         loop {
             let between_tools = async {
                 control.step_has_to_end().await;
@@ -82,12 +85,14 @@ fn end_for_input(
             tokio::select! {
                 event = events.next() => {
                     let event = event?;
-                    // Until the model answers, the conversation may not hold the task yet.
-                    answered |= matches!(&event, Ok(BackendEvent::Model(event))
+                    let answers = matches!(&event, Ok(BackendEvent::Model(event))
                         if !matches!(event, ModelEvent::NativeItemCaptured { .. }));
-                    return Some((event, (events, control, activity, cancel, answered)));
+                    if let Some(begins) = begins.take_if(|_| answers) {
+                        begins();
+                    }
+                    return Some((event, (events, control, activity, cancel, begins)));
                 }
-                () = between_tools, if answered && !cancel.is_cancelled() => cancel.cancel(),
+                () = between_tools, if begins.is_none() && !cancel.is_cancelled() => cancel.cancel(),
             }
         }
     }))
@@ -215,6 +220,10 @@ async fn go_on(step: &Step, agy: &AgyBridge, request: &mut PreparedRequest) -> S
     if !from_gateway {
         let continues = activation.is_none() && (resume_ref.is_some() || agy.session_conversation_id(sid).is_some());
         let handed_over = activation.as_ref().map(|(_, spec)| spec.active_messages.as_slice());
+        // A step that was cut without a word leaves no answer between the messages of the user.
+        if let Some(new) = step.unread_text(&request.messages).filter(|_| continues) {
+            prompt = new;
+        }
         let kind = &step.plan.entry.kind;
         let (_, unseen) = unseen_history(&request.messages, handed_over, continues, kind, step.context_window());
         if !unseen.is_empty() {

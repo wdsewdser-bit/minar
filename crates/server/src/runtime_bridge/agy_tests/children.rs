@@ -174,39 +174,66 @@ async fn a_timed_out_agy_child_reports_a_write_that_ended_after_the_deadline() {
 
 const CHECK: &str = r#"{"name":"scan", "model":"agy/gemini-4-hydrogen-low", "context":"fresh", "task":"Check it"}"#;
 
-/// The first turn of the CLI says something and then never ends. The next one answers "wrapped up".
-fn push_two_turns(mock: &AgyMock) {
-    let step = json!({"event":"step_update", "step_update":{
-        "step_type":"agent_response", "state":"DONE", "step_index":0, "text_delta":"half done",
-        "usage":{"input_tokens":7, "output_tokens":3, "cache_read_tokens":2, "thinking_tokens":1}
-    }});
-    mock.push(vec![agy_init_line("noticed"), step.to_string()], Duration::from_secs(60));
+/// What the model does in a turn of the CLI that never ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Begins {
+    WithWords,
+    /// As in the recordings of the CLI: the first reply is often only a call.
+    WithACall,
+}
+
+fn push_endless_turn(mock: &AgyMock, begins: Begins) {
+    let mut reply = json!({"step_type":"agent_response", "state":"DONE", "step_index":0,
+        "usage":{"input_tokens":7, "output_tokens":3, "cache_read_tokens":2, "thinking_tokens":1}});
+    let call = |state: &str| {
+        json!({"step_type":"tool", "state":state, "step_index":1, "tool_name":"call_mcp_tool",
+            "tool_info":{"name":"call_mcp_tool", "parameters":{"ServerName":"x", "ToolName":"run_code", "Arguments":{}}}})
+    };
+    let steps = match begins {
+        Begins::WithWords => {
+            reply["text_delta"] = json!("half done");
+            vec![reply]
+        }
+        Begins::WithACall => vec![reply, call("ACTIVE"), call("DONE")],
+    };
+    let steps = steps.into_iter().map(|step| json!({"event":"step_update", "step_update":step}).to_string());
+    mock.push([agy_init_line("noticed")].into_iter().chain(steps).collect(), Duration::from_secs(60));
+}
+
+/// The first turn of the CLI never ends. The next one answers "wrapped up".
+fn push_two_turns(mock: &AgyMock, begins: Begins) {
+    push_endless_turn(mock, begins);
     mock.push(vec![agy_init_line("noticed"), agy_result_line("noticed", "wrapped up")], Duration::ZERO);
 }
 
-async fn agy_child_speaks(f: &Fixture, sid: &str) -> String {
-    let answers = || {
+/// Waits until the child is in its first turn. Returns its session.
+async fn agy_child_begins(f: &Fixture, mock: &AgyMock, sid: &str, begins: Begins) -> String {
+    let begun = || {
         let child = f.events(sid, "subagent.started").first()?["child_id"].as_str()?.to_owned();
-        (!f.events(&child, "message.part").is_empty()).then_some(child)
+        let begun = match begins {
+            Begins::WithWords => !f.events(&child, "message.part").is_empty(),
+            Begins::WithACall => mock.call_count() == 1,
+        };
+        begun.then_some(child)
     };
-    f.until("the first words of the child", answers).await
+    f.until("the first turn of the child", begun).await
 }
 
 type RunningChild = (String, String, tokio::task::JoinHandle<(ToolExecResult, SubagentRunMeta)>);
 
 /// The child "scan" in the first of the [two turns](push_two_turns), in the foreground.
 async fn agy_child_in_a_turn(f: &Fixture, mock: &AgyMock) -> RunningChild {
-    agy_child_with(f, mock, serde_json::from_str(CHECK).unwrap()).await
+    agy_child_with(f, mock, serde_json::from_str(CHECK).unwrap(), Begins::WithWords).await
 }
 
-async fn agy_child_with(f: &Fixture, mock: &AgyMock, input: Value) -> RunningChild {
-    push_two_turns(mock);
+async fn agy_child_with(f: &Fixture, mock: &AgyMock, input: Value, begins: Begins) -> RunningChild {
+    push_two_turns(mock, begins);
     let sid = f.create();
     let runner = parent_runner(f, &sid);
     let run = tokio::spawn(async move {
         runner.execute_subagent_detailed(CallId::new("agy-noticed"), input, CancellationToken::new()).await
     });
-    let child = agy_child_speaks(f, &sid).await;
+    let child = agy_child_begins(f, mock, &sid, begins).await;
     (sid, child, run)
 }
 
@@ -301,6 +328,37 @@ async fn a_message_to_a_running_agy_child_is_the_input_of_its_next_turn() {
     }
 }
 
+/// The conversation has the task as soon as the model begins to work on it, also when it has said nothing yet.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_to_an_agy_child_that_only_called_tools_comes_without_its_task() {
+    let f = Fixture::new();
+    let mock = Arc::new(AgyMock::new());
+    install_agy(&f.service.registry, mock.clone());
+    f.service.registry.set_test_availability("agy", true);
+    push_endless_turn(&mock, Begins::WithACall);
+    let (sid, _, child) = agy_child_with(&f, &mock, serde_json::from_str(CHECK).unwrap(), Begins::WithACall).await;
+    let messages = ["Look at b.rs too", "And at c.rs"];
+    let send = |message: &'static str| {
+        let (f, sid) = (&f, &sid);
+        async move {
+            let sent = f.subagent(sid, json!({"action":"send", "names":["scan"], "task":message})).await;
+            assert!(!sent.is_error && sent.output.contains(r#""state":"delivered""#), "{}", sent.output);
+        }
+    };
+    // That a message is delivered is known at the end of the turn that it begins, so the second one ends that turn.
+    tokio::join!(send(messages[0]), async {
+        f.until("the turn that reads the first message", || (mock.call_count() == 2).then_some(())).await;
+        send(messages[1]).await;
+    });
+    let (result, _) = tokio::time::timeout(Duration::from_secs(60), child).await.expect("the child ends").unwrap();
+    assert!(!result.is_error && result.output.contains("wrapped up"), "{}", result.output);
+
+    assert!(mock.last_argv().contains("--conversation noticed"), "{}", mock.last_argv());
+    let prompts = mock.stdin.lock().unwrap().clone();
+    let parts = |prompt: &String| ["Check it", messages[0], messages[1]].map(|part| prompt.matches(part).count());
+    assert_eq!(prompts.iter().map(parts).collect::<Vec<_>>(), [[1, 0, 0], [0, 1, 0], [0, 0, 1]], "{prompts:#?}");
+}
+
 async fn child_asks(mock: &AgyMock, mode: &str) {
     child_calls(mock, "ask_parent", json!({"text":"Is a.rs or b.rs the right one?", "mode":mode})).await;
 }
@@ -325,14 +383,15 @@ async fn child_writes_its_ledger(mock: &AgyMock) {
 /// The model of a child asks for a window as that of a session does. Where its budget is used up, it hears that and goes on.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agy_child_opens_a_new_window_inside_its_run_within_its_budget() {
-    for (budget, moves) in [(1, true), (0, false)] {
+    use Begins::*;
+    for (budget, moves, begins) in [(1, true, WithWords), (0, false, WithWords), (0, false, WithACall)] {
         let f = Fixture::new();
         let mock = Arc::new(AgyMock::new());
         install_agy(&f.service.registry, mock.clone());
         f.service.registry.set_test_availability("agy", true);
         let mut input: Value = serde_json::from_str(CHECK).unwrap();
         input["max_rollovers"] = json!(budget);
-        let (_, child_id, child) = agy_child_with(&f, &mock, input).await;
+        let (_, child_id, child) = agy_child_with(&f, &mock, input, begins).await;
         child_writes_its_ledger(&mock).await;
         child_calls(&mock, "context", json!({"action":"new"})).await;
         let (result, meta) = tokio::time::timeout(Duration::from_secs(60), child).await.expect("it ends").unwrap();
@@ -340,7 +399,7 @@ async fn an_agy_child_opens_a_new_window_inside_its_run_within_its_budget() {
         assert_eq!((mock.call_count(), mock.killed_count()), (2, 1));
         assert_eq!(!mock.last_argv().contains("--conversation noticed"), moves, "{}", mock.last_argv());
         let prompt = mock.stdin.lock().unwrap()[1].clone();
-        assert_eq!(prompt.contains("Read b.rs") && prompt.contains("Check it"), moves, "{prompt}");
+        assert_eq!((prompt.contains("Read b.rs"), prompt.contains("Check it")), (moves, moves), "{begins:?}: {prompt}");
         assert_eq!(prompt.contains("the rollover budget is used up"), !moves, "{prompt}");
         assert_eq!(f.events(&child_id, "run.started").len(), 1);
         assert_eq!(f.events(&child_id, "context.api_window").len(), usize::from(moves));
@@ -462,7 +521,7 @@ async fn the_next_run_of_an_agy_child_goes_on_with_the_services_of_the_last_one(
     let mock = Arc::new(AgyMock::new());
     install_agy(&f.service.registry, mock.clone());
     f.service.registry.set_test_availability("agy", true);
-    push_two_turns(&mock);
+    push_two_turns(&mock, Begins::WithWords);
     let sid = f.create();
     let runner = parent_runner(&f, &sid);
     let dispatch = |call: &str, input: Value| {
@@ -470,7 +529,7 @@ async fn the_next_run_of_an_agy_child_goes_on_with_the_services_of_the_last_one(
     };
     let sent = dispatch("agy-serves", serde_json::from_str(CHECK).unwrap()).await;
     assert!(!sent.is_error, "{}", sent.output);
-    let child = agy_child_speaks(&f, &sid).await;
+    let child = agy_child_begins(&f, &mock, &sid, Begins::WithWords).await;
     let serve = format!("return h.daemon_start('dev', {});", json!(SERVE));
     child_calls(&mock, "run_code", json!({"code":serve})).await;
     child_asks(&mock, "pause").await;

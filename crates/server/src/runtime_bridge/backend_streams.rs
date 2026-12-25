@@ -26,6 +26,10 @@ pub(super) struct TurnLiveState {
     pub reasoning: String,
     #[serde(default)]
     pub thinking_tokens: Option<u64>,
+    /// The last message that the model of a command line client has begun to work on. The conversation of the client has
+    /// it, and every message before it.
+    #[serde(default)]
+    pub read: Option<harness_types::MessageId>,
 }
 
 impl TurnLiveState {
@@ -42,6 +46,7 @@ impl TurnLiveState {
             text: String::new(),
             reasoning: String::new(),
             thinking_tokens: None,
+            read: None,
         }
     }
 
