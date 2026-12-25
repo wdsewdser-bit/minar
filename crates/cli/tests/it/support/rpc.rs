@@ -1,7 +1,8 @@
 //! A browser as the server sees it: pairing over HTTP, calls over a WebSocket.
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -15,12 +16,17 @@ pub type WsConn = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 /// Only a hang takes this long.
 const REPLY_LIMIT: Duration = Duration::from_secs(60);
 
-/// The whole answer of the server on this computer, with its headers.
-pub fn http_raw(port: u16, method: &str, path: &str, origin: Option<&str>, body: Option<&str>) -> String {
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+/// A server on this computer.
+pub fn local(port: u16) -> SocketAddrV4 {
+    SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
+}
+
+/// The whole answer of the server, with its headers.
+pub fn http_raw(server: SocketAddrV4, method: &str, path: &str, origin: Option<&str>, body: Option<&str>) -> String {
+    let mut stream = TcpStream::connect(server).unwrap();
     stream.set_read_timeout(Some(REPLY_LIMIT)).unwrap();
     let origin = origin.map(|origin| format!("Origin: {origin}\r\n")).unwrap_or_default();
-    let head = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{origin}Connection: close\r\n");
+    let head = format!("{method} {path} HTTP/1.1\r\nHost: {server}\r\n{origin}Connection: close\r\n");
     let request = match body {
         Some(body) => {
             format!("{head}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
@@ -34,10 +40,10 @@ pub fn http_raw(port: u16, method: &str, path: &str, origin: Option<&str>, body:
 }
 
 /// Pairs as a browser and returns its cookie.
-pub fn pair_web(port: u16, code_or_token: &str, label: &str) -> String {
-    let origin = format!("http://127.0.0.1:{port}");
+pub fn pair_web(server: SocketAddrV4, code_or_token: &str, label: &str) -> String {
+    let origin = format!("http://{server}");
     let body = json!({"code_or_token": code_or_token, "label": label, "client_kind": "web"}).to_string();
-    let reply = http_raw(port, "POST", "/auth/pair/consume", Some(&origin), Some(&body));
+    let reply = http_raw(server, "POST", "/auth/pair/consume", Some(&origin), Some(&body));
     let headers = reply.split("\r\n\r\n").next().unwrap_or("");
     let cookie = headers.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
@@ -46,18 +52,44 @@ pub fn pair_web(port: u16, code_or_token: &str, label: &str) -> String {
     cookie.unwrap_or_else(|| panic!("no set-cookie header: {reply}"))
 }
 
-pub async fn connect_ws(port: u16, cookie: &str) -> WsConn {
-    let mut request = format!("ws://127.0.0.1:{port}/rpc").into_client_request().unwrap();
-    let headers = request.headers_mut();
-    headers.insert("origin", format!("http://127.0.0.1:{port}").parse().unwrap());
-    headers.insert("cookie", cookie.parse().unwrap());
-    headers.insert("sec-websocket-protocol", "harness.rpc.v1".parse().unwrap());
+/// As the browser that has the cookie.
+pub async fn connect_ws(server: SocketAddrV4, cookie: &str) -> WsConn {
+    connect_with(server, &[("origin", &format!("http://{server}")), ("cookie", cookie)]).await
+}
+
+/// As a program that has a token, for example the key of the server.
+pub async fn connect_token(server: SocketAddrV4, token: &str) -> WsConn {
+    connect_with(server, &[("authorization", &format!("Bearer {token}"))]).await
+}
+
+async fn connect_with(server: SocketAddrV4, headers: &[(&'static str, &str)]) -> WsConn {
+    let mut request = format!("ws://{server}/rpc").into_client_request().unwrap();
+    request.headers_mut().insert("sec-websocket-protocol", "harness.rpc.v1".parse().unwrap());
+    for (name, value) in headers {
+        request.headers_mut().insert(*name, value.parse().unwrap());
+    }
     tokio_tungstenite::connect_async(request).await.unwrap().0
 }
 
-/// The field "command" of a call that changes something.
+/// The first call on a connection. The answer tells what the server can do.
+pub async fn hello(ws: &mut WsConn, name: &str) -> Value {
+    let client = json!({
+        "client": {"name": name, "version": "1.0"},
+        "protocol": {"major": 1, "min_minor": 0, "max_minor": 0},
+        "client_instance_id": name,
+    });
+    rpc_result(ws, "hello", "initialize", client).await
+}
+
+/// The field "command" of a call that changes something. The server runs a command with the same id only once.
 pub fn cmd_env(id: &str) -> Value {
     json!({"id": id, "created_at_ms": now_ms()})
+}
+
+/// A command that no test sent before.
+pub fn command() -> Value {
+    static SENT: AtomicU32 = AtomicU32::new(0);
+    cmd_env(&format!("command-{}", SENT.fetch_add(1, Ordering::Relaxed)))
 }
 
 /// The reply to a call, and the notifications that came before it.

@@ -1,6 +1,6 @@
 //! Real keeper + two brain processes + locked SDK, but a loopback scripted provider.
 
-use crate::support::{cmd_env, connect_ws, free_port, rpc_result, ChildGuard, WsConn};
+use crate::support::{cmd_env, connect_ws, free_port, local, rpc_result, ChildGuard, WsConn};
 use futures_util::{SinkExt, StreamExt};
 use harness_cli::config::{AppConfig, ProviderConfig};
 use harness_store::{Store, StoreConfig};
@@ -54,7 +54,7 @@ fn keeper_status(endpoint: &str) -> Value {
 }
 
 async fn connect(port: u16, cookie: &str, instance: &str) -> WsConn {
-    let mut ws = connect_ws(port, cookie).await;
+    let mut ws = connect_ws(local(port), cookie).await;
     let client = json!({
         "client": {"name": "hot-deploy", "version": "1"},
         "protocol": {"major": 1, "min_minor": 0, "max_minor": 0},

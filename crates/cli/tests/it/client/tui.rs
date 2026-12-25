@@ -1,165 +1,133 @@
-//! The controller and the renderer of the interactive client, against a real server.
+//! The interactive client without a terminal: its controller and what it draws, beside a browser.
 
-use super::*;
+use std::path::Path;
+use std::time::Duration;
 
-/// Only a hang takes this long: on a loaded machine the first reply can take more than 20 s.
-const TUI_WAIT: Duration = Duration::from_secs(60);
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use harness_cli::client::tui::{
+    model::{Session, State},
+    render, Driver,
+};
+use harness_server::auth::{now_ms, Auth};
+use ratatui::{backend::TestBackend, Terminal};
+use serde_json::json;
+
+use crate::support::{command, rpc_result, Chat, TestServer};
+
+/// Only a hang takes this long.
+const LIMIT: Duration = Duration::from_secs(60);
+const CTRL_C: KeyEvent = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
+/// The interactive client in this directory, and a browser in the session that it starts.
+async fn open(server: &TestServer, directory: &Path) -> (Driver, Chat) {
+    // Sets the preset of the server.
+    server.chat("browser", "vanilla_classic").await;
+    let (_, token) = Auth::new(server.store.clone()).login_local_cli(now_ms()).unwrap();
+    let url = format!("http://127.0.0.1:{}", server.port);
+    let mut tui = Driver::connect(&url, &token, directory.to_owned()).await.unwrap();
+    let session = tui.new_session().await.unwrap();
+    let browser = Chat::follow(server.connect("browser").await, &session, None).await;
+    (tui, browser)
+}
+
+fn screen(state: &State) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    terminal.draw(|frame| render::draw(frame, state)).unwrap();
+    terminal.backend().to_string()
+}
+
+/// Takes in what the server sends, until this holds for the session on the screen.
+async fn until(tui: &mut Driver, done: impl Fn(&Session) -> bool) {
+    let changes = async {
+        while !done(tui.state.current().unwrap()) {
+            tui.receive().await.unwrap();
+        }
+    };
+    let ended = tokio::time::timeout(LIMIT, changes).await.is_ok();
+    assert!(ended, "the client waits for ever:\n{}", screen(&tui.state));
+}
+
+fn answered(session: &Session, answer: &str) -> bool {
+    session.run.is_none()
+        && session.rows.iter().any(|row| row.kind == "assistant" && row.finalized && row.text == answer)
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tui_real_serve_bidirectional_browser_flow() {
-    use harness_cli::client::tui::{render, Driver};
-    use ratatui::{backend::TestBackend, Terminal};
-    let mut f = Fixture::start();
-    f.setup().await;
-    assert_eq!(f.cli(&["sessions"], "").0, 0);
-    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&f.token).unwrap()).unwrap();
-    let mut web = TestRpc::browser(&f).await;
-    web.baseline(&[], true).await;
-    let mut tui = Driver::connect(&f.url, saved["token"].as_str().unwrap(), f.dir.path().to_path_buf()).await.unwrap();
-    let id = tui.new_session().await.unwrap();
-    let listed = web.until("event", Some("session.listed")).await;
-    assert_eq!(listed["params"]["data"]["session_id"], id);
-    web.baseline(&[&id], true).await;
-    tui.change("explicit_model", "cli-fixture/cli-mock").await.unwrap();
-    tui.change("thinking", "off").await.unwrap();
-    tui.change("baseline_tier", "low").await.unwrap();
-    tui.state.input = "OUTPUT_TEST from TUI".into();
+async fn a_question_from_the_terminal_shows_up_in_the_browser_with_its_answer() {
+    let server = TestServer::start(None).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (mut tui, mut browser) = open(&server, directory.path()).await;
+    tui.change("explicit_model", "fake/model-b").await.unwrap();
+    tui.change("thinking", "low").await.unwrap();
+    tui.state.input = "A question from the terminal".into();
     tui.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).await.unwrap();
-    tokio::time::timeout(TUI_WAIT, async {
-        loop {
-            tui.receive().await.unwrap();
-            if tui.state.current().is_some_and(|s| {
-                s.rows.iter().any(|r| r.kind == "assistant" && r.finalized && r.text.contains("hello from mock"))
-                    && s.run.is_none()
-            }) {
-                break;
-            }
+    until(&mut tui, |session| answered(session, "default-part1 default-part2")).await;
+    let screen = screen(&tui.state);
+    assert!(screen.contains("default-part1 default-part2") && screen.contains("model: model-b"), "{screen}");
+
+    let turn = browser.finish("reject").await;
+    assert_eq!(turn.all("input.enqueued")[0]["data"]["text"], "A question from the terminal");
+    assert_eq!(turn.answer()["data"]["text"], "default-part1 default-part2");
+    let request = server.model.take_requests().pop().unwrap();
+    assert_eq!(request.model_id, "model-b");
+    assert_eq!(serde_json::to_value(&request).unwrap()["thinking"], "low");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_terminal_and_the_browser_both_answer_permissions() {
+    let server = TestServer::start(None).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (mut tui, mut browser) = open(&server, directory.path()).await;
+    for (file, decision) in [("terminal.txt", "once"), ("browser.txt", "reject")] {
+        server.model.push_call("write", json!({"path": file, "content": "written"}));
+        browser.send("Write it").await;
+        until(&mut tui, |session| !session.approvals.is_empty()).await;
+        let session = tui.state.current().unwrap();
+        assert!(session.rows.iter().any(|row| row.kind == "tool"), "{}", screen(&tui.state));
+        let request = browser.events_until("permission.requested").await.pop().unwrap();
+        if file == "terminal.txt" {
+            tui.approve(decision).await.unwrap();
+        } else {
+            browser.decide(&request["data"], decision).await;
         }
-    })
-    .await
-    .unwrap();
-    let mut web_saw_input = false;
-    let mut web_saw_reply = false;
-    loop {
-        let event = web.notification().await;
-        web_saw_input |=
-            event["params"]["type"] == "input.enqueued" && event["params"]["data"]["text"] == "OUTPUT_TEST from TUI";
-        web_saw_reply |= event["params"]["type"] == "message.finalized"
-            && event["params"]["data"]["role"] == "assistant"
-            && event["params"]["data"]["text"] == "hello from mock";
-        if event["params"]["type"] == "run.finished" {
-            break;
-        }
+        let resolved = browser.events_until("permission.resolved").await.pop().unwrap();
+        assert_eq!(resolved["data"]["decision"], decision);
+        until(&mut tui, |session| session.approvals.is_empty() && session.run.is_none()).await;
+        assert_eq!(directory.path().join(file).exists(), decision == "once", "{file}");
     }
-    assert!(web_saw_input && web_saw_reply);
-    let mut terminal = Terminal::new(TestBackend::new(100, 22)).unwrap();
-    terminal.draw(|frame| render::draw(frame, &tui.state)).unwrap();
-    let text = (0..22)
-        .map(|y| (0..100).map(|x| terminal.backend().buffer()[(x, y)].symbol()).collect::<String>())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(text.contains("hello from mock"));
-    assert!(text.contains("model: cli-mock"));
-    println!("TUI real serve snapshot:\n{text}");
-    web.send(&id, "APPROVE_TEST").await;
-    tokio::time::timeout(TUI_WAIT, async {
-        while tui.state.current().unwrap().approvals.is_empty() {
-            tui.receive().await.unwrap();
-        }
-    })
-    .await
-    .unwrap();
-    assert!(tui.state.current().unwrap().rows.iter().any(|r| r.kind == "tool"));
-    tui.approve("once").await.unwrap();
-    let resolved = web.until("event", Some("permission.resolved")).await;
-    assert_eq!(resolved["params"]["data"]["decision"], "once");
-    tokio::time::timeout(TUI_WAIT, async {
-        loop {
-            tui.receive().await.unwrap();
-            if tui.state.current().unwrap().approvals.is_empty() && tui.state.current().unwrap().run.is_none() {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
-    assert!(f.dir.path().join("approved.txt").is_file());
-    web.send(&id, "APPROVE_TEST AGAIN").await;
-    tokio::time::timeout(TUI_WAIT, async {
-        while tui.state.current().unwrap().approvals.is_empty() {
-            tui.receive().await.unwrap();
-        }
-    })
-    .await
-    .unwrap();
-    let approval = tui.state.current().unwrap().approvals.values().next().unwrap().clone();
-    web.call("permission.reply", json!({"permission_id":approval["permission_id"],"decision":"reject"})).await;
-    tokio::time::timeout(TUI_WAIT, async {
-        loop {
-            tui.receive().await.unwrap();
-            if tui.state.current().unwrap().approvals.is_empty() && tui.state.current().unwrap().run.is_none() {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
-    // Key handling uses the same Ctrl+C path in raw-mode Windows Terminal.
-    web.send(&id, "SLOW_TEST").await;
-    tokio::time::timeout(TUI_WAIT, async {
-        loop {
-            tui.receive().await.unwrap();
-            if tui.state.current().unwrap().run.is_some() {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
-    tui.send("OUTPUT_TEST queued by TUI").await.unwrap();
-    assert!(!tui.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)).await.unwrap());
-    tokio::time::timeout(TUI_WAIT, async {
-        loop {
-            tui.receive().await.unwrap();
-            let session = tui.state.current().unwrap();
-            let queued_reply = session
-                .rows
-                .iter()
-                .rposition(|row| row.kind == "user" && row.text == "OUTPUT_TEST queued by TUI")
-                .is_some_and(|index| {
-                    session
-                        .rows
-                        .iter()
-                        .skip(index + 1)
-                        .any(|row| row.kind == "assistant" && row.finalized && row.text == "hello from mock")
-                });
-            if session.run.is_none() && queued_reply {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
-    // Completion of the queued run may take longer than the two-second exit
-    // confirmation window. Reset it with navigation and assert a fresh pair.
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    let selected = tui.state.selected.clone();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_stops_the_turn_and_not_the_client_and_the_next_question_gets_its_turn() {
+    let server = TestServer::start(None).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (mut tui, mut browser) = open(&server, directory.path()).await;
+    let _held = server.model.push_held("the first half", " and the rest");
+    server.model.push_text(&["the second answer"]);
+    browser.send("Work for long").await;
+    until(&mut tui, |session| session.run.is_some()).await;
+    tui.send("Then this").await.unwrap();
+    assert!(!tui.handle_key(CTRL_C).await.unwrap(), "the client ended");
+    until(&mut tui, |session| answered(session, "the second answer")).await;
+
+    // Another key begins the count again: only two presses in a row end the client.
     assert!(!tui.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)).await.unwrap());
-    assert_eq!(tui.state.selected, selected);
-    let interrupt = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-    assert!(!tui.handle_key(interrupt).await.unwrap());
-    assert!(tui.handle_key(interrupt).await.unwrap());
-    let other = web.call("session.create", json!({"workspace_path":f.dir.path(),"title":"web created"})).await;
-    tokio::time::timeout(TUI_WAIT, async {
-        loop {
+    assert!(!tui.handle_key(CTRL_C).await.unwrap());
+    assert!(tui.handle_key(CTRL_C).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_the_browser_starts_is_listed_at_once() {
+    let server = TestServer::start(None).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (mut tui, mut browser) = open(&server, directory.path()).await;
+    let params = json!({"workspace_path": directory.path(), "title": "from the browser", "command": command()});
+    let created = rpc_result(&mut browser.ws, "create", "session.create", params).await;
+    let listed = async {
+        while !tui.state.order.iter().any(|id| created["session_id"] == id.as_str()) {
             tui.receive().await.unwrap();
             tui.tick().await.unwrap();
-            if tui.state.order.iter().any(|id| id == other["session_id"].as_str().unwrap()) {
-                break;
-            }
         }
-    })
-    .await
-    .unwrap();
-    println!("TUI/web real serve: send, reply, model/effort/tier RPCs, tool approval and directory synchronization OK");
+    };
+    assert!(tokio::time::timeout(LIMIT, listed).await.is_ok(), "{}", screen(&tui.state));
 }
