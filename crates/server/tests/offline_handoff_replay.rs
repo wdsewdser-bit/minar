@@ -202,7 +202,7 @@ fn check_cut(automatic: Option<bool>, config: FeaturesFixture) {
     ]);
     // Read from the source: a copy here went stale whenever the wording changed.
     let intro = include_str!("../src/agy_mcp/window.rs").split_once("const INTRO: &str = \"").unwrap().1
-        .split_once("\";\n").unwrap().0.replace("\\n", "\n");
+        .split_once("\";").unwrap().0.replace("\\n", "\n");
     let prompt = format!("{intro}\n\nContinuation request:\n{request}\n\nMemory tower and prior decisions:\n{match_text} / {only_tower}\n\nTask ledger (latest per task):\n{ledger}\n\nCurrent disk anchors:\n\n\nRecent completed actions:\n{actions}");
     fs::write(&captures, format!("{}\n{}\n",
         json!({"new_native_session":"synthetic-new","prompt":prompt}),

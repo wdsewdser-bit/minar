@@ -80,7 +80,8 @@ jobs:
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: cargo test --locked --workspace -- --test-threads=2
+        # Run every target, so one failure does not hide the ones after it.
+        run: cargo test --locked --workspace --no-fail-fast -- --test-threads=2
 
   rust-linux:
     runs-on: ubuntu-latest

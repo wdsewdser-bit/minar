@@ -30,7 +30,7 @@ const LIVE_WINDOW: &str = include_str!("../../server/src/agy_mcp/window.rs");
 /// The live intro, read from its const so that rewording it cannot leave a stale copy here.
 fn handoff_intro() -> Option<String> {
     let (_, rest) = LIVE_WINDOW.split_once("const INTRO: &str = \"")?;
-    rest.split_once("\";\n").map(|(raw, _)| raw.replace("\\n", "\n"))
+    rest.split_once("\";").map(|(raw, _)| raw.replace("\\n", "\n"))
 }
 
 pub fn compatible_wire_template() -> bool {

@@ -1,5 +1,3 @@
-# 迁移 SQL 的校验和按 LF 计算，强制 LF 检出 / Migration SQL checksums are computed over LF; force LF checkout.
-*.sql text eol=lf
-
-# run_code 说明经 include_str! 进入工具定义并被测试逐字比对，强制 LF / Embedded verbatim via include_str!; force LF.
-crates/types/src/run_code_desc.md text eol=lf
+# 所有文本一律 LF 检出：Windows 默认的 autocrlf 会改动经 include_str! 编进程序的提示词、迁移 SQL 的校验和，以及直接读源码的测试。
+# LF checkouts everywhere: Windows' default autocrlf would change prompts embedded via include_str!, migration checksums and tests that read sources.
+* text=auto eol=lf
