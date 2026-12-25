@@ -47,7 +47,7 @@ export function createSessionList(source: SessionListSource) {
       all: t("All"),
       running: withCount(t("Active"), running()),
       attn: withCount(t("To approve"), attn()),
-      auto: t("Automatic"),
+      auto: t("Auto"),
     })[id];
 
   const list = createMemo(() => {

@@ -122,7 +122,7 @@ test("a session that waits for an answer says so, even while it runs", (t) => {
   assert.match(textOf(rows(root)[1]), /Running · 2 subagents/);
   assert.deepEqual(
     findAll(labelled(root, "Filter of the sessions"), (node) => node.props.role === "radio").map(textOf),
-    ["All", "Active 2", "To approve 1", "Automatic"],
+    ["All", "Active 2", "To approve 1", "Auto"],
   );
   choose(root, "Filter of the sessions", "To approve 1");
   assert.deepEqual(ids(root), ["a"]);
@@ -150,7 +150,7 @@ test("an empty list says what is missing", (t) => {
   };
   assert.equal(missing("Active"), "No session is running");
   assert.equal(missing("To approve"), "No session needs your approval");
-  assert.equal(missing("Automatic"), "No session comes from an automation");
+  assert.equal(missing("Auto"), "No session comes from an automation");
   const { root: fresh } = openPanel(t, []);
   assert.match(textOf(fresh), /No sessions yet\. Press “New session” above/);
 });
