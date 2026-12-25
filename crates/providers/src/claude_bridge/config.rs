@@ -315,7 +315,7 @@ pub fn resolve_claude_transcript_path(
 
 /// Normalize model ID or alias via unified CapabilityTable.
 pub fn normalize_claude_model(model_id: &str) -> String {
-    crate::capabilities::CapabilityTable::default().normalize_claude_model(model_id)
+    crate::capabilities::CapabilityTable::shared().normalize_claude_model(model_id)
 }
 
 /// The effort and the thinking budget that Claude Code gets for a level.

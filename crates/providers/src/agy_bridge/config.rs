@@ -82,7 +82,7 @@ impl Default for AgyBridgeConfig {
 
 /// Lookup AGY capacity from unified CapabilityTable.
 pub fn model_context_window(model: &str) -> u64 {
-    crate::capabilities::CapabilityTable::default().agy_wire_context_window(model)
+    crate::capabilities::CapabilityTable::shared().agy_wire_context_window(model)
 }
 
 /// 20 MiB handoff leaves 20% before the 25 MiB hard cap.
