@@ -119,7 +119,7 @@ test("local history comes up with a held catalog; late models are opt-in and can
   timeout: 22_000,
 }, async (t) => {
   const requests = [];
-  const conversationModels = [];
+  const conversations = [];
   let release;
   const held = new Promise((resolve) => {
     release = resolve;
@@ -141,7 +141,7 @@ test("local history comes up with a held catalog; late models are opt-in and can
     } else if (["/fast/v1/chat/completions", "/late/v1/chat/completions"].includes(req.url)) {
       let body = "";
       for await (const chunk of req) body += chunk;
-      conversationModels.push(JSON.parse(body).model);
+      conversations.push(JSON.parse(body));
       reply(
         res,
         200,
@@ -241,8 +241,7 @@ test("local history comes up with a held catalog; late models are opt-in and can
   await waitFor(async () => (await checkState("late")).available, "late discovery never published");
   assert.deepEqual(route(await session()), before);
   await send(fast, "preserved-baseline");
-  await waitFor(() => conversationModels.length === 2, "the existing baseline did not dispatch");
-  assert.deepEqual(conversationModels, ["gpt-4o-mini", "gpt-4o-mini"]);
+  await waitFor(() => conversations.length === 2, "the existing baseline did not dispatch");
   await send(fast, "override", "late/gpt-4o-mini");
   await waitFor(
     () => requests.includes("POST /late/v1/chat/completions"),
@@ -260,11 +259,13 @@ test("local history comes up with a held catalog; late models are opt-in and can
     command: command("select-late-baseline"),
   });
   assert.deepEqual(route(await session(baseline)), { backend: "late", model: "gpt-4.1-mini", baseline_tier: "high" });
+  // For one turn the chosen model gives advice, and the model of the session answers with it.
   assert.deepEqual(
     requests.filter((x) => x.startsWith("POST ")),
-    ["POST /fast/v1/chat/completions", "POST /fast/v1/chat/completions", "POST /late/v1/chat/completions"],
+    ["fast", "fast", "late", "fast"].map((id) => `POST /${id}/v1/chat/completions`),
   );
-  assert.deepEqual(conversationModels, ["gpt-4o-mini", "gpt-4o-mini", "gpt-4o-mini"]);
+  assert.match(conversations.at(-1).messages.at(-1).content, /Advice from late \/ gpt-4o-mini.*fixture reply/s);
+  assert.ok(conversations.every(({ model }) => model === "gpt-4o-mini"));
   assert.equal(requests.filter((x) => x === "GET /late/v1/models").length, 1);
 });
 
