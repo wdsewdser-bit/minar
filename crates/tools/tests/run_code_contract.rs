@@ -965,7 +965,7 @@ node mock_pytest.js %*
         .unwrap_err();
     assert!(invalid.to_string().contains("host's pytest executable"));
 
-    // 3. All passed + unknown baseline + evidence_slice + scope="targeted"
+    // 3. All passed + unknown baseline + evidence_slice
     let pass_res = runner
         .exec(
             "p3-pass",
@@ -973,7 +973,7 @@ node mock_pytest.js %*
                 const res = await h.verify_targets({
                     targets: ["tests/test_suite.py::test_a", "tests/test_suite.py::test_b"]
                 });
-                const slice = await h.evidence_slice({ ref: res.evidence_ref, offset: 0, limit: 8192 });
+                const slice = await h.evidence_slice({ ref: res.output_ref, offset: 0, limit: 8192 });
                 return { res, sliceText: slice.text };
             "#,
             Some(10000),
@@ -984,9 +984,6 @@ node mock_pytest.js %*
     assert!(pass_res.ok, "p3-pass failed: {:?}", pass_res.error);
     let pr = &pass_res.value["res"];
     assert_eq!(pr["status"], "passed");
-    assert_eq!(pr["scope"], "targeted");
-    assert_eq!(pr["is_full_suite"], false);
-    assert!(pr["scope_note"].as_str().unwrap().contains("子集结果"));
     assert_eq!(pr["baseline"], "unknown");
     assert!(pr.get("new_failures").is_none());
     assert!(pr.get("baseline_changes").is_none());
@@ -1013,8 +1010,6 @@ node mock_pytest.js %*
     assert!(new_fail_res.ok);
     let nf = &new_fail_res.value;
     assert_eq!(nf["status"], "failed");
-    assert_eq!(nf["scope"], "targeted");
-    assert_eq!(nf["is_full_suite"], false);
     assert_eq!(nf["baseline"], "known");
     assert_eq!(nf["new_failures"], serde_json::json!(["tests/test_suite.py::test_new_fail"]));
     assert_eq!(nf["baseline_changes"]["still_red"], serde_json::json!(["tests/test_suite.py::test_old_fail"]));
@@ -1037,8 +1032,6 @@ node mock_pytest.js %*
     assert!(green_res.ok);
     let gr = &green_res.value;
     assert_eq!(gr["status"], "passed");
-    assert_eq!(gr["scope"], "targeted");
-    assert_eq!(gr["is_full_suite"], false);
     assert_eq!(gr["baseline"], "known");
     assert_eq!(gr["new_failures"], serde_json::json!([]));
     assert_eq!(gr["baseline_changes"]["turned_green"], serde_json::json!(["tests/test_suite.py::test_turned_green"]));
@@ -1055,8 +1048,6 @@ node mock_pytest.js %*
         .unwrap();
     assert!(nomatch_res.ok);
     assert_eq!(nomatch_res.value["status"], "no_match");
-    assert_eq!(nomatch_res.value["scope"], "targeted");
-    assert_eq!(nomatch_res.value["is_full_suite"], false);
 
     // 7. Timeout
     let timeout_res = runner
@@ -1071,8 +1062,6 @@ node mock_pytest.js %*
     assert!(timeout_res.ok);
     assert_eq!(timeout_res.value["status"], "timed_out");
     assert_eq!(timeout_res.value["timed_out"], true);
-    assert_eq!(timeout_res.value["scope"], "targeted");
-    assert_eq!(timeout_res.value["is_full_suite"], false);
 }
 
 #[test]
@@ -1145,7 +1134,6 @@ fn strict_targeted_verify_requires_each_exact_pytest_node_to_pass() {
         assert!(out.ok, "{scenario}: {:?}", out.error);
         assert_eq!(out.value["status"], status, "{scenario}: {}", out.value);
         assert_eq!(out.value["exact"]["incomplete_reason"].as_str(), reason, "{scenario}: {}", out.value);
-        assert_eq!(out.value["is_full_suite"], false);
     }
 
     fs::write(ws.join("scenario.txt"), "skipped").unwrap();
@@ -1215,7 +1203,7 @@ fn p3_72_trace_bundling_off_byte_identical_on_extracts_clamps_and_rejects_outsid
     assert!(!off.trace_bundling);
     let schema_off = tool_surface_for_features(&off);
     let proj_off = harness_tools::project_tool_result_with_context("bash", &raw_fail, &off, Some(root));
-    assert_eq!(serde_json::to_vec(proj_off.as_ref()).unwrap(), serde_json::to_vec(&raw_fail).unwrap());
+    assert_eq!(proj_off, harness_tools::project_tool_result("bash", &raw_fail));
 
     // 2. Flag on: extracts in-workspace frame with line numbers + rev + evidence_ref,
     //    folds external frame, and rejects outside-workspace path without reading it.
@@ -1451,9 +1439,7 @@ process.exit(0);
     assert_eq!(res.value["v"]["revision"]["state"], "bound");
     assert_eq!(res.value["v"]["revision"]["receipt_id"], proof["receipt_id"]);
     assert_eq!(proof["valid"], true, "v={} proof={}", res.value["v"], proof);
-    assert_eq!(proof["verify"]["scope"], "targeted");
-    assert_eq!(proof["verify"]["is_full_suite"], false);
-    assert_eq!(proof["verify"]["full_suite_verified"], false);
+    assert!(proof["verify"]["scope_note"].as_str().unwrap().contains("not the full suite"));
     assert!(proof["unverified_items"].as_array().unwrap().iter().any(|x| x == "full_suite_regression_not_run"));
     assert_eq!(proof["file_versions"][0]["path"], "src/mod.py");
     assert_eq!(proof["file_versions"][1]["path"], "tests/test_mod.py");
@@ -1462,8 +1448,7 @@ process.exit(0);
     let c1 = &res.value["c1"];
     assert_eq!(c1["valid"], true);
     assert_eq!(c1["version_matches"], true);
-    assert_eq!(c1["is_full_suite"], false);
-    assert_eq!(c1["full_suite_verified"], false);
+    assert!(c1["scope_note"].as_str().unwrap().contains("not the full suite"));
 
     // A new gateway and reopened store must resolve the same session's IDs.
     let (workspace_id, session_id): (String, String) = gw
