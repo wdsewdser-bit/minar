@@ -48,7 +48,7 @@ for (const [name, preset] of Object.entries(PRESET_FEATURES)) {
 }
 
 test("every state of a job and of a daemon has a name", () => {
-  const jobs = source("../../../crates/tools/src/jobs.rs")
+  const jobs = source("../../../crates/tools/src/jobs/record.rs")
     .split("impl JobState {")[1]
     ?.split(/^}/m)[0]
     .matchAll(/Self::\w+ => "(\w+)"/g);
