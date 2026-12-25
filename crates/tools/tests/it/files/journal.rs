@@ -98,6 +98,22 @@ fn undoing_a_batch_restores_its_files_except_those_that_somebody_else_has_change
 }
 
 #[test]
+fn undoing_a_batch_brings_back_a_deleted_file_also_if_a_later_write_failed() {
+    let fx = TestFixture::new();
+    fx.seed_file("src/old.txt", b"text\r\n");
+    let mut gw = fx.gateway();
+    gw.begin_batch(BatchOptions::default()).unwrap();
+    let second = gw.begin_batch(BatchOptions::default()).unwrap_err();
+    assert!(second.to_string().contains("a batch is already active"), "{second}");
+    gw.apply_patch("*** Begin Patch\n*** Delete File: src/old.txt\n*** End Patch").unwrap();
+    gw.write("src/new.txt", "x", WriteOptions::default()).unwrap();
+    gw.write("src/new.txt/below.txt", "x", WriteOptions::default()).unwrap_err();
+    assert!(gw.rollback_batch().unwrap().all_restored);
+    assert_eq!(fx.read_disk("src/old.txt"), b"text\r\n");
+    assert!(!fx.workspace_root.join("src/new.txt").exists());
+}
+
+#[test]
 fn a_change_given_up_before_its_write_is_closed_in_the_store_and_in_the_events() {
     let fx = TestFixture::new();
     let mut gw = fx.gateway();

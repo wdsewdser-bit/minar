@@ -98,6 +98,8 @@ fn delete_locked_enforces_cas_and_rejects_symlinks_and_non_files() {
     // Non-regular directory is rejected by both delete_locked and atomic_remove_file_cas.
     let dir = ws.join("adir");
     std::fs::create_dir(&dir).unwrap();
+    let gone = gw.delete_locked("gone.txt", &orig_short).unwrap_err();
+    assert!(matches!(gone, crate::ToolsError::NotFound { .. }), "{gone:?}");
     let dir_err = gw.delete_locked("adir", &orig_short).unwrap_err();
     assert_eq!(dir_err.rejection_code(), Some(RejectionCode::StaleRevision));
     assert!(dir.is_dir());
@@ -141,4 +143,19 @@ fn a_forced_read_is_never_clipped() {
     assert_eq!(full["content"].as_str().unwrap(), body);
     assert!(crate::model_view::classic_read_preview("read", &forced, &full).is_none());
     assert!(crate::model_view::classic_read_preview("read", &json!({ "path": "big.txt" }), &full).is_some());
+}
+
+#[test]
+fn refused_content_is_kept_for_its_path_until_eight_others_push_it_out() {
+    let (_tmp, _root, gw) = test_gateway();
+    let long = |n: usize| format!("{n:04}{}", "x".repeat(996));
+    assert_eq!(gw.keep_refused_write("a", &long(0)[1..]), None, "short enough to send it again");
+    let id = gw.keep_refused_write("a", &long(0)).unwrap();
+    // The same refusal again takes no second place.
+    (0..9).for_each(|_| assert_eq!(gw.keep_refused_write("a", &long(0)), Some(id.clone())));
+    let others: Vec<_> = (1..8).map(|n| gw.keep_refused_write("b", &long(n)).unwrap()).collect();
+    assert_eq!(gw.kept_write("a", &id), Some(long(0)));
+    assert_eq!((gw.kept_write("b", &id), gw.kept_write("a", &others[0])), (None, None));
+    gw.keep_refused_write("a", &long(8)).unwrap();
+    assert_eq!((gw.kept_write("a", &id), gw.kept_write("b", &others[0])), (None, Some(long(1))));
 }
