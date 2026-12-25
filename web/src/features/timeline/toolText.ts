@@ -51,8 +51,6 @@ export function runCodeHint(tool: ToolData): string {
   ) {
     parts.push(`已写入 ${writes} 次`);
   }
-  if (receipt.preflight === "skipped") parts.push("预检已跳过");
-  if (receipt.preflight === "not_run") parts.push("预检未运行");
   return parts.join(" · ");
 }
 

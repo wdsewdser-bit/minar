@@ -206,11 +206,11 @@ test("quota-only footer survives replay of a cancelled run; the setting hides it
     );
   };
   const html = render(true, replayed);
-  assert.match(html, /5小时额度 12%→15%（[+]3）/);
-  assert.match(html, /周额度 25%→2%（窗口已重置）/);
-  assert.match(html, /Opus 周额度 —→2%（读数已过期）/);
+  assert.match(html, /5 小时额度已用 12%→15%（[+]3）/);
+  assert.match(html, /周额度已用 25%→2%（窗口已重置）/);
+  assert.match(html, /Opus 周额度已用 —→2%（读数已过期）/);
   assert.match(html, /账号级读数，包含同时段其他会话的消耗/);
-  assert.match(render(true, events), /5小时额度 12%→—（缺少读数）/);
-  assert.match(render(true, events, true), /5小时额度 12%→15%（[+]3）/);
-  assert.doesNotMatch(render(false, replayed), /5小时额度/);
+  assert.match(render(true, events), /5 小时额度已用 12%→—（缺少读数）/);
+  assert.match(render(true, events, true), /5 小时额度已用 12%→15%（[+]3）/);
+  assert.doesNotMatch(render(false, replayed), /5 小时额度/);
 });

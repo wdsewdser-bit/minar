@@ -109,6 +109,26 @@ export function prefetchStages(tool: ToolData): { label: string; text: string }[
   return rows;
 }
 
+/** The turn went on without a look into the code. */
+function prefetchNotNeeded(tool: ToolData): boolean {
+  const final = tool.final as ToolData | undefined;
+  return (
+    final?.action === "pass" &&
+    !final.timeout &&
+    typeof stagesFor(tool)?.exact_slices !== "number" &&
+    !legacyCostSkip(tool) &&
+    final.reason_code !== "no_evidence"
+  );
+}
+
+/** Nothing was looked up or weighed and no model was asked, so there is nothing to tell. */
+export const prefetchDidNothing = (tool: ToolData) =>
+  tool.name === "prefetch" &&
+  prefetchNotNeeded(tool) &&
+  !(Number(tool.decision_api_ms) > 0) &&
+  !tool.cost &&
+  !tool.auto_off;
+
 /** Authoritative outcome wins; phases only while running. */
 export function prefetchSummary(tool: ToolData): string {
   const final = tool.final as ToolData | undefined;
@@ -118,15 +138,7 @@ export function prefetchSummary(tool: ToolData): string {
     const slices = Array.isArray(final.slices) ? final.slices.length : 0;
     if (final.timeout) return "超时，继续主对话" + ms;
     if (final.action === "prefetch") return (slices ? `已注入 ${slices} 段代码` : "证据已就绪") + ms;
-    if (final.action === "pass") {
-      if (
-        typeof stagesFor(tool)?.exact_slices === "number" ||
-        legacyCostSkip(tool) ||
-        final.reason_code === "no_evidence"
-      )
-        return "未注入预取证据" + ms;
-      return "不需要" + ms;
-    }
+    if (final.action === "pass") return (prefetchNotNeeded(tool) ? "不需要" : "未注入预取证据") + ms;
     return (prefetchReasonLabel(final) ?? "已跳过") + ms;
   }
   const stage = prefetchStages(tool).at(-1);

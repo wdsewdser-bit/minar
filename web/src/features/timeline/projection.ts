@@ -25,6 +25,8 @@ export interface SessionTimelineProjection {
   callRuns: Map<string, string>;
   /** Tool calls handed to the background, with their job's latest state. */
   backgroundCalls: Map<string, string>;
+  /** What a background job works on, in the words of its call. By job id. */
+  jobTitles: Map<string, string>;
   runIdsByUserTurn: Map<string, string>;
   order: TurnOrder;
   inputDelivery: Map<string, InputDelivery>;
@@ -49,10 +51,17 @@ export interface SessionTimelineProjection {
   pendingAutoHandoffNotice: string | null;
 }
 
+/** Where a call is shown, and what it said it was for. */
+interface PlacedCall {
+  owner: string;
+  anchor: string;
+  title: string | undefined;
+}
+
 interface ProjectionAcc extends SessionTimelineProjection {
   inputs: Map<string, string>;
-  calls: Map<string, { owner: string; anchor: string }>;
-  latestCallById: Map<string, { owner: string; anchor: string }>;
+  calls: Map<string, PlacedCall>;
+  latestCallById: Map<string, PlacedCall>;
   /** Runs that handed a tool to the background. */
   backgroundRuns: Set<string>;
   owner: string;
@@ -73,6 +82,7 @@ function createProjectionAcc(events: readonly DurableEvent[]): ProjectionAcc {
     runningAnchorByRun: new Map(),
     callRuns: new Map(),
     backgroundCalls: new Map(),
+    jobTitles: new Map(),
     runIdsByUserTurn: new Map(),
     order: createTurnOrder(),
     inputDelivery: new Map(),
@@ -198,7 +208,11 @@ function stepNotice(st: ProjectionAcc, e: DurableEvent, d: DurableEvent["data"],
 
 function stepBackgroundJob(st: ProjectionAcc, d: DurableEvent["data"]): void {
   if (d.background !== true) return;
-  if (typeof d.call_id === "string") st.backgroundCalls.set(d.call_id, String(d.state ?? "running"));
+  if (typeof d.call_id === "string") {
+    st.backgroundCalls.set(d.call_id, String(d.state ?? "running"));
+    const title = st.latestCallById.get(d.call_id)?.title;
+    if (title && typeof d.job_id === "string") st.jobTitles.set(d.job_id, title);
+  }
   if (typeof d.origin_run_id === "string") st.backgroundRuns.add(d.origin_run_id);
 }
 
@@ -256,7 +270,7 @@ function placeEvent(st: ProjectionAcc, e: DurableEvent, d: DurableEvent["data"],
   if (output && inOpenRun) st.textPart = isText ? { messageId: d.message_id, anchor } : undefined;
   if (callId && runId && e.type === "tool.state") st.callRuns.set(callId, runId);
   if (callId && !st.calls.has(key)) {
-    const call = { owner, anchor };
+    const call = { owner, anchor, title: typeof d.rationale === "string" ? d.rationale : known?.title };
     st.calls.set(key, call);
     st.latestCallById.set(callId, call);
   }
@@ -336,6 +350,7 @@ function projectionView(st: ProjectionAcc): SessionTimelineProjection {
     runningAnchorByRun: st.runningAnchorByRun,
     callRuns: st.callRuns,
     backgroundCalls: st.backgroundCalls,
+    jobTitles: st.jobTitles,
     runIdsByUserTurn: st.runIdsByUserTurn,
     order: st.order,
     inputDelivery: st.inputDelivery,

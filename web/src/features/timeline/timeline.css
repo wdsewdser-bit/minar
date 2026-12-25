@@ -75,10 +75,6 @@
   align-items: flex-end;
 }
 
-.msg-user > .msg-time {
-  margin-top: 3px;
-}
-
 .job-notification {
   padding: 10px 14px;
   background: var(--panel);

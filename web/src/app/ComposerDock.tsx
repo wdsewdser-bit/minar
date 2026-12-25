@@ -208,9 +208,7 @@ export function ComposerDock() {
             title={`打开子代理面板（${shortcut("Ctrl+J")}）`}
             onClick={toggleSubagentList}
           >
-            {subagents.runningSubagents() > 0
-              ? `${subagents.runningSubagents()} 个子代理运行中`
-              : `${subagents.subagentCount()} 个子代理`}
+            {subagents.runningSubagents() > 0 ? `${subagents.runningSubagents()} 个子代理运行中` : "子代理"}
           </button>
         </Show>
         <span class="spacer" />
