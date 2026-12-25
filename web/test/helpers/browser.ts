@@ -139,6 +139,8 @@ async function startBrowser(exe: string) {
     exe,
     [
       "--headless=new",
+      // A mouse, also on a machine that has none: there the page would show what a touch screen shows.
+      "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4",
       "--disable-extensions",
       "--disable-sync",
       "--disable-background-networking",

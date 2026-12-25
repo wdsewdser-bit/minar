@@ -125,3 +125,10 @@ test("computePopoverStyle positions below trigger and auto-flips upward when bot
   assert.equal(flippedUp.bottom, "130px");
   assert.equal(flippedUp.left, "16px");
 });
+
+test("a popover stays inside the window when its trigger lies outside, as behind the keyboard of a phone", () => {
+  const window = { width: 390, height: 420 };
+  const style = (top: number) => computePopoverStyle({ top, bottom: top + 44, left: 16, right: 60 }, window);
+  assert.deepEqual([style(720).bottom, style(720)["max-height"]], ["8px", "404px"]);
+  assert.deepEqual([style(-300).top, style(-300)["max-height"]], ["8px", "404px"]);
+});
