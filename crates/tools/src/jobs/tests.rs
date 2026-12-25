@@ -47,17 +47,18 @@ fn durable_job_releases_large_text_but_wait_can_reload_it() {
     }
     assert_eq!(registry.result(&id).unwrap().1.as_deref(), Some(output.as_str()));
 
-    // A hard deadline can win even while the worker has not yet reported a
-    // terminal result (for example while a child process tree is cleaning up).
-    let execution = JobExecution::default();
-    let cancel = CancelToken::new().with_job_execution(execution);
-    let raced = registry.register_bridge_job(JobKind::RunCode, "hard deadline".into(), cancel.clone(), "test");
-    let running = cancel.start_job_execution(Instant::now());
-    assert!(!registry.promote(&raced).unwrap());
-    drop(running);
-    registry.finish_job(&raced, JobState::TimedOut, None, vec![], None);
-    assert!(!registry.promote(&raced).unwrap());
-    assert!(registry.get(&raced).is_none());
+    // After its deadline or its end nothing can be promoted, also while the worker has not yet reported a result (for
+    // example while a child process tree is cleaning up).
+    for (left, ended) in [(Duration::ZERO, false), (Duration::from_secs(60), true)] {
+        let cancel = CancelToken::new().with_job_execution(JobExecution::default());
+        let late = registry.register_bridge_job(JobKind::RunCode, "late".into(), cancel.clone(), "test");
+        let running = (!ended).then_some(cancel.start_job_execution(Instant::now() + left));
+        assert!(!registry.promote(&late).unwrap());
+        drop(running);
+        registry.finish_job(&late, JobState::TimedOut, None, vec![], None);
+        assert!(!registry.promote(&late).unwrap());
+        assert!(registry.get(&late).is_none());
+    }
 
     // Promotion wins before successful completion; a later foreground interrupt
     // or a repeated terminal callback must not alter that result.
@@ -69,6 +70,21 @@ fn durable_job_releases_large_text_but_wait_can_reload_it() {
     registry.finish_job(&raced, JobState::Succeeded, None, vec![], None);
     registry.finish_job(&raced, JobState::Cancelled, None, vec![], None);
     assert_eq!(registry.get(&raced).unwrap().state, JobState::Succeeded);
+}
+
+#[test]
+fn a_hook_goes_away_with_its_own_guard_only() {
+    let (token, ran) = (CancelToken::new(), Arc::new(Mutex::new(Vec::new())));
+    let hook = |name: &'static str| {
+        let ran = Arc::clone(&ran);
+        move || ran.lock().unwrap().push(name)
+    };
+    let gone = token.on_cancel(hook("gone"));
+    let _kept = token.on_cancel(hook("kept"));
+    drop(gone);
+    token.cancel();
+    let _late = token.on_cancel(hook("late"));
+    assert_eq!(*ran.lock().unwrap(), ["kept", "late"]);
 }
 
 #[test]

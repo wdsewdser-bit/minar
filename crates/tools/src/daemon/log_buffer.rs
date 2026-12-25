@@ -122,11 +122,6 @@ pub(crate) fn utf8_safe_split_index(buf: &[u8], max_len: usize) -> usize {
         }
     }
     let lead_idx = end - 1 - back;
-    if (buf[lead_idx] & 0xC0) == 0x80 {
-        // 4 or more continuation bytes in a row are no UTF-8 anyway: split at `end`, so that the loop goes on.
-        return end;
-    }
-
     let b = buf[lead_idx];
     let expected_len = if b < 0x80 {
         1
@@ -137,6 +132,7 @@ pub(crate) fn utf8_safe_split_index(buf: &[u8], max_len: usize) -> usize {
     } else if (0xF0..=0xF4).contains(&b) {
         4
     } else {
+        // Also 4 or more continuation bytes in a row, which are no UTF-8 anyway: split at `end`, so that the loop goes on.
         1
     };
 

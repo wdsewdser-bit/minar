@@ -49,6 +49,8 @@ fn a_daemon_runs_until_it_is_stopped_with_everything_it_has_started() {
 
     let stopped = commands.gateway.call_tool("h.daemon_stop", json!({"id": "web"})).unwrap();
     assert_eq!((&stopped["state"], stopped.get("pid")), (&json!("stopped"), None));
+    let status = commands.gateway.daemons().status("web").unwrap();
+    assert!(!status.cleanup_incomplete && status.warnings.is_empty(), "{status:?}");
     ends(pid);
     ends(second);
     assert_eq!(states(&commands, &session, "web"), ["running", "stopped"]);
@@ -135,22 +137,44 @@ fn a_start_can_wait_until_a_port_answers() {
 
 /// The session was made by another gateway.
 #[test]
-fn the_end_of_a_program_in_the_background_wakes_the_session() {
+fn the_end_of_a_program_in_the_background_wakes_the_session_and_says_what_has_ended() {
     let mut commands = Commands::new();
     let (workspace, session) = commands.gateway.bootstrap_session().unwrap();
     let mut gateway = ToolGateway::new(&commands.workspace, commands.store.clone(), Default::default());
-    gateway.attach_session(workspace, session);
+    gateway.attach_session(workspace, session.clone());
     let wake = Arc::new(tokio::sync::Notify::new());
     gateway.set_job_wake_notify(Arc::clone(&wake));
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
     let limit = Duration::from_secs(30);
     let woken = || runtime.block_on(async { tokio::time::timeout(limit, wake.notified()).await.is_ok() });
 
-    gateway.daemon_start("web", "exit 1", DaemonStartOptions::default()).unwrap();
+    let started = gateway.daemon_start("web", "exit 1", DaemonStartOptions::default()).unwrap().started_at_ms;
     assert!(woken(), "by a daemon");
+    let waited_for = gateway.jobs().register_foreground_job(JobKind::Exec, "make", CancelToken::new());
+    gateway.jobs().finish_job(&waited_for, JobState::Failed, Some(1), vec![], None);
     let job = gateway.jobs().register_job(JobKind::Exec, "make", CancelToken::new());
-    gateway.jobs().finish_job(&job, JobState::Failed, Some(1), vec![], None);
+    let created = gateway.jobs().get(&job).unwrap().created_at_ms;
+    gateway.jobs().finish_job(&job, JobState::Failed, Some(1), vec![], Some(json!("no target")));
     assert!(woken(), "by a job");
+
+    let notices = commands.store.list_undelivered_job_notifications(Some(session.as_str())).unwrap();
+    let notices: Vec<Value> = notices.iter().map(|notice| serde_json::from_str(&notice.payload).unwrap()).collect();
+    assert_eq!(
+        notices,
+        [
+            json!({
+                "version": 1, "job_id": "web", "job_kind": "daemon", "daemon_id": "web", "status": "failed", "exit_code": 1,
+                "command": "exit 1", "summary": "后台守护命令 web 已结束，状态：failed，退出码 1。",
+                "error": "daemon 'web' exited with code 1", "origin_started_at_ms": started,
+            }),
+            json!({
+                "version": 1, "job_id": job, "job_kind": "exec", "status": "failed", "exit_code": 1, "command": "make",
+                "summary": format!("后台作业 {} (exec) 已结束，状态：failed，退出码 1。", job.as_str()),
+                "error": "no target", "origin_started_at_ms": created,
+            }),
+        ],
+        "nobody has to be told of the job that was waited for"
+    );
 }
 
 /// A stop can take seconds, and in this time the page and the model ask about the other daemons.
