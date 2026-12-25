@@ -128,9 +128,11 @@ struct ManagedDaemon {
 }
 
 impl ManagedDaemon {
-    /// The processes have been ended.
-    fn finish(&mut self, state: DaemonState, teardown: TeardownReport) {
-        self.status.state = state;
+    /// The processes have been ended. `exit_code`: the daemon had ended by itself.
+    fn finish(&mut self, exit_code: Option<i32>, teardown: TeardownReport) {
+        let failed = exit_code.is_some_and(|code| code != 0);
+        self.status.state = if failed { DaemonState::Failed } else { DaemonState::Stopped };
+        self.status.exit_code = exit_code;
         self.status.pid = None;
         self.status.stopped_at_ms = Some(now_unix_ms());
         self.status.cleanup_incomplete |= teardown.deadline_overrun || teardown.untracked;
@@ -360,14 +362,18 @@ impl DaemonManager {
 
         let earlier = self.shared.registry().get_mut(id).map(|entry| {
             // It may have ended without its watch having noticed yet.
-            let ended = |runtime: &mut DaemonRuntime| matches!(runtime.child.try_wait(), Ok(Some(_)));
-            if entry.status.state == DaemonState::Running && !entry.runtime.as_mut().is_some_and(ended) {
+            let ended = entry.runtime.as_mut().and_then(|runtime| runtime.child.try_wait().ok().flatten());
+            if entry.status.state == DaemonState::Running && ended.is_none() {
                 return Err(already_running());
             }
-            Ok(entry.runtime.take())
+            Ok(entry.runtime.take().zip(ended))
         });
-        if let Some(runtime) = earlier.transpose()?.flatten() {
-            runtime.teardown(0);
+        if let Some((runtime, exit)) = earlier.transpose()?.flatten() {
+            let teardown = runtime.teardown(0);
+            // This stays under the name if the new daemon does not start.
+            if let Some(entry) = self.shared.registry().get_mut(id) {
+                entry.finish(Some(exit.code().unwrap_or(-1)), teardown);
+            }
         }
         self.start_here(id, cmd_str, opts, ring)
     }
@@ -469,7 +475,7 @@ impl DaemonManager {
         let teardown = runtime.teardown(1);
         let status = match self.shared.registry().get_mut(id) {
             Some(entry) if entry.generation == generation => {
-                entry.finish(DaemonState::Stopped, teardown);
+                entry.finish(None, teardown);
                 entry.status.clone()
             }
             // Started again in the meantime.
@@ -536,7 +542,7 @@ impl DaemonManager {
             let teardown = runtime.teardown(1);
             let status =
                 self.shared.registry().get_mut(&id).filter(|entry| entry.generation == generation).map(|entry| {
-                    entry.finish(DaemonState::Stopped, teardown);
+                    entry.finish(None, teardown);
                     entry.status.clone()
                 });
             if let Some(status) = status {

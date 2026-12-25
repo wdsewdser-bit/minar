@@ -1,5 +1,5 @@
 //! Exercise the real fence, rollback and adoption with controlled split Node frames.
-//! The CLI hot_deploy_e2e suite covers real clocks, Node and OS process trees.
+//! The tests `hot_deploy` of harness-cli cover real clocks, Node and process trees.
 use super::*;
 use crate::runtime_bridge::test_support::Fixture;
 use harness_process::keeper::{OutputChunk, OutputStream, ProcessStatus, SpawnProcess};
