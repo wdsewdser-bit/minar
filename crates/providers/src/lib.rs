@@ -42,6 +42,9 @@ mod request_body;
 mod request_parts;
 mod response_observation;
 pub mod responses;
+#[cfg(test)]
+#[path = "../tests/it/support/scripted_api.rs"]
+mod scripted_api;
 pub mod stream;
 #[cfg(test)]
 #[path = "../tests/it/support/temp_dir.rs"]

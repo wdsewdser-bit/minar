@@ -2,5 +2,6 @@
 
 pub mod fake_transport;
 pub mod recorded_streams;
+pub mod scripted_api;
 pub mod temp_dir;
 pub mod turn_events;
