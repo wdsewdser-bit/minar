@@ -255,13 +255,7 @@ impl RuntimeService {
 
     pub fn usage_get(&self, params: Value) -> Result<Value> {
         let mut result = crate::usage::get(&self.registry, params["refresh"] == true);
-        for field in [
-            "cache_ttl_remaining_ms",
-            "cache_remaining_ms",
-            "cache_last_activity_ms",
-            "cache_ttl_ms",
-            "cache_expires_at_ms",
-        ] {
+        for field in ["cache_ttl_remaining_ms", "cache_last_activity_ms", "cache_ttl_ms", "cache_expires_at_ms"] {
             result[field] = Value::Null;
         }
         result["turn_running"] = json!(false);
@@ -408,7 +402,6 @@ fn write_cache_status(cache: &ResolvedCacheStatus, result: &mut Value) {
         keepalive.insert("expires_at_ms".into(), json!(cache.expires_at_ms));
     }
     result["cache_ttl_remaining_ms"] = json!(cache.remaining_ms);
-    result["cache_remaining_ms"] = json!(cache.remaining_ms);
     result["cache_last_activity_ms"] = json!(cache.last_activity_ms);
     result["cache_ttl_ms"] = json!(cache.ttl_ms);
     result["cache_expires_at_ms"] = json!(cache.expires_at_ms);
@@ -679,7 +672,6 @@ mod active_cache_tests {
         assert_eq!(live_after["cache_last_activity_ms"], json!(fresh_ms));
         let rem = live_after["cache_ttl_remaining_ms"].as_i64().unwrap();
         assert!(rem > 250_000 && rem <= 300_000, "expected fresh remaining_ms, got {rem}");
-        assert_eq!(live_after["cache_remaining_ms"], live_after["cache_ttl_remaining_ms"]);
         assert_eq!(live_after["cache_keepalive"]["remaining_ms"], live_after["cache_ttl_remaining_ms"]);
         assert_eq!(live_after["active_turn_usage"]["input_tokens"], json!(10_500));
         assert_eq!(live_after["active_turn_usage"]["cache_read_tokens"], json!(9_000));

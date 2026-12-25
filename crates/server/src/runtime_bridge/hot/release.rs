@@ -108,8 +108,10 @@ impl RuntimeService {
         let run = run.as_str();
         let account = self.registry.chatgpt.persistent_account_key(run).ok_or("missing Persistent account")?;
         let notification = format!("deploy.continue:{run}");
-        let cue =
-            format!("[部署 {id}] 已切换。继续刚才未完成的任务，从上一步已提交的结果接着做；不要重跑已执行的工具。");
+        let cue = format!(
+            "[Deployment {id}] The switch is done. Go on with the unfinished task from the last committed result. \
+             Do not repeat tools that have already run."
+        );
         let payload = json!({"job_id":notification,"job_kind":"deploy.continue","status":"ready",
             "summary":cue,"source_run":run,"account":account});
         self.store
