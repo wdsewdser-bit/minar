@@ -161,8 +161,6 @@ impl Cdp {
                                         ("Page.enable",json!({})), ("Runtime.enable",json!({})),
                                         ("Accessibility.enable",json!({})),
                                         ("Fetch.enable",json!({"patterns":[{"urlPattern":"*","requestStage":"Request"}]})),
-                                        // A tab counts as visible and focused, also behind that of another session.
-                                        ("Emulation.setFocusEmulationEnabled",json!({"enabled":true})),
                                         ("Runtime.runIfWaitingForDebugger",json!({}))
                                     ] {
                                         let (reply,rx)=oneshot::channel();

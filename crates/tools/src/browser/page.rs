@@ -271,6 +271,13 @@ impl Browser {
             json!({"title":title,"changed":lines,"removed":removed,"total":total,"next_offset":if next<total {Some(next)}else{None},"unread_frames":frames||has_frames,"frame_note":if frames||has_frames {Some("some frames were not read: only the main document is")}else{None}}),
         )
     }
+    /// A page gets frames, and its timers are on time, only while it is in front in its window. So each has a window of
+    /// its own, whichever session it belongs to. In the visible browser they are tabs.
+    async fn new_tab(&self) -> Result<String> {
+        let tab = json!({"url": "about:blank", "newWindow": !self.headed});
+        let created = self.cdp.call(None, "Target.createTarget", tab).await?;
+        Ok(created["targetId"].as_str().ok_or("No target id")?.to_owned())
+    }
     pub(super) async fn step(
         &mut self,
         owner: u64,
@@ -303,8 +310,7 @@ impl Browser {
                 // Process RAII must release the old job/profile before spawning the replacement.
                 *self = Self::start(self.profile.clone(), headed, self.process.keeper()).await?;
                 for url in urls {
-                    let t = self.cdp.call(None, "Target.createTarget", json!({"url":"about:blank"})).await?;
-                    let id = t["targetId"].as_str().ok_or("Missing restored tab")?.to_owned();
+                    let id = self.new_tab().await?;
                     tokio::time::timeout(Duration::from_secs(2), self.attach(owner, id.clone(), allowed, root))
                         .await
                         .map_err(|_| "show_window attach phase timed out")??;
@@ -317,8 +323,7 @@ impl Browser {
             );
         }
         let id = if action == "open" && (s["new_tab"] == true || !self.active.contains_key(&owner)) {
-            let t = self.cdp.call(None, "Target.createTarget", json!({"url":"about:blank"})).await?;
-            let id = t["targetId"].as_str().ok_or("No target id")?.to_owned();
+            let id = self.new_tab().await?;
             self.attach(owner, id.clone(), allowed, root).await?;
             self.active.insert(owner, id.clone());
             id
@@ -339,6 +344,13 @@ impl Browser {
                 e.roots.insert(sid.clone(), root.to_path_buf());
             } else {
                 e.roots.remove(&sid);
+            }
+        }
+        // A popup lies in front of its page. A visible window is not pushed in front of what the user does, except for a
+        // picture, which needs it.
+        if action == "screenshot" || (action != "open" && !self.headed) {
+            if self.eval(&sid, "document.hidden").await? == true {
+                self.cdp.call(Some(&sid), "Page.bringToFront", json!({})).await?;
             }
         }
         let result = match action {
