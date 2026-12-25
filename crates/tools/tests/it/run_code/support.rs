@@ -98,8 +98,9 @@ impl Scripts {
         fs::write(path, text).unwrap();
     }
 
+    /// The time limit only catches a hang: on a machine under load a few commands have taken 16 s.
     pub(super) fn run(&mut self, code: &str) -> RunCodeExecOutcome {
-        self.runner.exec("test", code, Some(30_000), None, &mut self.gateway).unwrap()
+        self.runner.exec("test", code, Some(60_000), None, &mut self.gateway).unwrap()
     }
 
     /// The value of a script that has to succeed.
