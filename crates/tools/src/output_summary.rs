@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 use crate::output_limit::first_chars;
 
 /// Maximum character count per failure snippet.
-pub const MAX_FAILURE_SNIPPET_CHARS: usize = 240;
+pub(crate) const MAX_FAILURE_SNIPPET_CHARS: usize = 240;
 
 /// Maximum number of failure items rendered in detail.
-pub const MAX_FAILURE_ITEMS: usize = 25;
+pub(crate) const MAX_FAILURE_ITEMS: usize = 25;
 
 /// Bounded error snippet for a single failed test or compiler diagnostic.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,7 +38,7 @@ pub struct SummaryCounts {
 }
 
 /// Normalize paths in test IDs and locations: convert '\\' to '/', strip optional rootdir prefix and leading "./".
-pub fn normalize_summary_path(raw: &str, rootdir: Option<&str>) -> String {
+pub(crate) fn normalize_summary_path(raw: &str, rootdir: Option<&str>) -> String {
     let mut s = raw.trim().replace('\\', "/");
     if let Some(root) = rootdir {
         let mut r = root.trim().replace('\\', "/");

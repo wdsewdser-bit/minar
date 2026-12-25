@@ -2,9 +2,7 @@
 
 use super::*;
 use crate::process_guard::{kill_child_bounded, terminate_tree};
-use crate::process_tree::{
-    join_until, spawn_reaper_thread, spawn_tree_with_hooks, JobObject, PipeThread, SpawnTreeOutcome,
-};
+use crate::process_tree::{join_until, spawn_reaper_thread, spawn_tree_with_hooks, JobObject, PipeThread, SpawnedTree};
 #[cfg(windows)]
 use crate::process_tree::{wait_process_or_stop_event, WinEvent};
 use std::process::{Child, Command, Stdio};
@@ -34,10 +32,7 @@ impl DaemonRuntime {
         ring: &LogRingBuffer,
     ) -> Result<(Self, Vec<String>), ToolsError> {
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let (mut child, job, warnings) = match spawn_tree_with_hooks(&mut command, &opts.hooks)? {
-            SpawnTreeOutcome::InJob { child, job } => (child, Some(job), Vec::new()),
-            SpawnTreeOutcome::DegradedToolHelp { child, warning } => (child, None, vec![warning]),
-        };
+        let SpawnedTree { mut child, job, warning } = spawn_tree_with_hooks(&mut command, &opts.hooks)?;
         let max_line_bytes = opts.max_line_bytes.unwrap_or(DEFAULT_DAEMON_MAX_LINE_BYTES).max(4);
         let copy = |stream: LogStream| {
             let ring = ring.clone();
@@ -52,7 +47,7 @@ impl DaemonRuntime {
             readers: stdout.into_iter().chain(stderr).collect(),
             watch: None,
         };
-        Ok((runtime, warnings))
+        Ok((runtime, Vec::from_iter(warning)))
     }
 
     /// Ends the processes within the time for cleaning up. Never call it with the registry locked.

@@ -80,16 +80,6 @@ impl RunCodeHost for ToolGateway {
     }
 }
 
-/// No-op host that rejects all `h.*` callbacks with `CapabilityUnsupported`.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoopRunCodeHost;
-
-impl RunCodeHost for NoopRunCodeHost {
-    fn call_tool(&mut self, tool: &str, _args: Value, _cancel: Option<CancelToken>) -> Result<Value, ToolsError> {
-        Err(ToolsError::CapabilityUnsupported(format!("tool '{tool}' is not enabled on NoopRunCodeHost")))
-    }
-}
-
 /// Runs programs one after the other in one Node process, which it starts when it is first needed.
 pub struct RunCodeRunner {
     config: RunCodeConfig,

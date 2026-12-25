@@ -21,10 +21,10 @@ use crate::ToolsError;
 pub mod keeper;
 
 /// Default h.bash timeout (30 seconds).
-pub const DEFAULT_BASH_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_BASH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Error context extraction radius (+-10 lines).
-pub const DEFAULT_ERROR_CONTEXT_RADIUS: usize = 10;
+pub(crate) const DEFAULT_ERROR_CONTEXT_RADIUS: usize = 10;
 
 /// Threshold configuration for silent exit-0 output folding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,7 +278,7 @@ fn cmd_raw_arg(cmd: &str) -> String {
 }
 
 /// Fold clean exit-0 output when enabled and above threshold.
-pub fn fold_exit_zero_output(text: &str, config: &BashCompressConfig) -> (String, bool) {
+pub(crate) fn fold_exit_zero_output(text: &str, config: &BashCompressConfig) -> (String, bool) {
     if text.is_empty() {
         return (String::new(), false);
     }
@@ -353,7 +353,7 @@ fn is_stack_frame(line: &str) -> bool {
 }
 
 /// Extract +-radius lines (default +-10) around each error/stack line, preserving stack traces and merging overlaps.
-pub fn extract_error_context(text: &str, radius: usize) -> ErrorExtract {
+pub(crate) fn extract_error_context(text: &str, radius: usize) -> ErrorExtract {
     if text.is_empty() {
         return ErrorExtract {
             rendered: String::new(),

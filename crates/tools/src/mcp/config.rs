@@ -92,7 +92,7 @@ impl McpConfig {
     }
 }
 
-pub fn validate_mcp_server_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_mcp_server_name(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("MCP server name must not be empty".to_owned());
     }

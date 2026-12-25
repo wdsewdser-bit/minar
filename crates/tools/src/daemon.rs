@@ -25,13 +25,12 @@ mod keeper;
 mod log_buffer;
 mod runtime;
 
+pub use keeper::DaemonHandoff;
+pub(crate) use keeper::KeeperDaemonJobs;
 use keeper::KeeperDaemons;
-pub use keeper::{DaemonHandoff, KeeperDaemonJobs};
+pub use log_buffer::LogStream;
 use log_buffer::{copy_to_ring, feed_log_bytes, finish_log_bytes, keep_log_small, read_log_tail, RingBufferInner};
-pub use log_buffer::{
-    utf8_safe_split_index, LogLine, LogRingBuffer, LogStream, DEFAULT_DAEMON_LOG_LINES, DEFAULT_DAEMON_LOG_TAIL,
-    DEFAULT_DAEMON_MAX_LINE_BYTES,
-};
+pub(crate) use log_buffer::{LogLine, LogRingBuffer, DEFAULT_DAEMON_LOG_LINES, DEFAULT_DAEMON_MAX_LINE_BYTES};
 use runtime::{DaemonRuntime, ExitWatch, TeardownReport};
 
 static DAEMON_GEN_SEQ: AtomicU64 = AtomicU64::new(1);

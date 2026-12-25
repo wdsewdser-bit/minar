@@ -29,13 +29,9 @@ mod syntax;
 
 pub(crate) use checker::has_syntax_check;
 pub use checker::SyntaxPreflightChecker;
-pub use command::{run_command_until, CommandExecOutcome};
-pub use compile::{parse_cargo_short_diagnostics, parse_tsc_diagnostics};
 pub use json::broken_json_since;
-pub use syntax::{
-    classify_node_output, classify_rustfmt_output, detect_rust_edition, safe_cli_path_arg, SyntaxCheck,
-    SyntaxToolOutcome, SyntaxToolRunner, SystemSyntaxToolRunner, DEFAULT_SYNTAX_TOOL_TIMEOUT,
-};
+pub(crate) use syntax::DEFAULT_SYNTAX_TOOL_TIMEOUT;
+pub use syntax::{SyntaxCheck, SyntaxToolOutcome, SyntaxToolRunner};
 
 /// Preflight execution status (aligned with SQLite file_change.preflight_status).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -111,7 +107,7 @@ fn dirs_up_to_root<'a>(workspace_root: &'a Path, file: &'a Path) -> impl Iterato
 }
 
 /// The status of each file of a batch, by its path as the model wrote it.
-pub type FileResults = Arc<Mutex<HashMap<String, PreflightStatus>>>;
+pub(crate) type FileResults = Arc<Mutex<HashMap<String, PreflightStatus>>>;
 
 /// What bounds one tier: a deadline, a cancellation, and a place for findings that a timeout must not lose.
 #[derive(Clone)]

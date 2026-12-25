@@ -298,7 +298,7 @@ pub fn project_tool_result_js_additive<'a>(
 }
 
 /// Detect lossy string coercion in the original console logs, not in return values.
-pub fn object_object_log_hint(logs: &[String]) -> Option<String> {
+pub(crate) fn object_object_log_hint(logs: &[String]) -> Option<String> {
     let count: usize = logs.iter().map(|log| log.matches("[object Object]").count()).sum();
     (count >= 3).then(|| format!(
         "hint: [object Object] is {count} times in the output. An object was turned into a string (join, template literal); use JSON.stringify(x) or console.log(x)."
@@ -306,7 +306,7 @@ pub fn object_object_log_hint(logs: &[String]) -> Option<String> {
 }
 
 /// Format a concise model-visible hint when runner dropped console calls due to log budget.
-pub fn logs_truncated_hint(
+pub(crate) fn logs_truncated_hint(
     logs_truncated: Option<bool>,
     dropped_log_calls: Option<u64>,
     dropped_error_calls: Option<u64>,
