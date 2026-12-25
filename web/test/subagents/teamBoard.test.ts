@@ -60,35 +60,35 @@ test("team board distinguishes a successful job from pending acceptance; renders
   };
   const html = renderTeam(board);
   for (const text of [
-    "团队看板",
+    "Board of the Ultra team",
     "核对示例接口",
-    "主会话 → 执行 接口审阅",
-    "作业：完成",
-    "驻留：未驻留",
-    "驻留：已释放",
-    "待验收",
+    "Main session → done by 接口审阅",
+    "Job: Finished",
+    "Process: none",
+    "Process: Released",
+    "To be checked",
     "能从示例重现返回结构",
-    "产物",
+    "Results",
     "e7-cafebabe",
     "采用哪种返回结构？",
-    "接口审阅 提问，主会话 决定",
-    "已验收",
+    "asked by 接口审阅, decided by Main session",
+    "Accepted",
     "node --test example.test.mjs",
     "demo",
   ])
     assert.ok(html.includes(text), text);
-  assert.match(html, /class="team-tag card-ready_to_verify">\s*待验收/);
-  assert.match(html, /class="team-tag card-accepted">\s*<svg[^>]*>.*?<\/svg>\s*已验收/s);
-  assert.doesNotMatch(html, /这个会话还没有派过子代理。|<button/);
-  assert.doesNotMatch(renderAgents(board), /团队看板|核对示例接口/);
+  assert.match(html, /class="team-tag card-ready_to_verify">\s*To be checked/);
+  assert.match(html, /class="team-tag card-accepted">\s*<svg[^>]*>.*?<\/svg>\s*Accepted/s);
+  assert.doesNotMatch(html, /This session has not used any subagents yet\.|<button/);
+  assert.doesNotMatch(renderAgents(board), /Board of the Ultra team|核对示例接口/);
 });
 
 test("no team cards: hide the board and show the agent-list empty state", () => {
   for (const board of [undefined, { cards: [] }]) {
     const html = renderAgents(board);
-    assert.doesNotMatch(html, /团队看板/);
-    assert.match(html, /这个会话还没有派过子代理。/);
-    assert.doesNotMatch(renderTeam(board), /团队看板/);
+    assert.doesNotMatch(html, /Board of the Ultra team/);
+    assert.match(html, /This session has not used any subagents yet\./);
+    assert.doesNotMatch(renderTeam(board), /Board of the Ultra team/);
   }
 });
 
@@ -116,7 +116,7 @@ test("the digest reports only the fields that exist", () => {
   });
   assert.deepEqual(
     d.rows.map((r) => r.label),
-    ["纪元", "章节卡", "笔记", "预算 · total"],
+    ["Epoch", "Chapter cards", "Notes", "Budget · total"],
   );
   assert.equal(d.summary, "重点");
   assert.deepEqual(towerDigest(null), { rows: [], summary: "" });

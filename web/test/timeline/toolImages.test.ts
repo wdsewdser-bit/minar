@@ -59,16 +59,16 @@ test("an event reaches only its own card, which still follows its call and its r
       state: step,
       get rationale() {
         built++;
-        return `步骤 ${id}`;
+        return `step ${id}`;
       },
     });
   const say = (seq: number, id: string) =>
-    s1Event(seq, "message.part", { message_id: id, step_id: id, kind: "text", text: `正文 ${id}` });
+    s1Event(seq, "message.part", { message_id: id, step_id: id, kind: "text", text: `text ${id}` });
   const inRun = (e: DurableEvent) => ({ ...e, run_id: "r1" });
   dispatch(
     baselineCommit([
       s1Event(1, "session.created", { session_id: "s1", title: "t" }),
-      s1Event(2, "input.enqueued", { input_id: "i1", message_id: "u1", role: "user", text: "问题" }),
+      s1Event(2, "input.enqueued", { input_id: "i1", message_id: "u1", role: "user", text: "question" }),
       ...[
         s1Event(3, "run.started", { run_id: "r1", input_ids: ["i1"] }),
         say(4, "m1"),

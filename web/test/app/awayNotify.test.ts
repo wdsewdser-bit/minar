@@ -23,11 +23,11 @@ test("away notification evaluates completed, failed, permission and quota events
     countUnread: true,
     shouldNotify: true,
     title: "代码重构会话",
-    body: "回合已完成，点击查看结果",
+    body: "The turn is done. Click to see the result",
   });
 
   const failed = evaluateAwayNotification({
-    event: streamEvent(2, "s1", "run.finished", { status: "failed", reason: "网络超时" }),
+    event: streamEvent(2, "s1", "run.finished", { status: "failed", reason: "network timeout" }),
     hidden: true,
     notifyEnabled: true,
     permission: "granted",
@@ -35,7 +35,7 @@ test("away notification evaluates completed, failed, permission and quota events
   });
   assert.equal(failed?.kind, "failed");
   assert.equal(failed?.shouldNotify, true);
-  assert.equal(failed?.body, "回合出错：网络超时");
+  assert.equal(failed?.body, "The turn failed: network timeout");
 
   const permission = evaluateAwayNotification({
     event: streamEvent(3, "s2", "permission.requested", { permission_id: "p1", action: "bash" }),
@@ -45,8 +45,8 @@ test("away notification evaluates completed, failed, permission and quota events
     sessionTitle: "",
   });
   assert.equal(permission?.kind, "permission");
-  assert.equal(permission?.title, "Minar 会话");
-  assert.equal(permission?.body, "需要确认权限：bash");
+  assert.equal(permission?.title, "Minar session");
+  assert.equal(permission?.body, "Needs your permission: bash");
 
   const message = "订阅额度提醒：5 小时额度已用 90.1%，已安排收尾，重置后将自动唤醒。";
   const quota = evaluateAwayNotification({
@@ -109,7 +109,7 @@ test("unread count accumulates while hidden, resets on visible, and formats titl
     hidden: true,
     notifyEnabled: false,
     permission: "default",
-    sessionTitle: "会话 A",
+    sessionTitle: "Session A",
   });
   let unread = nextUnreadCount(0, { hidden: true, decision: d1 });
   assert.equal(unread, 1);

@@ -39,7 +39,7 @@ test("history search sends a single-session literal query and preserves a cursor
   assert.equal(historyQuery(" 😀 "), undefined);
   assert.equal(historyQuery(" 😀窗 "), "😀窗");
   assert.equal(historyQuery("中".repeat(129)), undefined);
-  await assert.rejects(searchSessionHistory(client, "s", "短"), /2–128/);
+  await assert.rejects(searchSessionHistory(client, "s", "短"), /2 to 128/);
   assert.deepEqual(await searchSessionHistory(client, "s", " 热部署 "), page);
   assert.equal((await searchSessionHistory(client, "s", "热部署", "more")).hits[0], hit);
   assert.deepEqual(calls, [
@@ -61,15 +61,15 @@ test("old hit reads only its exact decimal anchor and its necessary body chunk",
           stream_id: "s",
           seq: hit.seq,
           type: "message.finalized",
-          data: { role: "assistant", message_id: hit.message_id, text: "预览", content_deferred: true },
+          data: { role: "assistant", message_id: hit.message_id, text: "preview", content_deferred: true },
         },
       ],
     },
-    { text: "正文", next_offset: 2 },
+    { text: "full text", next_offset: 2 },
     { text: "结尾", next_offset: null },
   ]);
   const result = await readHistoryAnchor(client, "s", hit);
-  assert.deepEqual(result, { text: "正文", next_offset: 2 });
+  assert.deepEqual(result, { text: "full text", next_offset: 2 });
   assert.deepEqual(await readHistoryText(client, "s", hit, result.next_offset!), { text: "结尾", next_offset: null });
   assert.deepEqual(calls, [
     [
@@ -101,7 +101,10 @@ test("a deleted or wrong-session hit must not load other message content", async
       ],
     },
   ]);
-  await assert.rejects(readHistoryAnchor(client, "s", hit), /找不到这条历史消息/);
+  await assert.rejects(
+    readHistoryAnchor(client, "s", hit),
+    /The message was not found, it may be deleted\. Search again\./,
+  );
   assert.equal(calls.length, 1);
 });
 
@@ -158,7 +161,7 @@ test("non-advancing search cursor and a stale in-flight search stop immediately"
   ]);
   await assert.rejects(
     searchHistoryBatch(client, "热部署", [a], () => true),
-    /游标/,
+    /The search does not get any further\. Search again\./,
   );
   const pending = searchHistoryBatch(client, "热部署", [a], () => calls.length < 2);
   assert.equal(await pending, undefined);

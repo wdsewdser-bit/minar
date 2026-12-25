@@ -89,8 +89,8 @@ test("finished live text leaves the state", () => {
 for (const page of pages()) {
   test(`thinking that streams only a token count ends the retry state: ${page.name}`, () => {
     page.feed(ev(1, "run.started"), live("1", { thinking_tokens: 10 }));
-    page.feed(ev(2, "provider.warning", { code: "PROVIDER_RETRYING", message: "上游重试中" }));
-    assert.equal(phase(page), "上游重试中");
+    page.feed(ev(2, "provider.warning", { code: "PROVIDER_RETRYING", message: "trying the provider again" }));
+    assert.equal(phase(page), "trying the provider again");
     page.feed(live("2", { thinking_tokens: 40 }));
     assert.equal(phase(page), null);
   });

@@ -19,7 +19,7 @@ test("the restored reading wins over a replay, and later ones may be smaller", (
   const snapshot = { usage: restored, revision: "12" };
   const live = { ...restored, context_tokens: 223510, context_window_source: "global" as const, observed_at_ms: 2 };
   assert.equal(selectContextUsage(live, "11", snapshot), restored);
-  assert.match(contextRingInfo(selectContextUsage(live, "11", snapshot))!.label, /来自：模型设置/);
+  assert.match(contextRingInfo(selectContextUsage(live, "11", snapshot))!.label, / \(from the settings of the model\)/);
   assert.equal(selectContextUsage({ ...live, context_tokens: 0 }, "13", snapshot), restored);
   const lower = { ...live, context_tokens: 1234 };
   assert.equal(selectContextUsage(lower, "13", snapshot), restored);
@@ -51,11 +51,11 @@ test("the ring shows no share while the size of the window is unknown", () => {
     model_id: "m",
     observed_at_ms: 1,
   })!;
-  assert.match(known.label, /已用 27%（剩余 73%），已用 126k token，共 475k/);
+  assert.match(known.label, /Context window: 27% used \(73% left\), 126k of 475k tokens/);
   assert.equal(contextRingInfo(null), null);
 });
 
-test("the ring says 暂无数据 before the first request and marks estimates only", () => {
+test("the ring says “no data yet” before the first request and marks estimates only", () => {
   const noData = contextRingInfo({
     context_tokens: null,
     context_window: 256000,
@@ -67,8 +67,8 @@ test("the ring says 暂无数据 before the first request and marks estimates on
   })!;
   assert.equal(noData.percent, null);
   assert.equal(noData.tone, "unknown");
-  assert.equal(noData.label, "上下文窗口：暂无数据，共 256k");
-  assert(!noData.label.includes("本地估算"));
+  assert.equal(noData.label, "Context window: no data yet, 256k tokens in all");
+  assert(!noData.label.includes(" (estimated here)"));
   assert(!noData.label.includes("0%"));
 
   const noDataNoWin = contextRingInfo({
@@ -80,7 +80,7 @@ test("the ring says 暂无数据 before the first request and marks estimates on
     model_id: "m",
     observed_at_ms: 0,
   })!;
-  assert.equal(noDataNoWin.label, "上下文窗口：暂无数据");
+  assert.equal(noDataNoWin.label, "Context window: no data yet");
 
   const agyReported = contextRingInfo({
     context_tokens: 128000,
@@ -91,7 +91,7 @@ test("the ring says 暂无数据 before the first request and marks estimates on
     model_id: "gemini-4-hydrogen",
     observed_at_ms: 1,
   })!;
-  assert.equal(agyReported.label, "上下文窗口：已用 25%（剩余 75%），已用 128k token，共 512k");
+  assert.equal(agyReported.label, "Context window: 25% used (75% left), 128k of 512k tokens");
 
   const estimated = contextRingInfo({
     context_tokens: 32000,
@@ -102,7 +102,7 @@ test("the ring says 暂无数据 before the first request and marks estimates on
     model_id: "m",
     observed_at_ms: 1,
   })!;
-  assert.equal(estimated.label, "上下文窗口：已用 13%（剩余 87%），已用 32k token，共 256k（本地估算）");
+  assert.equal(estimated.label, "Context window: 13% used (87% left), 32k of 256k tokens (estimated here)");
 
   const withSrcModel = contextRingInfo({
     context_tokens: 64000,
@@ -114,7 +114,10 @@ test("the ring says 暂无数据 before the first request and marks estimates on
     model_id: "m",
     observed_at_ms: 1,
   })!;
-  assert.equal(withSrcModel.label, "上下文窗口：已用 50%（剩余 50%），已用 64k token，共 128k（来自：模型设置）");
+  assert.equal(
+    withSrcModel.label,
+    "Context window: 50% used (50% left), 64k of 128k tokens (from the settings of the model)",
+  );
 
   const withSrcProv = contextRingInfo({
     context_tokens: null,
@@ -126,7 +129,10 @@ test("the ring says 暂无数据 before the first request and marks estimates on
     model_id: "gemini-4-hydrogen",
     observed_at_ms: 1,
   })!;
-  assert.equal(withSrcProv.label, "上下文窗口：暂无数据，共 512k（来自：供应商设置）");
+  assert.equal(
+    withSrcProv.label,
+    "Context window: no data yet, 512k tokens in all (from the settings of the provider)",
+  );
 
   const withSrcGlobal = contextRingInfo({
     context_tokens: null,
@@ -138,7 +144,7 @@ test("the ring says 暂无数据 before the first request and marks estimates on
     model_id: "m",
     observed_at_ms: 1,
   })!;
-  assert.equal(withSrcGlobal.label, "上下文窗口：暂无数据，共 256k（来自：全局默认）");
+  assert.equal(withSrcGlobal.label, "Context window: no data yet, 256k tokens in all (from the general default)");
 
   const clampedClaude = contextRingInfo({
     context_tokens: 100000,
@@ -154,7 +160,7 @@ test("the ring says 暂无数据 before the first request and marks estimates on
   })!;
   assert.equal(
     clampedClaude.label,
-    "上下文窗口：已用 50%（剩余 50%），已用 100k token，共 200k（来自：全局默认）（受模型上限 200k 限制）",
+    "Context window: 50% used (50% left), 100k of 200k tokens (from the general default) (limited to 200k by the model)",
   );
 });
 

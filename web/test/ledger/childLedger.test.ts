@@ -9,7 +9,7 @@ const childEvent = (seq: string, type: string, data: Record<string, unknown>) =>
 const entry = (status: string, text = status) =>
   JSON.stringify({
     task_id: "one",
-    title: "验证",
+    title: "Verify",
     status,
     text,
     next_step: "运行测试",
@@ -52,7 +52,7 @@ test("Claude ledger payload survives both replay paths and folds across resumed 
     kind: "progress",
   });
   const [task, other] = groupLedger([...incremental.earlier.flatMap((round) => round.notes), ...incremental.notes]);
-  assert.equal(task.title, "验证");
+  assert.equal(task.title, "Verify");
   assert.deepEqual(
     task.history.map((note) => note.seq),
     ["1", "2", "5", "6"],
@@ -60,7 +60,7 @@ test("Claude ledger payload survives both replay paths and folds across resumed 
   assert.equal(task.history[1].text, "纯文本更新");
   assert.equal(task.latest.seq, "10");
   assert.equal(task.latest.status, "superseded");
-  assert.equal(other.title, "其他记录");
+  assert.equal(other.title, "Other entries");
   assert.equal(other.latest.text, "  ledger note\n   indented line");
 });
 
@@ -79,8 +79,8 @@ test("ledger grouping prioritizes statuses, then newest decimal seq, and tolerat
   assert.equal(parseLedgerEntry(entry("done"))?.anchors[0].text, "ChildSessionDialog");
   assert.deepEqual(parseLedgerEntry(entry("done"))?.evidence, [23]);
   assert.deepEqual(
-    parseLedgerEntry('{"task_id":"x","title":"X","anchors":[null,{"path":"x.ts","match":"needle","note":"提示"}]}')
+    parseLedgerEntry('{"task_id":"x","title":"X","anchors":[null,{"path":"x.ts","match":"needle","note":"hint"}]}')
       ?.anchors,
-    [{ path: "x.ts", text: undefined, match: "needle", note: "提示" }],
+    [{ path: "x.ts", text: undefined, match: "needle", note: "hint" }],
   );
 });

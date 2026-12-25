@@ -117,7 +117,10 @@ test("a phone is told to scan, and the secret never travels in the address", asy
       assert.equal(init?.credentials, "same-origin");
       return new Response(JSON.stringify({ error: { message: "MASTER_KEY_LOOPBACK_ONLY" } }), { status: 401 });
     };
-    await assert.rejects(pairConsume("a".repeat(64)), /主密钥只能在电脑本机使用，手机请扫电脑上的配对二维码/);
+    await assert.rejects(
+      pairConsume("a".repeat(64)),
+      /The master key works only on the computer itself\. On the phone, scan the QR code that the computer shows/,
+    );
     globalThis.fetch = async (input, init) => {
       requests.push({ url: String(input), body: JSON.parse(String(init?.body)) });
       return new Response("{}", { status: 200 });
@@ -126,7 +129,10 @@ test("a phone is told to scan, and the secret never travels in the address", asy
     assert.equal(requests[1].url, "/auth/local/consume");
     assert.deepEqual(requests[1].body, { token: "b".repeat(64) });
     globalThis.fetch = async () => new Response("not JSON", { status: 401 });
-    await assert.rejects(pairConsume("secret", "web", "", true), /链接已过期或已使用/);
+    await assert.rejects(
+      pairConsume("secret", "web", "", true),
+      /This sign-in link has expired or was used already\. Restart the service, or sign in with the master key/,
+    );
   } finally {
     globalThis.fetch = original;
   }
@@ -141,7 +147,7 @@ test("a late check of an old cookie does not undo a pairing, and a missing cooki
   const duringPair = auth.current();
   auth.begin();
   assert.equal(auth.isCurrent(duringPair), false);
-  assert.throws(() => requireCookie(null), /Cookie/);
+  assert.throws(() => requireCookie(null), /login cookie/);
   assert.deepEqual(requireCookie({ device_id: "d" }), { device_id: "d" });
 });
 
@@ -150,7 +156,10 @@ test("a wrong code says what to do and the next one works", async () => {
   try {
     globalThis.fetch = async () =>
       new Response(JSON.stringify({ error: { message: "UNAUTHENTICATED" } }), { status: 401 });
-    await assert.rejects(pairConsume("01234567"), /配对码无效、已使用或已过期/);
+    await assert.rejects(
+      pairConsume("01234567"),
+      /This pairing code is wrong, was used already or has expired\. Create a new one on a computer that is signed in/,
+    );
     globalThis.fetch = async () =>
       new Response(JSON.stringify({ device_id: "paired", scopes: ["read"] }), { status: 200 });
     assert.equal((await pairConsume("ABCDEFGH")).device_id, "paired");

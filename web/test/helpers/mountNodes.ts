@@ -101,9 +101,9 @@ export const findAll = (node: MountedNode, match: (node: MountedNode) => boolean
   ...(match(node) ? [node] : []),
   ...node.children.flatMap((child) => findAll(child, match)),
 ];
-/** The control with this label. A button that opens a list adds what it shows: "label：value". */
+/** The control with this label. A button that opens a list adds what it shows: "label: value". */
 export const labelled = (root: MountedNode, label: string) =>
-  findAll(root, (node) => `${node.props["aria-label"]}：`.startsWith(`${label}：`))[0];
+  findAll(root, (node) => `${node.props["aria-label"]}: `.startsWith(`${label}: `))[0];
 export const button = (root: MountedNode, text: string) =>
   findAll(root, (node) => node.tag === "button" && textOf(node).trim() === text)[0];
 export const click = (node: MountedNode) => node.props.onClick({ stopPropagation() {}, preventDefault() {} });

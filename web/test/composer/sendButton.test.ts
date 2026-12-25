@@ -55,7 +55,7 @@ test("a first-send receipt clears only the captured version after the home draft
   }
 });
 
-test("Composer shows 发送中 and disables duplicate submit while sending=true", () => {
+test("Composer shows Sending and disables duplicate submit while sending=true", () => {
   const htmlSending = renderToString(() =>
     Composer({
       text: "hello",
@@ -73,8 +73,8 @@ test("Composer shows 发送中 and disables duplicate submit while sending=true"
     }),
   );
   assert.match(htmlSending, /class="send-btn is-sending"/);
-  assert.match(htmlSending, /aria-label="发送中"/);
-  assert.match(htmlSending, />发送中</);
+  assert.match(htmlSending, /aria-label="Sending"/);
+  assert.match(htmlSending, />Sending</);
   assert.match(htmlSending, /disabled/);
 
   const htmlIdle = renderToString(() =>
@@ -94,7 +94,7 @@ test("Composer shows 发送中 and disables duplicate submit while sending=true"
     }),
   );
   assert.match(htmlIdle, /class="send-btn"/);
-  assert.match(htmlIdle, /aria-label="发送"/);
+  assert.match(htmlIdle, /aria-label="Send"/);
   assert.doesNotMatch(htmlIdle, /is-sending/);
 
   const htmlRetry = renderToString(() =>
@@ -115,7 +115,7 @@ test("Composer shows 发送中 and disables duplicate submit while sending=true"
       onStop: () => {},
     }),
   );
-  const retryButton = htmlRetry.match(/<button[^>]*aria-label="重试确认上一条"[^>]*>/)?.[0];
+  const retryButton = htmlRetry.match(/<button[^>]*aria-label="Ask again about the last message"[^>]*>/)?.[0];
   assert.ok(retryButton);
   assert.doesNotMatch(retryButton, /disabled/);
 });

@@ -48,7 +48,7 @@ const contextTab = (props: object) => {
   return { ...mounted, text: textOf(mounted.root) };
 };
 
-test("the quota pill, its details and the context tab never say 缓存已过期 while a turn runs", () => {
+test("the quota pill, its details and the context tab never say Cache expired while a turn runs", () => {
   const now = 1_766_002_000_000;
   const cacheState = resolvePromptCacheState({
     turnRunning: true,
@@ -70,9 +70,9 @@ test("the quota pill, its details and the context tab never say 缓存已过期 
 
   const indicatorHtml = htmlOf(() => QuotaIndicator(quotaProps));
   const detailsHtml = htmlOf(() => QuotaDetails(quotaProps));
-  assert.ok(!indicatorHtml.includes("已过期"), `QuotaIndicator must not show expired: ${indicatorHtml}`);
-  assert.ok(!detailsHtml.includes("已过期"), `QuotaDetails must not show expired: ${detailsHtml}`);
-  assert.ok(detailsHtml.includes("回合维持中"));
+  assert.ok(!indicatorHtml.includes("Expired"), `QuotaIndicator must not show expired: ${indicatorHtml}`);
+  assert.ok(!detailsHtml.includes("Expired"), `QuotaDetails must not show expired: ${detailsHtml}`);
+  assert.ok(detailsHtml.includes("kept warm by the turn"));
 
   const health = normalizeSystemHealth({
     ok: true,
@@ -165,28 +165,37 @@ test("the quota pill, its details and the context tab never say 缓存已过期 
       cacheState,
       cacheKeepalive: { reason: "turn_running", ttl_secs: 3600 },
       turnRunning: true,
-      activeModelLabel: "gpt-6.3-astra · 中",
+      activeModelLabel: "gpt-6.3-astra · Medium",
       handoffUrgePercent: 70,
       handoffForcePercent: 88,
       systemHealth: health,
     }),
   );
 
-  assert.ok(!inspectorHtml.includes("缓存已过期"), "the context tab must NEVER show 缓存已过期 during active turn");
-  assert.ok(inspectorHtml.includes("59:42 · 回合维持中"), "the context tab must show live countdown + 回合维持中");
   assert.ok(
-    inspectorHtml.includes("70% 软提醒 · 88% 自动换窗"),
+    !inspectorHtml.includes("Cache expired"),
+    "the context tab must NEVER show Cache expired during active turn",
+  );
+  assert.ok(
+    inspectorHtml.includes("59:42 · kept warm by the turn"),
+    "the context tab must show live countdown + Kept warm by the turn",
+  );
+  assert.ok(
+    inspectorHtml.includes("Reminder at 70% · new window at 88%"),
     "the context tab reflects configurable handoff thresholds",
   );
   assert.ok(
-    inspectorHtml.includes("KV-Cache 命中率 80%（本会话累计）"),
+    inspectorHtml.includes("Cache hit rate 80% (whole session)"),
     "the hit rate covers the whole session, not the running turn",
   );
-  assert.ok(inspectorHtml.includes("缓存读 94%"), "the turn row keeps the running turn's own rate");
-  assert.ok(inspectorHtml.includes("当前回合用量（实时）"), "the context tab marks in-flight turn usage as real-time");
-  assert.ok(inspectorHtml.includes("宿主运行与磁盘健康"));
+  assert.ok(inspectorHtml.includes("Cache read 94%"), "the turn row keeps the running turn's own rate");
+  assert.ok(
+    inspectorHtml.includes("Usage of this turn (live)"),
+    "the context tab marks in-flight turn usage as real-time",
+  );
+  assert.ok(inspectorHtml.includes("Server and disks"));
   assert.ok(inspectorHtml.includes("v35"));
-  assert.ok(inspectorHtml.includes("热更新就绪"));
+  assert.ok(inspectorHtml.includes("Ready for a hot update"));
 });
 
 test("the total and the counts are real, a split is not invented", () => {

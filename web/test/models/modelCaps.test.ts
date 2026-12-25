@@ -106,7 +106,10 @@ test("web uses server unified pool capabilities for display name, thinking level
   assert.equal(modelLabel("gpt-6.2-sol", pool, "demo", demo), "GPT-6.2 Sol");
   assert.deepEqual(thinkingChoices(demo, "gpt-6.2-sol", pool), ["off", "low", "medium", "high"]);
   assert.equal(modelVisionSupport(demo, "gpt-6.2-sol", pool), false);
-  assert.match(visionNotice("responses", "gpt-6.2-sol", modelVisionSupport(demo, "gpt-6.2-sol", pool))!, /不支持看图/);
+  assert.match(
+    visionNotice("responses", "gpt-6.2-sol", modelVisionSupport(demo, "gpt-6.2-sol", pool))!,
+    /This model cannot see pictures\. Choose one that can, then send again/,
+  );
 
   const html = htmlOf(() =>
     ModelChoice({
@@ -127,9 +130,9 @@ test("the models of the SDK and the known ones are offered under their own names
   const selected = normalizeTarget({ provider_id: p.provider_id, model_id: id, default_thinking: "low" }, p);
   const saved = JSON.parse(JSON.stringify(selected));
   assert.equal(saved.model_id, "claude-fable-5-2");
-  assert.match(modelOptionLabel(id, p), /Fable 5.2.*列表未收录，按已知可用加入/);
-  assert.doesNotMatch(modelOptionLabel("claude-fable-5-1", p), /列表未收录/);
-  assert.doesNotMatch(modelOptionLabel(id, { ...p, models_supplemental: [] }), /列表未收录/);
+  assert.match(modelOptionLabel(id, p), /Fable 5.2.* · not in the list, added because it is known to work/);
+  assert.doesNotMatch(modelOptionLabel("claude-fable-5-1", p), /not in the list/);
+  assert.doesNotMatch(modelOptionLabel(id, { ...p, models_supplemental: [] }), /not in the list/);
   assert.equal(modelChoices({ ...p, models: [...p.models, id] }).filter((x) => x === id).length, 1);
 });
 
@@ -155,6 +158,9 @@ test("the family and the level give the AGY model", () => {
 test("the levels of an API model come from the server, and an error has a short text", () => {
   assert.deepEqual(thinkingChoices(undefined, "deepseek-v4.1-flash"), ["off", "low", "medium", "high", "max"]);
   assert.ok(!explainError("UNSAFE_REWIND_ANCHOR").includes("UNSAFE"));
-  assert.match(explainError("API key missing"), /供应商/);
-  assert.match(explainError("REWIND_RECOVERED"), /已恢复/);
+  assert.match(explainError("API key missing"), /Providers and accounts/);
+  assert.match(
+    explainError("REWIND_RECOVERED"),
+    /The earlier context is restored in a new session of the backend\. You can go on/,
+  );
 });

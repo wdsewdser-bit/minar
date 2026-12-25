@@ -14,7 +14,10 @@ test("accepted setting revision precedes subscription replay without a false CAS
   assert.equal(r.next("b", "1"), "1");
 });
 test("reject feedback never claims approval", () => {
-  assert.match(permissionReplyFeedback("reject"), /拒绝/);
-  assert(!permissionReplyFeedback("reject").includes("批准"));
-  assert.match(permissionReplyFeedback("once"), /批准/);
+  assert.match(permissionReplyFeedback("reject"), /rejection/);
+  assert(!permissionReplyFeedback("reject").includes("Needs your approval"));
+  assert.match(
+    permissionReplyFeedback("once"),
+    /Your approval was sent\. If the request comes again, check its new ID and the content of the file/,
+  );
 });

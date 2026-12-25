@@ -13,11 +13,18 @@ const { SETTINGS_SECTIONS } = await load("/src/features/settings/settingsIndex.t
 test("the search finds sections, single rows and feature flags, sections first", () => {
   assert.deepEqual(labels("  "), []);
   assert.deepEqual(labels("no such setting"), []);
-  assert.deepEqual(searchSettings("MCP"), [{ section: "mcp", label: "外部 MCP 服务器与重连", sub: "MCP 服务器" }]);
-  assert.deepEqual(labels("compact_2"), ["工具面模式"]);
-  assert.deepEqual(labels("keepalive"), ["上下文上限、换窗阈值、图片留存与提示缓存保活", "提示缓存保活"]);
+  assert.deepEqual(searchSettings("MCP"), [
+    { section: "mcp", label: "Outside MCP servers and reconnecting", sub: "MCP servers" },
+  ]);
+  assert.deepEqual(labels("compact_2"), ["Tool surface"]);
+  assert.deepEqual(labels("keepalive"), [
+    "Context limit, limits for new windows, old images and keeping the cache warm",
+    "Keep the prompt cache warm",
+  ]);
   const flag = FEATURE_FLAGS_META.find((item) => item.key === "enable_browser")!;
-  assert.deepEqual(searchSettings("enable_browser"), [{ section: "advanced", label: flag.name, sub: "功能与上下文" }]);
+  assert.deepEqual(searchSettings("enable_browser"), [
+    { section: "advanced", label: flag.name, sub: "Features and context" },
+  ]);
   assert.equal(searchSettings("e").length, 8, "the list stays short");
 });
 

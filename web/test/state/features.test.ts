@@ -115,18 +115,34 @@ test("every feature has a value in the presets and is read from any answer", () 
   }
   const agyResident = FEATURE_FLAGS_META.find((flag) => flag.key === "agy_resident");
   const agyGateway = FEATURE_FLAGS_META.find((flag) => flag.key === "agy_gateway");
-  assert.ok(agyResident?.about.includes("常驻 AGY 交互进程"), "agy_resident description mismatch");
-  assert.ok(agyGateway?.about.includes("本地 Gemini 原生网关"), "agy_gateway description mismatch");
+  assert.ok(
+    agyResident?.about.includes(
+      "Native AGY sessions that can be reused share one interactive AGY process, so the first word comes sooner. After an error, single runs are used again.",
+    ),
+    "agy_resident description mismatch",
+  );
+  assert.ok(
+    agyGateway?.about.includes(
+      "AGY goes through the local gateway for native Gemini requests, which can send thinking signatures again. A failure of the gateway is shown as an error, the CLI does not take over.",
+    ),
+    "agy_gateway description mismatch",
+  );
   for (const f of FEATURE_FLAGS_META) {
     assert.ok(f.about && f.about.trim().length > 0, `Missing description for ${f.key}`);
     assert.doesNotMatch(f.about, /默认[开关]/, `feature description for ${f.key} must not claim default values`);
   }
   const contextSaver = PRESET_META.find((preset) => preset.id === "ultra_saver");
-  assert.equal(contextSaver?.name, "节省上下文");
+  assert.equal(contextSaver?.name, "Save context");
   const stripThinking = FEATURE_FLAGS_META.find((flag) => flag.key === "enable_rationale");
-  assert.equal(stripThinking?.name, "回合结束后清掉旧的思考内容");
-  assert.match(stripThinking?.about ?? "", /在后端支持时，不再把已结束的旧思考带入后续回合/);
-  assert.match(stripThinking?.about ?? "", /理由始终选填/);
+  assert.equal(stripThinking?.name, "Drop old thinking after a turn");
+  assert.match(
+    stripThinking?.about ?? "",
+    /Where the channel supports it, the thinking of ended turns is not sent again\. Reasons for tool calls stay optional\./,
+  );
+  assert.match(
+    stripThinking?.about ?? "",
+    /Where the channel supports it, the thinking of ended turns is not sent again\. Reasons for tool calls stay optional\./,
+  );
   assert.equal(normalizeFeatures({}).soft_gate, true);
   assert.equal(normalizeFeatures({}).enable_browser, true);
 });

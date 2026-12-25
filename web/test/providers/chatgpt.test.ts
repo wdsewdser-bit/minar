@@ -13,10 +13,10 @@ test("quota labels use actual duration, including free 30-day and nonstandard wi
     source: "chatgpt",
     observed_at_ms: 1,
   });
-  assert.equal(quotaWindowLabel(window(300)), "5 小时");
-  assert.equal(quotaWindowLabel(window(10080)), "7 天");
-  assert.equal(quotaWindowLabel(window(43200)), "30 天");
-  assert.equal(quotaWindowLabel(window(90)), "90 分钟");
+  assert.equal(quotaWindowLabel(window(300)), "5 hours");
+  assert.equal(quotaWindowLabel(window(10080)), "7 days");
+  assert.equal(quotaWindowLabel(window(43200)), "30 days");
+  assert.equal(quotaWindowLabel(window(90)), "90 minutes");
   assert.equal(quotaWindowLabel({ ...window(0), id: "unknown" }), "unknown");
 });
 test("resident quota indicator considers every returned window and does not add them", () => {
@@ -87,6 +87,6 @@ test("ui2 current-provider selection uses the single GPT bucket and keeps arbitr
   const buckets = currentQuotaBuckets(usage);
   assert.equal(buckets.length, 1);
   assert.equal(buckets[0].quota_bucket_id, "gpt:subscription");
-  assert.equal(quotaWindowLabel(buckets[0].windows[0]), "30 天");
+  assert.equal(quotaWindowLabel(buckets[0].windows[0]), "30 days");
   assert.equal(buckets[0].five_hour?.used_percent, null);
 });

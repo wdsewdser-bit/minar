@@ -34,7 +34,7 @@ test("native bridge tool lifecycle produces one safe card with output, also on r
   const html = openHtml(events);
   assert.match(html, /bash/);
   assert.match(html, /中文输出/);
-  assert.match(html, /完成/);
+  assert.match(html, /Finished/);
   assert(!html.includes("<script>"));
   assert.match(html, /中文命令/);
 });
@@ -49,7 +49,7 @@ test("subagent card renders tier, model, automatic tag and separated trigger vs 
         state: "running",
         tier: "med",
         automatic: true,
-        trigger_reason: "连续 2 次工具失败：BASH_NON_ZERO_EXIT → BASH_NON_ZERO_EXIT",
+        trigger_reason: "2 failed tool calls in a row: BASH_NON_ZERO_EXIT → BASH_NON_ZERO_EXIT",
         brief: "Original user request: fix build",
       },
     },
@@ -89,15 +89,15 @@ test("subagent card renders tier, model, automatic tag and separated trigger vs 
   assert.equal(items[0].model, "claude-sonnet-5-5");
   const closed = renderToString(() => ToolActivity({ events }));
   assert(!/<details[^>]*\sopen/.test(closed), "subagent card is collapsed to one line by default");
-  assert.doesNotMatch(closed, /触发原因/);
+  assert.doesNotMatch(closed, /Why it was started/);
   const html = openHtml(events);
   assert.match(html, /subagent-card/);
   assert.match(html, /claude-sonnet-5-5/);
-  assert.match(html, /防滑坡/);
-  assert.match(html, /触发原因/);
-  assert.match(html, /失败原因/);
-  assert.match(visibleText(html), /派发 med · claude-sonnet-5-5 · 防滑坡 失败/);
-  assert.match(html, /class="st st-failed has-rest">失败<\/span>/);
+  assert.match(html, /Help for the low tier/);
+  assert.match(html, /Why it was started/);
+  assert.match(html, /Why it failed/);
+  assert.match(visibleText(html), /Dispatch med · claude-sonnet-5-5 · Help for the low tier Failed/);
+  assert.match(html, /class="st st-failed has-rest">Failed<\/span>/);
   assert.match(html, /reasoning_extraction/);
   assert.match(html, /42 ms/);
 });
@@ -112,7 +112,7 @@ test("subagent.completed event updates card state and separates trigger from con
         state: "running",
         tier: "med",
         automatic: true,
-        trigger_reason: "连续 2 次工具失败：BASH_NON_ZERO_EXIT → BASH_NON_ZERO_EXIT",
+        trigger_reason: "2 failed tool calls in a row: BASH_NON_ZERO_EXIT → BASH_NON_ZERO_EXIT",
         brief: "Consecutive failed tool operations: BASH_NON_ZERO_EXIT",
       },
     },
@@ -138,14 +138,14 @@ test("subagent.completed event updates card state and separates trigger from con
   assert.equal(items.length, 1);
   assert.equal(items[0].state, "completed");
   const html = openHtml(events);
-  assert.match(visibleText(html), /派发 med · claude-sonnet-5-5 · 防滑坡 完成/);
-  assert.match(html, /class="st st-completed has-rest">完成<\/span>/);
-  assert.match(html, /触发原因/);
-  assert.match(html, /连续 2 次工具失败：BASH_NON_ZERO_EXIT → BASH_NON_ZERO_EXIT/);
-  assert.match(html, /子代理结论/);
+  assert.match(visibleText(html), /Dispatch med · claude-sonnet-5-5 · Help for the low tier Finished/);
+  assert.match(html, /class="st st-completed has-rest">Finished<\/span>/);
+  assert.match(html, /Why it was started/);
+  assert.match(html, /2 failed tool calls in a row: BASH_NON_ZERO_EXIT → BASH_NON_ZERO_EXIT/);
+  assert.match(html, /Result of the subagent/);
   assert.match(html, /Use python3 instead of node./);
   assert.match(html, /1234 ms/);
-  assert.match(html, /输入 500 · 输出 60/);
+  assert.match(html, /input 500 · output 60/);
   const triggerIdx = html.indexOf("subagent-trigger");
   const conclusionIdx = html.indexOf("subagent-conclusion");
   assert.ok(triggerIdx >= 0 && conclusionIdx > triggerIdx);
@@ -155,10 +155,10 @@ test("pass decisions have one quiet collapsed replayable timeline entry", () => 
   const event = { type: "prefetch.timing", data: { input_id: "i1", action: "pass", decision_api_ms: 321 } };
   assert.equal(toolActivity([event, event]).length, 1);
   const html = renderToString(() => ToolActivity({ events: [event] }));
-  assert.match(visibleText(html), /预取 不需要 · 决策 321ms/);
+  assert.match(visibleText(html), /Prefetch Not needed · decision 321 ms/);
   assert.match(html, /prefetch-pass/);
   assert(!html.includes(" open"));
-  assert(!html.includes("跳过调查"));
+  assert(!html.includes("Skip the search and go on"));
   assert.equal(toolActivity([{ ...event, data: { ...event.data, action: "prefetch" } }]).length, 0);
 });
 
@@ -173,9 +173,13 @@ test("a turn that needed no prefetch has no row, unless a model was asked", () =
     return visibleText(renderToString(() => ToolActivity({ events }))).trim();
   };
   assert.equal(shown({}, 0), "");
-  assert.match(shown({}, 630), /预取 不需要 · 决策 630ms/);
-  assert.match(shown({ reason_code: "no_evidence" }, 0), /预取 未注入预取证据/, "it looked and found nothing");
-  assert.match(shown({}, 0, { type: "prefetch.auto_off", data: { input_id: "i1" } }), /预取/, "it was turned off");
+  assert.match(shown({}, 630), /Prefetch Not needed · decision 630 ms/);
+  assert.match(
+    shown({ reason_code: "no_evidence" }, 0),
+    /Prefetch No evidence was added/,
+    "it looked and found nothing",
+  );
+  assert.match(shown({}, 0, { type: "prefetch.auto_off", data: { input_id: "i1" } }), /Prefetch/, "it was turned off");
 });
 
 test("a prefetch that is turned off has no entry", () => {
@@ -198,8 +202,8 @@ test("prefetch uses its own trigger label", () => {
       ],
     }),
   );
-  assert.match(html, /预取调查/);
-  assert(!html.includes("防滑坡"));
+  assert.match(html, /Prefetch search/);
+  assert(!html.includes("Help for the low tier"));
 });
 
 test("prefetch local/agent progress is replayable, timed and only active agents are skippable", () => {
@@ -207,17 +211,17 @@ test("prefetch local/agent progress is replayable, timed and only active agents 
   const local = renderToString(() =>
     ToolActivity({ events: [e({ phase: "local", state: "completed", duration_ms: 12 })] }),
   );
-  assert.match(local, /精确定位/);
+  assert.match(local, /Exact places/);
   assert.match(local, /12 ms/);
-  assert(!local.includes("跳过调查"));
+  assert(!local.includes("Skip the search and go on"));
   const agent = renderToString(() =>
     ToolActivity({
       events: [e({ phase: "agent", state: "running", skippable: true, duration_ms: 18 })],
       onSkipPrefetch: async () => {},
     }),
   );
-  assert.match(agent, /子代理调查/);
-  assert.match(agent, /跳过调查，继续本轮/);
+  assert.match(agent, /Subagent is searching/);
+  assert.match(agent, /Skip the search and go on/);
   const done = [
     e({ phase: "agent", state: "running", skippable: true }),
     e({ phase: "agent", state: "skipped", skippable: false, duration_ms: 25 }),
@@ -225,7 +229,7 @@ test("prefetch local/agent progress is replayable, timed and only active agents 
   assert.equal(toolActivity(done).length, 1);
   const html = renderToString(() => ToolActivity({ events: done, onSkipPrefetch: async () => {} }));
   assert.match(html, /25 ms/);
-  assert(!html.includes("跳过调查"));
+  assert(!html.includes("Skip the search and go on"));
 });
 
 test("grep preview is the actual output prefix, not a relevance-selected source row", () => {
@@ -261,7 +265,7 @@ test("tool card prefers server display for read/bash/grep and falls back when ab
         name: "read",
         state: "completed",
         output: '{"blake3":"raw"}',
-        display: { summary: "src/a.rs · 第 1–2 行", body: "1: from_server\n2: ok", kind: "rust" },
+        display: { summary: "src/a.rs · lines 1–2", body: "1: from_server\n2: ok", kind: "rust" },
       },
     },
   ]);
@@ -272,7 +276,7 @@ test("tool card prefers server display for read/bash/grep and falls back when ab
   const readFallback = openHtml([
     { type: "tool.state", data: { call_id: "r2", name: "read", state: "completed", output: readRaw } },
   ]);
-  assert.match(readFallback, /src\/a\.rs · 第 1–2 行/);
+  assert.match(readFallback, /src\/a\.rs · lines 1–2/);
   assert.match(readFallback, /1: a/);
   assert(!readFallback.includes("deadbeef"));
 
@@ -284,12 +288,12 @@ test("tool card prefers server display for read/bash/grep and falls back when ab
         name: "bash",
         state: "completed",
         output: '{"job_id":"j1"}',
-        display: { summary: "退出码 0", body: "ok_line", kind: "bash" },
+        display: { summary: "exit code 0", body: "ok_line", kind: "bash" },
       },
     },
   ]);
   assert.match(bashWithDisplay, /data-tool-kind="bash"/);
-  assert.match(bashWithDisplay, /退出码 0/);
+  assert.match(bashWithDisplay, /exit code 0/);
   assert.match(bashWithDisplay, /ok_line/);
   assert(!bashWithDisplay.includes("job_id"));
 
@@ -325,7 +329,7 @@ test("no-tool pass turn survives message filtering and renders on live and rever
     const turns = getSessionTimelineProjection(source).byAnchor;
     assert.match(
       visibleText(renderToString(() => ToolActivity({ events: turns.get("u1") }))),
-      /预取 不需要 · 决策 630ms/,
+      /Prefetch Not needed · decision 630 ms/,
     );
     assert.equal(turns.get("u2"), undefined);
   }
@@ -344,12 +348,12 @@ test("automatic tier renders without tools and explicit choice stays quiet", () 
   assert.deepEqual([...turns.keys()], ["u"]);
   assert.match(
     renderToString(() => ToolActivity({ events: turns.get("u") })),
-    /自动 · med（实现、调试或分析）/,
+    /Automatic · med \(实现、调试或分析\)/,
   );
   assert(
     !renderToString(() =>
       ToolActivity({ events: [{ ...decision, data: { ...decision.data, reason: "explicit_selection" } }] }),
-    ).includes("自动 ·"),
+    ).includes("auto ·"),
   );
 });
 
@@ -366,7 +370,7 @@ test("effort mode renders actual thinking with reason and not a model tier", () 
   };
   assert.match(
     renderToString(() => ToolActivity({ events: [event] })),
-    /自动 · 思考 high（深入分析）/,
+    /Automatic · effort high \(深入分析\)/,
   );
 });
 
@@ -378,11 +382,11 @@ test("prefetch card displays Chinese labels for rule(a), rule(b) and net-negativ
         input_id: "i-b",
         action: "skipped",
         reason_code: "no_source_workset",
-        reason_label: "没有可定位的源码文件",
+        reason_label: "No source files to search",
       },
     },
   ]);
-  assert.match(visibleText(ruleB), /预取 没有可定位的源码文件/);
+  assert.match(visibleText(ruleB), /Prefetch No source files to search/);
 
   const ruleA = openHtml([
     {
@@ -391,13 +395,13 @@ test("prefetch card displays Chinese labels for rule(a), rule(b) and net-negativ
         input_id: "i-a",
         action: "prefetch",
         reason_code: "precise_local",
-        reason_label: "本地精确定位完成",
+        reason_label: "Exact places found",
         slices: [{ path: "src/worker.rs", start_line: 40, end_line: 44 }],
       },
     },
   ]);
-  assert.match(visibleText(ruleA), /已注入 1 段代码/);
-  assert.match(visibleText(ruleA), /本地精确定位完成/);
+  assert.match(visibleText(ruleA), /1 piece of code added/);
+  assert.match(visibleText(ruleA), /Exact places found/);
 
   const autoOff = openHtml([
     {
@@ -405,7 +409,7 @@ test("prefetch card displays Chinese labels for rule(a), rule(b) and net-negativ
       data: {
         input_id: "i-ao",
         reason_code: "net_negative_auto_off",
-        reason_label: "净收益为负，已自动关闭决策 API",
+        reason_label: "It cost more than it saved, so the decision API was switched off",
         reason: "近 3 轮预取净收益为负（覆盖 1 / 重复 2 / 未命中 2，净收益 -3），已自动关闭决策 API 分流",
       },
     },
@@ -415,11 +419,11 @@ test("prefetch card displays Chinese labels for rule(a), rule(b) and net-negativ
         input_id: "i-ao",
         action: "skipped",
         reason_code: "net_negative_auto_off",
-        reason_label: "净收益为负，已自动关闭决策 API",
+        reason_label: "It cost more than it saved, so the decision API was switched off",
       },
     },
   ]);
-  assert.match(visibleText(autoOff), /净收益为负，已自动关闭决策 API/);
+  assert.match(visibleText(autoOff), /It cost more than it saved, so the decision API was switched off/);
   assert.match(visibleText(autoOff), /净收益 -3/);
 });
 
@@ -427,7 +431,7 @@ test("run_code card separates JS completion from host outcomes, including deferr
   function summary(state: string, receipt: unknown, extra: Record<string, unknown> = {}) {
     const data = { name: "run_code", call_id: "rc", state, h_summary: { receipt }, ...extra };
     const events = [
-      { type: "tool.state", data: { name: "run_code", call_id: "rc", state: "running", rationale: "执行检查" } },
+      { type: "tool.state", data: { name: "run_code", call_id: "rc", state: "running", rationale: "run the checks" } },
       { type: "tool.state", data },
     ];
     assert.equal(toolActivity(events)[0].state, state);
@@ -440,22 +444,25 @@ test("run_code card separates JS completion from host outcomes, including deferr
   ];
   assert.match(
     summary("completed", { steps }, { replay_content_deferred: true }),
-    /脚本完成 命令曾失败（退出码 7） · 执行检查/,
+    /ScriptFinished Command failed \(exit code 7\) · run the checks/,
   );
-  assert.match(summary("completed", { preflight: "failed", applied_writes: 1 }), /脚本完成 预检失败 · 已写入 1 次/);
+  assert.match(
+    summary("completed", { preflight: "failed", applied_writes: 1 }),
+    /ScriptFinished Preflight failed · 1 write done/,
+  );
   assert.match(
     summary("failed", { preflight: "skipped", applied_writes: 5, unchanged_writes: 1 }),
-    /脚本失败 已写入 5 次 · 执行检查/,
+    /ScriptFailed 5 writes done · run the checks/,
   );
   assert.match(
     summary("completed", { steps: [{ tool: "verify_targets", status: "incomplete", exit_code: 0 }] }),
-    /定向验证不完整/,
+    /Check is incomplete/,
   );
-  assert.doesNotMatch(summary("completed", { preflight: "not_run" }), /预检/, "that no check ran is no news");
+  assert.doesNotMatch(summary("completed", { preflight: "not_run" }), /[Pp]reflight/, "that no check ran is no news");
   for (const receipt of [undefined, { preflight: "passed" }, { steps: [{ tool: "bash", status: "unknown" }] }]) {
     const line = summary("completed", receipt, { output: JSON.stringify({ receipt: { steps } }) });
-    assert.match(line, /完成 执行检查/);
-    assert.doesNotMatch(line, /失败|跳过|已写入/);
+    assert.match(line, /Finished run the checks/);
+    assert.doesNotMatch(line, /Failed|Skipped|writes? done/);
   }
 });
 
@@ -467,7 +474,7 @@ test("a closed group shows the marks of its steps and the total time", () => {
       call_id: "c1",
       name: "read",
       state: "completed",
-      rationale: "读 A",
+      rationale: "read A",
       duration_ms: 1200,
     }),
     runEvent(4, "tool.state", {
@@ -496,5 +503,5 @@ test("a closed group shows the marks of its steps and the total time", () => {
   assert.equal((summary.match(/class="tl-mark is-/g) ?? []).length, 3);
   assert.match(summary, /tl-mark is-failed/);
   assert.match(summary, /class="t tl-total"[^>]*>2\.0 s/);
-  assert.match(summary, /3 次操作/);
+  assert.match(summary, /3 actions/);
 });

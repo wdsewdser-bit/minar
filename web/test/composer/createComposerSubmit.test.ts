@@ -17,7 +17,7 @@ const { createComposerSubmit } = await load("/src/features/composer/createCompos
 const session = (session_id: string, fields: Partial<SessionView> = {}) =>
   ({ session_id, title: session_id, lastSeq: "4", events: [], ...fields }) as unknown as SessionView;
 const refused = () => new RpcError(-32000, "SESSION_BUSY", "turn.send", "SESSION_BUSY");
-const unanswered = () => new RpcUnconfirmedError("turn.send", "连接已断开");
+const unanswered = () => new RpcUnconfirmedError("turn.send", "No connection. Waiting for it to come back");
 const submit = { preventDefault() {} } as Event;
 
 type Sent = { method: string; params: Record<string, any>; commandId?: string };
@@ -94,7 +94,7 @@ async function withComposer(
       composerDrafts: drafts,
       sessionRevisions: new SessionRevisions(),
       homeWorkspace: () => "default",
-      createDefaultSession: async () => ({ sessionId: "new", title: "会话 1", seq: "1" }),
+      createDefaultSession: async () => ({ sessionId: "new", title: "Session 1", seq: "1" }),
       refreshSessionDirectory: async () => true,
       setSessionFilter: () => {},
       setSheet: () => {},
@@ -139,14 +139,28 @@ test("what keeps a message here is said, and the text stays", async () => {
     state().connection.status = status as AppState["connection"]["status"];
   };
   const cases: [text: string, overrides: Record<string, unknown>, why: string, prepare?: (s: any) => void][] = [
-    ["x", { ready: () => false }, "正在连接服务，当前消息未发出，请连接恢复后重试", offline("connecting")],
-    ["x", { ready: () => false }, "连接已断开，当前消息未发出，请等待重连后重试", offline("disconnected")],
-    ["x", { isUnsupported: () => true }, "当前服务不支持发送消息，未发出"],
+    [
+      "x",
+      { ready: () => false },
+      "Not sent: there is no connection yet. Try again when it is there",
+      offline("connecting"),
+    ],
+    [
+      "x",
+      { ready: () => false },
+      "Not sent: the connection is lost. Try again when it is back",
+      offline("disconnected"),
+    ],
+    ["x", { isUnsupported: () => true }, "Not sent: this server cannot send messages"],
     ["x", { catalogState: () => "pending" }, ROUTE_CHECKING_HINT],
     ["x", { activeSession: () => session("s1", { archived: true }) }, ARCHIVED_SEND_HINT],
-    [" ", {}, "请输入消息或添加附件后再发送"],
-    ["x", { authSession: () => ({ device_id: "other" }) }, "登录状态已变化，消息未发出。请重新连接。"],
-    ["x", { activeSession: () => null, creating: () => true }, "正在创建会话，请等待完成后再发送。"],
+    [" ", {}, "Write a message or add an attachment first"],
+    [
+      "x",
+      { authSession: () => ({ device_id: "other" }) },
+      "The sign-in has changed, so the message was not sent. Connect again.",
+    ],
+    ["x", { activeSession: () => null, creating: () => true }, "The session is being created. Send when it is there."],
   ];
   for (const [text, overrides, why, prepare] of cases)
     await withComposer(async ({ composer, sent, feedback, state }) => {
@@ -179,7 +193,7 @@ test("a refused message stays in the field, and the next try is a new request", 
     composer.setDelivery("steer");
     answers.push(refused);
     await composer.handleSendTurn(submit);
-    assert.equal(feedback(), "发送失败，请查看错误提示后重试");
+    assert.equal(feedback(), "Not sent. See the error and try again");
     assert.deepEqual(notices, ["turn.send: SESSION_BUSY"]);
     assert.equal(composer.composerText(), "hello");
     assert.equal(composer.sendingSince().s1, undefined, "nothing is waited for");
@@ -223,13 +237,13 @@ test("a message without an answer is given up when the server refuses its comman
     await composer.handleSendTurn(submit);
     await composer.handleSendTurn(submit);
     assert.equal(sent[1].commandId, sent[0].commandId);
-    assert.equal(feedback(), "无法确认上一条消息，请查看错误提示");
+    assert.equal(feedback(), "It is not known whether the last message arrived. See the error");
     assert.equal(composer.currentUnconfirmedSend(), undefined);
     assert.equal(composer.composerText(), "hello");
   });
 });
 
-test("an unanswered “继续” keeps its command for a retry instead of claiming it was not sent", async () => {
+test("an unanswered “Continue” keeps its command for a retry instead of claiming it was not sent", async () => {
   await withComposer(async ({ composer, sent, feedback, answers }) => {
     answers.push(unanswered);
     await composer.sendContinue();
@@ -245,7 +259,7 @@ test("an unanswered “继续” keeps its command for a retry instead of claimi
 
     answers.push(refused);
     await composer.sendContinue();
-    assert.match(feedback(), /“继续”未发出/, "a definite refusal still says it was not sent");
+    assert.match(feedback(), /“Continue” was not sent: /, "a definite refusal still says it was not sent");
     assert.equal(composer.currentUnconfirmedSend(), undefined);
   });
 });
@@ -260,13 +274,13 @@ test("one message at a time in a session, and after three seconds the page says 
     const sending = composer.handleSendTurn(submit);
     assert.equal(composer.sending(), true);
     await composer.handleSendTurn(submit);
-    assert.equal(feedback(), "上一条消息仍在发送中，请等待服务端确认后再发");
+    assert.equal(feedback(), "The last message is still on its way. Send again when the server has confirmed it");
     assert.equal(sent.length, 1);
     change({ activeSessionId: "s2" });
     assert.equal(composer.sending(), false, "another session can send");
     change({ activeSessionId: "s1" });
     mock.timers.tick(3000);
-    assert.match(feedback(), /^正在等待服务端确认发送/);
+    assert.match(feedback(), /^Waiting for the server to confirm the message/);
     finish();
     await sending;
     assert.equal(feedback(), "");
@@ -290,7 +304,7 @@ test("the first message waits in its session when the page went elsewhere meanwh
   let leave = () => {};
   const createDefaultSession = async () => {
     leave();
-    return { sessionId: "new", title: "会话 1", seq: "1" };
+    return { sessionId: "new", title: "Session 1", seq: "1" };
   };
   const from = async (away: (page: { change: (patch: Partial<AppState>) => void; owner: { id: string } }) => void) => {
     let result: { feedback: string; open: string | null; kept: string } | undefined;
@@ -309,7 +323,7 @@ test("the first message waits in its session when the page went elsewhere meanwh
     return result!;
   };
   assert.deepEqual(await from(({ change }) => change({ activeSessionId: "s2" })), {
-    feedback: "已创建「会话 1」，消息未发出，请回到该会话核对草稿后发送。",
+    feedback: "“Session 1” was created, but the message was not sent. Go to that session, check the draft and send it.",
     open: "s2",
     kept: "hello",
   });
@@ -317,14 +331,18 @@ test("the first message waits in its session when the page went elsewhere meanwh
     await from(({ owner }) => {
       owner.id = "other";
     }),
-    { feedback: "登录设备已变化，未继续发送。", open: null, kept: "" },
+    { feedback: "The signed-in device has changed, so nothing more was sent.", open: null, kept: "" },
   );
 });
 
 test("the files of the first message are uploaded to its session before it is sent", async (t) => {
   for (const [status, sent, feedback] of [
     [200, [["file"]], ""],
-    [500, [], "已创建「会话 1」，但附件上传失败，消息未发出；在附件上点“重试”后再发送。"],
+    [
+      500,
+      [],
+      "“Session 1” was created, but an attachment could not be uploaded, so the message was not sent. Press “Try again” at the attachment, then send.",
+    ],
   ] as const) {
     stubUploads(t, status);
     await withComposer(async (page) => {
@@ -347,14 +365,20 @@ test("a withdrawn message comes back into an empty field only", async () => {
       ({ session_id: "s1", text: "withdrawn", ...fields }) as TimelineMessage;
     for (const other of [message({ session_id: "s2" }), message({ contentDeferred: true })]) {
       composer.restoreWithdrawnDraft(other);
-      assert.equal(feedback(), "当前无法恢复这条消息，请切回原会话并检查正文或附件。");
+      assert.equal(
+        feedback(),
+        "This message cannot be put back here. Go to its session and check the text and the attachments.",
+      );
       assert.equal(composer.composerText(), "");
     }
     composer.restoreWithdrawnDraft(message());
-    assert.equal(feedback(), "已恢复到草稿，未发送");
+    assert.equal(feedback(), "Back in the draft, not sent");
     assert.equal(composer.composerText(), "withdrawn");
     composer.restoreWithdrawnDraft(message({ text: "another" }));
-    assert.equal(feedback(), "当前有草稿或发送操作，未覆盖。可以复制原文。");
+    assert.equal(
+      feedback(),
+      "There is a draft or a message on its way, so nothing was replaced. You can copy the text.",
+    );
     assert.equal(composer.composerText(), "withdrawn");
   });
 });

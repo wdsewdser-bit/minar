@@ -42,11 +42,11 @@ test("without a page every turn is rendered", () => {
   const events: DurableEvent[] = [];
   const messages: unknown[] = [];
   for (let i = 0; i < 60; i++) {
-    messages.push({ message_id: "u" + i, role: "user", text: "问题 " + i, created_at_ms: i * 10 });
+    messages.push({ message_id: "u" + i, role: "user", text: "question " + i, created_at_ms: i * 10 });
     messages.push({
       message_id: "a" + i,
       role: "assistant",
-      text: "回答 " + i,
+      text: "answer " + i,
       created_at_ms: i * 10 + 1,
       run_id: "r" + i,
     });
@@ -54,6 +54,6 @@ test("without a page every turn is rendered", () => {
   const html = renderToString(() => ReplayTimeline({ session: sessionWith(events, messages) }));
   assert.equal((html.match(/class="msg-slot"/g) ?? []).length, 120);
   assert.doesNotMatch(html, /msg-slot-idle/);
-  assert.match(html, /问题 0/);
-  assert.match(html, /回答 59/);
+  assert.match(html, /question 0/);
+  assert.match(html, /answer 59/);
 });

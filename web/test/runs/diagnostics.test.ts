@@ -96,6 +96,12 @@ test("compare only like-for-like price bases and time spans, preserve known zero
 });
 
 test("a bare error and an unavailable provider say what to check", () => {
-  assert.match(explainError("error"), /未提供具体原因/);
-  assert.match(explainError("capability unsupported: provider:chatgpt"), /模型通道/);
+  assert.match(
+    explainError("error"),
+    /The server gave no reason\. Look at the tool calls of this turn first, then check the provider\./,
+  );
+  assert.match(
+    explainError("capability unsupported: provider:chatgpt"),
+    /This model cannot be reached right now\. Check the provider again or choose another model/,
+  );
 });

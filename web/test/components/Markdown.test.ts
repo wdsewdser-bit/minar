@@ -109,7 +109,7 @@ test("code blocks show their language, a copy button and coloured tokens as text
     Markdown({ text: '\x60\x60\x60ts\nconst x = "<b>"; // note\n\x60\x60\x60\n\n\x60\x60\x60\nplain\n\x60\x60\x60' }),
   );
   assert.match(html, /md-code-lang[^>]*>(<!--[^>]*-->)*ts</);
-  assert.match(html, /<button[^>]*md-code-copy[^>]*>(<!--[^>]*-->)*复制/);
+  assert.match(html, /<button[^>]*md-code-copy[^>]*>(<!--[^>]*-->)*Copy/);
   assert.match(html, /<span[^>]*class="tk-kw"[^>]*>const<\/span>/);
   assert.match(html, /<span[^>]*class="tk-com"[^>]*>\/\/ note<\/span>/);
   assert.match(html, /tk-str[^>]*>&quot;&lt;b>&quot;|tk-str[^>]*>"&lt;b>"|tk-str[^>]*>&quot;&lt;b&gt;&quot;/);
@@ -272,7 +272,7 @@ test("a delta rebuilds only the block it touches", () => {
     setText(text() + delta);
     return before.map((node) => body.children.includes(node));
   };
-  assert.deepEqual(kept("继续"), [true, true, true, true, false]);
+  assert.deepEqual(kept("Continue"), [true, true, true, true, false]);
   assert.deepEqual(kept("\n\n新段"), [true, true, true, true, true]);
   assert.equal(textOf(body.children[5]), "新段");
   dispose();
@@ -306,7 +306,7 @@ test("a code block keeps its colours while it grows and colours the new part eve
   t.mock.timers.tick(100);
   assert.deepEqual(words(), ["let", "1", "let", "2", "let", "3"]);
   assert.ok(firstWord() === settled, "nor does the next colouring rebuild finished lines");
-  setText(text() + "\n```\n\n完");
+  setText(text() + "\n```\n\nDone");
   assert.deepEqual(words(), ["let", "1", "let", "2", "let", "3"], "a finished block is coloured right away");
   dispose();
 });

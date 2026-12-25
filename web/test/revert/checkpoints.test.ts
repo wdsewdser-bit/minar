@@ -15,13 +15,16 @@ test("the badge counts real checkpoints, and only when the server supports them"
       revertPreviewAvailable: true,
       ...props,
     });
-    const card = findAll(root, (node) => node.props.class === "panel-card" && textOf(node).startsWith("回退"))[0];
+    const card = findAll(root, (node) => node.props.class === "panel-card" && textOf(node).startsWith("Go back"))[0];
     const found = findAll(card, (node) => String(node.props.class).startsWith("micro-badge"))[0];
     dispose();
     return [textOf(found), String(found.props.class).includes("ok")];
   };
-  assert.deepEqual(badge({ session: session(["cp-1"]) }), ["就绪", true]);
-  assert.deepEqual(badge({ session: session([]) }), ["还没有检查点", false]);
-  assert.deepEqual(badge({ session: null }), ["还没有检查点", false]);
-  assert.deepEqual(badge({ session: session(["cp-1"]), revertPreviewAvailable: false }), ["当前服务不支持", false]);
+  assert.deepEqual(badge({ session: session(["cp-1"]) }), ["Ready", true]);
+  assert.deepEqual(badge({ session: session([]) }), ["No checkpoint yet", false]);
+  assert.deepEqual(badge({ session: null }), ["No checkpoint yet", false]);
+  assert.deepEqual(badge({ session: session(["cp-1"]), revertPreviewAvailable: false }), [
+    "Not supported by this server",
+    false,
+  ]);
 });

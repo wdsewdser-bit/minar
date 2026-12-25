@@ -46,10 +46,10 @@ test("a list that could not be loaded names the children it is missing and can b
   });
   t.after(dispose);
   const text = textOf(root);
-  assert.match(text, /列表加载失败.*timeout/);
-  assert.match(text, /服务端记录了 2 个子代理/);
-  assert.doesNotMatch(text, /暂无子代理记录/);
-  click(button(root, "重试"));
+  assert.match(text, /The list could not be loaded: timeout/);
+  assert.match(text, /The server knows 2 subagents, but only 0 arrived here\. Press “Refresh”\./);
+  assert.doesNotMatch(text, /This session has not used any subagents yet/);
+  click(button(root, "Try again"));
   assert.equal(retries, 1);
 });
 
@@ -77,15 +77,15 @@ test("a full text that could not be loaded keeps the preview and can be retried"
   t.after(dispose);
   const alerts = () => findAll(root, (node) => node.props.role === "alert").map(textOf);
 
-  click(button(root, "加载完整正文"));
+  click(button(root, "Load the full text"));
   await settle();
-  assert.match(alerts().join(), /正文加载失败.*timeout/);
+  assert.match(alerts().join(), /The text could not be loaded: .*timeout/);
   assert.match(textOf(root), /REPORT-PREVIEW/);
-  click(button(root, "重试加载完整正文"));
+  click(button(root, "Try to load the full text again"));
   await settle();
   assert.match(textOf(root), /and the conclusion/);
   assert.deepEqual(alerts(), []);
-  assert.equal(button(root, "加载完整正文"), undefined);
+  assert.equal(button(root, "Load the full text"), undefined);
   assert.deepEqual(asked, [
     ["child", "m1"],
     ["child", "m1"],
@@ -114,9 +114,9 @@ test("the open task of a subagent that has ended leads to its ledger", (t) => {
     detail(events, { onTab: (tab: string) => tabs.push(tab) }),
   );
   t.after(dispose);
-  click(button(root, "进行中 · Port the parser — 下一步：tests"));
+  click(button(root, "In progress · Port the parser — next: tests"));
   assert.deepEqual(tabs, ["ledger"]);
-  const tab = findAll(root, (node) => node.props.role === "tab").find((node) => /账本 1/.test(textOf(node)));
+  const tab = findAll(root, (node) => node.props.role === "tab").find((node) => /Ledger 1/.test(textOf(node)));
   assert.deepEqual(focused, [tab?.props.id]);
 });
 
@@ -139,7 +139,7 @@ test("the work of an earlier round is built when somebody opens it", (t) => {
   const { root, dispose } = mountWith(nodes, SubagentDetail, detail(events));
   t.after(dispose);
   const earlier = findAll(root, (node) => /cs-earlier/.test(node.props.class ?? ""))[0];
-  assert.match(textOf(earlier), /第 1 轮.*1 次工具/);
+  assert.match(textOf(earlier), /Turn 1.*1 tool call/);
   assert.doesNotMatch(textOf(earlier), /first conclusion/);
   earlier.props.onToggle({ currentTarget: { open: true } });
   assert.match(textOf(earlier), /first task.*first conclusion/s);

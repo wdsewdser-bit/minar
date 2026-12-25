@@ -20,7 +20,10 @@ test("stored servers that cannot be read are reported until new ones are saved",
   t.after(dispose);
   const alerts = () => findAll(root, (node) => node.props.role === "alert").map((node) => textOf(node));
   await mcp.refresh();
-  assert.match(alerts().join("|"), /没有启动任何 MCP 服务器（missing field `command`）/);
+  assert.match(
+    alerts().join("|"),
+    /The saved MCP settings cannot be read, so no MCP server was started \(missing field `command`\)\. When you save new ones, the old content is kept in the database/,
+  );
   mcp.editNewServer({ name: "docs", command: "docs" });
   mcp.addServer();
   await mcp.saveItems()[0].run();

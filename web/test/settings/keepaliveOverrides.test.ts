@@ -66,25 +66,28 @@ test("a text that is no value or an interval beyond the cache lifetime is explai
     const result = editOverride(...change);
     return result.ok ? "" : result.error;
   };
-  assert.match(error(config, "ttl", provider, "soon"), /请输入秒数/);
-  assert.match(error(config, "ttl", provider, "20"), /需为 0（关闭）或 31~604800 秒/);
-  assert.match(error(config, "count", model, "-1"), /保活次数/);
-  assert.match(error(config, "interval", model, "1h"), /必须小于对应缓存时间（1h）/);
+  assert.match(
+    error(config, "ttl", provider, "soon"),
+    /Enter seconds, or a number with m or h \(such as 300, 5m or 1h\)/,
+  );
+  assert.match(error(config, "ttl", provider, "20"), /It must be 0 \(off\) or 31 to 604800 seconds/);
+  assert.match(error(config, "count", model, "-1"), /whole number from 0 to 10000/);
+  assert.match(error(config, "interval", model, "1h"), /The interval must be shorter than the cache lifetime \(1h\)/);
   const short = edit(config, "ttl", provider, "5m");
-  assert.match(error(short, "interval", model, "5m"), /必须小于对应缓存时间（5m）/);
+  assert.match(error(short, "interval", model, "5m"), /The interval must be shorter than the cache lifetime \(5m\)/);
   assert.equal(error(edit(short, "ttl", model, "1h"), "interval", model, "5m"), "", "the model has its own lifetime");
 });
 
 test("an empty field shows what it stands for", () => {
   const shown = (from: CacheKeepaliveConfig, target: typeof provider | typeof model) =>
     FIELDS.map((field) => overridePlaceholder(from, field, target));
-  assert.deepEqual(shown(config, provider), ["缓存 1h", "继承 4m", "次数 3"]);
-  assert.deepEqual(shown(config, model), ["继承 1h", "继承 4m", "继承 3"]);
+  assert.deepEqual(shown(config, provider), ["cache 1h", "default 4m", "up to 3"]);
+  assert.deepEqual(shown(config, model), ["default 1h", "default 4m", "default 3"]);
   let next = edit(config, "count", provider, "9");
   next = edit(next, "interval", provider, "10m");
-  assert.deepEqual(shown(next, model), ["继承 1h", "继承 10m", "继承 9"]);
+  assert.deepEqual(shown(next, model), ["default 1h", "default 10m", "default 9"]);
   next = edit(next, "ttl", provider, "5m");
-  assert.deepEqual(shown(next, model), ["继承 5m", "自动 245s", "继承 9"], "10 minutes do not fit into 5");
+  assert.deepEqual(shown(next, model), ["default 5m", "auto 245s", "default 9"], "10 minutes do not fit into 5");
 });
 
 test("newer limits of a model stay unless they were edited", () => {

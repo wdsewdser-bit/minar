@@ -90,14 +90,14 @@ test("a tier is bound again, and the classic preset switches every feature off",
   assert.equal(rpcParams.tier, "med");
   assert.equal(buildTierSetParams("project", med, "workspace-1").id, "workspace-1");
   assert.equal(buildTierSetParams("machine", med, "workspace-1").id, undefined);
-  assert.throws(() => buildTierSetParams("project", med), /工作区 ID/);
+  assert.throws(() => buildTierSetParams("project", med), /its working directory is not known/);
   assert.deepEqual(rpcParams.primary, {
     provider_id: "claude",
     model_id: "sonnet",
     default_thinking: "high",
   });
 
-  // One-click switch to vanilla_classic (原生经典模式)
+  // One-click switch to vanilla_classic
   const vanilla = applyPreset("vanilla_classic");
   assert.equal(detectPreset(vanilla), "vanilla_classic");
   assert.equal(vanilla.enable_prefetch, false);

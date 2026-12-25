@@ -29,17 +29,26 @@ test("image-only send references uploaded IDs, never base64", async () => {
 });
 
 test("unsupported vision blocks before send; AGY warns only when gateway is off", () => {
-  assert.match(visionNotice("deepseek", "deepseek-flash", false)!, /不支持看图/);
-  assert.match(visionNotice("agy", "gemini", true)!, /图片未送达/);
-  assert.match(visionNotice("agy", "gemini-4-neon", true, false)!, /图片未送达/);
+  assert.match(
+    visionNotice("deepseek", "deepseek-flash", false)!,
+    /This model cannot see pictures\. Choose one that can, then send again/,
+  );
+  assert.match(visionNotice("agy", "gemini", true)!, /Picture not delivered/);
+  assert.match(visionNotice("agy", "gemini-4-neon", true, false)!, /Picture not delivered/);
   assert.equal(visionNotice("agy", "gemini-4-neon", true, true), undefined);
-  assert.match(visionNotice("agy", "gemini-4-neon", false, true)!, /不支持看图/);
+  assert.match(
+    visionNotice("agy", "gemini-4-neon", false, true)!,
+    /This model cannot see pictures\. Choose one that can, then send again/,
+  );
   assert.equal(visionNotice("claude-bridge", "claude-haiku-5-5", true), undefined);
 });
 
 test("limits and unsupported image formats are actionable", () => {
   assert.match(fileError({ size: 6 * 1024 * 1024, type: "image/png", name: "a.png" })!, /5 MiB/);
-  assert.match(fileError({ size: 1, type: "image/svg+xml", name: "a.svg" })!, /仅支持/);
+  assert.match(
+    fileError({ size: 1, type: "image/svg+xml", name: "a.svg" })!,
+    /Pictures must be PNG, JPEG, GIF or WebP/,
+  );
   assert.match(fileError({ size: 21 * 1024 * 1024, type: "application/pdf", name: "a.pdf" })!, /20 MiB/);
   assert.equal(fileError({ size: 1, type: "text/plain", name: "a.txt" }), undefined);
   assert.equal(
@@ -113,14 +122,20 @@ test("failed send preserves attachments and text for retry", async () => {
 
 test("full disk and specific upload errors are reported clearly", async () => {
   const { uploadError } = await import("../../src/features/attachments/attachments.ts");
-  assert.match(uploadError(500, '{"error":{"code":-1,"message":"STORAGE_FULL"}}'), /磁盘空间不足/);
-  assert.match(uploadError(400, '{"error":{"code":-32602,"message":"ATTACHMENT_QUOTA_EXCEEDED"}}'), /配额上限/);
+  assert.match(
+    uploadError(500, '{"error":{"code":-1,"message":"STORAGE_FULL"}}'),
+    /The disk of the server is nearly full: at least 1 GB must stay free on the data drive\. Free some space, then try again/,
+  );
+  assert.match(
+    uploadError(400, '{"error":{"code":-32602,"message":"ATTACHMENT_QUOTA_EXCEEDED"}}'),
+    /This session has reached its limit for attachments \(200 files or 200 MiB\)\. Start a new session to send more/,
+  );
   assert.match(uploadError(400, '{"error":{"code":-32602,"message":"IMAGE_TOO_LARGE"}}'), /5 MiB/);
   assert.match(
     uploadError(400, '{"error":{"code":-32602,"message":"UNSUPPORTED_IMAGE_FORMAT"}}'),
-    /PNG\/JPEG\/GIF\/WebP/,
+    /PNG, JPEG, GIF and WebP/,
   );
-  assert.match(uploadError(500, "<html>"), /上传失败（500）/);
+  assert.match(uploadError(500, "<html>"), /Not uploaded \(500\)/);
 });
 
 test("turn.send retries DRAINING with the same command id, then succeeds", async () => {

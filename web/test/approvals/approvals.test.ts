@@ -32,11 +32,14 @@ test("inbox lookup only reads the snapshot and does not confuse missing response
   };
   assert.deepEqual(await readApprovalInbox(fetch(empty)), empty);
   assert.deepEqual(await readApprovalInbox(fetch(nonempty)), nonempty);
-  await assert.rejects(readApprovalInbox(fetch(null)), /格式不匹配/);
-  await assert.rejects(readApprovalInbox(fetch({ ...empty, items: [null] })), /格式不匹配/);
+  await assert.rejects(readApprovalInbox(fetch(null)), /The list of approvals has an unknown format/);
+  await assert.rejects(
+    readApprovalInbox(fetch({ ...empty, items: [null] })),
+    /The list of approvals has an unknown format/,
+  );
   await assert.rejects(
     readApprovalInbox(fetch({ ...empty, items: [{ ...nonempty.items[0], pending_count: 0 }] })),
-    /格式不匹配/,
+    /The list of approvals has an unknown format/,
   );
 });
 
@@ -132,9 +135,9 @@ test("the narrow rule comes first, and lasting ones need the right to set them",
   };
   const command = { action: "h.bash", suggested_rule: { command_prefix: "cargo test" } };
   const shell = card(command);
-  assert.match(textOf(shell.root), /运行命令/);
+  assert.match(textOf(shell.root), /Run a command/);
   assert.ok(!textOf(shell.root).includes("h.bash"), "scripts ask under the same plain name");
-  assert.deepEqual(shell.labels, ["允许一次", "总是允许 cargo test", "总是允许运行命令", "拒绝"]);
+  assert.deepEqual(shell.labels, ["Allow once", "Always allow cargo test", "Always allow: Run a command", "Reject"]);
   for (const button of shell.buttons) button.props.onClick();
   assert.deepEqual(replies, [
     ["p1", "once"],
@@ -145,15 +148,20 @@ test("the narrow rule comes first, and lasting ones need the right to set them",
   shell.dispose();
 
   const edit = card({ action: "h.apply_patch", suggested_rule: { directory: "D:\\work\\app\\src" } });
-  assert.deepEqual(edit.labels, ["允许一次", "总是允许改 …\\src", "总是允许修改文件", "拒绝"]);
+  assert.deepEqual(edit.labels, [
+    "Allow once",
+    "Always allow changes in …\\src",
+    "Always allow: Change a file",
+    "Reject",
+  ]);
   assert.match(String(edit.buttons[1].props.title), /D:\\work\\app\\src/, "the full folder is one hover away");
   edit.dispose();
 
   const plain = card({ action: "mcp__files__write" });
-  assert.deepEqual(plain.labels, ["允许一次", "本会话总是允许", "拒绝"]);
+  assert.deepEqual(plain.labels, ["Allow once", "Always allow in this session", "Reject"]);
   plain.dispose();
   const viewer = card(command, false);
-  assert.deepEqual(viewer.labels, ["允许一次", "拒绝"], "the server refuses a lasting rule from this device");
+  assert.deepEqual(viewer.labels, ["Allow once", "Reject"], "the server refuses a lasting rule from this device");
   viewer.dispose();
 });
 

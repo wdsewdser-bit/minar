@@ -12,18 +12,18 @@ const { ReplayTimeline } = await load("/test/replay/ReplayTimeline.tsx");
 
 const text = "已完成微事务 [#19174~#22031]:\n- 操作说明 (Rationale): x\n# not a heading";
 
-test("识别 rewind_squash 系统摘要并生成折叠标题", () => {
+test("a rewind_squash summary is recognized and gets a title for its fold", () => {
   const info = squashInfo({ role: "system", message_id: "squash_19174_22031", text });
   assert.deepEqual(info, { from: "19174", through: "22031", steps: 2858 });
-  assert.equal(squashLabel(info!), "已折叠 #19174~#22031 的 2858 步操作");
+  assert.equal(squashLabel(info!), "2858 folded steps #19174~#22031");
 });
 
-test("非系统或普通系统消息不折叠；仅 id 匹配时仍折叠", () => {
+test("other messages are not folded; a matching id alone is enough", () => {
   assert.equal(squashInfo({ role: "assistant", text }), undefined);
   assert.equal(squashInfo({ role: "system", message_id: "m1", text: "hello" }), undefined);
   const byId = squashInfo({ role: "system", message_id: "squash_1_2", text: "[ref:abc]" });
-  assert.equal(squashLabel(byId!), "已折叠 #1~#2 的 2 步操作");
-  assert.equal(squashLabel(squashInfo({ role: "system", message_id: "squash_x", text: "" })!), "已折叠 #?~#? 的操作");
+  assert.equal(squashLabel(byId!), "2 folded steps #1~#2");
+  assert.equal(squashLabel(squashInfo({ role: "system", message_id: "squash_x", text: "" })!), "Folded steps #?~#?");
 });
 
 test("a summary of earlier steps is one closed line that opens to its plain text", () => {
@@ -41,7 +41,7 @@ test("a summary of earlier steps is one closed line that opens to its plain text
   const view = () => htmlOf(() => ReplayTimeline({ session }));
   const closed = view();
   assert.match(closed, /<details class="fold act squash-summary"><summary>/);
-  assert.match(closed, /已折叠 #19174~#22031 的 2858 步操作/);
+  assert.match(closed, /2858 folded steps #19174~#22031/);
   assert.doesNotMatch(closed, /not a heading/);
   setFoldOpen("msg:squash_19174_22031", true);
   assert.match(view(), /<pre class="fold-body">[^<]*\n# not a heading<\/pre>/, "no Markdown");
