@@ -37,7 +37,6 @@ fn read_returns_blake3_digest_slice_and_outline() {
     assert_eq!(outline[1]["line"], 5);
 }
 
-#[cfg(windows)]
 #[test]
 fn large_host_read_keeps_both_ends_and_full_digest() {
     let fx = TestFixture::new();
