@@ -221,7 +221,7 @@ export const common = {
     "{method}: CAPABILITY_UNSUPPORTED（服务端暂不支持）",
   "The new window failed: {error}": "换窗失败：{error}",
   "unknown error": "未知错误",
-  "New windows inside a Claude turn are off": "Claude 回合内换窗未启用",
+  "New windows inside a turn are off": "回合内换窗未启用",
   "AGY is starting": "AGY 启动中",
   "The session was rebuilt with the earlier context": "已用回退上下文重建会话",
   "The model was changed and the session rebuilt": "已切换模型并重建会话",

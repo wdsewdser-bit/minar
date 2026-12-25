@@ -237,9 +237,11 @@ impl ClaudeBridge {
             .ok_or_else(|| ProviderError::Protocol { message: "Claude turn no longer active".into() })
     }
 
+    /// The running turns that this bridge can hand over by itself: session and run.
     pub fn hot_active_turns(&self) -> Vec<(String, String)> {
         let turns = self.active_turns.lock().unwrap();
-        turns.iter().map(|(sid, turn)| (sid.clone(), turn.control.run_id().to_owned())).collect()
+        let parks = turns.iter().filter(|(_, turn)| turn.can_park);
+        parks.map(|(sid, turn)| (sid.clone(), turn.control.run_id().to_owned())).collect()
     }
 
     pub fn hot_is_parked(&self, sid: &str, run: &str, id: u64) -> bool {

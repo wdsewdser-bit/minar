@@ -1,22 +1,26 @@
-//! A window keeps the tools it began with. Their list is the start of every request: when an update of this service
-//! changes a text in it, the model has to read the whole conversation again. So the changed tools come with the next
-//! window.
+//! A window keeps the tools it began with, and the line of the system prompt that names them. Both are the start of every
+//! request: when an update of this service changes a text in them, the model has to read the whole conversation again. So
+//! the changes come with the next window.
 //!
 //! The row `stable_tools:<session>` says which list a window has. Most sessions share the same few lists, so a list is a
 //! row of its own, under its digest.
 
 use super::*;
-use crate::bridge_mcp::PinnedBridgeCatalog;
+use crate::bridge_mcp::{window, PinnedBridgeCatalog};
+use harness_context::{sent_tool_surface_line, tool_surface_line};
 use harness_store::{meta, StoreError};
 use harness_tools::mcp::is_mcp_tool_name;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
+/// How long the cache of a Claude conversation lives at most without a request.
+const CACHE_LIFE_MS: i64 = 3_600_000;
+
 /// Within one process only the user changes the tools of a session, with a switch or a server, and that is at once.
 static PROCESS: LazyLock<String> = LazyLock::new(|| format!("{}-{}", std::process::id(), auth::now_ms()));
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct Record {
     /// The process that made the list.
     process: String,
@@ -27,103 +31,177 @@ struct Record {
     switches: Switches,
     /// The digest of the list.
     list: String,
+    /// The line of the system prompt that names the tools. The first versions did not write it down.
+    #[serde(default)]
+    line: Option<String>,
     /// Whether the agent file of AGY says what the tools do. A version that does not note it wrote only their signatures.
     #[serde(default)]
     described: bool,
 }
 
 /// What the user decided about the tools of a session.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct Switches {
-    /// As the session stores them. An update that brings a new switch does not change this text.
+    /// As the session stores them.
     features: String,
     ultra: bool,
     mistake_notes: bool,
 }
 
-impl Record {
-    fn has_the_cache_of(&self, other: &Self) -> bool {
-        (self.channel, &self.model, self.window, &self.switches)
-            == (other.channel, &other.model, other.window, &other.switches)
+impl Switches {
+    /// An update may store a new switch, or an old one under another name. What counts is how this version reads them.
+    fn say_the_same_as(&self, other: &Self) -> bool {
+        let read = |stored: &str| serde_json::from_str::<HarnessFeatures>(stored).ok();
+        (self.ultra, self.mistake_notes) == (other.ultra, other.mistake_notes)
+            && (self.features == other.features
+                || read(&self.features).is_some_and(|features| Some(features) == read(&other.features)))
     }
 }
 
+impl Record {
+    fn has_the_cache_of(&self, other: &Self) -> bool {
+        (self.channel, &self.model, self.window) == (other.channel, &other.model, other.window)
+            && self.switches.say_the_same_as(&other.switches)
+    }
+
+    /// The record as it stands for the current window. The bridge of the Claude SDK opens windows inside a turn, with the
+    /// tools of the turn, and nobody notes that. The next window of such a session comes from a turn again, so it would keep
+    /// its tools for good. It takes new ones when its cache is gone: then they cost nothing.
+    fn for_window(mut self, db: &rusqlite::Connection, session: &str, window: u64) -> rusqlite::Result<Option<Self>> {
+        if opened_by_bridge(db, session, window)? && !cache_may_live(db, session)? {
+            return Ok(None);
+        }
+        if self.window < window && only_bridge_opened_windows(db, session, self.window)? {
+            self.window = window;
+        }
+        Ok(Some(self))
+    }
+}
+
+/// What the requests of a window say about tools.
+pub(super) struct Kept {
+    /// The tools to offer instead of those that were made for the request.
+    pub tools: Option<Vec<Value>>,
+    /// The line of the system prompt that names the tools. `None`: the prompt is the one of the parent and stays as it is.
+    pub line: Option<String>,
+}
+
 impl Step {
-    /// The tools that this request offers instead of those `made` for it: the ones its window began with, if only an
-    /// update of the service made a difference. A child ends soon and starts with a list of its own or of its parent.
-    pub(super) async fn keep_tools(&self, made: &[Value]) -> Option<Vec<Value>> {
-        let store = self.store().filter(|_| self.child.is_none())?;
-        let saved = match self.find_tools(store, made) {
-            Ok(Found::Kept(tools)) => return Some(tools),
-            Ok(Found::Same) => return None,
-            Ok(Found::New(record)) => save(store, &self.ids.session, record, made).await,
-            Err(error) => Err(error),
+    /// The tools that this request offers and how it names them: as its window began, if only an update of the service
+    /// made a difference to the tools `made` for it.
+    pub(super) async fn keep_tools(&self, made: &[Value]) -> Kept {
+        let fresh = || Kept { tools: None, line: Some(tool_surface_line(made)) };
+        let Some(store) = self.store() else { return fresh() };
+        let (kept, saved) = match self.find_tools(store, made) {
+            Ok((kept, Some(record))) => (kept, save(store, &self.ids.session, record, made).await),
+            Ok((kept, None)) => (kept, Ok(())),
+            Err(error) => (fresh(), Err(error)),
         };
         if let Err(error) = saved {
             // The request goes out with the tools of this process. That is right, and at worst it costs the cache once.
             eprintln!("the tools of the window of {} are not on record: {error}", self.ids.session);
         }
-        None
+        kept
     }
 
     /// `keep_tools` for a list that a program gets from the MCP server.
-    pub(super) async fn keep_catalog(&self, made: PinnedBridgeCatalog) -> PinnedBridgeCatalog {
+    pub(super) async fn keep_catalog(&self, made: PinnedBridgeCatalog) -> (PinnedBridgeCatalog, Option<String>) {
         let kept = self.keep_tools(&made.tools).await;
-        kept.and_then(|tools| self.plan.bridge_mcp.pin_list(&self.ids.session, tools)).unwrap_or(made)
+        let tools = kept.tools.and_then(|tools| self.plan.bridge_mcp.pin_list(&self.ids.session, tools));
+        (tools.unwrap_or(made), kept.line)
     }
 
     /// Whether the agent file of AGY, which is the start of every request as well, may describe the tools. Ask this after
     /// `keep_catalog`, which puts a new window on record.
     pub(super) fn describes_tools(&self) -> bool {
-        let Some(store) = self.store().filter(|_| self.child.is_none()) else { return true };
+        let Some(store) = self.store() else { return true };
         let key = record_key(&self.ids.session);
         let record: Option<Record> = store.read_with(|db| Ok(meta::get(db, &key).ok().flatten())).ok().flatten();
         record.is_none_or(|record| record.described)
     }
 
-    fn find_tools(&self, store: &Store, made: &[Value]) -> std::result::Result<Found, StoreError> {
+    /// What the window goes on with, and its record if that has to be written.
+    fn find_tools(&self, store: &Store, made: &[Value]) -> std::result::Result<(Kept, Option<Record>), StoreError> {
         let sid = &self.ids.session;
-        let switches = |features| Switches {
-            features,
-            ultra: self.ultra_root,
-            mistake_notes: machine_mistake_notes_enabled(store),
-        };
-        let (old, window, features) = store.read_with(|db| {
+        let (old, recorded, window, answered, features) = store.read_with(|db| {
             let features = db.query_row("SELECT features_json FROM session WHERE id=?1", [sid], |row| row.get(0));
             // A record that this version cannot read is as good as none.
             let old: Option<Record> = meta::get(db, &record_key(sid)).ok().flatten();
-            Ok((old, window_of(db, sid)?, features.optional()?.unwrap_or_default()))
+            let window = window_of(db, sid)?;
+            let recorded = old.as_ref().map(|old| old.window);
+            let old = old.map(|old| old.for_window(db, sid, window)).transpose()?.flatten();
+            Ok((old, recorded, window, has_an_answer(db, sid, window)?, features.optional()?.unwrap_or_default()))
         })?;
-        let now = Record {
+        // A window is on record before its first answer, unless an older version began it that made no record. Its children
+        // of AGY left nothing about their requests but the conversation that they go on with.
+        let began_before = || answered || self.load_resume_ref().is_ok_and(|conversation| conversation.is_some());
+        let without_record = recorded.is_none() && began_before();
+        let record = Record {
             process: PROCESS.clone(),
             channel: self.plan.channel,
             model: self.identity.model_id.clone(),
             window,
-            switches: switches(features),
+            switches: Switches {
+                features,
+                ultra: self.ultra_root,
+                mistake_notes: machine_mistake_notes_enabled(store),
+            },
             list: blake3::hash(&serde_json::to_vec(made)?).to_hex().to_string(),
-            described: true,
+            line: None,
+            described: !without_record,
         };
-        let Some(old) = old else { return Ok(Found::New(now)) };
-        if old.has_the_cache_of(&now) {
-            if old.list == now.list {
-                return Ok(Found::Same);
-            }
-            if old.process != now.process {
+        // The record of the window, its tools where they are not those made now, and whether they are the ones on record.
+        let known = match old.filter(|old| old.has_the_cache_of(&record)) {
+            Some(old) if old.list == record.list => Some((old, None, true)),
+            Some(old) if old.process != record.process => {
                 let stored: Option<Vec<Value>> = store.read_with(|db| meta::get(db, &list_key(&old.list)))?;
-                if let Some(tools) = stored.and_then(|stored| merge(&stored, made)) {
-                    return Ok(Found::Kept(tools));
-                }
+                stored.and_then(|stored| {
+                    let tools = merge(&stored, made)?;
+                    let same_list = tools == stored;
+                    Some((old, Some(tools), same_list))
+                })
             }
-        }
-        Ok(Found::New(now))
-    }
-}
+            _ => None,
+        };
+        let is_new = known.is_none();
+        let (mut record, tools, same_list) = known.unwrap_or((record, None, true));
 
-enum Found {
-    /// The list that the window has is the one made for this request.
-    Same,
-    Kept(Vec<Value>),
-    New(Record),
+        let offered = tools.as_deref().unwrap_or(made);
+        let line = match &record.line {
+            _ if window == 0 && self.child.as_ref().is_some_and(|child| child.inherits_prompt) => None,
+            Some(line) if same_list => Some(line.clone()),
+            None if same_list && (!is_new || without_record) => Some(self.older_line(store, window, offered)?),
+            _ => Some(tool_surface_line(offered)),
+        };
+        let write = is_new || recorded != Some(record.window) || (same_list && record.line != line);
+        if same_list {
+            record.line.clone_from(&line);
+        }
+        Ok((Kept { tools, line }, write.then_some(record)))
+    }
+
+    /// The line of a window that an older version began, which did not write it down.
+    fn older_line(&self, store: &Store, window: u64, tools: &[Value]) -> std::result::Result<String, StoreError> {
+        // Some channels have the prompt of the last request on record.
+        let prompt = match store.read_with(|db| Ok(last_prompt(db, &self.ids.session, window)?))? {
+            Some(blob) => store.get_blob(&blob)?,
+            None => None,
+        };
+        let prompt = prompt.map(|text| String::from_utf8_lossy(&text).into_owned()).unwrap_or_default();
+        Ok(sent_tool_surface_line(&prompt).map_or_else(|| self.line_before_1_0(tools), str::to_owned))
+    }
+
+    /// How an older version named these tools. On the Claude SDK it left out those of a window that the bridge can change
+    /// inside a turn.
+    fn line_before_1_0(&self, tools: &[Value]) -> String {
+        let new_window = |tool: &Value| {
+            let actions = tool["inputSchema"]["properties"]["action"]["enum"].as_array();
+            tool["name"] == "context" && actions.is_some_and(|actions| actions.iter().any(|action| action == "new"))
+        };
+        let by_bridge = self.plan.channel == ChannelKind::ClaudeSdk && tools.iter().any(new_window);
+        let named = |tool: &&Value| !by_bridge || !tool["name"].as_str().is_some_and(window::tool);
+        tool_surface_line(tools.iter().filter(named))
+    }
 }
 
 fn record_key(session: &str) -> String {
@@ -144,6 +222,60 @@ fn window_of(db: &rusqlite::Connection, session: &str) -> rusqlite::Result<u64> 
         [session],
         |row| row.get(0),
     )
+}
+
+/// Whether the bridge of the Claude SDK opened this window.
+fn opened_by_bridge(db: &rusqlite::Connection, session: &str, window: u64) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND seq=?2 AND type='context.bridge_handoff')",
+        (session, window),
+        |row| row.get(0),
+    )
+}
+
+/// Whether that bridge opened every window after this one. The actor notes such a window with two events of one epoch.
+fn only_bridge_opened_windows(db: &rusqlite::Connection, session: &str, after: u64) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM event w WHERE w.stream_id=?1 AND w.type='context.activated' AND w.seq>?2
+            AND json_extract(w.payload_json,'$.reason')='skeletal_handoff'
+            AND NOT EXISTS(SELECT 1 FROM event b WHERE b.stream_id=?1 AND b.type='context.bridge_handoff' AND b.seq>?2
+                AND json_extract(b.payload_json,'$.epoch_id')=json_extract(w.payload_json,'$.epoch_id')))",
+        (session, after),
+        |row| row.get(0),
+    )
+}
+
+/// Whether the provider may have the cache of a Claude conversation yet, by the last time a request can have gone out.
+fn cache_may_live(db: &rusqlite::Connection, session: &str) -> rusqlite::Result<bool> {
+    let last: Option<i64> = db
+        .query_row(
+            "SELECT at_ms FROM event WHERE stream_id=?1 AND type IN ('run.finished', 'usage.recorded', 'cache.keepalive')
+             ORDER BY seq DESC LIMIT 1",
+            [session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(last.is_some_and(|at_ms| auth::now_ms() - at_ms < CACHE_LIFE_MS))
+}
+
+/// Whether the model has answered a request of the window that this event opened.
+fn has_an_answer(db: &rusqlite::Connection, session: &str, window: u64) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND type IN ('usage.recorded', 'system.prompt') AND seq>?2)",
+        (session, window),
+        |row| row.get(0),
+    )
+}
+
+/// The blob with the system prompt of the last request in this window.
+fn last_prompt(db: &rusqlite::Connection, session: &str, window: u64) -> rusqlite::Result<Option<String>> {
+    db.query_row(
+        "SELECT json_extract(payload_json,'$.prompt_hash') FROM event
+         WHERE stream_id=?1 AND type='system.prompt' AND seq>?2 ORDER BY seq DESC LIMIT 1",
+        (session, window),
+        |row| row.get(0),
+    )
+    .optional()
 }
 
 /// The tools of the service as the window knows them, with the present ones of the servers of the user. `None` when the

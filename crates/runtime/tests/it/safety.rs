@@ -382,12 +382,12 @@ async fn a_refusal_on_a_client_ends_the_turn_where_the_session_never_changes_its
 
 #[tokio::test]
 async fn a_refusal_on_a_client_that_keeps_its_conversation_goes_on_in_a_new_window() {
-    for (channel, enable_claude_in_turn_handoff) in CLIENTS {
+    for (channel, enable_in_turn_handoff) in CLIENTS {
         for blocked in
             [blocked_after("PARTIAL-BLOCKED-TEXT", SAFEGUARDS), refusal_script("PARTIAL-BLOCKED-TEXT", "refusal", None)]
         {
-            let case = format!("{channel:?}, in a turn: {enable_claude_in_turn_handoff}");
-            let features = HarnessFeatures { enable_claude_in_turn_handoff, ..HarnessFeatures::default() };
+            let case = format!("{channel:?}, in a turn: {enable_in_turn_handoff}");
+            let features = HarnessFeatures { enable_in_turn_handoff, ..HarnessFeatures::default() };
             let scripts = vec![blocked, FakeStepScript::text("continued")];
             let (_tmp, backend, _tools, handle) = fixture_with(features, channel, "safety-client", scripts);
             let out = handle.submit_turn(TurnRequest::new("do it")).await.unwrap();
@@ -408,8 +408,8 @@ async fn a_refusal_on_a_client_that_keeps_its_conversation_goes_on_in_a_new_wind
 
 #[tokio::test]
 async fn a_second_refusal_in_the_new_window_of_a_client_ends_the_turn() {
-    for (channel, enable_claude_in_turn_handoff) in CLIENTS {
-        let features = HarnessFeatures { enable_claude_in_turn_handoff, ..HarnessFeatures::default() };
+    for (channel, enable_in_turn_handoff) in CLIENTS {
+        let features = HarnessFeatures { enable_in_turn_handoff, ..HarnessFeatures::default() };
         let scripts = vec![safeguards_error(), safeguards_error(), FakeStepScript::text("must not run")];
         let (_tmp, backend, _tools, handle) = fixture_with(features, channel, "safety-client-twice", scripts);
         let out = handle.submit_turn(TurnRequest::new("do it")).await.unwrap();

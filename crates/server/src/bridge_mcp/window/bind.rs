@@ -19,9 +19,13 @@ impl BridgeMcpServer {
             return;
         }
         let mistake_trial = reg.mistake_trial_allowed(turn.mistake_trial());
-        let turn = turn.with_mistake_trial(mistake_trial).with_in_turn(features, reg.access.is_subagent);
+        let turn = turn.with_mistake_trial(mistake_trial);
+        let (turn, mode) = match features.filter(|features| !features.changes_window_in_turn()) {
+            Some(features) => (turn.with_thresholds(features), WindowMode::BetweenTurns),
+            None => (turn.with_in_turn(features, reg.access.is_subagent), WindowMode::Actor),
+        };
         if let Some(tools) = schema["tools"].as_array_mut() {
-            extend(tools, "parameters", WindowMode::Actor, mistake_trial, turn.numbered_experience);
+            extend(tools, "parameters", mode, mistake_trial, turn.numbered_experience);
             reg.api_window = Some(match previous {
                 Some(w) if w.same_api_turn(&turn) => w,
                 Some(w) if w.api_run(turn.run()) => Arc::new(turn.inherit(&w)),
@@ -124,20 +128,37 @@ impl BridgeMcpServer {
         // The actor of the session opens the window.
         let reg = sessions.get(sid).filter(|reg| reg.automatic_window_access() && reg.actor.is_some())?;
         let mistake_notes = reg.mistake_trial_allowed(mistake_notes);
-        let tools = window_catalog(base.tools.to_vec(), mode, mistake_notes, numbered_experience);
+        let mut tools = base.tools.to_vec();
+        extend(&mut tools, "inputSchema", mode, mistake_notes, numbered_experience);
         Some((reg.pin(tools), mistake_notes))
     }
 
-    pub(crate) fn idle_claude_window(&self, session: &str) -> Option<Arc<WindowTurn>> {
+    /// The window that the last turn of a session worked in, if another one may follow it without the user. `None` while
+    /// something of that turn still runs.
+    pub(crate) fn idle_window(&self, session: &str) -> Option<Arc<WindowTurn>> {
         let (window, activity, tools) = {
             let sessions = self.inner.sessions.lock().expect("mcp_sessions");
             let reg = sessions.get(session)?;
-            (
-                reg.window.clone().filter(|w| w.kind() == WindowKind::ClaudeSdk)?,
-                reg.activity.clone(),
-                Arc::clone(&reg.tool_runner),
-            )
+            let window = reg.window.as_ref().or(reg.api_window.as_ref());
+            let window = window.filter(|w| w.kind() != WindowKind::BetweenTurns)?;
+            (Arc::clone(window), reg.activity.clone(), Arc::clone(&reg.tool_runner))
         };
         (!activity.is_active() && !tools.blocks_window_handoff()).then_some(window)
+    }
+
+    /// The first message of the window that the actor opens for this continuation. It has the ledger and the latest actions
+    /// of the run that asked for it.
+    pub(crate) async fn first_message_of_wake(
+        &self,
+        session: &str,
+        wake: &AutoHandoff,
+        store: &Store,
+        dispatcher: &Dispatcher,
+        features: &harness_types::HarnessFeatures,
+    ) -> Option<String> {
+        let reg = self.inner.sessions.lock().expect("mcp_sessions").get(session).filter(|_| wake.by_actor)?.clone();
+        let (run, store, dispatcher) = (wake.origin_run.clone(), store.clone(), dispatcher.clone());
+        let origin = WindowTurn::automatic(String::new(), session.to_owned(), run, store, dispatcher, None);
+        Some(origin.with_features(features).first_message_of_actor(&reg, &[]).await)
     }
 }

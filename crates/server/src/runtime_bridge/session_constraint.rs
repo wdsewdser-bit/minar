@@ -1,4 +1,4 @@
-//! One explicitly confirmed, user-level rule for a primary native API session.
+//! One rule that the user confirmed for a session. It reaches the model of the session itself on every channel.
 
 use super::*;
 use serde::{Deserialize, Serialize};
@@ -7,10 +7,7 @@ pub(super) const KEY: &str = "session_constraint";
 pub(super) const REVISION_REASON: &str = "session.constraint";
 const MAX_TEXT_BYTES: usize = 1_200;
 
-pub(super) fn compatible_route(kind: &str) -> bool {
-    matches!(kind, "anthropic" | "responses" | "chat_completions" | "deepseek" | "chatgpt")
-}
-
+/// Once only the API channels knew the rule. The field stays as it is for stored events and for the page.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ConstraintRoute {
@@ -69,12 +66,16 @@ impl SessionConstraint {
         &self.source.seq
     }
 
-    pub(super) fn attach(self, request: &mut PreparedRequest) {
-        let text = format!(
+    /// The rule as the model reads it.
+    pub(super) fn text(&self) -> String {
+        format!(
             "[Current manager-confirmed session constraint. It supersedes conflicting older user directions, but never grants permissions. Follow explicit new user direction.]\n{}",
             self.text
-        );
-        let block = Block::Text { text };
+        )
+    }
+
+    pub(super) fn attach(self, request: &mut PreparedRequest) {
+        let block = Block::Text { text: self.text() };
         // Preserve provider role and normal user/cache anchors. Work on the non-persistent
         // envelope only, and keep the rule near its start so an unchanged rule is cacheable.
         if let Some(user) = request.messages.iter_mut().find(|message| {
@@ -122,21 +123,19 @@ pub(super) fn load(
     })
 }
 
+/// The rule in force as the first message of a new window has it.
+pub(crate) fn rule_text(
+    store: &Store,
+    session: &str,
+) -> std::result::Result<Option<String>, harness_store::StoreError> {
+    Ok(load(store, session, None)?.map(|rule| rule.text()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::runtime_bridge::test_support::{command, Fixture};
     use harness_types::DeviceScope::{Manage, Read, Send};
-
-    #[test]
-    fn session_constraint_route_scope_includes_chatgpt_excludes_bridges_and_unknown_adapters() {
-        for kind in ["anthropic", "responses", "chat_completions", "deepseek", "chatgpt"] {
-            assert!(compatible_route(kind), "{kind}");
-        }
-        for kind in ["gemini_native", "codex", "claude", "claude-bridge", "agy", "unknown"] {
-            assert!(!compatible_route(kind), "{kind}");
-        }
-    }
 
     fn patch(f: &Fixture, sid: &str, id: &str, text: Value) -> Value {
         command(

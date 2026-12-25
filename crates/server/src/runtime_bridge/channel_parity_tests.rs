@@ -1,18 +1,21 @@
 //! Every channel offers the tools of the Claude Agent SDK: the same names, texts and arguments. The sessions below run a
-//! real turn on each channel, and what the model gets there is compared tool by tool. A difference that stays needs an entry
-//! with its reason in `ALLOWED`; an entry that nothing needs any more fails the test too.
+//! real turn on each channel, and what the model gets there is compared tool by tool. No channel may differ.
 
 use super::agy_tests::{agy_init_line, agy_result_line, install_agy, AgyMock};
 use super::test_support::{command, Fixture};
 use super::*;
 use harness_providers::{ClaudeBridgeConfig, ClaudeChannel};
 use harness_types::features::ToolSurfaceMode;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 
+mod continuation;
+mod deploy;
 mod images;
 mod ledger;
 mod new_window;
+mod rule;
+mod team;
 mod windows;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,8 +33,6 @@ enum Channel {
 use Channel::*;
 
 const OTHERS: &[Channel] = &[ClaudeInteractive, AgyCli, AgyGateway, Anthropic, Responses, Chat, ChatGpt];
-/// The channels where this service sends the requests of the model itself.
-const API: &[Channel] = &[AgyGateway, Anthropic, Responses, Chat, ChatGpt];
 
 /// One set of switches that the sessions of a comparison share.
 struct Case {
@@ -39,84 +40,6 @@ struct Case {
     features: HarnessFeatures,
     ultra: bool,
 }
-
-impl Case {
-    fn any(&self) -> bool {
-        true
-    }
-
-    fn switches_inside_a_turn(&self) -> bool {
-        self.features.changes_window_in_turn()
-    }
-
-    fn switches_only_between_turns(&self) -> bool {
-        self.features.enable_skeletal_handoff && !self.features.enable_claude_in_turn_handoff
-    }
-
-    fn has_children(&self) -> bool {
-        self.features.enable_subagents
-    }
-
-    fn is_ultra(&self) -> bool {
-        self.ultra
-    }
-}
-
-struct Allowed {
-    channels: &'static [Channel],
-    when: fn(&Case) -> bool,
-    differences: &'static [&'static str],
-    reason: &'static str,
-}
-
-const ALLOWED: &[Allowed] = &[
-    Allowed {
-        channels: OTHERS,
-        when: Case::switches_inside_a_turn,
-        differences: &["ledger_append: /properties/continue_after_turn is missing"],
-        reason: "only the Claude SDK starts another turn by itself after a turn with a high context",
-    },
-    Allowed {
-        channels: &[AgyCli, AgyGateway, Anthropic, Responses, Chat, ChatGpt],
-        when: Case::switches_only_between_turns,
-        differences: &["context: /properties/action/enum differs", "context: description differs"],
-        reason: "only the Claude SDK has a switch that keeps a turn in its window",
-    },
-    Allowed {
-        channels: API,
-        when: Case::any,
-        differences: &["deploy_hot: description differs"],
-        reason: "the tool is defined twice",
-    },
-    Allowed {
-        channels: API,
-        when: Case::any,
-        differences: &["effort: /properties/duration/default is missing", "effort: description differs"],
-        reason: "the bridges rewrite the definition",
-    },
-    Allowed {
-        channels: &[ClaudeInteractive, AgyCli],
-        when: Case::any,
-        differences: &["deploy_hot is missing"],
-        reason: "it was added for the Claude SDK only",
-    },
-    Allowed {
-        channels: &[ClaudeInteractive],
-        when: Case::has_children,
-        differences: &["subagent: /properties/done_when is missing", "subagent: /properties/max_rollovers is missing"],
-        reason: "they were added for the other channels only",
-    },
-    Allowed {
-        channels: &[ClaudeInteractive, AgyGateway],
-        when: Case::is_ultra,
-        differences: &[
-            "subagent: /properties/kind is missing",
-            "subagent: /properties/team_card is missing",
-            "team is missing",
-        ],
-        reason: "a session on these channels cannot lead a team",
-    },
-];
 
 /// A tool as the model sees it.
 #[derive(PartialEq)]
@@ -177,11 +100,45 @@ fn claude_channel(channel: Channel) -> ClaudeChannel {
     }
 }
 
+/// A bridge on this channel that runs the script in a directory.
+fn scripted(channel: Channel, dir: &Path) -> Arc<ClaudeBridge> {
+    let bridge = ClaudeBridge::new(ClaudeBridgeConfig {
+        bridge_script: Some(dir.join("model.mjs")),
+        auto_strip_tail_on_idle: false,
+        ..Default::default()
+    });
+    bridge.set_channel(claude_channel(channel));
+    Arc::new(bridge)
+}
+
+/// What the gateway of AGY answers to a request of `input_tokens`.
+fn gateway_answer(parts: Value, input_tokens: u64) -> Value {
+    let content = json!({"role": "model", "parts": parts});
+    let usage = json!({"promptTokenCount": input_tokens, "candidatesTokenCount": 3});
+    json!({"candidates": [{"content": content, "finishReason": "STOP"}], "usageMetadata": usage})
+}
+
+/// The model of the sessions on this channel, with its provider.
+fn model_of(channel: Channel) -> &'static str {
+    match channel {
+        ClaudeSdk | ClaudeInteractive => "claude/claude-opus-5-5",
+        AgyCli | AgyGateway => "agy/gemini-4-hydrogen-low",
+        Anthropic => "anthropic/claude-opus-5-5",
+        Responses => "responses/claude-opus-5-5",
+        Chat => "chat/claude-opus-5-5",
+        ChatGpt => "subscription/claude-opus-5-5",
+    }
+}
+
 /// The service with one provider for each channel. No request leaves the machine, and no bridge process starts.
 struct Channels {
     f: Fixture,
     agy: Arc<AgyMock>,
     gateway: tokio::task::JoinHandle<()>,
+    /// The requests that the gateway of AGY got.
+    gateway_got: Arc<Mutex<Vec<String>>>,
+    /// What it answers next. Without an entry it says "ok".
+    gateway_says: Arc<Mutex<VecDeque<Value>>>,
 }
 
 impl Channels {
@@ -206,9 +163,12 @@ impl Channels {
                 provider: (id != "claude").then(|| f.model.clone() as Arc<dyn RequestProvider>),
             });
         }
-        let answer =
-            json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}]});
-        let replies = axum::Router::new().fallback(move || {
+        let gateway_got = Arc::new(Mutex::new(Vec::new()));
+        let gateway_says = Arc::new(Mutex::new(VecDeque::new()));
+        let (got, says) = (gateway_got.clone(), gateway_says.clone());
+        let replies = axum::Router::new().fallback(move |request: String| {
+            got.lock().unwrap().push(request);
+            let answer = says.lock().unwrap().pop_front().unwrap_or_else(|| gateway_answer(json!([{"text": "ok"}]), 0));
             let answer = format!("data: {answer}\n\n");
             async move { ([("content-type", "text/event-stream")], answer) }
         });
@@ -216,7 +176,7 @@ impl Channels {
         registry.set_agy_gateway_url(format!("http://{}", listener.local_addr().unwrap()));
         let gateway = tokio::spawn(async move { axum::serve(listener, replies).await.unwrap() });
         registry.bridge_mcp().set_hot_deployer(|_, _| Box::pin(async { Err("not in this test".into()) }));
-        Self { f, agy, gateway }
+        Self { f, agy, gateway, gateway_got, gateway_says }
     }
 
     fn use_claude(&self, channel: Channel) {
@@ -232,14 +192,8 @@ impl Channels {
     /// Claude on this channel with a bridge that runs `script`, in a directory of its own.
     fn use_script(&self, channel: Channel, dir: &Path, script: &str) -> Arc<ClaudeBridge> {
         std::fs::create_dir_all(dir).unwrap();
-        let file = dir.join("model.mjs");
-        std::fs::write(&file, script).unwrap();
-        let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
-            bridge_script: Some(file),
-            auto_strip_tail_on_idle: false,
-            ..Default::default()
-        }));
-        bridge.set_channel(claude_channel(channel));
+        std::fs::write(dir.join("model.mjs"), script).unwrap();
+        let bridge = scripted(channel, dir);
         self.f.service.registry.set_claude_bridge(bridge.clone());
         bridge
     }
@@ -247,7 +201,7 @@ impl Channels {
     /// A new session that lets its window change inside a turn, or only between two.
     async fn open_with(&self, channel: Channel, name: &str, in_turn: bool) -> String {
         let sid = self.open(channel, name, false).await;
-        let switch = json!({"scope": "session", "id": sid, "patch": {"enable_claude_in_turn_handoff": in_turn}});
+        let switch = json!({"scope": "session", "id": sid, "patch": {"enable_in_turn_handoff": in_turn}});
         self.f.service.features_set(&self.f.admin, command(&format!("{sid}-switch"), switch)).await.unwrap();
         sid
     }
@@ -255,16 +209,8 @@ impl Channels {
     /// A new session on this channel. It takes the switches of the machine.
     async fn open(&self, channel: Channel, name: &str, ultra: bool) -> String {
         let f = &self.f;
-        let model = match channel {
-            ClaudeSdk | ClaudeInteractive => "claude/claude-opus-5-5",
-            AgyCli | AgyGateway => "agy/gemini-4-hydrogen-low",
-            Anthropic => "anthropic/claude-opus-5-5",
-            Responses => "responses/claude-opus-5-5",
-            Chat => "chat/claude-opus-5-5",
-            ChatGpt => "subscription/claude-opus-5-5",
-        };
         let id = format!("{name}-{channel:?}");
-        let session = json!({"workspace_id": "isolated", "explicit_model": model, "ultra": ultra});
+        let session = json!({"workspace_id": "isolated", "explicit_model": model_of(channel), "ultra": ultra});
         let created = f.service.session_create(&f.admin, command(&id, session)).unwrap();
         let sid = created["session_id"].as_str().unwrap().to_owned();
         if channel == AgyGateway {
@@ -272,6 +218,18 @@ impl Channels {
             f.service.features_set(&f.admin, command(&format!("{id}-gateway"), gateway)).await.unwrap();
         }
         sid
+    }
+
+    /// All that the model got in its last request on this channel. The scripts of Claude write their turns down in `dir`.
+    fn last_got(&self, channel: Channel, dir: &Path) -> String {
+        match channel {
+            ClaudeSdk | ClaudeInteractive => {
+                std::fs::read_to_string(dir.join("turns.jsonl")).unwrap().lines().last().unwrap().to_owned()
+            }
+            AgyCli => self.agy.stdin.lock().unwrap().last().unwrap().clone(),
+            AgyGateway => self.gateway_got.lock().unwrap().last().unwrap().clone(),
+            _ => serde_json::to_string(self.f.model.requests.lock().unwrap().last().unwrap()).unwrap(),
+        }
     }
 
     /// The list of tools that the model gets in the next turn of a session.
@@ -308,7 +266,7 @@ impl Channels {
 
 fn cases(mode: ToolSurfaceMode) -> Vec<Case> {
     let plain = HarnessFeatures { tool_surface_mode: mode, ..HarnessFeatures::default() };
-    let switches: [(&'static str, fn(&mut HarnessFeatures)); 11] = [
+    let switches: [(&'static str, fn(&mut HarnessFeatures)); 12] = [
         ("defaults", |_| ()),
         ("browser", |f| f.enable_browser = !f.enable_browser),
         ("verify", |f| f.targeted_verify = true),
@@ -318,8 +276,9 @@ fn cases(mode: ToolSurfaceMode) -> Vec<Case> {
         ("edit by string", |f| f.edit_by_string = true),
         ("no subagents", |f| f.enable_subagents = false),
         ("no handoff", |f| f.enable_skeletal_handoff = false),
-        ("no handoff in a turn", |f| f.enable_claude_in_turn_handoff = false),
+        ("no handoff in a turn", |f| f.enable_in_turn_handoff = false),
         ("mistake notes", |f| f.enable_mistake_notes = true),
+        ("numbered notes", |f| f.numbered_experience = true),
     ];
     let mut cases = Vec::from(switches.map(|(name, switch)| {
         let mut features = plain.clone();
@@ -337,22 +296,14 @@ async fn compare(mode: ToolSurfaceMode) {
         // New sessions take the switches of the machine.
         let mut switches = json!(case.features);
         switches["enable_mistake_notes"] = json!(case.features.enable_mistake_notes);
+        switches["numbered_experience"] = json!(case.features.numbered_experience);
         let machine = json!({"scope": "machine", "patch": switches});
         let f = &channels.f;
         f.service.features_set(&f.admin, command(&format!("{}-machine", case.name), machine)).await.unwrap();
         let baseline = channels.offered(ClaudeSdk, &case).await;
         for channel in OTHERS.iter().copied() {
-            let found = differences(&baseline, &channels.offered(channel, &case).await);
-            let allowed: Vec<(&str, &str)> = ALLOWED
-                .iter()
-                .filter(|allowed| allowed.channels.contains(&channel) && (allowed.when)(&case))
-                .flat_map(|allowed| allowed.differences.iter().map(|difference| (*difference, allowed.reason)))
-                .collect();
-            for difference in found.iter().filter(|found| !allowed.iter().any(|(allowed, _)| allowed == found)) {
+            for difference in differences(&baseline, &channels.offered(channel, &case).await) {
                 wrong.entry(format!("{channel:?}: {difference}")).or_default().push(case.name);
-            }
-            for (gone, reason) in allowed.iter().filter(|(allowed, _)| !found.iter().any(|found| found == allowed)) {
-                wrong.entry(format!("{channel:?}: no longer \"{gone}\" ({reason})")).or_default().push(case.name);
             }
         }
     }

@@ -211,6 +211,15 @@ async fn economic_handoff_is_off_by_default_and_never_emits_its_event() {
 }
 
 #[test]
+fn a_variable_works_by_the_name_it_had_for_claude_code_too() {
+    let old = |name: &str| (name == "HARNESS_CLAUDE_HANDOFF_LIMIT_TOKENS").then(|| "1000".to_owned());
+    assert_eq!(setting_from("HARNESS_HANDOFF_LIMIT_TOKENS", old).as_deref(), Some("1000"));
+    let both = |name: &str| Some(if name.contains("CLAUDE") { "1000" } else { "2000" }.to_owned());
+    assert_eq!(setting_from("HARNESS_HANDOFF_LIMIT_TOKENS", both).as_deref(), Some("2000"));
+    assert_eq!(setting_from("HARNESS_HANDOFF_LIMIT_TOKENS", |_| None), None);
+}
+
+#[test]
 fn economic_flag_only_accepts_explicit_opt_in() {
     assert!(!economic_flag(None));
     assert!(!economic_flag(Some("0")));
@@ -323,6 +332,17 @@ async fn experimental_cost_advice_is_once_at_an_eligible_checkpoint_never_a_swit
     )
     .unwrap();
     assert!(reopened.state.lock().await.window.cost_hint_sent);
+}
+
+/// After a turn the service counts what the next one begins with. That can be a new window already.
+#[tokio::test]
+async fn the_count_after_a_turn_is_no_request_of_that_turn() {
+    let (_dir, claude) = fixture();
+    let client = WindowTurn { catalog: "client".into(), ..api_turn(&claude) };
+    client.event("context.usage", json!({"context_tokens":75})).unwrap();
+    client.event("context.usage", json!({"context_tokens":5,"settled":true})).unwrap();
+    let status = client.execute_tool(&review_registration(), "context", json!({"action":"status"})).await.unwrap();
+    assert_eq!((&status["input_tokens"], &status["requests_in_window"]), (&json!(75), &json!(1)));
 }
 
 #[tokio::test]

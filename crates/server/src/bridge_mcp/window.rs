@@ -94,8 +94,9 @@ pub(super) enum WindowKind {
     /// The actor does, between two steps of a turn: it runs the tools of a native API, or it ends the step of a client
     /// that runs them by itself (AGY).
     ApiInTurn,
-    /// The server does, between two turns of a client that cannot open one before its turn is over.
-    CliAutomatic,
+    /// The actor does, between two turns: the settings keep a turn in its window. Only a full window, or a request that the
+    /// provider refuses, still changes it before.
+    BetweenTurns,
 }
 
 #[derive(Clone)]
@@ -222,9 +223,8 @@ fn default_growth_tokens() -> u64 {
 
 fn configured_thresholds() -> ContextThresholds {
     let mut limits = harness_types::features::ContextLimits::default();
-    if let Some(thresholds) = std::env::var("HARNESS_CLAUDE_HANDOFF_THRESHOLDS")
-        .ok()
-        .and_then(|v| serde_json::from_str::<ContextThresholds>(&v).ok())
+    if let Some(thresholds) =
+        setting("HARNESS_HANDOFF_THRESHOLDS").and_then(|v| serde_json::from_str::<ContextThresholds>(&v).ok())
     {
         let mut proposed = limits.clone();
         proposed.thresholds = thresholds;
@@ -235,8 +235,18 @@ fn configured_thresholds() -> ContextThresholds {
     limits.thresholds
 }
 
-fn number(key: &str, default: u64) -> u64 {
-    std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+/// A variable of the environment that steers the windows of every channel.
+fn setting(name: &str) -> Option<String> {
+    setting_from(name, |name| std::env::var(name).ok())
+}
+
+/// The names began with HARNESS_CLAUDE_ while only Claude Code changed its windows this way. They still work.
+fn setting_from(name: &str, read: impl Fn(&str) -> Option<String>) -> Option<String> {
+    read(name).or_else(|| read(&name.replacen("HARNESS_", "HARNESS_CLAUDE_", 1)))
+}
+
+fn number(name: &str, default: u64) -> u64 {
+    setting(name).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 impl WindowTurn {
@@ -263,7 +273,7 @@ impl WindowTurn {
             store,
             dispatcher,
             limit: limit.unwrap_or(FALLBACK_LIMIT).max(1),
-            thresholds: ContextThresholds::default(),
+            thresholds: configured_thresholds(),
             cooldown: 0,
             cooldown_tokens: 0,
             cost_hint_tokens: 0,
@@ -279,7 +289,7 @@ impl WindowTurn {
     pub(super) fn kind(&self) -> WindowKind {
         match (self.in_turn, self.backend.as_str()) {
             (true, _) => WindowKind::ApiInTurn,
-            (false, "automatic") => WindowKind::CliAutomatic,
+            (false, "automatic") => WindowKind::BetweenTurns,
             (false, _) => WindowKind::ClaudeSdk,
         }
     }
@@ -297,6 +307,7 @@ impl WindowTurn {
             && self.limit == next.limit
             && self.mistake_trial == next.mistake_trial
             && self.numbered_experience == next.numbered_experience
+            && self.route == next.route
     }
 
     pub(crate) fn new(
@@ -308,7 +319,7 @@ impl WindowTurn {
         dispatcher: Dispatcher,
         limit: Option<u64>,
     ) -> Result<Self, String> {
-        let limit = number("HARNESS_CLAUDE_HANDOFF_LIMIT_TOKENS", limit.unwrap_or(FALLBACK_LIMIT)).max(1);
+        let limit = number("HARNESS_HANDOFF_LIMIT_TOKENS", limit.unwrap_or(FALLBACK_LIMIT)).max(1);
         let nonce = auth::random_secret().map_err(|e| e.to_string())?;
         let key = format!("claude_window:{session}");
         let mut window: Window = store
@@ -339,10 +350,10 @@ impl WindowTurn {
             thresholds: configured_thresholds(),
             in_turn: false,
             child: false,
-            cooldown: number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_REQUESTS", 30),
-            cooldown_tokens: number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_TOKENS", DEFAULT_GROWTH_TOKENS),
+            cooldown: number("HARNESS_HANDOFF_COOLDOWN_REQUESTS", 30),
+            cooldown_tokens: number("HARNESS_HANDOFF_COOLDOWN_TOKENS", DEFAULT_GROWTH_TOKENS),
             // Opt-in experiment, independent of the mandatory context safety limits.
-            cost_hint_tokens: number("HARNESS_CLAUDE_HANDOFF_COST_HINT_TOKENS", 0),
+            cost_hint_tokens: number("HARNESS_HANDOFF_COST_HINT_TOKENS", 0),
             rollover_budget: None,
             budget_exhausted: Arc::new(false.into()),
             exhausted_rollovers: Arc::new(0.into()),
@@ -354,13 +365,12 @@ impl WindowTurn {
     pub(crate) fn with_in_turn(mut self, features: Option<&harness_types::HarnessFeatures>, child: bool) -> Self {
         self.in_turn = true;
         self.child = child;
-        self.thresholds = configured_thresholds();
         if let Some(features) = features {
             self = self.with_features(features);
         }
-        self.cooldown = number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_REQUESTS", 30);
-        self.cooldown_tokens = number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_TOKENS", DEFAULT_GROWTH_TOKENS);
-        self.cost_hint_tokens = number("HARNESS_CLAUDE_HANDOFF_COST_HINT_TOKENS", 0);
+        self.cooldown = number("HARNESS_HANDOFF_COOLDOWN_REQUESTS", 30);
+        self.cooldown_tokens = number("HARNESS_HANDOFF_COOLDOWN_TOKENS", DEFAULT_GROWTH_TOKENS);
+        self.cost_hint_tokens = number("HARNESS_HANDOFF_COST_HINT_TOKENS", 0);
         // A rebuilt controller must not treat the first window's ledger as fresh.
         if let Ok(Some(native)) = self.store.read_with(|c| Ok(c.query_row(
             "SELECT json_extract(payload_json,'$.new_native_session') FROM event WHERE stream_id=?1 AND run_id=?2 AND type=?3 ORDER BY seq DESC LIMIT 1",
@@ -375,16 +385,24 @@ impl WindowTurn {
         Arc::get_mut(&mut self.state).expect("a new controller shares its state with nobody").get_mut()
     }
 
-    /// Keeps the counters when the controller is rebuilt within one turn, for example for a new limit of the model.
+    /// Keeps the counters when the controller is rebuilt within one turn, for example for a new limit of the model, and
+    /// what the turn was started for.
     pub(super) fn inherit(mut self, previous: &Self) -> Self {
         self.state = Arc::clone(&previous.state);
+        self.after_turn = self.after_turn.or_else(|| previous.after_turn.clone());
         self
     }
 
-    /// 设置里配了换窗阈值就以它为准，没配才用默认值或环境变量 / Configured thresholds win over the default and the env override.
+    /// The settings of the session for a turn that can go on in a new window.
     pub(crate) fn with_features(mut self, features: &harness_types::HarnessFeatures) -> Self {
-        self.thresholds = features.apply_handoff_thresholds(self.thresholds);
         self.numbered_experience = features.numbered_experience;
+        self.with_thresholds(features)
+    }
+
+    /// The settings of the session for a turn that keeps its window. The next window begins with the summary of the actor,
+    /// and that has no place for numbered notes. Configured thresholds win over the defaults and the environment.
+    pub(crate) fn with_thresholds(mut self, features: &harness_types::HarnessFeatures) -> Self {
+        self.thresholds = features.apply_handoff_thresholds(self.thresholds);
         self
     }
 
@@ -405,7 +423,7 @@ impl WindowTurn {
 
     pub(crate) async fn bridge_options(&self, endpoint: &str, native: Option<&str>) -> Value {
         let mut options = json!({"catalog_id":self.catalog,"endpoint":endpoint.replace("/mcp/tool","/mcp/window"),"nonce":self.nonce,
-            "after_turn":self.after_turn.is_some(),"on_resume":self.rollover_budget.is_some()});
+            "after_turn":self.after_turn.as_ref().is_some_and(|wake| !wake.by_actor),"on_resume":self.rollover_budget.is_some()});
         if let Some(native) = native.filter(|_| self.rollover_budget.is_some()) {
             if let Some(tokens) = self.resume_input_tokens(&self.state.lock().await.window, native).ok().flatten() {
                 options["resume_input_tokens"] = json!(tokens);
@@ -415,7 +433,7 @@ impl WindowTurn {
     }
 
     /// Where a window belongs. The page shows the advice of an API window. The one of a Claude window is for the model.
-    fn source(&self) -> &'static str {
+    pub(crate) fn source(&self) -> &'static str {
         if self.kind() == WindowKind::ApiInTurn {
             "api"
         } else {
@@ -478,8 +496,8 @@ impl WindowTurn {
             self.refresh_api(window);
         }
         let level = self.level(window.tokens);
-        if self.kind() == WindowKind::CliAutomatic {
-            // The CLI owns this loop: in-turn switching is not implemented for the CLI-owned loop.
+        if self.kind() == WindowKind::BetweenTurns {
+            // The model cannot ask for a window here. It only hears how full this one is.
             if let Ok(tokens) = self.last_context_tokens() {
                 let current = self.level(tokens);
                 if current > window.notified && ledger_task.is_none() {

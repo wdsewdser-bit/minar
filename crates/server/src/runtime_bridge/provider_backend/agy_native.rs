@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::bridge_mcp::{team::TeamNews, CatalogOptions};
-use harness_providers::tool_activity::ToolActivity;
+use rule::confirm_rule;
+use team::confirm_news;
 
 pub(super) async fn start(
     mut step: Step,
@@ -27,7 +28,7 @@ pub(super) async fn start(
     let sid = step.ids.session.clone();
     let features = step.store().and_then(|store| session_features(store, &sid).ok().flatten()).unwrap_or_default();
     let (begins, unread) = (step.reads(&request.messages), step.unread_from(&request.messages));
-    let news = team_news(&step, &mut request)?;
+    let news = step.team_news(&mut request)?;
     let turn = Turn { input_control: input_control.clone(), news: news.clone(), cancel: cancel.clone() };
     let (mcp_env, workspace) = pin_tools(&step, &mut request, &features, turn).await?;
     let activity = mcp_env.tool_activity.clone();
@@ -41,10 +42,7 @@ pub(super) async fn start(
     if !resident || !agy.has_resident_process(&sid) {
         step.warn(json!({"code":"AGY_STARTING","message":"The turn was handed to AGY; if it does not start or answer in time it fails and can be tried again"})).await;
     }
-    // The prompt of this turn holds the inputs of a child; no other turn has any, see `Step::place_inputs`.
-    if let Some(dispatch) = dispatch.filter(|_| step.child.is_some()) {
-        dispatch.begin()?;
-    }
+    step.begin_inputs(dispatch.as_deref())?;
     let events = agy
         .run_turn_with_options(
             &sid,
@@ -59,68 +57,11 @@ pub(super) async fn start(
         .await?;
     let events = end_for_input(events, input_control, activity, cancel, begins);
     let events = confirm_news(events, news);
+    let events = confirm_rule(events, conversation.rule, move || agy.session_conversation_id(&sid));
     let resume_ref_of: backend_streams::ResumeRefOf =
         Arc::new(|raw: &str| Some(raw.trim().to_owned()).filter(|s| !s.is_empty()));
     let answer = step.cli_events(events, conversation.resume_ref, resume_ref_of, conversation.activation);
     Ok(step.into_events(answer))
-}
-
-/// Ends the turn of the tool between two tool calls when the next step has an input for the model: the tool reads its
-/// prompt only once, at the start. Calls `begins` when the model begins to answer: until then, the conversation may not
-/// hold the prompt.
-fn end_for_input(
-    events: BackendStream,
-    input_control: Arc<harness_runtime::TurnInputControl>,
-    activity: ToolActivity,
-    cancel: CancellationToken,
-    begins: impl FnOnce() + Send + 'static,
-) -> BackendStream {
-    let state = (events, input_control, activity, cancel, Some(begins));
-    Box::pin(futures_util::stream::unfold(state, |(mut events, control, activity, cancel, mut begins)| async move {
-        loop {
-            let between_tools = async {
-                control.step_has_to_end().await;
-                activity.wait_inactive().await;
-            };
-            tokio::select! {
-                event = events.next() => {
-                    let event = event?;
-                    if let Some(begins) = begins.take_if(|_| model_answers(&event)) {
-                        begins();
-                    }
-                    return Some((event, (events, control, activity, cancel, begins)));
-                }
-                () = between_tools, if begins.is_none() && !cancel.is_cancelled() => cancel.cancel(),
-            }
-        }
-    }))
-}
-
-/// Puts what the others of its Ultra team left for this session into the prompt. What they leave during the step goes out
-/// with the results of its tool calls.
-fn team_news(step: &Step, request: &mut PreparedRequest) -> StepResult<Option<Arc<TeamNews>>> {
-    let in_prompt = native_api::team_offer(step, request)?.map(|(through, _)| through);
-    let member = step.child.as_ref().is_some_and(|child| child.native_team);
-    let store = step.store().filter(|_| step.ultra_root || member);
-    Ok(store.map(|store| Arc::new(TeamNews::new(store.clone(), step.ids.session.clone(), in_prompt))))
-}
-
-/// Notes which news the model has read: a request that ends has read its prompt and every result before it.
-fn confirm_news(events: BackendStream, news: Option<Arc<TeamNews>>) -> BackendStream {
-    let Some(news) = news else { return events };
-    Box::pin(events.then(move |event| {
-        let news = Arc::clone(&news);
-        async move {
-            match &event {
-                Ok(BackendEvent::Model(ModelEvent::PartialUsage { .. })) => news.request_ended(false).await,
-                Ok(BackendEvent::Model(ModelEvent::Finished { finish_reason, .. })) if finish_reason == "stop" => {
-                    news.request_ended(true).await;
-                }
-                _ => {}
-            }
-            event
-        }
-    }))
 }
 
 /// What the calls of a turn need besides their tools.
@@ -140,13 +81,15 @@ async fn pin_tools(
     let protocol_error = |message| ProviderError::Protocol { message };
     let (sid, run, bridge_mcp) = (step.ids.session.clone(), step.ids.run.clone(), Arc::clone(&step.plan.bridge_mcp));
     let (endpoint, token, workspace) = bridge_mcp.session_env(&sid).map_err(protocol_error)?;
-    join_team(step);
     // A child has only the tools of its own list.
     let root = step.child.is_none();
-    let options = CatalogOptions { effort: root, jobs: root, child_budget: root, claude_sdk: false };
+    let options = CatalogOptions { effort: root, jobs: root, child_budget: root };
     let catalog = bridge_mcp.pin_catalog(&sid, &request.tools_schema, options).map_err(protocol_error)?;
-    let (catalog, window) = step.window_of_client(catalog, Some(features)).await;
-    harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
+    let in_turn = features.changes_window_in_turn();
+    let (catalog, line, window) = step.window_of_client(catalog, Some(features), in_turn).await;
+    if let Some(line) = line {
+        harness_context::set_tool_surface_line(&mut request.system_layers, &line);
+    }
     let env = AgyMcpSessionEnv {
         catalog_id: Some(catalog.id),
         tool_definitions: catalog.tools,
@@ -163,19 +106,6 @@ async fn pin_tools(
         })),
     };
     Ok((env, workspace))
-}
-
-/// Gives the root and the members of an Ultra team its tools, before the catalog of the step is made.
-fn join_team(step: &Step) {
-    let (sid, bridge_mcp) = (&step.ids.session, &step.plan.bridge_mcp);
-    let root = step.ultra_root;
-    let member = step.child.as_ref().is_some_and(|child| child.native_team);
-    let lead = step.child.as_ref().is_some_and(|child| child.team_lead);
-    bridge_mcp
-        .update_access(sid, |access| (access.team_root, access.team_child, access.team_lead) = (root, member, lead));
-    if root || member {
-        bridge_mcp.set_team_dispatcher(sid, &step.plan.dispatcher);
-    }
 }
 
 /// Goes on with the conversation of the session, or opens a new one that gets the earlier turns as text.
@@ -196,18 +126,13 @@ async fn go_on(
             checkpoints::clear_backend_resume(store, &step.plan.entry.kind, sid).await;
         }
         resume_ref = None;
-        let summary = summarize_gateway_history_for_native_switch(&request.messages);
-        if !summary.is_empty() {
-            prompt = format!("[AGY Gateway Route-Switch Summary]\n{summary}\n\n{prompt}");
-        }
         eprintln!(
-            "warning: [agy] route_switch session={sid} run={run} direction=on_to_off: opened new CLI conversation with bounded gateway summary ({} chars)",
-            summary.len()
+            "warning: [agy] route_switch session={sid} run={run} direction=on_to_off: opened a new CLI conversation"
         );
         step.warn(json!({
             "code": "AGY_ROUTE_SWITCH",
             "direction": "on_to_off",
-            "message": "Switched from the AGY gateway to the AGY CLI: a new conversation starts with a summary of the earlier one"
+            "message": "Switched from the AGY gateway to the AGY CLI: a new conversation starts with the earlier turns as text"
         })).await;
     }
     last_route.persist(step.store(), sid, "agy_native").await;
@@ -219,22 +144,22 @@ async fn go_on(
         request.system_layers.push(conversation_text(spec.active_messages.iter(), step.context_window()));
         step.warn(json!({"code":"AGY_HANDOFF_REBUILD","message":"AGY cannot rewind: a new conversation starts with the context so far"})).await;
     }
-    // The summary of the gateway turns already covers every earlier turn.
-    if !from_gateway {
-        let continues = activation.is_none() && (resume_ref.is_some() || agy.session_conversation_id(sid).is_some());
-        let handed_over = activation.as_ref().map(|(_, spec)| spec.active_messages.as_slice());
-        // A step that was cut without a word leaves no answer between the messages of the user.
-        if let Some(from) = unread.filter(|_| continues) {
-            prompt = native_user_text(&request.messages[from..]);
-        }
-        let kind = &step.plan.entry.kind;
-        let (_, unseen) = unseen_history(&request.messages, handed_over, continues, kind, step.context_window());
-        if !unseen.is_empty() {
-            prompt = with_unseen_history(prompt, &unseen);
-            if activation.is_none() {
-                note_context_rebuilt(&step.plan.dispatcher, sid, run, continues).await;
-            }
-        }
+    // The gateway answers under the same name, so its turns do not show that the CLI missed them.
+    let continues =
+        !from_gateway && activation.is_none() && (resume_ref.is_some() || agy.session_conversation_id(sid).is_some());
+    let handed_over = activation.as_ref().map(|(_, spec)| spec.active_messages.as_slice());
+    // A step that was cut without a word leaves no answer between the messages of the user.
+    if let Some(from) = unread.filter(|_| continues) {
+        prompt = native_user_text(&request.messages[from..]);
+    }
+    let goes_on = agy.session_conversation_id(sid).or_else(|| resume_ref.clone()).filter(|_| continues);
+    let rule = step.tell_rule(&mut prompt, goes_on, false)?;
+    let kind = &step.plan.entry.kind;
+    let (_, unseen) = unseen_history(&request.messages, handed_over, continues, kind, step.context_window());
+    prompt = with_unseen_history(prompt, &unseen);
+    // An activation and a change of the route were reported above; this notice is about other models.
+    if activation.is_none() && !from_gateway && !unseen.is_empty() {
+        note_context_rebuilt(&step.plan.dispatcher, sid, run, continues).await;
     }
     // A change of the context opens a new conversation, so nobody expects the old one.
     let resume_ref = resume_ref.filter(|_| activation.is_none());
@@ -246,5 +171,5 @@ async fn go_on(
             })).await;
         }
     }
-    Ok(Conversation { prompt, resume_ref, activation: activation.map(|(seq, _)| seq) })
+    Ok(Conversation { prompt, resume_ref, activation: activation.map(|(seq, _)| seq), rule })
 }

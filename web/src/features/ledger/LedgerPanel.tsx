@@ -72,9 +72,7 @@ export function LedgerPanel(props: {
       <Show
         when={props.session?.claudeInTurnHandoff?.enabled === false ? props.session.claudeInTurnHandoff : undefined}
       >
-        {(mode) => (
-          <p class="inline-note">{serverText(mode().message ?? t("New windows inside a Claude turn are off"))}</p>
-        )}
+        {(mode) => <p class="inline-note">{serverText(mode().message ?? t("New windows inside a turn are off"))}</p>}
       </Show>
 
       <section class="lg-overview">

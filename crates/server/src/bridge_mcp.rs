@@ -12,7 +12,9 @@ use axum::routing::get;
 use axum::{Json, Router};
 use harness_providers::tool_activity::ToolActivity;
 use harness_runtime::actor::{BoxFuture, SessionActorHandle, ToolExecResult, ToolRunner};
-use harness_types::features::{bridge_tool_definitions, effort_tool_schema, readonly_tool_allowed};
+use harness_types::features::{
+    bridge_tool_definitions, deploy_hot_tool_schema, effort_tool_schema, readonly_tool_allowed,
+};
 use harness_types::CallId;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -99,6 +101,8 @@ struct SessionMcpRegistration {
     activity: ToolActivity,
     turn_jobs: Option<Arc<jobs::TurnJobs>>,
     completed: Arc<Mutex<Vec<(CallId, String, ToolExecResult)>>>,
+    /// The failed calls in a row of the run. The client loops by itself, so the actor cannot count them.
+    failures: Arc<Mutex<Option<harness_runtime::ToolFailureStreak>>>,
     hot_calls: Arc<Mutex<hot::Calls>>,
 }
 

@@ -65,7 +65,7 @@ pub(super) async fn execute_mcp_tool(
     if let Some(window) = &window {
         window.begin_client_call(idle).await;
     }
-    let recorded_input = window.as_ref().map(|_| args.clone());
+    let recorded_input = args.clone();
     let asks_for_window = rights.window_tool && tool == "context" && args["action"] == "new";
     let batch = match &window {
         Some(window) => window.hint_batch().await,
@@ -84,16 +84,19 @@ pub(super) async fn execute_mcp_tool(
     if !by_server && tool == "run_code" && result.is_error && result.output.contains("TIMEOUT") {
         result.output.push_str(timeout_advice(reg));
     }
+    watch_for_a_loop(reg, &tool, &recorded_input, &mut result);
 
     let mut content = model_content(reg, &tool, &result, window.as_deref().zip(batch.as_ref())).await;
-    if let (Some(window), Some(input)) = (&window, recorded_input) {
+    if let Some(window) = &window {
         let detached = by_server && !rights.window_tool && !rights.team_tool;
-        content.extend(window.finish_tool(&tool, input, &result, detached).await.into_iter().map(text_block));
+        let receipts = window.finish_tool(&tool, recorded_input, &result, detached).await;
+        content.extend(receipts.into_iter().map(text_block));
     }
+    content.extend(notes_for_model(&result).map(text_block));
     if reg.access.team_child && tool == "read" && !result.is_error {
         content.extend(team::evidence_handle(reg, call_id.as_str()).map(text_block));
     }
-    if !by_server {
+    if !by_server || result.reported_stop().is_some() {
         keep_result(reg, call_id, tool, &result);
     }
     if let Some(news) = reg.team_news.clone() {
@@ -271,6 +274,12 @@ async fn run_tool(
     }
 }
 
+/// The client runs its own tool loop, so nobody else sees that it repeats a call that fails.
+fn watch_for_a_loop(reg: &SessionMcpRegistration, tool: &str, input: &Value, result: &mut ToolExecResult) {
+    let mut failures = reg.failures.lock().expect("failed calls");
+    harness_runtime::ToolFailureStreak::advise(&mut failures, tool, input, result);
+}
+
 fn timeout_advice(reg: &SessionMcpRegistration) -> &'static str {
     let can_background =
         reg.turn_jobs.is_some() && reg.tool_runner.bridge_job_registry().is_some_and(|jobs| jobs.has_durable_owner());
@@ -309,7 +318,15 @@ async fn model_content(
     content
 }
 
-/// Hands the result to the provider step. A tool that reports a blocker or a safety block also ends the step.
+/// What the host has to say about a result. The model wrote the reason of its own stop itself, and the output of a soft
+/// reject says everything already.
+fn notes_for_model(result: &ToolExecResult) -> impl Iterator<Item = String> + '_ {
+    let says_it_all = result.is_behavior_soft_reject() || result.reported_stop().is_some();
+    let notes = result.harness_notes.iter().filter(move |_| !says_it_all);
+    notes.map(|(source, text)| harness_types::format_harness_note(source, text))
+}
+
+/// Hands the result to the provider step. A result that stops the run also ends the step.
 fn keep_result(reg: &SessionMcpRegistration, call_id: CallId, tool: String, result: &ToolExecResult) {
     reg.completed.lock().expect("completed tools").push((call_id, tool, result.clone()));
     if result.reported_stop().is_none() {

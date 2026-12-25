@@ -35,12 +35,13 @@
       }
     },
     {
-      "description": "Adjust the model tier, explicit model alias, or processing intensity for the next request, current turn, or pinned baseline.",
+      "description": "Set the model, tier or effort level of the next model request (default duration: once). Use pinned for subsequent turns until changed.",
       "name": "effort",
       "parameters": {
         "additionalProperties": false,
         "properties": {
           "duration": {
+            "default": "once",
             "enum": [
               "once",
               "turn",

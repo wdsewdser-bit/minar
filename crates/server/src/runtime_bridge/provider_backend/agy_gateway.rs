@@ -5,8 +5,9 @@ use super::*;
 
 pub(super) async fn start(
     mut step: Step,
-    request: PreparedRequest,
+    mut request: PreparedRequest,
     dispatch: Option<Arc<harness_runtime::StepDispatch>>,
+    input_control: Arc<harness_runtime::TurnInputControl>,
     cancel: CancellationToken,
 ) -> StepResult<ModelStream> {
     let gateway = step
@@ -33,7 +34,11 @@ pub(super) async fn start(
         request.thinking,
         gateway.config().base_url
     );
+    let team_note = native_api::team_offer(&step, &mut request)?;
     step.remember_parent(&request, None, None);
+    if let Some(rule) = step.rule.take() {
+        rule.attach(&mut request);
+    }
     let provider: Arc<dyn RequestProvider> = gateway;
     let wire = provider.prepare_with_capability_table(request, &step.plan.cap_table)?;
     let prompt = harness_providers::wire_system_prompt(&wire.payload);
@@ -42,6 +47,7 @@ pub(super) async fn start(
     }
     let answer = step.send(provider, wire, cancel).await?;
     step.record_prompt(prompt).await?;
+    native_api::team_offer_arrived(&step, &input_control, team_note).await;
     step.identity.route = "agy_gateway".to_owned();
     Ok(step.into_events(ready_deltas::model(answer)))
 }

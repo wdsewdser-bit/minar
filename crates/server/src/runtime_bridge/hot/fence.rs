@@ -33,8 +33,8 @@ impl RuntimeService {
         }
         let handle =
             self.sessions.lock().unwrap().get(sid).map(|s| s.handle.clone()).ok_or("deploying turn has ended")?;
-        if handle.hot_arm_native(id).await.map_err(serr)?.is_none() {
-            return Err("deploying turn is not a supported native or Claude turn".into());
+        if handle.hot_arm_deployer(id).await.map_err(serr)?.is_none() {
+            return Err("deploying turn cannot stop between two steps".into());
         }
         *self.hot_deployer.lock().unwrap() = Some((id, sid.into()));
         Ok(())

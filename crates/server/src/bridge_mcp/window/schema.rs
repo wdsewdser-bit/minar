@@ -88,7 +88,9 @@ fn base_definitions() -> Vec<Value> {
     ]
 }
 
-/// Adds the tools of a window that is opened in this `mode` to a list. The list may have older ones of the same names.
+/// Adds the tools of a window that is opened in this `mode` to a list. A fork begins with the list of its parent, which has
+/// them: with another order or text it would lose the cache that it shares with the parent. They are replaced only where
+/// the notes of the two are not of the same kind.
 pub(super) fn extend(
     tools: &mut Vec<Value>,
     schema_key: &str,
@@ -96,8 +98,10 @@ pub(super) fn extend(
     include_mistake: bool,
     numbered_experience: bool,
 ) {
-    tools.retain(|t| !t["name"].as_str().is_some_and(tool));
-    let mut defs = definitions(numbered_experience);
+    let inherited = tools.iter().any(|t| t["name"] == "ledger_append")
+        && experience::offered(tools, schema_key) == numbered_experience;
+    tools.retain(|t| !t["name"].as_str().is_some_and(|name| if inherited { name == MISTAKE_TOOL } else { tool(name) }));
+    let mut defs = if inherited { Vec::new() } else { definitions(numbered_experience) };
     if include_mistake {
         defs.push(mistake_definition());
     }
@@ -106,7 +110,7 @@ pub(super) fn extend(
             def["description"] = json!("Inspect context usage. Window switches are automatic. Keep ledger_append up to date with progress and next_step before the window fills; use ledger_read and history after a switch.");
             def["inputSchema"]["properties"]["action"]["enum"] = json!(["status"]);
         }
-        if mode != WindowMode::ClaudeSdk {
+        if mode == WindowMode::BetweenTurns {
             def["inputSchema"]["properties"].as_object_mut().unwrap().remove("continue_after_turn");
         }
         if schema_key != "inputSchema" {
@@ -115,24 +119,6 @@ pub(super) fn extend(
         }
         tools.push(def);
     }
-}
-
-/// The tools of a client with those of its window. The list of a fork has the window of its parent already and keeps its
-/// order, unless its notes are of the other kind.
-pub(super) fn window_catalog(
-    mut tools: Vec<Value>,
-    mode: WindowMode,
-    mistake_notes: bool,
-    numbered_experience: bool,
-) -> Vec<Value> {
-    let has_window = tools.iter().any(|tool| tool["name"] == "ledger_append");
-    if has_window && experience::offered(&tools) == numbered_experience {
-        tools.retain(|tool| tool["name"] != MISTAKE_TOOL);
-        tools.extend(mistake_notes.then(mistake_definition));
-    } else {
-        extend(&mut tools, "inputSchema", mode, mistake_notes, numbered_experience);
-    }
-    tools
 }
 
 pub(super) fn mistake_definition() -> Value {

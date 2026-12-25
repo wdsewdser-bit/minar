@@ -10,10 +10,11 @@ pub(crate) const AUTO_WAKE_PROMPT: &str = "The window was switched. Read the led
 pub(super) const AUTO_WAKE_MAX_DEPTH: u8 = 3;
 pub(super) const AUTO_WAKE_SUMMARY: &str = "自动换窗：读账本，继续下一步";
 /// Check again when queuing, accepting, and opening the candidate. The optional
-/// run ID excludes only the wake's own run.started event.
+/// run ID excludes only the wake's own run.started event. Only the bridge of the SDK keeps
+/// its window in `meta`; the last parameter says that the actor opens the next one.
 pub(crate) const AUTO_WAKE_VALID: &str = "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state IN ('idle','running'))
              AND NOT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||?1)
-             AND EXISTS(SELECT 1 FROM meta WHERE key='claude_window:'||?1 AND json_extract(value_json,'$.native')=?2)
+             AND (?7 OR EXISTS(SELECT 1 FROM meta WHERE key='claude_window:'||?1 AND json_extract(value_json,'$.native')=?2))
              AND NOT EXISTS(SELECT 1 FROM job WHERE session_id=?1 AND state IN ('queued','running')
                  AND json_type(spec_json,'$.bridge_background') IS NOT 'true')
              AND NOT EXISTS(SELECT 1 FROM event p WHERE p.stream_id=?1 AND p.type='permission.requested'
@@ -38,9 +39,18 @@ pub(crate) struct AutoHandoff {
     pub(super) finished_seq: u64,
     pub(crate) provider_id: String,
     pub(crate) model_id: String,
+    /// The actor opens the window before the turn begins. Otherwise the bridge of the SDK does, in the conversation of
+    /// this model.
+    #[serde(default)]
+    pub(crate) by_actor: bool,
 }
 
 impl AutoHandoff {
+    /// The continuation that a notification carries.
+    pub(crate) fn of(payload: &Value) -> Option<Self> {
+        Self::deserialize(payload).ok()
+    }
+
     pub(super) fn id(&self, sid: &str) -> String {
         let key = format!("{sid}\0{}", self.native);
         format!("context-wake-{}", blake3::hash(key.as_bytes()).to_hex())
@@ -50,8 +60,8 @@ impl AutoHandoff {
         &'a self,
         sid: &'a str,
         wake_run: Option<&'a str>,
-    ) -> (&'a str, &'a str, u64, u64, Option<&'a str>, &'a str) {
-        (sid, &self.native, self.input_seq, self.finished_seq, wake_run, &self.origin_run)
+    ) -> (&'a str, &'a str, u64, u64, Option<&'a str>, &'a str, bool) {
+        (sid, &self.native, self.input_seq, self.finished_seq, wake_run, &self.origin_run, self.by_actor)
     }
 
     pub(crate) fn enqueue(&self, store: &Store, sid: &str) -> Result<bool, String> {
@@ -324,6 +334,12 @@ impl WindowTurn {
         })
     }
 
+    /// Whether the actor opened this window for the continuation that this turn is. The first window of a run is named like
+    /// the run.
+    pub(super) fn opened_for_continuation(&self, native: &str) -> bool {
+        native == self.run && self.after_turn.as_ref().is_some_and(|wake| wake.by_actor)
+    }
+
     pub(crate) async fn plan_auto_handoff(
         &self,
         run: &str,
@@ -338,7 +354,12 @@ impl WindowTurn {
             return Ok(None);
         }
         let Some((provider, model)) = &self.route else { return Ok(None) };
-        let state = self.state.lock().await;
+        let by_actor = self.kind() == WindowKind::ApiInTurn;
+        let mut state = self.state.lock().await;
+        if by_actor {
+            self.refresh_api(&mut state.window);
+        }
+        let state = &*state;
         let window = &state.window;
         // Legacy declarative closes may start one wake only. Further wakes
         // require an explicit, current ledger request; a question always wins.
@@ -349,8 +370,7 @@ impl WindowTurn {
         };
         if !allow_close
             || state.degraded
-            || !state.observed
-            || !state.terminal_normal
+            || (!by_actor && !(state.observed && state.terminal_normal))
             || state.model_requested
             || state.pending.is_some()
             || state.batch_ledger_failed
@@ -367,7 +387,16 @@ impl WindowTurn {
                     AND json_extract(payload_json,'$.input_id')=?3)",
                 (&self.session, run, input_id), |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            let (Some(finished_seq), Some(input_seq)) = (finished_seq, input_seq) else { return Ok(None) };
+            let (Some(mut finished_seq), Some(input_seq)) = (finished_seq, input_seq) else { return Ok(None) };
+            if by_actor {
+                // The actor leaves a full window at the end of the turn. After a turn that nobody typed it does so when
+                // that end is stored already.
+                finished_seq = db.query_row(
+                    "SELECT COALESCE(MAX(seq),?2) FROM event WHERE stream_id=?1 AND seq>?2 AND type='context.activated'
+                        AND json_extract(payload_json,'$.reason')='skeletal_handoff'",
+                    (&self.session, finished_seq), |row| row.get(0),
+                )?;
+            }
             let ledger: Option<String> = db.query_row(
                 "SELECT (SELECT CASE WHEN json_extract(e.payload_json,'$.native')=?3 AND n.status='active' THEN n.content END
                     FROM event e LEFT JOIN ledger_note n ON n.id=json_extract(e.payload_json,'$.note_id') AND n.session_id=e.stream_id
@@ -395,17 +424,18 @@ impl WindowTurn {
                 let advanced: bool = db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM event a WHERE a.stream_id=?1 AND a.run_id=?2
                      AND a.type='context.bridge_action' AND json_extract(a.payload_json,'$.is_error')=0
-                     AND a.seq>(SELECT MAX(seq) FROM event WHERE stream_id=?1 AND run_id=?2
-                           AND type='context.bridge_handoff' AND json_extract(payload_json,'$.new_native_session')=?3)
+                     AND a.seq>COALESCE((SELECT MAX(seq) FROM event WHERE stream_id=?1 AND run_id=?2
+                           AND type IN ('context.bridge_handoff',?4) AND json_extract(payload_json,'$.new_native_session')=?3),?5)
                      AND a.seq<(SELECT MAX(seq) FROM event WHERE stream_id=?1 AND run_id=?2
                            AND type='context.bridge_ledger'))",
-                    (&self.session, run, &window.native), |row| row.get(0),
+                    (&self.session, run, &window.native, API_WINDOW, self.opened_for_continuation(&window.native).then_some(0)),
+                    |row| row.get(0),
                 )?;
                 if !advanced { return Ok(None); }
                 depth = previous.depth.max(1) + 1;
             }
             let wake = AutoHandoff { native: window.native.clone(), origin_run: run.into(), input_seq, finished_seq,
-                provider_id: provider.clone(), model_id: model.clone(), depth };
+                provider_id: provider.clone(), model_id: model.clone(), depth, by_actor };
             let attempted: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM job_notification WHERE id=?1)",
                 [wake.id(&self.session)], |row| row.get(0))?;
             let valid = db.query_row(AUTO_WAKE_VALID, wake.guard_params(&self.session, None), |row| row.get::<_, bool>(0))?;
@@ -414,7 +444,7 @@ impl WindowTurn {
         if wake.is_some() {
             self.event(
                 "context.bridge_auto_handoff_planned",
-                json!({"source":"claude_sdk", "native":window.native,
+                json!({"source":self.source(), "native":window.native,
                 "cancel_window_ms":AUTO_WAKE_DELAY.as_millis() as u64,
                 "message":"将自动换窗；5 秒内发送消息可取消。"}),
             )?;

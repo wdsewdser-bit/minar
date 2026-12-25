@@ -579,18 +579,8 @@ async fn the_states_of_stopped_keepers_do_not_pile_up() {
     assert!(states.contains_key("alive") && states.contains_key("child-4999"));
 }
 
-#[harness_fixture_test::test(start_paused = true)]
-async fn subagent_keeper_uses_custom_interval() {
-    let clock = Arc::new(harness_types::ManualClock::new(1_000));
-    let f = Fixture::with_clock(clock.clone());
-    let registry = &f.service.registry;
-    registry
-        .cache_keepalive_set(
-            &f.admin,
-            json!({"config":{"providers":{"test":600},"provider_keepalive_intervals":{"test":75}}}),
-        )
-        .unwrap();
-    let req = PreparedRequest {
+fn child_request() -> PreparedRequest {
+    PreparedRequest {
         session_id: SessionId::new("child-iv"),
         run_id: RunId::new("r"),
         step_id: StepId::new("s"),
@@ -603,7 +593,42 @@ async fn subagent_keeper_uses_custom_interval() {
         messages: vec![],
         tools_schema: json!({}),
         max_output_tokens: 1,
-    };
+    }
+}
+
+/// The clock of a test moves at any moment, also while a keeper looks.
+#[harness_fixture_test::test]
+async fn a_keeper_does_not_sleep_through_a_step_of_the_clock() {
+    let clock = Arc::new(harness_types::ManualClock::new(1_000));
+    let f = Fixture::with_clock(clock.clone());
+    let registry = &f.service.registry;
+    registry.cache_keepalive_set(&f.admin, json!({"config":{"providers":{"test":600}}})).unwrap();
+    registry.child_cache_start(child_request());
+    registry.child_cache_usage("child-iv", &TokenUsage { cache_read_tokens: 8000, ..Default::default() });
+    assert!(registry.finish_child_cache("child-iv"));
+    // The look runs on another thread. The keeper hears of its end only when this one, the only one of the runtime, is
+    // free again.
+    tokio::task::yield_now().await;
+    std::thread::sleep(Duration::from_millis(100));
+    let state = || registry.cache_keepalive.status.lock().unwrap().remove("child-iv");
+    assert!(state().is_some());
+    clock.advance_ms(2_000);
+    f.until("the next look at the cache", || state().is_some()).await;
+    registry.stop_child_keepers();
+}
+
+#[harness_fixture_test::test(start_paused = true)]
+async fn subagent_keeper_uses_custom_interval() {
+    let clock = Arc::new(harness_types::ManualClock::new(1_000));
+    let f = Fixture::with_clock(clock.clone());
+    let registry = &f.service.registry;
+    registry
+        .cache_keepalive_set(
+            &f.admin,
+            json!({"config":{"providers":{"test":600},"provider_keepalive_intervals":{"test":75}}}),
+        )
+        .unwrap();
+    let req = child_request();
     let p = registry.keeper_policy(&req);
     assert_eq!(p.effective_interval_secs(), 75);
     assert_eq!(p.interval_source, "provider");
@@ -621,20 +646,7 @@ async fn subagent_keeper_uses_custom_interval() {
 async fn subagent_cache_rollover_uses_only_the_latest_window_sample() {
     let f = Fixture::with_clock(Arc::new(harness_types::ManualClock::new(1_000)));
     let registry = &f.service.registry;
-    let req = PreparedRequest {
-        session_id: SessionId::new("child-iv"),
-        run_id: RunId::new("r"),
-        step_id: StepId::new("s"),
-        provider_id: ProviderId::new("test"),
-        model_id: "one".into(),
-        tier: Tier::Low,
-        thinking: ThinkingLevel::Off,
-        quota_bucket_id: QuotaBucketId::new("test"),
-        system_layers: vec![],
-        messages: vec![],
-        tools_schema: json!({}),
-        max_output_tokens: 1,
-    };
+    let req = child_request();
     registry.child_cache_start(req);
     registry.child_cache_usage("child-iv", &TokenUsage { cache_read_tokens: 8000, ..Default::default() });
     // An in-turn native handoff must invalidate the old sample. Aggregate turn

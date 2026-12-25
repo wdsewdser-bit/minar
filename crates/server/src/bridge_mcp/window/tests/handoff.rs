@@ -67,6 +67,21 @@ async fn failed_ledger_vetoes_only_this_batch_but_not_the_hard_limit() {
 }
 
 #[tokio::test]
+async fn the_first_message_of_a_new_window_has_the_rule_of_the_session() {
+    let (_dir, turn, reg, _finish) = active_window_fixture().await;
+    let source = json!({"device_id": "d", "device_label": "Desk", "seq": "7", "at_ms": 1});
+    let rule = json!({"text": "Never touch the changelog.", "source": source, "applies_to": "native_api"});
+    let changed = json!({"revision_reason": "session.constraint", "patch": {"session_constraint": rule}});
+    turn.event("session.changed", changed).unwrap();
+    turn.observe(&json!({"native": "old", "request": "m0", "tokens": 100})).await.unwrap();
+    let ledger = json!({"task_id": "t", "title": "Work", "status": "in_progress", "text": "half", "next_step": "the other half"});
+    turn.execute_tool(&reg, "ledger_append", ledger).await.unwrap();
+    let plan = turn.control(&reg, json!({"op": "prepare", "native": "old"})).await.unwrap();
+    let prompt = plan["prompt"].as_str().unwrap_or_else(|| panic!("no new window: {plan}"));
+    assert_eq!(prompt.matches("Never touch the changelog.").count(), 1, "{prompt}");
+}
+
+#[tokio::test]
 async fn review_fresh_request_precedes_prompt_to_refresh_ledger() {
     ECONOMIC_OVERRIDE.with(|c| c.set(Some(true)));
     let (_dir, turn) = fixture();
@@ -408,6 +423,7 @@ async fn a_declined_safety_or_automatic_switch_says_why() {
         finished_seq: 0,
         provider_id: "test".into(),
         model_id: "model".into(),
+        by_actor: false,
     });
     turn.event("input.enqueued", json!({"input_id":"later","role":"user"})).unwrap();
     let plan = turn.control(&reg, json!({"op":"prepare_auto"})).await.unwrap();

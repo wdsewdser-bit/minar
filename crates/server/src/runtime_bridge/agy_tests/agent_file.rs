@@ -2,6 +2,7 @@
 
 use super::windows::{answers, Session};
 use super::*;
+use crate::runtime_bridge::test_support::OldChild;
 use harness_store::meta;
 
 /// The start of the description of the tool `subagent`.
@@ -52,4 +53,32 @@ async fn a_running_conversation_keeps_its_agent_file_and_the_next_window_describ
     s.f.service.session_context_mutate(&s.f.admin, "session.compact", command("window", window)).await.unwrap();
     assert!(s.agent_file_after_turn(5).await.contains(DESCRIPTION));
     assert!(!s.mock.last_argv().contains("--conversation"), "{}", s.mock.last_argv());
+}
+
+/// The versions before 1.0 noted nothing about the tools of a child.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_that_an_older_version_began_keeps_its_agent_file() {
+    let s = session().await;
+    s.f.service.registry.set_test_availability("agy", true);
+    let (id, model, conversation) = (format!("{}-subagent-old", s.sid), "gemini-4-hydrogen-low", "old-conversation");
+    let (brief, report, native) = ("OLD BRIEF", "OLD REPORT", Some(conversation));
+    OldChild { provider: "agy", kind: "agy", model, brief, report, native }.insert(&s.f, &s.sid, &id).await;
+    let resumed = json!({"resume": id, "task": "Go on", "background": false});
+    let new = json!({"context": "fresh", "model": format!("agy/{model}"), "task": "Check it", "background": false});
+    for (process, (task, describes)) in [(resumed, false), (new, true)].into_iter().enumerate() {
+        s.mock.push(vec![agy_init_line(conversation)], Duration::from_secs(60));
+        // The server removes the file when the child has ended.
+        let read_while_it_runs = async {
+            s.f.until("the process of the child", || s.mock.call_count() > process).await;
+            let started = s.f.events(&s.sid, "subagent.started");
+            let child = started.last().unwrap()["child_id"].as_str().unwrap();
+            let file = std::fs::read_to_string(s.f._dir.path().join(format!("agents/harness-{child}/agent.md")));
+            s.mock.ends_with(process, agy_result_line(conversation, "REPORT"));
+            file.unwrap()
+        };
+        let (result, file) = tokio::join!(s.f.subagent(&s.sid, task), read_while_it_runs);
+        assert!(!result.is_error && result.output.contains("REPORT"), "{}", result.output);
+        assert!(file.contains("  - `read("), "{file}");
+        assert_eq!(file.contains(")`: Read file lines"), describes, "{file}");
+    }
 }

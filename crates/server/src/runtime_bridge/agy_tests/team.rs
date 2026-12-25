@@ -4,7 +4,7 @@ use super::children::{push_endless_turn, Begins};
 use super::windows::{answers, waits, Session};
 use super::*;
 use crate::bridge_mcp::team::TeamNews;
-use crate::runtime_bridge::test_support::{ask, seed_card};
+use crate::runtime_bridge::test_support::{ask, has_read_all, seed_card};
 use harness_store::team;
 
 const MODEL: &str = "agy/gemini-4-hydrogen-low";
@@ -16,11 +16,6 @@ fn request(number: u64, text: &str) -> String {
         "usage":{"input_tokens":90, "output_tokens":3, "cache_read_tokens":0, "thinking_tokens":1}
     }});
     step.to_string()
-}
-
-/// Whether the model has read everything that its team wrote to it.
-fn has_read_all(f: &Fixture, sid: &str) -> bool {
-    f.service.store.read_with(|db| team::offer(db, sid)).unwrap().is_none()
 }
 
 fn times(text: &str, reply: &Value) -> usize {
@@ -123,7 +118,7 @@ async fn a_member_on_agy_backs_its_card_with_what_it_read_and_its_owner_accepts_
     let tools = listed_tools(&s.started(0).await).await;
     let dispatch = tools.iter().find(|tool| tool["name"] == "subagent").expect("the main session dispatches");
     let card = dispatch["inputSchema"]["properties"]["team_card"]["description"].as_str().unwrap();
-    assert!(card.contains("child on the Claude SDK, AGY or a native API"), "{card}");
+    assert!(card.starts_with("Opt a background fresh child into the team."), "a channel is no condition: {card}");
 
     let card = json!({"acceptance":{"kind":"judgment", "criterion":"It has read a.rs"}});
     let task = json!({"name":"scan", "kind":"one_shot", "context":"fresh", "model":MODEL, "task":"Check a.rs",

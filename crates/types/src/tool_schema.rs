@@ -7,7 +7,7 @@ use crate::features::{HarnessFeatures, ToolSurfaceMode};
 pub fn effort_tool_schema() -> Value {
     json!({
         "name": "effort",
-        "description": "Adjust the model tier, explicit model alias, or processing intensity for the next request, current turn, or pinned baseline.",
+        "description": "Set the model, tier or effort level of the next model request (default duration: once). Use pinned for subsequent turns until changed.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -24,13 +24,32 @@ pub fn effort_tool_schema() -> Value {
                 },
                 "duration": {
                     "type": "string",
-                    "enum": ["once", "turn", "pinned"]
+                    "enum": ["once", "turn", "pinned"],
+                    "default": "once"
                 },
                 "reason": {
                     "type": "string"
                 }
             },
             "required": ["reason"],
+            "additionalProperties": false
+        }
+    })
+}
+
+/// Only for a main session, and only on an instance that can be updated in place.
+pub fn deploy_hot_tool_schema() -> Value {
+    json!({
+        "name": "deploy_hot",
+        "description": "Queue an already staged Minar release for hot deploy. Queued is not switched: this turn receives the verdict before its next step.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "release_dir": {
+                    "type": "string"
+                }
+            },
+            "required": ["release_dir"],
             "additionalProperties": false
         }
     })

@@ -83,3 +83,65 @@ async fn loopback_rejects_bad_token_and_forwards_allowed_tool() {
     };
     assert_ne!(parse(&a), parse(&b), "MCP-local request ids must not merge persistent cards across turns");
 }
+
+/// Only `there.rs` can be read. For `moved.rs` the tool also has some advice.
+struct MissingFiles;
+
+impl ToolRunner for MissingFiles {
+    fn execute(&self, _: CallId, _: String, input: Value, _: CancellationToken) -> BoxFuture<ToolExecResult> {
+        let missing = ToolExecResult::failed("no such file");
+        let result = match input["path"].as_str().unwrap() {
+            "there.rs" => ToolExecResult::ok_readonly("fn main() {}"),
+            "moved.rs" => missing.with_harness_note("harness_runtime", "It is src/moved.rs now."),
+            _ => missing,
+        };
+        Box::pin(async move { result })
+    }
+}
+
+/// The texts that a client gets when it reads `path`.
+async fn read(srv: &BridgeMcpServer, token: &str, path: &str) -> Vec<String> {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-harness-mcp-token", token.parse().unwrap());
+    let request = McpToolRequest { tool: "read".into(), arguments: json!({"path": path}), call_id: None };
+    let (_, Json(answer)) = handle_mcp_tool(State(srv.inner.clone()), headers, Json(request)).await;
+    answer["content"].as_array().unwrap().iter().map(|block| block["text"].as_str().unwrap().to_owned()).collect()
+}
+
+#[tokio::test]
+async fn a_client_reads_the_note_that_belongs_to_a_result() {
+    let srv = BridgeMcpServer::new();
+    let token = srv.register_session("s", PathBuf::from("."), Arc::new(MissingFiles)).unwrap();
+    let note = harness_types::format_harness_note("harness_runtime", "It is src/moved.rs now.");
+    assert_eq!(read(&srv, &token, "moved.rs").await, ["no such file", &note]);
+    assert_eq!(read(&srv, &token, "there.rs").await, ["fn main() {}"]);
+}
+
+#[tokio::test]
+async fn a_client_that_repeats_a_failing_call_is_told_so_and_stopped_in_the_end() {
+    let srv = BridgeMcpServer::new();
+    let token = srv.register_session("s", PathBuf::from("."), Arc::new(MissingFiles)).unwrap();
+    let step = CancellationToken::new();
+    srv.bind_bridge_turn("s", "run".into(), &step, CancellationToken::new(), None);
+
+    // A call that works ends the count.
+    for path in ["gone.rs", "gone.rs", "there.rs", "gone.rs", "gone.rs", "there.rs"] {
+        assert_eq!(read(&srv, &token, path).await.len(), 1, "{path}");
+    }
+    let mut told = Vec::new();
+    for n in 1..=31 {
+        if let [_, note] = &read(&srv, &token, "gone.rs").await[..] {
+            told.push((n, if note.contains("keeps failing") { "nudge" } else { "hint" }));
+        }
+    }
+    let expected = [(3, "nudge"), (8, "hint"), (11, "nudge"), (16, "hint"), (19, "nudge"), (24, "hint"), (27, "nudge")];
+    assert_eq!(told, expected);
+    assert!(
+        !step.is_cancelled() && srv.take_completed("s").iter().all(|(_, _, result)| result.reported_stop().is_none())
+    );
+
+    read(&srv, &token, "gone.rs").await;
+    let (_, _, last) = srv.take_completed("s").pop().unwrap();
+    assert!(last.reported_stop().unwrap().2.starts_with("tool loop: same call failed 8 times"));
+    assert!(step.is_cancelled(), "the client cannot go on");
+}

@@ -135,7 +135,7 @@ export function eventNoticeMessage(event: DurableEvent): string | null {
     return t("The new window failed: {error}", { error: serverText(String(data.message ?? t("unknown error"))) });
   if (event.type === "context.bridge_auto_handoff_skipped") return data.message ? String(data.message) : null;
   if (event.type === "context.bridge_handoff_mode" && data.enabled === false)
-    return String(data.message ?? t("New windows inside a Claude turn are off"));
+    return String(data.message ?? t("New windows inside a turn are off"));
   if (event.type === "provider.warning") {
     if (
       INFO_PROVIDER_CODES.has(String(data.code ?? "")) ||

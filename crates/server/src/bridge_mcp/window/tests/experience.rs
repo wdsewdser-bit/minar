@@ -15,8 +15,11 @@ fn numbered_notes_replace_work_style_only_when_enabled() {
     assert!(on.contains("add to experience what the next window"), "{on}");
 
     let base = vec![json!({"name":"run_code"})];
-    let sdk =
-        |tools: &[Value], mistakes, numbered| window_catalog(tools.to_vec(), WindowMode::ClaudeSdk, mistakes, numbered);
+    let sdk = |tools: &[Value], mistakes, numbered| {
+        let mut tools = tools.to_vec();
+        extend(&mut tools, "inputSchema", WindowMode::ClaudeSdk, mistakes, numbered);
+        tools
+    };
     let plain = sdk(&base, false, false);
     assert_eq!(names(&plain), ["run_code", "context", "ledger_append", "ledger_read", "history"]);
     assert_eq!(sdk(&plain, false, false), plain, "a fork keeps the exact catalog");

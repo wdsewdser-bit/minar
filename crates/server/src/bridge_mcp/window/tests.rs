@@ -137,5 +137,6 @@ fn record_auto_ledger(turn: &WindowTurn, id: &str, status: &str, next_step: &str
         is_pinned: false,
     };
     harness_runtime::rewind::execute_store_record_note(&turn.store, &SessionId::new(&turn.session), &note).unwrap();
-    turn.event("context.bridge_ledger", json!({"native":"old","note_id":id})).unwrap();
+    let native = if turn.kind() == WindowKind::ClaudeSdk { "old" } else { &turn.run };
+    turn.event("context.bridge_ledger", json!({"native":native,"note_id":id})).unwrap();
 }

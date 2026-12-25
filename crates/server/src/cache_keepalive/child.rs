@@ -295,6 +295,8 @@ async fn keep_child_warm(
     let baseline = Arc::new(baseline);
     while let Some(registry) = registry.upgrade() {
         let clock = Arc::clone(&registry.clock);
+        // Counted from here. After the look, a step that the clock has made meanwhile would be slept through.
+        let next_look = clock_util::now(clock.as_ref()) + Duration::from_secs(1);
         // The gate is closed during a hot deploy, which can still be taken back.
         if let Ok(_permit) = registry.cache_keepalive.hot_probes.enter().await {
             let look = {
@@ -316,6 +318,6 @@ async fn keep_child_warm(
             }
         }
         drop(registry);
-        clock_util::sleep_for(clock.as_ref(), Duration::from_secs(1)).await;
+        clock_util::sleep_until(clock.as_ref(), next_look).await;
     }
 }

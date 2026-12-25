@@ -4,6 +4,7 @@ export const CONSTRAINT_MAX_BYTES = 1200;
 export interface SessionConstraint {
   text: string;
   source: { device_id: string; device_label: string; seq: string; at_ms: number };
+  /** From the time when only the APIs got the rules. It says nothing about the channel now. */
   applies_to: "native_api";
 }
 
@@ -68,11 +69,4 @@ export function readConstraintView(value: unknown): ConstraintView | undefined {
 
 export function constraintPatch(text: string | null): { session_constraint: { text: string | null; confirmed: true } } {
   return { session_constraint: { text, confirmed: true } };
-}
-
-// Mirror runtime_bridge/session_constraint.rs::compatible_route, not the
-// provider's display name. Unknown/unchecked catalogs are not proof of support.
-const CONSTRAINT_ROUTES = new Set(["anthropic", "responses", "chat_completions", "deepseek", "chatgpt"]);
-export function constraintRoute(kind: string | undefined): "supported" | "unsupported" | "unknown" {
-  return kind ? (CONSTRAINT_ROUTES.has(kind) ? "supported" : "unsupported") : "unknown";
 }

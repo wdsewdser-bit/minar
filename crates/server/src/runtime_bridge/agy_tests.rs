@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 mod agent_file;
 mod children;
 mod conversation;
+mod deploy;
 mod gateway;
 mod rewind;
 mod team;
@@ -22,8 +23,8 @@ struct AgyScript {
 pub(super) struct AgyMock {
     scripts: Mutex<VecDeque<AgyScript>>,
     calls: Mutex<Vec<String>>,
-    stdin: Mutex<Vec<String>>,
-    env: Mutex<Vec<HashMap<String, String>>>,
+    pub(super) stdin: Mutex<Vec<String>>,
+    pub(super) env: Mutex<Vec<HashMap<String, String>>>,
     started: Mutex<Vec<StartedProcess>>,
     killed: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -57,7 +58,7 @@ impl AgyMock {
     }
 
     /// The `process`th process says its last line and exits.
-    fn ends_with(&self, process: usize, line: String) {
+    pub(super) fn ends_with(&self, process: usize, line: String) {
         self.says(process, line);
         self.started.lock().unwrap()[process].ended.store(true, Ordering::Release);
     }
@@ -70,7 +71,7 @@ impl AgyMock {
         self.killed.load(Ordering::SeqCst)
     }
 
-    fn last_argv(&self) -> String {
+    pub(super) fn last_argv(&self) -> String {
         self.calls.lock().unwrap().last().cloned().unwrap_or_default()
     }
 }
@@ -220,7 +221,7 @@ pub(super) fn register_mcp(registry: &ProviderRegistry, sid: &str) {
 }
 
 /// Calls a tool the way the MCP server of a process does that was started with this environment.
-async fn call_tool(env: &HashMap<String, String>, tool: &str, arguments: Value) -> Value {
+pub(super) async fn call_tool(env: &HashMap<String, String>, tool: &str, arguments: Value) -> Value {
     ask_server(env, "POST", json!({"name": tool, "arguments": arguments}).to_string()).await
 }
 

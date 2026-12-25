@@ -20,7 +20,7 @@ pub(super) fn economic_handoff_enabled() -> bool {
     if let Some(v) = ECONOMIC_OVERRIDE.with(|c| c.get()) {
         return v;
     }
-    economic_flag(std::env::var("HARNESS_CLAUDE_ECONOMIC_HANDOFF").ok().as_deref())
+    economic_flag(setting("HARNESS_ECONOMIC_HANDOFF").as_deref())
 }
 
 pub(super) fn cheaper_to_rebuild(tokens: u64, prompt: &str) -> bool {
@@ -33,7 +33,7 @@ impl WindowTurn {
     /// The context tool: how full the window is, or the request for a new one.
     pub(super) fn context_tool(&self, state: &mut State, input: &Value) -> Result<Value, String> {
         let action = required(input, "action", 10)?;
-        if self.kind() == WindowKind::CliAutomatic {
+        if self.kind() == WindowKind::BetweenTurns {
             if action != "status" {
                 return Err("Window switches are automatic; use context(action:status)".into());
             }
@@ -103,13 +103,15 @@ impl WindowTurn {
         Ok(status)
     }
 
-    /// Latest reported input size in the current native API window.
+    /// Latest reported input size in the current native API window. The sample after a turn has `settled`: it is no request,
+    /// and a turn that has left its full window is counted there in the next one.
     pub(super) fn api_tokens(&self) -> Result<u64, String> {
         self.store
             .read_with(|c| {
                 Ok(c.query_row(
                     "SELECT COALESCE((SELECT json_extract(payload_json,'$.context_tokens') FROM event
-                WHERE stream_id=?1 AND run_id=?2 AND type='context.usage' AND seq>COALESCE((SELECT MAX(seq) FROM event
+                WHERE stream_id=?1 AND run_id=?2 AND type='context.usage' AND json_type(payload_json,'$.settled') IS NULL
+                    AND seq>COALESCE((SELECT MAX(seq) FROM event
                     WHERE stream_id=?1 AND run_id=?2 AND type=?3),0) ORDER BY seq DESC LIMIT 1),0)",
                     (&self.session, &self.run, API_WINDOW),
                     |r| r.get(0),
@@ -140,8 +142,8 @@ impl WindowTurn {
                 // SQLite takes a column beside a single MIN from the row of that minimum.
                 Ok(c.query_row(
                     "SELECT COUNT(*), json_extract(payload_json,'$.context_tokens'), MIN(seq) FROM event
-                WHERE stream_id=?1 AND run_id=?2 AND type='context.usage' AND seq>COALESCE((SELECT MAX(seq) FROM event
-                    WHERE stream_id=?1 AND run_id=?2 AND type=?3),0)",
+                WHERE stream_id=?1 AND run_id=?2 AND type='context.usage' AND json_type(payload_json,'$.settled') IS NULL
+                    AND seq>COALESCE((SELECT MAX(seq) FROM event WHERE stream_id=?1 AND run_id=?2 AND type=?3),0)",
                     (&self.session, &self.run, API_WINDOW),
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?)
@@ -219,6 +221,9 @@ impl WindowTurn {
     }
 
     pub(super) fn was_switched(&self, native: &str) -> Result<bool, String> {
+        if self.opened_for_continuation(native) {
+            return Ok(true);
+        }
         self.store.read_with(|c| Ok(c.query_row(
             "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND type IN (?3,?4) AND json_extract(payload_json,'$.new_native_session')=?2)",
             (&self.session,native,SWITCH,API_WINDOW), |r| r.get(0))?)).map_err(|e| e.to_string())

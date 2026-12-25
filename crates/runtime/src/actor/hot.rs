@@ -199,7 +199,7 @@ impl ActorHandoff {
 
 pub(super) enum HotCommand {
     Snapshot(u64, Reply<Option<ActorHandoff>>),
-    ArmNative(u64, Reply<Option<RunId>>),
+    ArmNative { deploy: u64, deployer: bool, reply: Reply<Option<RunId>> },
     NativeParked(u64, Reply<Option<RunId>>),
     Release(u64, Option<String>, Reply<()>),
     Detach(u64, Reply<()>),
@@ -218,8 +218,8 @@ impl HotCommand {
             Self::Snapshot(_, tx) => {
                 let _ = tx.send(Err(RuntimeError::ActorClosed));
             }
-            Self::ArmNative(_, tx) => {
-                let _ = tx.send(Err(RuntimeError::ActorClosed));
+            Self::ArmNative { reply, .. } => {
+                let _ = reply.send(Err(RuntimeError::ActorClosed));
             }
             Self::NativeParked(_, tx) => {
                 let _ = tx.send(Err(RuntimeError::ActorClosed));
@@ -243,8 +243,15 @@ impl SessionActorHandle {
         self.hot_cmd(|tx| HotCommand::Snapshot(deploy_id, tx)).await
     }
 
-    pub async fn hot_arm_native(&self, deploy_id: u64) -> Result<Option<RunId>, RuntimeError> {
-        self.hot_cmd(|tx| HotCommand::ArmNative(deploy_id, tx)).await
+    /// Lets the turn stop before its next request, if the actor makes its requests. Returns the run then.
+    pub async fn hot_arm_native(&self, deploy: u64) -> Result<Option<RunId>, RuntimeError> {
+        self.hot_cmd(|reply| HotCommand::ArmNative { deploy, deployer: false, reply }).await
+    }
+
+    /// The same for the turn that has asked for the deployment, also on a command line client: it can only hear what
+    /// became of it in another step, so its step ends as soon as no tool runs.
+    pub async fn hot_arm_deployer(&self, deploy: u64) -> Result<Option<RunId>, RuntimeError> {
+        self.hot_cmd(|reply| HotCommand::ArmNative { deploy, deployer: true, reply }).await
     }
 
     pub async fn hot_native_parked(&self, deploy_id: u64) -> Result<bool, RuntimeError> {
@@ -475,20 +482,29 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
         Ok(rx)
     }
 
+    /// The open request and its tools settle normally, and nothing is replayed: only `before_next_step` parks the run.
+    fn arm_native(&mut self, deploy: u64, deployer: bool) -> Option<RunId> {
+        let mut turn = self.active_turn.take()?;
+        let ends_step = deployer && self.runs_in_client(&turn);
+        if ends_step || self.owns_tool_loop(&turn) {
+            turn.native_arm = Some(deploy);
+        }
+        if ends_step {
+            turn.step_ends_for_deployment = true;
+            self.ask_for_next_step(&turn);
+        }
+        let armed = (turn.native_arm == Some(deploy)).then(|| turn.run_id.clone());
+        self.active_turn = Some(turn);
+        armed
+    }
+
     pub(super) async fn handle_hot(&mut self, cmd: HotCommand) -> Option<Option<oneshot::Sender<()>>> {
         match cmd {
             HotCommand::Snapshot(id, reply) => {
                 let _ = reply.send(self.fenced_snapshot(id));
             }
-            HotCommand::ArmNative(id, reply) => {
-                // The open request and its tools settle normally, and nothing is replayed: only before_next_step may
-                // park this run.
-                let parks = self.active_turn.as_ref().is_some_and(|turn| self.owns_tool_loop(turn));
-                let run = self.active_turn.as_mut().filter(|_| parks).map(|turn| {
-                    turn.native_arm = Some(id);
-                    turn.run_id.clone()
-                });
-                let _ = reply.send(Ok(run));
+            HotCommand::ArmNative { deploy, deployer, reply } => {
+                let _ = reply.send(Ok(self.arm_native(deploy, deployer)));
             }
             HotCommand::NativeParked(id, reply) => {
                 let parked = self

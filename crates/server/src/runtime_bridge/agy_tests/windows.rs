@@ -84,7 +84,7 @@ impl Session {
     }
 
     /// What the model said, message by message.
-    fn said(&self) -> Vec<Value> {
+    pub(super) fn said(&self) -> Vec<Value> {
         let messages = self.f.events(&self.sid, "message.finalized");
         messages.iter().filter(|m| m["role"] == "assistant").map(|m| m["text"].clone()).collect()
     }
@@ -205,4 +205,31 @@ async fn a_refused_request_goes_on_in_a_new_conversation() {
     assert_eq!(s.said(), ["Done."]);
     let warnings = s.f.events(&s.sid, "provider.warning");
     assert_eq!(warnings.iter().filter(|w| w["code"] == "SAFETY_BLOCK_RETRY").count(), 1, "{warnings:?}");
+}
+
+/// The session keeps a turn in its window. The model is told so, and hears at the percentages of the user how full the
+/// window is. Only a refused request still gets a new one.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_stays_in_its_window_where_the_session_says_so() {
+    let s = Session::new().await;
+    let patch = json!({"enable_in_turn_handoff":false, "handoff_soft_remind_percent":60, "handoff_force_percent":80});
+    let switches = json!({"scope":"session", "id":s.sid, "patch":patch});
+    s.f.service.features_set(&s.f.admin, command("switches", switches)).await.unwrap();
+    let limit = s.f.service.registry.resolve_context_window("agy", "gemini-4-hydrogen").tokens;
+    s.send("go", "Fix the parser", vec![waits("first", "Looking.", limit * 85 / 100)]).await;
+    s.asked(1).await;
+    s.record("Fix the parser rules").await;
+    let status = s.call("context", json!({"action":"status"})).await;
+    let status: Value = serde_json::from_str(status["output"].as_str().unwrap()).unwrap();
+    assert_eq!((&status["automatic"], &status["level"]), (&json!(true), &json!(3)), "{status}");
+    let refused = s.call("context", json!({"action":"new"})).await;
+    assert!(refused["output"].as_str().unwrap().contains("Window switches are automatic"), "{refused}");
+    assert_eq!((s.mock.call_count(), s.mock.killed_count()), (1, 0));
+    s.stop().await;
+
+    s.send("again", "Fix the lexer", vec![is_refused("second", "Reading."), answers("third", "Done.")]).await;
+    s.f.runs_finish(&s.sid, 2).await;
+    assert_eq!(s.f.events(&s.sid, "run.finished")[1]["status"], "succeeded");
+    assert_eq!(s.mock.call_count(), 3);
+    assert!(s.mock.stdin.lock().unwrap()[2].contains("Fix the lexer"));
 }

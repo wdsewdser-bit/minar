@@ -64,148 +64,6 @@ pub(super) struct CollectedToolCall {
     pub(super) input: Value,
 }
 
-pub(super) const TOOL_LOOP_FAILURE_LIMIT: usize = 8;
-pub(super) const TOOL_LOOP_NUDGE_AT: usize = 3;
-pub(super) const TOOL_LOOP_MAX_DIAGNOSES: usize = 3;
-pub(super) const TOOL_LOOP_RECENT_FAILURES: usize = 5;
-pub(super) const TOOL_LOOP_NUDGE: &str = "This tool call keeps failing with the same result. Do not retry it unchanged: change the arguments or switch to a different approach.";
-pub(super) const TOOL_LOOP_DEFAULT_HINT: &str = "Repeated tool failures: read the error text carefully and change the arguments or approach instead of retrying unchanged.";
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct FailedCallRecord {
-    pub(super) name: String,
-    pub(super) input: Value,
-    pub(super) error: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct ToolFailureStreak {
-    pub(super) name: String,
-    pub(super) input: Value,
-    pub(super) output: String,
-    pub(super) same_call: usize,
-    pub(super) same_error: usize,
-    /// Diagnoses already spent on this streak.
-    #[serde(default)]
-    pub(super) diagnoses: usize,
-    #[serde(default)]
-    pub(super) recent: Vec<FailedCallRecord>,
-}
-
-pub(super) enum StreakAction {
-    Continue,
-    Nudge,
-    Diagnose,
-    Stop(String),
-}
-
-impl ToolFailureStreak {
-    pub(super) fn observe(
-        streak: &mut Option<Self>,
-        call: &CollectedToolCall,
-        result: &ToolExecResult,
-    ) -> StreakAction {
-        if !result.is_error {
-            *streak = None;
-            return StreakAction::Continue;
-        }
-        let mut same_call = 1;
-        let mut same_error = 1;
-        let (mut diagnoses, mut recent) = (0, Vec::new());
-        if let Some(previous) = streak.take() {
-            if previous.name == call.name && previous.input == call.input {
-                same_call += previous.same_call;
-            }
-            if previous.output == result.output && !result.output.trim().is_empty() {
-                same_error += previous.same_error;
-            }
-            diagnoses = previous.diagnoses;
-            recent = previous.recent;
-        }
-        recent.push(FailedCallRecord {
-            name: call.name.clone(),
-            input: call.input.clone(),
-            error: result.output.chars().take(600).collect(),
-        });
-        if recent.len() > TOOL_LOOP_RECENT_FAILURES {
-            recent.remove(0);
-        }
-        let summary: String = result
-            .output
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .unwrap_or("(empty tool error)")
-            .chars()
-            .take(200)
-            .collect();
-        let at_limit = same_call >= TOOL_LOOP_FAILURE_LIMIT || same_error >= TOOL_LOOP_FAILURE_LIMIT;
-        let mut action = StreakAction::Continue;
-        if at_limit {
-            if diagnoses >= TOOL_LOOP_MAX_DIAGNOSES {
-                let cause =
-                    if same_call >= TOOL_LOOP_FAILURE_LIMIT { "same call failed" } else { "same error repeated" };
-                return StreakAction::Stop(format!(
-                    "tool loop: {cause} {TOOL_LOOP_FAILURE_LIMIT} times after {diagnoses} diagnoses: {summary}"
-                ));
-            }
-            diagnoses += 1;
-            action = StreakAction::Diagnose;
-        } else if same_call == TOOL_LOOP_NUDGE_AT || same_error == TOOL_LOOP_NUDGE_AT {
-            action = StreakAction::Nudge;
-        }
-        *streak = Some(Self {
-            name: call.name.clone(),
-            input: call.input.clone(),
-            output: result.output.clone(),
-            same_call,
-            same_error,
-            diagnoses,
-            recent,
-        });
-        action
-    }
-
-    /// After a "progressing" verdict: restart the repeat counters, keep the ceiling counters.
-    pub(super) fn reset_after_diagnosis(&mut self) {
-        self.same_call = 0;
-        self.same_error = 0;
-        self.output.clear();
-    }
-
-    pub(super) fn diagnosis_prompt(&self) -> String {
-        let mut prompt = String::from("The same tool call or error keeps repeating. Failed calls, oldest first:\n");
-        for (index, failure) in self.recent.iter().enumerate() {
-            prompt.push_str(&format!(
-                "\n#{} tool={} input={}\nerror: {}\n",
-                index + 1,
-                failure.name,
-                failure.input,
-                failure.error
-            ));
-        }
-        prompt
-    }
-}
-
-/// (is_loop, one-sentence hint/reason). Unparseable text counts as "progressing".
-pub(super) fn parse_tool_loop_diagnosis(text: &str) -> (bool, String) {
-    let mut is_loop = false;
-    let mut hint = String::new();
-    for line in text.lines().map(str::trim) {
-        let lower = line.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("verdict:") {
-            is_loop = rest.trim().starts_with("loop");
-        } else if lower.starts_with("hint:") {
-            hint = line["hint:".len()..].trim().to_owned();
-        }
-    }
-    if hint.is_empty() {
-        hint = TOOL_LOOP_DEFAULT_HINT.to_owned();
-    }
-    (is_loop, hint.chars().take(500).collect())
-}
-
 pub(super) struct CacheRequestObservation {
     pub(super) at: tokio::time::Instant,
     pub(super) read: u64,
@@ -278,6 +136,9 @@ macro_rules! active_turn {
             $( pub(super) $field: $ty, )*
             pub(super) fence: FenceSlot,
             pub(super) native_arm: Option<u64>,
+            /// The turn has asked for a deployment. The step of its command line client ends, so that the next one can say
+            /// what became of it.
+            pub(super) step_ends_for_deployment: bool,
             pub(super) pending_verdict: Option<String>,
             pub(super) input_control: Arc<crate::TurnInputControl>,
             pub(super) cancel_deadline: Option<tokio::time::Instant>,
@@ -315,7 +176,7 @@ macro_rules! active_turn {
                 cancel: CancellationToken, context_sample: Arc<std::sync::atomic::AtomicU64>,
                 observations: mpsc::Receiver<CacheRequestObservation>,
                 reply: Reply<TurnOutcome>) -> ActiveTurn {
-                ActiveTurn { $( $field: self.$field, )* phase, fence, native_arm: None, pending_verdict: None, input_control, cancel, context_sample, last_reported_sample: 0,
+                ActiveTurn { $( $field: self.$field, )* phase, fence, native_arm: None, step_ends_for_deployment: false, pending_verdict: None, input_control, cancel, context_sample, last_reported_sample: 0,
                     cache_observations: Some(observations), reply: Some(reply), dispatching: None, cancel_deadline: None, interrupted_text: String::new() }
             }
         }
@@ -486,6 +347,7 @@ impl ActiveTurn {
             window_start_notes: 0,
             fence: FenceSlot::default(),
             native_arm: None,
+            step_ends_for_deployment: false,
             pending_verdict: None,
             tool_boundary: false,
             input_control: Default::default(),

@@ -15,17 +15,18 @@ mod cli_conversation;
 mod history_text;
 mod native_api;
 mod plan;
+mod rule;
 mod stable_tools;
 mod step;
+mod team;
 
 #[cfg(test)]
 use agy_route::agy_route_key;
 use agy_route::load_agy_last_route;
-use cli_conversation::Conversation;
+use cli_conversation::{end_for_input, Conversation};
 pub(super) use history_text::message_text;
 use history_text::{
-    conversation_text, native_user_prompt, native_user_text, note_context_rebuilt,
-    summarize_gateway_history_for_native_switch, unseen_history, with_unseen_history,
+    conversation_text, native_user_prompt, native_user_text, note_context_rebuilt, unseen_history, with_unseen_history,
 };
 #[cfg(test)]
 pub(super) use native_api::append_team_offer;
@@ -691,10 +692,10 @@ impl ProviderRegistry {
             }
             match step.plan.channel {
                 ChannelKind::ClaudeSdk | ChannelKind::ClaudeInteractive => {
-                    claude::start(step, request, input_control, cancel).await
+                    claude::start(step, request, dispatch, input_control, cancel).await
                 }
                 ChannelKind::AgyCli => agy_native::start(step, request, dispatch, input_control, cancel).await,
-                ChannelKind::AgyGateway => agy_gateway::start(step, request, dispatch, cancel).await,
+                ChannelKind::AgyGateway => agy_gateway::start(step, request, dispatch, input_control, cancel).await,
                 ChannelKind::Anthropic | ChannelKind::Responses | ChannelKind::Chat | ChannelKind::ChatGpt => {
                     native_api::start(step, request, stable_prefix, dispatch, input_control, cancel).await
                 }

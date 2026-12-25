@@ -69,8 +69,6 @@ pub(crate) struct CatalogOptions {
     pub(crate) jobs: bool,
     /// Children open new windows by themselves: the model may say how many, and when the work of a child is done.
     pub(crate) child_budget: bool,
-    /// The Claude SDK drives the run: the service may be deployed.
-    pub(crate) claude_sdk: bool,
 }
 
 #[derive(Clone)]
@@ -198,10 +196,7 @@ impl BridgeMcpServer {
         }
         if reg.tool_runner.readonly_tool_access().is_none() {
             if options.effort && reg.effort_handler.is_some() {
-                let mut effort = effort_tool_schema();
-                effort["description"] = json!("Set model/tier/thinking for the next model request (default duration: once). Use pinned for subsequent turns until changed.");
-                effort["parameters"]["properties"]["duration"]["default"] = json!("once");
-                tools.push(mcp_definition(&effort));
+                tools.push(mcp_definition(&effort_tool_schema()));
             }
             tools.extend(
                 defs.filter(|tool| tool["name"].as_str().is_some_and(harness_tools::mcp::is_mcp_tool_name))
@@ -214,13 +209,12 @@ impl BridgeMcpServer {
         if options.child_budget {
             advertise_subagent_rollover_budget(&mut tools, "inputSchema");
         }
-        if options.claude_sdk
-            && !reg.access.is_subagent
+        if !reg.access.is_subagent
             && !reg.access.disable_subagent
             && reg.tool_runner.readonly_tool_access().is_none()
             && self.inner.hot_deployer.lock().expect("hot deployer").is_some()
         {
-            tools.push(hot::deploy_tool_definition());
+            tools.push(mcp_definition(&deploy_hot_tool_schema()));
         }
         if reg.access.team_root || reg.access.team_lead {
             team::extend_catalog(&mut tools, reg.access.team_lead, reg.access.team_child);

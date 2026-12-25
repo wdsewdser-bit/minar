@@ -14,6 +14,8 @@ pub(super) struct Step {
     live_state: Arc<Mutex<TurnLiveState>>,
     /// The session itself runs in Ultra mode. Always false for a child.
     pub(super) ultra_root: bool,
+    /// The rule that the user confirmed for the session. Always none for a child.
+    pub(super) rule: Option<session_constraint::SessionConstraint>,
 }
 
 impl Step {
@@ -33,7 +35,7 @@ impl Step {
         };
         let (live_state, first_step) = join_turn(&plan, &ids);
         let identity = identity_of(&plan, request);
-        let step = Self { plan, child, ids, identity, live_state, ultra_root };
+        let mut step = Self { plan, child, ids, identity, live_state, ultra_root, rule: None };
         step.place_images(request);
         if let Some(reason) = &step.plan.fallback_reason {
             step.warn(json!({"code":"PROVIDER_FALLBACK","message":reason})).await;
@@ -41,17 +43,15 @@ impl Step {
         if first_step {
             step.record_run_start(request).await?;
         }
+        step.load_rule()?;
         if let Some(dispatch) = dispatch {
             step.place_inputs(dispatch, request);
         }
-        if !step.plan.channel.is_claude() {
-            if step.plan.auto_handoff.is_some() {
-                return Err(ProviderError::Protocol { message: "Automatic handoff requires Claude SDK".into() });
-            }
-            step.plan.bridge_mcp.update_access(&step.ids.session, |access| {
-                (access.team_root, access.team_child, access.team_lead) = (false, false, false)
-            });
+        let by_bridge = step.plan.auto_handoff.as_ref().is_some_and(|wake| !wake.by_actor);
+        if by_bridge && step.plan.channel != ChannelKind::ClaudeSdk {
+            return Err(ProviderError::Protocol { message: "Automatic handoff requires Claude SDK".into() });
         }
+        step.join_team();
         Ok(step)
     }
 
@@ -91,23 +91,31 @@ impl Step {
         self.plan.keeper.parents.lock().expect("cache parents").insert(self.ids.session.clone(), snapshot);
     }
 
-    /// The tools of a turn with those of its window, on a channel whose client runs the loop of its model by itself. With
-    /// `in_turn`, the settings of the session, the model may ask for a new window before the turn is over: the actor then
-    /// ends the step of the client. Otherwise the next window begins with the next turn.
+    /// The tools of a turn with those of its window, on a channel whose client runs the loop of its model by itself.
+    /// `in_turn`: the model may ask for a new window before the turn is over, and the actor then ends the step of the
+    /// client. Otherwise the next window begins with the next turn. The line is the one of the system prompt that names the
+    /// tools.
     pub(super) async fn window_of_client(
         &self,
         catalog: PinnedBridgeCatalog,
-        in_turn: Option<&HarnessFeatures>,
-    ) -> (PinnedBridgeCatalog, Option<Arc<WindowTurn>>) {
-        let Some(store) = self.store() else { return (catalog, None) };
+        features: Option<&HarnessFeatures>,
+        in_turn: bool,
+    ) -> (PinnedBridgeCatalog, Option<String>, Option<Arc<WindowTurn>>) {
+        let Some(store) = self.store() else {
+            let line = harness_context::tool_surface_line(&*catalog.tools);
+            return (catalog, Some(line), None);
+        };
         let (plan, sid) = (&self.plan, &self.ids.session);
-        let mode = if in_turn.is_some() { WindowMode::Actor } else { WindowMode::BetweenTurns };
-        // A window between two turns has no packet of its own that could carry numbered notes.
-        let numbered = in_turn.is_some_and(|features| features.numbered_experience);
+        let mode = if in_turn { WindowMode::Actor } else { WindowMode::BetweenTurns };
+        // As in `WindowTurn::with_thresholds`.
+        let numbered = in_turn && features.is_some_and(|features| features.numbered_experience);
         let mistake_notes = machine_mistake_notes_enabled(store);
         let pinned = plan.bridge_mcp.pin_window_tools(sid, &catalog, mode, mistake_notes, numbered);
-        let Some((catalog, mistake_notes)) = pinned else { return (self.keep_catalog(catalog).await, None) };
-        let catalog = self.keep_catalog(catalog).await;
+        let Some((catalog, mistake_notes)) = pinned else {
+            let (catalog, line) = self.keep_catalog(catalog).await;
+            return (catalog, line, None);
+        };
+        let (catalog, line) = self.keep_catalog(catalog).await;
         let mut window = WindowTurn::automatic(
             catalog.id.clone(),
             sid.clone(),
@@ -116,15 +124,24 @@ impl Step {
             plan.dispatcher.clone(),
             self.context_window(),
         )
-        .with_mistake_trial(mistake_notes);
-        if let Some(features) = in_turn {
-            window = plan.bridge_mcp.window_in_turn(window, features);
+        .with_mistake_trial(mistake_notes)
+        .with_route(
+            self.identity.provider_id.clone(),
+            self.identity.model_id.clone(),
+            plan.auto_handoff.clone(),
+        );
+        if let Some(features) = features {
+            window = if in_turn {
+                plan.bridge_mcp.window_in_turn(window, features)
+            } else {
+                window.with_thresholds(features)
+            };
         }
-        (catalog, Some(Arc::new(window)))
+        (catalog, line, Some(Arc::new(window)))
     }
 
     /// Notes, when it is called, that the model has begun to work on these messages. They are those of the actor: a note
-    /// for this one request is not in the next one.
+    /// for this one request is not in the next one. So ask for this, and for `unread_from`, before a note goes in.
     pub(super) fn reads(&self, messages: &[Message]) -> impl FnOnce() + Send + 'static {
         let (live, last) = (Arc::clone(&self.live_state), messages.last().map(|message| message.id.clone()));
         move || live.lock().expect("live_state").read = last
@@ -218,6 +235,11 @@ impl Step {
         if let Some(Ok(Some(text))) = store.map(|store| ledger_nudge::reminder(store, &self.ids.session, false)) {
             push_note(request, format!("ledger-{}-{}", self.ids.run, self.ids.step), "ledger", text);
         }
+    }
+
+    /// The prompt of a client holds the inputs of a child and goes out now. No other turn of a client has any.
+    pub(super) fn begin_inputs(&self, dispatch: Option<&StepDispatch>) -> StepResult<()> {
+        dispatch.filter(|_| self.child.is_some()).map_or(Ok(()), StepDispatch::begin)
     }
 }
 

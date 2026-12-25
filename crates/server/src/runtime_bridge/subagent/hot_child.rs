@@ -16,13 +16,32 @@ pub(super) struct ActorRecipe {
     pub features: HarnessFeatures,
     pub settings: ChildSettings,
     pub window: u64,
+    /// The prompt and the tools of the parent, which the first window of a fork continues.
     pub fork_prefix: Option<(Vec<String>, Value)>,
+    /// Whether a fork over an API sends that list as it is. The versions before 1.0 did not.
+    #[serde(default)]
+    pub sends_whole_list: bool,
     pub tools: Value,
     pub team_job: Option<String>,
     pub team_lead: bool,
     pub team_resume: bool,
     pub parent_browser_enabled: bool,
     pub fork_catalog: Option<(String, Vec<Value>)>,
+}
+
+impl ActorRecipe {
+    /// The versions before 1.0 sent the list of a fork without `deploy_hot` and with the tools of its window last. A fork
+    /// that one of them began goes on like that: another list would cost it its cache.
+    fn keep_the_list_it_sent(&mut self) {
+        // The bridges have the list of a fork in `fork_catalog`, and always sent it as it is.
+        if std::mem::replace(&mut self.sends_whole_list, true) || self.fork_catalog.is_some() {
+            return;
+        }
+        let list = self.fork_prefix.as_mut().and_then(|(_, schema)| schema["tools"].as_array_mut());
+        let Some(tools) = list else { return };
+        tools.retain(|tool| tool["name"] != "deploy_hot");
+        tools.sort_by_key(|tool| tool["name"].as_str().is_some_and(crate::bridge_mcp::window::tool));
+    }
 }
 
 /// Everything the original dispatch future needs *after* admission. No second dispatch,
@@ -209,8 +228,9 @@ impl PreparedChild {
 impl RuntimeService {
     pub(in crate::runtime_bridge) fn hot_prepare_child(
         &self,
-        saved: HotChild,
+        mut saved: HotChild,
     ) -> std::result::Result<PreparedChild, String> {
+        saved.recipe.keep_the_list_it_sent();
         let registry = &self.registry;
         let parent = self.parent_of_moved_child(&saved.parent_id)?;
         let slots = parent.child_slots.clone();

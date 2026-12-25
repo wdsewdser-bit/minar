@@ -16,7 +16,8 @@ pub(super) async fn start(
     })?;
     let team_note = team_offer(&step, &mut request)?;
     step.remember_parent(&request, None, None);
-    let constrained = attach_constraint(&mut step, &mut request)?;
+    // Only the real request has the rule: no fork of it, no transcript of a bridge and no shadow consultation.
+    let constrained = step.rule.take().map(|rule| rule.attach(&mut request)).is_some();
     request.model_id = step.plan.expanded_model.clone();
     let plan = &step.plan;
     let mut wire = match (plan.channel, stable_prefix) {
@@ -63,18 +64,7 @@ pub(super) async fn start(
     if let Some(wire) = baseline {
         keep(wire);
     }
-    // The answer to exactly this wire has begun. A request that was refused or never sent does not move the cursor.
-    if let Some((through, note)) = team_note {
-        input_control.record_sent_team_note(note);
-        let store = step.store().expect("team delivery store");
-        let team_session = sid.clone();
-        let advanced =
-            persistence::write_in_order(store, move |tx| harness_store::team::advance(tx, &team_session, through));
-        if let Err(error) = advanced.await {
-            // The sent response is still valid. Keep it, as on the SDK path.
-            eprintln!("Ultra team delivery cursor was not saved: {error}");
-        }
-    }
+    team_offer_arrived(&step, &input_control, team_note).await;
     let answer: ModelStream = Box::pin(crate::provider_catalog::HealthStream {
         inner: ready_deltas::model(answer),
         catalog: Arc::clone(&plan.catalog),
@@ -91,14 +81,30 @@ pub(super) async fn start(
 /// that waits may be left behind.
 pub(super) fn team_offer(step: &Step, request: &mut PreparedRequest) -> StepResult<Option<(i64, Message)>> {
     let sid = &step.ids.session;
-    let member = step.child.as_ref().is_some_and(|child| child.native_team);
-    let Some(store) = step.store().filter(|_| step.ultra_root || member) else {
+    let Some(store) = step.store().filter(|_| step.team().joined()) else {
         return Ok(None);
     };
     let offer = store
         .read_with(|db| harness_store::team::offer_window(db, sid))
         .map_err(|error| ProviderError::Protocol { message: format!("Ultra team delivery: {error}") })?;
     Ok(append_team_offer(request, offer))
+}
+
+/// The answer to exactly this request has begun, so its model has the offer. A request that was refused or never sent
+/// does not move the cursor.
+pub(super) async fn team_offer_arrived(
+    step: &Step,
+    input_control: &harness_runtime::TurnInputControl,
+    offer: Option<(i64, Message)>,
+) {
+    let Some((through, note)) = offer else { return };
+    input_control.record_sent_team_note(note);
+    let (store, session) = (step.store().expect("team delivery store"), step.ids.session.clone());
+    let advanced = persistence::write_in_order(store, move |tx| harness_store::team::advance(tx, &session, through));
+    if let Err(error) = advanced.await {
+        // The sent response is still valid. Keep it, as on the SDK path.
+        eprintln!("Ultra team delivery cursor was not saved: {error}");
+    }
 }
 
 pub(in crate::runtime_bridge) fn append_team_offer(
@@ -108,21 +114,4 @@ pub(in crate::runtime_bridge) fn append_team_offer(
     let offer = offer?;
     let id = format!("team-{}-{}", request.session_id.as_str(), offer.through);
     Some((offer.through, push_note(request, id, "team", offer.text)))
-}
-
-/// Only the real API step of the session itself sees the confirmed rule of the user: no fork of it, no transcript of a
-/// bridge and no shadow consultation. Returns whether there is one.
-fn attach_constraint(step: &mut Step, request: &mut PreparedRequest) -> StepResult<bool> {
-    let applies = step.child.is_none() && session_constraint::compatible_route(&step.plan.entry.kind);
-    let Some(store) = step.store().filter(|_| applies) else {
-        return Ok(false);
-    };
-    let constraint = session_constraint::load(store, &step.ids.session, None)
-        .map_err(|_| ProviderError::Protocol { message: "Could not load confirmed session constraint".into() })?;
-    let Some(constraint) = constraint else {
-        return Ok(false);
-    };
-    step.identity.session_constraint_revision = Some(constraint.revision().to_owned());
-    constraint.attach(request);
-    Ok(true)
 }

@@ -132,15 +132,6 @@ pub(super) async fn admit_request(State(inner): State<Arc<BridgeMcpInner>>, requ
 
 pub(crate) type Deployer = Arc<dyn Fn(String, PathBuf) -> BoxFuture<Result<Value, String>> + Send + Sync>;
 
-pub(super) fn deploy_tool_definition() -> Value {
-    json!({
-        "name":"deploy_hot",
-        "description":"Queue an already staged Minar release for experimental hot deploy. A queued reply is not a successful switch. The current Claude batch receives the result at its next boundary.",
-        "inputSchema":{"type":"object","properties":{"release_dir":{"type":"string"}},
-            "required":["release_dir"],"additionalProperties":false}
-    })
-}
-
 pub(super) fn deployer_for(
     inner: &BridgeMcpInner,
     reg: &SessionMcpRegistration,
@@ -150,7 +141,6 @@ pub(super) fn deployer_for(
     if name != "deploy_hot"
         || reg.access.is_subagent
         || reg.access.disable_subagent
-        || reg.scoped_token.is_none()
         || reg.turn_jobs.is_none()
         || reg.tool_runner.readonly_tool_access().is_some()
     {

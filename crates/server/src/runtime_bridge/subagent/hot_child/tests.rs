@@ -53,6 +53,7 @@ fn admitted(f: &Fixture, parent: &str, background: bool) -> HotChild {
         settings,
         window: 256000,
         fork_prefix: None,
+        sends_whole_list: true,
         team_job: None,
         team_lead: false,
         team_resume: false,
@@ -182,4 +183,29 @@ async fn hot_child_supervisor_expired_original_deadline_settles_same_background_
         [],|r|Ok((r.get(0)?,r.get(1)?)))?)).unwrap();
     assert_eq!(state, "failed");
     assert_eq!(reports, 1);
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_that_a_version_before_1_0_began_goes_on_with_the_list_that_it_sent() {
+    let f = Fixture::new();
+    let parent = f.create();
+    let mut saved = admitted(&f, &parent, false);
+    let named = |names: &[&str]| json!({"tools": names.iter().map(|name| json!({"name": name})).collect::<Vec<_>>()});
+    let whole = named(&["run_code", "deploy_hot", "context", "ledger_append", "team"]);
+    saved.recipe.fork_prefix = Some((vec!["The prompt of the parent.".into()], whole.clone()));
+    let list = |recipe: &ActorRecipe| recipe.fork_prefix.as_ref().unwrap().1.clone();
+
+    let mut of_this_version = saved.recipe.clone();
+    of_this_version.keep_the_list_it_sent();
+    assert_eq!(list(&of_this_version), whole);
+
+    let mut older = serde_json::to_value(&saved).unwrap();
+    older["recipe"].as_object_mut().unwrap().remove("sends_whole_list").unwrap();
+    let prepared = f.service.hot_prepare_child(serde_json::from_value(older).unwrap()).unwrap();
+    let mut recipe = prepared.state.saved.lock().unwrap().recipe.clone();
+    let sent = named(&["run_code", "team", "context", "ledger_append"]);
+    assert_eq!(list(&recipe), sent);
+    // The next version finds it as this one sends it.
+    recipe.keep_the_list_it_sent();
+    assert_eq!(list(&recipe), sent);
 }

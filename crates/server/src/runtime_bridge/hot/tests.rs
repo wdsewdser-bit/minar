@@ -175,14 +175,10 @@ async fn bound(f: &Fixture) -> (Arc<RuntimeService>, Vec<u8>) {
     let old = &f.service;
     let manifest = old.hot_fence_manifest(DEPLOY, &crate::HotWriteGate::default()).await.unwrap();
     old.hot_commit_detach(DEPLOY, &manifest).await.unwrap();
-    let dispatcher = Dispatcher::new(old.store.clone()).unwrap();
-    let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()));
-    registry.register(old.registry.get_provider("test").unwrap());
-    registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
-    *registry.keeper_http.lock().unwrap() = Some(Arc::new(LostStreams));
-    let bindings = old.default_bindings.lock().unwrap().clone();
-    let new = Arc::new(RuntimeService::assemble_pre_resume(old.store.clone(), dispatcher, registry, bindings));
-    f.restarts.lock().unwrap().push(new.clone());
+    let new = f.successor(|registry| {
+        registry.register(old.registry.get_provider("test").unwrap());
+        *registry.keeper_http.lock().unwrap() = Some(Arc::new(LostStreams));
+    });
     new.hot_bind_manifest(&manifest).await.unwrap();
     (new, manifest)
 }

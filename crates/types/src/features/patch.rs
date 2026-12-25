@@ -40,8 +40,8 @@ impl HarnessFeatures {
         if let Some(v) = patch.enable_skeletal_handoff {
             self.enable_skeletal_handoff = v;
         }
-        if let Some(v) = patch.enable_claude_in_turn_handoff {
-            self.enable_claude_in_turn_handoff = v;
+        if let Some(v) = patch.enable_in_turn_handoff {
+            self.enable_in_turn_handoff = v;
         }
         if let Some(v) = patch.enable_inline_notes {
             self.enable_inline_notes = v;
@@ -129,8 +129,8 @@ pub struct HarnessFeaturesPatch {
     pub enable_silent_preflight: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_skeletal_handoff: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enable_claude_in_turn_handoff: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_claude_in_turn_handoff")]
+    pub enable_in_turn_handoff: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_mistake_notes: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -237,6 +237,20 @@ mod tests {
                 "enable_prefetch": !baseline.enable_prefetch,
             })
         );
+    }
+
+    #[test]
+    fn the_switch_for_windows_inside_a_turn_is_read_by_its_old_name() {
+        let old = "enable_claude_in_turn_handoff";
+        let mut stored = serde_json::to_value(HarnessFeatures::default()).unwrap();
+        let fields = stored.as_object_mut().unwrap();
+        assert_eq!(fields.remove("enable_in_turn_handoff"), Some(json!(true)));
+        fields.insert(old.into(), json!(false));
+        let mut features: HarnessFeatures = serde_json::from_value(stored).unwrap();
+        assert!(!features.enable_in_turn_handoff);
+        assert!(serde_json::to_value(&features).unwrap().get(old).is_none(), "written by its new name only");
+        features.apply_patch(&serde_json::from_value(json!({ old: true })).unwrap());
+        assert!(features.enable_in_turn_handoff);
     }
 
     #[test]

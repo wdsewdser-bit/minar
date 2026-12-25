@@ -228,11 +228,11 @@ fn fitting<'a>(notes: impl Iterator<Item = &'a Note>) -> Vec<&'a Note> {
         .collect()
 }
 
-/// Whether a pinned catalog offers numbered notes.
-pub(super) fn offered(tools: &[Value]) -> bool {
-    tools
-        .iter()
-        .any(|tool| tool["name"] == "ledger_append" && tool["inputSchema"]["properties"]["experience"].is_object())
+/// Whether a list of tools offers numbered notes.
+pub(super) fn offered(tools: &[Value], schema_key: &str) -> bool {
+    let with_notes =
+        |tool: &Value| tool["name"] == "ledger_append" && tool[schema_key]["properties"]["experience"].is_object();
+    tools.iter().any(with_notes)
 }
 
 /// Offer numbered notes in place of the work_style paragraph.

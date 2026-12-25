@@ -318,8 +318,8 @@ export const server: Record<string, string> = {
     "图片未送达：AGY 已跳过图片以保护本地会话上限",
   "The turn was handed to AGY; if it does not start or answer in time it fails and can be tried again":
     "AGY 回合已提交；启动或输出超时将失败，可重试",
-  "Switched from the AGY gateway to the AGY CLI: a new conversation starts with a summary of the earlier one":
-    "AGY 路由切换（网关→原生）：已新建 CLI 会话并附带网关阶段对话摘要",
+  "Switched from the AGY gateway to the AGY CLI: a new conversation starts with the earlier turns as text":
+    "AGY 路由切换（网关→原生）：已新建 CLI 会话，并以文本附上此前的对话",
   "AGY cannot rewind: a new conversation starts with the context so far":
     "AGY 不支持闪回：新建 conversation 并带上下文前缀",
   "AGY_RESUME_IGNORED: another AGY conversation is in memory; this turn uses it, not the stored one {}":

@@ -10,6 +10,9 @@ where
     // All continuations (including early-stop rescue, error fallback and rollover) join
     // here, after the previous step has settled and before taking Once or numbering a request.
     pub(super) async fn before_next_step(&mut self, turn: &mut ActiveTurn) {
+        if std::mem::take(&mut turn.step_ends_for_deployment) {
+            self.ask_for_next_step(turn);
+        }
         if turn.native_arm.is_some() {
             turn.phase = InFlightPhase::BeforeNextStep(turn.cancel.clone());
             return;
@@ -97,13 +100,22 @@ where
         // After a long pause the provider's cache is gone, and the turn would write a large window again in full.
         if turn.steps_executed == 0 && self.in_turn_rollover_limit.is_none() {
             if let Some(check) = self.check_window(&active.provider_id, &caps) {
-                let changed = match check.forced {
+                let reason = if turn.request.new_window.is_some() {
+                    // The end of the last turn may have changed a full window already. Then nobody has used this one.
+                    self.last_cache_activity_ms.map(|_| HandoffReason::UrgeThreshold)
+                } else {
+                    check.forced
+                };
+                let changed = match reason {
                     Some(reason) => self.change_window(turn, reason, Some(check.trigger(reason))).await,
                     None => check.decision.action != HandoffAction::None,
                 };
                 if changed {
                     turn.pre_request_handoff_decision = Some(check.decision);
                 }
+            }
+            if let Some(text) = turn.request.new_window.take() {
+                self.push_note(turn, "context_window", text);
             }
         }
 

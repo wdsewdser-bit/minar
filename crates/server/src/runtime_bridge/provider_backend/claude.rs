@@ -1,16 +1,18 @@
 //! A step over the Claude bridge: the Agent SDK, or the interactive CLI on the subscription of the user.
 
 use super::*;
-use crate::bridge_mcp::CatalogOptions;
-use crate::bridge_mcp::{window::WindowTurn, PinnedBridgeCatalog};
+use crate::bridge_mcp::{team::TeamNews, window::WindowTurn, CatalogOptions, PinnedBridgeCatalog};
 use harness_providers::claude_bridge::ClaudeContextHandoff;
 use harness_runtime::{ContextSpecPayload, TurnInputControl};
 use harness_types::{events::ContextActivationReason, UsageBillingProfile};
+use rule::confirm_rule;
 use std::path::{Path, PathBuf};
+use team::{confirm_news, Team};
 
 pub(super) async fn start(
     mut step: Step,
     mut request: PreparedRequest,
+    dispatch: Option<Arc<harness_runtime::StepDispatch>>,
     input_control: Arc<TurnInputControl>,
     cancel: CancellationToken,
 ) -> StepResult<ModelStream> {
@@ -41,14 +43,19 @@ pub(super) async fn start(
 
     let interactive = step.plan.channel == ChannelKind::ClaudeInteractive;
     // The bridge of the SDK changes the window inside its turn. On the command line another step goes on.
-    let mut begins = interactive.then(|| step.reads(&request.messages));
+    let begins = interactive.then(|| step.reads(&request.messages));
+    let unread = step.unread_from(&request.messages);
+    // The SDK asks for the news of the team itself, after every batch of tool calls.
+    let news = if interactive { step.team_news(&mut request)? } else { None };
     let tools = TurnTools::pin(&step, &mut request, interactive, agent_turn).await?;
     let offered = tools.window_catalog.clone().unwrap_or_else(|| tools.catalog.clone());
     step.remember_parent(&request, interactive.then_some("claude_interactive_cli_unsupported"), Some(offered));
-    let access = tools.access(&step, &claude, input_control, &cancel)?;
-    let course = Course::settle(&step, &claude, &mut request, &tools.workspace).await?;
+    let access = tools.access(&step, &claude, input_control.clone(), news.clone(), &cancel)?;
+    let activity = access.0.tool_activity.clone();
+    let course = Course::settle(&step, &claude, &mut request, unread, &tools.workspace).await?;
     let options = turn_options(&step, &claude, &request, &tools, access, &course).await?;
 
+    step.begin_inputs(dispatch.as_deref())?;
     let events = claude
         .run_turn_with_options(
             &step.ids.session,
@@ -58,20 +65,25 @@ pub(super) async fn start(
             request.system_layers,
             &course.conversation.prompt,
             options,
-            cancel,
+            cancel.clone(),
         )
         .await?;
-    let events = events.inspect(move |event| {
-        if let Some(begins) = begins.take_if(|_| model_answers(event)) {
-            begins();
-        }
-    });
-    let resume_ref_of: backend_streams::ResumeRefOf = {
+    let events = match begins {
+        Some(begins) => end_for_input(events, input_control, activity, cancel, begins),
+        None => events,
+    };
+    let events = confirm_news(events, news);
+    let conversation = {
         let sid = step.ids.session.clone();
-        Arc::new(move |_raw: &str| claude.claude_session_id(&sid))
+        move || claude.claude_session_id(&sid)
+    };
+    let resume_ref_of: backend_streams::ResumeRefOf = {
+        let conversation = conversation.clone();
+        Arc::new(move |_raw: &str| conversation())
     };
     let resumed = course.resumed().map(str::to_owned);
-    let answer = step.cli_events(Box::pin(events), resumed, resume_ref_of, course.conversation.activation);
+    let events = confirm_rule(events, course.conversation.rule, conversation);
+    let answer = step.cli_events(events, resumed, resume_ref_of, course.conversation.activation);
     let window = tools.window;
     let events = step.into_events(answer).then(move |event| {
         // Let the bridge capture the last prefix before the delegation is reported as incomplete.
@@ -98,9 +110,7 @@ struct TurnTools {
     window: Option<Arc<WindowTurn>>,
     /// The catalog together with the tools of a window that the bridge can hand over itself inside the turn.
     window_catalog: Option<PinnedBridgeCatalog>,
-    team_root: bool,
-    team_member: bool,
-    team_lead: bool,
+    team: Team,
 }
 
 impl TurnTools {
@@ -109,17 +119,6 @@ impl TurnTools {
         let (plan, sid, bridge_mcp) = (&step.plan, &step.ids.session, &step.plan.bridge_mcp);
         let (endpoint, token, workspace) = bridge_mcp.session_env(sid).map_err(protocol_error)?;
         let child = step.child.as_ref().and_then(|child| child.claude.as_ref());
-        let team_member = !interactive && child.is_some_and(|child| child.team);
-        let team_lead = !interactive && step.child.as_ref().is_some_and(|child| child.team_lead);
-        let team_root = !interactive && step.ultra_root;
-        bridge_mcp.update_access(sid, |access| {
-            access.team_root = team_root;
-            access.team_child = team_member;
-            access.team_lead = team_lead;
-        });
-        if team_root || team_member {
-            bridge_mcp.set_team_dispatcher(sid, &plan.dispatcher);
-        }
 
         let fork = child.and_then(|child| child.fork_catalog.as_ref());
         let schema = &request.tools_schema;
@@ -127,8 +126,8 @@ impl TurnTools {
             (Some(parent), _) => bridge_mcp.adopt_catalog(sid, parent).map(|()| parent.clone()),
             (None, Some(_)) => bridge_mcp.pin_tools(sid, schema),
             (None, None) => {
-                let (effort, sdk) = (plan.claude_supports_effort, !interactive);
-                let options = CatalogOptions { effort, jobs: true, child_budget: sdk, claude_sdk: sdk };
+                let effort = plan.claude_supports_effort;
+                let options = CatalogOptions { effort, jobs: true, child_budget: true };
                 bridge_mcp.pin_catalog(sid, schema, options)
             }
         }
@@ -150,9 +149,10 @@ impl TurnTools {
             Some((features, tools, mistake_trial))
         });
         let mut window_catalog = None;
+        let line;
         let window = match pinned {
-            Some((features, tools, mistake_trial)) => {
-                let tools = step.keep_catalog(tools).await;
+            Some((features, mut tools, mistake_trial)) => {
+                (tools, line) = step.keep_catalog(tools).await;
                 let turn = WindowTurn::new(
                     tools.id.clone(),
                     sid.clone(),
@@ -172,30 +172,19 @@ impl TurnTools {
                 window_catalog = Some(tools);
                 Some(Arc::new(turn.map_err(protocol_error)?))
             }
-            None if plan.auto_handoff.is_some() => {
+            None if plan.auto_handoff.as_ref().is_some_and(|wake| !wake.by_actor) => {
                 return Err(protocol_error("Automatic handoff requires an enabled Claude SDK window".into()));
             }
             None => {
                 let window;
-                (catalog, window) = step.window_of_client(catalog, by_actor).await;
+                (catalog, line, window) = step.window_of_client(catalog, features.as_ref(), by_actor.is_some()).await;
                 window
             }
         };
-        if fork.is_none() {
-            harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
+        if let Some(line) = line.filter(|_| fork.is_none()) {
+            harness_context::set_tool_surface_line(&mut request.system_layers, &line);
         }
-        Ok(Self {
-            endpoint,
-            token,
-            workspace,
-            catalog,
-            features,
-            window,
-            window_catalog,
-            team_root,
-            team_member,
-            team_lead,
-        })
+        Ok(Self { endpoint, token, workspace, catalog, features, window, window_catalog, team: step.team() })
     }
 
     /// How the bridge reaches these tools, and where it asks for new inputs at a tool boundary.
@@ -204,6 +193,7 @@ impl TurnTools {
         step: &Step,
         claude: &ClaudeBridge,
         input_control: Arc<TurnInputControl>,
+        news: Option<Arc<TeamNews>>,
         cancel: &CancellationToken,
     ) -> StepResult<(ClaudeMcpSessionEnv, Option<String>)> {
         let bridge_mcp = Arc::clone(&step.plan.bridge_mcp);
@@ -229,7 +219,7 @@ impl TurnTools {
         let env = ClaudeMcpSessionEnv {
             readonly,
             allow_session_logs: readonly,
-            disable_subagent: child.is_some() && !forked && !self.team_lead,
+            disable_subagent: child.is_some() && !forked && !self.team.lead,
             disable_browser: child.is_some_and(|child| !child.parent_browser_enabled || readonly),
             catalog_id: Some(self.catalog.id.clone()),
             catalog_tools: self
@@ -244,6 +234,7 @@ impl TurnTools {
             on_turn_tool_cancel: Some(Arc::new(move |tool_cancel| {
                 bridge_mcp.bind_bridge_turn(&sid, run.clone(), &cancel, tool_cancel, scope.clone());
                 bridge_mcp.set_bridge_window(&sid, window.clone());
+                bridge_mcp.set_team_news(&sid, news.clone());
             })),
         };
         Ok((env, input_boundary))
@@ -271,6 +262,7 @@ impl Course {
         step: &Step,
         claude: &ClaudeBridge,
         request: &mut PreparedRequest,
+        unread: Option<usize>,
         workspace: &Path,
     ) -> StepResult<Self> {
         let (plan, sid) = (&step.plan, &step.ids.session);
@@ -324,9 +316,11 @@ impl Course {
         // they become normal, cacheable history of the session.
         let continues = !reset && (resume_ref.is_some() || claude.claude_session_id(sid).is_some());
         // A step that was cut without a word leaves no answer between the messages of the user.
-        if let Some(from) = step.unread_from(&request.messages).filter(|_| continues) {
+        if let Some(from) = unread.filter(|_| continues) {
             prompt = native_user_text(&request.messages[from..]);
         }
+        let goes_on = claude.claude_session_id(sid).or_else(|| resume_ref.clone()).filter(|_| continues);
+        let rule = step.tell_rule(&mut prompt, goes_on, rewind.is_some())?;
         let handed_over = activation.is_some().then_some(handed_over);
         let (first_unseen, unseen) =
             unseen_history(&request.messages, handed_over, continues, &plan.entry.kind, step.context_window());
@@ -344,7 +338,7 @@ impl Course {
             keep_opening_prompt(step, claude, request, resume_ref.as_deref())?;
         }
         let activation = activation.map(|(seq, _)| seq);
-        Ok(Self { conversation: Conversation { prompt, resume_ref, activation }, reset, rewind, first_unseen })
+        Ok(Self { conversation: Conversation { prompt, resume_ref, activation, rule }, reset, rewind, first_unseen })
     }
 }
 
@@ -452,10 +446,10 @@ async fn turn_options(
         options.context_handoff = Some(ClaudeContextHandoff(handoff));
     }
     options.input_boundary_endpoint = input_boundary_endpoint;
-    options.team_updates_endpoint =
-        (tools.team_member || tools.team_root).then(|| tools.endpoint.replace("/mcp/tool", "/mcp/team-updates"));
+    options.team_updates_endpoint = (plan.channel == ChannelKind::ClaudeSdk && tools.team.joined())
+        .then(|| tools.endpoint.replace("/mcp/tool", "/mcp/team-updates"));
     options.team_resume = child.is_some_and(|child| child.team_resume);
-    options.team_root = tools.team_root;
+    options.team_root = tools.team.root;
     if let Some((anchor, added)) = &course.rewind {
         options.resume_session_at = Some(anchor.clone());
         options.system_squash = Some(added.clone());

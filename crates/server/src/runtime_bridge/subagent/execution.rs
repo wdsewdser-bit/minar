@@ -6,13 +6,16 @@ use harness_providers::tool_activity::ToolActivity;
 
 #[derive(Default)]
 pub(in crate::runtime_bridge) struct Execution {
-    pub native_team: bool,
+    /// It holds a card of an Ultra team.
+    pub team_member: bool,
     pub resident: bool,
     pub team_lead: bool,
     pub activity: ToolActivity,
     /// The model lives in a program that calls the tools itself, through the MCP server.
     pub calls_tools_itself: bool,
     pub claude: Option<ClaudeChild>,
+    /// Its first window begins with the prompt of its parent.
+    pub inherits_prompt: bool,
     pub(super) partial: Mutex<SubagentPartialState>,
     meter: Option<ChildUsageMeter>,
 }
@@ -80,7 +83,6 @@ impl ChildUsageMeter {
 }
 
 pub(in crate::runtime_bridge) struct ClaudeChild {
-    pub team: bool,
     pub team_resume: bool,
     pub max_rollovers: u64,
     pub fork_catalog: Option<crate::bridge_mcp::PinnedBridgeCatalog>,
@@ -97,9 +99,8 @@ impl Execution {
         meter: Option<ChildUsageMeter>,
         partial: SubagentPartialState,
     ) -> Self {
-        let (settings, team) = (recipe.settings, recipe.team_job.is_some());
+        let settings = recipe.settings;
         let claude = settings.is_claude().then_some(ClaudeChild {
-            team,
             team_resume: recipe.team_resume,
             max_rollovers: settings.max_rollovers,
             fork_catalog,
@@ -107,12 +108,13 @@ impl Execution {
             parent_browser_enabled: recipe.parent_browser_enabled,
         });
         Self {
-            native_team: team && claude.is_none(),
+            team_member: recipe.team_job.is_some(),
             resident,
             team_lead: recipe.team_lead,
             activity: ToolActivity::default(),
             calls_tools_itself: settings.calls_tools_itself(),
             claude,
+            inherits_prompt: recipe.fork_prefix.is_some(),
             partial: Mutex::new(partial),
             meter,
         }

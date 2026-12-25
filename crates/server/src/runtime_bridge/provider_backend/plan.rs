@@ -153,9 +153,11 @@ fn withdraw_stale_wraps(registry: &ProviderRegistry, request: &mut PreparedReque
     }
 }
 
-/// The notification of the last user message that `matches`.
+/// The notification of the last user message that `matches`. The notes that Harness puts behind it do not count.
 fn last_notification(request: &PreparedRequest, matches: impl Fn(&Value) -> bool) -> Option<&Value> {
-    let last = request.messages.iter().rev().find(|message| message.role == Role::User)?;
+    let by_harness = |block: &Block| matches!(block, Block::HarnessNote { .. });
+    let mut from_user = request.messages.iter().filter(|message| message.role == Role::User);
+    let last = from_user.rfind(|message| !message.blocks.iter().all(by_harness))?;
     let item = last.native_items.iter().find(|item| item.kind == "job_notification" && matches(&item.payload["kind"]));
     item.map(|item| &item.payload)
 }
@@ -176,15 +178,16 @@ fn delivers_quota_notice(registry: &ProviderRegistry, request: &PreparedRequest)
     Ok(notice.is_some())
 }
 
-/// The handoff this turn was woken for. Its route must still be the route of the session.
+/// The handoff this turn was woken for. The bridge of the SDK opens the window in the conversation of the model that asked
+/// for it, so that route must still be the route of the session. A window that the actor has opened fits every model.
 fn requested_handoff(request: &PreparedRequest, api_child: bool) -> StepResult<Option<AutoHandoff>> {
     let Some(payload) = last_notification(request, |kind| kind == AUTO_WAKE_KIND) else {
         return Ok(None);
     };
-    serde_json::from_value::<AutoHandoff>(payload.clone())
-        .ok()
+    AutoHandoff::of(payload)
         .filter(|wake| {
-            !api_child && wake.provider_id == request.provider_id.as_str() && wake.model_id == request.model_id
+            let same_route = wake.provider_id == request.provider_id.as_str() && wake.model_id == request.model_id;
+            !api_child && (wake.by_actor || same_route)
         })
         .map(Some)
         .ok_or_else(|| ProviderError::Protocol { message: "Automatic handoff route changed".into() })

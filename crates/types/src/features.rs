@@ -10,8 +10,8 @@ pub use self::limits::{
 pub use self::patch::HarnessFeaturesPatch;
 // The server, the providers and the tools still use these by their old path.
 pub use crate::tool_schema::{
-    apply_rationale_schema, bridge_tool_definitions, effort_tool_schema, readonly_tool_allowed, subagent_tool_schema,
-    tool_surface, tool_surface_for_features, RUN_CODE_DESCRIPTION, RUN_CODE_HOST_NOTE,
+    apply_rationale_schema, bridge_tool_definitions, deploy_hot_tool_schema, effort_tool_schema, readonly_tool_allowed,
+    subagent_tool_schema, tool_surface, tool_surface_for_features, RUN_CODE_DESCRIPTION, RUN_CODE_HOST_NOTE,
 };
 
 mod limits;
@@ -76,9 +76,10 @@ pub struct HarnessFeatures {
     pub enable_silent_preflight: bool,
     /// 15k skeletal handoff and 3-level chapter tower.
     pub enable_skeletal_handoff: bool,
-    /// In-turn SDK tool-boundary context handoff (independent of the legacy idle schedule).
-    #[serde(default = "crate::browser::default_enabled")]
-    pub enable_claude_in_turn_handoff: bool,
+    /// Whether the window may change inside a turn, between two calls of tools. The old name is from the time when only
+    /// Claude Code did that; settings and clients still have it.
+    #[serde(default = "crate::browser::default_enabled", alias = "enable_claude_in_turn_handoff")]
+    pub enable_in_turn_handoff: bool,
     /// Opt-in executor-written corrections for the same Claude SDK run.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enable_mistake_notes: bool,
@@ -156,7 +157,7 @@ impl HarnessFeatures {
             enable_silent_preflight: true,
             enable_skeletal_handoff: true,
             enable_mistake_notes: false,
-            enable_claude_in_turn_handoff: true,
+            enable_in_turn_handoff: true,
             enable_inline_notes: true,
             enable_anti_slump: true,
             anti_slump_mode: AntiSlumpMode::Subagent,
@@ -194,7 +195,7 @@ impl HarnessFeatures {
             enable_silent_preflight: true,
             enable_skeletal_handoff: true,
             enable_mistake_notes: false,
-            enable_claude_in_turn_handoff: true,
+            enable_in_turn_handoff: true,
             enable_inline_notes: true,
             enable_anti_slump: true,
             anti_slump_mode: AntiSlumpMode::Subagent,
@@ -232,7 +233,7 @@ impl HarnessFeatures {
             enable_silent_preflight: false,
             enable_skeletal_handoff: false,
             enable_mistake_notes: false,
-            enable_claude_in_turn_handoff: true,
+            enable_in_turn_handoff: true,
             enable_inline_notes: false,
             enable_anti_slump: false,
             anti_slump_mode: AntiSlumpMode::Subagent,
@@ -300,7 +301,7 @@ impl HarnessFeatures {
 
     /// Whether the window of a running turn may change. Otherwise the next window begins with the next turn.
     pub fn changes_window_in_turn(&self) -> bool {
-        self.enable_skeletal_handoff && self.enable_claude_in_turn_handoff
+        self.enable_skeletal_handoff && self.enable_in_turn_handoff
     }
 
     /// Resolve effective image TTL turns.

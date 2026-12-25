@@ -31,9 +31,7 @@ async fn ultra_team_fork_keeps_sealed_catalog_and_rejects_team_actions() {
     srv.update_access("fork", |access| access.is_subagent = true);
     let surface = harness_types::features::tool_surface_for_features(&harness_types::HarnessFeatures::ultra_saver());
     srv.update_access("root", |access| (access.team_root, access.team_child, access.team_lead) = (true, false, false));
-    let team = srv
-        .pin_catalog("root", &surface, CatalogOptions { jobs: true, claude_sdk: true, ..Default::default() })
-        .unwrap();
+    let team = srv.pin_catalog("root", &surface, CatalogOptions { jobs: true, ..Default::default() }).unwrap();
     assert!(team.tools.iter().any(|tool| tool["name"] == "team"));
     assert!(team
         .tools

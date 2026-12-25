@@ -77,7 +77,8 @@ impl SessionActorConfig {
         }
     }
 
-    /// Continue a private API delegation across skeletal context windows.
+    /// Continue a private API delegation across skeletal context windows. The first window of a fork begins with
+    /// `initial_prompt_prefix`, the prompt and the tools of its parent.
     pub fn with_in_turn_rollovers(
         mut self,
         limit: u64,

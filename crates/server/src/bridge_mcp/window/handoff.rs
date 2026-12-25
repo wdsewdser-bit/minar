@@ -175,6 +175,15 @@ impl WindowTurn {
             ..State::default()
         };
         drop(state);
+        self.first_message_of_actor(reg, retained).await
+    }
+
+    /// The first message of a window that the actor opens. The model calls in `retained` are still there.
+    pub(super) async fn first_message_of_actor(
+        &self,
+        reg: &SessionMcpRegistration,
+        retained: &[(String, Value)],
+    ) -> String {
         match self.handoff_prompt(reg, retained).await {
             Ok(prompt) => prompt,
             Err(error) => {
@@ -458,7 +467,12 @@ impl WindowTurn {
         // A resumed child is receiving a new instruction, not a repeat. For an
         // ordinary continuation link to the exact accepted input (not a later steer).
         let input_seq = if resume || automatic { None } else { self.accepted_input(run)? };
-        let request = with_messages(continuation_request(original, input_seq), messages);
+        let mut request = with_messages(continuation_request(original, input_seq), messages);
+        // The old window was told the rule of the session. This one knows nothing of it.
+        let rule = crate::runtime_bridge::rule_text(&self.store, &self.session).map_err(|e| e.to_string())?;
+        if let Some(rule) = rule {
+            request = format!("{rule}\n\n{request}");
+        }
         let tower = dedupe_tower(preview["tower"].as_str().unwrap_or(""));
         let packet = self.packet(reg, run, entries, self.mistake_trial() && !automatic && !resume).await?;
         // The old window may have no ledger at all, so carry the public history too.

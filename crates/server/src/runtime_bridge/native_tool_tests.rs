@@ -740,7 +740,9 @@ for await (const line of readline.createInterface({input: process.stdin})) {
   let text;
   try {
     const env = Object.values(p.mcp_servers).find(x => x.env?.HARNESS_MCP_ENDPOINT).env;
-    const headers = {'X-Harness-Mcp-Token':env.HARNESS_MCP_TOKEN,'X-Harness-Mcp-Catalog':env.HARNESS_MCP_CATALOG};
+    // A turn that can change its window has the tools of the window as well.
+    const id = p.context_handoff?.catalog_id ?? env.HARNESS_MCP_CATALOG;
+    const headers = {'X-Harness-Mcp-Token':env.HARNESS_MCP_TOKEN,'X-Harness-Mcp-Catalog':id};
     const catalog = await (await fetch(env.HARNESS_MCP_ENDPOINT,{headers})).json();
     const names = catalog.tools.map(tool => tool.name);
     assert(names.includes('effort') && names.includes('run_code'));

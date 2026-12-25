@@ -25,7 +25,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
   const got = { handoff: params.context_handoff ?? null, knows: JSON.stringify(params).includes('Measure the other half.') };
   if (!got.knows) {
     got.append = await call('ledger_append', { task_id: 'measure', title: 'Measure it', status: 'in_progress',
-      text: 'One half is done.', next_step: 'Measure the other half.' });
+      text: 'One half is done.', next_step: 'Measure the other half.', work_style: 'The first run is slow.' });
     got.read = await call('ledger_read', {});
     got.status = await call('context', { action: 'status' });
     got.new = await call('context', { action: 'new' });
@@ -54,14 +54,23 @@ async fn claude_keeps_a_ledger_where_the_window_changes_only_between_two_turns()
     for channel in [ClaudeInteractive, ClaudeSdk] {
         let bridge = channels.use_script(channel, f._dir.path(), MODEL);
         let sid = channels.open_with(channel, "ledger", false).await;
+        // The summary for the next window has no place for numbered notes: what this model has learned stays in the entry.
+        let numbered = json!({"scope": "session", "id": sid, "patch": {"numbered_experience": true}});
+        f.service.features_set(&f.admin, command(&format!("{sid}-numbered"), numbered)).await.unwrap();
 
         let got = ask(f, &sid, 1).await;
         assert_eq!((&got["handoff"], &got["knows"]), (&Value::Null, &json!(false)), "{channel:?}");
         for (call, refused) in [("append", false), ("read", false), ("status", false), ("new", true)] {
             assert_eq!(got[call]["is_error"], refused, "{channel:?} {call}: {got}");
         }
-        assert!(got["read"]["output"].as_str().unwrap().contains("Measure the other half."), "{channel:?}: {got}");
+        let entries: Value = serde_json::from_str(got["read"]["output"].as_str().unwrap()).unwrap();
+        let entry = &entries["entries"][0];
+        let kept = (&entry["next_step"], &entry["work_style"]);
+        assert_eq!(kept, (&json!("Measure the other half."), &json!("The first run is slow.")), "{channel:?}: {got}");
 
+        // A client that waits for another turn hears that none comes. This is the last event.
+        let skipped = || !f.events(&sid, "context.bridge_auto_handoff_skipped").is_empty();
+        f.until("the news that the turn does not go on", skipped).await;
         let window = json!({"session_id": sid, "expected_seq": f.seq(&sid), "mode": "skeletal_handoff"});
         let window = command(&format!("{sid}-window"), window);
         f.service.session_context_mutate(&f.admin, "session.compact", window).await.unwrap();
