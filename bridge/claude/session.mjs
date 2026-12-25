@@ -20,13 +20,6 @@ import {
 import { HotGate } from "./hot-gate.mjs";
 import { createInteractiveQuery, preparePtyPrompt } from "./interactive-query.mjs";
 import {
-  StripConcurrentWriteError,
-  StripForbiddenError,
-  StripVerificationError,
-  stripTailFile,
-  verifyPostStripCacheHit,
-} from "./jsonl_strip.mjs";
-import {
   buildCliArgs,
   buildDefaultCapabilities,
   buildSdkOptions,
@@ -41,6 +34,7 @@ import { quotaSampleOrder, rateLimitWindow, usageWindows } from "./quota.mjs";
 import { QuotaSampler, UNKNOWN_QUOTA } from "./quota-sampler.mjs";
 import { assertDirectExecutable, runSelfCheck, safeResolveClaudeExecutable } from "./selfcheck.mjs";
 import { ALLOWED_TRANSITIONS, InvalidStateTransitionError, SessionState } from "./states.mjs";
+import { TailStrip } from "./tail-strip.mjs";
 import { teamUpdates } from "./team-updates.mjs";
 import { hasRewindAnchor, waitForToolResults } from "./transcript.mjs";
 import { validPrompt } from "./user-content.mjs";
@@ -53,7 +47,6 @@ function declinedSwitch(code, message, plan) {
   return new BridgeError(code, `${message} Reason: ${shown}.`, { reason });
 }
 
-const TAIL_STRIP_COOLDOWN_TURNS = 3;
 function defaultCliSpawn(executable, args, options = {}) {
   assertDirectExecutable(executable);
   return spawnHidden(executable, args, {
@@ -155,10 +148,14 @@ export class ClaudeBridgeSession {
     this.#cliSpawn = options.cliSpawn || defaultCliSpawn;
     this.#taskkillSpawn = options.taskkillSpawn;
     this.#selfCheckFn = options.selfCheckFn || runSelfCheck;
-    this.#stripTailFn = options.stripTailFn || stripTailFile;
     this.#fsOps = options.fsOps || fs;
+    this.tailStrip = new TailStrip(this, {
+      run: this.#run,
+      quota: this.#quota,
+      stripFile: options.stripTailFn,
+      fsOps: this.#fsOps,
+    });
 
-    this.#pendingStripCacheCheck = null;
     this.#initGeneration = 0;
   }
 
@@ -222,18 +219,13 @@ export class ClaudeBridgeSession {
   #cliSpawn;
   #taskkillSpawn;
   #selfCheckFn;
-  #stripTailFn;
   #fsOps;
   #rawCliExecutable;
   #explicitCliExecutable;
   #cliResolutionError;
   #run = new ActiveRun();
-  #pendingStripCacheCheck;
-  #lastCacheRequest;
-  #tailStripGuard = { strikes: 0, cooldown_turns_remaining: 0 };
   #initGeneration;
   #stopPromise = null;
-  #stripProtectedAnchors = new Map();
 
   emit(event, data = {}) {
     this.#emitEvent({
@@ -249,18 +241,6 @@ export class ClaudeBridgeSession {
 
   emitWarning(code, message, details = {}) {
     this.emit("warning", { code, message, details });
-  }
-
-  #setTailStripGuard(guard) {
-    this.#tailStripGuard = guard;
-    const active = Boolean(
-      this.enableThinkingTailStrip &&
-        this.selfcheck?.can_tail_strip_thinking &&
-        guard.strikes < 2 &&
-        guard.cooldown_turns_remaining === 0,
-    );
-    this.capabilities.can_tail_strip_thinking = active;
-    this.capabilities.thinking_counts_in_later_input = !active;
   }
 
   transition(to, reason = "") {
@@ -340,9 +320,7 @@ export class ClaudeBridgeSession {
         rewind_available: this.channel !== INTERACTIVE && Boolean(sc.rewind_available),
         ...(this.channel === INTERACTIVE ? { supports_vision: false, squash_strategy: "WindowHandoff" } : {}),
       });
-      this.#setTailStripGuard(this.#tailStripGuard);
-      this.#pendingStripCacheCheck = null;
-      this.#lastCacheRequest = null;
+      this.tailStrip.reset();
 
       for (const w of sc.warnings || []) {
         this.emitWarning(w.code, w.message, w.details || {});
@@ -487,19 +465,7 @@ export class ClaudeBridgeSession {
       }
     }
 
-    // Rust mirrors the guard so a replaced bridge process can resume the same session.
-    const guard = params.tail_strip_guard;
-    if (
-      this.#tailStripGuard.strikes === 0 &&
-      guard &&
-      ((guard.strikes === 1 &&
-        Number.isInteger(guard.cooldown_turns_remaining) &&
-        guard.cooldown_turns_remaining >= 0 &&
-        guard.cooldown_turns_remaining <= TAIL_STRIP_COOLDOWN_TURNS) ||
-        (guard.strikes === 2 && guard.cooldown_turns_remaining === 0))
-    ) {
-      this.#setTailStripGuard({ strikes: guard.strikes, cooldown_turns_remaining: guard.cooldown_turns_remaining });
-    }
+    this.tailStrip.adopt(params.tail_strip_guard);
 
     const turnId = params.turn_id || crypto.randomUUID();
     const quotaRunId =
@@ -1490,19 +1456,8 @@ export class ClaudeBridgeSession {
       if (this.activeTurn && msg.message.model && msg.message.model !== "<synthetic>") {
         this.activeTurn.actualModel = msg.message.model;
       }
-      // Match Rust's public checkpoint stream, including intermediate tool-closed UUIDs.
-      const observed = this.activeTurn?.assistantUuids.at(-1);
-      if (
-        this.sessionId &&
-        typeof msg.uuid === "string" &&
-        msg.uuid.length > 0 &&
-        observed?.uuid === msg.uuid &&
-        observed.rewind_safe === true
-      ) {
-        let anchors = this.#stripProtectedAnchors.get(this.sessionId);
-        if (!anchors) this.#stripProtectedAnchors.set(this.sessionId, (anchors = new Set()));
-        anchors.add(msg.uuid);
-      }
+      const seen = this.activeTurn?.assistantUuids.at(-1);
+      if (this.sessionId && msg.uuid && seen?.uuid === msg.uuid) this.tailStrip.protect(seen);
       const content = Array.isArray(msg.message.content) ? msg.message.content : [];
       for (const block of content) {
         if (block?.type === "tool_use") {
@@ -1550,64 +1505,7 @@ export class ClaudeBridgeSession {
   #finalizeTurnSummary() {
     const turn = this.activeTurn;
     const usage = turn ? turn.summarizeUsage() : { perRequest: [], lastRequest: null, resultUsage: null };
-    const { first, last } = turn?.cacheRequestBounds() ?? {};
-    this.#lastCacheRequest = last;
-
-    let cacheCheck = null;
-    if (this.#pendingStripCacheCheck) {
-      const baseline = this.#pendingStripCacheCheck;
-      this.#pendingStripCacheCheck = null;
-      // Pair usage and model from the same request, never a later tool-loop assistant or result total.
-      const nextCacheRead = first?.cache_read ?? null;
-      const model = first?.model;
-      const incomparable =
-        !model || !baseline.model
-          ? "model identity missing"
-          : model !== baseline.model
-            ? "model changed"
-            : this.sessionId !== baseline.sessionId
-              ? "native session changed"
-              : turn?.systemFingerprint !== baseline.systemFingerprint
-                ? "system prefix changed"
-                : !turn?.startedAt || turn.startedAt < baseline.atMs || Date.now() - baseline.atMs > 240000
-                  ? "cache comparison window expired"
-                  : nextCacheRead === null
-                    ? "first request cache usage missing"
-                    : null;
-      cacheCheck = incomparable
-        ? {
-            checked: false,
-            comparable: false,
-            degrade: false,
-            reason: `不可比较 / Incomparable: ${incomparable}`,
-            nextCacheRead,
-            baseline: baseline.prevCacheRead || baseline.prevCacheWrite,
-          }
-        : verifyPostStripCacheHit({
-            prevCacheRead: baseline.prevCacheRead,
-            prevCacheWrite: baseline.prevCacheWrite,
-            nextCacheRead,
-            minCacheableTokens: this.capabilities.min_cacheable_prefix_tokens,
-            fixedDeltaTokens: CLAUDE_FIXED_OVERHEAD.resumeFixedDeltaTokens,
-          });
-      if (cacheCheck.degrade) {
-        const strikes = this.#tailStripGuard.strikes + 1;
-        this.#setTailStripGuard({ strikes, cooldown_turns_remaining: strikes === 1 ? TAIL_STRIP_COOLDOWN_TURNS : 0 });
-        this.emitWarning("TAIL_STRIP_CACHE_MISS_DEGRADED", cacheCheck.reason, {
-          ...cacheCheck,
-          tail_strip_guard: this.#tailStripGuard,
-        });
-      }
-    } else if (turn?.resultEvent && this.#tailStripGuard.cooldown_turns_remaining > 0) {
-      const remaining = this.#tailStripGuard.cooldown_turns_remaining - 1;
-      this.#setTailStripGuard({ strikes: 1, cooldown_turns_remaining: remaining });
-      if (remaining === 0) {
-        this.emitWarning("TAIL_STRIP_RESTORED", "Tail strip restored after three turns without stripping", {
-          tail_strip_guard: this.#tailStripGuard,
-        });
-      }
-    }
-
+    const cacheCheck = this.tailStrip.checkTurn(turn);
     const summary = {
       turn_id: turn?.turnId || null,
       model: turn?.actualModel ?? turn?.requestedModel,
@@ -1628,20 +1526,12 @@ export class ClaudeBridgeSession {
       result_text: turn?.resultEvent?.result ?? null,
       usage,
       cache_check: cacheCheck,
-      ...(this.#tailStripGuard.strikes ? { tail_strip_guard: this.#tailStripGuard } : {}),
+      ...(this.tailStrip.guard.strikes ? { tail_strip_guard: this.tailStrip.guard } : {}),
       assistant_uuids: turn?.assistantUuids || [],
       last_assistant_uuid: turn?.lastAssistantUuid || null,
       safe_rewind_anchor: turn?.safeRewindAnchor || null,
     };
-    if (summary.session_id) {
-      let anchors = this.#stripProtectedAnchors.get(summary.session_id);
-      if (!anchors) this.#stripProtectedAnchors.set(summary.session_id, (anchors = new Set()));
-      for (const observed of summary.assistant_uuids) {
-        if (observed.rewind_safe === true && typeof observed.uuid === "string" && observed.uuid.length > 0) {
-          anchors.add(observed.uuid);
-        }
-      }
-    }
+    if (this.sessionId) for (const seen of summary.assistant_uuids) this.tailStrip.protect(seen);
     this.lastTurnSummary = summary;
     this.hot.end("turn_completed");
     this.activeTurn = null;
@@ -1728,99 +1618,8 @@ export class ClaudeBridgeSession {
     throw new BridgeError("NO_ACTIVE_STREAM_TO_INTERRUPT", "No active query or child process to interrupt");
   }
 
-  async stripTail(params = {}) {
-    const assertStripIdle = () => {
-      if (this.state !== SessionState.IDLE || !this.#run.empty || this.pendingTools.hasOpenTools()) {
-        throw new StripForbiddenError(
-          `Tail strip forbidden: state=${this.state}, activeReader=${this.#run.reading}, openTools=${this.pendingTools.hasOpenTools()}`,
-          {
-            state: this.state,
-            activeReader: this.#run.reading,
-            activeChild: Boolean(this.#run.child),
-            activeQuery: Boolean(this.#run.query),
-            hasOpenTools: this.pendingTools.hasOpenTools(),
-          },
-        );
-      }
-    };
-    assertStripIdle();
-
-    if (!this.capabilities.can_tail_strip_thinking || !this.enableThinkingTailStrip) {
-      throw new BridgeError("TAIL_STRIP_DISABLED", "Tail thinking strip is disabled or degraded for this session", {
-        can_tail_strip_thinking: this.capabilities.can_tail_strip_thinking,
-      });
-    }
-
-    // The old query may still be draining quota/tail frames on this transcript.
-    // Wait up to a bounded timeout for pending drains to complete instead of immediately skipping.
-    if (this.#quota.draining) {
-      await this.#quota.settle(params.drain_timeout_ms ?? 2500);
-      assertStripIdle();
-      if (!this.capabilities.can_tail_strip_thinking || !this.enableThinkingTailStrip) {
-        throw new BridgeError("TAIL_STRIP_DISABLED", "Tail thinking strip is disabled or degraded for this session", {
-          can_tail_strip_thinking: this.capabilities.can_tail_strip_thinking,
-        });
-      }
-      if (this.#quota.draining) return { changed: false, reason: "quota_query_draining" };
-    }
-    const targetPath =
-      params.transcript_path ||
-      this.transcriptPath ||
-      (this.transcriptResolver ? this.transcriptResolver(params.session_id || this.sessionId, this.cwd) : null);
-
-    if (!targetPath) {
-      throw new BridgeError("TRANSCRIPT_PATH_REQUIRED", "transcript_path is required for tail strip");
-    }
-
-    const protectedUuids = [
-      ...(Array.isArray(params.protected_uuids) ? params.protected_uuids : []),
-      // Published intermediate checkpoints must remain executable after stripping too.
-      ...(this.#stripProtectedAnchors.get(params.session_id || this.sessionId) || []),
-      this.lastTurnSummary?.safe_rewind_anchor,
-    ].filter(Boolean);
-
-    try {
-      const result = this.#stripTailFn(targetPath, {
-        guard: {
-          state: this.state,
-          activeProcess: this.#run.child,
-          activeQuery: this.#run.query,
-          hasOpenTools: this.pendingTools.hasOpenTools(),
-        },
-        backupDir: params.backup_dir ?? this.backupDir,
-        dryRun: Boolean(params.dry_run),
-        fsOps: this.#fsOps,
-        protectedUuids,
-        maxBackups: params.max_backups,
-      });
-
-      if (result.changed && !params.dry_run) {
-        const lastReq = this.#lastCacheRequest;
-        if (lastReq && this.lastTurnSummary) {
-          this.#pendingStripCacheCheck = {
-            model: lastReq.model,
-            sessionId: this.lastTurnSummary.session_id,
-            atMs: this.lastTurnSummary.at_ms,
-            systemFingerprint: this.lastTurnSummary.system_fingerprint,
-            prevCacheRead: lastReq.cache_read ?? 0,
-            prevCacheWrite: lastReq.cache_write ?? 0,
-          };
-        }
-        this.emit("tail_stripped", result);
-      }
-      return result;
-    } catch (err) {
-      if (err instanceof StripVerificationError) {
-        if (err.details?.skippedRestoreDueToConcurrentAppend) {
-          this.emitWarning("TAIL_STRIP_RESTORE_SKIPPED_CONCURRENT_APPEND", err.message, err.details);
-        } else {
-          this.emitWarning("TAIL_STRIP_VERIFICATION_FAILED_RESTORED", err.message, err.details);
-        }
-      } else if (err instanceof StripConcurrentWriteError) {
-        this.emitWarning("TAIL_STRIP_CONCURRENT_MODIFICATION", err.message, err.details);
-      }
-      throw err;
-    }
+  stripTail(params) {
+    return this.tailStrip.strip(params);
   }
 
   stop(reason = "shutdown") {
@@ -1909,7 +1708,7 @@ export class ClaudeBridgeSession {
         !this.#quota.polling &&
         !this.#quota.draining &&
         !this.cache.running &&
-        !this.#pendingStripCacheCheck &&
+        !this.tailStrip.checkPending &&
         !this.#tasks.size &&
         !this.pendingTools.hasOpenTools() &&
         !this.pendingRequests.list().length,
