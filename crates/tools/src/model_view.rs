@@ -219,7 +219,7 @@ pub fn project_tool_result_with_context<'a>(
     if !features.receipt_facts {
         return after_bundle;
     }
-    project_receipt_facts_for_tool(tool_name, raw_value, after_bundle, workspace_root)
+    project_receipt_facts_for_tool(tool_name, raw_value, after_bundle)
 }
 
 /// Project only successful write receipts; leave rejection details and the raw receipt untouched.
@@ -287,7 +287,7 @@ pub fn project_tool_result_js_additive<'a>(
     if !features.receipt_facts {
         return after_bundle;
     }
-    project_receipt_facts_for_tool(tool_name, raw_value, after_bundle, workspace_root)
+    project_receipt_facts_for_tool(tool_name, raw_value, after_bundle)
 }
 
 /// Detect lossy string coercion in the original console logs, not in return values.

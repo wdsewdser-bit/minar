@@ -57,16 +57,8 @@ pub(super) fn bash(
     let mut result = execute();
     let after = scan.snapshot(root).ok();
     let changed = before.is_none() || before != after;
-    if changed {
-        if let Ok(output) = &mut result {
-            output.file_changes =
-                harness_tools::rebuild_receipt_facts(&harness_tools::receipt_facts::ReceiptRebuildInput {
-                    records: Vec::new(),
-                    workspace_before: before,
-                    workspace_after: after,
-                })
-                .file_changes;
-        }
+    if let (Ok(output), Some(before), Some(after)) = (&mut result, &before, &after) {
+        output.file_changes = harness_tools::receipt_facts::changed_files(before, after);
     }
     if result.as_ref().is_ok_and(|r| r.cleanup_incomplete) || changed {
         // Nonzero/cancelled commands can also write before they terminate. An
