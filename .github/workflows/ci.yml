@@ -4,109 +4,184 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+# A new push to a pull request ends the checks of the push before it. Commits on main keep theirs.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
+env:
+  NODE_VERSION: '24'
+
 jobs:
-  web:
+  style:
+    name: Format and lint
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/rust
+        with:
+          components: rustfmt
+          cache: 'false'
+      - run: cargo fmt --all --check
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+
+  clippy:
+    name: Clippy (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/rust
+        with:
+          components: clippy
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  oldest-rust:
+    name: Oldest supported Rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - id: cargo
+        run: sed -n 's/^rust-version = "\(.*\)"$/rust-version=\1/p' Cargo.toml >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/rust
+        with:
+          toolchain: ${{ steps.cargo.outputs.rust-version }}
+      - run: cargo check --locked --workspace
+
+  web:
+    name: Web
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: ${{ env.NODE_VERSION }}
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
-      - name: All web tests that need no server (test:server needs a built harness)
+      - name: Tests without a server or a browser
         run: npm run test:offline
-      - name: Tests in a real browser
-        shell: bash
+      # On their own, so that the pages get the whole machine. The image also has Edge: name the browser.
+      - name: Tests in Chrome
         run: |
-          # On their own, so that the pages get the whole machine.
-          # The runner also ships Edge. Use Chrome explicitly rather than
-          # whichever browser the developer-workstation discovery finds first.
-          export HARNESS_REPLAY_BROWSER="$(command -v google-chrome)"
-          test -x "$HARNESS_REPLAY_BROWSER"
+          HARNESS_REPLAY_BROWSER="$(command -v google-chrome)"
+          export HARNESS_REPLAY_BROWSER
           "$HARNESS_REPLAY_BROWSER" --version
           npm run test:browser
 
-  rust:
-    runs-on: windows-latest
+  node:
+    name: Bridges and scripts (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # The scripts that deploy need Windows PowerShell.
+        include:
+          - os: ubuntu-latest
+            scripts: scripts/{codex-persistent,flight-recorder,mistake-shadow}.test.mjs
+          - os: macos-latest
+            scripts: scripts/{codex-persistent,flight-recorder,mistake-shadow}.test.mjs
+          - os: windows-latest
+            scripts: scripts/{*,test/*}.test.mjs
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    # Nobody has a Mac to look into a failure there: it is shown, but does not stop a merge.
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     env:
-      # Keep CI build artifacts in the workspace regardless of runner defaults.
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      HARNESS_LIVE_SMOKE: '0'
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: ${{ env.NODE_VERSION }}
           cache: npm
           cache-dependency-path: bridge/claude/package-lock.json
-      - uses: Swatinem/rust-cache@v2
-      - name: Install locked SDK for server loopback fixtures
-        run: npm ci --prefix bridge/claude --no-audit --no-fund
-      # PowerShell fixtures use Windows and temporary homes. No live deploy or cleanup.
-      - name: Script fixtures, run-code runner and gateway protocol
-        shell: pwsh
-        # The runner's default TEMP is an 8.3 short path (RUNNER~1); tests compare realpaths.
+      - run: npm ci --prefix bridge/claude --no-audit --no-fund
+      - name: Use the Claude Code of the lockfile and a temporary directory without short names or links
+        shell: bash
         env:
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
+          DIR: ${{ runner.temp }}
         run: |
-          $tests = (Get-ChildItem scripts/*.test.mjs).FullName
-          node --test @tests runners/run-code/test/runner.test.mjs sidecars/agy-gateway/protocol.test.mjs
-      # Clippy does everything `cargo check` does. Only its deny-by-default lints (likely bugs) fail here.
-      - run: cargo clippy --locked --workspace --all-targets
-      # Includes harness-process, CLI/keeper, server, providers and integration targets.
-      # Keep #[ignore] opt-in: paid live providers, local AGY sidecar, WG/phone,
-      # browser/IPC deployment rehearsals and large timing fixtures need dedicated hosts.
-      # Do not run sidecars/agy-gateway/smoke.mjs (requires a logged-in local gateway).
-      - name: Offline workspace unit and integration tests
-        env:
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
-        run: cargo test --locked --workspace -- --test-threads=2
+          node -p "path.resolve('bridge/claude/node_modules/@anthropic-ai/claude-agent-sdk-' + process.platform + '-' + process.arch)" >> "$GITHUB_PATH"
+          printf '%s=%s\n' TEMP "$DIR" TMP "$DIR" TMPDIR "$DIR" >> "$GITHUB_ENV"
+      - run: >-
+          node --test --test-timeout=120000
+          "bridge/**/*.test.mjs" "runners/**/*.test.mjs" "sidecars/**/*.test.mjs" "scripts/bench/*.test.mjs"
+          "${{ matrix.scripts }}"
+      - name: Python scripts
+        if: runner.os == 'Linux'
+        run: for test in scripts/test-*.py; do python3 "$test"; done
+      - uses: actions/setup-go@v7
+        if: runner.os == 'Linux'
+        with:
+          go-version-file: sidecars/agy-gateway/upstream/go.mod
+          cache: false
+      - name: AGY gateway forwarder
+        if: runner.os == 'Linux'
+        working-directory: sidecars/agy-gateway/upstream
+        run: |
+          go vet ./...
+          go test ./...
 
-  rust-linux:
-    runs-on: ubuntu-latest
+  rust:
+    name: Rust tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/rust
+      - uses: actions/setup-node@v7
         with:
-          key: linux-check
-      - name: Linux headless workspace check
-        run: cargo check --locked --workspace
-
-  bridge:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: bridge
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
+          node-version: ${{ env.NODE_VERSION }}
           cache: npm
-          cache-dependency-path: bridge/claude/package-lock.json
-      - name: Offline benchmark fixtures and route worksheet
-        run: node --test ../scripts/bench/*.test.mjs
-      - run: npm ci --prefix claude --no-audit --no-fund
-      # The Linux bridge resolves "claude" on PATH. Use the CLI from the SDK
-      # lockfile, not a runner-global installation; real SDK tests use loopback.
-      - run: echo "$PWD/claude/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64" >> "$GITHUB_PATH"
-      - run: node --test
+          cache-dependency-path: |
+            bridge/claude/package-lock.json
+            web/package-lock.json
+      # The server tests run the real bridge against a provider of their own.
+      - run: npm ci --prefix bridge/claude --no-audit --no-fund
+      - name: Use a temporary directory without short names or links
+        shell: bash
         env:
-          HARNESS_LIVE_SMOKE: '0'
+          DIR: ${{ runner.temp }}
+        run: printf '%s=%s\n' TEMP "$DIR" TMP "$DIR" TMPDIR "$DIR" >> "$GITHUB_ENV"
+      # Tests that need a paid model, a login, a phone or a machine of their own are #[ignore].
+      - run: cargo test --locked --workspace --no-fail-fast -- --test-threads=2
+      # Ignored for developers only: the first makes a firewall ask, the second takes minutes.
+      - name: Tests in the local network and of the hot switch
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --locked -p harness-cli --test it -- --ignored lan:: hot_deploy:: --test-threads=2
+      - name: Web tests with a real server
+        if: runner.os == 'Linux'
+        working-directory: web
+        run: |
+          npm ci
+          npm run test:server
