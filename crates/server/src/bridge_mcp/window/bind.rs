@@ -151,7 +151,11 @@ impl BridgeMcpServer {
         let (window, activity, tools) = {
             let sessions = self.inner.sessions.lock().expect("mcp_sessions");
             let reg = sessions.get(session)?;
-            (reg.window.clone().filter(|w| !w.is_automatic())?, reg.activity.clone(), Arc::clone(&reg.tool_runner))
+            (
+                reg.window.clone().filter(|w| w.kind() == WindowKind::ClaudeSdk)?,
+                reg.activity.clone(),
+                Arc::clone(&reg.tool_runner),
+            )
         };
         (!activity.is_active() && !tools.blocks_window_handoff()).then_some(window)
     }
