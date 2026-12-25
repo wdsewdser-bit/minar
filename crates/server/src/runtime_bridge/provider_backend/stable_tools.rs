@@ -171,7 +171,7 @@ impl Step {
             _ if window == 0 && self.child.as_ref().is_some_and(|child| child.inherits_prompt) => None,
             Some(line) if same_list => Some(line.clone()),
             None if same_list && (!is_new || without_record) => Some(self.older_line(store, window, offered)?),
-            _ => Some(self.line_for(offered)),
+            _ => Some(tool_surface_line(offered)),
         };
         let write = is_new || recorded != Some(record.window) || (same_list && record.line != line);
         if same_list {
@@ -188,12 +188,12 @@ impl Step {
             None => None,
         };
         let prompt = prompt.map(|text| String::from_utf8_lossy(&text).into_owned()).unwrap_or_default();
-        Ok(sent_tool_surface_line(&prompt).map_or_else(|| self.line_for(tools), str::to_owned))
+        Ok(sent_tool_surface_line(&prompt).map_or_else(|| self.line_before_1_0(tools), str::to_owned))
     }
 
-    /// The line that names these tools. The one of the Claude SDK leaves out the tools of a window that its bridge can
-    /// change inside a turn.
-    fn line_for(&self, tools: &[Value]) -> String {
+    /// How an older version named these tools. On the Claude SDK it left out those of a window that the bridge can change
+    /// inside a turn.
+    fn line_before_1_0(&self, tools: &[Value]) -> String {
         let new_window = |tool: &Value| {
             let actions = tool["inputSchema"]["properties"]["action"]["enum"].as_array();
             tool["name"] == "context" && actions.is_some_and(|actions| actions.iter().any(|action| action == "new"))

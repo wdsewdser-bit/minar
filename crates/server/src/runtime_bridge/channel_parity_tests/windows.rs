@@ -4,7 +4,9 @@ use super::*;
 use harness_runtime::{ContextAssemblyConfig, TowerEngine};
 use harness_store::meta;
 
-const MODES: [ToolSurfaceMode; 2] = [ToolSurfaceMode::Compact2, ToolSurfaceMode::ClassicTools];
+/// The modes, and what the prompt calls them.
+const MODES: [(ToolSurfaceMode, &str); 2] =
+    [(ToolSurfaceMode::Compact2, "compact_2"), (ToolSurfaceMode::ClassicTools, "classic_tools")];
 const MODEL: &str = "responses/claude-opus-5-5";
 
 /// Every channel, in the mode of the tools that new sessions take.
@@ -45,6 +47,12 @@ fn tool_line(layers: &[String]) -> String {
     lines[0].to_owned()
 }
 
+/// The line that names these tools.
+fn line_of<'a>(mode: &str, tools: impl IntoIterator<Item = &'a Value>) -> String {
+    let names: Vec<_> = tools.into_iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+    format!("工具面模式: {mode} [{}]", names.join(", "))
+}
+
 /// How the last request of a session named its tools.
 fn named_by(f: &Fixture, sid: &str) -> String {
     let parents = f.service.registry.cache_keepalive.parents.lock().unwrap();
@@ -55,12 +63,13 @@ fn named_by(f: &Fixture, sid: &str) -> String {
 async fn a_running_window_keeps_its_tools_when_an_update_changes_them_and_the_next_one_gets_the_new() {
     let channels = Channels::new().await;
     let f = &channels.f;
-    for mode in MODES {
+    for (mode, name) in MODES {
         for channel in every_channel(&channels, mode).await {
             let sid = channels.open(channel, &format!("update-{mode:?}"), false).await;
             let made = channels.turn(channel, &sid).await;
             f.runs_finish(&sid, 1).await;
             let line = named_by(f, &sid);
+            assert_eq!(line, line_of(name, &made), "{channel:?}");
             let older = began_with_an_older_version(f, &sid, &made);
             assert_eq!(channels.turn(channel, &sid).await, older, "{mode:?} {channel:?}");
             f.runs_finish(&sid, 2).await;
@@ -137,9 +146,9 @@ async fn a_window_from_before_1_0_goes_on_with_the_tools_that_its_prompt_named()
         };
         f.service.store.write_with(forget).unwrap();
         // On the Claude SDK the prompt did not name the tools of the window.
-        let own = |name: &&str| channel != ClaudeSdk || !crate::bridge_mcp::window::tool(name);
-        let names: Vec<_> = older.iter().map(|tool| tool["name"].as_str().unwrap()).filter(own).collect();
-        let line = format!("工具面模式: compact_2 [{}]", names.join(", "));
+        let own =
+            |tool: &&Value| channel != ClaudeSdk || !crate::bridge_mcp::window::tool(tool["name"].as_str().unwrap());
+        let line = line_of("compact_2", older.iter().filter(own));
         for runs in [2, 3] {
             assert_eq!(channels.turn(channel, &sid).await, older, "{channel:?}");
             f.runs_finish(&sid, runs).await;
@@ -194,8 +203,7 @@ async fn a_child_that_goes_on_after_an_update_keeps_its_tools_and_its_prompt() {
     let go_on = |child: &str| json!({"background": false, "resume": child, "task": "go on"});
 
     let (child, made, line) = child_answers(f, &parent, fresh()).await;
-    let names: Vec<_> = made.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
-    assert_eq!(line, format!("工具面模式: classic_tools [{}]", names.join(", ")));
+    assert_eq!(line, line_of("classic_tools", &made));
     let older = began_with_an_older_version(f, &child, &made);
     assert_eq!(child_answers(f, &parent, go_on(&child)).await, (child, older, line));
 
