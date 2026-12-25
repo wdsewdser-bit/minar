@@ -146,9 +146,12 @@ impl RuntimeService {
         }
         let claude = self.registry.claude_bridge().map(|bridge| bridge.hot_active_turns()).unwrap_or_default();
         for (sid, actor, _) in self.hot_sessions() {
-            if !claude.iter().chain(native).any(|(s, _)| *s == sid)
-                && actor.snapshot().await.map_err(serr)?.state != harness_runtime::actor::SessionActorState::Idle
-            {
+            if claude.iter().chain(native).any(|(s, _)| *s == sid) {
+                continue;
+            }
+            // A child that is just ending still has its report to write.
+            let state = self.unless_ended(&sid, actor.snapshot().await)?.map(|now| now.state);
+            if state != Some(harness_runtime::actor::SessionActorState::Idle) {
                 return Ok(false);
             }
         }

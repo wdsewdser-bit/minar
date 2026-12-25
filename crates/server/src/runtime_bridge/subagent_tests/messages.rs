@@ -286,6 +286,46 @@ async fn a_hot_switch_lets_a_child_read_its_message_first() {
     f.shutdown().await;
 }
 
+/// A child closes its actor a moment before it leaves the list of the running children. A switch that looks at it in
+/// between waits for it, and one that has ended has nothing to release there.
+#[harness_fixture_test::test]
+async fn a_hot_switch_waits_for_a_child_that_is_just_ending() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    f.service.registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
+    let (child, gate) = child_in_a_step(&f, &provider, &sid, says("Done.")).await;
+    let runs = || f.service.registry.subagent_runs.lock().unwrap();
+    // Under a name of its own it stays on the list until the test takes it off.
+    let rename = |from: &str, to: &str| {
+        let run = runs().remove(from).expect("the child is on the list");
+        runs().insert(to.to_owned(), run);
+    };
+    let ended = runs()[&child].done.clone();
+    rename(&child, "ends after it was armed");
+
+    let ingress = crate::HotWriteGate::default();
+    let looks = || tokio::time::sleep(Duration::from_millis(150));
+    let child_ends = async {
+        looks().await;
+        gate.notify_one();
+        f.until("the end of the child", || ended.is_cancelled()).await;
+        looks().await;
+        rename("ends after it was armed", "ends before it is armed");
+        looks().await;
+        runs().remove("ends before it is armed").unwrap()
+    };
+    let (manifest, run) = tokio::join!(f.service.hot_fence_manifest(65, &ingress), child_ends);
+    assert!(manifest.is_ok(), "{manifest:?}");
+
+    runs().insert(child.clone(), run);
+    let was_live = [(child.clone(), "its last run".to_owned())];
+    let blocker = f.service.transient_hot_blocker(&was_live).await.unwrap();
+    assert!(blocker.as_ref().is_some_and(|why| why.contains(&child)), "{blocker:?}");
+    f.service.hot_abort(65, None, "").await.unwrap();
+    f.service.hot_resume_native(65, None, Some("[部署 65] 已切换到 new")).await.unwrap();
+    runs().remove(&child);
+    f.shutdown().await;
+}
+
 /// The question ends the run of the child as its report, and the answer goes on in the same conversation.
 #[harness_fixture_test::test]
 async fn a_child_that_asks_waits_for_the_answer_of_its_parent() {

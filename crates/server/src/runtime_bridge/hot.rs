@@ -159,6 +159,15 @@ fn serr(e: impl std::fmt::Display) -> String {
 }
 
 impl RuntimeService {
+    /// What a session answers, or None for a child that has ended since it was listed: it closes its actor a moment
+    /// before it leaves the list. A main session that lost its actor is broken, which is an error.
+    fn unless_ended<T>(&self, sid: &str, answer: std::result::Result<T, RuntimeError>) -> Hot<Option<T>> {
+        match answer {
+            Err(RuntimeError::ActorClosed) if !self.actor_exited(sid) => Ok(None),
+            answer => answer.map(Some).map_err(serr),
+        }
+    }
+
     pub(super) fn hot_sessions(&self) -> Vec<(String, SessionActorHandle, Arc<SessionToolRunner>)> {
         let mut actors: Vec<_> = self
             .sessions
