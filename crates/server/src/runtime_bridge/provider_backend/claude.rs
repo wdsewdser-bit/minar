@@ -11,6 +11,7 @@ use team::{confirm_news, Team};
 pub(super) async fn start(
     mut step: Step,
     mut request: PreparedRequest,
+    dispatch: Option<Arc<harness_runtime::StepDispatch>>,
     input_control: Arc<TurnInputControl>,
     cancel: CancellationToken,
 ) -> StepResult<ModelStream> {
@@ -41,17 +42,19 @@ pub(super) async fn start(
 
     let interactive = step.plan.channel == ChannelKind::ClaudeInteractive;
     // The bridge of the SDK changes the window inside its turn. On the command line another step goes on.
-    let mut begins = interactive.then(|| step.reads(&request.messages));
+    let begins = interactive.then(|| step.reads(&request.messages));
     let unread = step.unread_from(&request.messages);
     // The SDK asks for the news of the team itself, after every batch of tool calls.
     let news = if interactive { step.team_news(&mut request)? } else { None };
     let tools = TurnTools::pin(&step, &mut request, interactive, agent_turn).await?;
     let offered = tools.window_catalog.clone().unwrap_or_else(|| tools.catalog.clone());
     step.remember_parent(&request, interactive.then_some("claude_interactive_cli_unsupported"), Some(offered));
-    let access = tools.access(&step, &claude, input_control, news.clone(), &cancel)?;
+    let access = tools.access(&step, &claude, input_control.clone(), news.clone(), &cancel)?;
+    let activity = access.0.tool_activity.clone();
     let course = Course::settle(&step, &claude, &mut request, unread, &tools.workspace).await?;
     let options = turn_options(&step, &claude, &request, &tools, access, &course).await?;
 
+    step.begin_inputs(dispatch.as_deref())?;
     let events = claude
         .run_turn_with_options(
             &step.ids.session,
@@ -61,15 +64,14 @@ pub(super) async fn start(
             request.system_layers,
             &course.conversation.prompt,
             options,
-            cancel,
+            cancel.clone(),
         )
         .await?;
-    let events = events.inspect(move |event| {
-        if let Some(begins) = begins.take_if(|_| model_answers(event)) {
-            begins();
-        }
-    });
-    let events = confirm_news(Box::pin(events), news);
+    let events = match begins {
+        Some(begins) => end_for_input(events, input_control, activity, cancel, begins),
+        None => events,
+    };
+    let events = confirm_news(events, news);
     let resume_ref_of: backend_streams::ResumeRefOf = {
         let sid = step.ids.session.clone();
         Arc::new(move |_raw: &str| claude.claude_session_id(&sid))

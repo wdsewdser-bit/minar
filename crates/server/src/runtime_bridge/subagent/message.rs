@@ -82,7 +82,8 @@ pub(in crate::runtime_bridge) async fn deliver(
     provider: &str,
     text: String,
 ) -> Outcome {
-    if registry.channel(provider, None).is_some_and(harness_types::ChannelKind::is_claude) {
+    // Only the bridge of the SDK takes a message into a running turn. Elsewhere the next step has it.
+    if registry.channel(provider, None) == Some(harness_types::ChannelKind::ClaudeSdk) {
         let Some(bridge) = registry.claude_bridge() else { return Outcome::Failed("Claude 桥接不可用".into()) };
         return match bridge.signal_session_steer(child, text).await {
             Ok(true) => Outcome::Told,

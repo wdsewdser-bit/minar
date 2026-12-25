@@ -1,6 +1,7 @@
 //! What the CLI channels (Claude, AGY) share: the native conversation they go on with, and the events they give back.
 
 use super::*;
+use harness_providers::tool_activity::ToolActivity;
 
 /// How this turn goes on with the native conversation.
 pub(super) struct Conversation {
@@ -52,4 +53,35 @@ impl Step {
         }
         .into_stream()
     }
+}
+
+/// Ends the turn of the tool between two tool calls when the next step has an input for the model: the tool reads its
+/// prompt only once, at the start. Calls `begins` when the model begins to answer: until then, the conversation may not
+/// hold the prompt.
+pub(super) fn end_for_input(
+    events: BackendStream,
+    input_control: Arc<harness_runtime::TurnInputControl>,
+    activity: ToolActivity,
+    cancel: CancellationToken,
+    begins: impl FnOnce() + Send + 'static,
+) -> BackendStream {
+    let state = (events, input_control, activity, cancel, Some(begins));
+    Box::pin(futures_util::stream::unfold(state, |(mut events, control, activity, cancel, mut begins)| async move {
+        loop {
+            let between_tools = async {
+                control.step_has_to_end().await;
+                activity.wait_inactive().await;
+            };
+            tokio::select! {
+                event = events.next() => {
+                    let event = event?;
+                    if let Some(begins) = begins.take_if(|_| model_answers(&event)) {
+                        begins();
+                    }
+                    return Some((event, (events, control, activity, cancel, begins)));
+                }
+                () = between_tools, if begins.is_none() && !cancel.is_cancelled() => cancel.cancel(),
+            }
+        }
+    }))
 }

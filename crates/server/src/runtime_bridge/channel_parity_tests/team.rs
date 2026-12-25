@@ -49,8 +49,9 @@ const event = (name, data) => emit({ type: 'event', event: name, data });
 const session_id = 'native-' + process.pid;
 let answers = 0;
 // The client writes a row for every block of an answer, each with the usage so far.
-const row = (id, text, output_tokens) => event('stream_message', { type: 'assistant', session_id, uuid: id + output_tokens,
-  message: { id, content: [{ type: 'text', text }], usage: { input_tokens: 90, output_tokens } } });
+const block = (id, content, output_tokens) => event('stream_message', { type: 'assistant', session_id,
+  uuid: id + output_tokens, message: { id, content: [content], usage: { input_tokens: 90, output_tokens } } });
+const row = (id, text, output_tokens) => block(id, { type: 'text', text }, output_tokens);
 const say = text => row('answer-' + ++answers, text, 3);
 const end = (result_text, is_error = false) => {
   event('stream_message', { type: 'result', session_id, is_error, result: result_text });
@@ -65,6 +66,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
   const sdk = { available: true, resume_session_at_supported: true };
   const selfcheck = { sdk, cli: { available: true }, preferred_transport: 'sdk', warnings: [] };
   emit({ type: 'response', id, ok: true, result: op === 'initialize' ? { state: 'Idle', selfcheck } : { accepted: true } });
+  if (op === 'interrupt') return event('state_changed', { to: 'Idle' });
   if (op !== 'send_turn') return;
   const turn = JSON.stringify(params);
   fs.appendFileSync(file('turns.jsonl'), turn + '\n');
@@ -76,6 +78,12 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     return (await fetch(env.HARNESS_MCP_ENDPOINT, { method: 'POST', headers, body })).json();
   };
   const note = (name, value) => fs.writeFileSync(file(name), JSON.stringify(value));
+  // Without a word: no answer stands between the messages that such a turn got and the next one.
+  if (turn.match(/Stay\.|Finish\./g)?.pop() === 'Stay.') {
+    block('call-' + ++answers, { type: 'tool_use', id: 'call-' + answers, name: 'mcp__harness__team', input: {} }, 3);
+    await call('team', { action: 'read' });
+    return fs.appendFileSync(file('stays'), '.');
+  }
   say('Looking.');
   if (turn.includes('Wait for a question.')) {
     await written('asked');
@@ -168,6 +176,47 @@ async fn claude_on_its_command_line_leads_a_team_and_holds_a_card() {
     assert_eq!((&sent["ok"], &member["ok"]), (&json!(true), &json!(true)), "{sent} {member}");
     assert!(member["output"].as_str().unwrap().contains("helper"), "{member}");
     assert_eq!(turns_with(&dir, "[Team card]").iter().filter(|times| **times > 0).count(), 2);
+    channels.gateway.abort();
+}
+
+/// Only one prompt has the news of the team. Every message that it held counts as read all the same.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_to_a_member_on_the_command_line_of_claude_comes_without_its_task() {
+    let channels = Channels::new().await;
+    let f = &channels.f;
+    let dir = f._dir.path().join("member");
+    channels.use_script(ClaudeInteractive, &dir, MODEL);
+    f.service.registry.set_test_availability("claude", true);
+    let sid = channels.open(ClaudeInteractive, "member", true).await;
+    send(f, &sid, "Hello.").await;
+    f.runs_finish(&sid, 1).await;
+    let task = json!({"name": "scan", "kind": "one_shot", "context": "fresh", "model": "claude/claude-opus-5-5",
+        "task": "Check a.rs. Stay.", "team_card": {}});
+    let sent = f.subagent(&sid, task).await;
+    assert!(!sent.is_error, "{}", sent.output);
+    let works = |turns: usize| {
+        let stays = dir.join("stays");
+        f.until("a turn that goes on", move || std::fs::read(&stays).is_ok_and(|stays| stays.len() == turns))
+    };
+    works(1).await;
+
+    let member = f.events(&sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
+    let (root, card) = (sid.clone(), member.clone());
+    let store = &f.service.store;
+    store.write_with(move |tx, _| harness_store::team::ask(tx, &root, &card, &card, "IS IT CLEAN")).unwrap();
+    let tell = |text: &'static str| f.subagent(&sid, json!({"action": "send", "names": ["scan"], "task": text}));
+    let told = tell("Look at b.rs too. Stay.").await;
+    assert!(told.output.contains("delivered"), "{}", told.output);
+    works(2).await;
+    f.until("the end of the request that read the question", || has_read_all(f, &member)).await;
+    let told = tell("And at c.rs. Finish.").await;
+    assert!(told.output.contains("delivered"), "{}", told.output);
+    f.runs_finish(&sid, 2).await;
+
+    let parts = ["Check a.rs", "IS IT CLEAN", "Look at b.rs too", "And at c.rs"].map(|part| turns_with(&dir, part));
+    let read = [1, 2, 3].map(|turn| [0, 1, 2, 3].map(|part| parts[part][turn] > 0));
+    let expected = [[true, false, false, false], [false, true, true, false], [false, false, false, true]];
+    assert_eq!(read, expected);
     channels.gateway.abort();
 }
 

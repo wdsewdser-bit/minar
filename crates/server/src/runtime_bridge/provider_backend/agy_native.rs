@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::bridge_mcp::{team::TeamNews, CatalogOptions};
-use harness_providers::tool_activity::ToolActivity;
 use team::confirm_news;
 
 pub(super) async fn start(
@@ -42,10 +41,7 @@ pub(super) async fn start(
     if !resident || !agy.has_resident_process(&sid) {
         step.warn(json!({"code":"AGY_STARTING","message":"AGY 回合已提交；启动或输出超时将失败，可重试 / AGY request submitted; bounded startup and output waits"})).await;
     }
-    // The prompt of this turn holds the inputs of a child; no other turn has any, see `Step::place_inputs`.
-    if let Some(dispatch) = dispatch.filter(|_| step.child.is_some()) {
-        dispatch.begin()?;
-    }
+    step.begin_inputs(dispatch.as_deref())?;
     let events = agy
         .run_turn_with_options(
             &sid,
@@ -64,37 +60,6 @@ pub(super) async fn start(
         Arc::new(|raw: &str| Some(raw.trim().to_owned()).filter(|s| !s.is_empty()));
     let answer = step.cli_events(events, conversation.resume_ref, resume_ref_of, conversation.activation);
     Ok(step.into_events(answer))
-}
-
-/// Ends the turn of the tool between two tool calls when the next step has an input for the model: the tool reads its
-/// prompt only once, at the start. Calls `begins` when the model begins to answer: until then, the conversation may not
-/// hold the prompt.
-fn end_for_input(
-    events: BackendStream,
-    input_control: Arc<harness_runtime::TurnInputControl>,
-    activity: ToolActivity,
-    cancel: CancellationToken,
-    begins: impl FnOnce() + Send + 'static,
-) -> BackendStream {
-    let state = (events, input_control, activity, cancel, Some(begins));
-    Box::pin(futures_util::stream::unfold(state, |(mut events, control, activity, cancel, mut begins)| async move {
-        loop {
-            let between_tools = async {
-                control.step_has_to_end().await;
-                activity.wait_inactive().await;
-            };
-            tokio::select! {
-                event = events.next() => {
-                    let event = event?;
-                    if let Some(begins) = begins.take_if(|_| model_answers(&event)) {
-                        begins();
-                    }
-                    return Some((event, (events, control, activity, cancel, begins)));
-                }
-                () = between_tools, if begins.is_none() && !cancel.is_cancelled() => cancel.cancel(),
-            }
-        }
-    }))
 }
 
 /// What the calls of a turn need besides their tools.

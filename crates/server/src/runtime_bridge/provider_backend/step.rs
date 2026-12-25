@@ -219,6 +219,11 @@ impl Step {
             push_note(request, format!("ledger-{}-{}", self.ids.run, self.ids.step), "ledger", text);
         }
     }
+
+    /// The prompt of a client holds the inputs of a child and goes out now. No other turn of a client has any.
+    pub(super) fn begin_inputs(&self, dispatch: Option<&StepDispatch>) -> StepResult<()> {
+        dispatch.filter(|_| self.child.is_some()).map_or(Ok(()), StepDispatch::begin)
+    }
 }
 
 /// The live state of the turn, and whether this is its first step. A turn over AGY keeps the route of that step.

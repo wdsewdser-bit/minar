@@ -22,7 +22,7 @@ mod team;
 #[cfg(test)]
 use agy_route::agy_route_key;
 use agy_route::load_agy_last_route;
-use cli_conversation::Conversation;
+use cli_conversation::{end_for_input, Conversation};
 pub(super) use history_text::message_text;
 use history_text::{
     conversation_text, native_user_prompt, native_user_text, note_context_rebuilt,
@@ -695,7 +695,7 @@ impl ProviderRegistry {
             }
             match step.plan.channel {
                 ChannelKind::ClaudeSdk | ChannelKind::ClaudeInteractive => {
-                    claude::start(step, request, input_control, cancel).await
+                    claude::start(step, request, dispatch, input_control, cancel).await
                 }
                 ChannelKind::AgyCli => agy_native::start(step, request, dispatch, input_control, cancel).await,
                 ChannelKind::AgyGateway => agy_gateway::start(step, request, dispatch, input_control, cancel).await,
