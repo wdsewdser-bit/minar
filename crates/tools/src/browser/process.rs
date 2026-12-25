@@ -173,16 +173,21 @@ impl Drop for LocalProcess {
 }
 
 use harness_process::keeper::{KeeperProcesses, ProcessOutput, ProcessStatus, SpawnProcess};
+
+/// Edge signs a new profile in with the account of Windows (msImplicitSignin), and the sync then brings the passwords
+/// and extensions of the user, a wallet for example. The browser of the tasks is to have none of them.
 fn args(profile: &Path, headed: bool) -> Vec<String> {
     let mut args = vec![format!("--user-data-dir={}", profile.display())];
     args.extend(
         [
             "--remote-debugging-port=0",
             "--remote-debugging-address=127.0.0.1",
+            "--disable-sync",
+            "--disable-background-networking",
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-background-mode",
-            "--disable-features=msEdgeSidebarV2",
+            "--disable-features=msEdgeSidebarV2,msImplicitSignin",
             "--window-size=1280,900",
         ]
         .map(str::to_owned),
@@ -298,6 +303,16 @@ mod tests {
     use super::super::{BrowserService, Limits, LIMITS};
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_browser_gets_neither_the_account_nor_the_extensions_of_the_user() {
+        for headed in [false, true] {
+            let args = args(Path::new("profile"), headed);
+            let off = args.iter().find_map(|arg| arg.strip_prefix("--disable-features=")).unwrap();
+            assert!(off.split(',').any(|feature| feature == "msImplicitSignin"), "{off}");
+            assert!(args.iter().any(|arg| arg == "--disable-sync"), "{args:?}");
+        }
+    }
 
     fn write_launcher(path: &Path) {
         std::fs::write(path, "").unwrap();
