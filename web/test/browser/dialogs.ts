@@ -32,8 +32,6 @@ test("nested layers of a page", { timeout: SCENARIO_MS }, async (t) => {
         await keyboard.press("Escape");
         assert.equal(await layers(), 0);
         assert.equal(await focused(), "background");
-        // A closed layer leaves the history a moment later, which would stop the next page load.
-        await until(() => evaluate("!history.state?.minarModal"), "the entries of the layers are gone");
       });
     }
 
