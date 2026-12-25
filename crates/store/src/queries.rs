@@ -187,9 +187,19 @@ pub fn list_event_range(
     Ok(events)
 }
 
+/// The events that a context is rebuilt from. A session has many times more others: streaming, telemetry and file
+/// changes. The index tells them apart, so their rows are not read.
+fn context_events_sql() -> String {
+    format!(
+        "SELECT {EVENT_COLS} FROM event WHERE gseq IN (
+            SELECT gseq FROM event INDEXED BY event_stream_type_seq WHERE {IN_BOUNDS}
+            AND type NOT IN ('message.part','tool.state','job.changed','context.usage','usage.recorded','context.bridge_action','file.preflight',
+                             'file.change'))
+         ORDER BY seq"
+    )
+}
+
 /// Read only context-reconstruction events up to `bounds`, plus the exact `last_seq` at `bounds`.
-/// Skips the rows that reconstruction never reads: streaming, telemetry and file changes, which a session has
-/// in large numbers.
 pub fn list_context_events_up_to(
     conn: &Connection,
     stream_id: &str,
@@ -208,12 +218,7 @@ pub fn list_context_events_up_to(
             push_records(row, bounds, false, usize::MAX, &mut tail)?;
         }
     }
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT {EVENT_COLS} FROM event WHERE {IN_BOUNDS}
-           AND type NOT IN ('message.part','tool.state','job.changed','context.usage','usage.recorded','context.bridge_action','file.preflight',
-                            'file.change')
-         ORDER BY seq"
-    ))?;
+    let mut stmt = conn.prepare_cached(&context_events_sql())?;
     let mut rows = stmt.query((stream_id, clamp(bounds.after_seq), clamp(bounds.after_gseq), seq_cap, gseq_cap))?;
     let mut events = Vec::new();
     while let Some(row) = rows.next()? {
@@ -251,5 +256,21 @@ mod tests {
             })
             .unwrap();
         assert!(plan[0].contains("(stream_id=? AND seq>? AND seq<?)"), "{plan:#?}");
+    }
+
+    #[test]
+    fn a_context_is_read_without_the_rows_that_it_does_not_need() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(crate::StoreConfig::new(dir.path())).unwrap();
+        let plan: Vec<String> = store
+            .read_with(|c| {
+                let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {}", context_events_sql()))?;
+                let rows = q.query_map(("s", 1, 1, 9, 9), |r| r.get(3))?;
+                Ok(rows.collect::<Result<_, _>>()?)
+            })
+            .unwrap();
+        assert!(plan[0].contains("USING INTEGER PRIMARY KEY"), "{plan:#?}");
+        let picks = plan.iter().find(|step| step.contains("event_stream_type_seq")).unwrap();
+        assert!(picks.contains("COVERING INDEX"), "{plan:#?}");
     }
 }
