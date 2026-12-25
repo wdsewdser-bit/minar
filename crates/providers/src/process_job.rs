@@ -1,5 +1,4 @@
 //! Job objects that end the child processes of the bridges.
-//! Kill-on-close Job Object guard for bridge child processes.
 //!
 //! On Windows all of them (agy, the node MCP servers and everything they start) are in one
 //! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` job. If the server is killed, or the Tokio runtime is dropped
@@ -26,7 +25,6 @@ fn shared_job() -> Option<Arc<harness_tools::JobObject>> {
 }
 
 /// Starts a child in the shared job object, or normally (without a window) if there is no job.
-/// Spawn a child inside the shared kill-on-close Job Object, degrading to a plain hidden spawn.
 pub(crate) fn spawn_child(build: impl Fn() -> Command) -> std::io::Result<Child> {
     #[cfg(windows)]
     {

@@ -1,5 +1,5 @@
-//! Files with secrets. On Linux and macOS a new file is readable by everybody unless its rights say otherwise. On Windows
-//! the folders these files are in belong to the user already.
+//! Files with secrets. On Linux and macOS a new file is readable by everybody unless its rights say otherwise. On
+//! Windows the folders these files are in belong to the user already.
 
 use std::{fs, io, path::Path};
 

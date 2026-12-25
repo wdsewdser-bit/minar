@@ -54,8 +54,8 @@ impl Default for ProviderConfig {
     }
 }
 
-/// The user environment of Windows first, so that a key imported again is seen. The process environment is the fallback.
-/// Prefer refreshed Windows user credentials; inherited process values are fallback only.
+/// The user environment of Windows first, so that a key imported again is seen. The process environment is the
+/// fallback.
 pub fn user_key(name: &str) -> Option<String> {
     if name.is_empty() {
         return None;
@@ -410,7 +410,6 @@ fn agy_credentials_exist() -> bool {
 }
 /// AGY chat models: `gemini-4-<family>-<effort>` or the newer `gemini-<family>-<effort>` (`gemini-helium-high`).
 /// Not Argon, not the orchestrators (`gemini-pro-orchestrator*`) and no other versions (`gemini-3.8-flash-*`).
-/// AGY chat model families: `gemini-4-<family>-<effort>` or the newer `gemini-<family>-<effort>`.
 pub fn is_agy_family_model(id: &str) -> bool {
     let Some(rest) = id.strip_prefix("gemini-") else { return false };
     let rest = rest.strip_prefix("4-").unwrap_or(rest);
@@ -421,8 +420,8 @@ pub fn is_agy_family_model(id: &str) -> bool {
         && matches!(effort, "low" | "medium" | "high" | "xhigh")
 }
 
-/// The AGY chat models in the output of `agy models` (see [`is_agy_family_model`]), in its order and without duplicates.
-/// Parse `agy models` output (`<id>\t<display_name>`), keeping only AGY chat model families.
+/// The AGY chat models in the output of `agy models` (see [`is_agy_family_model`]), in its order and without
+/// duplicates.
 pub fn parse_agy_models_output(raw: &str) -> Vec<String> {
     let mut seen = std::collections::BTreeSet::new();
     let mut ids = Vec::new();

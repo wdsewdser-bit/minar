@@ -244,7 +244,8 @@ mod review_tests {
             |e| matches!(e, Ok(BackendEvent::Model(ModelEvent::ReasoningDelta { text })) if text == "Summary arrives.")
         ));
 
-        // Next message_start resets fallback state; empty thinking_delta without system.thinking_tokens accumulates delta
+        // Next message_start resets fallback state; empty thinking_delta without system.thinking_tokens accumulates
+        // delta
         let _ = parser.feed_value(&json!({
             "type": "stream_event",
             "event": { "type": "message_start", "message": { "id": "msg-2", "model": "claude-opus-5-5" } }

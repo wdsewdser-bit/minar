@@ -335,7 +335,6 @@ async fn interactive_channel_does_not_resume_an_sdk_native_reference() {
 #[tokio::test]
 async fn usage_refresh_runs_in_background_and_is_single_flight() {
     // The bridge never answers the usage request: nobody may wait for it, and repeated calls send one request.
-    // The bridge never answers `usage`: callers must not wait on it, and repeated kicks share one RPC.
     let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(|req, emit| {
         let id = &req["id"];
         match req["op"].as_str() {
@@ -523,7 +522,8 @@ async fn selfcheck_degradation_is_explicit_and_rejects_rewind_with_reason() {
     assert!(rep_fail.error.as_deref().unwrap_or("").contains("node executable missing"));
     assert!(rep_fail.warnings.iter().any(|w| w.code == "CLAUDE_BRIDGE_STARTUP_DEGRADED"));
 
-    // Case B: CLI available without --resume-session-at -> rewind_available=false, emits warning, RewindTo returns CapabilityUnsupported.
+    // Case B: CLI available without --resume-session-at -> rewind_available=false, emits warning, RewindTo returns
+    // CapabilityUnsupported.
     let runner_no_rewind = Arc::new(MockClaudeBridgeRunner::new(Arc::new(|req, emit| {
         let id = req["id"].clone();
         match req["op"].as_str().unwrap_or("") {

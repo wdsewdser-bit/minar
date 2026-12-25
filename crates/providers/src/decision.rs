@@ -64,15 +64,12 @@ pub struct DecisionConfig {
     pub prefetch_threshold: f64,
     pub relevance_threshold: f64,
     pub max_files: usize,
-    /// Who looks for context before a turn: `agent` is a read-only subagent at a low level (default), `local` a deterministic
-    /// grep, `low` the decision model.
-    /// Prefetch mode: agent (readonly low subagent, default), local (deterministic grep), or low (legacy low-model locate).
+    /// Who looks for context before a turn: `agent` is a read-only subagent at a low level (default), `local` a
+    /// deterministic grep, `low` the decision model.
     pub prefetch_mode: String,
     /// Time limit of that subagent in milliseconds (30000 by default).
-    /// Subagent investigation timeout in milliseconds under agent mode (default 30000).
     pub prefetch_subagent_timeout_ms: u64,
     /// Old fields of the range lookup, still read from old configurations.
-    /// Legacy line-range locator field kept for backward compatibility.
     pub prefetch_locate: String,
     /// Opt-in PREFETCH-NEXT; cost gate can be disabled for controlled fault probes.
     pub prefetch_next: bool,
@@ -479,10 +476,8 @@ impl DecisionBackend {
             .filter(|(g, at, _)| *g == gen && at.elapsed() < Duration::from_secs(60))
             .map(|(_, _, keys)| keys.clone())
     }
-    /// An expired key of the same configuration is used once more while it is read again in the background: reading it starts
-    /// PowerShell (about 300 ms), which every turn after a minute of silence used to wait for.
-    /// Stale keys of the current config generation are returned at once while one background refresh
-    /// runs; the lookup spawns PowerShell (~300ms), which previously blocked every turn spaced >60s apart.
+    /// An expired key of the same configuration is used once more while it is read again in the background: reading it
+    /// starts PowerShell (about 300 ms), which every turn after a minute of silence used to wait for.
     fn stale_keys_refreshing(&self, config: &DecisionConfig) -> Option<Vec<String>> {
         use std::sync::atomic::Ordering;
         let gen = self.config_gen.load(Ordering::SeqCst);
@@ -560,9 +555,8 @@ impl DecisionBackend {
     pub fn set_audit_sink(&self, sink: AuditSink) {
         *self.sink.lock().expect("decision audit") = Some(sink);
     }
-    /// Connection pool of the decision API: 90 s idle and TCP keepalive, so that a warm connection is still there at the next
-    /// turn.
-    /// Shared pool with a 90s idle timeout and TCP keepalive so a pre-warmed socket survives between turns.
+    /// Connection pool of the decision API: 90 s idle and TCP keepalive, so that a warm connection is still there at
+    /// the next turn.
     fn http_client(&self) -> Option<reqwest::Client> {
         let mut cached = self.client.lock().expect("decision client");
         if cached.is_none() {
@@ -572,8 +566,6 @@ impl DecisionBackend {
     }
     /// Opens a connection to the decision API for the next decision (a cold one costs about 1 s, a warm one 0.56 s).
     /// Returns at once. The task is throttled, and does nothing if decisions are off, misconfigured or without a key.
-    /// Warm the decision connection pool. Never blocks: the work is spawned as a task after throttling,
-    /// and a disabled backend, invalid config or missing keys do nothing at all.
     pub fn warm(&self) {
         let _ = self.warm_spawn();
     }
@@ -1000,7 +992,6 @@ fn build_client() -> Option<reqwest::Client> {
         .ok()
 }
 /// Only asks for the root path of that host: no generation, no quota.
-/// Warm-up hits the bare origin of the decision host: no generation endpoint, no model quota.
 fn warm_url(endpoint: &str) -> Option<String> {
     let url = reqwest::Url::parse(endpoint).ok()?;
     let host = url.host_str()?;
@@ -1095,7 +1086,6 @@ async fn warm_connection(
 #[cfg(test)]
 mod tests {
     /// After the cache expired nobody waits for the key: the old one is used and the new one read in the background.
-    /// Regression: a stale cache returns old keys immediately and refreshes in the background.
     #[tokio::test]
     async fn stale_key_cache_is_served_immediately_and_refreshed_in_background() {
         let backend = DecisionBackend::default();
@@ -1224,7 +1214,6 @@ mod tests {
     }
 
     /// Repeated calls send one request; a disabled backend (low, the default) sends none.
-    /// Warm-up throttle: repeated triggers send one request; a disabled backend sends none.
     #[tokio::test]
     async fn warm_up_is_throttled_and_never_runs_when_the_backend_is_disabled() {
         use std::sync::atomic::{AtomicUsize, Ordering};

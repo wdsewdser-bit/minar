@@ -1,5 +1,4 @@
 //! Native Gemini protocol, for sidecars/agy-gateway and the v1beta API (generateContent, streamGenerateContent).
-//! Native Google Gemini v1beta adapter for the local AGY gateway sidecar (`:streamGenerateContent?alt=sse`).
 
 mod decoder;
 mod errors;
@@ -36,18 +35,15 @@ pub use errors::{classify_gemini_http_failure, extract_gemini_error_info, Gemini
 pub const DEFAULT_AGY_GATEWAY_BASE_URL: &str = "http://127.0.0.1:8790";
 
 /// Default idle limit of a stream: the longest wait between two reads. The gateway has no limit for a whole turn.
-/// Default SSE idle timeout between chunks; the gateway itself no longer enforces a total deadline.
 pub const DEFAULT_AGY_GATEWAY_IDLE_TIMEOUT: Duration = Duration::from_secs(330);
 
 /// Backend tag for Gemini native items.
 pub const GEMINI_NATIVE_BACKEND: &str = "gemini_native";
 
 /// Kind of a single candidate `Part` in `Message.native_items` (with `thoughtSignature`, `thought` or `functionCall`).
-/// NativeItem kind storing an opaque Gemini candidate `Part` verbatim for history replay.
 pub const GEMINI_CONTENT_PART_KIND: &str = "content_part";
 
 /// Address of the AGY gateway: `HARNESS_AGY_GATEWAY_URL`, then `AGY_GW_PORT`, then `http://127.0.0.1:8790`.
-/// Resolve the AGY gateway base URL from `HARNESS_AGY_GATEWAY_URL`, `AGY_GW_PORT`, or default `127.0.0.1:8790`.
 pub fn resolve_agy_gateway_base_url_from_env() -> String {
     if let Ok(url) = std::env::var("HARNESS_AGY_GATEWAY_URL") {
         let trimmed = url.trim();
@@ -66,7 +62,6 @@ pub fn resolve_agy_gateway_base_url_from_env() -> String {
 }
 
 /// Configuration of the adapter. `Debug` hides `api_key`.
-/// Configuration for `GeminiNativeProvider` (custom `Debug` redacts `api_key`).
 #[derive(Clone)]
 pub struct GeminiNativeConfig {
     pub base_url: String,
@@ -94,9 +89,8 @@ impl fmt::Debug for GeminiNativeConfig {
 }
 
 impl GeminiNativeConfig {
-    /// Defaults for the local AGY gateway (`127.0.0.1:8790`, no API key). An occasional 502 or EOF from upstream is retried up
-    /// to 5 times before any output; waits for response headers (300 s) still count against their total.
-    /// Deterministic configuration for the local AGY gateway sidecar.
+    /// Defaults for the local AGY gateway (`127.0.0.1:8790`, no API key). An occasional 502 or EOF from upstream is
+    /// retried up to 5 times before any output; waits for response headers (300 s) still count against their total.
     pub fn agy_gateway() -> Self {
         Self {
             base_url: DEFAULT_AGY_GATEWAY_BASE_URL.to_owned(),
@@ -121,7 +115,6 @@ impl GeminiNativeConfig {
     }
 
     /// The same, with the address from `HARNESS_AGY_GATEWAY_URL` or `AGY_GW_PORT`.
-    /// Construct AGY gateway configuration honoring environment overrides.
     pub fn agy_gateway_from_env() -> Self {
         let mut cfg = Self::agy_gateway();
         cfg.base_url = resolve_agy_gateway_base_url_from_env();
@@ -251,7 +244,6 @@ pub fn normalize_gemini_model_id(model_id: &str) -> String {
 }
 
 /// `generationConfig.thinkingConfig.thinkingLevel` of a `ThinkingLevel`.
-/// Map Harness `ThinkingLevel` to official Gemini `thinkingConfig.thinkingLevel`.
 pub fn map_gemini_thinking_level(thinking: ThinkingLevel) -> &'static str {
     match thinking {
         ThinkingLevel::Off => "MINIMAL",
@@ -269,7 +261,6 @@ pub fn resolve_gemini_stream_endpoint(base_url: &str, model_id: &str) -> String 
 }
 
 /// The request body. It has no output limit (`maxOutputTokens`) on purpose.
-/// Build Gemini `GenerateContentRequest` payload without any output token cap.
 pub fn build_gemini_native_payload(req: &PreparedRequest, config: &GeminiNativeConfig) -> Result<Value, ProviderError> {
     build_payload(req, config, None, None)
 }
@@ -328,7 +319,6 @@ fn build_payload(
 
 /// How long all waits for response headers of the local gateway may take together. One wait is 300 s: this allows one
 /// retry, not 15 minutes of silence.
-/// Cumulative retry budget for upstream response-header timeouts via local AGY gateway (300s per attempt => at most 1 retry / 2 attempts).
 pub(crate) const MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL: Duration = Duration::from_secs(420);
 
 pub(crate) async fn open_gemini_stream(

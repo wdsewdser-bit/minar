@@ -59,7 +59,6 @@ pub struct ClaudeBridgeConfig {
 
 impl ClaudeBridgeConfig {
     /// The Claude configuration directory in use: `claude_config_dir`, then `extra_env["CLAUDE_CONFIG_DIR"]`.
-    /// Effective Claude config dir, honoring `extra_env["CLAUDE_CONFIG_DIR"]` when `claude_config_dir` is unset.
     pub fn effective_claude_config_dir(&self) -> Option<&Path> {
         self.claude_config_dir.as_deref().or_else(|| {
             self.extra_env
@@ -133,7 +132,6 @@ pub struct ClaudeTurnOptions {
     /// Sealed checkpoint UUID reserved for this turn, bound to restore_session_id when provided.
     pub resume_session_at: Option<String>,
     /// The stored claude_session_id after a restart. Only used while there is no session in memory.
-    /// Persisted claude_session_id restored after a restart (only applied when none is live).
     pub restore_session_id: Option<String>,
     pub system_squash: Option<String>,
     pub mcp_env: Option<ClaudeMcpSessionEnv>,
@@ -251,7 +249,6 @@ pub fn resolve_node_bin(configured: Option<&Path>) -> PathBuf {
 pub const CLAUDE_BRIDGE_DEPS_MISSING_HINT: &str = "Claude 桥依赖未安装：在 bridge/claude 下运行 npm ci";
 
 /// Whether `bridge/claude/node_modules` exists.
-/// Check whether the Claude bridge dependency directory (`bridge/claude/node_modules`) exists.
 pub fn check_bridge_dependencies(bridge_script: Option<&Path>) -> Option<String> {
     let dir = bridge_script.and_then(|p| p.parent())?;
     if !dir.join("node_modules").is_dir() {

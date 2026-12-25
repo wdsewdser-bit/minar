@@ -1,5 +1,4 @@
 //! Account binding, writes to the key store and one refresh at a time. A permanent failure never switches the account.
-//! Account binding, keyring commit and single-flight refresh; permanent failures never switch identity.
 use super::{keyring::TokenKeyring, oauth::CodeExchange};
 use crate::BoxFuture;
 use harness_types::ProviderError;
@@ -95,10 +94,9 @@ impl fmt::Debug for TokenSet {
         f.write_str("TokenSet([REDACTED])")
     }
 }
-/// OAuth transport abstraction; native.rs implements the audited direct HTTPS flow.
-/// Permanent OAuth failures map to Permanent; errors must never contain secrets.
-/// Temporary only for a failure that surely did not use up the rotating token; an unclear one is RefreshUncertain.
-/// Use Temporary only when rotation is known not to have occurred; otherwise return RefreshUncertain.
+/// The HTTPS side of the sign-in; `native.rs` has the real one. A permanent refusal is `Permanent`. `Temporary` is only
+/// for a failure that surely did not use up the rotating token; an unclear one is `RefreshUncertain`. Errors never hold
+/// secrets.
 pub trait OAuthTransport: Send + Sync + 'static {
     fn exchange(&self, request: CodeExchange) -> BoxFuture<Result<TokenSet, AuthError>>;
     fn refresh(&self, previous: TokenSet) -> BoxFuture<Result<TokenSet, AuthError>>;
@@ -114,7 +112,6 @@ struct State {
     authorization_epoch: u64,
 }
 /// Credential version of a request. No Debug: it would print the tokens.
-/// Credential version leased to a request; no Debug implementation to expose tokens.
 struct AccessCredential {
     token: String,
     generation: u64,
@@ -159,8 +156,8 @@ impl AuthManager {
         if !self.enabled {
             return Err(AuthError::Disabled);
         }
-        // The lock is held across the refresh: whoever waits takes its result, and a rotated refresh token is stored first.
-        // Hold the lock across refresh: waiters share the result; persist rotated refresh tokens first.
+        // The lock is held across the refresh: whoever waits takes its result, and a rotated refresh token is stored
+        // first.
         let mut state = self.state.clone().lock_owned().await;
         if let Some(e) = &state.terminal {
             return Err(e.clone());

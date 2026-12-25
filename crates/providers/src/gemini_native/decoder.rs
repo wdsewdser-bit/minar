@@ -10,12 +10,11 @@ use super::history::push_coalesced_part;
 use super::{GEMINI_CONTENT_PART_KIND, GEMINI_NATIVE_BACKEND};
 use crate::stream::{SseEvent, SseEventDecoder};
 
-/// Token usage from Gemini `usageMetadata`.
-/// Convert Gemini `usageMetadata` into `TokenUsage`:
-/// - `input_tokens = promptTokenCount - cachedContentTokenCount` (saturating)
+/// Token usage from Gemini `usageMetadata`:
+/// - `input_tokens = promptTokenCount - cachedContentTokenCount` (never below 0)
 /// - `cache_read_tokens = cachedContentTokenCount`
 /// - `output_tokens = candidatesTokenCount + thoughtsTokenCount`
-/// - `reasoning_tokens = thoughtsTokenCount` (subset of `output_tokens`, not double-counted)
+/// - `reasoning_tokens = thoughtsTokenCount` (part of `output_tokens`)
 pub fn parse_gemini_usage(usage_meta: &Value, quota_bucket_id: &QuotaBucketId) -> TokenUsage {
     let prompt_tokens = usage_meta.get("promptTokenCount").and_then(Value::as_u64).unwrap_or(0);
     let cache_read_tokens = usage_meta.get("cachedContentTokenCount").and_then(Value::as_u64).unwrap_or(0);
@@ -46,9 +45,7 @@ struct PendingGeminiToolCall {
     input: Value,
 }
 
-/// Decoder of the native Gemini stream. There is no `[DONE]`: `finishReason` and a normal end complete it, an error event
-/// fails it at once.
-/// Stateful decoder for Gemini `:streamGenerateContent?alt=sse` streams.
+/// Tells the calls of one answer from those of another: Gemini gives them no id.
 fn next_stream_call_nonce() -> String {
     static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(1);
     let seq = FALLBACK_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -60,6 +57,8 @@ fn next_stream_call_nonce() -> String {
     }
 }
 
+/// Decoder of the native Gemini stream. There is no `[DONE]`: `finishReason` and a normal end complete it, an error
+/// event fails it at once.
 pub struct GeminiNativeStreamDecoder {
     quota_bucket_id: QuotaBucketId,
     call_nonce: String,
@@ -154,8 +153,9 @@ impl SseEventDecoder for GeminiNativeStreamDecoder {
 
                 if let Some(parts) = cand.pointer("/content/parts").and_then(Value::as_array) {
                     for part in parts {
-                        // Keep the whole part with the fields we do not know (thoughtSignature, thought, functionCall, inlineData). Neighbouring
-                        // text or thought parts without a signature are merged to keep the history small.
+                        // Keep the whole part with the fields we do not know (thoughtSignature, thought, functionCall,
+                        // inlineData). Neighbouring text or thought parts without a signature are merged to keep the
+                        // history small.
                         push_coalesced_part(&mut self.captured_parts, part.clone());
 
                         let is_thought = part.get("thought").and_then(Value::as_bool).unwrap_or(false);
@@ -200,8 +200,9 @@ impl SseEventDecoder for GeminiNativeStreamDecoder {
 
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
         let Some(native_finish) = self.finish_reason.clone() else {
-            // Without a finishReason the stream was cut off, and tool calls that were not confirmed must not come out: with such a
-            // call it is a protocol error, with text or thinking only a transport error that can be retried.
+            // Without a finishReason the stream was cut off, and tool calls that were not confirmed must not come out:
+            // with such a call it is a protocol error, with text or thinking only a transport error that can be
+            // retried.
             self.captured_parts.clear();
             let had_pending_calls = !self.pending_tool_calls.is_empty();
             self.pending_tool_calls.clear();

@@ -54,7 +54,6 @@ fn is_max_tokens_rejection(body: &str) -> bool {
 }
 
 /// What an HTTP status other than 2xx means: (error, retryable, retry_after_ms).
-/// Classify a non-2xx HTTP status into `(ProviderError, retryable, retry_after_ms)`.
 pub fn classify_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool, Option<u64>) {
     let summary = clip_chars(failure.body.trim(), 400, "...");
     match failure.status {

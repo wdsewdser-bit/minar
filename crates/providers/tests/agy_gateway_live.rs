@@ -67,7 +67,8 @@ fn msg(id: &str, seq: u64, role: Role, blocks: Vec<Block>, native_items: Vec<Nat
 async fn live_two_turn_tool_call_signature_roundtrip_and_cache_usage() {
     let provider = GeminiNativeProvider::new(GeminiNativeConfig::agy_gateway_from_env());
 
-    // Construct >1200 tokens of deterministic system prefix so Gemini implicit prefix caching (>=1024 tokens) can engage.
+    // Construct >1200 tokens of deterministic system prefix so Gemini implicit prefix caching (>=1024 tokens) can
+    // engage.
     let mut prefix_lines = Vec::new();
     for i in 1..=140 {
         prefix_lines.push(format!(

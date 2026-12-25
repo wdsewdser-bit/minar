@@ -1,5 +1,5 @@
-//! harness-providers: native API adapters, SSE parsing, the capability table and the traits of the backends.
-//! harness-providers: Native API adapters, SSE parser, capability table, and async backend traits (SPEC 3.2, W07).
+//! The model channels: native APIs, the Claude and AGY bridges, SSE parsing, the capability table and the traits of the
+//! backends.
 
 pub mod agy_accounts;
 pub mod agy_bridge;
@@ -135,7 +135,6 @@ pub trait BackendControl: Send + Sync + 'static {
 }
 
 /// Reads the bytes of an image: a `Block::Image` only has a `BlobRef`. An image must not silently become a description.
-/// Image blob resolver trait: fetches raw bytes for `Block::Image` so adapters never silently downgrade images to text.
 pub trait ImageResolver: Send + Sync + 'static {
     fn resolve(&self, blob: &BlobRef) -> Result<Vec<u8>, ProviderError>;
 }

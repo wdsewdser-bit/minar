@@ -1,5 +1,4 @@
 //! Offline contract of the ChatGPT login and channel, with a keyring in memory and a fake transport.
-//! W08 offline OAuth/ChatGPT contracts; memory keyring and fake transports only.
 use harness_providers::{
     chatgpt::*,
     chatgpt::{auth::unix_now, oauth::pkce_challenge},
@@ -527,7 +526,6 @@ async fn experimental_adapter_reuses_responses_and_401_is_permanent_without_iden
 }
 
 /// Structured HTTP states and changes of the authorization.
-/// Offline regressions for structured HTTP status and authorization generations.
 #[cfg(feature = "chatgpt-experimental")]
 mod status_and_generation {
     use super::*;
@@ -587,7 +585,6 @@ mod status_and_generation {
                     }
                 };
                 // The body misleads on purpose: only the structured state may count.
-                // Deliberately misleading body ensures branching uses structured status only.
                 Err(HttpTransportError::Status(HttpStatusFailure {
                     status,
                     retry_after_ms: None,
@@ -742,7 +739,6 @@ mod status_and_generation {
             tokio::spawn(async move { p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new()).await })
         };
         // Release the old 401 while the first refresh holds the lock: those who wait take its result.
-        // Release the old 401 while the first refresh holds the lock to exercise waiter reuse.
         t.started.notified().await;
         release.notify_one();
         assert_success(refreshing.await.unwrap()).await;

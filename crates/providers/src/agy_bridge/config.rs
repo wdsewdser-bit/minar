@@ -224,8 +224,8 @@ pub fn default_mcp_server_script() -> Option<PathBuf> {
     None
 }
 
-/// The newest `agy.exe` below `%LOCALAPPDATA%` or its MSIX `LocalCache`.
-/// Locate the newest `agy.exe` under `%LOCALAPPDATA%\agy\bin` or MSIX `Packages\*\LocalCache\Local\agy\bin`.
+/// The newest `agy.exe` below `%LOCALAPPDATA%\agy\bin`, or below `Packages\*\LocalCache\Local\agy\bin` of an MSIX
+/// package.
 pub fn resolve_agy_bin_in_local_app_data(local_app_data: &Path) -> Option<PathBuf> {
     let mut candidates = vec![local_app_data.join("agy").join("bin").join("agy.exe")];
     if let Ok(entries) = std::fs::read_dir(local_app_data.join("Packages")) {
@@ -422,7 +422,8 @@ pub fn write_owned_session_agent(
     Ok(path)
 }
 
-/// Leaves alone the agents of other data directories, of sessions still in the database, and those with no or a broken mark.
+/// Leaves alone the agents of other data directories, of sessions still in the database, and those with no or a broken
+/// mark.
 pub fn cleanup_owned_harness_agents(
     dir: &Path,
     owner: &Path,
@@ -499,7 +500,8 @@ pub fn check_mcp_config_needs_registration(mcp_config_path: &Path, script_path: 
     normalize_path_for_compare(Path::new(first_arg)) != normalize_path_for_compare(script_path)
 }
 
-/// Registers `harness` in the global MCP configuration if it is missing or its path changed. Other servers stay untouched.
+/// Registers `harness` in the global MCP configuration if it is missing or its path changed. Other servers stay
+/// untouched.
 pub fn ensure_harness_mcp_registered_with<F>(
     mcp_config_path: &Path,
     script_path: &Path,

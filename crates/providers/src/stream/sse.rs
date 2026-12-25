@@ -20,13 +20,10 @@ struct SseFrameState {
 }
 
 /// SSE parser for bytes: joins UTF-8 characters and lines (LF or CRLF) that are split across chunks.
-/// Byte-level streaming SSE parser: losslessly reassembles split multi-byte UTF-8 and chunked JSON.
 #[derive(Clone, Debug, Default)]
 pub struct SseParser {
     byte_buf: Vec<u8>,
     /// Bytes at the start of the buffer known to have no line break: a long line in many pieces is not searched again.
-    /// Leading bytes of the buffer known to hold no newline, so a long line that arrives in
-    /// pieces is not searched from its start on every push.
     scanned: usize,
     bom_checked: bool,
     state: SseFrameState,
@@ -39,7 +36,6 @@ impl SseParser {
     }
 
     /// Takes the next bytes and returns the events that are complete now.
-    /// Push a raw byte chunk and return all completely terminated SSE events.
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, ProviderError> {
         if !chunk.is_empty() {
             self.byte_buf.extend_from_slice(chunk);
@@ -87,9 +83,8 @@ impl SseParser {
         Ok(out)
     }
 
-    /// At the end of the stream: returns a complete last frame that lacks its blank line and ignores a cut-off character.
-    /// Finalize at stream EOF: flush a complete trailing frame missing its final blank line, while
-    /// safely discarding truncated invalid UTF-8 bytes without panicking.
+    /// At the end of the stream: returns a complete last frame that lacks its blank line and ignores a cut-off
+    /// character.
     pub fn finish(&mut self) -> Result<Vec<SseEvent>, ProviderError> {
         let mut out = Vec::new();
         if !self.byte_buf.is_empty() {

@@ -20,12 +20,11 @@ use crate::ModelStream;
 pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Turns one SSE event into any number of `ModelEvent`s.
-/// Stateful decoder trait converting parsed `SseEvent` frames into `ModelEvent` items.
 pub trait SseEventDecoder: Send + 'static {
     fn on_sse_event(&mut self, event: SseEvent) -> Result<Vec<ModelEvent>, ProviderError>;
 
-    /// At the end of the stream: an early end must be an error, and tool calls that were not confirmed must not come out.
-    /// Validate stream termination on EOF; premature EOF must fail without flushing unconfirmed calls (S2).
+    /// At the end of the stream: an early end must be an error, and tool calls that were not confirmed must not come
+    /// out.
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
         Ok(Vec::new())
     }

@@ -232,7 +232,8 @@ impl KeeperModelStream {
         None
     }
 
-    /// Decodes again, without showing it, what the previous server process has already shown: the bytes before `target`.
+    /// Decodes again, without showing it, what the previous server process has already shown: the bytes before
+    /// `target`.
     fn on_replay(&mut self, frame: Option<KeeperHttpFrame>, target: u64) -> Option<StreamItem> {
         match frame {
             // The previous process has already judged the head.

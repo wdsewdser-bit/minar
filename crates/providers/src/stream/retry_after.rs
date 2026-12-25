@@ -3,7 +3,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Milliseconds in `retry-after-ms` or `retry-after` (seconds, also with a fraction, or an HTTP date).
-/// Parse `retry-after-ms` or `retry-after` (numeric seconds or IMF-fixdate HTTP date) into milliseconds.
 pub fn parse_retry_after_ms(
     retry_after: Option<&str>,
     retry_after_ms_header: Option<&str>,
