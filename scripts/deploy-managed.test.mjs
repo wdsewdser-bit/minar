@@ -218,6 +218,40 @@ test("-Force takes over a stuck hot deployment or a dead release listener; a hea
   assert.match(result, /TAKEOVER_OK/);
 });
 
+test("a keeper is gone when another program has its process number", () => {
+  const result = shell(
+    `
+    $epoch=[datetime]::new(1970,1,1,0,0,0,[DateTimeKind]::Utc)
+    $keeper=[pscustomobject]@{id=101;ticks=$epoch.Ticks;exe=(Join-Path $HarnessHome 'keeper/harness.exe');endpoint='test-endpoint'}
+    $state=[pscustomobject]@{current=$null;previous=$null;keeper=$keeper}
+    function Get-Process([int]$Id,$ErrorAction) {$script:process}
+    function Get-CimInstance($Class,$Filter) {[pscustomobject]@{ExecutablePath=$script:exe}}
+    function Get-HarnessListenerIds($Port) {$script:listener}
+    function InvokeKeeper {[pscustomobject]@{keeper_pid=999;live_deploy_enabled=$true}}
+    function Refused($pattern) {
+      try { InspectCurrent $state; throw 'expected rejection' } catch { if ($_.Exception.Message -notlike $pattern) {throw} }
+    }
+
+    $later=[pscustomobject]@{StartTime=$epoch.AddDays(1)}
+    # Windows shows neither the path nor the start time of a program of another user.
+    $hidden=New-Object psobject | Add-Member ScriptProperty StartTime {throw 'Access is denied'} -PassThru
+    foreach ($other in @(@{exe=$null;process=$hidden}, @{exe='C:/other.exe';process=$later}, @{exe=$keeper.exe;process=$later})) {
+      $script:exe=$other.exe; $script:process=$other.process
+      $script:listener=@()
+      if (InspectCurrent $state) {throw 'another program was taken for the keeper'}
+      $script:listener=@(303)
+      Refused '*keeper is gone but the listener is occupied*'
+    }
+
+    $script:exe=$keeper.exe; $script:process=[pscustomobject]@{StartTime=$epoch}
+    Refused 'Managed keeper status does not match deploy state'
+    Write-Output 'NUMBER_OK'
+  `,
+    ["InspectManaged", "InspectCurrent"],
+  );
+  assert.match(result, /NUMBER_OK/);
+});
+
 test("hot verdict polling accepts rolled_back as a terminal verdict", () => {
   assert.match(readFileSync(deploy, "utf8"), /'rolled_back' \{ return \$status \}/);
 });

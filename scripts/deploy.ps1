@@ -401,7 +401,13 @@ function OptionValue([string]$Command, [string]$Name) {
 function InspectCurrent($State) {
     if ($State -and $State.PSObject.Properties['keeper'] -and $State.keeper) {
         $keeperProcess = Get-Process -Id $State.keeper.id -ErrorAction SilentlyContinue
-        if ($keeperProcess) { return InspectManaged $State $keeperProcess }
+        # After a restart of the computer another program can have this number. The path comes first: Windows shows
+        # neither the path nor the start time of a program of another user.
+        $keeperCim = if ($keeperProcess) { Get-CimInstance Win32_Process -Filter "ProcessId=$($State.keeper.id)" }
+        if ($keeperCim -and $keeperCim.ExecutablePath -ieq $State.keeper.exe -and
+            $keeperProcess.StartTime.ToUniversalTime().Ticks -eq $State.keeper.ticks) {
+            return InspectManaged $State $keeperProcess
+        }
         if (@(Get-HarnessListenerIds $Port).Count) { throw 'Recorded keeper is gone but the listener is occupied' }
         return $null
     }
