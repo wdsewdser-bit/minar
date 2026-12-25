@@ -132,10 +132,12 @@ preview first.
 
 ## Use it from your phone
 
-1. Start the server with `harness serve --lan --save-lan`. It then also listens on the private addresses of your computer (such as 192.168.x.x), and
-   remembers the choice.
+1. Start the server with `harness serve --lan`. It then also listens on the private addresses of your computer (such as 192.168.x.x). With `--save-lan` it
+   remembers these addresses and listens on them at every start.
 2. On the computer open `设备与配对` (devices and pairing) in the settings and choose `生成配对码` (create a pairing code).
 3. Scan the QR code with the phone. Phone and computer must be in the same network or VPN.
+
+If your router gives the computer another address later, name it once: `harness serve --lan-address 192.168.1.20 --save-lan`.
 
 A code works once and only for two minutes. You can remove a paired device on the same page. Never forward a port from the internet to Minar: read
 [Security](../SECURITY.md) first.

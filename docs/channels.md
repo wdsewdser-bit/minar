@@ -6,7 +6,7 @@ its own model. Set up channels in the settings under `供应商与账户` (provi
 | Channel | You sign in with | You pay | Systems |
 |---|---|---|---|
 | [API provider](#api-providers) | API key | per use, to the provider | all |
-| [ChatGPT](#chatgpt) | ChatGPT account | with your subscription | Windows |
+| [ChatGPT](#chatgpt) | ChatGPT account | with your subscription | all |
 | [Claude](#claude) | Claude Code sign-in, or API key | with your subscription, or per use | all |
 | [AGY](#agy) | Google account in the AGY CLI | with your AGY plan | all |
 
@@ -23,8 +23,8 @@ Choose `添加原生 API 供应商` (add an API provider) and enter a name, the 
 | `Anthropic` | The Anthropic Messages API |
 | `DeepSeek` | The DeepSeek API |
 
-- **Key.** Enter the key itself or the name of an environment variable. A key you enter is stored in the credential store of Windows and never shown again.
-  On Linux and macOS use an environment variable and set it before the server starts.
+- **Key.** Enter the key itself or the name of an environment variable. A key you enter is never shown again. The credential manager keeps it on Windows, a
+  file that only your user can read on Linux and macOS. An environment variable must be set before the server starts.
 - **Models.** With `自动获取模型列表` (fetch the model list) on, Minar asks the provider for its models. You can add model IDs by hand; they stay when the list is
   fetched again.
 - **Extra parameters.** `自定义请求参数` adds JSON fields to every request, for the whole provider or for one model, for example `{"service_tier":"flex"}`. Fields
@@ -98,10 +98,10 @@ The gateway is optional and meant for advanced users. It gives Minar direct cont
 when a quota is used up (`AGY 账号池`). To do that it decrypts the traffic between the AGY CLI and Google on your computer. That may violate the terms of the
 provider and put your account at risk.
 
-- Minar starts it on Windows only.
+- The archives of a release do not contain it: [build Minar from source](getting-started.md#from-source).
 - It needs [Go](https://go.dev) to build its forwarder on first use.
-- You provide a certificate that Windows trusts, for `cloudcode-pa.googleapis.com` and `daily-cloudcode-pa.googleapis.com`, as `leaf.crt` and `leaf.key` in
-  `~/.harness/agy-gateway/tls`.
+- You provide a certificate that your system trusts, for `cloudcode-pa.googleapis.com` and `daily-cloudcode-pa.googleapis.com`, as `leaf.crt` and
+  `leaf.key` in `~/.harness/agy-gateway/tls`.
 - There is no fallback to the CLI. Errors of the gateway are shown as they are.
 
 [Configuration](configuration.md#agy-gateway) lists its variables.

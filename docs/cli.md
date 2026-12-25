@@ -31,10 +31,25 @@ Client commands (`tui`, `chat`, `run`, `sessions`, `session`, `settings`, `chatg
 | `--url URL` | Server to use. Without it: `HARNESS_URL`, then `http://127.0.0.1:8787` |
 | `--no-autostart` | Do not start a server when none is running |
 
-- **Local server.** If nothing answers on the default local port, the client starts `harness serve --no-open` in the background and writes its output to
-  `logs/cli-serve.out` and `logs/cli-serve.err` in the Minar home directory. Sign-in is automatic.
+- **Local server.** If nothing answers on the default local port, the client starts a server in the background: `harness serve --no-open`, or the release
+  that the [deployment scripts](operations/deploy-windows.md) set up for this port. Sign-in is automatic.
 - **Remote server.** The first command asks for a pairing code. Create one in the web interface of that server. The credential is stored in `cli-token` in
   the Minar home directory and belongs to one address. For a second server, point `HARNESS_CLI_TOKEN_FILE` to another file.
+
+### Stop a server in the background
+
+A server that a client started goes on when you close the terminal. Its output is in `logs/cli-serve.out` and `logs/cli-serve.err` in the Minar home
+directory, its process ID in `logs/cli-serve-8787.pid`, where 8787 is the port. End this process to stop it:
+
+```bash
+kill $(cat ~/.harness/logs/cli-serve-8787.pid)                      # Linux, macOS
+```
+
+```powershell
+Stop-Process -Id (Get-Content ~/.harness/logs/cli-serve-8787.pid)   # Windows
+```
+
+### Address of a server
 
 The address must be a plain `http` or `https` origin: no path, user name or password. Over plain `http` to another machine the client warns you, because
 pairing codes and tokens travel unencrypted.
@@ -53,7 +68,7 @@ Starts the server on `127.0.0.1:8787` and opens the web interface in your defaul
 | `--web-dist DIR` | found automatically | Folder of the web build |
 | `--lan` | off | Also listen on the private network addresses of this computer |
 | `--lan-address IP` | | Listen on this private IPv4 address. Can be repeated, up to 8 addresses |
-| `--save-lan` | off | Store the network choice in `config.json` |
+| `--save-lan` | off | Store the addresses in `config.json`, so that later starts listen on them too |
 | `--host HOST` | | Accept this extra host name in requests. Can be repeated |
 | `--origin ORIGIN` | | Accept requests from this extra web origin. Can be repeated |
 | `--keeper-ipc ENDPOINT` | | Connect to a keeper. Set by the deployment scripts |
@@ -65,6 +80,8 @@ network and [Security](../SECURITY.md) before you open the server to other machi
 
 Full-screen terminal interface. Without options it opens the most recent session. In a script or a pipe use `run` or `chat`.
 
+If the connection to the server is lost, the screen and your draft stay, and the client connects again by itself.
+
 | Option | What it does |
 |---|---|
 | `--session ID` | Open this session |
@@ -73,7 +90,8 @@ Full-screen terminal interface. Without options it opens the most recent session
 
 | Key | What it does |
 |---|---|
-| Enter, Shift+Enter | Send, new line |
+| Enter | Send. During a turn the message waits in the queue |
+| Shift+Enter, Alt+Enter, Ctrl+J | New line. Many terminals on Linux and macOS send a plain Enter for Shift+Enter: use one of the other two there |
 | Alt+Up, Alt+Down | Switch session |
 | Ctrl+N | New session |
 | Page Up, Page Down | Scroll |
@@ -82,6 +100,7 @@ Full-screen terminal interface. Without options it opens the most recent session
 | F3, F4, F5 | Choose model, thinking effort, tier |
 | F6 | Show the settings (read-only) |
 | Tab, then 1, 2 or 3 | Answer an approval: once, always, reject |
+| Esc | Close the open box |
 | Ctrl+C | Stop the turn. Press again to quit |
 | Ctrl+Q | Quit |
 
@@ -115,6 +134,9 @@ harness run "Summarize the open changes" --json --no-stream
 
 Without `--json` the last answer goes to standard output. Progress, approvals and warnings go to standard error.
 
+The command follows the task to its end. When the server continues it by itself, in a new context window or because a background job reports back, the
+command waits for that too.
+
 An approval request waits for `/approve once`, `/approve always` or `/approve reject` on standard input. When standard input is closed, the request is
 rejected, so a script never hangs. To run without questions, create the session with a fitting policy first (see [`session`](#harness-session)).
 
@@ -135,7 +157,8 @@ and `stream.delta` carry the text while it is written.
 
 ## `harness sessions`
 
-Prints up to 500 sessions as tab-separated lines: ID, state, archived, last active, title and directory.
+Prints the sessions as tab-separated lines, the one used last first. The first line names the columns: ID, state, archived, last active, title and
+directory. The list ends after 500 sessions; the web interface finds older ones.
 
 ## `harness session`
 
@@ -207,4 +230,4 @@ harness cache-keepalive '{"max_idle_keepalives":0}'
 `ops` works on Windows only and runs scripts of the repository: start it inside a checkout or pass `--repo PATH`. It also takes `--home PATH`,
 `--release-root PATH` and `--port PORT`. See [Deploying on Windows](operations/deploy-windows.md).
 
-These commands exit with 0 on success and 1 on failure. `backup verify` uses 2 for wrong usage.
+Exit code 0 means success, 2 wrong usage, any other code a failure.
