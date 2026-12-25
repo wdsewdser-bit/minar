@@ -1,14 +1,13 @@
 // No production paths, actual service startup, or model calls. Run with Node 24 and PowerShell.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { serve } from "../bridge/test/listen.mjs";
 import { functionsOf, load, runPowerShell } from "./test/powershell.mjs";
 
 const deploy = fileURLToPath(new URL("./deploy.ps1", import.meta.url));
@@ -177,15 +176,12 @@ test("wrong binaries are rejected before manifest publication and on reuse", { t
 
 test("hot deployment smoke does not accept a healthy listener with the wrong build", async (t) => {
   const paths = [];
-  const server = createServer((req, res) => {
+  const origin = await serve(t, (req, res) => {
     paths.push(req.url);
     res.setHeader("Content-Type", "application/json");
     res.end(JSON.stringify({ ok: true, protocol_major: 1, backend_commit: two }));
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  t.after(() => server.close());
-  const result = await spawnFixture(t, process.execPath, [smoke, String(server.address().port), "unused.key", one]);
+  const result = await spawnFixture(t, process.execPath, [smoke, new URL(origin).port, "unused.key", one]);
   assert.equal(result.code, 1);
   assert.match(result.log, /Smoke failed at healthz: Backend build does not match requested release/);
   assert.deepEqual(paths, ["/healthz"]);
@@ -193,12 +189,9 @@ test("hot deployment smoke does not accept a healthy listener with the wrong bui
 
 test("a dev build counts as healthy under its own build id, any other release only under its commit", async (t) => {
   const stamp = `${one.slice(0, 7)}-dev-20260101T000000`;
-  const server = createServer((_req, res) =>
+  const origin = await serve(t, (_req, res) =>
     res.end(JSON.stringify({ ok: true, protocol_major: 1, backend_commit: stamp })),
   );
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  t.after(() => server.close());
   const waitForHealth = async (meta) => {
     const release = mkdtempSync(path.join(tmpdir(), "minar-build-id-"));
     t.after(() => rmSync(release, { recursive: true, force: true }));
@@ -206,7 +199,7 @@ test("a dev build counts as healthy under its own build id, any other release on
     return runPowerShell(`
       ${load("instance-tools.ps1")}
       ${functionsOf("deploy.ps1", ["RunningKeeper", "WaitReleaseHealth"])}
-      $Port = ${server.address().port}; $SmokeTimeoutSeconds = 5
+      $Port = ${new URL(origin).port}; $SmokeTimeoutSeconds = 5
       $started = [pscustomobject]@{process = (Get-Process -Id $PID); stderr = 'unused.err'}
       $null = WaitReleaseHealth $started ([pscustomobject]@{commit = '${one}'; release = ${quote(release)}})
       'HEALTHY'

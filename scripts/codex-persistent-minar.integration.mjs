@@ -5,11 +5,11 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { freePort } from "../bridge/test/listen.mjs";
 
 const exe = process.env.MINAR_FIXTURE_HARNESS;
 const skip = (!exe && "set MINAR_FIXTURE_HARNESS") || (process.platform === "win32" && "Unix fake executable shim");
@@ -54,11 +54,7 @@ test("the Minar local owner can check an exact 6.3 capability, stream, cancel an
     { mode: 0o700 },
   );
 
-  const socket = createServer();
-  socket.listen(0, "127.0.0.1");
-  await once(socket, "listening");
-  const port = socket.address().port;
-  await new Promise((done) => socket.close(done));
+  const port = await freePort();
   const base = "http://127.0.0.1:" + port;
   const child = spawn(
     resolve(exe),

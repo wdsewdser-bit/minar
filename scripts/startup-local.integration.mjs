@@ -9,14 +9,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { freePort, listen } from "../bridge/test/listen.mjs";
 
 const exe = process.env.MINAR_FIXTURE_HARNESS;
 const needsBinary = !exe && "set MINAR_FIXTURE_HARNESS to the locally built binary";
-async function listen(server) {
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  return server.address().port;
-}
 async function waitFor(check, message, ms = 6_000) {
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
@@ -36,9 +32,7 @@ async function launch(t, providers, tiers, prepare = () => {}) {
   mkdirSync(data);
   writeFileSync(join(root, "config.json"), JSON.stringify({ schema_version: 20, providers, tiers }));
   prepare(root, data);
-  const pick = createServer();
-  const port = await listen(pick);
-  await new Promise((done) => pick.close(done));
+  const port = await freePort();
   const child = spawn(
     resolve(exe),
     ["serve", "--port", String(port), "--auth-dir", root, "--data-dir", data, "--no-open"],
@@ -158,7 +152,7 @@ test("local history comes up with a held catalog; late models are opt-in and can
       reply(res, 404, "{}");
     }
   });
-  const providerPort = await listen(fake);
+  const providerUrl = await listen(fake);
   t.after(() => {
     release();
     releaseLate();
@@ -168,7 +162,7 @@ test("local history comes up with a held catalog; late models are opt-in and can
   const providers = ["fast", "slow", "late"].map((id) => ({
     id,
     kind: "chat_completions",
-    base_url: `http://127.0.0.1:${providerPort}/${id}/v1`,
+    base_url: `${providerUrl}/${id}/v1`,
     api_key_env: "MINAR_FAKE_PROVIDER_KEY",
     models: { fast: ["gpt-4o", "gpt-4o-mini"], slow: ["gpt-4o"], late: [] }[id],
   }));

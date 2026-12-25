@@ -4,7 +4,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { once } from "node:events";
 import {
   existsSync,
   lstatSync,
@@ -20,6 +19,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { listen } from "../bridge/test/listen.mjs";
 
 const repo = fileURLToPath(new URL("../", import.meta.url));
 const hotDev = path.join(repo, "scripts", "hot-dev.ps1");
@@ -228,13 +228,11 @@ test("hot-dev.ps1 lightweight smoke checks /healthz backend_commit + WS RPC init
       }
     });
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
+  const { port } = new URL(await listen(server));
   t.after(() => {
     server.close();
     rmSync(root, { recursive: true, force: true });
   });
-  const port = server.address().port;
 
   const invoke = (expected) =>
     runPsAsync(`
