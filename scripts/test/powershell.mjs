@@ -2,11 +2,13 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
+import { readdirSync } from "node:fs";
 import path from "node:path";
 
 export const scripts = path.dirname(import.meta.dirname);
 export const repo = path.dirname(scripts);
 const powershell = process.env.PWSH || "powershell.exe";
+const libraryFiles = readdirSync(path.join(scripts, "deploy/lib")).map((name) => "deploy/lib/" + name);
 
 /** The options of a test that starts PowerShell: these scripts exist for Windows only. */
 export const windowsOnly = { skip: process.platform !== "win32" && "needs Windows PowerShell" };
@@ -28,15 +30,21 @@ if ($parseErrors.Count) { throw $parseErrors[0] }
 `;
 
 /**
- * PowerShell code that defines functions exactly as `file` contains them, without running the script itself. What a
- * test does not name stays undefined, so code that stops a process or changes the registry fails instead of doing it.
+ * PowerShell code that defines functions exactly as `file` or deploy/lib contains them, without running the script. What
+ * a test does not name stays undefined, so code that stops a process or changes the registry fails instead of doing it.
  */
 export const functionsOf = (file, names) => `
-${parse(file)}
+$library = @(foreach ($path in @(${[file, ...libraryFiles].map((name) => quote(path.join(scripts, name))).join(", ")})) {
+  @{ directory = Split-Path -Parent $path; tree = [Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$null) }
+})
 foreach ($name in @(${names.map(quote).join(", ")})) {
-  $found = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+  $found = $null
+  foreach ($part in $library) {
+    $found = $part.tree.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+    if ($found) { break }
+  }
   if (!$found) { throw "${file} does not define $name" }
-  Invoke-Expression $found.Extent.Text.Replace('$PSScriptRoot', ${quote(quote(path.dirname(path.join(scripts, file))))})
+  Invoke-Expression $found.Extent.Text.Replace('$PSScriptRoot', "'" + $part.directory.Replace("'", "''") + "'")
 }
 `;
 

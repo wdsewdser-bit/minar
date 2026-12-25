@@ -190,5 +190,19 @@ test("probe names the sessions and jobs that block, at most five", (t) => {
     ["job0", "job1", "job2", "job3", "job4"],
   );
   assert.deepEqual(out.blockers[0], { session_id: "parent", job_id: "job0", kind: "run_code" });
-  assert.match(deploy, /blocking jobs: /);
+});
+
+test("a postponed deployment names the jobs that block it", windowsOnly, async () => {
+  const out = await powerShellOutput(`
+    ${functionsOf("deploy.ps1", ["Wait-DeployIdle"])}
+    $Force = $false
+    function Read-DeployBusy {
+      '{"parent_runs":0,"child_runs":0,"background_jobs":3,"pending_inputs":0,
+        "blockers":[{"session_id":"parent","job_id":"job0","kind":"run_code"}]}' | ConvertFrom-Json
+    }
+    try { Wait-DeployIdle 'owner' 0; throw 'not postponed' } catch { Write-Output $_.Exception.Message }
+  `);
+  assert.match(out, /background jobs=3/);
+  assert.match(out, /blocking jobs: session_id=parent job_id=job0 kind=run_code; \+2 more/);
+  assert.match(out, /deployment postponed/);
 });

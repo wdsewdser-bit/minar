@@ -306,7 +306,7 @@ test("hot verdict polling outlasts the keeper worst-case rollback path", () => {
     cutover("health_grace") +
     1;
   const bound = secs(
-    readFileSync(path.join(scripts, "deploy.ps1"), "utf8"),
+    readFileSync(path.join(scripts, "deploy/lib/keeper.ps1"), "utf8"),
     /function WaitHotResult[\s\S]*?TotalSeconds -lt (\d+)\)/,
   );
   assert.ok(bound > worst, `WaitHotResult polls ${bound}s; keeper may need ${worst}s`);

@@ -5,11 +5,12 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { functionsOf, powerShellOutput, quote, repo, runPowerShell, windowsOnly } from "./test/powershell.mjs";
+import { functionsOf, parse, powerShellOutput, quote, repo, runPowerShell, windowsOnly } from "./test/powershell.mjs";
 import { tempDir } from "./test/temp-dir.mjs";
 
 /** Defines functions of deploy.ps1. Its syntax tree stays in `$ast`, for the steps that are not functions. */
-const withDeploy = (...functions) => `$Repo = ${quote(repo)}\n${functionsOf("deploy.ps1", functions)}`;
+const withDeploy = (...functions) =>
+  `$Repo = ${quote(repo)}\n${parse("deploy.ps1")}\n${functionsOf("deploy.ps1", functions)}`;
 
 for (const change of ["none", "new migration", "same version, changed checksum"]) {
   test("failed cold deploy after a user write: " + change, windowsOnly, async (t) => {

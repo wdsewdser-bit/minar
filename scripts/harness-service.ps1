@@ -8,22 +8,15 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'instance-tools.ps1')
+foreach ($part in @('common','keeper')) { . (Join-Path $PSScriptRoot "deploy/lib/$part.ps1") }
 
-# 托管（keeper）启动/停止直接复用 deploy.ps1 里的同名函数（deploy.ps1 是脚本，不能 dot-source，故按名字取函数定义）。
-# Managed start/stop reuse deploy.ps1's own functions verbatim, loaded by name from its AST. Neither backs up anything.
+# What the functions of deploy/lib read from the script that loads them.
 $Utf8 = New-Object Text.UTF8Encoding($false)
 $RunId = "service-$(Get-Date -Format 'yyyyMMddTHHmmssfff')-$Port-$([Guid]::NewGuid().ToString('N').Substring(0,8))"
 $StatePath = Join-Path $HarnessHome "deploy-state-$Port.json"
 $DryRun = $false
 $SmokeTimeoutSeconds = 90
-$deployAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'deploy.ps1'), [ref]$null, [ref]$null)
-foreach ($name in @('Log','JsonWrite','LockFile','OptionValue','CanonicalPath','ResolveKeeperRelease','KeeperEndpoint','InvokeKeeper',
-        'InspectManaged','InspectCurrent','HasKeeperProtocol','KeeperLaunchDescriptor','RunningKeeper','StartRelease',
-        'WaitManagedOwner','WaitReleaseHealth','SaveDeployment','StopOwned')) {
-    $fn = $deployAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
-    if (!$fn) { throw "deploy.ps1 no longer defines $name; update harness-service.ps1" }
-    Invoke-Expression $fn.Extent.Text
-}
+$LanAddress = @()
 
 function Say([string]$Message) { Write-Host $Message }
 function ReadState {
