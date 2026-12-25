@@ -41,7 +41,7 @@ export class RunnerHarness {
       void this.answer(msg);
       return;
     }
-    const key = { pong: `pong:${msg.id}`, exec_result: `exec:${msg.call_id}` }[msg.type] ?? msg.type;
+    const key = msg.type === "exec_result" ? `exec:${msg.call_id}` : msg.type;
     this.waiters.get(key)?.resolve(msg);
     this.waiters.delete(key);
   }
@@ -64,12 +64,6 @@ export class RunnerHarness {
 
   ready() {
     return this.readyPromise;
-  }
-
-  ping(id) {
-    const pong = this.waitFor(`pong:${id}`);
-    this.send({ type: "ping", id });
-    return pong;
   }
 
   exec(callId, code, timeoutMs = 10_000) {
@@ -96,7 +90,7 @@ export class RunnerHarness {
   }
 
   cancel(callId, reason = "test cancel") {
-    this.send({ type: "cancel", call_id: callId, reason });
+    this.send({ type: "cancel", call_id: callId, code: "CANCELLED", reason });
   }
 
   async close() {

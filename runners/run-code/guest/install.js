@@ -25,11 +25,5 @@ _Object.assign(globalThis, {
   btoa: guestBtoa,
   console: capturedConsole,
   h,
-  setTimeout: wrappedSetTimeout,
-  clearTimeout: wrappedClearTimeout,
-  setInterval: wrappedSetInterval,
-  clearInterval: wrappedClearInterval,
-  setImmediate: wrappedSetImmediate,
-  clearImmediate: wrappedClearImmediate,
-  queueMicrotask: wrappedQueueMicrotask,
+  ...guestTimers,
 });

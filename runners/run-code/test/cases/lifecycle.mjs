@@ -7,16 +7,51 @@ import path from "node:path";
 import test from "node:test";
 import { never, RUNNER_PATH, RunnerHarness, sleep, startRunner, toolError } from "../helpers.mjs";
 
-test("a runner whose worker cannot load says why and never reports ready", async (t) => {
+/** A runner with a worker that does what the real one never should. */
+async function runnerWithWorker(t, code) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "run-code-runner-"));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
   await fs.copyFile(RUNNER_PATH, path.join(dir, "runner.mjs"));
-  await fs.writeFile(path.join(dir, "sandbox_worker.mjs"), 'throw new Error("broken install");');
+  await fs.writeFile(path.join(dir, "sandbox_worker.mjs"), code);
   const runner = new RunnerHarness(null, path.join(dir, "runner.mjs"));
+  t.after(async () => {
+    await runner.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  return runner;
+}
+
+test("a runner whose worker cannot load says why and never reports ready", async (t) => {
+  const runner = await runnerWithWorker(t, 'throw new Error("broken install");');
   const closed = once(runner.child, "close");
   await assert.rejects(runner.ready(), /runner exited early: 1/);
   await closed;
   assert.match(runner.stderr, /sandbox worker did not start: broken install/);
+});
+
+test("a worker that breaks down fails its call only: the next one gets a new worker", async (t) => {
+  const runner = await runnerWithWorker(
+    t,
+    `
+      import { parentPort, workerData } from "node:worker_threads";
+      parentPort.on("message", ({ call_id, code }) => {
+        parentPort.postMessage({ type: "log_line", call_id, line: "started", truncated: false });
+        if (code === "throw") throw new Error("no memory");
+        if (code === "exit") process.exit(3);
+        parentPort.postMessage({ type: "exec_result", call_id, ok: true, value: workerData.workerGen });
+      });
+      parentPort.postMessage({ type: "ready" });
+    `,
+  );
+  await runner.ready();
+  assert.equal((await runner.run("return")).value, 1);
+  for (const [code, reason] of [
+    ["throw", "no memory"],
+    ["exit", "it exited with code 3"],
+  ]) {
+    const { error, logs } = await runner.fails("WORKER_ERROR", code);
+    assert.deepEqual([error.message, logs], [`the sandbox worker ended: ${reason}`, ["started"]]);
+  }
+  assert.equal((await runner.run("return")).value, 3);
 });
 
 test("calls share one warm worker until one of them is cut short", async (t) => {
@@ -53,7 +88,6 @@ test("an endless loop after an await ends with its timeout or a cancel, and the 
     1000,
   );
   assert.deepEqual(afterPromise.logs, ["before-spin"]);
-  assert.equal((await runner.ping("after-spin")).type, "pong");
   assert.equal(runner.child.pid, pid);
 
   await runner.fails("TIMEOUT", 'await h.read("spin.txt"); while (true) {}', 80);

@@ -104,7 +104,7 @@ for (const name of [
   const method = `crypto.subtle.${name}`;
   guestCrypto.subtle[name] = async () => {
     const message = `CAPABILITY_UNSUPPORTED: ${method} is not supported in run_code sandbox`;
-    const err = makeCodedError("CAPABILITY_UNSUPPORTED", message, _JSON_stringify({ method }));
+    const err = makeCodedError("CAPABILITY_UNSUPPORTED", message, { method });
     err.name = "NotSupportedError";
     throw err;
   };

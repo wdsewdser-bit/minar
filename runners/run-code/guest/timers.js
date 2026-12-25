@@ -1,48 +1,28 @@
-// Timers. The host keeps them, so that none outlives its call.
-function wrappedSetTimeout(fn, delay = 0, ...args) {
-  if (typeof fn !== "function") {
-    throw new _TypeError("setTimeout callback must be a function");
-  }
-  const ms = _Number(delay) || 0;
-  return bridge("setTimeout", ms, () => fn(...args));
-}
-
-function wrappedClearTimeout(handle) {
-  if (handle) {
-    bridge("clearTimeout", handle);
+// Timers. The host keeps them, so that none outlives its call: a script has only their numbers.
+function checkCallback(name, callback) {
+  if (typeof callback !== "function") {
+    throw new _TypeError(`${name}: the "callback" argument must be of type function`);
   }
 }
 
-function wrappedSetInterval(fn, delay = 0, ...args) {
-  if (typeof fn !== "function") {
-    throw new _TypeError("setInterval callback must be a function");
-  }
-  const ms = _Number(delay) || 0;
-  return bridge("setInterval", ms, () => fn(...args));
-}
+const startsTimer = (name) =>
+  function (callback, delay, ...args) {
+    checkCallback(name, callback);
+    return bridge(name, _Number(delay) || 0, () => callback(...args));
+  };
 
-function wrappedClearInterval(handle) {
-  if (handle) {
-    bridge("clearInterval", handle);
-  }
-}
-
-function wrappedSetImmediate(fn, ...args) {
-  if (typeof fn !== "function") {
-    throw new _TypeError("setImmediate callback must be a function");
-  }
-  return bridge("setImmediate", () => fn(...args));
-}
-
-function wrappedClearImmediate(handle) {
-  if (handle) {
-    bridge("clearImmediate", handle);
-  }
-}
-
-function wrappedQueueMicrotask(fn) {
-  if (typeof fn !== "function") {
-    throw new _TypeError("queueMicrotask callback must be a function");
-  }
-  bridge("queueMicrotask", () => fn());
-}
+const guestTimers = {
+  setTimeout: startsTimer("setTimeout"),
+  setInterval: startsTimer("setInterval"),
+  setImmediate(callback, ...args) {
+    checkCallback("setImmediate", callback);
+    return bridge("setImmediate", () => callback(...args));
+  },
+  clearTimeout: (id) => bridge("clearTimer", id),
+  clearInterval: (id) => bridge("clearTimer", id),
+  clearImmediate: (id) => bridge("clearTimer", id),
+  queueMicrotask(callback) {
+    checkCallback("queueMicrotask", callback);
+    bridge("queueMicrotask", () => callback());
+  },
+};

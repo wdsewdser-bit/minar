@@ -1,6 +1,6 @@
 import vm from "node:vm";
 import { parentPort } from "node:worker_threads";
-import { createCall, sendToParent } from "./call.mjs";
+import { callGuest, createCall, sendToParent } from "./call.mjs";
 import { SCRIPT_NAME, serializeError } from "./errors.mjs";
 import { createBridge } from "./host/bridge.mjs";
 import { clearTimers } from "./host/timers.mjs";
@@ -8,7 +8,6 @@ import { projectToolResult } from "./model_view.mjs";
 import { SANDBOX_BOOTSTRAP_SCRIPT } from "./sandbox_bootstrap.mjs";
 
 const MAX_RETURN_BYTES = 256 * 1024;
-const DEFAULT_TIMEOUT_MS = 30_000;
 
 const AWAIT_HINT = "Add `await`; for loops use Promise.all or for...of instead of forEach(async ...).";
 
@@ -20,44 +19,13 @@ function countTools(tools) {
   return [...counts].map(([tool, n]) => (n > 1 ? `${tool} x${n}` : tool)).join(", ");
 }
 
-/** Calls back into the sandbox. An error in there must not end the warm worker. */
-function callGuest(callback, ...args) {
-  try {
-    callback(...args);
-  } catch {}
-}
-
-/** Takes from the script whatever could still run or change something. */
-function deactivateCall(state, code, reason) {
-  state.active = false;
-  state.draining = false;
-  state.revoked = true;
-
-  clearTimers(state);
-  state.held.clear();
-
-  const abort = state.guestAbortCb;
-  state.guestAbortCb = null;
-  if (abort) callGuest(abort, code, reason);
-
-  const waiting = [...state.pendingRpc.values()];
-  state.pendingRpc.clear();
-  const error = JSON.stringify({
-    code: "CALL_REVOKED",
-    message: `call '${state.callId}' has finished or been cancelled; late IPC is forbidden`,
-  });
-  for (const { callback } of waiting) callGuest(callback, false, undefined, error);
-}
-
 /** Ends the call and sends its result, `{ ok: true, value }` or `{ ok: false, error }`. Only the first end counts. */
 function finish(state, outcome, drainedRpcs = []) {
-  if (state.settled) return;
-  state.settled = true;
-  state.drainTarget = null;
+  if (state.phase === "ended") return;
+  state.phase = "ended";
   clearTimeout(state.timer);
-  const { ok, error } = outcome;
-  deactivateCall(state, ok ? "COMPLETED" : error.code || "FAILED", ok ? "completed" : error.message || "failed");
-  if (activeCall === state) activeCall = null;
+  clearTimers(state);
+  activeCall = null;
   sendToParent({
     type: "exec_result",
     call_id: state.callId,
@@ -66,9 +34,9 @@ function finish(state, outcome, drainedRpcs = []) {
     duration_ms: Number((process.hrtime.bigint() - state.startNs) / 1_000_000n),
     revoked_late_timers: state.revokedLateTimers,
     ...(drainedRpcs.length > 0 ? { drained_rpcs: drainedRpcs } : {}),
-    // Cut short by a timeout or cancel: the script may keep looping in this worker.
-    ...(state.running ? { abandoned: true } : {}),
-    ...(ok && state.warnings.length > 0 ? { warnings: state.warnings } : {}),
+    // Cut short by a timeout or cancel.
+    ...(state.isLoose ? { abandoned: true } : {}),
+    ...(outcome.ok && state.warnings.length > 0 ? { warnings: state.warnings } : {}),
     ...(state.droppedLogCalls > 0 || state.logsTruncated
       ? {
           logs_truncated: true,
@@ -134,9 +102,9 @@ function notAwaitedError(state) {
 
 /** Ends a call whose script is done, once the tool calls that were still running are done too. */
 function completeDrain(state) {
-  if (state.settled || !state.drainTarget || !state.flushed || state.pendingRpc.size > 0) return;
+  if (state.phase === "ended" || !state.flushed || state.pendingRpc.size > 0) return;
   const { returned, outcome, settledRpcs } = state.drainTarget;
-  state.running = false;
+  state.isLoose = false;
   if (returned) {
     const error = settledRpcs.find((rpc) => !rpc.ok)?.error ?? notAwaitedError(state);
     if (error) {
@@ -154,8 +122,8 @@ function completeDrain(state) {
 
 /** The script has returned or thrown. Tool calls under way go on to their end; nothing new starts. */
 function onScriptSettled(state, returned, value) {
-  if (state.settled || state.draining) return;
-  state.draining = true;
+  if (state.phase !== "running") return;
+  state.phase = "draining";
   const waitingTimers = state.timers.size;
   state.revokedLateTimers += waitingTimers;
   clearTimers(state);
@@ -195,11 +163,8 @@ function buildSandbox(state) {
   return context;
 }
 
-function handleExec(msg) {
-  const code = typeof msg.code === "string" ? msg.code : "";
-  const timeoutMs =
-    msg.timeout_ms > 0 && Number.isFinite(msg.timeout_ms) ? Math.floor(msg.timeout_ms) : DEFAULT_TIMEOUT_MS;
-  const state = createCall(String(msg.call_id ?? ""), code);
+function handleExec({ call_id: callId, code, timeout_ms: timeoutMs }) {
+  const state = createCall(callId, code);
   activeCall = state;
   state.timer = setTimeout(() => {
     fail(state, { code: "TIMEOUT", message: `run_code exceeded timeout of ${timeoutMs}ms` });
@@ -224,7 +189,7 @@ function handleExec(msg) {
 
   let promise;
   try {
-    state.running = true;
+    state.isLoose = true;
     promise = script.runInContext(context, { timeout: timeoutMs, breakOnSigint: true });
   } catch (err) {
     const error = serializeError(err, state.wrapperEnd);
@@ -238,7 +203,7 @@ function handleExec(msg) {
 }
 
 /** The error of a tool as the script gets it. */
-function toolError(tool, { code = "TOOL_ERROR", message = "tool call failed", detail }) {
+function toolError(tool, { code, message, detail }) {
   // Only the gateway's regex parser can trigger this hint. Never retry the search as a literal: that could turn a
   // rejected pattern into a false zero-hit result.
   const isRegexError = message.startsWith("invalid regex pattern '") && message.includes("': regex parse error:");
@@ -251,35 +216,29 @@ function toolError(tool, { code = "TOOL_ERROR", message = "tool call failed", de
 
 function handleRpcResult(msg) {
   const state = activeCall;
-  if (!state?.active || (msg.call_id && msg.call_id !== state.callId)) return;
-  const reqId = String(msg.req_id ?? "");
-  const pending = state.pendingRpc.get(reqId);
-  if (!pending) return;
-  state.pendingRpc.delete(reqId);
-  const { tool, callback } = pending;
-  const error = msg.ok ? null : toolError(tool, msg.error ?? {});
-  if (state.drainTarget) {
+  if (msg.call_id !== state?.callId) return;
+  const { tool, callback } = state.pendingRpc.get(msg.req_id);
+  state.pendingRpc.delete(msg.req_id);
+  const error = msg.ok ? null : toolError(tool, msg.error);
+  if (state.phase === "draining") {
     const outcome = error ? { ok: false, error } : { ok: true, value: msg.value ?? null };
-    state.drainTarget.settledRpcs.push({ req_id: reqId, tool, ...outcome });
+    state.drainTarget.settledRpcs.push({ req_id: msg.req_id, tool, ...outcome });
     completeDrain(state);
   } else if (error) {
-    const { detail, ...rest } = error;
-    const detailJson = detail === undefined ? undefined : JSON.stringify(detail);
-    callGuest(callback, false, undefined, JSON.stringify({ ...rest, detailJson }));
+    callGuest(callback, undefined, JSON.stringify(error));
   } else {
-    callGuest(callback, true, JSON.stringify(msg.value), undefined);
+    callGuest(callback, JSON.stringify(msg.value ?? null));
   }
 }
 
-function handleCancel(msg) {
-  if (!activeCall || (msg.call_id && msg.call_id !== activeCall.callId)) return;
-  fail(activeCall, { code: msg.code || "CANCELLED", message: msg.reason ?? "cancelled by host" });
+function handleCancel({ call_id: callId, code, reason }) {
+  if (callId === activeCall?.callId) fail(activeCall, { code, message: reason });
 }
 
 // Never let a dangling promise crash the warm worker; completeDrain reports those of the running script.
 process.on("unhandledRejection", (reason, promise) => {
   const call = activeCall;
-  if (call && !call.settled && Object.getPrototypeOf(promise) === call.promiseProto) {
+  if (call && Object.getPrototypeOf(promise) === call.promiseProto) {
     call.unhandled.set(promise, serializeError(reason, call.wrapperEnd));
   }
 });
@@ -290,6 +249,6 @@ process.on("rejectionHandled", (promise) => {
 
 const HANDLERS = { exec: handleExec, rpc_result: handleRpcResult, cancel: handleCancel };
 
-parentPort?.on("message", (msg) => HANDLERS[msg?.type]?.(msg));
+parentPort.on("message", (msg) => HANDLERS[msg.type](msg));
 
 sendToParent({ type: "ready" });

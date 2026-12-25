@@ -1,4 +1,4 @@
-// AbortController and AbortSignal, and the controller that the end of the call aborts.
+// AbortController and AbortSignal.
 let abortSignal;
 
 const GuestAbortSignal = class AbortSignal {
@@ -71,8 +71,3 @@ const GuestAbortController = class AbortController {
     abortSignal(this.#signal, reason);
   }
 };
-
-const hostController = new GuestAbortController();
-bridge("onAbort", (code, message) => {
-  hostController.abort(makeCodedError(code || "ABORT_ERR", message || "call aborted"));
-});

@@ -49,11 +49,9 @@ function errorNamed(name, message, code) {
   return err;
 }
 
-function makeCodedError(code, message, detailJson) {
+function makeCodedError(code, message, detail) {
   const err = errorNamed(code, message, code);
-  if (detailJson !== undefined) {
-    err.detail = _JSON_parse(detailJson);
-  }
+  if (detail !== undefined) err.detail = detail;
   return err;
 }
 

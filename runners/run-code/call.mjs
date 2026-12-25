@@ -3,7 +3,7 @@ import { parentPort } from "node:worker_threads";
 import { SCRIPT_NAME } from "./errors.mjs";
 
 export function sendToParent(message) {
-  parentPort?.postMessage(message);
+  parentPort.postMessage(message);
 }
 
 export function createCall(callId, code) {
@@ -15,12 +15,10 @@ export function createCall(callId, code) {
     /** Ends the call when its time is up. */
     timer: null,
 
-    // active -> draining (the script has returned, its tool calls have not) -> revoked
-    active: true,
-    draining: false,
-    revoked: false,
-    settled: false,
-    running: false,
+    // running -> draining (the script has returned, its tool calls have not) -> ended
+    phase: "running",
+    /** The script may still loop in this worker. */
+    isLoose: false,
     flushed: false,
     drainTarget: null,
 
@@ -37,7 +35,6 @@ export function createCall(callId, code) {
     pendingRpc: new Map(),
     lateCalls: [],
     toolResultViews: new WeakMap(),
-    guestAbortCb: null,
     promiseProto: null,
     unhandled: new Map(),
 
@@ -48,13 +45,20 @@ export function createCall(callId, code) {
 
 /** Whether the script may still change something. */
 export function isCallMutable(state) {
-  return state.active && !state.revoked && !state.draining;
+  return state.phase === "running";
 }
 
 export function requireMutable(state) {
   if (!isCallMutable(state)) {
     throw Object.assign(new Error("call is draining or ended"), { code: "CALL_REVOKED" });
   }
+}
+
+/** Calls back into the sandbox. An error in there must not end the warm worker. */
+export function callGuest(callback, ...args) {
+  try {
+    callback(...args);
+  } catch {}
 }
 
 /** Keeps an object for the script and returns its handle. */

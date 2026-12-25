@@ -1,65 +1,31 @@
 // A call of a host tool as a promise of the sandbox.
+const refuseCall = (message) => _Promise.reject(makeCodedError("INVALID_ARGUMENT", message));
+
 function invokeHost(tool, payload) {
   let payloadJson;
   try {
-    payloadJson = _JSON_stringify(payload ?? {});
-    if (payloadJson === undefined) {
-      payloadJson = "{}";
-    }
-  } catch (serErr) {
-    return _Promise.reject(
-      makeCodedError(
-        "INVALID_ARGUMENT",
-        "tool arguments are not JSON-serializable: " + (serErr?.message || _String(serErr)),
-      ),
-    );
+    payloadJson = _JSON_stringify(payload) ?? "{}";
+  } catch (err) {
+    return refuseCall(`tool arguments are not JSON-serializable: ${err?.message ?? err}`);
   }
 
   // The answer comes far from the script, so remember which line has asked.
   const place = new _Error();
   return new _Promise((resolve, reject) => {
-    const accepted = bridge("rpc", tool, payloadJson, (ok, resJson, errJson) => {
-      if (ok) {
-        if (resJson === undefined) {
-          resolve(undefined);
-        } else {
-          try {
-            const parsed = _JSON_parse(resJson);
-            if (tool === "h.read_many" && _Array_isArray(parsed)) {
-              for (const item of parsed) bridge("registerToolResult", "h.read", item);
-            }
-            if (
-              (tool === "h.read" || tool === "h.bash" || tool === "h.grep") &&
-              parsed !== null &&
-              typeof parsed === "object" &&
-              !_Array_isArray(parsed)
-            ) {
-              bridge("registerToolResult", tool, parsed);
-            }
-            resolve(parsed);
-          } catch (parseErr) {
-            reject(makeCodedError("IPC_ERROR", "failed to parse rpc result: " + _String(parseErr)));
-          }
-        }
-      } else {
-        let errInfo;
-        try {
-          errInfo = _JSON_parse(errJson);
-        } catch {
-          errInfo = { code: "TOOL_ERROR", message: _String(errJson) };
-        }
-        const err = makeCodedError(
-          errInfo.code || "TOOL_ERROR",
-          errInfo.message || "tool call failed",
-          errInfo.detailJson,
-        );
+    const accepted = bridge("rpc", tool, payloadJson, (resultJson, errorJson) => {
+      if (errorJson !== undefined) {
+        const { code, message, detail } = _JSON_parse(errorJson);
+        const err = makeCodedError(code, message, detail);
         const frames = _String(place.stack);
-        err.stack = err.name + ": " + err.message + frames.slice(frames.indexOf("\n"));
+        err.stack = `${code}: ${message}${frames.slice(frames.indexOf("\n"))}`;
         reject(err);
+        return;
       }
+      const result = _JSON_parse(resultJson);
+      if (tool === "h.read_many") for (const file of result) bridge("registerToolResult", "h.read", file);
+      else bridge("registerToolResult", tool, result);
+      resolve(result);
     });
-    if (!accepted) {
-      reject(makeRevokedError());
-    }
+    if (!accepted) reject(makeRevokedError());
   });
 }

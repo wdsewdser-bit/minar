@@ -7,25 +7,18 @@ import { omittedKeys } from "../model_view.mjs";
 const MAX_LOG_LINES = 500;
 const MAX_LOG_CHARS = 256 * 1024;
 
-const workerGen = Number(workerData?.workerGen) || 1;
 let rpcSeq = 0;
 
 export const callOperations = {
   callId: (state) => state.callId,
 
-  onAbort(state, callback) {
-    if (!isCallMutable(state)) return false;
-    state.guestAbortCb = callback;
-    return true;
-  },
-
   log(state, level, text) {
-    if (!isCallMutable(state)) return false;
+    if (!isCallMutable(state)) return;
     const room = MAX_LOG_CHARS - state.logChars;
     if (state.logs.length >= MAX_LOG_LINES || room <= 0) {
       state.droppedLogCalls += 1;
       if (level === "error") state.droppedErrorCalls += 1;
-      return false;
+      return;
     }
     const whole = level === "log" ? text : `[${level}] ${text}`;
     const line = whole.slice(0, room);
@@ -34,32 +27,28 @@ export const callOperations = {
     state.logs.push(line);
     state.logChars += line.length;
     sendToParent({ type: "log_line", call_id: state.callId, line, truncated });
-    return true;
   },
 
+  /** Asks for a call of a host tool, or says that the script came too late for it. */
   rpc(state, tool, args, callback) {
     if (!isCallMutable(state)) {
-      if (state.draining) state.lateCalls.push(tool);
+      if (state.phase === "draining") state.lateCalls.push(tool);
       return false;
     }
-    const reqId = `req_${workerGen}_${++rpcSeq}`;
+    const reqId = `req_${workerData.workerGen}_${++rpcSeq}`;
     state.pendingRpc.set(reqId, { tool, callback });
-    sendToParent({ type: "rpc_call", req_id: reqId, call_id: state.callId, tool, args: JSON.parse(args) ?? {} });
+    sendToParent({ type: "rpc_call", req_id: reqId, call_id: state.callId, tool, args: JSON.parse(args) });
     return true;
   },
 
+  /** Remembers which tool a result comes from: the model may get it shortened. */
   registerToolResult(state, tool, result) {
-    const isShortened = tool === "h.read" || tool === "h.bash";
-    if (!isShortened || !isCallMutable(state) || result === null || typeof result !== "object") return false;
-    if (Array.isArray(result)) return false;
-    state.toolResultViews.set(result, tool);
-    return true;
+    if (result !== null && typeof result === "object") state.toolResultViews.set(result, tool);
   },
 
   /** The fields of a tool result that the model does not need to see, as text: no object of this realm goes in. */
   omitToolKeys(state, result) {
-    const tool = result !== null && typeof result === "object" ? state.toolResultViews.get(result) : undefined;
-    const omit = tool ? omittedKeys(tool, result) : [];
+    const omit = omittedKeys(state.toolResultViews.get(result), result);
     return omit.length === 0 ? "" : JSON.stringify(Object.fromEntries(omit.map((key) => [key, true])));
   },
 
