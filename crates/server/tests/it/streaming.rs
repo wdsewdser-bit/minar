@@ -6,10 +6,9 @@ use harness_server::{
 use harness_store::{Store, StoreConfig};
 use harness_types::{DeviceScope, EventId, SessionId, Tier, WorkspaceId};
 use serde_json::json;
-use std::time::Instant;
 
 #[test]
-fn seven_concurrent_streams_on_large_histories_stay_indexed_and_fast() {
+fn seven_streams_on_large_histories_read_only_their_new_events() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = StoreConfig::new(dir.path().join("data"));
     cfg.simulated_free_bytes = Some(10 * 1024 * 1024 * 1024);
@@ -151,7 +150,7 @@ fn seven_concurrent_streams_on_large_histories_stay_indexed_and_fast() {
     }
 
     // Simulate 10 streaming ticks across all 7 sessions (70 message.part commits + 70 set_live + 10 polls).
-    let t0 = Instant::now();
+    let caught_up = sub.metrics.rows_read;
     for step in 1..=10 {
         for (idx, sid) in sessions.iter().enumerate() {
             let msg_id = format!("m-live-{idx}");
@@ -196,27 +195,17 @@ fn seven_concurrent_streams_on_large_histories_stay_indexed_and_fast() {
         let msgs = server.dispatcher.poll(&mut sub).unwrap();
         assert!(!msgs.is_empty());
     }
-    let stream_elapsed = t0.elapsed();
+    let streamed = sub.metrics.rows_read;
+    assert_eq!(streamed - caught_up, 70, "a poll reads the new events, not the history before them");
 
-    // Benchmark 30 idle polls (what WS tick does when idle).
-    let t_idle = Instant::now();
+    // The WebSocket polls on every tick, also when nothing happens.
     for _ in 0..30 {
         let msgs = server.dispatcher.poll(&mut sub).unwrap();
         assert!(msgs.is_empty());
     }
-    let idle_elapsed = t_idle.elapsed();
+    assert_eq!(sub.metrics.rows_read, streamed, "an idle poll reads no events");
 
-    // Benchmark reconstruct_session_context_from_events on 3,000-event stream.
-    let t_ctx = Instant::now();
     let ctx = harness_runtime::reconstruct_session_context_from_events(&store, &sessions[0]).unwrap();
-    let ctx_elapsed = t_ctx.elapsed();
     assert_eq!(ctx.completed_turns, 1);
-
-    eprintln!(
-        "streaming_perf: 7-stream x 10 steps={:?}, 30 idle polls={:?}, context_reconstruct(3k events)={:?}, plan={}",
-        stream_elapsed, idle_elapsed, ctx_elapsed, plan
-    );
-    assert!(stream_elapsed.as_secs_f64() < 5.0, "7-stream streaming took too long: {stream_elapsed:?}");
-    assert!(idle_elapsed.as_millis() < 500, "30 idle polls took too long: {idle_elapsed:?}");
     assert!(admin.scopes.contains(&DeviceScope::Read));
 }
