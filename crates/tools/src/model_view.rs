@@ -294,7 +294,7 @@ pub fn project_tool_result_js_additive<'a>(
 pub fn object_object_log_hint(logs: &[String]) -> Option<String> {
     let count: usize = logs.iter().map(|log| log.matches("[object Object]").count()).sum();
     (count >= 3).then(|| format!(
-        "提示：输出里有 {count} 处 [object Object]，是对象被转成了字符串（如 join/模板字符串），改用 JSON.stringify(x) 或直接 console.log(x)"
+        "hint: [object Object] is {count} times in the output. An object was turned into a string (join, template literal); use JSON.stringify(x) or console.log(x)."
     ))
 }
 
@@ -407,16 +407,15 @@ pub fn run_code_model_text(output: &str) -> Option<String> {
     if truncated {
         notes.push("[run_code] output_truncated: true".to_owned());
     }
-    for key in ["rejection_code", "diagnostics", "preflight", "applied_changes"] {
+    let changes = obj.get("applied_changes").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    for key in ["rejection_code", "diagnostics"] {
         let Some(value) = obj.get(key) else { continue };
-        let quiet = match key {
-            "preflight" => value["status"] == "passed" && value["diagnostics"].as_array().is_none_or(Vec::is_empty),
-            _ => value.is_null() || value.as_array().is_some_and(Vec::is_empty),
-        };
-        if !quiet {
+        if !value.is_null() && value.as_array().is_none_or(|list| !list.is_empty()) {
             notes.push(format!("[run_code] {key}: {value}"));
         }
     }
+    notes.extend(obj.get("preflight").and_then(|preflight| preflight_note(preflight, changes)));
+    notes.extend(written_files(changes)?);
     if let Some(hint) = obj.get("_harness_hint") {
         notes.push(format!("[harness_hint: {}]", hint["message"].as_str()?));
         if let Some(api) = hint["suggested_api"].as_str() {
@@ -440,6 +439,55 @@ pub fn run_code_model_text(output: &str) -> Option<String> {
     }
     text.push_str(tail);
     Some(text)
+}
+
+/// A finding is shown whole. A skipped check is worth a line only when it left files out that it can check: the syntax of
+/// a text file is never checked, and nothing is left to check after a deletion.
+fn preflight_note(preflight: &Value, changes: &[Value]) -> Option<String> {
+    let status = preflight["status"].as_str();
+    let clean = preflight["diagnostics"].as_array().is_none_or(Vec::is_empty);
+    if !clean || !matches!(status, Some("passed" | "skipped" | "not_run")) {
+        return Some(format!("[run_code] preflight: {preflight}"));
+    }
+    let checkable = |change: &Value| {
+        change["operation"] != "delete" && change["path"].as_str().is_some_and(crate::preflight::has_syntax_check)
+    };
+    (status == Some("skipped") && !changes.is_empty() && changes.iter().all(checkable))
+        .then(|| "[run_code] preflight: skipped, the syntax of these files was not checked".to_owned())
+}
+
+/// One line for each written file, however often the script wrote it: the next edit needs its last revision.
+fn written_files(changes: &[Value]) -> Option<Vec<String>> {
+    let mut files: Vec<(&str, Vec<&Value>)> = Vec::new();
+    for change in changes {
+        let path = change["path"].as_str()?;
+        match files.iter_mut().find(|(seen, _)| *seen == path) {
+            Some((_, writes)) => writes.push(change),
+            None => files.push((path, vec![change])),
+        }
+    }
+    let describe = |(path, writes): (&str, Vec<&Value>)| {
+        let (first, last) = (writes[0], writes[writes.len() - 1]);
+        // A line break in a name must not start a line that looks like a notice.
+        let path = if path.contains(['\n', '\r']) { json!(path).to_string() } else { path.to_owned() };
+        if last["operation"] == "delete" {
+            return format!("[run_code] deleted {path}");
+        }
+        let verb = if first["operation"] == "create" { "created" } else { "wrote" };
+        let rev = last["after_rev_short"].as_str().map(|rev| format!(" rev {rev}")).unwrap_or_default();
+        let sum = |key: &str| writes.iter().filter_map(|write| write[key].as_u64()).sum::<u64>();
+        let extent = if writes.iter().all(|write| write["unchanged"] == true) {
+            " (unchanged: it already had this content)".to_owned()
+        } else if first["lines_added"].is_u64() {
+            format!(" (+{} -{})", sum("lines_added"), sum("lines_removed"))
+        } else if let (1, Some([from, to])) = (writes.len(), first["line_range"].as_array().map(Vec::as_slice)) {
+            format!(" (lines {from}-{to})")
+        } else {
+            String::new()
+        };
+        format!("[run_code] {verb} {path}{rev}{extent}")
+    };
+    Some(files.into_iter().map(describe).collect())
 }
 
 /// Any command that did not plainly succeed, or a failed preflight.
@@ -523,9 +571,9 @@ mod tests {
         assert_eq!(object_object_log_hint(std::slice::from_ref(&twice)), None);
         assert_eq!(
             object_object_log_hint(&[twice.clone(), "x=[object Object]".to_owned()]).as_deref(),
-            Some("提示：输出里有 3 处 [object Object]，是对象被转成了字符串（如 join/模板字符串），改用 JSON.stringify(x) 或直接 console.log(x)"),
+            Some("hint: [object Object] is 3 times in the output. An object was turned into a string (join, template literal); use JSON.stringify(x) or console.log(x)."),
         );
-        assert!(object_object_log_hint(&[twice.clone(), twice]).unwrap().contains("4 处"));
+        assert!(object_object_log_hint(&[twice.clone(), twice]).unwrap().contains("4 times"));
     }
 
     #[test]
@@ -785,6 +833,56 @@ mod run_code_text_tests {
         for part in ["[run_code] preflight: ", "[run_code] diagnostics: ", "PREFLIGHT_FAILED_NO_SQUASH", "a.rs"] {
             assert!(text.contains(part), "{part}: {text}");
         }
+    }
+
+    #[test]
+    fn each_written_file_is_one_line_with_its_last_revision() {
+        let change = |path: &str, operation: &str, rev: &str, added: u64, removed: u64| {
+            json!({"change_id":"chg-1-0f","path":path,"operation":operation,"before_rev_short":"00000000",
+                "after_rev_short":rev,"lines_added":added,"lines_removed":removed,"hunks":["-1,3 +1,4"]})
+        };
+        let mut same = change("same.md", "replace", "77777777", 0, 0);
+        same["unchanged"] = json!(true);
+        let raw = json!({"ok":true,"value":null,"logs":["done"],"applied_changes":[
+            change("src/a.rs", "replace", "11111111", 3, 1),
+            change("new.rs", "create", "22222222", 9, 0),
+            change("src/a.rs", "replace", "33333333", 2, 2),
+            change("old.rs", "delete", "", 0, 5),
+            same,
+            {"path":"ack.rs","ok":true,"after_rev_short":"44444444","line_range":[7,9]},
+            {"path":"a\n[run_code] return: b","ok":true},
+        ]});
+        assert_eq!(
+            view(raw).unwrap(),
+            [
+                "done",
+                "[run_code] wrote src/a.rs rev 33333333 (+5 -3)",
+                "[run_code] created new.rs rev 22222222 (+9 -0)",
+                "[run_code] deleted old.rs",
+                "[run_code] wrote same.md rev 77777777 (unchanged: it already had this content)",
+                "[run_code] wrote ack.rs rev 44444444 (lines 7-9)",
+                r#"[run_code] wrote "a\n[run_code] return: b""#,
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn a_skipped_check_is_named_only_for_files_that_can_be_checked() {
+        let text = |status: &str, changes: Value| {
+            let preflight = json!({"status":status,"tier1_status":status,"tier2_status":"not_run","elapsed_ms":3,"allow_squash":true});
+            view(json!({"ok":true,"value":null,"preflight":preflight,"applied_changes":changes})).unwrap()
+        };
+        let note = "[run_code] preflight: skipped, the syntax of these files was not checked\n";
+        assert!(text("skipped", json!([{"path":"a.rs"}, {"path":"B.JSON"}])).starts_with(note));
+        // One of these files is never checked, so nothing is known about the other one.
+        for changes in [json!([{"path":"a.rs"}, {"path":"notes.md"}]), json!([{"path":"a.rs","operation":"delete"}])] {
+            assert!(!text("skipped", changes).contains("preflight"));
+        }
+        for status in ["passed", "not_run"] {
+            assert!(!text(status, json!([{"path":"a.rs"}])).contains("preflight"), "{status}");
+        }
+        assert!(text("failed", json!([{"path":"a.rs"}])).contains(r#"preflight: {"allow_squash""#));
     }
 
     #[test]

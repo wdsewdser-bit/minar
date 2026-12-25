@@ -664,7 +664,7 @@ async fn ptc_run_code_model_view_deduplicates_console_and_return_for_provider() 
     // The log text arrives as printed, not as a JSON string array.
     let body = sent_text.split("\n[run_code] return: ").next().unwrap();
     let rest = body.strip_prefix("[object Object]\n[object Object]\n[object Object]\n").unwrap();
-    assert!(rest.contains("提示：输出里有 3 处 [object Object]"));
+    assert!(rest.contains("hint: [object Object] is 3 times in the output."));
     let mut logged = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
     let log0 = logged.next().unwrap().unwrap();
     assert!(log0.get("content").is_none());
@@ -672,9 +672,10 @@ async fn ptc_run_code_model_view_deduplicates_console_and_return_for_provider() 
     let log1 = logged.next().unwrap().unwrap();
     assert!(log1["bash"].get("stdout").is_none());
     assert!(log1["bash"].get("stderr").is_none());
-    let applied = note("[run_code] applied_changes: ");
-    let compact = &applied[0];
-    assert_eq!(compact, &value["receipt"]);
+    let compact = &value["receipt"];
+    let written =
+        format!("[run_code] wrote ptc-out.txt rev {} (lines 1-1)", compact["after_rev_short"].as_str().unwrap());
+    assert!(sent_text.lines().any(|line| line == written), "{written}: {sent_text}");
     assert_eq!(compact["path"], "ptc-out.txt");
     assert_eq!(compact["ok"], true);
     assert_eq!(compact["line_range"], json!([1, 1]));
