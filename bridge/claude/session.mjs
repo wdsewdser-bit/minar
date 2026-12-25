@@ -1,6 +1,7 @@
 // Claude 订阅桥接会话控制器：严格 8 状态机、单一代际锁、安全异步清理、SDK 优先 + CLI 备用闪回。
 // Claude bridge session controller: strict 8-state FSM, single generation lock, awaited child-tree cleanup, SDK-first + CLI-fallback rewind.
 
+import { ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -14,7 +15,7 @@ import {
   systemDigest,
 } from "./cache-baseline.mjs";
 import { claudeChannel, claudeProcessEnv, INTERACTIVE } from "./channel.mjs";
-import { spawnHidden } from "./child-process.mjs";
+import { processesBelow, spawnHidden } from "./child-process.mjs";
 import { createInteractiveQuery, preparePtyPrompt } from "./interactive-query.mjs";
 import {
   StripConcurrentWriteError,
@@ -1058,8 +1059,8 @@ export class ClaudeBridgeSession {
   }
 
   /**
-   * 终止底层子进程并等待其真正退出；超时尚未退出则强杀并告警（Windows 使用 taskkill /T /F 清进程树）。
-   * Terminate active child process and wait for actual exit; force-kill tree on timeout and warn.
+   * Ends the CLI and everything it started, and waits until the CLI is really gone. On Linux and macOS it may end by
+   * itself first; after the grace period it is killed with a warning.
    */
   async #terminateActiveChildAndWait(child, owns = () => true) {
     if (!child) return { exited: true, forced: false };
@@ -1087,6 +1088,7 @@ export class ClaudeBridgeSession {
         clearTimeout(timer);
       }
     };
+    let endRest;
     try {
       if (windowsTree) {
         // Windows 首次终止即整树清理，绝不先 kill 父进程留下孤儿。
@@ -1105,6 +1107,8 @@ export class ClaudeBridgeSession {
           /* Exit confirmation below remains mandatory. */
         }
       } else {
+        if (child instanceof ChildProcess && child.pid) endRest = await processesBelow(child.pid);
+        if (!owns()) return { exited: false, stale: true };
         try {
           child.kill?.();
         } catch {
@@ -1137,6 +1141,7 @@ export class ClaudeBridgeSession {
     } finally {
       child.off?.("close", onExit);
       child.off?.("exit", onExit);
+      await endRest?.();
     }
   }
 
