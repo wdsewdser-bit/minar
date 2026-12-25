@@ -152,7 +152,7 @@ function findBytes(buffer, value, byteOffset, encoding, forwards) {
     byteOffset = undefined;
   }
   let offset = _Math_trunc(+byteOffset);
-  if (offset !== offset) offset = forwards ? 0 : buffer.length;
+  if (_Number_isNaN(offset)) offset = forwards ? 0 : buffer.length;
   if (offset < 0) offset += buffer.length;
 
   const unit = encoding === undefined ? "utf8" : `${encoding}`;
@@ -282,7 +282,9 @@ const checkPlace = (buffer, offset, size) => checkNumber(offset, "offset", buffe
 
 function checkValue(value, min, max) {
   if (value < min || value > max) {
-    throw new _RangeError(`The value of "value" is out of range. It must be >= ${min} and <= ${max}. Received ${value}`);
+    throw new _RangeError(
+      `The value of "value" is out of range. It must be >= ${min} and <= ${max}. Received ${value}`,
+    );
   }
 }
 

@@ -9,6 +9,7 @@ import { each, failure, sameAsNode } from "../same_as_node.mjs";
 // The old forms new Buffer(..) and Buffer(..) are among the cases.
 process.noDeprecation = true;
 
+// biome-ignore format: a table, one case per line
 test("Buffer is made of texts, lists, views and memory as in node", (t) =>
   sameAsNode(t, [
     () =>
@@ -104,6 +105,7 @@ test("Buffer is made of texts, lists, views and memory as in node", (t) =>
       ]),
   ]));
 
+// biome-ignore format: a table, one case per line
 test("Buffer reads, writes, fills and copies the same range of bytes as in node", (t) =>
   sameAsNode(t, [
     () => each(["utf8", "hex", "base64", "base64url", "latin1", "ascii", "ucs2", "nope", null], (encoding) => Buffer.from([0x68, 0xc3, 0xa9, 0xff, 0x41, 0]).toString(encoding)),
@@ -204,6 +206,7 @@ test("Buffer reads, writes, fills and copies the same range of bytes as in node"
       }),
   ]));
 
+// biome-ignore format: a table, one case per line
 test("Buffer compares and finds as in node", (t) =>
   sameAsNode(t, [
     () => {
@@ -239,6 +242,7 @@ test("Buffer compares and finds as in node", (t) =>
     () => Buffer.from([1, 2, 3]).lastIndexOf("abc"),
   ]));
 
+// biome-ignore format: a table, one case per line
 test("Buffer reads and writes numbers as in node", (t) =>
   sameAsNode(t, [
     () => {
@@ -273,6 +277,7 @@ test("Buffer reads and writes numbers as in node", (t) =>
     () => each([undefined, 5, 6, -1, "1"], (place) => Buffer.alloc(8).writeIntLE(1, place, 3)),
   ]));
 
+// biome-ignore format: a table, one case per line
 test("texts are encoded and decoded as in node", (t) =>
   sameAsNode(t, [
     () => each([["h\u00e9\u4e2d\ud800"], [], [undefined], [5], [Symbol("x")]], (args) => new TextEncoder().encode(...args)),
@@ -306,6 +311,7 @@ test("texts are encoded and decoded as in node", (t) =>
     () => [failure(() => atob("a")), failure(() => btoa("\u4e2d")), failure(() => atob()), failure(() => btoa())],
   ]));
 
+// biome-ignore format: a table, one case per line
 test("paths are taken apart and put together as in node", (t) =>
   sameAsNode(t, [
     () =>
@@ -322,6 +328,7 @@ test("paths are taken apart and put together as in node", (t) =>
     () => [failure(() => path.join("a", 5)), path.posix.win32 === path.win32, path.win32.posix === path.posix, path === path[path.sep === "/" ? "posix" : "win32"]],
   ]));
 
+// biome-ignore format: a table, one case per line
 test("URLs are parsed, changed and written as in node", (t) =>
   sameAsNode(t, [
     () => {
@@ -347,7 +354,7 @@ test("URLs are parsed, changed and written as in node", (t) =>
       url.searchParams.set("a", "\u00e9 +");
       const before = url.href;
       url.search = "c=3";
-      return [before, [...url.searchParams], url.searchParams === url.searchParams, JSON.stringify({ url }), `${url}`, Object.keys(url)];
+      return [before, [...url.searchParams], Object.is(url.searchParams, url.searchParams), JSON.stringify({ url }), `${url}`, Object.keys(url)];
     },
     () => [failure(() => new URL("nope")), failure(() => new URL()), failure(() => new URLSearchParams().get()), failure(() => new URLSearchParams().append("a"))],
     () =>
@@ -398,6 +405,7 @@ test("URLs are parsed, changed and written as in node", (t) =>
     () => [URL, URLSearchParams, AbortSignal, AbortController, TextEncoder, TextDecoder].map((Class) => [Class.name, Object.prototype.toString.call(Class.prototype)]),
   ]));
 
+// biome-ignore format: a table, one case per line
 test("hashes and random values are made as in node", (t) =>
   sameAsNode(t, [
     () => {
@@ -424,7 +432,7 @@ test("hashes and random values are made as in node", (t) =>
     () => each([["sha1", null], ["sha1"], [null, "k"], ["nope", "k"]], (args) => crypto.createHmac(...args)),
     () => each([0, 5, -1, "4", undefined, {}], (size) => [Buffer.isBuffer(crypto.randomBytes(size)), crypto.randomBytes(size).length]),
     () => each([[1], [3, 4], [0], [1.5], ["3"], [], [2, 1], [5, null]], (args) => crypto.randomInt(...args)),
-    () => [crypto.randomUUID().length, crypto.randomUUID() !== crypto.randomUUID(), crypto.randomBytes(16).equals(crypto.randomBytes(16)), crypto.getHashes().includes("sha256")],
+    () => [crypto.randomUUID().length, new Set([crypto.randomUUID(), crypto.randomUUID()]).size, crypto.randomBytes(16).equals(crypto.randomBytes(16)), crypto.getHashes().includes("sha256")],
     () => {
       const [a, b] = [Buffer.from("ab"), new Uint8Array([97, 98])];
       return [crypto.timingSafeEqual(a, b), crypto.timingSafeEqual(a, Buffer.from("ac")), failure(() => crypto.timingSafeEqual(a, Buffer.from("a"))), each(["ab", null], (other) => crypto.timingSafeEqual(a, other))];
@@ -449,6 +457,7 @@ test("hashes and random values are made as in node", (t) =>
     },
   ]));
 
+// biome-ignore format: a table, one case per line
 test("structuredClone copies what it can, and refuses the rest as in node", (t) =>
   sameAsNode(t, [
     () => {
@@ -459,7 +468,8 @@ test("structuredClone copies what it can, and refuses the rest as in node", (t) 
       return [copy, copy !== value, copy.self === copy, copy.shared === copy.again, copy.map.get(copy.shared).has(copy.shared), copy.shared !== shared];
     },
     () => {
-      const list = [1, , 3];
+      const list = [1];
+      list[2] = 3;
       list.name = "n";
       const own = JSON.parse('{"__proto__": 1, "toString": 2}');
       class Foo {
@@ -531,6 +541,7 @@ test("structuredClone copies what it can, and refuses the rest as in node", (t) 
     () => [failure(() => structuredClone(Symbol("x")))[1], each([[], [undefined], [1, null], [1, 5], [1, {}]], (args) => structuredClone(...args))],
   ]));
 
+// biome-ignore format: a table, one case per line
 test("an abort reaches its listeners as in node", (t) =>
   sameAsNode(t, [
     () => {
@@ -571,6 +582,7 @@ test("an abort reaches its listeners as in node", (t) =>
     () => failure(() => AbortSignal.abort().throwIfAborted()),
   ]));
 
+// biome-ignore format: a table, one case per line
 test("timers and microtasks run in the order and with the arguments of node", (t) =>
   sameAsNode(t, [
     () => each([setTimeout, setInterval, setImmediate, queueMicrotask], (start) => each(["x", undefined], (callback) => start(callback))),
@@ -606,6 +618,7 @@ test("timers and microtasks run in the order and with the arguments of node", (t
     },
   ]));
 
+// biome-ignore format: a table, one case per line
 test("what the sandbox does otherwise than node: a Buffer stays one in a clone, and crypto says what it lacks", async (t) => {
   const runner = await startRunner(t);
   const { value } = await runner.run(`

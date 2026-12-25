@@ -109,7 +109,8 @@ function guestStructuredClone(...args) {
     const copy = keep(item, _Array_isArray(item) ? new _Array(item.length) : {});
     for (const key of _Object_keys(item)) {
       const inner = clone(item[key]);
-      if (key in copy) _Object.defineProperty(copy, key, { value: inner, writable: true, enumerable: true, configurable: true });
+      if (key in copy)
+        _Object.defineProperty(copy, key, { value: inner, writable: true, enumerable: true, configurable: true });
       else copy[key] = inner;
     }
     return copy;

@@ -5,8 +5,9 @@ function checkCallback(name, callback) {
   }
 }
 
-const startsTimer = (name) =>
-  function (callback, delay, ...args) {
+const startsTimer =
+  (name) =>
+  (callback, delay, ...args) => {
     checkCallback(name, callback);
     return bridge(name, _Number(delay) || 0, () => callback(...args));
   };

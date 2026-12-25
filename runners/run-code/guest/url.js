@@ -96,7 +96,7 @@ const GuestURL = class URL {
   static {
     const parts = ["protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash"];
     for (const name of ["href", "origin", ...parts]) {
-      _Object.defineProperty(this.prototype, name, {
+      _Object.defineProperty(URL.prototype, name, {
         get() {
           return ask("urlGet", this.#id, name).value;
         },

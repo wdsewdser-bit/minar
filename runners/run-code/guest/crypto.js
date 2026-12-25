@@ -58,8 +58,7 @@ const guestCrypto = {
     refuseCallback("randomInt", typeof max === "function" ? max : callback);
     return ask("randomInt", primitiveOf(min), primitiveOf(max)).value;
   },
-  timingSafeEqual: (a, b) =>
-    ask("timingSafeEqual", bytesToBase64(viewToBytes(a)), bytesToBase64(viewToBytes(b))).value,
+  timingSafeEqual: (a, b) => ask("timingSafeEqual", bytesToBase64(viewToBytes(a)), bytesToBase64(viewToBytes(b))).value,
   getHashes: () => ask("getHashes").value,
   getRandomValues(array) {
     // The name of a typed array of integers has "int" in it, whatever its size.

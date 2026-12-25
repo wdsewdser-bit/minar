@@ -29,7 +29,9 @@ const h = _Object_freeze({
     if (!_Array_isArray(files) || files.length === 0 || files.length > 64) {
       return refuseCall("read_many expects 1..64 files");
     }
-    return invokeHost("h.read_many", { reads: files.map((file) => (typeof file === "string" ? { path: file } : file)) });
+    return invokeHost("h.read_many", {
+      reads: files.map((file) => (typeof file === "string" ? { path: file } : file)),
+    });
   },
   grep: (pattern, opts) =>
     invokeHost("h.grep", { pattern, ...pick(opts, "path", "glob", "context_lines", "max_matches") }),

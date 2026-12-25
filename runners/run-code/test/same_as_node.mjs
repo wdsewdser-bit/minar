@@ -6,7 +6,9 @@ import { startRunner } from "./helpers.mjs";
 function show(value, seen = new Set()) {
   if (value === null || typeof value === "string" || typeof value === "boolean") return value;
   if (typeof value === "number") {
-    return Number.isFinite(value) && !Object.is(value, -0) ? value : ["number", Object.is(value, -0) ? "-0" : String(value)];
+    return Number.isFinite(value) && !Object.is(value, -0)
+      ? value
+      : ["number", Object.is(value, -0) ? "-0" : String(value)];
   }
   if (typeof value !== "object") return [typeof value, typeof value === "function" ? value.name : String(value)];
   if (seen.has(value)) return ["again"];
@@ -17,7 +19,8 @@ function show(value, seen = new Set()) {
   if (value instanceof DataView) return ["DataView", value.byteOffset, value.byteLength];
   if (ArrayBuffer.isView(value)) return [value.constructor.name, ...inside(value)];
   if (value instanceof Map || value instanceof Set) return [value.constructor.name, ...inside(value)];
-  if (Array.isArray(value)) return Array.from({ length: value.length }, (_, i) => (i in value ? show(value[i], seen) : ["hole"]));
+  if (Array.isArray(value))
+    return Array.from({ length: value.length }, (_, i) => (i in value ? show(value[i], seen) : ["hole"]));
   const fields = Object.keys(value).map((key) => [key, show(value[key], seen)]);
   const isPlain = Object.getPrototypeOf(value) === Object.prototype;
   return isPlain ? Object.fromEntries(fields) : [Object.prototype.toString.call(value), String(value), fields];

@@ -29,6 +29,7 @@ const _Math_trunc = Math.trunc;
 const _Math_sign = Math.sign;
 const _Number = Number;
 const _Number_isInteger = Number.isInteger;
+const _Number_isNaN = Number.isNaN;
 const _BigInt = BigInt;
 const _String = String;
 const _Boolean = Boolean;
