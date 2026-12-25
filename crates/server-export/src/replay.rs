@@ -1,19 +1,18 @@
-//! 固定切点、按订阅分页及有界补发 / Fixed cuts, subscription-filtered pages and bounded replay.
+//! What the clients see of the event log: a fixed cut, pages of what a subscriber follows, and the answers in progress.
 use harness_server_core::{
     auth::{random_secret, Device},
     message_projection, prefetch_contract, text_decode, Error, Result,
 };
 use harness_store::{
     event_log::{append_in_tx, AppendedEvent, NewEvent},
-    part_packing::{self, coalesce_part, slice_event, EventBounds},
-    Store, StoreError,
+    part_packing, Store, StoreError,
 };
 pub use harness_types::events::LiveBlock;
 use harness_types::DeviceScope;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     sync::{Arc, Mutex},
 };
 
@@ -23,34 +22,31 @@ mod history;
 mod live;
 mod page;
 mod project;
+mod rows;
 mod subscription;
 
 use baseline_parts::BaselineParts;
 use content::ContentCursor;
 pub use history::HistoryRequest;
 use live::{LiveBase, LiveFrame};
-pub use project::{bound_message, project_run_quota_end, NoteSeqs};
+pub use project::bound_message;
+use project::NoteSeqs;
 pub use subscription::{
     BaselineCheckpoint, BaselineResume, Cursor, Replay, ReplayMetrics, Subscribe, SubscribeOptions, Subscription,
 };
 use subscription::{Mode, Pending};
 
-/// 实时订阅 baseline 每页行数；它在 poll 中推送并与实时块交错，保持小页 / Live baseline rows per page; pushed from poll and interleaved with live blocks, so it stays small.
+/// Events of one page of a subscription. The pages take turns with the live blocks, so they stay small.
 pub const PAGE_ROWS: usize = 32;
-/// 只读历史（bounded session.events）每页行数上限；字节上限仍为 PAGE_BYTES / Read-only history row cap; PAGE_BYTES still bounds each page.
+/// The most events of one page of the past. PAGE_BYTES limits it as well.
 pub const HISTORY_PAGE_ROWS: usize = 500;
-/// 合并扫描的绝对行数上限，限制 SQL 排序缓冲 / Absolute merged scan cap, bounding the SQL sorter.
-const MAX_SCAN_ROWS: usize = 8192;
-/// 子会话视图不显示的事件类型 / Event types the child session view never renders.
+/// The event types that the view of a subagent never draws.
 pub const CHILD_VIEW_EXCLUDED_TYPES: [&str; 4] = ["job.changed", "file.change", "file.preflight", "preflight.checked"];
 pub const PAGE_BYTES: usize = 256 * 1024;
 pub const BATCH_BYTES: usize = 512 * 1024;
 const ROW_BYTES: usize = part_packing::REPLAY_ROW_BYTES;
-/// 基线页最多扫描的行数倍数与单个合并分块的正文上限 / Baseline scan multiplier and merged part text cap.
-const PART_SCAN_FACTOR: usize = 64;
 const LIVE_HANDLES: usize = 4096;
 const RECENT_TURNS: usize = 8;
-const TOOL_INLINE_BYTES: usize = 8 * 1024;
 pub const TIMELINE_WINDOW_V1: &str = "timeline_window_v1";
 pub const BASELINE_COMPACT_V1: &str = "baseline_compact_v1";
 pub const BASELINE_RESUME_V1: &str = "baseline_resume_v1";
@@ -88,12 +84,22 @@ pub struct Dispatcher {
     changes: tokio::sync::watch::Sender<u64>,
 }
 
-fn notify(method: &str, params: Value) -> Value {
-    json!({"jsonrpc":"2.0","method":method,"params":params})
-}
-
 fn budget() -> Error {
     Error::rpc(-32008, "BUDGET_EXHAUSTED")
+}
+
+/// Whether the log has a message in full, up to the event `through`. What the memory has of it is then out of date.
+fn is_finalized(
+    c: &rusqlite::Connection,
+    session: &str,
+    message: &str,
+    through: u64,
+) -> std::result::Result<bool, StoreError> {
+    let mut statement = c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND type='message.finalized'
+             AND json_extract(payload_json,'$.message_id')=?2 AND gseq<=?3)",
+    )?;
+    Ok(statement.query_row((session, message, through), |row| row.get(0))?)
 }
 
 /// Puts a new session on the global stream, so that the devices that follow it (phones) subscribe to the session too.
@@ -185,8 +191,6 @@ impl Dispatcher {
     }
 
     pub fn commit<T>(&self, operation: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
-        // The writer FIFO serializes transactions. A cut independently checks
-        // finalizations in its own SQLite snapshot before freezing live frames.
         let result = operation(&self.store)?;
         self.notify_change();
         Ok(result)
@@ -204,7 +208,7 @@ impl Dispatcher {
             }
             state.live.values().map(|b| (b.session_id.clone(), b.message_id.clone())).collect()
         };
-        // Read-only consistent snapshot runs completely outside Dispatcher::state lock.
+        // Not under the lock: a read from the disk would stop every answer and every other subscriber.
         let (h, floor, retired) = self.store.read_with(move |c| {
             let snapshot = c.unchecked_transaction()?;
             let h: u64 = snapshot.query_row(
@@ -214,12 +218,9 @@ impl Dispatcher {
             )?;
             let floor: u64 = part_packing::floor(&snapshot, h + 1)?;
             let mut retired = Vec::new();
-            if !active.is_empty() {
-                let mut q = snapshot.prepare_cached("SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND gseq<=?2 AND type='message.finalized' AND json_extract(payload_json,'$.message_id')=?3)")?;
-                for (stream, id) in active {
-                    if q.query_row((&stream, h, &id), |r| r.get::<_, bool>(0))? {
-                        retired.push(id);
-                    }
+            for (session, id) in active {
+                if is_finalized(&snapshot, &session, &id, h)? {
+                    retired.push(id);
                 }
             }
             Ok((h, floor, retired))
@@ -232,6 +233,7 @@ impl Dispatcher {
         Ok((h, floor))
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
