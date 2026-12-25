@@ -23,6 +23,7 @@ harness-server.workspace = true
 harness-store.workspace = true
 harness-tools.workspace = true
 harness-types.workspace = true
+base64.workspace = true
 chrono.workspace = true
 crossterm.workspace = true
 futures-util = { workspace = true, features = ["sink"] }

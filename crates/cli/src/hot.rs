@@ -229,31 +229,34 @@ pub(crate) async fn queue_deploy(endpoint: &str, release: &Path, session: Option
 /// How long the keeper has for its answer. Creating a process takes long on a busy machine, and only the answer tells
 /// whether there is one.
 fn response_deadline(msg: &Value) -> Duration {
-    let creates = msg["op"].as_str().is_some_and(|op| op.ends_with("_spawn"));
-    Duration::from_secs(if creates { 120 } else { 20 })
+    Duration::from_secs(match msg["op"].as_str() {
+        Some("bridge_spawn" | "process_spawn") => 120,
+        Some("agy_gateway_ensure") => 45,
+        _ => 20,
+    })
 }
 
 pub(crate) async fn request(endpoint: &str, msg: &Value) -> io::Result<Value> {
-    tokio::time::timeout(response_deadline(msg), request_inner(endpoint, msg))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "keeper response deadline"))?
+    open_link(endpoint, msg).await.map(|(_, answer)| answer)
 }
 
-pub(crate) async fn request_inner(endpoint: &str, msg: &Value) -> io::Result<Value> {
-    let mut link = BufReader::new(hot_ipc::connect(endpoint).await?);
-    link.get_mut().write_all(format!("{msg}\n").as_bytes()).await?;
-    let mut line = String::new();
-    link.read_line(&mut line).await?;
-    checked_response(&line)
-}
-
-fn checked_response(line: &str) -> io::Result<Value> {
-    let result: Value = serde_json::from_str(line)?;
-    if result["ok"] == true {
-        Ok(result)
-    } else {
-        Err(io::Error::other(result["error"].as_str().unwrap_or("keeper rejected request")))
-    }
+/// Sends a request. The connection comes back with the answer: after some requests it goes on carrying data.
+pub(crate) async fn open_link(endpoint: &str, msg: &Value) -> io::Result<(BufReader<hot_ipc::Stream>, Value)> {
+    tokio::time::timeout(response_deadline(msg), async {
+        let mut link = BufReader::new(hot_ipc::connect(endpoint).await?);
+        link.get_mut().write_all(format!("{msg}\n").as_bytes()).await?;
+        let mut line = String::new();
+        if link.read_line(&mut line).await? == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the keeper gave no answer"));
+        }
+        let answer: Value = serde_json::from_str(&line)?;
+        if answer["ok"] != true {
+            return Err(io::Error::other(answer["error"].as_str().unwrap_or("keeper rejected request")));
+        }
+        Ok((link, answer))
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "keeper response deadline"))?
 }
 
 /// Production Claude spawn can opt into keeper ownership without enabling live adoption.
@@ -268,23 +271,8 @@ impl KeeperClaudeRunner {
     }
 }
 
-async fn open_link(endpoint: &str, command: &Value) -> io::Result<BufReader<hot_ipc::Stream>> {
-    tokio::time::timeout(response_deadline(command), open_link_inner(endpoint, command))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "keeper response deadline"))?
-}
-
-async fn open_link_inner(endpoint: &str, command: &Value) -> io::Result<BufReader<hot_ipc::Stream>> {
-    let mut link = BufReader::new(hot_ipc::connect(endpoint).await?);
-    link.get_mut().write_all(format!("{command}\n").as_bytes()).await?;
-    let mut line = String::new();
-    link.read_line(&mut line).await?;
-    checked_response(&line)?;
-    Ok(link)
-}
-
 pub(crate) async fn register_cold_brain(endpoint: &str) -> io::Result<BufReader<hot_ipc::Stream>> {
-    open_link(endpoint, &json!({"op":"brain_register_cold"})).await
+    open_link(endpoint, &json!({"op":"brain_register_cold"})).await.map(|(link, _)| link)
 }
 
 struct BridgeInput(mpsc::UnboundedSender<Vec<u8>>);
@@ -398,7 +386,7 @@ impl KeeperClaudeRunner {
                         }
                     }
                     let link = match open_link(&endpoint, &attach).await {
-                        Ok(link) => link,
+                        Ok((link, _)) => link,
                         Err(e) => {
                             if just_spawned {
                                 let _ = open_link(&endpoint, &stop).await;
