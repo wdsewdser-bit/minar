@@ -105,7 +105,7 @@ export class TailStrip {
         checked: false,
         comparable: false,
         degrade: false,
-        reason: `不可比较 / Incomparable: ${reason}`,
+        reason: `Incomparable: ${reason}`,
         nextCacheRead,
         baseline: before.prevCacheRead || before.prevCacheWrite,
       };

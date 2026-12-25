@@ -265,15 +265,15 @@ const percent = (rate) => (rate === null ? "N/A" : `${(rate * 100).toFixed(2)}%`
 const shorten = (id, length) => (id && id.length > length ? `${id.slice(0, length)}…` : id || "-");
 
 const tokenTotals = (u) =>
-  `- Token 合计: input_uncached=${u.input_uncached}, cache_read=${u.cache_read}, cache_write(5m/1h/total)=${u.cache_write_5m}/${u.cache_write_1h}/${u.cache_write_total}, output=${u.output_total}, reasoning=${u.reasoning_output_subset}`;
+  `- Tokens: input_uncached=${u.input_uncached}, cache_read=${u.cache_read}, cache_write(5m/1h/total)=${u.cache_write_5m}/${u.cache_write_1h}/${u.cache_write_total}, output=${u.output_total}, reasoning=${u.reasoning_output_subset}`;
 
 const eventCounts = (e) =>
-  `换窗=${e.window_switch_count}, 回退=${e.rewind_count}, 保活=${e.keepalive_count}, 模型/档位切换=${e.model_or_tier_switch_count}, 重试=${e.retry_count}, 错误=${e.error_count}, run(成功/失败/取消)=${e.run_succeeded_count}/${e.run_failed_count}/${e.run_cancelled_count}, 工具结果字符数=${e.tool_result_chars}`;
+  `window_switches=${e.window_switch_count}, rewinds=${e.rewind_count}, keepalives=${e.keepalive_count}, model_or_tier_switches=${e.model_or_tier_switch_count}, retries=${e.retry_count}, errors=${e.error_count}, runs(succeeded/failed/cancelled)=${e.run_succeeded_count}/${e.run_failed_count}/${e.run_cancelled_count}, tool_result_chars=${e.tool_result_chars}`;
 
 function groups(title, usageByName) {
   const lines = Object.entries(usageByName).map(
     ([name, u]) =>
-      `  - ${name}: req=${u.request_count}, in=${u.input_uncached}, cache_read=${u.cache_read}, cache_write=${u.cache_write_total}, out=${u.output_total}, 命中率=${percent(u.cache_hit_rate)}`,
+      `  - ${name}: req=${u.request_count}, in=${u.input_uncached}, cache_read=${u.cache_read}, cache_write=${u.cache_write_total}, out=${u.output_total}, hit_rate=${percent(u.cache_hit_rate)}`,
   );
   return lines.length > 0 ? [title, ...lines] : [];
 }
@@ -283,10 +283,10 @@ function table(headers, rows) {
 }
 
 const REQUEST_COLUMNS = {
-  时间: (r) => r.timestamp_iso,
-  会话: (r) => shorten(r.session_id, 12),
+  time: (r) => r.timestamp_iso,
+  session: (r) => shorten(r.session_id, 12),
   run: (r) => shorten(r.run_id, 18),
-  模型: (r) => r.model_id ?? "-",
+  model: (r) => r.model_id ?? "-",
   "tier/thinking": (r) => `${r.tier ?? "-"}/${r.thinking_level ?? "-"}`,
   purpose: (r) => r.purpose ?? "-",
   source: (r) => r.source ?? "-",
@@ -295,37 +295,37 @@ const REQUEST_COLUMNS = {
   "cache_write(5m/1h/total)": (r) => `${r.cache_write_5m}/${r.cache_write_1h}/${r.cache_write_total}`,
   output: (r) => r.output_total,
   reasoning: (r) => r.reasoning_output_subset,
-  命中率: (r) => percent(r.cache_hit_rate),
+  hit_rate: (r) => percent(r.cache_hit_rate),
 };
 
 function summary({ meta, overall }) {
-  const since = meta.since_ms === null ? "不限" : `${meta.since_ms} (${new Date(meta.since_ms).toISOString()})`;
+  const since = meta.since_ms === null ? "no limit" : `${meta.since_ms} (${new Date(meta.since_ms).toISOString()})`;
   return [
-    "# Context Flight Recorder 离线观测报告",
+    "# Context Flight Recorder: offline report",
     "",
-    `- 数据库: \`${meta.db_path}\``,
-    `- 会话过滤: ${meta.session_filter ? `\`${meta.session_filter}\`` : "全部"}`,
-    `- 起始时间 (since-ms): ${since}`,
-    `- 请求总数: ${meta.total_requests}`,
-    `- 事件总数: ${meta.total_events}`,
+    `- Database: \`${meta.db_path}\``,
+    `- Session filter: ${meta.session_filter ? `\`${meta.session_filter}\`` : "none"}`,
+    `- Since (since-ms): ${since}`,
+    `- Requests: ${meta.total_requests}`,
+    `- Events: ${meta.total_events}`,
     "",
-    "## 全局观测汇总",
+    "## All sessions",
     "",
     tokenTotals(overall.usage),
-    `- 整体缓存命中率: ${percent(overall.usage.cache_hit_rate)}`,
-    `- 事件观测计数: ${eventCounts(overall.events)} (含body事件=${overall.events.tool_result_events_with_body})`,
+    `- Cache hit rate: ${percent(overall.usage.cache_hit_rate)}`,
+    `- Event counts: ${eventCounts(overall.events)} (with_body=${overall.events.tool_result_events_with_body})`,
   ];
 }
 
 function sessionSummary({ session_id, usage, events, by_purpose, by_model }) {
   return [
-    `### 会话 \`${session_id}\``,
+    `### Session \`${session_id}\``,
     "",
-    `- 请求数: ${usage.request_count} | 整体命中率: ${percent(usage.cache_hit_rate)}`,
+    `- Requests: ${usage.request_count} | Cache hit rate: ${percent(usage.cache_hit_rate)}`,
     tokenTotals(usage),
-    `- 事件计数: ${eventCounts(events)}`,
-    ...groups("- 按 purpose 分组:", by_purpose),
-    ...groups("- 按模型分组:", by_model),
+    `- Event counts: ${eventCounts(events)}`,
+    ...groups("- By purpose:", by_purpose),
+    ...groups("- By model:", by_model),
     "",
   ];
 }
@@ -336,12 +336,12 @@ export function formatMarkdown(report) {
   const unclassified = report.unclassified_events.map(({ type, count }) => [type, count]);
   return [
     summary(report),
-    ["", "## 按会话汇总", ""],
+    ["", "## Every session", ""],
     report.sessions.flatMap(sessionSummary),
-    ["## 每次请求明细", ""],
+    ["## Every request", ""],
     table(Object.keys(REQUEST_COLUMNS), requests),
-    ["", "## 未归类的事件类型及计数", ""],
-    unclassified.length > 0 ? table(["事件类型", "计数"], unclassified) : ["无未归类事件。"],
+    ["", "## Event types without a rule", ""],
+    unclassified.length > 0 ? table(["type", "count"], unclassified) : ["None."],
     [""],
   ]
     .flat()

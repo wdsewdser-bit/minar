@@ -2,7 +2,7 @@
 
 use super::hot_child::{HotChild, OwnedChild};
 use super::*;
-use harness_runtime::rollover::ROLLOVER_PAUSE_PREFIX;
+use harness_runtime::rollover::rollover_pause;
 use harness_runtime::{stopped_by_model, TurnOutcome};
 
 const CHILD_CANCELLED: &str = "The subagent was cancelled";
@@ -188,7 +188,7 @@ impl Watch<'_> {
 
     /// A pause at the window limit and a stop by the model itself are reasons of the run, not errors.
     fn record_error(&self, outcome: &TurnOutcome) {
-        let own_reason = |error: &str| error.contains(ROLLOVER_PAUSE_PREFIX) || stopped_by_model(error);
+        let own_reason = |error: &str| rollover_pause(error).is_some() || stopped_by_model(error);
         let Some(error) = self.stopped.or(outcome.error.as_deref()).filter(|error| !own_reason(error)) else {
             return;
         };
@@ -342,11 +342,11 @@ impl Watch<'_> {
 
     /// What a child that did not finish leaves to its parent: the open work, its last text, its ledger and its findings.
     fn salvage(&self, error: &str, work: &SubagentPartialState) -> Option<String> {
-        let paused = !self.timed_out && error.contains(ROLLOVER_PAUSE_PREFIX);
+        let pause = rollover_pause(error).filter(|_| !self.timed_out);
         let (store, child_id) = (&self.host.store, self.saved.child_id.as_str());
         let mut sections = Vec::new();
         // An interruption leads with what is left, then the progress report.
-        if paused {
+        if pause.is_some() {
             let open = unfinished_tasks(store, child_id);
             sections.push(format!("Open tasks of the ledger and their next steps:\n{}", bounded(&open, 6000)));
         }
@@ -373,11 +373,9 @@ impl Watch<'_> {
         }
         let header = if self.timed_out {
             "Not finished: the subagent reached its time limit"
-        } else if paused {
-            // Without the type of the error, the first line says what happened.
-            &error[error.find(ROLLOVER_PAUSE_PREFIX).unwrap_or(0)..]
         } else {
-            error
+            // Without the type of the error, the first line says what happened.
+            pause.unwrap_or(error)
         };
         Some(format!("[{header}]\n\n{}", sections.join("\n\n")))
     }

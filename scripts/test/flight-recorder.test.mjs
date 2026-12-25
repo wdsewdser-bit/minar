@@ -201,10 +201,10 @@ test("--out writes the text report to a file", () => {
   assert.equal(run.status, 0, run.stderr);
   assert.equal(run.stdout, "");
   const text = readFileSync(file, "utf8");
-  assert.match(text, /Context Flight Recorder 离线观测报告/);
-  assert.match(text, /- 整体缓存命中率: 72\.50%/);
-  assert.match(text, /### 会话 `ses_1`\n\n- 请求数: 2 \| 整体命中率: 66\.67%/);
-  assert.match(text, /未归类的事件类型及计数/);
+  assert.match(text, /Context Flight Recorder: offline report/);
+  assert.match(text, /- Cache hit rate: 72\.50%/);
+  assert.match(text, /### Session `ses_1`\n\n- Requests: 2 \| Cache hit rate: 66\.67%/);
+  assert.match(text, /## Event types without a rule/);
   assert.match(text, /\| message\.part \| 1 \|/);
 });
 

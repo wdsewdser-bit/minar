@@ -223,7 +223,7 @@ impl SessionToolRunner {
     fn verdict(&self, report: &api::Report, job: Option<&subagent_background::Job>, model: Option<&str>) -> Verdict {
         let (stopped, raw) = (report.stopped(), report.raw_error.as_deref());
         let ended = !report.cancelled && !report.timed_out;
-        let paused = ended && raw.is_some_and(|raw| raw.contains(harness_runtime::rollover::ROLLOVER_PAUSE_PREFIX));
+        let paused = ended && raw.and_then(harness_runtime::rollover::rollover_pause).is_some();
         let quota_checkpoint = ended
             && report.output.is_ok()
             && raw.is_none()

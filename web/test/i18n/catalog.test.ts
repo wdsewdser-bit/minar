@@ -32,14 +32,23 @@ test("a text is translated once, takes the same values in both languages and is 
 
 test("the server writes every text of its catalog, and the translation takes only values of that text", () => {
   const crates = new URL("../../../crates/", import.meta.url);
+  const bridge = new URL("../../../bridge/claude/", import.meta.url);
   const rust = list(crates)
     .filter((path) => path.endsWith(".rs") && !/tests?[/.]/.test(path))
-    .map((path) => readFileSync(new URL(path, crates), "utf8"))
+    .map((path) => new URL(path, crates));
+  const scripts = readdirSync(bridge)
+    .filter((file) => file.endsWith(".mjs"))
+    .map((file) => new URL(file, bridge));
+  const code = [...rust, ...scripts]
+    .map((file) => readFileSync(file, "utf8"))
     .join("\n")
     // A text may go on in the next line, and its values may have names.
     .replace(/\\\r?\n\s*/g, "")
-    .replace(/\{[^{}\s]*\}/g, "{}");
-  const written = (text: string) => rust.includes(JSON.stringify(text.replaceAll("{n}", "{}")));
+    .replace(/\$?\{[^{}\s]*\}/g, "{}");
+  const written = (text: string) => {
+    const literal = JSON.stringify(text.replaceAll("{n}", "{}"));
+    return code.includes(literal) || code.includes(`\`${literal.slice(1, -1)}\``);
+  };
   for (const [english, chinese] of Object.entries(server)) {
     // "Timed out: {}" is a label and what is behind it.
     assert.ok(written(english) || written(english.replace(/: \{\}$/, "")), `the server does not say: ${english}`);

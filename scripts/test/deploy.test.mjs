@@ -242,7 +242,7 @@ test("Keep defaults to 1 and honors HARNESS_DEPLOY_KEEP_BACKUPS", windowsOnly, a
   assert.match(invalid.out, /Invalid HARNESS_DEPLOY_KEEP_BACKUPS/);
 });
 
-test("AssertBackupDiskSpace aborts with bilingual error when free space is insufficient", windowsOnly, async () => {
+test("AssertBackupDiskSpace aborts with an error when free space is insufficient", windowsOnly, async () => {
   const home = tempDir("space");
   mkdirSync(path.join(home, "data"));
   // Only the database counts; attachments/blobs and config are not backed up.
@@ -263,7 +263,6 @@ test("AssertBackupDiskSpace aborts with bilingual error when free space is insuf
   assert.match(refused.out, /Insufficient disk space/);
   assert.match(refused.out, /available 100\.00 KB/);
   assert.match(refused.out, /custom-backups/);
-  assert.match(refused.out, /可用空间不足/);
   assert.match(refused.out, /required .*1\.2/);
   const accepted = await withFreeSpace(200);
   assert.equal(accepted.status, 0, accepted.out);

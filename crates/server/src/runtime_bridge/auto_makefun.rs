@@ -255,7 +255,7 @@ impl RuntimeService {
                 .tier_bindings
                 .iter()
                 .find(|b| b.tier == router.baseline_tier)
-                .ok_or_else(|| "新会话默认档位未配置".to_owned())?;
+                .ok_or_else(|| "The default tier of new sessions is not set up".to_owned())?;
             let selected = if ready(binding.primary.provider_id.as_str()) {
                 &binding.primary
             } else {
@@ -267,13 +267,13 @@ impl RuntimeService {
                 Some(selected.default_thinking),
             )
         }
-        .map_err(|e| format!("主会话：{e}"))?;
+        .map_err(|e| format!("Main session: {e}"))?;
         let child = match (config.subagent_model.as_deref(), config.subagent_effort) {
             (None, None) => Ok(main.clone()),
             (None, effort) => validate(&format!("{}/{}", main.provider_id, main.model_id), effort, None),
             (Some(model), effort) => validate(model, effort, None),
         }
-        .map_err(|e| format!("子代理：{e}"))?;
+        .map_err(|e| format!("Subagent: {e}"))?;
         Ok((main, child))
     }
 

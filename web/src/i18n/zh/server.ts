@@ -3,6 +3,12 @@
  * A text that starts with a comma, a semicolon or a line break follows another one.
  */
 export const server: Record<string, string> = {
+  // bridge/claude
+  "The separate configuration of the CLI does not have this session. Switch back to the channel it began on, or start a new session.":
+    "找不到独立 CLI 配置中的旧会话。请切回原通道或新建会话。",
+  "The interactive CLI cannot list its models. The built-in list is used; the SDK is not called.":
+    "交互式 CLI 无法列出模型，改用内置列表，不调用 SDK。",
+  "Log in to the separate Claude configuration in PowerShell: {}": "请在 PowerShell 登录独立 Claude 配置：{1}",
   // crates/cli
   "[Deployment {}] Switched to {}. You can check the version that is running.":
     "[部署 {1}] 已切换到 {2}。可验证当前服务版本。",
@@ -294,6 +300,9 @@ export const server: Record<string, string> = {
   "Reachable; a real conversation has worked": "可连通，真实对话已验证",
   "Interrupted by a restart of the server; it can be tried again": "宿主重启中断，可重试",
   "Scheduled task": "定时自动任务",
+  "The default tier of new sessions is not set up": "新会话默认档位未配置",
+  "Main session: {}": "主会话：{1}",
+  "Subagent: {}": "子代理：{1}",
   "BACKEND_CONTEXT_RESET: the native session {} was expected, but the backend uses {}; it cannot see the earlier conversation (this was not taken for a new session).":
     "BACKEND_CONTEXT_RESET: 期望续接的原生会话为 {1}，后端实际使用 {2}；此前对话历史对该后端不可见（未静默当作新会话）。",
   "This turn could not be taken over after the hot switch; it can be tried again: {}":
