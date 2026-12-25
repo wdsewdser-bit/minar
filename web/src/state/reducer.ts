@@ -1,4 +1,4 @@
-import type { AppState, QuotaBucketStatus } from "../types.ts";
+import type { AppState } from "../types.ts";
 import type { ActionOf, StateAction } from "./actions.ts";
 import { applyEventToSession } from "./applyEvent.ts";
 import { directorySynced, withoutSession } from "./directory.ts";
@@ -16,20 +16,6 @@ import {
 function eventReceived(state: AppState, action: ActionOf<"event.received">): AppState {
   const evt = action.event;
   let nextState = state;
-
-  // Global quota update
-  if (evt.type === "quota.updated") {
-    const qb = evt.data as unknown as QuotaBucketStatus;
-    if (qb.quota_bucket_id) {
-      nextState = {
-        ...nextState,
-        quotaBuckets: {
-          ...nextState.quotaBuckets,
-          [qb.quota_bucket_id]: qb,
-        },
-      };
-    }
-  }
 
   if (evt.type === "usage.recorded" && typeof evt.data?.cache_ttl_remaining_ms === "number") {
     nextState = {

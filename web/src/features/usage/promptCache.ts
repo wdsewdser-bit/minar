@@ -44,14 +44,7 @@ const positive = (value: unknown) => {
 };
 
 /** What a running turn does while its request, and with it the cache, is alive. */
-const TURN_ACTIVITY: ReadonlySet<string> = new Set([
-  "step.started",
-  "message.started",
-  "message.part",
-  "message.finalized",
-  "tool.state",
-  "run.started",
-]);
+const TURN_ACTIVITY: ReadonlySet<string> = new Set(["message.part", "message.finalized", "tool.state", "run.started"]);
 
 /** When the cache was used last: the newest of what the server says, the events and the text that arrives. */
 function lastActivityMs(input: ResolvePromptCacheInput, turnRunning: boolean): number | null {

@@ -31,7 +31,7 @@ test("the longest time that a source knows counts, and the countdown runs since 
 });
 
 test("the last request plus the TTL gives the end of the cache", () => {
-  const events = [event("usage.recorded", 100), event("step.started", 50), event("run.finished", 40)];
+  const events = [event("usage.recorded", 100), event("message.part", 50), event("run.finished", 40)];
   assert.equal(shown({ events })[1], 200, "five minutes when nobody knows the TTL");
   assert.equal(shown({ events, fallbackTtlSecs: 3600 })[1], 3500);
   assert.equal(shown({ events, fallbackTtlSecs: 3600, serverTtlMs: 600_000 })[1], 500);
