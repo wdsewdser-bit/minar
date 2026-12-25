@@ -88,7 +88,7 @@ impl Group {
         self.0.try_wait().unwrap().is_none()
     }
     fn ends(&mut self) -> bool {
-        crate::windows_process::bounded_wait_child(&mut self.0, Instant::now() + LIMIT).is_some()
+        crate::process_tree::bounded_wait_child(&mut self.0, Instant::now() + LIMIT).is_some()
     }
 }
 

@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::files::resolve_workspace_path;
 use crate::jobs::{CancelToken, JobKind, JobRegistry, JobState};
-use crate::windows_process::{
+use crate::process_tree::{
     run_command_in_job, ProcessControlHooks, ProcessTreeRunConfig, ProcessTreeStatus, DEFAULT_CLEANUP_TIMEOUT,
     DEFAULT_MAX_CAPTURE_BYTES,
 };
@@ -489,7 +489,7 @@ pub fn execute_bash(
 }
 
 fn render_bash(
-    outcome: crate::windows_process::ProcessTreeOutcome,
+    outcome: crate::process_tree::ProcessTreeOutcome,
     opts: BashOptions,
     features: &HarnessFeatures,
     jobs: &JobRegistry,

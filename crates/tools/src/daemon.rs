@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use crate::exec::{build_shell_command, resolve_workspace_cwd, BashShell};
 use crate::files::compute_blake3;
 use crate::jobs::now_unix_ms;
-use crate::windows_process::{
+use crate::process_tree::{
     decode_raw_output, spawn_tree_with_hooks, JobObject, ProcessControlHooks, SpawnTreeOutcome,
     DEFAULT_CLEANUP_TIMEOUT, UNTRACKED_DESCENDANTS,
 };
@@ -37,7 +37,7 @@ pub use keeper::{DaemonHandoff, KeeperDaemonJobs};
 use std::os::windows::io::AsRawHandle;
 
 #[cfg(windows)]
-use crate::windows_process::{open_process_sync_handle, wait_process_or_stop_event, WinEvent};
+use crate::process_tree::{open_process_sync_handle, wait_process_or_stop_event, WinEvent};
 
 static DAEMON_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
 static DAEMON_GEN_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -482,7 +482,7 @@ fn teardown_daemon_runtime(mut rt: DaemonRuntime, exit_code_for_job: u32) -> Tea
     #[cfg(not(windows))]
     {
         if let Some(j) = rt.monitor_thread.take() {
-            deadline_overrun |= crate::windows_process::join_until(j, deadline).is_none();
+            deadline_overrun |= crate::process_tree::join_until(j, deadline).is_none();
         }
     }
 
@@ -493,7 +493,7 @@ fn teardown_daemon_runtime(mut rt: DaemonRuntime, exit_code_for_job: u32) -> Tea
     if let Some(mut child) = rt.child.take() {
         if !crate::process_guard::kill_child_bounded(&mut child, deadline) {
             deadline_overrun = true;
-            crate::windows_process::spawn_reaper_thread(Some(child), rt.job.take(), None, None, rt.root_pid);
+            crate::process_tree::spawn_reaper_thread(Some(child), rt.job.take(), None, None, rt.root_pid);
         }
     }
 
@@ -525,12 +525,12 @@ fn teardown_daemon_runtime(mut rt: DaemonRuntime, exit_code_for_job: u32) -> Tea
     {
         if let Some(mut t) = rt.stdout_task.take() {
             if let Some(j) = t.join.take() {
-                deadline_overrun |= crate::windows_process::join_until(j, deadline).is_none();
+                deadline_overrun |= crate::process_tree::join_until(j, deadline).is_none();
             }
         }
         if let Some(mut t) = rt.stderr_task.take() {
             if let Some(j) = t.join.take() {
-                deadline_overrun |= crate::windows_process::join_until(j, deadline).is_none();
+                deadline_overrun |= crate::process_tree::join_until(j, deadline).is_none();
             }
         }
     }

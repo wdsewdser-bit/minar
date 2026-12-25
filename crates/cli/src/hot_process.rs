@@ -156,7 +156,7 @@ impl Tree {
         let stdout = child.stdout.take().map(|mut p| {
             #[cfg(any(windows, target_os = "linux"))]
             if background.is_some() {
-                return drain_background(move |buf| harness_tools::windows_process::read_available(&mut p, buf));
+                return drain_background(move |buf| harness_tools::process_tree::read_available(&mut p, buf));
             }
             drain(p, reliable_stdout)
         });
@@ -164,7 +164,7 @@ impl Tree {
         let stderr = child.stderr.take().map(|mut p| {
             #[cfg(any(windows, target_os = "linux"))]
             if background.is_some() {
-                return drain_background(move |buf| harness_tools::windows_process::read_available(&mut p, buf));
+                return drain_background(move |buf| harness_tools::process_tree::read_available(&mut p, buf));
             }
             drain(p, false)
         });

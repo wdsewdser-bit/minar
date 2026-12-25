@@ -18,7 +18,7 @@ use tokio::sync::{oneshot, Notify};
 
 use crate::jobs::CancelToken;
 
-use crate::windows_process::{
+use crate::process_tree::{
     spawn_tree_with_hooks, JobObject, ProcessControlHooks, SpawnTreeOutcome, DEFAULT_CLEANUP_TIMEOUT,
 };
 

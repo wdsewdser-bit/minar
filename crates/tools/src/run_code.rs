@@ -15,14 +15,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::jobs::CancelToken;
-use crate::windows_process::{
+use crate::process_tree::{
     bounded_wait_child, spawn_reaper_thread, spawn_tree_with_hooks, terminate_process_tree_toolhelp, JobObject,
     ProcessControlHooks, SpawnTreeOutcome, DEFAULT_CLEANUP_TIMEOUT,
 };
 use crate::{ToolGateway, ToolsError};
 
 #[cfg(not(windows))]
-use crate::windows_process::join_until;
+use crate::process_tree::join_until;
 
 const MAX_STDERR_TAIL: usize = 32;
 
