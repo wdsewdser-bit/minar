@@ -1,11 +1,9 @@
 //! Full-screen frontend over the existing CLI auth/bootstrap/RPC library. No runtime or store.
-#[cfg(test)]
-use super::messages::{full_message, full_reasoning};
 use super::{
     approval::{decision, reply},
     ctrl_c::CtrlC,
     live_blocks::LiveBlocks,
-    messages::read_message_field_with_client,
+    messages::read_message,
     rpc::Rpc,
     settings, string, Error, Result,
 };
@@ -333,34 +331,6 @@ impl Driver {
         Ok(false)
     }
 
-    /// Synchronous hydration helper kept for direct unit tests; skips already-seen events.
-    #[cfg(test)]
-    async fn hydrate(&mut self, event: &mut Value) {
-        if self.state.is_duplicate_event(event) {
-            return;
-        }
-        let sid = string(event, "stream_id");
-        if event["data"]["content_deferred"] == true {
-            match full_message(&self.rpc, &sid, &event["data"]).await {
-                Ok(text) => event["data"]["text"] = json!(text),
-                Err(error) => {
-                    self.state.notice = format!("Showing a preview; the full message could not be read: {error}")
-                }
-            }
-        }
-        if event["data"]["reasoning_deferred"] == true {
-            match full_reasoning(&self.rpc, &sid, &event["data"]).await {
-                Ok(reasoning) => {
-                    event["data"]["reasoning"] = json!(reasoning);
-                    event["data"]["reasoning_deferred"] = json!(false);
-                }
-                Err(error) => {
-                    self.state.notice = format!("Showing a preview; the full thinking could not be read: {error}")
-                }
-            }
-        }
-    }
-
     /// Dispatch deferred message/reasoning hydration onto a background Tokio task so slow
     /// `message.content` pagination never stalls the `rpc.events` loop.
     fn spawn_hydration_if_needed(&mut self, event: &Value) {
@@ -394,13 +364,9 @@ impl Driver {
             let Ok(_permit) = permits.acquire_owned().await else {
                 return;
             };
-            let content = if need_content {
-                Some(read_message_field_with_client(&client, &sid, &message_id, None).await)
-            } else {
-                None
-            };
+            let content = if need_content { Some(read_message(&client, &sid, &message_id, None).await) } else { None };
             let reasoning = if need_reasoning {
-                Some(read_message_field_with_client(&client, &sid, &message_id, Some("reasoning")).await)
+                Some(read_message(&client, &sid, &message_id, Some("reasoning")).await)
             } else {
                 None
             };

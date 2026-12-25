@@ -7,7 +7,7 @@ use super::{
     endpoint::RunEndpoint,
     input::Input,
     live_blocks::LiveBlocks,
-    messages::read_full_message,
+    messages::full_message_of_run,
     one_line,
     rpc::Rpc,
     string,
@@ -175,7 +175,7 @@ pub(super) async fn turn(
                             }
                         }
                         "message.finalized" if !json_output && data["role"] == "assistant" => {
-                            output.last_reply = read_full_message(rpc, sid, data, Some(&endpoint)).await?;
+                            output.last_reply = full_message_of_run(&endpoint, rpc, sid, data).await?;
                         }
                         "run.finished" => {
                             let code = run_exit_code(data, output.stopped, output.denied);
