@@ -49,13 +49,22 @@ pub(crate) async fn entry(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         let relay = tokio::spawn(serve_with(listener, broker.clone(), processes, http, book, manager.clone(), async {
             let _ = ended.await;
         }));
-        let result = match startup.await {
-            Ok(active) => {
-                active.supervise();
-                let _ = manager.set(active);
-                tokio::signal::ctrl_c().await
-            }
-            Err(reason) => Err(io::Error::other(reason)),
+        let stop = crate::shutdown::requested();
+        tokio::pin!(stop);
+        let result = tokio::select! {
+            result = &mut stop => result,
+            started = startup => match started {
+                Ok(active) => {
+                    let _ = manager.set(active.clone());
+                    let result = tokio::select! {
+                        result = &mut stop => result,
+                        reason = brain_lost(active.clone()) => Err(reason),
+                    };
+                    active.stop().await;
+                    result
+                }
+                Err(reason) => Err(io::Error::other(reason)),
+            },
         };
         let _ = end.send(());
         relay.await??;
@@ -65,7 +74,7 @@ pub(crate) async fn entry(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         ["run", endpoint] => {
             let listener = hot_ipc::bind(endpoint)?;
             serve(listener, BridgeBroker::default(), Arc::new(StatusBook::default()), async {
-                let _ = tokio::signal::ctrl_c().await;
+                let _ = crate::shutdown::requested().await;
             })
             .await?;
         }
@@ -86,6 +95,15 @@ pub(crate) async fn entry(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         _ => return Err(HELP.into()),
     }
     Ok(())
+}
+
+/// Ends when no brain serves any more: a service manager has to see that. The outcome of a failed deployment stays
+/// readable for a while, because whoever started it asks this keeper.
+async fn brain_lost(manager: Arc<crate::hot_managed::Manager>) -> io::Error {
+    let reason = manager.supervise().await;
+    eprintln!("The keeper stops soon: {reason}");
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    io::Error::other(reason)
 }
 
 pub(crate) fn preflight(release: &Path, data: &Path, config: &Path) -> Result<(), Box<dyn Error>> {

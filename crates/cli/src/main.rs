@@ -3,6 +3,7 @@
 mod backup_verify;
 mod build_identity;
 mod hot;
+mod hot_brain;
 mod hot_bridge;
 mod hot_http;
 mod hot_ipc;
@@ -11,6 +12,7 @@ mod hot_process;
 mod hot_switch;
 mod ops;
 mod serve;
+mod shutdown;
 
 use std::{error::Error, fmt, future::Future, path::PathBuf, pin::Pin, process::ExitCode};
 
@@ -70,7 +72,7 @@ async fn run(command: Option<String>, args: Vec<String>) -> CliResult {
             let mode = args.next().ok_or("missing brain mode")?;
             let endpoint = args.next().ok_or("missing keeper endpoint")?;
             let release = PathBuf::from(args.next().ok_or("missing staged release")?);
-            let mut commands = hot_managed::read_commands();
+            let mut commands = hot_brain::read_commands();
             if commands.recv().await.as_ref().and_then(|x| x["op"].as_str()) != Some("start") {
                 return Err("managed brain not started by supervisor".into());
             }
