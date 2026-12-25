@@ -35,6 +35,13 @@ export function McpCard(props: { mcp: McpDraft; saving: boolean }) {
           {mcp.notice()}
         </p>
       </Show>
+      <Show when={mcp.state()?.config_error}>
+        {(reason) => (
+          <p class="inline-alert" role="alert">
+            已保存的 MCP 配置读不出来，所以没有启动任何 MCP 服务器（{reason()}）。保存新配置后，旧内容会另存在数据库里。
+          </p>
+        )}
+      </Show>
       <Show when={mcp.state()?.runtime} fallback={waiting()}>
         {(runtime) => (
           <>
