@@ -84,7 +84,7 @@ pub(super) async fn restore(
     let mut process = process::Process::reconnect(keeper, tabs.pid)?;
     let endpoint = process.endpoint(&profile).await?;
     // Use the cached endpoint; no spawn, no port-file deletion, no navigation.
-    let cdp = Cdp::connect(&endpoint, tabs.allowed.clone(), tabs.roots.clone()).await?;
+    let cdp = Cdp::connect(&endpoint, LIMITS.answer(), tabs.allowed.clone(), tabs.roots.clone()).await?;
     reattach(tabs, process, profile, cdp).await.map(Some)
 }
 
@@ -92,8 +92,15 @@ async fn reattach(tabs: &Tabs, process: process::Process, profile: PathBuf, cdp:
     Browser::configure(&cdp).await?;
     let targets = cdp.call(None, "Target.getTargets", json!({})).await?;
     let live = targets["targetInfos"].as_array().ok_or("Target.getTargets omitted targetInfos")?;
-    let mut b =
-        Browser { cdp, process, profile, headed: tabs.headed, pages: Default::default(), active: Default::default() };
+    let mut b = Browser {
+        cdp,
+        process,
+        profile,
+        headed: tabs.headed,
+        pages: Default::default(),
+        active: Default::default(),
+        limits: LIMITS,
+    };
     // Include a popup opened during the gap only if its opener chain leads to a known owner.
     // A standalone tab (including Chromium's bootstrap about:blank) is not a session's tab.
     let mut known = tabs.owners.clone();
@@ -235,6 +242,7 @@ mod tests {
         });
         let cdp = Cdp::with_socket(
             WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            Duration::from_secs(30),
             tabs.allowed.clone(),
             Default::default(),
         );

@@ -27,7 +27,28 @@ type Result<T> = std::result::Result<T, String>;
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 static REFERENCE_SEQ: AtomicU64 = AtomicU64::new(1);
 static GLOBAL: OnceLock<BrowserService> = OnceLock::new();
-const BATCH_BUDGET: Duration = Duration::from_secs(24);
+
+/// The longest that a call may take, with the time in the queue, and the parts of it. show_window starts the browser
+/// again. The start is no step: on a busy machine it takes longer than any of them.
+#[derive(Clone, Copy)]
+struct Limits {
+    call: Duration,
+    start: Duration,
+    step: Duration,
+    window: Duration,
+}
+const LIMITS: Limits = Limits {
+    call: Duration::from_secs(24),
+    start: Duration::from_secs(20),
+    step: Duration::from_secs(8),
+    window: Duration::from_secs(12),
+};
+impl Limits {
+    /// For one answer of the browser: less than a step, so that the error names the call that got none.
+    fn answer(&self) -> Duration {
+        self.step - Duration::from_secs(1)
+    }
+}
 
 /// Each instance owns its profile: HARNESS_BROWSER_PROFILE, else `<HARNESS_HOME or ~/.harness>/browser-profile`.
 pub fn default_profile() -> Option<PathBuf> {
@@ -44,6 +65,7 @@ pub struct BrowserService {
     local_process_active: Arc<AtomicBool>,
     // Named sessions are needed only by the opt-in keeper service.
     owners: Arc<Mutex<HashMap<String, NamedOwner>>>,
+    limits: Limits,
 }
 type Domains = Arc<Mutex<HashSet<String>>>;
 struct NamedOwner {
@@ -99,7 +121,7 @@ impl Drop for Lease {
             steps: vec![],
             allowed: HashSet::new(),
             store: None,
-            deadline: Instant::now() + BATCH_BUDGET,
+            deadline: Instant::now() + LIMITS.call,
             cancel: CancelToken::new(),
             started: Arc::new(AtomicBool::new(false)),
             reply,
@@ -115,23 +137,17 @@ pub struct BrowserSession {
     approved: Arc<Mutex<HashSet<String>>>,
     root: Option<PathBuf>,
 }
-/// The longest that a step or the start of the browser may take, and show_window, which starts it again.
-const STEP_LIMITS: [Duration; 2] = [Duration::from_secs(8), Duration::from_secs(12)];
 impl BrowserService {
-    /// For isolated tests; production uses global(). A step may take as long as the whole batch: a machine that runs
-    /// many tests at once starts a browser slowly.
+    /// For isolated tests; production uses global(). The limits only catch a hang: a machine that runs many tests at
+    /// once starts a browser slowly, and the calls of many sessions wait for it.
     pub fn new(profile: PathBuf, idle: Duration) -> Self {
-        Self::make(profile, idle, None, [BATCH_BUDGET; 2])
+        let hang = Duration::from_secs(120);
+        Self::make(profile, idle, None, Limits { call: hang, start: hang, step: hang, window: hang })
     }
     pub fn new_with_keeper(profile: PathBuf, idle: Duration, keeper: Arc<dyn KeeperProcesses>) -> Self {
-        Self::make(profile, idle, Some(keeper), STEP_LIMITS)
+        Self::make(profile, idle, Some(keeper), LIMITS)
     }
-    fn make(
-        profile: PathBuf,
-        idle: Duration,
-        keeper: Option<Arc<dyn KeeperProcesses>>,
-        [step_limit, window_limit]: [Duration; 2],
-    ) -> Self {
+    fn make(profile: PathBuf, idle: Duration, keeper: Option<Arc<dyn KeeperProcesses>>, limits: Limits) -> Self {
         let (tx, mut rx) = channel::unbounded_channel::<BrowserMessage>();
         let owners = Arc::new(Mutex::new(HashMap::<String, NamedOwner>::new()));
         let named_owners = owners.clone();
@@ -199,8 +215,8 @@ impl BrowserService {
                     if browser.is_none() {
                         active.store(keeper.is_none(), Ordering::Release);
                         let start_fut = tokio::time::timeout(
-                            step_limit,
-                            Browser::start(profile.clone(), false, keeper.clone()),
+                            limits.start,
+                            Browser::start(profile.clone(), false, keeper.clone(), limits),
                         );
                         let wait_cancel = async {
                             let notified = cancel_notify.notified();
@@ -213,7 +229,7 @@ impl BrowserService {
                             res = start_fut => match res {
                                 Ok(Ok(b)) => browser = Some(b),
                                 Ok(Err(e)) => error = Some(e),
-                                Err(_) => error = Some("Browser startup timed out".into()),
+                                Err(_) => error = Some(not_started(limits.start)),
                             },
                             _ = wait_cancel => {
                                 cancelled_before_step = true;
@@ -237,7 +253,7 @@ impl BrowserService {
                                 break;
                             }
                             let remaining = r.deadline.saturating_duration_since(Instant::now());
-                            let cap = if step["action"]=="show_window" {window_limit} else {step_limit}.as_millis() as u64;
+                            let cap = if step["action"]=="show_window" {limits.window} else {limits.step}.as_millis() as u64;
                             let ms = step["timeout_ms"].as_u64().unwrap_or(cap).clamp(1,cap);
                             let budget = remaining.min(Duration::from_millis(ms));
                             if budget.is_zero() { error=Some("Batch timeout; completed steps retained".into()); break; }
@@ -281,10 +297,9 @@ impl BrowserService {
                 active.store(false, Ordering::Release);
             });
         }).expect("browser thread");
-        Self { tx, owners, local_process_active }
+        Self { tx, owners, local_process_active, limits }
     }
-    /// Ends the browser and waits until its processes are gone. Only tests call it, so the limit only catches a hang:
-    /// closing takes up to 11 s on its own, and longer on a machine that runs many browsers.
+    /// Ends the browser and waits until its processes are gone. Only tests call it, so the limit only catches a hang.
     pub fn shutdown(&self) -> Value {
         let (reply, rx) = mpsc::channel();
         if self
@@ -295,7 +310,7 @@ impl BrowserService {
                 steps: vec![],
                 allowed: HashSet::new(),
                 store: None,
-                deadline: Instant::now() + BATCH_BUDGET,
+                deadline: Instant::now() + LIMITS.call,
                 cancel: CancelToken::new(),
                 started: Arc::new(AtomicBool::new(false)),
                 reply,
@@ -306,7 +321,7 @@ impl BrowserService {
         {
             return json!({"cleanup_complete":true});
         }
-        match rx.recv_timeout(Duration::from_secs(30)) {
+        match rx.recv_timeout(Duration::from_secs(60)) {
             Ok(Reply::Done(v)) => v,
             _ => json!({"cleanup_complete":false}),
         }
@@ -314,7 +329,7 @@ impl BrowserService {
     pub fn global() -> Self {
         GLOBAL
             .get_or_init(|| {
-                Self::make(default_profile().expect("home directory"), Duration::from_secs(300), None, STEP_LIMITS)
+                Self::make(default_profile().expect("home directory"), Duration::from_secs(300), None, LIMITS)
             })
             .clone()
     }
@@ -423,6 +438,7 @@ impl BrowserSession {
             let _ = wake_tx.send(Reply::Wake);
         });
         let started = Arc::new(AtomicBool::new(false));
+        let limit = self.lease.service.limits.call;
         self.lease
             .service
             .tx
@@ -432,7 +448,7 @@ impl BrowserSession {
                 steps: args["steps"].as_array().unwrap().clone(),
                 allowed: self.approved.lock().unwrap().clone(),
                 store,
-                deadline: Instant::now() + BATCH_BUDGET,
+                deadline: Instant::now() + limit,
                 cancel: cancel.clone(),
                 started: started.clone(),
                 reply,
@@ -440,7 +456,7 @@ impl BrowserSession {
                 root: self.root.clone(),
             }))
             .map_err(|_| ToolsError::CapabilityUnsupported("browser service stopped".into()))?;
-        let deadline = Instant::now() + BATCH_BUDGET + Duration::from_millis(500);
+        let deadline = Instant::now() + limit + Duration::from_millis(500);
         let mut completed = json!([]);
         let mut cancel_grace_deadline: Option<Instant> = None;
         loop {
@@ -490,6 +506,13 @@ impl BrowserSession {
     }
 }
 
+fn not_started(limit: Duration) -> String {
+    format!(
+        "the browser did not start within {} s, so no step was done. The machine is probably overloaded: wait a moment, then send the same call again.",
+        limit.as_secs()
+    )
+}
+
 struct Browser {
     cdp: Cdp,
     process: process::Process,
@@ -497,9 +520,15 @@ struct Browser {
     pages: HashMap<String, page::Page>,
     active: HashMap<u64, String>,
     headed: bool,
+    limits: Limits,
 }
 impl Browser {
-    async fn start(profile: PathBuf, headed: bool, keeper: Option<Arc<dyn KeeperProcesses>>) -> Result<Self> {
+    async fn start(
+        profile: PathBuf,
+        headed: bool,
+        keeper: Option<Arc<dyn KeeperProcesses>>,
+        limits: Limits,
+    ) -> Result<Self> {
         page::prune_screenshots_dir(
             &profile.join("screenshots"),
             page::MAX_SCREENSHOT_FILES,
@@ -510,7 +539,7 @@ impl Browser {
         let mut guard = process::Starting(Some(process));
         let process = guard.0.as_mut().unwrap();
         let endpoint = process.endpoint(&profile).await?;
-        let cdp = Cdp::connect(&endpoint, Default::default(), Default::default()).await?;
+        let cdp = Cdp::connect(&endpoint, limits.answer(), Default::default(), Default::default()).await?;
         Self::configure(&cdp).await?;
         Ok(Self {
             cdp,
@@ -519,6 +548,7 @@ impl Browser {
             pages: Default::default(),
             active: Default::default(),
             headed,
+            limits,
         })
     }
     async fn configure(cdp: &Cdp) -> Result<()> {
@@ -528,12 +558,12 @@ impl Browser {
             .await?;
         Ok(())
     }
+    /// The browser writes its cookies on the way out. One that is ended before that forgets the login that the user has
+    /// just made, and on a busy machine it needs seconds.
     async fn shutdown(&mut self) {
         let _ = tokio::time::timeout(Duration::from_secs(1), self.cdp.call(None, "Browser.close", json!({}))).await;
-        for _ in 0..40 {
-            if !self.process.alive() {
-                break;
-            }
+        let limit = Instant::now() + Duration::from_secs(10);
+        while self.process.alive() && Instant::now() < limit {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         if self.process.keeper().is_some() {
@@ -588,6 +618,7 @@ mod tests {
             tx,
             local_process_active: Arc::new(AtomicBool::new(false)),
             owners: Arc::new(Mutex::new(HashMap::new())),
+            limits: LIMITS,
         };
         let session = service.session(true);
         let cancel = CancelToken::new();

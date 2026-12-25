@@ -45,34 +45,13 @@ impl Dispatcher {
             })?
             .ok_or_else(Error::not_found)?;
         let mut sub = Subscription {
-            sessions: BTreeSet::from([session.to_owned()]),
-            global: false,
             manage: true,
-            key: String::new(),
-            through: after,
-            live_deltas: false,
             timeline_v1,
-            baseline_resumable: false,
             child_view,
-            baseline_parts: None,
-            live_bases: BTreeMap::new(),
-            pending: None,
-            note_seqs: None,
-            metrics: ReplayMetrics::default(),
+            ..Subscription::new(BTreeSet::from([session.to_owned()]), String::new())
         };
-        let mut page = Pending {
-            cut,
-            after,
-            mode: Mode::Baseline,
-            exact_page: true,
-            window: None,
-            events_done: after >= cut,
-            live: VecDeque::new(),
-            part: 0,
-            empty_baseline: false,
-            continued_baseline: false,
-        };
-        let events = self.page(&mut sub, &mut page, limit.min(HISTORY_PAGE_ROWS))?;
+        let mut page = Pending { exact_page: true, ..Pending::new(Mode::Baseline, after, cut) };
+        let events = self.page(&mut sub, &mut page, limit.min(HISTORY_PAGE_ROWS))?.events;
         let next = if page.events_done { None } else { events.last().and_then(|e| e.get("seq")) };
         let mut result = json!({"events": events, "through_seq": through.to_string(), "next_cursor": next});
         if recent {

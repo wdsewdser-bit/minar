@@ -3526,23 +3526,20 @@ fn tail_pages_hold_watermark_until_all_events_and_fail_closed_for_single_oversiz
     history(&f, "s-a", 1, 300 * 1024);
     assert_eq!(err_code(f.server.dispatcher.poll(&mut sub)), -32008);
 }
+
 #[test]
-fn exact_row_limit_with_later_unrelated_event_still_marks_final_baseline_chunk_complete() {
+fn a_full_page_is_the_last_one_when_only_other_sessions_follow() {
     let f = Fixture::new();
-    history(&f, "s-a", harness_server::replay::PAGE_ROWS, 0);
+    let rows = harness_server::replay::PAGE_ROWS;
+    history(&f, "s-a", rows, 0);
     history(&f, "other", 1, 0);
     let b = f.begin(&f.admin, f.request("baseline", None)).unwrap();
-    assert_eq!(b.notifications[0]["params"]["complete"], false);
-    assert!(b.subscription.replay_pending());
-    let mut sub = b.subscription;
-    let terminal = f.server.dispatcher.poll(&mut sub).unwrap();
-    assert!(!sub.replay_pending());
-    assert_eq!(terminal[0]["method"], "subscription.snapshot");
-    assert_eq!(terminal[0]["params"]["complete"], true);
-    assert_eq!(terminal[0]["params"]["chunk_index"], "1");
-    assert_eq!(terminal[0]["params"]["timeline"], json!([]));
-    assert_eq!(terminal[1]["method"], "subscription.synced");
-    assert_eq!(terminal[1]["params"]["gseq"], "33");
+    assert!(!b.subscription.replay_pending());
+    let [chunk, synced] = b.notifications.as_slice() else { panic!("{:?}", b.notifications) };
+    assert_eq!(chunk["params"]["timeline"].as_array().unwrap().len(), rows);
+    assert_eq!(chunk["params"]["complete"], true);
+    assert_eq!(synced["method"], "subscription.synced");
+    assert_eq!(synced["params"]["gseq"], (rows + 1).to_string());
 }
 
 #[test]

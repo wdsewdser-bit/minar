@@ -2,8 +2,7 @@
 
 use super::*;
 
-// Only a frozen page needs to retain a whole block. After it is sent, the
-// revision and two UTF-8 byte boundaries are sufficient for append deltas.
+/// What a client has of a block. The revision and the lengths are enough to send only what was added since.
 pub(super) struct LiveBase {
     pub(super) rev: String,
     pub(super) text: usize,
@@ -15,7 +14,9 @@ pub(super) struct LiveBase {
 #[derive(Clone)]
 pub(super) struct LiveFrame {
     pub(super) block: LiveBlock,
+    /// Since this revision, text was only added at the end.
     pub(super) append_since: u64,
+    /// The size of the block as JSON.
     pub(super) encoded: usize,
 }
 
@@ -26,7 +27,16 @@ impl std::ops::Deref for LiveFrame {
     }
 }
 
+/// The size of an optional number in a JSON object: comma, quoted name, colon, digits.
+fn optional_field_size(name: &str, value: Option<impl ToString>) -> usize {
+    value.map_or(0, |value| name.len() + 4 + value.to_string().len())
+}
+
 impl LiveFrame {
+    fn optional_fields_size(thinking_tokens: Option<u64>, updated_at_ms: Option<i64>) -> usize {
+        optional_field_size("thinking_tokens", thinking_tokens) + optional_field_size("updated_at_ms", updated_at_ms)
+    }
+
     pub(super) fn delta(&self, base: &LiveBase) -> Option<harness_types::events::LiveBlockDelta> {
         use harness_types::events::{LiveBlockDelta, LiveFieldChange};
         let rev = decimal(&base.rev).ok()?;
@@ -72,8 +82,7 @@ impl Subscription {
 }
 
 impl Dispatcher {
-    // Only the bridge calls this with append-only, consecutive turn state.
-    // A reader still holding a frozen page gets its own immutable revision.
+    /// The next revision of an answer that only grew at the end. A reader that still holds an older one keeps it.
     pub fn append_live(
         &self,
         session: &str,
@@ -84,14 +93,6 @@ impl Dispatcher {
         thinking_tokens: Option<u64>,
         updated_at_ms: Option<i64>,
     ) -> Result<()> {
-        let opt_u64_len = |key_len: usize, val: Option<u64>| match val {
-            Some(v) => 1 + key_len + 3 + v.to_string().len(),
-            None => 0,
-        };
-        let opt_i64_len = |key_len: usize, val: Option<i64>| match val {
-            Some(v) => 1 + key_len + 3 + v.to_string().len(),
-            None => 0,
-        };
         let mut state = self.state.lock().expect("dispatcher");
         if let Some(frame) = state.live.get_mut(id) {
             if frame.session_id != session || decimal(&frame.rev)?.checked_add(1) != Some(rev) {
@@ -100,11 +101,12 @@ impl Dispatcher {
             let added = text.get(frame.text.len()..).ok_or_else(Error::invalid)?;
             let thought = reasoning.get(frame.reasoning.len()..).ok_or_else(Error::invalid)?;
             let next = rev.to_string();
-            let old_meta = opt_u64_len(15, frame.block.thinking_tokens) + opt_i64_len(13, frame.block.updated_at_ms);
-            let new_meta = opt_u64_len(15, thinking_tokens) + opt_i64_len(13, updated_at_ms);
-            let encoded = frame.encoded - frame.rev.len() - old_meta
+            // Measuring the whole block again for every token would be quadratic. The 4 are the quotes of the two texts.
+            let encoded = frame.encoded
+                - frame.rev.len()
+                - LiveFrame::optional_fields_size(frame.thinking_tokens, frame.updated_at_ms)
                 + next.len()
-                + new_meta
+                + LiveFrame::optional_fields_size(thinking_tokens, updated_at_ms)
                 + serde_json::to_vec(added)?.len()
                 + serde_json::to_vec(thought)?.len()
                 - 4;
@@ -151,15 +153,8 @@ impl Dispatcher {
                 }
             }
         }
-        // Release Dispatcher::state before SQLite read so concurrent live frames / subscribers never stall on I/O.
-        // 只查询完成存在性，不物化历史载荷或永久积累完成 ID / Query only finalization existence, without payload history or a permanent ID cache.
-        let id = block.message_id.clone();
-        let stream = block.session_id.clone();
-        let finalized: bool = self.store.read_with(|c| {
-            let mut q = c.prepare_cached("SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND type='message.finalized' AND json_extract(payload_json,'$.message_id')=?2)")?;
-            Ok(q.query_row((stream, id), |r| r.get(0))?)
-        })?;
-        if finalized {
+        // Not under the lock: a read from the disk would stop every other answer and subscriber.
+        if self.store.read_with(|c| is_finalized(c, &block.session_id, &block.message_id, i64::MAX as u64))? {
             return Err(Error::invalid());
         }
         let mut append_since = rev;
@@ -178,8 +173,7 @@ impl Dispatcher {
         Ok(())
     }
 
-    /// 只清除指定回合消息的活块；同一会话里已自动启动的下一排队回合的活块必须保留。
-    /// Clear only the given turn message's live block; a queued next turn of the same session may already be streaming.
+    /// Removes the block of one message. The next turn of the session may already have a block of its own.
     pub fn clear_live_message(&self, session_id: &str, message_id: &str) -> Result<()> {
         self.state
             .lock()
@@ -190,7 +184,7 @@ impl Dispatcher {
         Ok(())
     }
 
-    /// 某会话当前活块的消息 ID（诊断与测试用）/ Message ids of a session's live blocks (diagnostics and tests).
+    /// The messages of a session that are being written, for tests.
     pub fn live_message_ids(&self, session_id: &str) -> Vec<String> {
         let mut ids: Vec<String> = self
             .state
