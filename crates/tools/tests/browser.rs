@@ -333,3 +333,16 @@ fn local_browser_form_docs_cookie_screenshots_and_cleanup() {
         }
     }
 }
+
+/// Only one tab is in front. The browser gives the others no frames, slows their timers down and takes no pictures.
+#[test]
+fn a_page_behind_that_of_another_session_goes_on_as_in_front() {
+    let f = Fixture::new();
+    let service = f.service();
+    let (session, other) = (service.session(true), service.session(true));
+    for s in [&session, &other] {
+        ok(&quiet(s, json!([{"action":"open","url":format!("{}/docs",f.url)}])));
+    }
+    let frames = "new Promise(done=>{let n=0;const next=()=>++n<10?setTimeout(()=>requestAnimationFrame(next),20):done(n);next()})";
+    ok(&quiet(&session, json!([{"action":"eval","js":frames},{"action":"screenshot"},{"action":"screenshot"}])));
+}
