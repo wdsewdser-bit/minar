@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -24,7 +24,6 @@ use crate::{ToolGateway, ToolsError};
 #[cfg(not(windows))]
 use crate::windows_process::join_until;
 
-static PING_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_STDERR_TAIL: usize = 32;
 
 /// 常驻 Node Runner 配置 / Configuration for the persistent Node `run_code` runner.
@@ -343,52 +342,6 @@ impl RunCodeRunner {
     pub fn warm_up(&mut self) -> Result<u32, ToolsError> {
         self.ensure_started()?;
         Ok(self.process.as_ref().map(|p| p.root_pid).unwrap_or(0))
-    }
-
-    /// 发送 `ping` 并测量常驻进程往返延迟（微秒）。
-    /// Send a `ping` over NDJSON IPC and measure round-trip wakeup latency in microseconds.
-    pub fn ping_micros(&mut self) -> Result<u128, ToolsError> {
-        self.ensure_started()?;
-        let ping_id = format!("p_{}", PING_SEQ.fetch_add(1, Ordering::Relaxed));
-        let proc = self.process.as_mut().expect("runner started");
-        let start = Instant::now();
-        proc.write_json_line(&json!({ "type": "ping", "id": ping_id }))?;
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                self.force_kill_process();
-                return Err(ToolsError::RunCode {
-                    code: "PING_TIMEOUT".to_owned(),
-                    message: "runner ping timed out".to_owned(),
-                });
-            }
-            match proc.event_rx.recv_timeout(rem) {
-                Ok(RunnerEvent::Message(val)) => {
-                    if val["type"].as_str() == Some("pong") && val["id"].as_str() == Some(ping_id.as_str()) {
-                        return Ok(start.elapsed().as_micros());
-                    }
-                }
-                Ok(RunnerEvent::Eof(tail)) => {
-                    self.force_kill_process();
-                    return Err(ToolsError::RunCode {
-                        code: "RUNNER_CRASHED".to_owned(),
-                        message: format!("runner exited during ping: {}", tail.join(" | ")),
-                    });
-                }
-                Ok(RunnerEvent::Cancelled) => {
-                    self.force_kill_process();
-                    return Err(ToolsError::Cancelled("ping cancelled".to_owned()));
-                }
-                Err(_) => {
-                    self.force_kill_process();
-                    return Err(ToolsError::RunCode {
-                        code: "PING_TIMEOUT".to_owned(),
-                        message: "runner ping timed out".to_owned(),
-                    });
-                }
-            }
-        }
     }
 
     /// 在独立 `vm.createContext` 中执行 JS，并将 `h.*` IPC 回调到 `host`。

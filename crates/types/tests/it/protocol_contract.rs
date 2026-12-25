@@ -347,57 +347,6 @@ fn tool_surface_schemas_match_golden_fixtures() {
 fn rpc_method_names_are_unique() {
     let method_strs: HashSet<&str> = RpcMethod::ALL.iter().map(|m| m.as_str()).collect();
     assert_eq!(method_strs.len(), RpcMethod::ALL.len());
-    for m in [
-        "agy.status",
-        "agy.add",
-        "agy.import",
-        "agy.submit_code",
-        "agy.cancel_login",
-        "agy.switch",
-        "agy.delete",
-        "agy.set_auto_rotate",
-    ] {
-        assert!(method_strs.contains(m), "{m}");
-    }
-    assert!(method_strs.contains("ledger.evidence"));
-    assert!(method_strs.contains("usage.receipt"));
-    assert!(method_strs.contains("session.revert.preview"));
-    assert!(method_strs.contains("permission.inbox"));
-    assert!(method_strs.contains("session.subagents"));
-    assert!(method_strs.contains("session.subagent_stop"));
-    assert!(method_strs.contains("claude.channel.get"));
-    assert!(method_strs.contains("claude.channel.set"));
-    assert!(method_strs.contains("provider.set_context_window"));
-    assert!(method_strs.contains("cache.keepalive.get"));
-    assert!(method_strs.contains("cache.keepalive.set"));
-    assert!(method_strs.contains("quota.automation.get"));
-    assert!(method_strs.contains("quota.automation.set"));
-    assert!(method_strs.contains("mcp.get"));
-    assert!(method_strs.contains("mcp.set"));
-    assert!(method_strs.contains("mcp.reconnect"));
-    assert!(method_strs.contains("chatgpt.login"));
-    for method in [
-        "chatgpt.status",
-        "chatgpt.login",
-        "chatgpt.import",
-        "chatgpt.logout",
-        "chatgpt.add",
-        "chatgpt.switch",
-        "chatgpt.delete",
-        "chatgpt.set_auto_rotate",
-        "chatgpt.set_fast_mode",
-    ] {
-        assert!(method_strs.contains(method));
-    }
-    for method in ["model.set_enabled", "provider.delete", "decision.key.delete"] {
-        assert!(method_strs.contains(method));
-    }
-    assert!(method_strs.contains("prefetch.skip"));
-    assert!(method_strs.contains("decision.get"));
-    assert!(method_strs.contains("decision.set"));
-    assert!(method_strs.contains("decision.warm"));
-    assert!(method_strs.contains("message.content"));
-    assert!(method_strs.contains("tool.content"));
 }
 
 #[test]

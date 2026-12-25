@@ -1,4 +1,4 @@
-use super::{cdp::AttachState, valid_url_with_policy, Browser, Result};
+use super::{cdp::AttachState, domain, valid_url, Browser, Result};
 use base64::Engine;
 use harness_store::Store;
 use serde_json::{json, Value};
@@ -270,7 +270,7 @@ impl Browser {
         let has_frames =
             self.eval(&sid, "document.querySelectorAll('iframe,frame').length > 0").await?.as_bool().unwrap_or(false);
         Ok(
-            json!({"title":title,"changed":lines,"removed":removed,"total":total,"next_offset":if next<total {Some(next)}else{None},"unread_frames":frames||has_frames,"frame_note":if frames||has_frames {Some("有未读取的框架（第一版不读取跨域 iframe）")}else{None}}),
+            json!({"title":title,"changed":lines,"removed":removed,"total":total,"next_offset":if next<total {Some(next)}else{None},"unread_frames":frames||has_frames,"frame_note":if frames||has_frames {Some("some frames were not read: only the main document is")}else{None}}),
         )
     }
     pub(super) async fn step(
@@ -296,7 +296,7 @@ impl Browser {
                     .flatten()
                     .filter(|t| t["targetId"].as_str().is_some_and(|id| self.pages.contains_key(id)))
                     .filter_map(|t| t["url"].as_str().map(str::to_owned))
-                    .filter(|u| valid_url_with_policy(u, root, true).is_ok())
+                    .filter(|u| valid_url(u, root).is_ok())
                     .collect();
                 self.shutdown().await;
                 if !self.process.terminate() {
@@ -346,8 +346,8 @@ impl Browser {
         let result = match action {
             "open" => {
                 let url = str_arg(s, "url")?;
-                valid_url_with_policy(url, root, true)?;
-                if super::domain(url).is_some_and(|d| !allowed.contains(&d)) {
+                valid_url(url, root)?;
+                if domain(url).is_some_and(|d| !allowed.contains(&d)) {
                     return Err("Domain not approved".into());
                 }
                 self.pages.get_mut(&id).unwrap().refs.clear();
@@ -542,7 +542,7 @@ impl Browser {
             });
         }
         Ok(
-            json!({"path":path,"width":width,"height":height,"blob":blob,"media_type":format!("image/{format}"),"note":"Screenshot saved. Image is delivered separately when the selected backend supports vision; otherwise a model-invisible placeholder is returned. No base64 is included."}),
+            json!({"path":path,"width":width,"height":height,"blob":blob,"media_type":format!("image/{format}"),"note":"Shown to you as a picture if this model can see images."}),
         )
     }
 }
@@ -653,8 +653,8 @@ mod tests {
 
         let inside_url = url::Url::from_file_path(&inside_file).unwrap().to_string();
         let outside_url = url::Url::from_file_path(&outside_file).unwrap().to_string();
-        assert!(valid_url_with_policy(&inside_url, Some(ws.path()), true).is_ok());
-        assert!(valid_url_with_policy(&outside_url, Some(ws.path()), true).is_err());
-        assert!(valid_url_with_policy(&inside_url, None, true).is_err());
+        assert!(valid_url(&inside_url, Some(ws.path())).is_ok());
+        assert!(valid_url(&outside_url, Some(ws.path())).is_err());
+        assert!(valid_url(&inside_url, None).is_err());
     }
 }

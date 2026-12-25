@@ -581,8 +581,7 @@ impl JobRegistry {
         origin_run: Option<&str>,
         call_id: Option<&CallId>,
     ) -> Option<JobId> {
-        let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
-        let job_id = JobId::new(crate::journal::persistent_id(&format!("job-{}", kind.as_str()), seq));
+        let job_id = JobId::new(crate::journal::persistent_id(&format!("job-{}", kind.as_str())));
         let now_ms = now_unix_ms();
         let record = JobRecord {
             job_id: job_id.clone(),
@@ -1092,20 +1091,20 @@ impl JobRegistry {
         let _ = store.append_event_idempotent(
             IdempotentCommand {
                 device_id,
-                command_id: CommandId::new(crate::journal::persistent_id(
-                    &format!("cmd-job-{}-{seq}", record.job_id.as_str()),
-                    seq,
-                )),
+                command_id: CommandId::new(crate::journal::persistent_id(&format!(
+                    "cmd-job-{}-{seq}",
+                    record.job_id.as_str()
+                ))),
                 method: "job.changed".to_owned(),
                 params_hash,
                 expected_seq: None,
                 created_at_ms: now_ms,
             },
             AppendEventRequest {
-                event_id: EventId::new(crate::journal::persistent_id(
-                    &format!("ev-job-{}-{seq}", record.job_id.as_str()),
-                    seq,
-                )),
+                event_id: EventId::new(crate::journal::persistent_id(&format!(
+                    "ev-job-{}-{seq}",
+                    record.job_id.as_str()
+                ))),
                 stream_id: StreamId::new(ctx.session_id.as_str()),
                 event_type: "job.changed".to_owned(),
                 event_version: 1,

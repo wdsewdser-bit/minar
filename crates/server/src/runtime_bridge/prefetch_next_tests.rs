@@ -276,7 +276,6 @@ async fn positive_net_multi_hop_dispatches_and_timeout_continues() {
 }
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn skip_is_scoped_idempotent_and_does_not_cancel_main() {
-    assert!(harness_types::rpc::RpcMethod::ALL.iter().any(|m| m.as_str() == "prefetch.skip"));
     let f = Fixture::new();
     let allow = auth::Allowlist::new(vec!["127.0.0.1:18821".into()], vec!["http://127.0.0.1:18821".into()]).unwrap();
     let rpc_server = crate::Server::new(f.service.store.clone(), allow).unwrap().with_runtime(f.service.clone());

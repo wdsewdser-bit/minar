@@ -3,7 +3,7 @@
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use harness_types::{BackendEvent, ModelEvent, NativeItem, ProviderError};
@@ -64,7 +64,6 @@ impl StartedTurn {
             faulted: false,
             completed: false,
             cache_baseline_available: false,
-            ended: false,
         };
         tokio::spawn(pump.run());
         // Nothing is awaited since the spawn, so the turn always has exactly one owner.
@@ -95,8 +94,6 @@ struct TurnPump {
     /// `turn_completed` has arrived, so the turn can no longer change hands.
     completed: bool,
     cache_baseline_available: bool,
-    /// The task got to its end. Still false when it is dropped: it panicked.
-    ended: bool,
 }
 
 impl TurnPump {
@@ -114,7 +111,6 @@ impl TurnPump {
                 state.cleanup_process_and_files().await;
             }
         }
-        self.ended = true;
     }
 
     async fn step(&mut self) -> ControlFlow<End> {
@@ -405,17 +401,14 @@ impl TurnPump {
 /// Leaves the session ready for its next turn. Runs before the signals say that this one is over.
 impl Drop for TurnPump {
     fn drop(&mut self) {
-        if !self.ended {
+        if std::thread::panicking() {
             // Nobody follows the process any more. The next turn starts a new one.
             self.turn.tool_cancel.cancel();
             self.client.kill_detached();
-            self.events.fail(ProviderError::Transport {
-                message: "the task of the Claude turn stopped before its end".to_owned(),
-                retryable: true,
-            });
         }
         self.client.clear_turn_channel(self.channel_owner);
-        let mut turns = self.turn.active_turns.lock().expect("active_turns");
+        // A second panic would end the whole program.
+        let mut turns = self.turn.active_turns.lock().unwrap_or_else(PoisonError::into_inner);
         if turns.get(&self.turn.session_id).is_some_and(|active| active.control.run_id() == self.turn.run_id) {
             turns.remove(&self.turn.session_id);
         }

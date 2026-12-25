@@ -733,31 +733,15 @@ pub fn prepare_edit(
     let lines = split_lines_preserve_ending(&before_text);
     let total_lines = lines.len();
 
-    // 乐观并发校验（SPEC 1.8 STALE_REVISION）：若不匹配则返回真实 rev_short 与最新 15 行切片。
-    // Optimistic concurrency check (SPEC 1.8 STALE_REVISION): return actual rev_short + 15-line slice.
     if expected_rev != before_rev_short && expected_rev != before_blake3 {
-        let (slice_start, slice_end, numbered) = if total_lines == 0 {
-            (0, 0, String::new())
-        } else {
-            let focus = edits[0].start.clamp(1, total_lines);
-            let s_end = (focus + 7).min(total_lines);
-            let s_start = s_end.saturating_sub(14).max(1);
-            (s_start, s_end, format_numbered_slice(&lines, s_start, s_end))
-        };
-        return Err(ToolsError::rejected(
-            RejectionCode::StaleRevision,
-            format!("stale revision on {}: expected {}, actual {}", wp.display, expected_rev, before_rev_short),
-            json!({
-                "path": wp.display,
-                "expected_rev": expected_rev,
-                "actual_rev_short": before_rev_short,
-                "actual_blake3": before_blake3,
-                "slice": {
-                    "start_line": slice_start,
-                    "end_line": slice_end,
-                    "numbered_lines": numbered,
-                }
-            }),
+        let last = (edits[0].start.clamp(1, total_lines.max(1)) + 7).min(total_lines);
+        return Err(stale_revision(
+            &wp.display,
+            format!("stale revision on {}: expected {expected_rev}, actual {before_rev_short}", wp.display),
+            Some(expected_rev),
+            (&before_blake3, &before_rev_short),
+            &lines,
+            (last.saturating_sub(14).max(1), last),
         ));
     }
 
@@ -943,58 +927,21 @@ pub(crate) fn prepare_write_bytes(
         let (text, detected) = crate::text_codec::decode(&raw)
             .unwrap_or_else(|_| (String::from_utf8_lossy(&raw).into_owned(), crate::text_codec::Encoding::Utf8));
         encoding = detected;
-        let lines = split_lines_preserve_ending(&text);
-        let total_lines = lines.len();
 
-        match opts.expected_rev.as_deref() {
-            Some(exp) => {
-                if exp != short && exp != full && !opts.force {
-                    let slice_end = 15.min(total_lines.max(1));
-                    let numbered =
-                        if total_lines == 0 { String::new() } else { format_numbered_slice(&lines, 1, slice_end) };
-                    return Err(ToolsError::rejected(
-                        RejectionCode::StaleRevision,
-                        format!("stale revision on {}: expected {}, actual {}", wp.display, exp, short),
-                        json!({
-                            "path": wp.display,
-                            "expected_rev": exp,
-                            "actual_rev_short": short,
-                            "actual_blake3": full,
-                            "slice": {
-                                "start_line": 1,
-                                "end_line": slice_end,
-                                "numbered_lines": numbered,
-                            }
-                        }),
-                    ));
-                }
-            }
-            None if !opts.force => {
-                // 目标文件已存在（可能由外部创建或修改）且未提供 expected_rev/force：拒绝盲覆盖。
-                // Target exists without expected_rev or force: reject blind overwrite as STALE_REVISION.
-                let slice_end = 15.min(total_lines.max(1));
-                let numbered =
-                    if total_lines == 0 { String::new() } else { format_numbered_slice(&lines, 1, slice_end) };
-                return Err(ToolsError::rejected(
-                    RejectionCode::StaleRevision,
-                    format!(
-                        "refusing to overwrite existing file {} without matching expected_rev or force=true (actual rev: {})",
-                        wp.display, short
-                    ),
-                    json!({
-                        "path": wp.display,
-                        "expected_rev": Value::Null,
-                        "actual_rev_short": short,
-                        "actual_blake3": full,
-                        "slice": {
-                            "start_line": 1,
-                            "end_line": slice_end,
-                            "numbered_lines": numbered,
-                        }
-                    }),
-                ));
-            }
-            None => {}
+        let refusal = match opts.expected_rev.as_deref() {
+            _ if opts.force => None,
+            Some(expected) if expected == short || expected == full => None,
+            Some(expected) => Some(format!("stale revision on {}: expected {expected}, actual {short}", wp.display)),
+            // Somebody else may have created or changed it: never overwrite blindly.
+            None => Some(format!(
+                "refusing to overwrite existing file {} without matching expected_rev or force=true (actual rev: {short})",
+                wp.display
+            )),
+        };
+        if let Some(message) = refusal {
+            let lines = split_lines_preserve_ending(&text);
+            let expected = opts.expected_rev.as_deref();
+            return Err(stale_revision(&wp.display, message, expected, (&full, &short), &lines, (1, 15)));
         }
 
         (ChangeOperation::Replace, Some(raw), Some(full), Some(short), text)
@@ -1622,30 +1569,39 @@ fn strip_line_ending(line: &str) -> &str {
     line.strip_suffix('\r').unwrap_or(line)
 }
 
-fn format_numbered_slice_with_cancel(
+/// `expected_rev` does not name what is on disk. The detail has the actual revision and the lines first..=last, so that
+/// the next call can be right without another read.
+fn stale_revision(
+    display: &str,
+    message: String,
+    expected_rev: Option<&str>,
+    (blake3, rev_short): (&str, &str),
     lines: &[&str],
-    start_1: usize,
-    end_1: usize,
-    cancel: Option<&CancelToken>,
-) -> Result<String, ToolsError> {
-    if lines.is_empty() || start_1 > end_1 || start_1 > lines.len() {
-        return Ok(String::new());
-    }
-    let s = start_1.max(1);
-    let e = end_1.min(lines.len());
-    let mut out = Vec::with_capacity(e - s + 1);
-    for ln in s..=e {
-        if (ln - s) & 0xff == 0 {
-            check_cancelled(cancel, "read slice formatting cancelled")?;
-        }
-        out.push(format!("{}: {}", ln, strip_line_ending(lines[ln - 1])));
-    }
-    Ok(out.join("\n"))
+    (first, last): (usize, usize),
+) -> ToolsError {
+    let last = last.min(lines.len());
+    let first = first.min(last);
+    ToolsError::rejected(
+        RejectionCode::StaleRevision,
+        message,
+        json!({
+            "path": display,
+            "expected_rev": expected_rev,
+            "actual_rev_short": rev_short,
+            "actual_blake3": blake3,
+            "slice": {
+                "start_line": first,
+                "end_line": last,
+                "numbered_lines": format_numbered_slice(lines, first, last),
+            },
+        }),
+    )
 }
 
-fn format_numbered_slice(lines: &[&str], start_1: usize, end_1: usize) -> String {
-    format_numbered_slice_with_cancel(lines, start_1, end_1, None)
-        .expect("uncancellable slice formatting cannot be cancelled")
+/// Lines first..=last (from 1), each with its number and without its line ending.
+fn format_numbered_slice(lines: &[&str], first: usize, last: usize) -> String {
+    let numbered = lines.iter().enumerate().take(last).skip(first.max(1) - 1);
+    numbered.map(|(i, line)| format!("{}: {}", i + 1, strip_line_ending(line))).collect::<Vec<_>>().join("\n")
 }
 
 #[cfg(test)]

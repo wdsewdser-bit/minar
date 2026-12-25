@@ -133,13 +133,19 @@ impl Server {
         Ok(self)
     }
 
+    /// The build that the page is served from now. Reads files: only on a blocking thread.
+    fn web_dist_now(&self) -> Option<PathBuf> {
+        self.web_overlay.as_ref().and_then(web_release::WebOverlay::current_dist).or_else(|| self.web_dist.clone())
+    }
+
+    /// The commit of that build.
+    fn web_commit_now(&self) -> Option<String> {
+        web_release::build_commit(&self.web_dist_now()?)
+    }
+
     async fn serving_web_dist(&self) -> Option<PathBuf> {
-        if let Some(overlay) = &self.web_overlay {
-            if let Some(dist) = overlay.current_dist().await {
-                return Some(dist);
-            }
-        }
-        self.web_dist.clone()
+        let server = self.clone();
+        blocking(move || Ok(server.web_dist_now())).await.ok().flatten()
     }
 
     /// 回环入口路由 / Loopback ingress router.
@@ -458,10 +464,9 @@ async fn healthz(State(server): State<Server>) -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "backend_commit": backend_build_commit(),
     });
-    if let Some(dist) = server.serving_web_dist().await {
-        if let Some(commit) = web_release::build_commit(&dist).await {
-            body["frontend_commit"] = json!(commit);
-        }
+    let page = server.clone();
+    if let Ok(Some(commit)) = blocking(move || Ok(page.web_commit_now())).await {
+        body["frontend_commit"] = json!(commit);
     }
     if let Some(overlay) = &server.web_overlay {
         body["frontend_overlay_id"] = json!(overlay.id);

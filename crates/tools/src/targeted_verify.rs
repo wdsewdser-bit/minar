@@ -1,9 +1,8 @@
 //! P3.1 TargetedVerify: controlled post-write targeted pytest verification.
 //! Reuses exec.rs process-tree execution with timeout and output budget,
 //! parses pytest results via output_summary.rs, compares against known
-//! baseline failures without discarding baseline state changes, and
-//! explicitly marks scope="targeted" so subset results are never mistaken
-//! for full-suite 0-regression.
+//! baseline failures without discarding baseline state changes. The tool
+//! description says that a targeted pass is not a full-suite pass.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -26,9 +25,8 @@ pub const DEFAULT_VERIFY_TARGETS_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_VERIFY_TARGETS_TIMEOUT_MS: u64 = 600_000;
 pub const DEFAULT_VERIFY_MAX_CAPTURE_BYTES: usize = 512 * 1024;
 pub(crate) const MAX_EXACT_TARGETS: usize = 64;
-pub const TARGETED_VERIFY_SCOPE: &str = "targeted";
-pub const TARGETED_VERIFY_SCOPE_NOTE: &str =
-    "子集结果，不代表全量 0 回归 / Targeted subset result only; does not represent full-suite 0 regression.";
+/// Most passed and most skipped tests that a result lists; enough for every exact target.
+const MAX_LISTED_TARGETS: usize = MAX_EXACT_TARGETS;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct VerifyTargetsOptions {
@@ -101,13 +99,13 @@ pub struct VerificationRevision {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyTargetsResult {
     pub status: String,
-    pub scope: String,
-    pub is_full_suite: bool,
-    pub scope_note: String,
     pub targets: Vec<String>,
     pub passed_targets: Vec<String>,
     pub failed_targets: Vec<String>,
     pub skipped_targets: Vec<String>,
+    /// Passed and skipped tests that the two lists leave out; `counts` has them all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_targets: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact: Option<ExactVerification>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -127,8 +125,6 @@ pub struct VerifyTargetsResult {
     pub exit_code: Option<i32>,
     pub duration_ms: u64,
     pub output_truncated: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evidence_ref: Option<BlobRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_handle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -461,11 +457,18 @@ pub(crate) fn finish_verify_targets(
         .as_ref()
         .map(|expected| check_exact_evidence(workspace_root, &cwd, expected, detailed.as_ref(), &bash_res));
 
-    let (parsed_ok, passed_targets, failed_targets, skipped_targets, counts, mut failure_snippets, parsed_no_tests) =
-        match detailed {
-            Some(d) => (true, d.passed_tests, d.failed_tests, d.skipped_tests, d.counts, d.failures, d.no_tests_ran),
-            None => (false, Vec::new(), Vec::new(), Vec::new(), SummaryCounts::default(), Vec::new(), false),
-        };
+    let (
+        parsed_ok,
+        mut passed_targets,
+        failed_targets,
+        mut skipped_targets,
+        counts,
+        mut failure_snippets,
+        parsed_no_tests,
+    ) = match detailed {
+        Some(d) => (true, d.passed_tests, d.failed_tests, d.skipped_tests, d.counts, d.failures, d.no_tests_ran),
+        None => (false, Vec::new(), Vec::new(), Vec::new(), SummaryCounts::default(), Vec::new(), false),
+    };
     if failure_snippets.len() > MAX_FAILURE_ITEMS {
         failure_snippets.truncate(MAX_FAILURE_ITEMS);
     }
@@ -554,16 +557,21 @@ pub(crate) fn finish_verify_targets(
         }
     };
 
-    let evidence_ref = bash_res.output_ref.clone();
+    let omitted: usize = [&mut passed_targets, &mut skipped_targets]
+        .into_iter()
+        .map(|list| {
+            let all = list.len();
+            list.truncate(MAX_LISTED_TARGETS);
+            all - list.len()
+        })
+        .sum();
     Ok(VerifyTargetsResult {
         status: status.to_owned(),
-        scope: TARGETED_VERIFY_SCOPE.to_owned(),
-        is_full_suite: false,
-        scope_note: TARGETED_VERIFY_SCOPE_NOTE.to_owned(),
         targets: normalized_targets,
         passed_targets,
         failed_targets,
         skipped_targets,
+        omitted_targets: (omitted > 0).then_some(omitted),
         exact,
         revision: None,
         counts,
@@ -577,10 +585,37 @@ pub(crate) fn finish_verify_targets(
         exit_code: bash_res.exit_code,
         duration_ms: bash_res.duration_ms,
         output_truncated: capture_truncated,
-        evidence_ref,
         evidence_handle: bash_res.evidence_handle,
         output_ref: bash_res.output_ref,
         output_meta_ref: bash_res.output_meta_ref,
         warnings: bash_res.warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_result_lists_every_failure_but_only_the_first_passed_tests() {
+        let line = |i: usize, state: &str| format!("tests/test_a.py::test_{i} {state} [ 50%]");
+        let mut out: Vec<_> = (0..MAX_LISTED_TARGETS + 6).map(|i| line(i, "PASSED")).collect();
+        out.extend((100..170).map(|i| line(i, "FAILED")));
+        out.push("==== 70 failed, 70 passed in 0.10s ====".to_owned());
+        let bash = json!({"job_id":"j", "status":"failed", "exit_code":1, "timed_out":false, "cancelled":false,
+            "compressed":false, "stdout":out.join("\n"), "stderr":"", "output":"", "stdout_lossy":false,
+            "stderr_lossy":false, "duration_ms":5});
+        let plan = VerifyPlan {
+            normalized_targets: vec!["tests/test_a.py".to_owned()],
+            cwd: std::path::PathBuf::from("."),
+            exact_expected: None,
+            baseline_failures: None,
+        };
+        let bash = serde_json::from_value(bash).unwrap();
+        let result = finish_verify_targets(Path::new("."), &HarnessFeatures::default(), plan, bash).unwrap();
+        assert_eq!((result.counts.passed, result.counts.failed), (70, 70));
+        assert_eq!((result.passed_targets.len(), result.omitted_targets), (MAX_LISTED_TARGETS, Some(6)));
+        assert_eq!(result.failed_targets.len(), 70);
+    }
 }

@@ -104,7 +104,7 @@ async fn a_page_finds_its_calls_its_session_and_the_text_in_it() {
     assert!(list["items"].as_array().unwrap().iter().any(listed), "{list}");
     let ledger = chat.call("ledger.get", session.clone()).await;
     assert!(ledger["notes"].is_array(), "{ledger}");
-    assert_eq!(chat.refused("artifact.get", json!({})).await, -32007, "a call without a service behind it");
+    assert_eq!(chat.refused("ledger.unknown", json!({})).await, -32601, "a method that does not exist");
 
     server.model.push_text(&["found in the answer"]);
     chat.turn("found in the question").await;

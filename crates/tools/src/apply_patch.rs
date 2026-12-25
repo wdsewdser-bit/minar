@@ -367,8 +367,8 @@ fn build_mismatch_diagnostic(
     let win_start = start.saturating_sub(1);
     let win_end = (start + pat.len().min(8) + 1).min(lines.len());
     let mut snippet = String::new();
-    for idx in win_start..win_end {
-        let line_str = format!("{}: {}\n", idx + 1, lines[idx]);
+    for (idx, line) in lines.iter().enumerate().take(win_end).skip(win_start) {
+        let line_str = format!("{}: {line}\n", idx + 1);
         if snippet.len() + line_str.len() > 700 {
             snippet.push_str("...\n");
             break;

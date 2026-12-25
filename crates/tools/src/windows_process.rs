@@ -25,13 +25,15 @@ pub const DEFAULT_MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 /// Default hard deadline for cleanup phase (1.5s); hands off to background reaper on overrun.
 pub const DEFAULT_CLEANUP_TIMEOUT: Duration = Duration::from_millis(1500);
 
-/// 进程输出解码结果：同时保留原始字节与无损/有损 UTF-8 文本视图。
-/// Decoded process stream output retaining raw bytes alongside UTF-8 lossy text.
+/// Added when a tree was ended by walking the process list, not by its job object.
+pub(crate) const UNTRACKED_DESCENDANTS: &str =
+    "ToolHelp fallback: detached descendants could not be tracked and may still run";
+
+/// The text of one stream of a process; `lossy` when bytes that no code page knows became U+FFFD.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedOutput {
     pub text: String,
     pub lossy: bool,
-    pub raw: Vec<u8>,
 }
 
 /// 将任意原始字节安全解码为 UTF-8（遇到非 UTF-8 字节使用 U+FFFD 替换并标记 lossy=true，绝不报错崩溃）。
@@ -66,11 +68,11 @@ pub fn decode_raw_output(raw: &[u8]) -> DecodedOutput {
             text.push_str(&String::from_utf8_lossy(line));
             lossy = true;
         }
-        return DecodedOutput { text, lossy, raw: raw.to_vec() };
+        return DecodedOutput { text, lossy };
     }
     match std::str::from_utf8(raw) {
-        Ok(valid) => DecodedOutput { text: valid.to_owned(), lossy: false, raw: raw.to_vec() },
-        Err(_) => DecodedOutput { text: String::from_utf8_lossy(raw).into_owned(), lossy: true, raw: raw.to_vec() },
+        Ok(valid) => DecodedOutput { text: valid.to_owned(), lossy: false },
+        Err(_) => DecodedOutput { text: String::from_utf8_lossy(raw).into_owned(), lossy: true },
     }
 }
 
@@ -499,6 +501,7 @@ mod win_impl {
             Ok(pinned)
         }
 
+        #[cfg(test)]
         #[cfg(test)]
         pub(crate) fn kill_on_close(&self) -> io::Result<bool> {
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
@@ -1378,7 +1381,7 @@ mod win_impl {
             // ToolHelp 快照无法追踪已断链的孙进程，降级模式终止后不得报告清理完成。
             // ToolHelp snapshots cannot track detached grandchildren; never report clean completion in fallback mode.
             cleanup_incomplete = true;
-            warnings.push("ToolHelp fallback cannot track detached descendants (降级模式进程树追踪不完整)".to_owned());
+            warnings.push(UNTRACKED_DESCENDANTS.to_owned());
         }
 
         let exit_status = if outcome_status == ProcessTreeStatus::Completed { exit_status } else { None };

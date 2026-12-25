@@ -89,7 +89,7 @@ impl UuidV7State {
     }
 }
 
-pub(crate) fn persistent_id(prefix: &str, _legacy_seq: u64) -> String {
+pub(crate) fn persistent_id(prefix: &str) -> String {
     static STATE: std::sync::Mutex<UuidV7State> =
         std::sync::Mutex::new(UuidV7State { millis: 0, random: 0, initialized: false });
     let millis = SystemTime::now().duration_since(UNIX_EPOCH).expect("UUIDv7 clock precedes Unix epoch").as_millis();
@@ -212,15 +212,6 @@ impl ChangeJournal {
         Self { store: self.store.clone(), session_ctx: self.session_ctx.clone(), entries: Vec::new() }
     }
 
-    /// 创建绑定指定会话上下文的变更日志 / Create a journal bound to an existing workspace/session.
-    pub fn with_session(store: Store, workspace_id: WorkspaceId, session_id: SessionId) -> Self {
-        Self {
-            store,
-            session_ctx: Some(SessionContext { workspace_id, session_id, device_id: None }),
-            entries: Vec::new(),
-        }
-    }
-
     /// 绑定已存在的 workspace/session，使每次 Prepared/Applied/Uncertain/Restored 同步写入 file_change 表。
     /// Attach an existing workspace/session so Prepared/Applied/Uncertain/Restored mirror into file_change.
     pub fn attach_session(&mut self, workspace_id: WorkspaceId, session_id: SessionId) {
@@ -242,10 +233,8 @@ impl ChangeJournal {
     /// Bootstrap default device/workspace/session rows in store and attach audit context.
     pub fn bootstrap_default_session(&mut self, workspace_root: &Path) -> Result<(WorkspaceId, SessionId), ToolsError> {
         let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let workspace_id =
-            WorkspaceId::new(persistent_id(&format!("tools-ws-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
-        let session_id =
-            SessionId::new(persistent_id(&format!("tools-sess-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let workspace_id = WorkspaceId::new(persistent_id(&format!("tools-ws-{seq}")));
+        let session_id = SessionId::new(persistent_id(&format!("tools-sess-{seq}")));
         let now_ms = now_unix_ms();
 
         let root_display = workspace_root.to_string_lossy().replace('\\', "/");
@@ -264,10 +253,7 @@ impl ChangeJournal {
             policy_json: json!({}),
             settings_json: json!({}),
             created_at_ms: now_ms,
-            event_id: EventId::new(persistent_id(
-                &format!("ev-tools-sess-{seq}"),
-                JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed),
-            )),
+            event_id: EventId::new(persistent_id(&format!("ev-tools-sess-{seq}"))),
             command: None,
         })?;
 
@@ -290,26 +276,9 @@ impl ChangeJournal {
         self.entries = entries;
     }
 
-    /// 从 harness-store 读回指定 BLAKE3 哈希的快照字节 / Read snapshot bytes from harness-store by BLAKE3 hash.
-    pub fn load_snapshot_bytes(&self, blake3_hash: &str) -> Result<Option<Vec<u8>>, ToolsError> {
-        Ok(self.store.get_blob(blake3_hash)?)
-    }
-
-    /// 第一阶段：写入工作区磁盘前，先将写前内容通过 harness-store 持久化为 BLAKE3 快照，
-    /// 若已绑定会话，同时落一条 phase = 'prepared' 的 file_change 审计记录。
-    /// Phase 1: Persist pre-write BLAKE3 blob in harness-store and record file_change phase='prepared'
-    /// (when session attached) before touching workspace disk.
+    /// Phase 1: stores the content before the write as a snapshot and, with a session, records the change as 'prepared',
+    /// before anything on the disk of the workspace changes.
     pub fn prepare_change(
-        &mut self,
-        batch_id: Option<u64>,
-        wp: &WorkspacePath,
-        operation: ChangeOperation,
-        before_bytes: Option<&[u8]>,
-    ) -> Result<usize, ToolsError> {
-        self.prepare_change_with_origin(batch_id, wp, operation, before_bytes, None)
-    }
-
-    pub(crate) fn prepare_change_with_origin(
         &mut self,
         batch_id: Option<u64>,
         wp: &WorkspacePath,
@@ -322,8 +291,7 @@ impl ChangeJournal {
             None => None,
         };
         let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let change_id =
-            ChangeId::new(persistent_id(&format!("chg-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let change_id = ChangeId::new(persistent_id(&format!("chg-{seq}")));
 
         if let Some(ctx) = &self.session_ctx {
             let ev_seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -341,10 +309,7 @@ impl ChangeJournal {
                     after_bytes: None,
                     unified_diff: String::new(),
                     phase: ChangePhase::Prepared.as_str().to_owned(),
-                    event_id: EventId::new(persistent_id(
-                        &format!("ev-fc-prep-{ev_seq}"),
-                        JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed),
-                    )),
+                    event_id: EventId::new(persistent_id(&format!("ev-fc-prep-{ev_seq}"))),
                     at_ms: now_unix_ms(),
                 },
                 bridge_origin.clone(),
@@ -404,8 +369,7 @@ impl ChangeJournal {
         if let Some(ctx) = &self.session_ctx {
             let entry = &self.entries[entry_idx];
             let ev_seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-            let event_id =
-                EventId::new(persistent_id(&format!("ev-fc-{ev_seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
+            let event_id = EventId::new(persistent_id(&format!("ev-fc-{ev_seq}")));
             let now_ms = now_unix_ms();
             match self.store.complete_prepared_file_change(CompletePreparedFileChangeRequest {
                 change_id: entry.change_id.clone(),
@@ -460,25 +424,6 @@ impl ChangeJournal {
         }
     }
 
-    /// 兼容旧调用的二阶段提交辅助方法：先标内存 Applied，再持久化到 store。
-    /// Two-step helper: mark Applied in memory first, then persist to harness-store.
-    pub fn commit_change(
-        &mut self,
-        entry_idx: usize,
-        before_bytes: Option<&[u8]>,
-        after_bytes: Option<&[u8]>,
-        unified_diff: String,
-    ) -> Result<(), ToolsError> {
-        if let Some(bytes) = after_bytes {
-            let after_blob = BlobRef::from_bytes(bytes, "application/octet-stream");
-            self.mark_applied_in_memory(entry_idx, after_blob, unified_diff.clone());
-        } else if let Some(entry) = self.entries.get_mut(entry_idx) {
-            entry.unified_diff = unified_diff.clone();
-            entry.phase = ChangePhase::Applied;
-        }
-        self.persist_applied_in_store(entry_idx, before_bytes, after_bytes, &unified_diff)
-    }
-
     /// 若写盘阶段失败，将内存与 SQLite 审计记录同时标为 uncertain（尽最大努力落盘）。
     /// Mark entry uncertain both in memory and in SQLite file_change (best-effort) on disk write failure.
     pub fn mark_uncertain(&mut self, entry_idx: usize) {
@@ -490,10 +435,7 @@ impl ChangeJournal {
 
         if let Some(ctx) = &self.session_ctx {
             let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-            let ev_id = EventId::new(persistent_id(
-                &format!("ev-fc-uncertain-{seq}"),
-                JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed),
-            ));
+            let ev_id = EventId::new(persistent_id(&format!("ev-fc-uncertain-{seq}")));
             let now_ms = now_unix_ms();
             let transitioned = self
                 .store
@@ -523,12 +465,6 @@ impl ChangeJournal {
                 );
             }
         }
-    }
-
-    /// 更新指定日志索引的预检状态；若绑定了会话上下文，同时追加一条 file.preflight 持久化事件。
-    /// Each change inherits the batch outcome; a check may span files or stop before reaching one.
-    pub fn set_preflight_status(&mut self, batch_id: u64, indices: &[usize], outcome: &PreflightOutcome) {
-        self.set_preflight_results(batch_id, indices, outcome, None);
     }
 
     pub(crate) fn set_preflight_results(
@@ -566,20 +502,14 @@ impl ChangeJournal {
             let _ = self.store.append_event_idempotent(
                 IdempotentCommand {
                     device_id,
-                    command_id: CommandId::new(persistent_id(
-                        &format!("cmd-preflight-{batch_id}-{seq}"),
-                        JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed),
-                    )),
+                    command_id: CommandId::new(persistent_id(&format!("cmd-preflight-{batch_id}-{seq}"))),
                     method: "file.preflight".to_owned(),
                     params_hash,
                     expected_seq: None,
                     created_at_ms: now_ms,
                 },
                 AppendEventRequest {
-                    event_id: EventId::new(persistent_id(
-                        &format!("ev-preflight-{batch_id}-{seq}"),
-                        JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed),
-                    )),
+                    event_id: EventId::new(persistent_id(&format!("ev-preflight-{batch_id}-{seq}"))),
                     stream_id: StreamId::new(ctx.session_id.as_str()),
                     event_type: "file.preflight".to_owned(),
                     event_version: 1,
@@ -772,10 +702,7 @@ impl ChangeJournal {
                     after_bytes: restored_before_bytes,
                     unified_diff: String::new(),
                     phase: ChangePhase::Restored.as_str().to_owned(),
-                    event_id: EventId::new(persistent_id(
-                        &format!("ev-fc-restore-{seq}"),
-                        JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed),
-                    )),
+                    event_id: EventId::new(persistent_id(&format!("ev-fc-restore-{seq}"))),
                     at_ms: now_unix_ms(),
                 })?;
             }
@@ -815,7 +742,7 @@ mod uuidv7_tests {
         let mut history = std::collections::BTreeSet::new();
         for _ in 0..2 {
             let workers: Vec<_> = (0..8)
-                .map(|_| std::thread::spawn(|| (0..1_000).map(|_| persistent_id("same-prefix", 0)).collect::<Vec<_>>()))
+                .map(|_| std::thread::spawn(|| (0..1_000).map(|_| persistent_id("same-prefix")).collect::<Vec<_>>()))
                 .collect();
             for worker in workers {
                 for id in worker.join().unwrap() {

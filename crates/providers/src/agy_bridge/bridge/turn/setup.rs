@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use harness_types::ProviderError;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -16,7 +16,7 @@ use super::super::super::{
     write_owned_session_agent,
 };
 use super::super::{ActiveAgyTurn, ActiveResident};
-use super::{timed_out, Launch, RunningTurn, Turn, TurnRequest};
+use super::{timed_out, Launch, RunningTurn, Turn, TurnRequest, REAP_LIMIT};
 use crate::bridge_turn::{TurnControl, TurnEvents, TurnSignals};
 use crate::{AgyMcpSessionEnv, BackendStream};
 
@@ -112,7 +112,7 @@ impl TurnStart {
         let Some(previous) = previous else { return Ok(()) };
         tokio::select! {
             _ = self.turn.cancel.cancelled() => Err(ProviderError::Cancelled),
-            _ = previous.supersede(self.turn.config.tool_grace_period + Duration::from_secs(2)) => Ok(()),
+            _ = previous.supersede(self.turn.config.tool_grace_period + REAP_LIMIT) => Ok(()),
         }
     }
 

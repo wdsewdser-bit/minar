@@ -117,6 +117,16 @@ impl TurnEvents {
     }
 }
 
+/// After a panic in the task of the turn the stream ends too, which looks like a complete answer.
+impl Drop for TurnEvents {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let message = "the task of the turn stopped before its end".to_owned();
+            self.fail(ProviderError::Transport { message, retryable: true });
+        }
+    }
+}
+
 struct ReceivedEvents(mpsc::UnboundedReceiver<TurnEvent>);
 
 impl Stream for ReceivedEvents {
@@ -137,16 +147,20 @@ mod tests {
     async fn a_turn_is_over_when_its_task_ends_or_panics() {
         for panics in [false, true] {
             let (control, signals) = TurnControl::new("run");
+            let (events, mut stream) = TurnEvents::channel();
             assert!(!control.is_over());
             assert!(!control.over_within(Duration::ZERO).await);
             let task = tokio::spawn(async move {
-                let _signals = signals;
+                let _held = (signals, events);
                 assert!(!panics, "a bug in the turn");
             });
             assert!(control.over_within(LONG).await, "panics: {panics}");
             assert!(control.is_over());
             assert_eq!(task.await.is_err(), panics);
             assert!(!control.stop(), "nobody listens any more");
+            let last = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
+            assert_eq!(matches!(last, Some(Err(ProviderError::Transport { retryable: true, .. }))), panics);
+            assert_eq!(last.is_none(), !panics);
         }
     }
 

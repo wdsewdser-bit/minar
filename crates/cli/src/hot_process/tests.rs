@@ -352,7 +352,7 @@ fn hot_process_dense_concurrent_commands_all_keep_their_results() {
         let outcome = command.join().unwrap();
         assert_eq!(outcome.exit_code, Some(0), "{:?}", outcome.warnings);
         assert!(outcome.stdout_truncated && outcome.stdout.text.ends_with("last line\n"));
-        assert!(outcome.stdout.raw.len() <= 64 * 1024);
+        assert!(outcome.stdout.text.len() <= 64 * 1024);
     }
     let _ = stop.send(());
     broker.join().unwrap();

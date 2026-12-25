@@ -186,7 +186,7 @@ async fn probe_cli(command: std::process::Command, timeout: Duration) -> Result<
         return Err(format!("{reason}；进程树清理未确认 / Process-tree cleanup unconfirmed"));
     }
     let status = outcome.exit_status.ok_or(CLI_PROBE_TIMEOUT)?;
-    Ok(CliProbeOutput { status, stdout: outcome.stdout.raw })
+    Ok(CliProbeOutput { status, stdout: outcome.stdout.text.into_bytes() })
 }
 
 async fn cli(program: &str, args: &[&str], channel: crate::ClaudeChannel, timeout: Duration) -> Result<String, String> {

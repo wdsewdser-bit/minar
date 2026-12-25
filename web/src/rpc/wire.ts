@@ -302,6 +302,8 @@ export interface McpConfig {
 export interface McpStateResponse {
   config: McpConfig;
   runtime: McpRuntimeState;
+  /** Why the stored settings cannot be read. No server runs then. */
+  config_error?: string;
 }
 
 export interface CacheKeepaliveConfig {

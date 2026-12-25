@@ -67,17 +67,20 @@ pub(super) const ROUTES: &[Route] = &[
                 json!({"events":events,"through_seq":through.to_string(),"next_cursor":events.last().and_then(|e|e.get("seq"))}),
             )
         }),
-    ),
+    )
+    .parallel(),
     Route::core(
         HistorySearch,
         Read,
         handler!(|server, _, _, params| super::history::search(&server.auth.store, params)),
-    ),
+    )
+    .parallel(),
     Route::core(
         LedgerEvidence,
         Read,
         handler!(|server, _, _, params| super::history::evidence(&server.auth.store, params)),
-    ),
-    Route::core(ToolContent, Read, handler!(|server, _, _, params| server.dispatcher.tool_content(params))),
-    Route::core(MessageContent, Read, handler!(|server, _, _, params| server.dispatcher.message_content(params))),
+    )
+    .parallel(),
+    Route::core(ToolContent, Read, handler!(|server, _, _, params| server.dispatcher.tool_content(params))).parallel(),
+    Route::core(MessageContent, Read, handler!(|server, _, _, params| server.dispatcher.message_content(params))).parallel(),
 ];

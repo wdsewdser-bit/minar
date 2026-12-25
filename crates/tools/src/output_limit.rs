@@ -32,12 +32,6 @@ pub fn bash_model_output(raw: &str) -> String {
     let Ok(Value::Object(mut value)) = serde_json::from_str(raw) else {
         return clip(raw, MODEL_CHARS);
     };
-    if value.get("error_context").is_some_and(Value::is_object)
-        && ["stdout", "stderr"].iter().any(|k| value.get(*k).and_then(Value::as_str).is_some_and(|s| !s.is_empty()))
-    {
-        value.remove("error_context");
-        value.remove("output");
-    }
     let text = serde_json::to_string(&value).unwrap_or_else(|_| raw.to_owned());
     if text.len() <= MODEL_CHARS || text.chars().nth(MODEL_CHARS).is_none() {
         return text;
@@ -50,7 +44,6 @@ pub fn bash_model_output(raw: &str) -> String {
         "timed_out",
         "cancelled",
         "evidence_handle",
-        "output_ref",
         "stdout_truncated",
         "stderr_truncated",
     ] {

@@ -220,13 +220,6 @@ pub fn collect_database_health(store: &Store, rpc_read_slots_available: usize) -
     }))
 }
 
-/// Read `build-info.json` synchronously (call only inside `spawn_blocking`).
-pub fn read_frontend_commit_sync(dist: &Path) -> Option<String> {
-    let raw = std::fs::read(dist.join("build-info.json")).ok()?;
-    let parsed: Value = serde_json::from_slice(&raw).ok()?;
-    parsed["web_commit"].as_str().map(str::to_owned)
-}
-
 /// Build the full `system.health` RPC response JSON.
 pub fn collect_system_health(
     store: &Store,

@@ -50,7 +50,6 @@ pub struct TraceFrameSnippet {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
     pub rev_short: String,
-    pub blake3: String,
     pub start_line: usize,
     pub end_line: usize,
     pub lines: Vec<String>,
@@ -141,15 +140,6 @@ fn is_external_dependency_path(raw_path: &str) -> bool {
         || norm.starts_with("<")
 }
 
-pub fn build_trace_bundle(
-    workspace_root: &Path,
-    output: &str,
-    evidence_ref: Option<BlobRef>,
-    opts: &TraceBundleOptions,
-) -> Option<TraceBundle> {
-    bundle_frames(workspace_root, extract_trace_frames(output), evidence_ref, opts)
-}
-
 fn bundle_frames(
     workspace_root: &Path,
     parsed_frames: Vec<ParsedTraceFrame>,
@@ -210,7 +200,7 @@ fn bundle_frames(
         let Ok(raw_bytes) = fs::read(&resolved.abs) else {
             continue;
         };
-        let (blake3, rev_short) = compute_blake3(&raw_bytes);
+        let (_, rev_short) = compute_blake3(&raw_bytes);
         let text = String::from_utf8_lossy(&raw_bytes);
         let all_lines: Vec<&str> = text.lines().collect();
         if all_lines.is_empty() || frame.line > all_lines.len() {
@@ -260,7 +250,6 @@ fn bundle_frames(
             line: frame.line,
             symbol: frame.symbol,
             rev_short,
-            blake3,
             start_line,
             end_line: actual_end,
             lines: snippet_lines,
@@ -367,6 +356,22 @@ pub fn project_trace_bundle<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bundle_stays_within_its_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let mut source = String::new();
+        let mut trace = String::from("Traceback (most recent call last):\n");
+        for i in 1..=20 {
+            source.push_str(&format!("x_{i} = '{}'\n", "a".repeat(120)));
+            trace.push_str(&format!("  File \"big.py\", line {i}, in fn_{i}\n"));
+        }
+        fs::write(root.path().join("big.py"), source).unwrap();
+        let limits = TraceBundleOptions { max_frames: 2, context_radius: 2, max_total_lines: 6, max_total_bytes: 512 };
+        let bundle = bundle_frames(root.path(), extract_trace_frames(&trace), None, &limits).unwrap();
+        assert!(bundle.truncated);
+        assert!(bundle.frames.len() <= 2 && bundle.total_lines <= 6 && bundle.total_bytes <= 512);
+    }
 
     #[test]
     fn the_places_of_every_runtime_are_found() {
