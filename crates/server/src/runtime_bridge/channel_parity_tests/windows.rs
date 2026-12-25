@@ -1,6 +1,7 @@
 //! A window keeps the tools it began with, and the prompt that names them, when an update of the service brings others.
 
 use super::*;
+use harness_runtime::{ContextAssemblyConfig, TowerEngine};
 use harness_store::meta;
 
 const MODES: [ToolSurfaceMode; 2] = [ToolSurfaceMode::Compact2, ToolSurfaceMode::ClassicTools];
@@ -73,6 +74,48 @@ async fn a_running_window_keeps_its_tools_when_an_update_changes_them_and_the_ne
             assert_eq!(named_by(f, &sid), line, "{mode:?} {channel:?}");
         }
     }
+    channels.gateway.abort();
+}
+
+/// What the actor stores when the bridge of the Claude SDK has opened a window inside a turn.
+fn the_bridge_opens_a_window(f: &Fixture, sid: &str) {
+    let switch = json!({
+        "backend_kind": "claude-bridge", "run_id": "r", "old_ref": "old", "new_ref": format!("new-{}", f.seq(sid)),
+        "token": "token", "input_tokens": 1, "forced": false, "system_prompt": null,
+    });
+    harness_runtime::rewind::execute_store_bridge_handoff(
+        &f.service.store,
+        &SessionId::new(sid),
+        &mut TowerEngine::new(ContextAssemblyConfig::default()),
+        &HarnessFeatures::default(),
+        &[],
+        0,
+        serde_json::from_value(switch).unwrap(),
+    )
+    .unwrap();
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_that_the_bridge_opened_inside_a_turn_keeps_its_tools_until_its_cache_is_gone() {
+    let channels = Channels::new().await;
+    let f = &channels.f;
+    let sid = channels.open(ClaudeSdk, "by-bridge", false).await;
+    let made = channels.turn(ClaudeSdk, &sid).await;
+    f.runs_finish(&sid, 1).await;
+    let older = began_with_an_older_version(f, &sid, &made);
+    for runs in [2, 4] {
+        the_bridge_opens_a_window(f, &sid);
+        for runs in [runs, runs + 1] {
+            assert_eq!(channels.turn(ClaudeSdk, &sid).await, older, "turn {runs}");
+            f.runs_finish(&sid, runs).await;
+        }
+    }
+    // Every window of such a session begins inside a turn. So the update has to come at another time.
+    let stream = sid.clone();
+    let hour = "UPDATE event SET at_ms=at_ms-3600000 WHERE stream_id=?1";
+    f.service.store.write_with(move |tx, _| Ok(tx.execute(hour, [stream])?)).unwrap();
+    assert_eq!(channels.turn(ClaudeSdk, &sid).await, made);
+    f.runs_finish(&sid, 6).await;
     channels.gateway.abort();
 }
 

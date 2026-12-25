@@ -14,6 +14,9 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
+/// How long the cache of a Claude conversation lives at most without a request.
+const CACHE_LIFE_MS: i64 = 3_600_000;
+
 /// Within one process only the user changes the tools of a session, with a switch or a server, and that is at once.
 static PROCESS: LazyLock<String> = LazyLock::new(|| format!("{}-{}", std::process::id(), auth::now_ms()));
 
@@ -59,6 +62,19 @@ impl Record {
     fn has_the_cache_of(&self, other: &Self) -> bool {
         (self.channel, &self.model, self.window) == (other.channel, &other.model, other.window)
             && self.switches.say_the_same_as(&other.switches)
+    }
+
+    /// The record as it stands for the current window. The bridge of the Claude SDK opens windows inside a turn, with the
+    /// tools of the turn, and nobody notes that. The next window of such a session comes from a turn again, so it would keep
+    /// its tools for good. It takes new ones when its cache is gone: then they cost nothing.
+    fn for_window(mut self, db: &rusqlite::Connection, session: &str, window: u64) -> rusqlite::Result<Option<Self>> {
+        if opened_by_bridge(db, session, window)? && !cache_may_live(db, session)? {
+            return Ok(None);
+        }
+        if self.window < window && only_bridge_opened_windows(db, session, self.window)? {
+            self.window = window;
+        }
+        Ok(Some(self))
     }
 }
 
@@ -107,17 +123,19 @@ impl Step {
     /// What the window goes on with, and its record if that has to be written.
     fn find_tools(&self, store: &Store, made: &[Value]) -> std::result::Result<(Kept, Option<Record>), StoreError> {
         let sid = &self.ids.session;
-        let (old, window, answered, features) = store.read_with(|db| {
+        let (old, recorded, window, answered, features) = store.read_with(|db| {
             let features = db.query_row("SELECT features_json FROM session WHERE id=?1", [sid], |row| row.get(0));
             // A record that this version cannot read is as good as none.
             let old: Option<Record> = meta::get(db, &record_key(sid)).ok().flatten();
             let window = window_of(db, sid)?;
-            Ok((old, window, has_an_answer(db, sid, window)?, features.optional()?.unwrap_or_default()))
+            let recorded = old.as_ref().map(|old| old.window);
+            let old = old.map(|old| old.for_window(db, sid, window)).transpose()?.flatten();
+            Ok((old, recorded, window, has_an_answer(db, sid, window)?, features.optional()?.unwrap_or_default()))
         })?;
         // A window is on record before its first answer, unless an older version began it that made no record. Its children
         // of AGY left nothing about their requests but the conversation that they go on with.
         let began_before = || answered || self.load_resume_ref().is_ok_and(|conversation| conversation.is_some());
-        let without_record = old.is_none() && began_before();
+        let without_record = recorded.is_none() && began_before();
         let record = Record {
             process: PROCESS.clone(),
             channel: self.plan.channel,
@@ -155,7 +173,7 @@ impl Step {
             None if same_list && (!is_new || without_record) => Some(self.older_line(store, window, offered)?),
             _ => Some(self.line_for(offered)),
         };
-        let write = is_new || (same_list && record.line != line);
+        let write = is_new || recorded != Some(record.window) || (same_list && record.line != line);
         if same_list {
             record.line.clone_from(&line);
         }
@@ -204,6 +222,40 @@ fn window_of(db: &rusqlite::Connection, session: &str) -> rusqlite::Result<u64> 
         [session],
         |row| row.get(0),
     )
+}
+
+/// Whether the bridge of the Claude SDK opened this window.
+fn opened_by_bridge(db: &rusqlite::Connection, session: &str, window: u64) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND seq=?2 AND type='context.bridge_handoff')",
+        (session, window),
+        |row| row.get(0),
+    )
+}
+
+/// Whether that bridge opened every window after this one. The actor notes such a window with two events of one epoch.
+fn only_bridge_opened_windows(db: &rusqlite::Connection, session: &str, after: u64) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM event w WHERE w.stream_id=?1 AND w.type='context.activated' AND w.seq>?2
+            AND json_extract(w.payload_json,'$.reason')='skeletal_handoff'
+            AND NOT EXISTS(SELECT 1 FROM event b WHERE b.stream_id=?1 AND b.type='context.bridge_handoff' AND b.seq>?2
+                AND json_extract(b.payload_json,'$.epoch_id')=json_extract(w.payload_json,'$.epoch_id')))",
+        (session, after),
+        |row| row.get(0),
+    )
+}
+
+/// Whether the provider may have the cache of a Claude conversation yet, by the last time a request can have gone out.
+fn cache_may_live(db: &rusqlite::Connection, session: &str) -> rusqlite::Result<bool> {
+    let last: Option<i64> = db
+        .query_row(
+            "SELECT at_ms FROM event WHERE stream_id=?1 AND type IN ('run.finished', 'usage.recorded', 'cache.keepalive')
+             ORDER BY seq DESC LIMIT 1",
+            [session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(last.is_some_and(|at_ms| auth::now_ms() - at_ms < CACHE_LIFE_MS))
 }
 
 /// Whether the model has answered a request of the window that this event opened.
