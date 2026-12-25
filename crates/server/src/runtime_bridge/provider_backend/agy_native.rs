@@ -140,7 +140,7 @@ async fn pin_tools(
     join_team(step);
     // A child has only the tools of its own list.
     let root = step.child.is_none();
-    let options = CatalogOptions { effort: root, jobs: root, claude_sdk: false };
+    let options = CatalogOptions { effort: root, jobs: root, child_budget: root, claude_sdk: false };
     let catalog = bridge_mcp.pin_catalog(&sid, &request.tools_schema, options).map_err(protocol_error)?;
     let (catalog, window) = step.window_of_client(catalog, Some(features)).await;
     harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);

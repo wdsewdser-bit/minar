@@ -53,8 +53,7 @@ async fn auto_background_keeps_the_same_execution_and_explicit_cancel_still_work
     let token = srv.register_session("jobs", PathBuf::from("."), runner.clone()).unwrap();
     srv.set_image_delivery("jobs", Some(store.clone()), false);
     let schema = harness_types::features::tool_surface(harness_types::features::ToolSurfaceMode::Compact2);
-    let catalog =
-        srv.pin_catalog("jobs", &schema, CatalogOptions { effort: false, jobs: true, claude_sdk: false }).unwrap();
+    let catalog = srv.pin_catalog("jobs", &schema, CatalogOptions { jobs: true, ..Default::default() }).unwrap();
     let run_code = catalog.tools.iter().find(|tool| tool["name"] == "run_code").unwrap();
     assert_eq!(run_code["inputSchema"]["properties"]["foreground_wait_ms"]["maximum"], 600_000);
     assert!(catalog
