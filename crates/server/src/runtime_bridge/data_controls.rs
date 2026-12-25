@@ -1,50 +1,43 @@
 //! Shared CLI/web model visibility and explicit provider tombstones.
 use super::*;
-impl ProviderRegistry {
+use std::collections::HashSet;
+
+/// Deleted providers and switched-off models. A list reads them once and asks for each of its entries.
+#[derive(Default)]
+pub(crate) struct Switches {
+    deleted_providers: HashSet<String>,
+    /// `provider/model`
+    disabled_models: HashSet<String>,
+}
+
+impl Switches {
+    fn load(c: &rusqlite::Connection) -> std::result::Result<Self, harness_store::StoreError> {
+        let mut switches = Self::default();
+        let mut q = c.prepare_cached(
+            "SELECT key, value_json FROM meta WHERE key GLOB 'provider_deleted:*' OR key GLOB 'model_enabled:*'",
+        )?;
+        let mut rows = q.query([])?;
+        while let Some(row) = rows.next()? {
+            let (key, value): (String, String) = (row.get(0)?, row.get(1)?);
+            if let Some(provider) = key.strip_prefix("provider_deleted:") {
+                switches.deleted_providers.insert(provider.to_owned());
+            } else if let Some(model) = key.strip_prefix("model_enabled:").filter(|_| value == "false") {
+                switches.disabled_models.insert(model.to_owned());
+            }
+        }
+        Ok(switches)
+    }
+
     pub(crate) fn provider_deleted(&self, id: &str) -> bool {
-        self.store()
-            .and_then(|s| {
-                s.read_with(|c| {
-                    Ok(c.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1)",
-                        [format!("provider_deleted:{id}")],
-                        |r| r.get::<_, bool>(0),
-                    )?)
-                })
-                .ok()
-            })
-            .unwrap_or(false)
+        self.deleted_providers.contains(id)
     }
+
+    /// A model is off when its own name or the name of its family is switched off.
     pub(crate) fn model_enabled(&self, provider: &str, model: &str) -> bool {
-        let folded = harness_providers::fold_model_id(model);
-        let check = |id: &str| {
-            self.store()
-                .and_then(|s| {
-                    s.read_with(|c| {
-                        Ok(c.query_row(
-                            "SELECT value_json FROM meta WHERE key=?1",
-                            [format!("model_enabled:{provider}/{id}")],
-                            |r| r.get::<_, String>(0),
-                        )
-                        .ok())
-                    })
-                    .ok()
-                    .flatten()
-                })
-                .as_deref()
-                != Some("false")
-        };
-        check(model) && (folded == model || check(folded))
+        let off = |id: &str| self.disabled_models.contains(&format!("{provider}/{id}"));
+        !off(model) && !off(harness_providers::fold_model_id(model))
     }
-    pub fn available_models(&self) -> Vec<ModelPoolItem> {
-        self.all_available_models()
-            .into_iter()
-            .filter(|m| {
-                !self.provider_deleted(m.provider_id.as_str())
-                    && self.model_enabled(m.provider_id.as_str(), &m.model_id)
-            })
-            .collect()
-    }
+
     pub(crate) fn selection_status(&self, provider: &str) -> &'static str {
         if self.provider_deleted(provider) {
             "provider_deleted"
@@ -53,6 +46,35 @@ impl ProviderRegistry {
         }
     }
 }
+
+impl ProviderRegistry {
+    pub(crate) fn switches(&self) -> Switches {
+        self.store().and_then(|store| store.read_with(Switches::load).ok()).unwrap_or_default()
+    }
+
+    pub(crate) fn provider_deleted(&self, id: &str) -> bool {
+        self.switches().provider_deleted(id)
+    }
+
+    pub(crate) fn model_enabled(&self, provider: &str, model: &str) -> bool {
+        self.switches().model_enabled(provider, model)
+    }
+
+    pub(crate) fn selection_status(&self, provider: &str) -> &'static str {
+        self.switches().selection_status(provider)
+    }
+
+    pub fn available_models(&self) -> Vec<ModelPoolItem> {
+        let switches = self.switches();
+        let mut models = self.all_available_models();
+        models.retain(|m| {
+            !switches.provider_deleted(m.provider_id.as_str())
+                && switches.model_enabled(m.provider_id.as_str(), &m.model_id)
+        });
+        models
+    }
+}
+
 impl RuntimeService {
     pub async fn model_set_enabled(&self, device: &Device, params: Value) -> Result<Value> {
         device.require(harness_types::DeviceScope::Manage)?;

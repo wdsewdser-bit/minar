@@ -90,11 +90,12 @@ impl RuntimeService {
         } else {
             Vec::new()
         })?;
+        let switches = self.registry.switches();
         for tier in tiers.as_array_mut().into_iter().flatten().chain(project_tiers.as_array_mut().into_iter().flatten())
         {
             for key in ["primary", "fallback"] {
                 if let Some(id) = tier[key]["provider_id"].as_str().map(str::to_owned) {
-                    tier[key]["selection_status"] = json!(self.registry.selection_status(&id));
+                    tier[key]["selection_status"] = json!(switches.selection_status(&id));
                 }
             }
         }
