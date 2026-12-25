@@ -250,7 +250,8 @@ impl WindowTurn {
         }
     }
 
-    pub(super) fn is_automatic(&self) -> bool {
+    /// The actor opens the next window. The other windows belong to a bridge of the Claude SDK, which does it itself.
+    pub(crate) fn is_automatic(&self) -> bool {
         self.backend == "automatic"
     }
 

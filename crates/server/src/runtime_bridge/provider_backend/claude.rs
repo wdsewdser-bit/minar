@@ -78,7 +78,7 @@ pub(super) async fn start(
     Ok(Box::pin(events))
 }
 
-/// The tools of one Claude turn: what the bridge offers, who may use the team, and the window it can hand over.
+/// The tools of one Claude turn: what the bridge offers, who may use the team, and the window it works in.
 struct TurnTools {
     endpoint: String,
     token: String,
@@ -86,7 +86,7 @@ struct TurnTools {
     catalog: PinnedBridgeCatalog,
     features: Option<HarnessFeatures>,
     window: Option<Arc<WindowTurn>>,
-    /// The catalog together with the tools of the window.
+    /// The catalog together with the tools of a window that the bridge can hand over itself inside the turn.
     window_catalog: Option<PinnedBridgeCatalog>,
     team_root: bool,
     team_member: bool,
@@ -166,8 +166,9 @@ impl TurnTools {
                 return Err(protocol_error("Automatic handoff requires an enabled Claude SDK window".into()));
             }
             None => {
-                catalog = step.keep_catalog(catalog).await;
-                None
+                let window;
+                (catalog, window) = step.window_between_turns(catalog).await;
+                window
             }
         };
         if fork.is_none() {
@@ -417,13 +418,14 @@ async fn turn_options(
 
     let live = claude.claude_session_id(sid);
     let native = live.as_deref().or(course.resumed()).filter(|_| !course.reset && course.rewind.is_none());
+    let own_window = tools.window.as_ref().filter(|window| !window.is_automatic());
     // Never fall back to sending a safety retry in the blocked native window.
-    if plan.safety_switch && (tools.window.is_none() || native.is_none()) {
+    if plan.safety_switch && (own_window.is_none() || native.is_none()) {
         return Err(ProviderError::Protocol {
             message: "安全拦截后无法切换新窗口，已停止重试 / Safety handoff unavailable; retry stopped".into(),
         });
     }
-    if let Some(window) = &tools.window {
+    if let Some(window) = own_window {
         let mut handoff = window.bridge_options(&tools.endpoint, native).await;
         if plan.safety_switch {
             handoff["safety_switch"] = json!(true);

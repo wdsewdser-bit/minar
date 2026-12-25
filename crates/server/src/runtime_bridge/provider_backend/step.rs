@@ -3,7 +3,7 @@
 use super::*;
 use crate::bridge_mcp::{window::WindowTurn, PinnedBridgeCatalog};
 use harness_runtime::StepDispatch;
-use harness_types::UsageBillingProfile as Profile;
+use harness_types::{UsageBillingProfile as Profile, WindowMode};
 
 /// An announced step. A channel turns it and its request into the events of an answer.
 pub(super) struct Step {
@@ -92,7 +92,7 @@ impl Step {
         self.plan.keeper.parents.lock().expect("cache parents").insert(self.ids.session.clone(), snapshot);
     }
 
-    /// The tools of a turn with those of its window, on a channel that opens a new window only between turns.
+    /// The tools of a turn with those of its window, when only the actor can open a new one, between two turns.
     pub(super) async fn window_between_turns(
         &self,
         catalog: PinnedBridgeCatalog,
@@ -100,7 +100,7 @@ impl Step {
         let Some(store) = self.store() else { return (catalog, None) };
         let (plan, sid) = (&self.plan, &self.ids.session);
         let mistake_notes = machine_mistake_notes_enabled(store);
-        let pinned = plan.bridge_mcp.pin_window_tools(sid, &catalog, plan.channel.window_mode(), mistake_notes);
+        let pinned = plan.bridge_mcp.pin_window_tools(sid, &catalog, WindowMode::BetweenTurns, mistake_notes);
         let Some((catalog, mistake_notes)) = pinned else { return (self.keep_catalog(catalog).await, None) };
         let catalog = self.keep_catalog(catalog).await;
         let window = WindowTurn::automatic(
