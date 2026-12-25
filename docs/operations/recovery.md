@@ -8,7 +8,7 @@ What to do when an update fails or the server does not start.
 
 | Situation | Read |
 | --- | --- |
-| The server does not answer | [Look first](#look-first) |
+| The server does not start or does not answer | [Look first](#look-first) |
 | A deployment refuses to start | [Messages of the deployment script](#messages-of-the-deployment-script) |
 | A hot update did not end with `switched` | [Results of a hot update](#results-of-a-hot-update) |
 | The server crashes again and again | [Crashes](#crashes) |
@@ -16,14 +16,34 @@ What to do when an update fails or the server does not start.
 
 ## Look first
 
+Open `http://127.0.0.1:8787/healthz` in the browser of this computer. If the answer contains `"ok":true`, the server runs. Otherwise read what it has
+written:
+
+| How the server was started | Where its messages are |
+| --- | --- |
+| `harness serve` in a terminal, or the shortcut that the installer made on Windows | In the window of the server |
+| In the background, by `harness` without arguments or by another command | `cli-serve.out` and `cli-serve.err` in the folder `logs` of the home directory |
+| As a service on Linux | `journalctl --user -u minar` |
+| As a service on macOS | `~/Library/Logs/minar.log` |
+| With the deployment script | In the folder `logs` of the home directory, in files that start with the port and the commit |
+
+A server that cannot start writes one line that begins with `harness:`. The usual ones:
+
+| The line contains | Reason and remedy |
+| --- | --- |
+| `os error 10048` on Windows, `os error 98` on Linux, `os error 48` on macOS | The port is in use, often by another Minar. End that program, or choose another port: `harness serve --port 8790` |
+| `config.json` | This file contains a mistake, and the message says where. Correct it and start again |
+| `unsupported migration version` | A newer version of Minar has changed this database. Install that version again, or use the [copy from before the update](backup.md#copies-made-before-an-update) |
+
+If the page shows only `Harness RPC v1`, the web interface has not been built: see [From source](../getting-started.md#from-source).
+
+For a deployed service, these commands show more:
+
 ```powershell
 .\scripts\harness-service.ps1 status
 Invoke-RestMethod http://127.0.0.1:8787/healthz
 Get-Content "$env:USERPROFILE\.harness\deploy-history.jsonl" -Tail 5
 ```
-
-The output of the server is in the `logs` folder of the home directory. A server that was started by the `harness` command writes `cli-serve.out` and
-`cli-serve.err`; a deployed one writes files that start with the port and the commit.
 
 ## Messages of the deployment script
 

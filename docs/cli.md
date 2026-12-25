@@ -68,9 +68,9 @@ Starts the server on `127.0.0.1:8787` and opens the web interface in your defaul
 | `--auth-dir DIR` | `~/.harness` | Main key of this computer |
 | `--config FILE` | `config.json` in the auth directory | Configuration file |
 | `--web-dist DIR` | found automatically | Folder of the web build |
-| `--lan` | off | Also listen on the private network addresses of this computer |
+| `--lan` | off | Also listen on the private network addresses of this computer, or only on the stored ones if there are any |
 | `--lan-address IP` | | Listen on this private IPv4 address. Can be repeated, up to 8 addresses |
-| `--save-lan` | off | Store the addresses in `config.json`, so that later starts listen on them too |
+| `--save-lan` | off | Store the addresses of this start in `config.json`. Later starts then listen on them without an option. To change them, name the new ones with `--lan-address` |
 | `--host HOST` | | Accept this extra host name in requests. Can be repeated |
 | `--origin ORIGIN` | | Accept requests from this extra web origin. Can be repeated |
 | `--keeper-ipc ENDPOINT` | | Connect to a keeper. Set by the deployment scripts |
@@ -213,6 +213,13 @@ Without an argument it prints the settings of the [cache keep-alive](context.md#
 
 ```bash
 harness cache-keepalive '{"max_idle_keepalives":0}'
+```
+
+PowerShell 7 takes this line as it is. The older shells of Windows need a backslash before each inner quotation mark, also for `--features-json`:
+
+```powershell
+harness cache-keepalive '{\"max_idle_keepalives\":0}'    # Windows PowerShell 5.1
+harness cache-keepalive "{\"max_idle_keepalives\":0}"    # cmd.exe
 ```
 
 ## Maintenance commands

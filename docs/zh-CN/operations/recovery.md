@@ -1,4 +1,4 @@
-<!-- source: docs/operations/recovery.md e839f3e18501 -->
+<!-- source: docs/operations/recovery.md ee55efe2d782 -->
 
 [English](../../operations/recovery.md)
 
@@ -10,7 +10,7 @@
 
 | 情况 | 请看 |
 | --- | --- |
-| 服务没有回应 | [先看一看](#先看一看) |
+| 服务起不来，或者没有回应 | [先看一看](#先看一看) |
 | 部署脚本不肯开始 | [部署脚本的消息](#部署脚本的消息) |
 | 热更新的结果不是 `switched` | [热更新的结果](#热更新的结果) |
 | 服务一再崩溃 | [反复崩溃](#反复崩溃) |
@@ -18,13 +18,33 @@
 
 ## 先看一看
 
+在这台电脑的浏览器里打开 `http://127.0.0.1:8787/healthz`。如果回答里有 `"ok":true`，说明服务在运行。否则看看它写了什么：
+
+| 服务是怎样启动的 | 它的消息在哪里 |
+| --- | --- |
+| 在终端里运行 `harness serve`，或者用安装脚本在 Windows 上建的快捷方式 | 在服务的窗口里 |
+| 在后台，由不带参数的 `harness` 或其他命令启动 | 主目录 `logs` 文件夹里的 `cli-serve.out` 和 `cli-serve.err` |
+| 在 Linux 上作为服务运行 | `journalctl --user -u minar` |
+| 在 macOS 上作为服务运行 | `~/Library/Logs/minar.log` |
+| 用部署脚本启动 | 主目录 `logs` 文件夹里，文件名以端口和提交号开头 |
+
+起不来的服务会写下一行以 `harness:` 开头的消息。常见的有：
+
+| 这一行里有 | 原因和办法 |
+| --- | --- |
+| Windows 上的 `os error 10048`，Linux 上的 `os error 98`，macOS 上的 `os error 48` | 端口已经被占用，往往是另一个 Minar。结束那个程序，或者换一个端口：`harness serve --port 8790` |
+| `config.json` | 这个文件里有错误，消息会指出位置。改正后再启动 |
+| `unsupported migration version` | 这个数据库被更新的 Minar 版本改过。重新安装那个版本，或者使用[更新前的副本](backup.md#更新前做的副本) |
+
+如果网页上只有 `Harness RPC v1`，说明网页界面还没有构建：见[从源码构建](../getting-started.md#从源码构建)。
+
+对于部署的服务，这些命令能显示更多：
+
 ```powershell
 .\scripts\harness-service.ps1 status
 Invoke-RestMethod http://127.0.0.1:8787/healthz
 Get-Content "$env:USERPROFILE\.harness\deploy-history.jsonl" -Tail 5
 ```
-
-服务的输出在主目录的 `logs` 文件夹里。用 `harness` 命令启动的服务写 `cli-serve.out` 和 `cli-serve.err`；部署的服务所写的文件，名字以端口和提交号开头。
 
 ## 部署脚本的消息
 
