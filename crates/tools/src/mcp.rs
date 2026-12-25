@@ -47,13 +47,13 @@ pub struct McpServerConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    /// 客户端请求超时时间（秒），默认 120s（按 HARNESS-INTEGRATION.md）。
+    /// How long a request may take, in seconds.
     #[serde(default = "default_mcp_timeout_secs")]
     pub timeout_secs: u64,
-    /// 可选工具白名单；为空表示暴露服务器返回的全部工具（排除 blocked_tools）。
+    /// The only tools that are offered. Empty: all that the server has, without the blocked ones.
     #[serde(default)]
     pub allowed_tools: Vec<String>,
-    /// 显式屏蔽的工具名列表（例如 seat_stop、host_real_input）。
+    /// Tools that are never offered.
     #[serde(default)]
     pub blocked_tools: Vec<String>,
 }
@@ -71,43 +71,6 @@ impl McpServerConfig {
 pub struct McpConfig {
     #[serde(default)]
     pub servers: BTreeMap<String, McpServerConfig>,
-}
-
-impl McpConfig {
-    /// 按 HARNESS-INTEGRATION.md 预置 Anode MCP 默认示例（默认不启用）。
-    pub fn default_with_anode_example() -> Self {
-        let mut servers = BTreeMap::new();
-        servers.insert(
-            "anode".to_owned(),
-            McpServerConfig {
-                enabled: false,
-                command: String::new(),
-                args: vec!["mcp".to_owned()],
-                env: BTreeMap::new(),
-                cwd: None,
-                timeout_secs: DEFAULT_MCP_TIMEOUT_SECS,
-                allowed_tools: vec![
-                    "anode_guide".into(),
-                    "seat_status".into(),
-                    "seat_lease".into(),
-                    "seat_capabilities".into(),
-                    "seat_run".into(),
-                    "seat_windows".into(),
-                    "seat_observe".into(),
-                    "seat_element".into(),
-                    "seat_wait".into(),
-                    "seat_screenshot".into(),
-                    "seat_click".into(),
-                    "seat_type".into(),
-                    "seat_key".into(),
-                    "seat_exec".into(),
-                    "seat_job".into(),
-                ],
-                blocked_tools: vec!["seat_stop".into(), "host_real_input".into()],
-            },
-        );
-        Self { servers }
-    }
 }
 
 pub fn validate_mcp_server_name(name: &str) -> Result<(), String> {

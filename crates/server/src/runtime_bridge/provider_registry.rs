@@ -54,7 +54,7 @@ impl ProviderRegistry {
             background_on_session_end: Default::default(),
             background_breakaway: Default::default(),
             store: Mutex::new(None),
-            mcp_settings_write: Mutex::new(()),
+            mcp_settings_error: Mutex::new(None),
             config_model_overrides: Mutex::new(BTreeMap::new()),
             prefetch_controls: Default::default(),
             makefun: Default::default(),
@@ -204,12 +204,10 @@ impl ProviderRegistry {
             .filter(harness_runtime::cache_keepalive::Settings::valid)
             .unwrap_or_default();
         *self.cache_keepalive.settings.lock().expect("cache settings") = keeper;
-        let _write = self.mcp_settings_write.lock().expect("MCP settings write");
-        let mcp_cfg = crate::mcp_settings::load_mcp_config_from_store(&store);
-        *self.store.lock().expect("registry_store") = Some(store);
+        *self.store.lock().expect("registry_store") = Some(store.clone());
         // Reset lazy agy_gateway so next access binds StoreImageResolver with the newly attached store.
         *self.agy_gateway.lock().expect("agy_gateway") = None;
-        self.mcp_host.apply_config_background(mcp_cfg);
+        self.start_stored_mcp_servers(&store);
     }
 
     pub(crate) fn store(&self) -> Option<Store> {

@@ -185,7 +185,8 @@ pub struct ProviderRegistry {
     keeper_tools: Mutex<Option<keeper_tools::KeeperToolServices>>,
     background_on_session_end: Mutex<harness_tools::BackgroundOnSessionEnd>,
     background_breakaway: AtomicBool,
-    pub(crate) mcp_settings_write: Mutex<()>,
+    /// Why the stored MCP settings cannot be used. Locked while the settings change.
+    pub(crate) mcp_settings_error: Mutex<Option<String>>,
     /// 由 RuntimeService 注入，用于持久化后端原生会话引用。
     /// Injected by RuntimeService to persist backend-native resume refs.
     store: Mutex<Option<Store>>,
