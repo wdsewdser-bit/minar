@@ -61,8 +61,9 @@ const guestCrypto = {
   timingSafeEqual: (a, b) => ask("timingSafeEqual", bytesToBase64(viewToBytes(a)), bytesToBase64(viewToBytes(b))).value,
   getHashes: () => ask("getHashes").value,
   getRandomValues(array) {
+    if (!_ArrayBuffer.isView(array)) throw new _TypeError('The "array" argument must be an integer-type TypedArray');
     // The name of a typed array of integers has "int" in it, whatever its size.
-    if (!_ArrayBuffer.isView(array) || !/int/i.test(array[_Symbol.toStringTag])) {
+    if (!/int/i.test(array[_Symbol.toStringTag])) {
       throw errorNamed("TypeMismatchError", "The data argument must be an integer-type TypedArray", 17);
     }
     if (array.byteLength > 65536) {

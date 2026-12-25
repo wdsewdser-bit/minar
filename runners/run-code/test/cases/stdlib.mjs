@@ -458,7 +458,7 @@ test("hashes and random values are made as in node", (t) =>
       return [crypto.timingSafeEqual(a, b), crypto.timingSafeEqual(a, Buffer.from("ac")), failure(() => crypto.timingSafeEqual(a, Buffer.from("a"))), each(["ab", null], (other) => crypto.timingSafeEqual(a, other))];
     },
     () =>
-      each([new Uint8Array(65537), new Float32Array(4), new DataView(new ArrayBuffer(2)), "x", undefined], (array) => crypto.getRandomValues(array)),
+      each([new Uint8Array(65537), new Float32Array(4), new DataView(new ArrayBuffer(2))], (array) => crypto.getRandomValues(array)),
     () =>
       each([new Uint16Array(65536 / 2), new Uint8Array(new ArrayBuffer(48), 16, 16), new BigInt64Array(8), new Int8Array(0)], (array) => [
         crypto.getRandomValues(array) === array,
@@ -476,6 +476,21 @@ test("hashes and random values are made as in node", (t) =>
       return results;
     },
   ]));
+
+// Not compared with node, which changed the name of this error: TypeMismatchError in 24.17, TypeError in 24.24.
+test("random values go only into a view", async (t) => {
+  const runner = await startRunner(t);
+  const run = () =>
+    [5, "x", undefined].map((array) => {
+      try {
+        return crypto.getRandomValues(array);
+      } catch (error) {
+        return error.name;
+      }
+    });
+  const { value } = await runner.run(`return (${run})();`);
+  assert.deepEqual(value, ["TypeError", "TypeError", "TypeError"]);
+});
 
 // biome-ignore format: a table, one case per line
 test("structuredClone copies what it can, and refuses the rest as in node", (t) =>
