@@ -83,6 +83,36 @@ test("Buffer writes no part of a character, and takes the elements of a typed ar
   assert.equal(value.u16, "3478");
 });
 
+test("Buffer reads and writes every kind of number as Node does", async (t) => {
+  const runner = await startRunner(t);
+  const value = await sameAsNode(
+    runner,
+    `
+      const kinds = [
+        ["UInt8", 1, 200], ["Int8", 1, -100],
+        ["UInt16", 2, 0xabcd], ["Int16", 2, -12345],
+        ["UInt32", 4, 0xdeadbeef], ["Int32", 4, -123456789],
+        ["Float", 4, -0.15625], ["Double", 8, Math.PI],
+        ["BigUInt64", 8, 0xfedcba9876543210n], ["BigInt64", 8, -1234567890123456789n],
+      ];
+      const results = {};
+      for (const [kind, size, number] of kinds) {
+        for (const order of size === 1 ? [""] : ["BE", "LE"]) {
+          for (const name of [kind + order, (kind + order).replace("UInt", "Uint")]) {
+            const buffer = Buffer.alloc(10);
+            const end = buffer["write" + name](number, 1);
+            const read = [buffer["read" + name](1), buffer["read" + name]()].map(String);
+            results[name] = [end, buffer.toString("hex"), ...read];
+          }
+        }
+      }
+      return results;
+    `,
+  );
+  assert.equal(Object.keys(value).length, 25);
+  assert.deepEqual(value.Uint16LE, [3, "00cdab00000000000000", "43981", "52480"]);
+});
+
 test("the old form new Buffer(..) takes text, a size and bytes", async (t) => {
   const runner = await startRunner(t);
   const { value } = await runner.run(`
