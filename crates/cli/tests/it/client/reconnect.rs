@@ -29,15 +29,19 @@ fn parsed(frame: &Message) -> Value {
 impl Proxy {
     /// The next connection of the client, and one to the server for it.
     async fn accept(&self) -> (WebSocketStream<TcpStream>, WsConn) {
-        let (stream, _) = self.listener.accept().await.unwrap();
-        let mut token = String::new();
-        let client = tokio_tungstenite::accept_hdr_async(stream, |request: &Request, mut reply: Response| {
-            token = request.headers()["authorization"].to_str().unwrap().replace("Bearer ", "");
-            reply.headers_mut().insert("sec-websocket-protocol", "harness.rpc.v1".parse().unwrap());
-            Ok(reply)
-        });
-        let client = client.await.unwrap();
-        (client, connect_token(self.server, &token).await)
+        loop {
+            let (stream, _) = self.listener.accept().await.unwrap();
+            let mut token = String::new();
+            let client = tokio_tungstenite::accept_hdr_async(stream, |request: &Request, mut reply: Response| {
+                token = request.headers()["authorization"].to_str().unwrap().replace("Bearer ", "");
+                reply.headers_mut().insert("sec-websocket-protocol", "harness.rpc.v1".parse().unwrap());
+                Ok(reply)
+            });
+            // A client that waited for too long has hung up. It comes again.
+            if let Ok(client) = client.await {
+                return (client, connect_token(self.server, &token).await);
+            }
+        }
     }
 
     /// Loses the connection as soon as the client has a part of the answer. Returns the place of this part.
@@ -66,7 +70,13 @@ impl Proxy {
         loop {
             tokio::select! {
                 frame = client.next() => {
-                    let Some(Ok(frame)) = frame else { return asked };
+                    let Some(Ok(frame)) = frame else {
+                        if !asked.is_empty() {
+                            return asked;
+                        }
+                        (client, server) = self.accept().await;
+                        continue;
+                    };
                     let call = parsed(&frame);
                     if call["method"] == "event.subscribe" {
                         asked.push(call["params"]["mode"].clone());

@@ -439,59 +439,40 @@ async fn ctrl_c_exit_confirmation_is_session_scoped_and_time_windowed() {
 }
 
 #[tokio::test]
-async fn reasoning_deferred_hydrates_full_text_and_falls_back_to_preview_notice() {
+async fn the_whole_reasoning_replaces_its_start_or_a_notice_says_why_not() {
     let (url, shared, server) = spawn_mock_rpc(vec!["a".into()]).await;
     let mut driver = Driver::connect(&url, "tok", std::env::current_dir().unwrap()).await.unwrap();
+    driver.receive().await.unwrap(); // subscription.synced
+    let finalized = |id: &str, start: &str| {
+        json!({"method": "event", "params": {
+            "event_id": format!("fin-{id}"),
+            "stream_id": "a",
+            "type": "message.finalized",
+            "data": {
+                "message_id": id,
+                "role": "assistant",
+                "text": "最终回答",
+                "reasoning": start,
+                "reasoning_deferred": true
+            }
+        }})
+    };
+    let reasoning = |driver: &Driver, id: &str| {
+        driver.state.sessions["a"].rows.iter().find(|row| row.id == id).unwrap().reasoning.clone()
+    };
 
-    // 1. Successful hydration fetches paginated field="reasoning".
-    let mut ev1 = json!({
-        "event_id": "fin-1",
-        "stream_id": "a",
-        "type": "message.finalized",
-        "data": {
-            "message_id": "m1",
-            "role": "assistant",
-            "text": "最终回答",
-            "reasoning": "截断预览...",
-            "reasoning_deferred": true
-        }
-    });
-    driver.hydrate(&mut ev1).await;
-    driver.state.event(&ev1);
-    let row1 = driver.state.sessions.get("a").unwrap().rows.iter().find(|r| r.id == "m1").unwrap();
-    assert_eq!(
-        row1.reasoning,
-        "第一段思考
-第二段完整思考"
-    );
+    driver.apply(finalized("m1", "截断预览...")).await.unwrap();
+    driver.receive().await.unwrap();
+    assert_eq!(reasoning(&driver, "m1"), "第一段思考\n第二段完整思考");
     let calls = shared.lock().unwrap().content_calls.clone();
-    assert_eq!(calls.len(), 2);
-    assert_eq!(calls[0]["field"], "reasoning");
-    assert_eq!(calls[0]["offset"], 0);
-    assert_eq!(calls[1]["offset"], 1);
+    let pages: Vec<_> = calls.iter().map(|call| (call["field"].as_str(), call["offset"].as_u64())).collect();
+    assert_eq!(pages, [(Some("reasoning"), Some(0)), (Some("reasoning"), Some(1))]);
 
-    // 2. Failed hydration keeps preview and appends truncation notice line.
     shared.lock().unwrap().fail_reasoning_content = true;
-    let mut ev2 = json!({
-        "event_id": "fin-2",
-        "stream_id": "a",
-        "type": "message.finalized",
-        "data": {
-            "message_id": "m2",
-            "role": "assistant",
-            "text": "最终回答2",
-            "reasoning": "思考开头预览",
-            "reasoning_deferred": true
-        }
-    });
-    driver.hydrate(&mut ev2).await;
-    driver.state.event(&ev2);
-    let row2 = driver.state.sessions.get("a").unwrap().rows.iter().find(|r| r.id == "m2").unwrap();
-    assert_eq!(
-        row2.reasoning,
-        "思考开头预览
-(long reasoning, only its start is shown)"
-    );
+    driver.apply(finalized("m2", "思考开头预览")).await.unwrap();
+    driver.receive().await.unwrap();
+    assert_eq!(reasoning(&driver, "m2"), "思考开头预览\n(long reasoning, only its start is shown)");
+    assert!(driver.state.notice.contains("the full thinking could not be read"), "{}", driver.state.notice);
 
     drop(driver);
     server.abort();
@@ -879,6 +860,8 @@ fn page_up_clamps_scroll_debt_and_page_down_responds_immediately() {
     }
     let top_scroll = tall.scroll;
     assert!(top_scroll > 0 && top_scroll < 200, "unexpected clamped top_scroll={top_scroll}");
+    let top = snapshot(&tall, 100, 24);
+    assert!(top.contains("Question 0") && top.contains("Answer 0"), "the start cannot be reached:\n{top}");
 
     // Another 20 PageUp presses must NOT add any scroll debt beyond top_scroll.
     for _ in 0..20 {
