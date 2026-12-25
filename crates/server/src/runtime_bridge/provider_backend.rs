@@ -696,7 +696,7 @@ impl ProviderRegistry {
                 ChannelKind::ClaudeSdk | ChannelKind::ClaudeInteractive => {
                     claude::start(step, request, input_control, cancel).await
                 }
-                ChannelKind::AgyCli => agy_native::start(step, request, input_control, cancel).await,
+                ChannelKind::AgyCli => agy_native::start(step, request, dispatch, input_control, cancel).await,
                 ChannelKind::AgyGateway => agy_gateway::start(step, request, dispatch, cancel).await,
                 ChannelKind::Anthropic | ChannelKind::Responses | ChannelKind::Chat | ChannelKind::ChatGpt => {
                     native_api::start(step, request, stable_prefix, dispatch, input_control, cancel).await

@@ -3,10 +3,12 @@
 
 use super::*;
 use crate::bridge_mcp::CatalogOptions;
+use harness_providers::tool_activity::ToolActivity;
 
 pub(super) async fn start(
     mut step: Step,
     mut request: PreparedRequest,
+    dispatch: Option<Arc<harness_runtime::StepDispatch>>,
     input_control: Arc<harness_runtime::TurnInputControl>,
     cancel: CancellationToken,
 ) -> StepResult<ModelStream> {
@@ -24,7 +26,9 @@ pub(super) async fn start(
         .ok_or_else(|| ProviderError::CapabilityUnsupported { capability: "agy_bridge".to_owned() })?;
     let sid = step.ids.session.clone();
     let features = step.store().and_then(|store| session_features(store, &sid).ok().flatten()).unwrap_or_default();
-    let (mcp_env, workspace) = pin_tools(&step, &mut request, &features, input_control, cancel.clone()).await?;
+    let control = input_control.clone();
+    let (mcp_env, workspace) = pin_tools(&step, &mut request, &features, control, cancel.clone()).await?;
+    let activity = mcp_env.tool_activity.clone();
     let conversation = go_on(&step, &agy, &mut request).await?;
 
     let resident = features.agy_resident;
@@ -35,6 +39,10 @@ pub(super) async fn start(
     if !resident || !agy.has_resident_process(&sid) {
         step.warn(json!({"code":"AGY_STARTING","message":"AGY 回合已提交；启动或输出超时将失败，可重试 / AGY request submitted; bounded startup and output waits"})).await;
     }
+    // The prompt of this turn holds the inputs of a child; no other turn has any, see `Step::place_inputs`.
+    if let Some(dispatch) = dispatch.filter(|_| step.child.is_some()) {
+        dispatch.begin()?;
+    }
     let events = agy
         .run_turn_with_options(
             &sid,
@@ -44,13 +52,43 @@ pub(super) async fn start(
             request.system_layers,
             &conversation.prompt,
             harness_providers::AgyTurnOptions { mcp_env: Some(mcp_env), resident },
-            cancel,
+            cancel.clone(),
         )
         .await?;
+    let events = end_for_input(events, input_control, activity, cancel);
     let resume_ref_of: backend_streams::ResumeRefOf =
         Arc::new(|raw: &str| Some(raw.trim().to_owned()).filter(|s| !s.is_empty()));
     let answer = step.cli_events(events, conversation.resume_ref, resume_ref_of, conversation.activation);
     Ok(step.into_events(answer))
+}
+
+/// Ends the turn of the tool between two tool calls when the next step has an input for the model: the tool reads its
+/// prompt only once, at the start.
+fn end_for_input(
+    events: BackendStream,
+    input_control: Arc<harness_runtime::TurnInputControl>,
+    activity: ToolActivity,
+    cancel: CancellationToken,
+) -> BackendStream {
+    let state = (events, input_control, activity, cancel, false);
+    Box::pin(futures_util::stream::unfold(state, |(mut events, control, activity, cancel, mut answered)| async move {
+        loop {
+            let between_tools = async {
+                control.step_has_to_end().await;
+                activity.wait_inactive().await;
+            };
+            tokio::select! {
+                event = events.next() => {
+                    let event = event?;
+                    // Until the model answers, the conversation may not hold the task yet.
+                    answered |= matches!(&event, Ok(BackendEvent::Model(event))
+                        if !matches!(event, ModelEvent::NativeItemCaptured { .. }));
+                    return Some((event, (events, control, activity, cancel, answered)));
+                }
+                () = between_tools, if answered && !cancel.is_cancelled() => cancel.cancel(),
+            }
+        }
+    }))
 }
 
 /// The tools of this turn as the MCP server of the tool offers them, and the workspace they work in.

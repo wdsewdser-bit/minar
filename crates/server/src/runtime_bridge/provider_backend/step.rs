@@ -190,8 +190,9 @@ impl Step {
     }
 
     /// Inputs that arrived at a tool boundary of this turn: an API request carries them, a CLI must not get them twice.
+    /// For a child on a CLI this step starts because of them.
     fn place_inputs(&self, dispatch: &StepDispatch, request: &mut PreparedRequest) {
-        if self.plan.channel.calls_tools_itself() {
+        if self.plan.channel.calls_tools_itself() && self.child.is_none() {
             dispatch.remove_planned_messages(&mut request.messages);
             return;
         }

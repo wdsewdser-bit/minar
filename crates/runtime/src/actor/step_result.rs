@@ -123,7 +123,7 @@ where
     }
 
     async fn on_step_failed(&mut self, mut turn: ActiveTurn, failure: StepFailure) {
-        let StepFailure { error, text, reasoning_text, .. } = failure;
+        let StepFailure { error, text, reasoning_text, native_items, .. } = failure;
         // The provider keeps the cache of the last request that worked.
         self.pending_cache_request = None;
         let (ran_tools, stop) = self.absorb_native_tools(&mut turn).await;
@@ -132,7 +132,7 @@ where
             return;
         }
         if matches!(error, ProviderError::Cancelled) {
-            self.on_step_cut(turn, text, reasoning_text).await;
+            self.on_step_cut(turn, text, reasoning_text, native_items).await;
             return;
         }
         let message = error.to_string();
@@ -152,19 +152,30 @@ where
         self.finish_turn(turn, RunStatus::Failed, Some(message)).await;
     }
 
-    /// The step was ended although nobody cancelled the turn. That is how a native run comes to a new window.
-    async fn on_step_cut(&mut self, mut turn: ActiveTurn, text: String, reasoning: String) {
+    /// The step was ended although nobody cancelled the turn. That is how a native run comes to a new window, and a
+    /// delegated one to an input.
+    async fn on_step_cut(
+        &mut self,
+        mut turn: ActiveTurn,
+        text: String,
+        reasoning: String,
+        native_items: Vec<harness_types::NativeItem>,
+    ) {
         let (known, next_seq) = (turn.messages.len(), self.next_msg_seq);
         let blocks = reply_blocks(reasoning.clone(), text.clone());
         if !blocks.is_empty() {
-            self.push_assistant_message(&mut turn, blocks, Vec::new());
+            self.push_assistant_message(&mut turn, blocks, native_items);
         }
-        let failed = match self.maybe_roll_over(&mut turn, Boundary::NativeStep).await {
+        let asked = self.maybe_roll_over(&mut turn, Boundary::NativeStep).await;
+        let failed = match asked.map(|asked| asked || self.next_input_joins(&turn)) {
             Ok(true) => {
                 append_paragraph(&mut turn.reasoning_text, &reasoning);
                 append_paragraph(&mut turn.assistant_text, &text);
                 match self.step_limit_reached(&turn) {
-                    None => return self.go_on(turn).await,
+                    None => {
+                        turn.tool_boundary = true;
+                        return self.go_on(turn).await;
+                    }
                     reason => reason,
                 }
             }
