@@ -44,14 +44,10 @@ impl Step {
         if let Some(dispatch) = dispatch {
             step.place_inputs(dispatch, request);
         }
-        if !step.plan.channel.is_claude() {
-            if step.plan.auto_handoff.is_some() {
-                return Err(ProviderError::Protocol { message: "Automatic handoff requires Claude SDK".into() });
-            }
-            step.plan.bridge_mcp.update_access(&step.ids.session, |access| {
-                (access.team_root, access.team_child, access.team_lead) = (false, false, false)
-            });
+        if step.plan.auto_handoff.is_some() && !step.plan.channel.is_claude() {
+            return Err(ProviderError::Protocol { message: "Automatic handoff requires Claude SDK".into() });
         }
+        step.join_team();
         Ok(step)
     }
 

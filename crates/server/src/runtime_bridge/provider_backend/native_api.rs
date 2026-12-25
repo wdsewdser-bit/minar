@@ -80,8 +80,7 @@ pub(super) async fn start(
 /// that waits may be left behind.
 pub(super) fn team_offer(step: &Step, request: &mut PreparedRequest) -> StepResult<Option<(i64, Message)>> {
     let sid = &step.ids.session;
-    let member = step.child.as_ref().is_some_and(|child| child.native_team);
-    let Some(store) = step.store().filter(|_| step.ultra_root || member) else {
+    let Some(store) = step.store().filter(|_| step.team().joined()) else {
         return Ok(None);
     };
     let offer = store

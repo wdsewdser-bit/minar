@@ -26,7 +26,9 @@ pub(super) async fn prepare_tools(
         let features = session_features(store, sid).ok().flatten();
         bridge_mcp.bind_api_window(sid, &mut request.tools_schema, turn, features.as_ref());
     }
-    join_team(step, request);
+    // An Ultra session may start on an API tier on purpose.
+    let team = step.team();
+    crate::bridge_mcp::team::extend_native_schema(&mut request.tools_schema, team.root, team.member, team.lead);
     let Some(made) = request.tools_schema["tools"].as_array() else { return };
     let kept = step.keep_tools(made).await;
     if let Some(tools) = kept.tools {
@@ -35,17 +37,6 @@ pub(super) async fn prepare_tools(
     if let Some(line) = kept.line {
         name_tools(request, stable_prefix, &line);
     }
-}
-
-/// Gives a member of an Ultra team its tools. An Ultra session may start on an API tier on purpose.
-fn join_team(step: &Step, request: &mut PreparedRequest) {
-    let root = step.ultra_root;
-    let member = step.child.as_ref().is_some_and(|child| child.native_team);
-    let lead = step.child.as_ref().is_some_and(|child| child.team_lead);
-    step.plan.bridge_mcp.update_access(&step.ids.session, |access| {
-        (access.team_root, access.team_child, access.team_lead) = (root, member, lead)
-    });
-    crate::bridge_mcp::team::extend_native_schema(&mut request.tools_schema, root, member, lead);
 }
 
 /// Names the tools in the prompt, which was assembled before some of them were bound (window, jobs, team).

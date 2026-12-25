@@ -360,6 +360,10 @@ pub(super) fn ask(f: &Fixture, root: &str, text: &str) {
     let text = text.to_owned();
     f.service.store.write_with(move |tx, _| harness_store::team::ask(tx, "author", "author", &root, &text)).unwrap();
 }
+/// Whether the model of a session has read everything that its team wrote to it.
+pub(super) fn has_read_all(f: &Fixture, sid: &str) -> bool {
+    f.service.store.read_with(|db| harness_store::team::offer(db, sid)).unwrap().is_none()
+}
 /// What a test waits for: a condition, or a value that is there at some point.
 pub(super) trait Awaited {
     type Value;

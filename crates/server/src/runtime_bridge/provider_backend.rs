@@ -17,6 +17,7 @@ mod native_api;
 mod plan;
 mod stable_tools;
 mod step;
+mod team;
 
 #[cfg(test)]
 use agy_route::agy_route_key;

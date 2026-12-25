@@ -51,14 +51,6 @@ impl Case {
     fn switches_only_between_turns(&self) -> bool {
         self.features.enable_skeletal_handoff && !self.features.enable_claude_in_turn_handoff
     }
-
-    fn has_children(&self) -> bool {
-        self.features.enable_subagents
-    }
-
-    fn is_ultra(&self) -> bool {
-        self.ultra
-    }
 }
 
 struct Allowed {
@@ -86,22 +78,6 @@ const ALLOWED: &[Allowed] = &[
         when: Case::any,
         differences: &["deploy_hot is missing"],
         reason: "it was added for the Claude SDK only",
-    },
-    Allowed {
-        channels: &[ClaudeInteractive],
-        when: Case::has_children,
-        differences: &["subagent: /properties/done_when is missing", "subagent: /properties/max_rollovers is missing"],
-        reason: "they were added for the other channels only",
-    },
-    Allowed {
-        channels: &[ClaudeInteractive],
-        when: Case::is_ultra,
-        differences: &[
-            "subagent: /properties/kind is missing",
-            "subagent: /properties/team_card is missing",
-            "team is missing",
-        ],
-        reason: "a session on these channels cannot lead a team",
     },
 ];
 

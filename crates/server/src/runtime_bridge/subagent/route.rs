@@ -170,14 +170,13 @@ impl SessionToolRunner {
     }
 }
 
-/// Whether the children that `parent` starts on this provider can hold a team card. The command line of Claude and the
-/// gateway of AGY have no team tool.
+/// Whether the children that `parent` starts on this provider can hold a team card: a channel that cannot run has none.
 fn runs_team_members(registry: &ProviderRegistry, provider: &str, parent: &str) -> bool {
     use harness_types::ChannelKind;
     registry.get_provider(provider).is_some_and(|entry| match registry.channel_of(&entry.kind, Some(parent)) {
-        ChannelKind::ClaudeSdk => registry.claude_bridge().is_some(),
+        ChannelKind::ClaudeSdk | ChannelKind::ClaudeInteractive => registry.claude_bridge().is_some(),
         ChannelKind::AgyCli => registry.agy_bridge().is_some(),
-        ChannelKind::ClaudeInteractive | ChannelKind::AgyGateway => false,
+        ChannelKind::AgyGateway => true,
         ChannelKind::Anthropic | ChannelKind::Responses | ChannelKind::Chat | ChannelKind::ChatGpt => {
             entry.provider.is_some()
         }

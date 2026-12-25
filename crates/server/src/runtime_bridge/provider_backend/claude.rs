@@ -1,12 +1,12 @@
 //! A step over the Claude bridge: the Agent SDK, or the interactive CLI on the subscription of the user.
 
 use super::*;
-use crate::bridge_mcp::CatalogOptions;
-use crate::bridge_mcp::{window::WindowTurn, PinnedBridgeCatalog};
+use crate::bridge_mcp::{team::TeamNews, window::WindowTurn, CatalogOptions, PinnedBridgeCatalog};
 use harness_providers::claude_bridge::ClaudeContextHandoff;
 use harness_runtime::{ContextSpecPayload, TurnInputControl};
 use harness_types::{events::ContextActivationReason, UsageBillingProfile};
 use std::path::{Path, PathBuf};
+use team::{confirm_news, Team};
 
 pub(super) async fn start(
     mut step: Step,
@@ -40,10 +40,12 @@ pub(super) async fn start(
     }
 
     let interactive = step.plan.channel == ChannelKind::ClaudeInteractive;
+    // The SDK asks for the news of the team itself, after every batch of tool calls.
+    let news = if interactive { step.team_news(&mut request)? } else { None };
     let tools = TurnTools::pin(&step, &mut request, interactive, agent_turn).await?;
     let offered = tools.window_catalog.clone().unwrap_or_else(|| tools.catalog.clone());
     step.remember_parent(&request, interactive.then_some("claude_interactive_cli_unsupported"), Some(offered));
-    let access = tools.access(&step, &claude, input_control, &cancel)?;
+    let access = tools.access(&step, &claude, input_control, news.clone(), &cancel)?;
     let course = Course::settle(&step, &claude, &mut request, &tools.workspace).await?;
     let options = turn_options(&step, &claude, &request, &tools, access, &course).await?;
 
@@ -59,6 +61,7 @@ pub(super) async fn start(
             cancel,
         )
         .await?;
+    let events = confirm_news(events, news);
     let resume_ref_of: backend_streams::ResumeRefOf = {
         let sid = step.ids.session.clone();
         Arc::new(move |_raw: &str| claude.claude_session_id(&sid))
@@ -88,9 +91,7 @@ struct TurnTools {
     window: Option<Arc<WindowTurn>>,
     /// The catalog together with the tools of a window that the bridge can hand over itself inside the turn.
     window_catalog: Option<PinnedBridgeCatalog>,
-    team_root: bool,
-    team_member: bool,
-    team_lead: bool,
+    team: Team,
 }
 
 impl TurnTools {
@@ -99,17 +100,6 @@ impl TurnTools {
         let (plan, sid, bridge_mcp) = (&step.plan, &step.ids.session, &step.plan.bridge_mcp);
         let (endpoint, token, workspace) = bridge_mcp.session_env(sid).map_err(protocol_error)?;
         let child = step.child.as_ref().and_then(|child| child.claude.as_ref());
-        let team_member = !interactive && child.is_some_and(|child| child.team);
-        let team_lead = !interactive && step.child.as_ref().is_some_and(|child| child.team_lead);
-        let team_root = !interactive && step.ultra_root;
-        bridge_mcp.update_access(sid, |access| {
-            access.team_root = team_root;
-            access.team_child = team_member;
-            access.team_lead = team_lead;
-        });
-        if team_root || team_member {
-            bridge_mcp.set_team_dispatcher(sid, &plan.dispatcher);
-        }
 
         let fork = child.and_then(|child| child.fork_catalog.as_ref());
         let schema = &request.tools_schema;
@@ -118,7 +108,7 @@ impl TurnTools {
             (None, Some(_)) => bridge_mcp.pin_tools(sid, schema),
             (None, None) => {
                 let (effort, sdk) = (plan.claude_supports_effort, !interactive);
-                let options = CatalogOptions { effort, jobs: true, child_budget: sdk, claude_sdk: sdk };
+                let options = CatalogOptions { effort, jobs: true, child_budget: true, claude_sdk: sdk };
                 bridge_mcp.pin_catalog(sid, schema, options)
             }
         }
@@ -175,18 +165,7 @@ impl TurnTools {
         if let Some(line) = line.filter(|_| fork.is_none()) {
             harness_context::set_tool_surface_line(&mut request.system_layers, &line);
         }
-        Ok(Self {
-            endpoint,
-            token,
-            workspace,
-            catalog,
-            features,
-            window,
-            window_catalog,
-            team_root,
-            team_member,
-            team_lead,
-        })
+        Ok(Self { endpoint, token, workspace, catalog, features, window, window_catalog, team: step.team() })
     }
 
     /// How the bridge reaches these tools, and where it asks for new inputs at a tool boundary.
@@ -195,6 +174,7 @@ impl TurnTools {
         step: &Step,
         claude: &ClaudeBridge,
         input_control: Arc<TurnInputControl>,
+        news: Option<Arc<TeamNews>>,
         cancel: &CancellationToken,
     ) -> StepResult<(ClaudeMcpSessionEnv, Option<String>)> {
         let bridge_mcp = Arc::clone(&step.plan.bridge_mcp);
@@ -220,7 +200,7 @@ impl TurnTools {
         let env = ClaudeMcpSessionEnv {
             readonly,
             allow_session_logs: readonly,
-            disable_subagent: child.is_some() && !forked && !self.team_lead,
+            disable_subagent: child.is_some() && !forked && !self.team.lead,
             disable_browser: child.is_some_and(|child| !child.parent_browser_enabled || readonly),
             catalog_id: Some(self.catalog.id.clone()),
             catalog_tools: self
@@ -235,6 +215,7 @@ impl TurnTools {
             on_turn_tool_cancel: Some(Arc::new(move |tool_cancel| {
                 bridge_mcp.bind_bridge_turn(&sid, run.clone(), &cancel, tool_cancel, scope.clone());
                 bridge_mcp.set_bridge_window(&sid, window.clone());
+                bridge_mcp.set_team_news(&sid, news.clone());
             })),
         };
         Ok((env, input_boundary))
@@ -439,10 +420,10 @@ async fn turn_options(
         options.context_handoff = Some(ClaudeContextHandoff(handoff));
     }
     options.input_boundary_endpoint = input_boundary_endpoint;
-    options.team_updates_endpoint =
-        (tools.team_member || tools.team_root).then(|| tools.endpoint.replace("/mcp/tool", "/mcp/team-updates"));
+    options.team_updates_endpoint = (plan.channel == ChannelKind::ClaudeSdk && tools.team.joined())
+        .then(|| tools.endpoint.replace("/mcp/tool", "/mcp/team-updates"));
     options.team_resume = child.is_some_and(|child| child.team_resume);
-    options.team_root = tools.team_root;
+    options.team_root = tools.team.root;
     if let Some((anchor, added)) = &course.rewind {
         options.resume_session_at = Some(anchor.clone());
         options.system_squash = Some(added.clone());
