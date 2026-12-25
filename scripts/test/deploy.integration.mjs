@@ -30,6 +30,19 @@ function production() {
     "@(Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq 8787 | Sort-Object LocalAddress | Select-Object LocalAddress,OwningProcess) | ConvertTo-Json -Compress",
   );
 }
+/**
+ * The deployed server must not use anything of the installed one: neither its home, nor the logins, which the credential
+ * manager of Windows keeps under one name for every home. A build for tests has another name for them.
+ */
+function isolated(selectedHome) {
+  const inherited = Object.entries(process.env).filter(([name]) => !/^(HARNESS|MINAR|AGY_GW)_/i.test(name));
+  return {
+    ...Object.fromEntries(inherited),
+    HARNESS_HOME: selectedHome,
+    HARNESS_DEPLOY_BACKUP_ROOT: path.join(root, "backups"), // the default is a shared folder
+    RUSTFLAGS: '--cfg feature="test-support"',
+  };
+}
 const productionBefore = production();
 summary.productionBefore = JSON.parse(productionBefore);
 async function deploy(commit, extras = [], expected = 0, selectedHome = home) {
@@ -49,6 +62,9 @@ async function deploy(commit, extras = [], expected = 0, selectedHome = home) {
     selectedHome,
     "-ReleaseRoot",
     releases,
+    // Not the folder of real deployments: they would have to build everything again without RUSTFLAGS.
+    "-TargetDir",
+    path.join(root, "target"),
     "-LanAddress",
     "none",
     "-SkipCliInstall",
@@ -57,11 +73,7 @@ async function deploy(commit, extras = [], expected = 0, selectedHome = home) {
     ...extras,
   ];
   const output = [];
-  // Backups default to a shared root outside the test home; keep them inside it.
-  const child = spawn("powershell.exe", args, {
-    windowsHide: true,
-    env: { ...process.env, HARNESS_DEPLOY_BACKUP_ROOT: path.join(root, "backups") },
-  });
+  const child = spawn("powershell.exe", args, { windowsHide: true, env: isolated(selectedHome) });
   child.stdout.on("data", (data) => {
     output.push(data);
     process.stdout.write(data);
