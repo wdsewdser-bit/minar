@@ -176,13 +176,13 @@ const CHECK: &str = r#"{"name":"scan", "model":"agy/gemini-4-hydrogen-low", "con
 
 /// What the model does in a turn of the CLI that never ends.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Begins {
+pub(super) enum Begins {
     WithWords,
     /// As in the recordings of the CLI: the first reply is often only a call.
     WithACall,
 }
 
-fn push_endless_turn(mock: &AgyMock, begins: Begins) {
+pub(super) fn push_endless_turn(mock: &AgyMock, begins: Begins) {
     let mut reply = json!({"step_type":"agent_response", "state":"DONE", "step_index":0,
         "usage":{"input_tokens":7, "output_tokens":3, "cache_read_tokens":2, "thinking_tokens":1}});
     let call = |state: &str| {
