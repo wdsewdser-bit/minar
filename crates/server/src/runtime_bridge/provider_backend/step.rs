@@ -1,6 +1,7 @@
 //! A step on its way to a channel: the run it belongs to, how it is announced, and what every channel does alike.
 
 use super::*;
+use crate::bridge_mcp::{window::WindowTurn, PinnedBridgeCatalog};
 use harness_runtime::StepDispatch;
 use harness_types::UsageBillingProfile as Profile;
 
@@ -73,7 +74,7 @@ impl Step {
         &self,
         request: &PreparedRequest,
         no_fork: Option<&str>,
-        catalog: Option<crate::bridge_mcp::PinnedBridgeCatalog>,
+        catalog: Option<PinnedBridgeCatalog>,
     ) {
         let snapshot = crate::cache_keepalive::ParentTurnSnapshot {
             provider_id: request.provider_id.0.clone(),
@@ -89,6 +90,28 @@ impl Step {
             catalog,
         };
         self.plan.keeper.parents.lock().expect("cache parents").insert(self.ids.session.clone(), snapshot);
+    }
+
+    /// The tools of a turn with those of its window, on a channel that opens a new window only between turns.
+    pub(super) fn window_between_turns(
+        &self,
+        catalog: PinnedBridgeCatalog,
+    ) -> (PinnedBridgeCatalog, Option<Arc<WindowTurn>>) {
+        let Some(store) = self.store() else { return (catalog, None) };
+        let (plan, sid) = (&self.plan, &self.ids.session);
+        let mistake_notes = machine_mistake_notes_enabled(store);
+        let pinned = plan.bridge_mcp.pin_window_tools(sid, &catalog, plan.channel.window_mode(), mistake_notes);
+        let Some((catalog, mistake_notes)) = pinned else { return (catalog, None) };
+        let window = WindowTurn::automatic(
+            catalog.id.clone(),
+            sid.clone(),
+            self.ids.run.clone(),
+            store.clone(),
+            plan.dispatcher.clone(),
+            self.context_window(),
+        )
+        .with_mistake_trial(mistake_notes);
+        (catalog, Some(Arc::new(window)))
     }
 
     /// The answer as the actor reads it: who answers comes first and is stored with the message. The live message

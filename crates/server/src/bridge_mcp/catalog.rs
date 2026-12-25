@@ -98,6 +98,13 @@ impl SessionMcpRegistration {
         .map(mcp_definition)
         .collect()
     }
+
+    /// Keeps a list of tools under its digest, for the calls and the forks of the turn that offers it.
+    pub(super) fn pin(&self, tools: Vec<Value>) -> PinnedBridgeCatalog {
+        let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize MCP catalog")).to_hex().to_string();
+        let tools = self.catalogs.lock().expect("mcp catalogs").get_or_insert_with(id.clone(), || tools.into());
+        PinnedBridgeCatalog { id, tools }
+    }
 }
 
 impl BridgeMcpServer {
@@ -118,6 +125,7 @@ impl BridgeMcpServer {
         newest
     }
 
+    #[cfg(test)]
     pub(crate) fn pinned_catalog(&self, session_id: &str, id: &str) -> Option<PinnedBridgeCatalog> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
         let tools = sessions.get(session_id)?.catalogs.lock().expect("mcp catalogs").get(id).cloned()?;
@@ -212,8 +220,6 @@ impl BridgeMcpServer {
         if reg.access.team_root || reg.access.team_child {
             tools.push(team::tool_definition(reg.access.team_child, reg.access.team_child && reg.access.team_lead));
         }
-        let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize MCP catalog")).to_hex().to_string();
-        let tools = reg.catalogs.lock().expect("mcp catalogs").get_or_insert_with(id.clone(), || tools.into());
-        Ok(PinnedBridgeCatalog { id, tools })
+        Ok(reg.pin(tools))
     }
 }

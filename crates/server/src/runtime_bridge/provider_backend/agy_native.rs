@@ -67,18 +67,7 @@ fn pin_tools(
     let (endpoint, token, workspace) = bridge_mcp.session_env(&sid).map_err(protocol_error)?;
     let options = CatalogOptions { effort: true, jobs: true, claude_sdk: false };
     let catalog = bridge_mcp.pin_catalog(&sid, &request.tools_schema, options).map_err(protocol_error)?;
-    let (catalog, window) = match step.store() {
-        Some(store) => bridge_mcp.pin_agy_window(
-            &sid,
-            catalog,
-            run.clone(),
-            store.clone(),
-            step.plan.dispatcher.clone(),
-            step.context_window(),
-            machine_mistake_notes_enabled(store),
-        ),
-        None => (catalog, None),
-    };
+    let (catalog, window) = step.window_between_turns(catalog);
     harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
     let env = AgyMcpSessionEnv {
         catalog_id: Some(catalog.id),

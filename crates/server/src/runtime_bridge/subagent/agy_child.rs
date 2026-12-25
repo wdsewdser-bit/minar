@@ -1,8 +1,8 @@
 //! A child on the AGY command line. It has no session actor: this file starts its turns and writes its events.
 
 use super::*;
-use crate::bridge_mcp::CatalogOptions;
-use harness_types::ChannelKind;
+use crate::bridge_mcp::{window::WindowTurn, CatalogOptions};
+use harness_types::{ChannelKind, WindowMode};
 
 impl SessionToolRunner {
     pub(super) async fn run_agy_child(&self, mut dispatch: api::Dispatch<'_>) -> api::Report {
@@ -302,15 +302,21 @@ impl SessionToolRunner {
             }
             None => registry.bridge_mcp().pin_tools(child_id, schema)?,
         };
-        let (catalog, window) = registry.bridge_mcp().pin_agy_window(
-            child_id,
-            catalog,
-            run_id.to_owned(),
-            self.store.clone(),
-            self.dispatcher.clone(),
-            registry.model_window(provider_id, model_id),
-            false,
-        );
+        let pinned = registry.bridge_mcp().pin_window_tools(child_id, &catalog, WindowMode::BetweenTurns, false);
+        let (catalog, window) = match pinned {
+            Some((catalog, _)) => {
+                let window = WindowTurn::automatic(
+                    catalog.id.clone(),
+                    child_id.to_owned(),
+                    run_id.to_owned(),
+                    self.store.clone(),
+                    self.dispatcher.clone(),
+                    registry.model_window(provider_id, model_id),
+                );
+                (catalog, Some(Arc::new(window)))
+            }
+            None => (catalog, None),
+        };
         registry.bridge_mcp().set_bridge_window(child_id, window.clone());
         // Interrupting a turn cancels its token, so every turn gets its own.
         let turn_env = |tool_cancel: CancellationToken| {

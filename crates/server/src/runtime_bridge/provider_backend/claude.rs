@@ -135,14 +135,15 @@ impl TurnTools {
                 && (agent_turn || plan.auto_handoff.is_some())
         });
         let pinned = hands_over.and_then(|features| {
-            bridge_mcp.pin_claude_window(sid, &catalog, mistake_notes).map(|(id, trial)| (features, id, trial))
+            let (tools, mistake_trial) =
+                bridge_mcp.pin_window_tools(sid, &catalog, plan.channel.window_mode(), mistake_notes)?;
+            Some((features, tools, mistake_trial))
         });
         let mut window_catalog = None;
         let window = match pinned {
-            Some((features, id, mistake_trial)) => {
-                window_catalog = bridge_mcp.pinned_catalog(sid, &id);
+            Some((features, tools, mistake_trial)) => {
                 let turn = WindowTurn::new(
-                    id,
+                    tools.id.clone(),
                     sid.clone(),
                     step.ids.run.clone(),
                     plan.entry.kind.clone(),
@@ -157,6 +158,7 @@ impl TurnTools {
                         .with_mistake_trial(mistake_trial)
                         .with_rollover_budget(child.map(|child| child.max_rollovers))
                 });
+                window_catalog = Some(tools);
                 Some(Arc::new(turn.map_err(protocol_error)?))
             }
             None if plan.auto_handoff.is_some() => {
