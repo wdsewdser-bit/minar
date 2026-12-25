@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import path from "node:path";
 
 export const scripts = path.dirname(import.meta.dirname);
 export const repo = path.dirname(scripts);
 export const powershell = process.env.PWSH || (process.platform === "win32" ? "powershell.exe" : "pwsh");
+
+/** The commit that is checked out: the scripts take a hash, no name. */
+export const headCommit = () => execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
 
 /** A PowerShell string literal. */
 export const quote = (text) => `'${text.replaceAll("'", "''")}'`;
@@ -25,24 +28,15 @@ foreach ($name in @(${names.map(quote).join(", ")})) {
 }
 `;
 
-/**
- * Runs code with the strictness of the deploy scripts. Does not block, so a test can serve requests meanwhile.
- * The time limit only ends a hang: a busy machine can need more than ten times as long as an idle one.
- */
-export async function runPowerShell(code, { cwd = repo, timeout = 120_000 } = {}) {
-  const strict = `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; Set-StrictMode -Version Latest\n${code}`;
-  const child = spawn(
-    powershell,
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-OutputFormat",
-      "Text",
-      "-EncodedCommand",
-      Buffer.from(strict, "utf16le").toString("base64"),
-    ],
-    { cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"], timeout },
-  );
+/** The time limit only ends a hang: a busy machine can need more than ten times as long as an idle one. */
+async function start(args, { cwd = repo, env = {}, timeout = 120_000 } = {}) {
+  const child = spawn(powershell, ["-NoProfile", "-NonInteractive", ...args], {
+    cwd,
+    env: { ...process.env, ...env },
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout,
+  });
   const output = { stdout: "", stderr: "" };
   for (const name of ["stdout", "stderr"])
     child[name].setEncoding("utf8").on("data", (text) => {
@@ -52,6 +46,19 @@ export async function runPowerShell(code, { cwd = repo, timeout = 120_000 } = {}
   assert.equal(signal, null, `PowerShell was stopped after ${timeout / 1000} s:\n${output.stdout}${output.stderr}`);
   return { status, ...output, out: output.stdout + output.stderr };
 }
+
+/** Runs code with the strictness of the deploy scripts. Does not block, so a test can serve requests meanwhile. */
+export function runPowerShell(code, options) {
+  const strict = `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; Set-StrictMode -Version Latest\n${code}`;
+  return start(
+    ["-OutputFormat", "Text", "-EncodedCommand", Buffer.from(strict, "utf16le").toString("base64")],
+    options,
+  );
+}
+
+/** Runs a script as a user does. A variable that is undefined in `env` is not set. */
+export const runScript = (file, args = [], options = {}) =>
+  start(["-ExecutionPolicy", "Bypass", "-File", path.join(scripts, file), ...args], options);
 
 /** Like `runPowerShell`, but the code must succeed. Returns its standard output. */
 export async function powerShellOutput(code, options) {
