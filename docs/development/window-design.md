@@ -49,6 +49,8 @@ Minar compares the tokens of the last request with the context limit of the sess
 | Soft | 75 % | 65 % | Asks for progress, decisions, the next step and the places in files that are about to be changed |
 | Upper | 90 % | 75 % | Tells the model to write its notes and to start no more work in this window |
 
+The settings `handoff_soft_remind_percent` and `handoff_force_percent` move the soft and the upper line.
+
 What happens at the upper line depends on the channel:
 
 - **API providers and ChatGPT.** If the notes are out of date, Minar asks for them once and lets one more step pass. Then it changes the window. If there
