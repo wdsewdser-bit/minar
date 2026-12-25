@@ -1,20 +1,16 @@
 //! Recorded SSE fixture, regression & negative-case integration tests (W07, zero network, zero real keys).
 
-use std::collections::{HashMap, VecDeque};
-use std::future::poll_fn;
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
-use futures_core::Stream;
 use harness_providers::anthropic::ANTHROPIC_CONTEXT_MANAGEMENT_BETA;
 use harness_providers::{
     parse_retry_after_ms, resolve_quota_bucket, resolve_v1_endpoint, sse_bytes_to_model_stream,
-    sse_bytes_to_model_stream_with_idle_timeout, AnthropicConfig, AnthropicProvider, AnthropicStreamDecoder, BoxFuture,
-    CapabilityTable, ChatCompletionsConfig, ChatCompletionsProvider, HttpRequestSpec, HttpSseResponse,
-    HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError, ImageResolver, ModelStream, RequestBody,
-    RequestProvider, ReqwestTransport, ResponsesConfig, ResponsesProvider, RetryPolicy, SseEventDecoder, SseParser,
+    sse_bytes_to_model_stream_with_idle_timeout, AnthropicConfig, AnthropicProvider, AnthropicStreamDecoder,
+    CapabilityTable, ChatCompletionsConfig, ChatCompletionsProvider, HttpRequestSpec, HttpStatusFailure,
+    HttpTimeoutConfig, HttpTransport, HttpTransportError, ImageResolver, RequestBody, RequestProvider,
+    ReqwestTransport, ResponsesConfig, ResponsesProvider, RetryPolicy, SseEventDecoder, SseParser,
 };
 use harness_types::features::tool_surface;
 use harness_types::{
@@ -24,99 +20,10 @@ use harness_types::{
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
+use crate::support::fake_transport::{Answer, FakeTransport};
+use crate::support::recorded_streams::{chunks, collect_model_events, in_chunks, recorded, silence, silent};
+
 const DUMMY_TEST_KEY: &str = "sk-test-dummy-000000";
-
-fn fixture_bytes(name: &str) -> Vec<u8> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join(name);
-    std::fs::read(&path).expect("fixture file should exist")
-}
-
-fn chunked_byte_stream(bytes: Vec<u8>, chunk_size: usize) -> harness_providers::ByteChunkStream {
-    let size = chunk_size.max(1);
-    let chunks: Vec<Result<Bytes, ProviderError>> = bytes.chunks(size).map(|c| Ok(Bytes::copy_from_slice(c))).collect();
-    Box::pin(VecStream { items: chunks.into() })
-}
-
-struct VecStream {
-    items: VecDeque<Result<Bytes, ProviderError>>,
-}
-
-impl Stream for VecStream {
-    type Item = Result<Bytes, ProviderError>;
-
-    fn poll_next(mut self: std::pin::Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Ready(self.items.pop_front())
-    }
-}
-
-struct NeverReadyStream;
-
-impl Stream for NeverReadyStream {
-    type Item = Result<Bytes, ProviderError>;
-
-    fn poll_next(self: std::pin::Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Pending
-    }
-}
-
-async fn collect_model_events(mut stream: ModelStream) -> Vec<Result<ModelEvent, ProviderError>> {
-    let mut out = Vec::new();
-    while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-        out.push(item);
-    }
-    out
-}
-
-enum MockOutcome {
-    StreamChunks { bytes: Vec<u8>, chunk_size: usize },
-    PendingForever,
-    Error(HttpTransportError),
-}
-
-struct MockTransport {
-    outcomes: Mutex<VecDeque<MockOutcome>>,
-    seen_requests: Mutex<Vec<HttpRequestSpec>>,
-}
-
-impl MockTransport {
-    fn with_outcomes(outcomes: Vec<MockOutcome>) -> Arc<Self> {
-        Arc::new(Self { outcomes: Mutex::new(outcomes.into()), seen_requests: Mutex::new(Vec::new()) })
-    }
-
-    fn single_stream(bytes: Vec<u8>, chunk_size: usize) -> Arc<Self> {
-        Self::with_outcomes(vec![MockOutcome::StreamChunks { bytes, chunk_size }])
-    }
-
-    fn request_count(&self) -> usize {
-        self.seen_requests.lock().unwrap().len()
-    }
-}
-
-impl HttpTransport for MockTransport {
-    fn post_sse(
-        &self,
-        req: HttpRequestSpec,
-        cancel: CancellationToken,
-    ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
-        self.seen_requests.lock().unwrap().push(req);
-        let next = self.outcomes.lock().unwrap().pop_front();
-        Box::pin(async move {
-            if cancel.is_cancelled() {
-                return Err(HttpTransportError::Cancelled);
-            }
-            match next {
-                Some(MockOutcome::StreamChunks { bytes, chunk_size }) => {
-                    Ok(HttpSseResponse { status: 200, stream: chunked_byte_stream(bytes, chunk_size) })
-                }
-                Some(MockOutcome::PendingForever) => {
-                    Ok(HttpSseResponse { status: 200, stream: Box::pin(NeverReadyStream) })
-                }
-                Some(MockOutcome::Error(err)) => Err(err),
-                None => Err(HttpTransportError::Transport { message: "mock exhausted".to_owned(), retryable: false }),
-            }
-        })
-    }
-}
 
 struct MapImageResolver {
     blobs: HashMap<String, Vec<u8>>,
@@ -188,7 +95,7 @@ fn sample_message(id: &str, seq: u64, role: Role, blocks: Vec<Block>, complete: 
 
 // Every native API must retain system squash prefixes.
 #[test]
-fn w17_system_squash_is_present_in_all_native_wire_prefixes() {
+fn system_squash_is_present_in_all_native_wire_prefixes() {
     let marker = "W17_NATIVE_SNAPSHOT_DIFF";
     let mut request = base_prepared_request("openai", "gpt-4o");
     request.thinking = ThinkingLevel::Off;
@@ -285,7 +192,7 @@ async fn offline_verification_wire_preserves_verdicts_and_call_ids() {
         sse.push_str(&format!("event: {kind}\ndata: {payload}\n\n"));
     }
 
-    fn reply(id: &str, tool_cases: &[Value], stop_reason: &str) -> MockOutcome {
+    fn reply(id: &str, tool_cases: &[Value], stop_reason: &str) -> Answer {
         let mut sse = String::new();
         frame(
             &mut sse,
@@ -323,12 +230,12 @@ async fn offline_verification_wire_preserves_verdicts_and_call_ids() {
             }),
         );
         frame(&mut sse, "message_stop", json!({}));
-        MockOutcome::StreamChunks { bytes: sse.into_bytes(), chunk_size: 17 }
+        in_chunks(sse.into_bytes(), 17)
     }
 
     let cases: Vec<Value> =
         serde_json::from_str(include_str!("../../../../bridge/mcp/fixtures/verification-wire.json")).unwrap();
-    let transport = MockTransport::with_outcomes(vec![
+    let transport = FakeTransport::new([
         reply("msg_offline_actions", &cases, "tool_use"),
         reply("msg_offline_done", &[], "end_turn"),
     ]);
@@ -380,7 +287,7 @@ async fn offline_verification_wire_preserves_verdicts_and_call_ids() {
         events.last(), Some(ModelEvent::Finished { native_finish_reason: Some(reason), .. }) if reason == "end_turn"
     ));
 
-    let seen = transport.seen_requests.lock().unwrap();
+    let seen = transport.requests();
     assert_eq!(seen.len(), 2);
     let before = seen[0].body.json();
     let after = seen[1].body.json();
@@ -425,22 +332,21 @@ async fn offline_verification_wire_preserves_verdicts_and_call_ids() {
 
 #[tokio::test]
 async fn transient_stream_rejections_retry_only_before_content() {
-    let chunk = |bytes| MockOutcome::StreamChunks { bytes, chunk_size: 32 };
+    let chunk = |bytes| in_chunks(bytes, 32);
     for partial in [false, true] {
         let mut data = String::new();
         if partial {
             data.push_str("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"first\"}}\n\n");
         }
         data.push_str("data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n");
-        let transport =
-            MockTransport::with_outcomes(vec![chunk(data.into_bytes()), chunk(fixture_bytes("anthropic_stream.sse"))]);
+        let transport = FakeTransport::new([chunk(data.into_bytes()), chunk(recorded("anthropic_stream.sse"))]);
         let mut config = anthropic_test_config();
         config.retry_policy.initial_backoff_ms = 0;
         config.retry_policy.max_retries = 1;
         let provider = AnthropicProvider::with_transport(config, transport.clone());
         let wire = provider.prepare(base_prepared_request("anthropic", "claude-opus-5-5")).unwrap();
         let events = collect_model_events(provider.start(wire, CancellationToken::new()).await.unwrap()).await;
-        assert_eq!(transport.request_count(), if partial { 1 } else { 2 });
+        assert_eq!(transport.requests().len(), if partial { 1 } else { 2 });
         if partial {
             // The turn drops the partial answer and sends the request again, but only for a retryable error.
             assert!(matches!(events.last(), Some(Err(ProviderError::Transport { retryable: true, .. }))), "{events:?}");
@@ -451,8 +357,7 @@ async fn transient_stream_rejections_retry_only_before_content() {
     for code in ["server_error", "server_is_overloaded", "slow_down"] {
         let error =
             format!("data: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"{code}\"}}}}}}\n\n");
-        let transport =
-            MockTransport::with_outcomes(vec![chunk(error.into_bytes()), chunk(fixture_bytes("responses_stream.sse"))]);
+        let transport = FakeTransport::new([chunk(error.into_bytes()), chunk(recorded("responses_stream.sse"))]);
         let mut config = responses_test_config();
         config.retry_policy.initial_backoff_ms = 0;
         config.retry_policy.max_retries = 1;
@@ -460,14 +365,12 @@ async fn transient_stream_rejections_retry_only_before_content() {
         let wire = provider.prepare(base_prepared_request("openai", "gpt-6-sol")).unwrap();
         let events = collect_model_events(provider.start(wire, CancellationToken::new()).await.unwrap()).await;
         assert!(events.iter().all(Result::is_ok), "{code}");
-        assert_eq!(transport.request_count(), 2);
+        assert_eq!(transport.requests().len(), 2);
     }
 
     let error = "data: {\"error\":{\"code\":502,\"message\":\"upstream unavailable\"}}\n\n";
-    let transport = MockTransport::with_outcomes(vec![
-        chunk(error.as_bytes().to_vec()),
-        chunk(fixture_bytes("chat_completions_openai.sse")),
-    ]);
+    let transport =
+        FakeTransport::new([chunk(error.as_bytes().to_vec()), chunk(recorded("chat_completions_openai.sse"))]);
     let mut config = openai_chat_test_config();
     config.retry_policy.initial_backoff_ms = 0;
     config.retry_policy.max_retries = 1;
@@ -475,13 +378,13 @@ async fn transient_stream_rejections_retry_only_before_content() {
     let wire = provider.prepare(base_prepared_request("openai", "gpt-6-sol")).unwrap();
     let events = collect_model_events(provider.start(wire, CancellationToken::new()).await.unwrap()).await;
     assert!(events.iter().all(Result::is_ok), "{events:?}");
-    assert_eq!(transport.request_count(), 2);
+    assert_eq!(transport.requests().len(), 2);
 }
 
 #[tokio::test]
 async fn anthropic_recorded_stream_parses_thinking_native_item_tool_and_usage() {
-    let raw = fixture_bytes("anthropic_stream.sse");
-    let transport = MockTransport::single_stream(raw, 5);
+    let raw = recorded("anthropic_stream.sse");
+    let transport = FakeTransport::new([in_chunks(raw, 5)]);
     let provider = AnthropicProvider::with_transport(anthropic_test_config(), transport.clone());
 
     let req = base_prepared_request("anthropic", "claude-opus-5-5");
@@ -567,7 +470,7 @@ fn a_claude_model_thinks_at_the_closest_level_it_has_and_shows_a_summary() {
 }
 
 #[test]
-fn anthropic_a2_turn_and_tool_loop_thinking_retention_and_clear_thinking() {
+fn anthropic_turn_and_tool_loop_thinking_retention_and_clear_thinking() {
     let mut req = base_prepared_request("anthropic", "claude-fable-5-2");
     // A tool loop after the active user message m3 (m4 complete=true, m5 tool_result)
     req.messages.push(sample_message(
@@ -637,7 +540,7 @@ fn anthropic_a2_turn_and_tool_loop_thinking_retention_and_clear_thinking() {
 }
 
 #[test]
-fn anthropic_a3_redacted_thinking_replay_and_no_unsigned_forgery() {
+fn anthropic_redacted_thinking_replay_and_no_unsigned_forgery() {
     let mut decoder = AnthropicStreamDecoder::new(QuotaBucketId::new("anthropic:api"));
     let mut events = Vec::new();
     let sse = concat!(
@@ -710,16 +613,16 @@ fn anthropic_a3_redacted_thinking_replay_and_no_unsigned_forgery() {
 
 /// The beta header that goes over the wire with a request.
 async fn sent_beta_header(config: AnthropicConfig, request: &PreparedRequest) -> Option<String> {
-    let transport = MockTransport::single_stream(fixture_bytes("anthropic_stream.sse"), 64);
+    let transport = FakeTransport::new([in_chunks(recorded("anthropic_stream.sse"), 64)]);
     let provider = AnthropicProvider::with_transport(config, transport.clone());
     let wire = provider.prepare(request.clone()).unwrap();
     let _stream = provider.start(wire, CancellationToken::new()).await.unwrap();
-    let sent = transport.seen_requests.lock().unwrap();
+    let sent = transport.requests();
     sent[0].headers.iter().find(|(name, _)| name == "anthropic-beta").map(|(_, value)| value.clone())
 }
 
 #[tokio::test]
-async fn anthropic_a4_context_management_auto_injects_and_dedups_beta_header() {
+async fn anthropic_context_management_auto_injects_and_dedups_beta_header() {
     let mut cfg = anthropic_test_config();
     cfg.strip_historical_thinking = true;
     cfg.beta_headers = vec![
@@ -742,7 +645,7 @@ async fn anthropic_a4_context_management_auto_injects_and_dedups_beta_header() {
 }
 
 #[test]
-fn anthropic_a5_cache_breakpoints_never_placed_on_thinking_blocks() {
+fn anthropic_cache_breakpoints_never_placed_on_thinking_blocks() {
     let mut cfg = anthropic_test_config();
     cfg.strip_historical_thinking = false;
     let provider = AnthropicProvider::new(cfg);
@@ -772,7 +675,7 @@ fn anthropic_a5_cache_breakpoints_never_placed_on_thinking_blocks() {
 }
 
 #[test]
-fn anthropic_a6_tail_breakpoint_lets_each_step_read_the_previous_one() {
+fn anthropic_tail_breakpoint_lets_each_step_read_the_previous_one() {
     let provider = AnthropicProvider::new(anthropic_test_config());
 
     // Round 1: [U1, A1, U2]
@@ -1007,10 +910,7 @@ async fn responses_answers_although_the_endpoint_cannot_read_the_reasoning() {
     req.messages = vec![user_text(1), reasoning_step(2, "openai"), tool_result(3, Role::Tool)];
     for through_keeper in [false, true] {
         let refusal = HttpStatusFailure { status: 400, retry_after_ms: None, body: unreadable.into() };
-        let transport = MockTransport::with_outcomes(vec![
-            MockOutcome::Error(HttpTransportError::Status(refusal)),
-            MockOutcome::StreamChunks { bytes: answer.into(), chunk_size: 64 },
-        ]);
+        let transport = FakeTransport::new([Err(HttpTransportError::Status(refusal)), in_chunks(answer, 64)]);
         let provider = ResponsesProvider::with_transport(responses_test_config(), transport.clone());
         let started = provider.start(provider.prepare(req.clone()).unwrap(), CancellationToken::new());
         let stream = if through_keeper {
@@ -1029,8 +929,7 @@ async fn responses_answers_although_the_endpoint_cannot_read_the_reasoning() {
         let events = collect_model_events(stream.unwrap()).await;
         assert_eq!(events.first(), Some(&Ok(ModelEvent::TextDelta { text: "answer".into() })), "{through_keeper}");
         assert!(events.iter().all(Result::is_ok), "{through_keeper}: {events:?}");
-        let bodies: Vec<_> =
-            transport.seen_requests.lock().unwrap().iter().map(|request| request.body.json()).collect();
+        let bodies: Vec<_> = transport.requests().iter().map(|request| request.body.json()).collect();
         let sent: Vec<_> = bodies.iter().map(reasoning_and_calls).collect();
         assert_eq!(sent, [vec!["rs_2", "call-2", "call-2"], vec!["call-2", "call-2"]], "{through_keeper}");
         let next = provider.prepare(req.clone()).unwrap();
@@ -1054,10 +953,7 @@ async fn chat_answers_although_the_model_takes_no_pictures() {
     let refusal = HttpStatusFailure { status: 400, retry_after_ms: None, body: refusal.into() };
     let answer =
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n";
-    let transport = MockTransport::with_outcomes(vec![
-        MockOutcome::Error(HttpTransportError::Status(refusal)),
-        MockOutcome::StreamChunks { bytes: answer.into(), chunk_size: 64 },
-    ]);
+    let transport = FakeTransport::new([Err(HttpTransportError::Status(refusal)), in_chunks(answer, 64)]);
     let provider = ChatCompletionsProvider::with_transport(openai_chat_test_config(), transport.clone())
         .with_image_resolver(resolver);
     let wire = provider.prepare(req.clone()).unwrap();
@@ -1069,8 +965,7 @@ async fn chat_answers_although_the_model_takes_no_pictures() {
         let messages = body["messages"].as_array().unwrap().iter();
         messages.map(|message| message["role"].as_str().unwrap().to_owned()).collect()
     };
-    let sent: Vec<_> =
-        transport.seen_requests.lock().unwrap().iter().map(|request| roles(&request.body.json())).collect();
+    let sent: Vec<_> = transport.requests().iter().map(|request| roles(&request.body.json())).collect();
     let text_only = vec!["system", "user", "assistant", "tool"];
     assert_eq!(sent, [[text_only.clone(), vec!["user"]].concat(), text_only.clone()]);
     assert_eq!(roles(&provider.prepare(req.clone()).unwrap().payload), text_only, "remembered for this model");
@@ -1107,7 +1002,7 @@ async fn responses_reasoning_summary_parts_are_separated() {
 
 "
     );
-    let transport = MockTransport::single_stream(sse.as_bytes().to_vec(), 7);
+    let transport = FakeTransport::new([in_chunks(sse.as_bytes().to_vec(), 7)]);
     let provider = ResponsesProvider::with_transport(responses_test_config(), transport);
     let wire = provider.prepare(base_prepared_request("openai", "gpt-6-sol")).expect("prepare");
     let events: Vec<ModelEvent> = collect_model_events(provider.start(wire, CancellationToken::new()).await.unwrap())
@@ -1131,7 +1026,7 @@ async fn responses_reasoning_summary_parts_are_separated() {
 }
 
 #[tokio::test]
-async fn responses_b2_b3_u1_u3_stream_capture_replay_and_validation() {
+async fn responses_stream_capture_replay_and_validation() {
     // A recorded stream with a native reasoning item (summary and encrypted_content)
     let sse = concat!(
         "event: response.reasoning_summary_text.delta\n",
@@ -1143,7 +1038,7 @@ async fn responses_b2_b3_u1_u3_stream_capture_replay_and_validation() {
         "event: response.completed\n",
         "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_01\",\"status\":\"completed\",\"usage\":{\"input_tokens\":2500,\"input_tokens_details\":{\"cached_tokens\":2000},\"output_tokens\":120,\"output_tokens_details\":{\"reasoning_tokens\":45}}}}\n\n"
     );
-    let transport = MockTransport::single_stream(sse.as_bytes().to_vec(), 7);
+    let transport = FakeTransport::new([in_chunks(sse.as_bytes().to_vec(), 7)]);
     let provider = ResponsesProvider::with_transport(responses_test_config(), transport);
 
     let req = base_prepared_request("openai", "gpt-6-sol");
@@ -1278,11 +1173,11 @@ fn refusal_streams_emit_each_part_once_and_keep_final_only_refusals() {
 }
 
 #[tokio::test]
-async fn chat_completions_b1_b3_u1_u2_u3_dialect_tool_loop_and_buckets() {
+async fn chat_completions_dialect_tool_loop_and_buckets() {
     // 1. OpenAI: never reasoning_content; gpt-6-sol sends Off as "none"; gpt-5 and gpt-5-mini refuse it
     let oai = ChatCompletionsProvider::with_transport(
         openai_chat_test_config(),
-        MockTransport::single_stream(fixture_bytes("chat_completions_openai.sse"), 6),
+        FakeTransport::new([in_chunks(recorded("chat_completions_openai.sse"), 6)]),
     );
     let mut oai_sol_req = base_prepared_request("openai", "gpt-6-sol");
     oai_sol_req.thinking = ThinkingLevel::Off;
@@ -1347,7 +1242,7 @@ async fn chat_completions_b1_b3_u1_u2_u3_dialect_tool_loop_and_buckets() {
 
     let ds = ChatCompletionsProvider::with_transport(
         deepseek_chat_test_config(),
-        MockTransport::single_stream(fixture_bytes("chat_completions_deepseek.sse"), 4),
+        FakeTransport::new([in_chunks(recorded("chat_completions_deepseek.sse"), 4)]),
     );
     let mut ds_reasoner_off = base_prepared_request("deepseek", "deepseek-reasoner");
     ds_reasoner_off.thinking = ThinkingLevel::Off;
@@ -1410,11 +1305,11 @@ async fn chat_completions_b1_b3_u1_u2_u3_dialect_tool_loop_and_buckets() {
 }
 
 #[tokio::test]
-async fn u1_and_u3_quota_bucket_roundtrip_and_anthropic_5m_1h_breakdown() {
+async fn quota_bucket_roundtrip_and_anthropic_5m_1h_breakdown() {
     // A quota_bucket_id of the request survives prepare, start and the usage event
     let prov = AnthropicProvider::with_transport(
         anthropic_test_config(),
-        MockTransport::single_stream(fixture_bytes("anthropic_stream.sse"), 64),
+        FakeTransport::new([in_chunks(recorded("anthropic_stream.sse"), 64)]),
     );
     let mut req = base_prepared_request("anthropic", "claude-opus-5-5");
     req.quota_bucket_id = QuotaBucketId::new("anthropic:enterprise_pool");
@@ -1462,7 +1357,7 @@ async fn u1_and_u3_quota_bucket_roundtrip_and_anthropic_5m_1h_breakdown() {
 #[test]
 fn sse_split_multibyte_utf8_and_cross_chunk_json_reassembly() {
     let mut raw = vec![0xEF, 0xBB, 0xBF];
-    raw.extend_from_slice(&fixture_bytes("anthropic_stream.sse"));
+    raw.extend_from_slice(&recorded("anthropic_stream.sse"));
 
     let mut parser = SseParser::new();
     let mut decoder = AnthropicStreamDecoder::new(QuotaBucketId::new("anthropic:api"));
@@ -1486,11 +1381,8 @@ fn sse_split_multibyte_utf8_and_cross_chunk_json_reassembly() {
 }
 
 #[tokio::test]
-async fn s1_cancel_wakes_idle_pending_stream_immediately() {
-    let prov = AnthropicProvider::with_transport(
-        anthropic_test_config(),
-        MockTransport::with_outcomes(vec![MockOutcome::PendingForever]),
-    );
+async fn cancel_wakes_idle_pending_stream_immediately() {
+    let prov = AnthropicProvider::with_transport(anthropic_test_config(), FakeTransport::new([silent()]));
     let wire = prov.prepare(base_prepared_request("anthropic", "claude-opus-5-5")).unwrap();
     let cancel = CancellationToken::new();
     let stream = prov.start(wire, cancel.clone()).await.unwrap();
@@ -1520,13 +1412,13 @@ async fn cut_off_tool_arguments_in_a_finished_stream_become_a_marked_call() {
     let quota = || QuotaBucketId::new("openai:api");
     let events = [
         collect_model_events(sse_bytes_to_model_stream(
-            chunked_byte_stream(responses.as_bytes().to_vec(), 8),
+            chunks(responses.as_bytes().to_vec(), 8),
             harness_providers::ResponsesStreamDecoder::new(quota()),
             CancellationToken::new(),
         ))
         .await,
         collect_model_events(sse_bytes_to_model_stream(
-            chunked_byte_stream(chat.as_bytes().to_vec(), 8),
+            chunks(chat.as_bytes().to_vec(), 8),
             harness_providers::ChatCompletionsStreamDecoder::new(quota()),
             CancellationToken::new(),
         ))
@@ -1543,7 +1435,7 @@ async fn cut_off_tool_arguments_in_a_finished_stream_become_a_marked_call() {
 }
 
 #[tokio::test]
-async fn s2_premature_eof_errors_and_drops_unconfirmed_tool_calls_across_adapters() {
+async fn premature_eof_errors_and_drops_unconfirmed_tool_calls_across_adapters() {
     // 1. Anthropic: an open tool_use without message_stop is a protocol error and gives no tool call
     let ant_incomplete = concat!(
         "event: content_block_start\n",
@@ -1552,7 +1444,7 @@ async fn s2_premature_eof_errors_and_drops_unconfirmed_tool_calls_across_adapter
         "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"a\\\":1\"}}\n\n"
     );
     let ant_ev = collect_model_events(sse_bytes_to_model_stream(
-        chunked_byte_stream(ant_incomplete.as_bytes().to_vec(), 8),
+        chunks(ant_incomplete.as_bytes().to_vec(), 8),
         AnthropicStreamDecoder::new(QuotaBucketId::new("anthropic:api")),
         CancellationToken::new(),
     ))
@@ -1568,7 +1460,7 @@ async fn s2_premature_eof_errors_and_drops_unconfirmed_tool_calls_across_adapter
         "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"p\\\":\"}\n\n"
     );
     let rsp_ev = collect_model_events(sse_bytes_to_model_stream(
-        chunked_byte_stream(rsp_incomplete.as_bytes().to_vec(), 8),
+        chunks(rsp_incomplete.as_bytes().to_vec(), 8),
         harness_providers::ResponsesStreamDecoder::new(QuotaBucketId::new("openai:api")),
         CancellationToken::new(),
     ))
@@ -1579,7 +1471,7 @@ async fn s2_premature_eof_errors_and_drops_unconfirmed_tool_calls_across_adapter
     // 3. Chat Completions: tool_calls without an end are a protocol error and give no tool call
     let cc_incomplete = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_x\",\"function\":{\"name\":\"grep\",\"arguments\":\"{\\\"q\\\":\"}}]},\"finish_reason\":null}]}\n\n";
     let cc_ev = collect_model_events(sse_bytes_to_model_stream(
-        chunked_byte_stream(cc_incomplete.as_bytes().to_vec(), 8),
+        chunks(cc_incomplete.as_bytes().to_vec(), 8),
         harness_providers::ChatCompletionsStreamDecoder::new(QuotaBucketId::new("openai:api")),
         CancellationToken::new(),
     ))
@@ -1589,9 +1481,9 @@ async fn s2_premature_eof_errors_and_drops_unconfirmed_tool_calls_across_adapter
 
     // 4. edge_unclosed_and_unknown.sse has no message_stop: a protocol error;
     //    after a message_stop, unknown events and half a UTF-8 character are ignored
-    let raw_unclosed = fixture_bytes("edge_unclosed_and_unknown.sse");
+    let raw_unclosed = recorded("edge_unclosed_and_unknown.sse");
     let unclosed_ev = collect_model_events(sse_bytes_to_model_stream(
-        chunked_byte_stream(raw_unclosed, 3),
+        chunks(raw_unclosed, 3),
         AnthropicStreamDecoder::new(QuotaBucketId::new("anthropic:api")),
         CancellationToken::new(),
     ))
@@ -1602,7 +1494,7 @@ async fn s2_premature_eof_errors_and_drops_unconfirmed_tool_calls_across_adapter
     let mut closed_with_trailing = b"unknown_field: ignored\n\nevent: future_unknown_event\ndata: {\"type\":\"future_unknown_event\"}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\ndata: trailing".to_vec();
     closed_with_trailing.extend_from_slice(&[0xE4, 0xB8]);
     let ok_ev: Vec<ModelEvent> = collect_model_events(sse_bytes_to_model_stream(
-        chunked_byte_stream(closed_with_trailing, 3),
+        chunks(closed_with_trailing, 3),
         AnthropicStreamDecoder::new(QuotaBucketId::new("anthropic:api")),
         CancellationToken::new(),
     ))
@@ -1620,7 +1512,7 @@ async fn s2_premature_eof_errors_and_drops_unconfirmed_tool_calls_across_adapter
 }
 
 #[test]
-fn sec1_debug_redacts_api_keys_and_auth_headers() {
+fn debug_redacts_api_keys_and_auth_headers() {
     let secret = "sk-ant-super-secret-value-999";
     let mut a_cfg = AnthropicConfig::default();
     a_cfg.api_key = Some(secret.to_owned());
@@ -1656,9 +1548,9 @@ fn sec1_debug_redacts_api_keys_and_auth_headers() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn sec2_configurable_stream_idle_timeout_triggers_retryable_transport_error() {
+async fn configurable_stream_idle_timeout_triggers_retryable_transport_error() {
     let stream = sse_bytes_to_model_stream_with_idle_timeout(
-        Box::pin(NeverReadyStream),
+        silence(),
         AnthropicStreamDecoder::new(QuotaBucketId::new("anthropic:api")),
         CancellationToken::new(),
         Duration::from_millis(50),
@@ -1671,7 +1563,7 @@ async fn sec2_configurable_stream_idle_timeout_triggers_retryable_transport_erro
 }
 
 #[test]
-fn o1_image_resolver_native_blocks_and_explicit_errors() {
+fn image_resolver_native_blocks_and_explicit_errors() {
     let img_bytes = b"fake-png-bytes";
     let blob = BlobRef::from_bytes(img_bytes, "image/png");
     let resolver = MapImageResolver::with_blob(&blob, img_bytes);
@@ -1739,9 +1631,8 @@ async fn a_response_without_sse_events_is_an_error_that_quotes_the_body_without_
         provider.start(provider.prepare(base_prepared_request(id, model)).unwrap(), CancellationToken::new())
     };
     let key = "sk-test-key-that-must-not-leak";
-    for body in [fixture_bytes("edge_empty.sse"), format!("{{\"error\":\"key {key} is not known here\"}}").into_bytes()]
-    {
-        let transport = || MockTransport::single_stream(body.clone(), 8);
+    for body in [recorded("edge_empty.sse"), format!("{{\"error\":\"key {key} is not known here\"}}").into_bytes()] {
+        let transport = || FakeTransport::new([in_chunks(body.clone(), 8)]);
         let mut anthropic = anthropic_test_config();
         let mut responses = responses_test_config();
         let mut chat = openai_chat_test_config();
@@ -1771,16 +1662,16 @@ async fn a_response_without_sse_events_is_an_error_that_quotes_the_body_without_
 
 #[tokio::test(start_paused = true)]
 async fn retry_429_with_and_without_retry_after_and_529_backoff() {
-    let ok_sse = fixture_bytes("anthropic_stream.sse");
+    let ok_sse = recorded("anthropic_stream.sse");
     let cfg = anthropic_test_config();
 
-    let transport_ra = MockTransport::with_outcomes(vec![
-        MockOutcome::Error(HttpTransportError::Status(HttpStatusFailure {
+    let transport_ra = FakeTransport::new([
+        Err(HttpTransportError::Status(HttpStatusFailure {
             status: 429,
             retry_after_ms: Some(5_000),
             body: "rate limit".to_owned(),
         })),
-        MockOutcome::StreamChunks { bytes: ok_sse.clone(), chunk_size: 64 },
+        in_chunks(ok_sse.clone(), 64),
     ]);
     let mut retry_cfg = cfg.clone();
     retry_cfg.retry_policy =
@@ -1792,21 +1683,21 @@ async fn retry_429_with_and_without_retry_after_and_529_backoff() {
     let stream =
         provider_ra.start(wire.clone(), CancellationToken::new()).await.expect("retry with retry-after succeeds");
     assert!(t0.elapsed() >= Duration::from_millis(5_000));
-    assert_eq!(transport_ra.request_count(), 2);
+    assert_eq!(transport_ra.requests().len(), 2);
     assert!(!collect_model_events(stream).await.is_empty());
 
-    let transport_no_ra = MockTransport::with_outcomes(vec![
-        MockOutcome::Error(HttpTransportError::Status(HttpStatusFailure {
+    let transport_no_ra = FakeTransport::new([
+        Err(HttpTransportError::Status(HttpStatusFailure {
             status: 429,
             retry_after_ms: None,
             body: "slow down".to_owned(),
         })),
-        MockOutcome::Error(HttpTransportError::Status(HttpStatusFailure {
+        Err(HttpTransportError::Status(HttpStatusFailure {
             status: 429,
             retry_after_ms: None,
             body: "slow down again".to_owned(),
         })),
-        MockOutcome::StreamChunks { bytes: ok_sse, chunk_size: 64 },
+        in_chunks(ok_sse, 64),
     ]);
     let provider_no_ra = AnthropicProvider::with_transport(retry_cfg.clone(), transport_no_ra.clone());
     let t1 = tokio::time::Instant::now();
@@ -1816,20 +1707,20 @@ async fn retry_429_with_and_without_retry_after_and_529_backoff() {
         .expect("429 backoff succeeds on 3rd attempt");
     let elapsed_no_ra = t1.elapsed();
     assert!(elapsed_no_ra >= Duration::from_millis(1_500) && elapsed_no_ra < Duration::from_millis(2_500));
-    assert_eq!(transport_no_ra.request_count(), 3);
+    assert_eq!(transport_no_ra.requests().len(), 3);
 
-    let transport_529 = MockTransport::with_outcomes(vec![
-        MockOutcome::Error(HttpTransportError::Status(HttpStatusFailure {
+    let transport_529 = FakeTransport::new([
+        Err(HttpTransportError::Status(HttpStatusFailure {
             status: 529,
             retry_after_ms: None,
             body: "overloaded".to_owned(),
         })),
-        MockOutcome::Error(HttpTransportError::Status(HttpStatusFailure {
+        Err(HttpTransportError::Status(HttpStatusFailure {
             status: 529,
             retry_after_ms: None,
             body: "still overloaded".to_owned(),
         })),
-        MockOutcome::Error(HttpTransportError::Status(HttpStatusFailure {
+        Err(HttpTransportError::Status(HttpStatusFailure {
             status: 529,
             retry_after_ms: None,
             body: "exhausted".to_owned(),
@@ -1840,21 +1731,20 @@ async fn retry_429_with_and_without_retry_after_and_529_backoff() {
         Ok(_) => panic!("expected Transport error"),
         Err(err) => err,
     };
-    assert_eq!(transport_529.request_count(), 3);
+    assert_eq!(transport_529.requests().len(), 3);
     assert!(matches!(err_529, ProviderError::Transport { retryable: true, .. }));
 
-    let transport_401 =
-        MockTransport::with_outcomes(vec![MockOutcome::Error(HttpTransportError::Status(HttpStatusFailure {
-            status: 401,
-            retry_after_ms: None,
-            body: "invalid key".to_owned(),
-        }))]);
+    let transport_401 = FakeTransport::new([Err(HttpTransportError::Status(HttpStatusFailure {
+        status: 401,
+        retry_after_ms: None,
+        body: "invalid key".to_owned(),
+    }))]);
     let provider_401 = AnthropicProvider::with_transport(retry_cfg, transport_401.clone());
     let err_401 = match provider_401.start(wire, CancellationToken::new()).await {
         Ok(_) => panic!("expected AuthRequired"),
         Err(err) => err,
     };
-    assert_eq!(transport_401.request_count(), 1);
+    assert_eq!(transport_401.requests().len(), 1);
     assert!(matches!(err_401, ProviderError::AuthRequired { .. }));
 
     let now = UNIX_EPOCH + Duration::from_secs(1_794_764_700);
@@ -1902,12 +1792,11 @@ fn capability_table_models_and_channel_cache_ttl() {
 
 #[tokio::test]
 async fn cancel_during_retry_backoff_returns_cancelled_immediately() {
-    let transport =
-        MockTransport::with_outcomes(vec![MockOutcome::Error(HttpTransportError::Status(HttpStatusFailure {
-            status: 429,
-            retry_after_ms: Some(60_000),
-            body: "long wait".to_owned(),
-        }))]);
+    let transport = FakeTransport::new([Err(HttpTransportError::Status(HttpStatusFailure {
+        status: 429,
+        retry_after_ms: Some(60_000),
+        body: "long wait".to_owned(),
+    }))]);
     let mut cfg = anthropic_test_config();
     cfg.cache_ttl_secs = 900;
     cfg.http_timeouts =
@@ -1931,7 +1820,7 @@ async fn cancel_during_retry_backoff_returns_cancelled_immediately() {
 }
 
 #[test]
-fn b3_gpt5_and_gpt5_mini_off_returns_capability_unsupported() {
+fn gpt5_and_gpt5_mini_off_returns_capability_unsupported() {
     let rsp = ResponsesProvider::new(responses_test_config());
     let chat = ChatCompletionsProvider::new(openai_chat_test_config());
 
@@ -1950,7 +1839,7 @@ fn b3_gpt5_and_gpt5_mini_off_returns_capability_unsupported() {
 }
 
 #[test]
-fn n1_chat_completions_max_tokens_field_by_dialect() {
+fn chat_completions_max_tokens_field_by_dialect() {
     let oai = ChatCompletionsProvider::new(openai_chat_test_config());
     let oai_req = base_prepared_request("openai", "gpt-5");
     let p_oai = oai.build_payload(&oai_req).unwrap();
@@ -1965,7 +1854,7 @@ fn n1_chat_completions_max_tokens_field_by_dialect() {
 }
 
 #[test]
-fn n2_anthropic_cache_control_ttl_1h_vs_default_5m() {
+fn anthropic_cache_control_ttl_1h_vs_default_5m() {
     // Default 300 s (5m): cache_control has no ttl
     let prov_5m = AnthropicProvider::new(anthropic_test_config());
     let req = base_prepared_request("anthropic", "claude-opus-5-5");
@@ -1988,7 +1877,7 @@ fn n2_anthropic_cache_control_ttl_1h_vs_default_5m() {
 }
 
 #[tokio::test]
-async fn n3_base_url_endpoint_joining_supports_root_v1_and_full_url() {
+async fn base_url_endpoint_joining_supports_root_v1_and_full_url() {
     assert_eq!(
         resolve_v1_endpoint("https://api.openai.com", "chat/completions"),
         "https://api.openai.com/v1/chat/completions"
@@ -2017,11 +1906,11 @@ async fn n3_base_url_endpoint_joining_supports_root_v1_and_full_url() {
     ] {
         let mut chat_cfg = openai_chat_test_config();
         chat_cfg.base_url = base_url.to_owned();
-        let chat_transport = MockTransport::single_stream(fixture_bytes("chat_completions_openai.sse"), 64);
+        let chat_transport = FakeTransport::new([in_chunks(recorded("chat_completions_openai.sse"), 64)]);
         let chat = ChatCompletionsProvider::with_transport(chat_cfg, chat_transport.clone());
         let chat_wire = chat.prepare(base_prepared_request("openai", "gpt-5")).unwrap();
         let _ = chat.start(chat_wire, CancellationToken::new()).await.unwrap();
-        assert_eq!(chat_transport.seen_requests.lock().unwrap()[0].url, expected_chat_url);
+        assert_eq!(chat_transport.requests()[0].url, expected_chat_url);
 
         let mut resp_cfg = responses_test_config();
         resp_cfg.base_url = if base_url.ends_with("/chat/completions") {
@@ -2029,11 +1918,11 @@ async fn n3_base_url_endpoint_joining_supports_root_v1_and_full_url() {
         } else {
             base_url.to_owned()
         };
-        let resp_transport = MockTransport::single_stream(fixture_bytes("responses_stream.sse"), 64);
+        let resp_transport = FakeTransport::new([in_chunks(recorded("responses_stream.sse"), 64)]);
         let resp = ResponsesProvider::with_transport(resp_cfg, resp_transport.clone());
         let resp_wire = resp.prepare(base_prepared_request("openai", "gpt-6-sol")).unwrap();
         let _ = resp.start(resp_wire, CancellationToken::new()).await.unwrap();
-        assert_eq!(resp_transport.seen_requests.lock().unwrap()[0].url, expected_resp_url);
+        assert_eq!(resp_transport.requests()[0].url, expected_resp_url);
     }
 }
 
@@ -2098,7 +1987,7 @@ async fn anthropic_compatible_directory_falls_back_without_changing_messages_url
                     let mut body = vec![0; size];
                     stream.read_exact(&mut body).await.unwrap();
                     assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["model"], "deepseek-flash");
-                    ("200 OK", fixture_bytes("anthropic_stream.sse"))
+                    ("200 OK", recorded("anthropic_stream.sse"))
                 }
             };
             let reply = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
@@ -2154,16 +2043,16 @@ async fn anthropic_discovery_and_messages_share_normalized_endpoints() {
         assert_eq!(models_url(&catalog), format!("{version_root}/models"), "{base}");
         let mut config = anthropic_test_config();
         config.base_url = base.into();
-        let transport = MockTransport::single_stream(vec![], 1);
+        let transport = FakeTransport::new([in_chunks(vec![], 1)]);
         let anthropic = AnthropicProvider::with_transport(config, transport.clone());
         let wire = anthropic.prepare(base_prepared_request("anthropic", "claude-sonnet-5-5")).unwrap();
         let _ = anthropic.start(wire, CancellationToken::new()).await.unwrap();
-        assert_eq!(transport.seen_requests.lock().unwrap()[0].url, format!("{version_root}/messages"), "{base}");
+        assert_eq!(transport.requests()[0].url, format!("{version_root}/messages"), "{base}");
     }
 }
 
 #[test]
-fn d4_native_history_restore_stable_after_soft_reject_and_hint() {
+fn native_history_stays_the_same_after_a_soft_reject_and_a_hint() {
     let provider = AnthropicProvider::new(anthropic_test_config());
     let mut req = base_prepared_request("anthropic", "claude-sonnet-5-5");
     req.messages = vec![
@@ -2274,7 +2163,7 @@ fn d4_native_history_restore_stable_after_soft_reject_and_hint() {
 #[tokio::test]
 async fn responses_never_forwards_credentials_echoed_in_split_sse_errors() {
     let bytes = format!("data: {}\n\n", json!({"type":"error","message":DUMMY_TEST_KEY}));
-    let transport = MockTransport::single_stream(bytes.into_bytes(), 2);
+    let transport = FakeTransport::new([in_chunks(bytes.into_bytes(), 2)]);
     let provider = ResponsesProvider::with_transport(responses_test_config(), transport);
     let wire = provider.prepare(base_prepared_request("ds", "deepseek-flash")).unwrap();
     let events = collect_model_events(provider.start(wire, CancellationToken::new()).await.unwrap()).await;
@@ -2286,7 +2175,7 @@ async fn responses_never_forwards_credentials_echoed_in_split_sse_errors() {
 async fn responses_error_events_report_the_message_and_code() {
     async fn failure(raw: &str) -> String {
         let events = collect_model_events(sse_bytes_to_model_stream(
-            chunked_byte_stream(raw.as_bytes().to_vec(), 16),
+            chunks(raw.as_bytes().to_vec(), 16),
             harness_providers::ResponsesStreamDecoder::new(QuotaBucketId::new("openai:api")),
             CancellationToken::new(),
         ))
@@ -2324,7 +2213,7 @@ async fn responses_error_events_report_the_message_and_code() {
 /// A peer that accepts the connection and then stops answering must not hold a request forever:
 /// neither before the headers nor in the middle of an error body.
 #[tokio::test]
-async fn p1_transport_gives_up_on_missing_headers_and_on_a_stalled_error_body() {
+async fn transport_gives_up_on_missing_headers_and_on_a_stalled_error_body() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2371,7 +2260,7 @@ async fn p1_transport_gives_up_on_missing_headers_and_on_a_stalled_error_body() 
 /// A long line that arrives in small pieces is parsed the same as when it arrives whole, with
 /// further lines in the same push and CRLF endings still recognised.
 #[test]
-fn p5_long_line_in_small_pieces_parses_like_one_push() {
+fn long_line_in_small_pieces_parses_like_one_push() {
     let long = "x".repeat(200_000);
     let wire = format!("event: big\r\ndata: {long}\r\n\r\ndata: tail-1\ndata: tail-2\n\nevent: last\ndata: z\n\n");
     let whole = SseParser::new().push_bytes(wire.as_bytes()).unwrap();
@@ -2395,11 +2284,8 @@ async fn stable_developer_prefix_preserves_literal_guidance_and_history() {
 
     let mut config = responses_test_config();
     config.stable_developer_prefix = true;
-    let bytes = fixture_bytes("responses_stream.sse");
-    let transport = MockTransport::with_outcomes(vec![
-        MockOutcome::StreamChunks { bytes: bytes.clone(), chunk_size: 64 },
-        MockOutcome::StreamChunks { bytes, chunk_size: 64 },
-    ]);
+    let bytes = recorded("responses_stream.sse");
+    let transport = FakeTransport::new([in_chunks(bytes.clone(), 64), in_chunks(bytes, 64)]);
     let provider = ResponsesProvider::with_transport(config, transport.clone());
     let table = CapabilityTable::default();
     let mut req = base_prepared_request("openai", "gpt-6.3-astra");
@@ -2465,7 +2351,7 @@ async fn stable_developer_prefix_preserves_literal_guidance_and_history() {
         let events = collect_model_events(stream).await;
         assert!(events.iter().any(|event| matches!(event, Ok(ModelEvent::Finished { .. }))));
     }
-    let captured = transport.seen_requests.lock().unwrap();
+    let captured = transport.requests();
     assert_eq!(captured.len(), 2);
     let expected_prefix = r#"{"content":[{"text":"保留原文\r\n\n\nCheck evidence.","type":"input_text"}],"role":"developer","type":"message"}"#;
     for (captured, wire) in captured.iter().zip([&first, &second]) {
@@ -2516,7 +2402,7 @@ fn stable_developer_prefix_is_gated_by_opt_in_endpoint_wire_model_and_verified_b
     ] {
         let provider = ResponsesProvider::with_transport(
             ResponsesConfig { base_url: base.into(), stable_developer_prefix: flag, ..responses_test_config() },
-            MockTransport::with_outcomes(vec![]),
+            FakeTransport::new([]),
         );
         let mut req = base_prepared_request(id, model);
         let hint = StableDeveloperPrefix::capture(&req.system_layers).unwrap();
@@ -2568,11 +2454,11 @@ async fn custom_extra_body_merges_into_chat_payload_and_stream_still_parses() {
     cfg.extra_body = custom_body_set();
     let custom = ChatCompletionsProvider::with_transport(
         cfg,
-        MockTransport::single_stream(fixture_bytes("chat_completions_openai.sse"), 6),
+        FakeTransport::new([in_chunks(recorded("chat_completions_openai.sse"), 6)]),
     );
     let plain = ChatCompletionsProvider::with_transport(
         openai_chat_test_config(),
-        MockTransport::single_stream(fixture_bytes("chat_completions_openai.sse"), 6),
+        FakeTransport::new([in_chunks(recorded("chat_completions_openai.sse"), 6)]),
     );
     let mut req = base_prepared_request("openai", "gpt-5");
     req.model_id = model.to_owned();
@@ -2598,10 +2484,10 @@ async fn custom_extra_body_merges_into_responses_payload_and_stream_still_parses
     let mut cfg = responses_test_config();
     cfg.extra_body = custom_body_set();
     let custom =
-        ResponsesProvider::with_transport(cfg, MockTransport::single_stream(fixture_bytes("responses_stream.sse"), 64));
+        ResponsesProvider::with_transport(cfg, FakeTransport::new([in_chunks(recorded("responses_stream.sse"), 64)]));
     let plain = ResponsesProvider::with_transport(
         responses_test_config(),
-        MockTransport::single_stream(fixture_bytes("responses_stream.sse"), 64),
+        FakeTransport::new([in_chunks(recorded("responses_stream.sse"), 64)]),
     );
     let mut req = base_prepared_request("custom", "gpt-6.3-astra");
     let wire = custom.prepare(req.clone()).unwrap();
