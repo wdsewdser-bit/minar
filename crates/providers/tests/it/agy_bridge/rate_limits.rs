@@ -13,6 +13,7 @@ use super::scripted_agy::{
     RATE_LIMITED, TOOL_RUNS, TOOL_WAS_RATE_LIMITED,
 };
 use crate::support::temp_dir::TempDir;
+use crate::support::turn_events::{collect, usage};
 
 #[tokio::test]
 async fn a_429_is_tried_again_unless_the_bucket_is_empty() {
@@ -97,7 +98,7 @@ async fn a_429_is_tried_again_unless_the_bucket_is_empty() {
     runner2.usage_responses.lock().unwrap().push_back(exhausted_usage);
     runner2.spawns.lock().unwrap().push_back(ScriptedSpawn {
         lines: vec![
-            r#"{"event":"result","result":{"conversation_id":"conv-rl2","status":"ERROR","error":"RESOURCE_EXHAUSTED"}}"#.to_owned(),
+            r#"{"event":"result","result":{"conversation_id":"conv-rl2","status":"ERROR","error":"RESOURCE_EXHAUSTED","usage":{"input_tokens":90}}}"#.to_owned(),
         ],
         delay_between_lines: Duration::ZERO,
         hold_open_after_lines: false,
@@ -106,7 +107,7 @@ async fn a_429_is_tried_again_unless_the_bucket_is_empty() {
         stderr: String::new(),
     });
     let bridge2 = AgyBridge::with_runner(cfg, runner2);
-    let mut s2 = bridge2
+    let s2 = bridge2
         .run_turn(
             "ses-rl-2",
             "run-2",
@@ -119,20 +120,14 @@ async fn a_429_is_tried_again_unless_the_bucket_is_empty() {
         )
         .await
         .unwrap();
-    let mut rl_err = None;
-    while let Some(ev) = next_item(&mut s2).await {
-        if let Err(e) = ev {
-            rl_err = Some(e);
-            break;
-        }
-    }
-    match rl_err.expect("rate limited error") {
-        ProviderError::RateLimited { message, .. } => {
-            assert!(message.contains("agy:gemini"), "msg={message}");
-            assert!(message.contains("2026-11-16T05:00:00Z"), "msg={message}");
-        }
-        other => panic!("expected RateLimited, got {other:?}"),
-    }
+    let events = collect(s2).await;
+    let Some(Err(ProviderError::RateLimited { message, .. })) = events.last() else {
+        panic!("not a rate limit: {events:?}");
+    };
+    assert!(message.contains("agy:gemini"), "msg={message}");
+    assert!(message.contains("2026-11-16T05:00:00Z"), "msg={message}");
+    // No other attempt follows, so this one counts.
+    assert_eq!(usage(&events).iter().map(|usage| usage.input_tokens).collect::<Vec<_>>(), [90]);
 }
 
 #[tokio::test]

@@ -2,9 +2,10 @@
 
 use harness_providers::agy_bridge::{parse_agy_usage_json, AgyStreamParser};
 use harness_types::{BackendEvent, ModelEvent};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::scripted_agy::read_fixture;
+use crate::support::turn_events::usage;
 
 #[test]
 fn recorded_turns_give_text_thinking_and_the_usage_of_both_buckets() {
@@ -148,6 +149,21 @@ fn reports_denied_actions_and_tolerates_unknown_events() {
         evs.first(),
         Some(Ok(BackendEvent::CheckpointCaptured { backend_checkpoint_ref })) if backend_checkpoint_ref == "c1"
     ));
+}
+
+#[test]
+fn a_failed_turn_tells_its_usage_unless_the_summary_is_empty() {
+    let failed_with = |summary: Value| {
+        let mut parser = AgyStreamParser::new("gemini-4-hydrogen-low", "1.5.9", None);
+        let result = json!({"conversation_id": "c", "status": "ERROR", "error": "went wrong", "usage": summary});
+        let events = parser.feed_line(&json!({"event": "result", "result": result}).to_string());
+        assert!(matches!(events.last(), Some(Err(_))), "{events:?}");
+        usage(&events).iter().map(|usage| (usage.input_tokens, usage.output_tokens)).collect::<Vec<_>>()
+    };
+    assert_eq!(failed_with(json!({"input_tokens": 90, "output_tokens": 5})), [(90, 5)]);
+    // These would take the place of what the requests of the turn have told.
+    assert_eq!(failed_with(json!({"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0})), []);
+    assert_eq!(failed_with(Value::Null), []);
 }
 
 #[test]

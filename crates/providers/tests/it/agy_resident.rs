@@ -21,7 +21,7 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 use crate::support::temp_dir::TempDir;
-use crate::support::turn_events::{assert_cancelled, assert_finished, collect, text, thinking, TurnEvent};
+use crate::support::turn_events::{assert_cancelled, assert_finished, collect, text, thinking, usage, TurnEvent};
 use scripted_agy::{append_to_transcript, failure, init, reply, step, success, thought, Answer, Setup};
 
 const MODEL: &str = "gemini-4-hydrogen-low";
@@ -445,6 +445,24 @@ async fn a_rate_limited_turn_says_whether_a_tool_has_run() {
         assert_finished(&t.run("s", "next").await);
         let next = if has_run { format_interrupted_resume_prefix(None, "next") } else { "next".to_owned() };
         assert_eq!(t.agy.history(), ["start 100", "100: old", "end 100", "start 101", &format!("101: {next}")]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_turn_tells_its_usage_once_the_prompt_was_confirmed() {
+    for (answer, counted) in [(Answer::Confirmation, vec![90]), (Answer::Nothing, vec![])] {
+        for error in ["went wrong", "RESOURCE_EXHAUSTED: quota"] {
+            let t = Setup::with(answer);
+            let turn = t.start("s", "prompt").await;
+            t.agy.until("100: prompt").await;
+            let mut result = failure("conv-100", error);
+            result["result"]["usage"] = json!({"input_tokens": 90});
+            t.agy.says(0, result);
+            let events = collect(turn).await;
+            assert!(matches!(events.last(), Some(Err(_))), "{events:?}");
+            let input: Vec<_> = usage(&events).iter().map(|usage| usage.input_tokens).collect();
+            assert_eq!(input, counted, "{answer:?}, {error}");
+        }
     }
 }
 
