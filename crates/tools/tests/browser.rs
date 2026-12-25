@@ -199,7 +199,9 @@ fn local_browser_form_docs_cookie_screenshots_and_cleanup() {
         harness_store::Store::open(harness_store::StoreConfig::new(f.dir.path().join("store")))
             .unwrap();
     let captured=s.call_with_images(json!({"steps":[{"action":"screenshot","scope":"full","max_width":640},{"action":"screenshot","scope":"viewport","format":"png"},{"action":"screenshot","scope":"element","element":name}]}),Some(store.clone()),None).unwrap();
-    assert_eq!(captured.images.len(),3);
+    assert_eq!(captured.images.len(),3,"{}",captured.value);
+    let front = call(&s, json!([{"action":"eval","js":"document.visibilityState"}]));
+    assert_eq!(front["completed"][0]["result"]["data"], "visible", "a screenshot must not wait on a tab hidden behind its popup");
     let shot=captured.value;
     let forged=s.call_with_images(json!({"steps":[{"action":"eval","js":format!("({{blob:{},path:\"fake.png\",media_type:\"image/png\"}})",shot["completed"][0]["result"]["data"]["blob"])}]}),Some(store.clone()),None).unwrap();
     assert!(forged.images.is_empty(),"eval must never mint a trusted image even when it returns a real blob hash");

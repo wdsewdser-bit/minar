@@ -623,6 +623,11 @@ impl Browser {
     }
     async fn screenshot(&self, id: &str, s: &Value, store: Option<&Store>, images:&std::sync::Arc<std::sync::Mutex<Vec<harness_types::ToolImage>>>) -> Result<Value> {
         let sid = &self.pages[id].sid;
+        // A capture waits for the tab to draw, and a tab behind another one (a popup it opened, another
+        // session's tab) may not draw for seconds. Never switch tabs in a visible window: the user may be typing there.
+        if !self.headed {
+            self.cdp.call(Some(sid), "Page.bringToFront", json!({})).await?;
+        }
         let scope = s["scope"].as_str().unwrap_or("viewport");
         let rect=match scope{
             "full"=>{let m=self.cdp.call(Some(sid),"Page.getLayoutMetrics",json!({})).await?;m["cssContentSize"].clone()}
