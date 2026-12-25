@@ -46,7 +46,7 @@ export function MessageList(props: MessageListProps) {
         <NoProviderHint onConfigure={props.onConfigure} />
       </Show>
       <Show
-        when={rows.ids().length > 0 || rows.live().size > 0}
+        when={rows.slots().length > 0}
         fallback={
           <Show when={!props.noProvider}>
             <EmptyTimeline
@@ -58,25 +58,25 @@ export function MessageList(props: MessageListProps) {
           </Show>
         }
       >
-        <For each={rows.ids()}>
+        <For each={rows.slots()}>
           {(id, index) => (
-            <WindowSlot
-              id={id}
-              win={slotWindow()}
-              initial={slotInitiallyMounted(index(), rows.ids().length)}
-              pinned={slotPinned(index(), rows.ids().length, rows.activeTurnId() === id)}
+            <Show
+              when={rows.live().get(id)}
+              fallback={
+                <WindowSlot
+                  id={id}
+                  win={slotWindow()}
+                  initial={slotInitiallyMounted(index(), rows.slots().length)}
+                  pinned={slotPinned(index(), rows.slots().length, rows.activeTurnId() === id)}
+                >
+                  <Show when={rows.byId().get(id)}>
+                    {(msg) => (
+                      <TimelineRow id={id} msg={msg()} rows={rows} commands={props} thinkingScroll={thinkingScroll} />
+                    )}
+                  </Show>
+                </WindowSlot>
+              }
             >
-              <Show when={rows.byId().get(id)}>
-                {(msg) => (
-                  <TimelineRow id={id} msg={msg()} rows={rows} commands={props} thinkingScroll={thinkingScroll} />
-                )}
-              </Show>
-            </WindowSlot>
-          )}
-        </For>
-        <For each={[...rows.live().keys()]}>
-          {(id) => (
-            <Show when={rows.live().get(id)}>
               {(block) => <LiveMessage id={id} block={block()} thinkingScroll={thinkingScroll} />}
             </Show>
           )}

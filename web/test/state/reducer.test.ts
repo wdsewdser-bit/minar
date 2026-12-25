@@ -90,8 +90,8 @@ test("a projection that failed can be tried again", () => {
   assert.equal(log.length, 2);
   assert.equal(client.appliedCursor?.gseq, "2");
   const after = getSessionTimelineProjection(log);
-  assert.equal(after.runStarts, projection.runStarts);
-  assert.equal(after.runStarts.get("r"), "2");
+  assert.equal(after.runOwners, projection.runOwners);
+  assert.equal(after.runOwners.get("r"), "m");
 });
 
 test("thinking, attachments and the context are part of the state", () => {
