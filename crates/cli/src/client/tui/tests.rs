@@ -1,5 +1,18 @@
-use super::*;
+use super::{
+    keys::{approval_key, ApprovalKey},
+    model::{SettingsOverlay, State},
+    pending_stop::PendingStop,
+    render, Driver,
+};
+use crate::client::{live_blocks::LiveBlocks, settings};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{backend::TestBackend, Terminal};
+use serde_json::{json, Value};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
 fn fixture() -> State {
     let mut state = State {
         connected: true,
@@ -99,7 +112,7 @@ fn help_and_settings_overlays_and_approval_priority() {
     state.help_open = false;
     let mut snap = settings::SettingsSnapshot::default();
     snap.features = Some(Ok(json!({"active_preset":"balanced","features":{"soft_gate":true}})));
-    let mut overlay = model::SettingsOverlay { section_idx: 0, scroll: 0, snapshot: snap };
+    let mut overlay = SettingsOverlay { section_idx: 0, scroll: 0, snapshot: snap };
     state.settings = Some(overlay.clone());
     let settings_img = snapshot(&state, 110, 30);
     assert!(settings_img.contains("Settings (Read-only)"), "{settings_img}");
@@ -125,7 +138,7 @@ fn help_and_settings_overlays_and_approval_priority() {
 
 #[test]
 fn settings_scroll_stops_at_last_line() {
-    let mut overlay = model::SettingsOverlay { section_idx: 0, scroll: 0, snapshot: Default::default() };
+    let mut overlay = SettingsOverlay { section_idx: 0, scroll: 0, snapshot: Default::default() };
     let last = overlay.snapshot.to_text(overlay.current_section()).lines().count() - 1;
     overlay.scroll_down(u16::MAX);
     assert_eq!(usize::from(overlay.scroll), last);
@@ -785,16 +798,7 @@ fn message_part_interleaves_with_tools_deduplicates_with_live_and_scales_linearl
             "reasoning": {"append": "R2"}
         }))
         .unwrap();
-    state.live_delta(
-        &applied.block.session_id,
-        &applied.block.message_id,
-        applied.prev_text_len,
-        &applied.block.text[applied.prev_text_len..],
-        &applied.block.text,
-        applied.prev_reasoning_len,
-        &applied.block.reasoning[applied.prev_reasoning_len..],
-        &applied.block.reasoning,
-    );
+    state.live_delta(&applied);
     // Overlapping durable parts arrive after live deltas: must be no-op.
     state.event(&json!({
         "event_id": "p7", "stream_id": "s", "seq": "7", "type": "message.part",
@@ -813,16 +817,14 @@ fn message_part_interleaves_with_tools_deduplicates_with_live_and_scales_linearl
     assert_eq!(m2.reasoning, "R1 R2");
 
     // Part C: linear accumulation over 2,000 incremental deltas without O(L^2) cloning.
-    let mut accumulated = String::new();
-    for _ in 0..2000 {
-        let prev_len = accumulated.len();
-        let chunk = "abcd1234";
-        accumulated.push_str(chunk);
-        state.live_delta("s", "m3", prev_len, chunk, &accumulated, 0, "", "");
+    blocks.snapshot(&json!({"session_id": "s", "message_id": "m3", "rev": "0", "text": "", "reasoning": ""}));
+    for rev in 0..2000 {
+        let (base, rev) = (rev.to_string(), (rev + 1).to_string());
+        let append = json!({"session_id": "s", "message_id": "m3", "base_rev": base, "rev": rev, "text": {"append": "abcd1234"}});
+        state.live_delta(&blocks.delta_applied(&append).unwrap());
     }
     let m3 = state.current().unwrap().rows.iter().find(|r| r.id == "m3").unwrap();
-    assert_eq!(m3.text.len(), 2000 * 8);
-    assert_eq!(m3.text, accumulated);
+    assert_eq!(m3.text, "abcd1234".repeat(2000));
 }
 
 #[test]
@@ -1063,18 +1065,17 @@ async fn f4_thinking_chooser_supports_and_cycles_persistent() {
     // Opening F4 must include "persistent" and pre-select it (not drop it).
     driver.handle_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE)).await.unwrap();
     let chooser = driver.state.chooser.as_ref().unwrap();
-    let values: Vec<&str> = chooser.items.iter().map(|(_, v)| v.as_str()).collect();
-    assert_eq!(values, vec!["off", "low", "medium", "high", "xhigh", "max", "persistent"]);
-    assert_eq!(chooser.items[chooser.selected].1, "persistent");
+    assert_eq!(chooser.items, ["off", "low", "medium", "high", "xhigh", "max", "persistent"]);
+    assert_eq!(chooser.items[chooser.selected], "persistent");
 
     // Pressing F4 cycles cleanly from persistent -> off -> ... -> persistent.
     driver.handle_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE)).await.unwrap();
-    assert_eq!(driver.state.chooser.as_ref().unwrap().items[driver.state.chooser.as_ref().unwrap().selected].1, "off");
+    assert_eq!(driver.state.chooser.as_ref().unwrap().items[driver.state.chooser.as_ref().unwrap().selected], "off");
     for _ in 0..6 {
         driver.handle_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE)).await.unwrap();
     }
     assert_eq!(
-        driver.state.chooser.as_ref().unwrap().items[driver.state.chooser.as_ref().unwrap().selected].1,
+        driver.state.chooser.as_ref().unwrap().items[driver.state.chooser.as_ref().unwrap().selected],
         "persistent"
     );
 

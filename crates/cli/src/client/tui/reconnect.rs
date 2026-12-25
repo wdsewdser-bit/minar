@@ -1,6 +1,6 @@
 //! A lost connection: the screen, the keys and the draft stay while the client tries again.
 
-use super::{Driver, Result, Rpc};
+use super::{hydration::Hydrations, Driver, Result, Rpc};
 use std::{future::Future, pin::Pin, time::Duration};
 
 const FIRST_DELAY: Duration = Duration::from_millis(250);
@@ -37,7 +37,7 @@ impl Reconnect {
 
 impl Driver {
     pub(super) fn connection_lost(&mut self) -> Reconnect {
-        self.cancel_hydrations();
+        self.hydrations = Hydrations::default();
         self.state.connected = false;
         Reconnect::after(FIRST_DELAY, self)
     }
@@ -46,12 +46,11 @@ impl Driver {
     pub(super) fn adopt(&mut self, replacement: Self) {
         self.rpc = replacement.rpc;
         self.subscribed_session = replacement.subscribed_session;
-        self.subscription_active = replacement.subscription_active;
         self.subscription_key = replacement.subscription_key;
         self.directory_dirty = replacement.directory_dirty;
         self.last_directory_refresh = replacement.last_directory_refresh;
         self.live_blocks = replacement.live_blocks;
-        self.state.apply_reconnect(replacement.state.sessions, replacement.state.order, replacement.state.selected);
+        self.state.apply_reconnect(replacement.state);
     }
 
     pub(super) async fn reconnect(&mut self) -> Result<()> {
