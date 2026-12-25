@@ -123,18 +123,13 @@ async fn go_on(
             checkpoints::clear_backend_resume(store, &step.plan.entry.kind, sid).await;
         }
         resume_ref = None;
-        let summary = summarize_gateway_history_for_native_switch(&request.messages);
-        if !summary.is_empty() {
-            prompt = format!("[AGY Gateway Route-Switch Summary]\n{summary}\n\n{prompt}");
-        }
         eprintln!(
-            "warning: [agy] route_switch session={sid} run={run} direction=on_to_off: opened new CLI conversation with bounded gateway summary ({} chars)",
-            summary.len()
+            "warning: [agy] route_switch session={sid} run={run} direction=on_to_off: opened a new CLI conversation"
         );
         step.warn(json!({
             "code": "AGY_ROUTE_SWITCH",
             "direction": "on_to_off",
-            "message": "AGY 路由切换（网关→原生）：已新建 CLI 会话并附带网关阶段对话摘要 / Switched back to native AGY CLI; started new conversation with gateway summary"
+            "message": "AGY 路由切换（网关→原生）：已新建 CLI 会话，并以文本附上此前的对话 / Switched back to native AGY CLI; a new conversation got the earlier turns as text"
         })).await;
     }
     last_route.persist(step.store(), sid, "agy_native").await;
@@ -146,22 +141,20 @@ async fn go_on(
         request.system_layers.push(conversation_text(spec.active_messages.iter(), step.context_window()));
         step.warn(json!({"code":"AGY_HANDOFF_REBUILD","message":"AGY 不支持闪回：新建 conversation 并带上下文前缀 / AGY rebuilds a new conversation with context prefix"})).await;
     }
-    // The summary of the gateway turns already covers every earlier turn.
-    if !from_gateway {
-        let continues = activation.is_none() && (resume_ref.is_some() || agy.session_conversation_id(sid).is_some());
-        let handed_over = activation.as_ref().map(|(_, spec)| spec.active_messages.as_slice());
-        // A step that was cut without a word leaves no answer between the messages of the user.
-        if let Some(from) = unread.filter(|_| continues) {
-            prompt = native_user_text(&request.messages[from..]);
-        }
-        let kind = &step.plan.entry.kind;
-        let (_, unseen) = unseen_history(&request.messages, handed_over, continues, kind, step.context_window());
-        if !unseen.is_empty() {
-            prompt = with_unseen_history(prompt, &unseen);
-            if activation.is_none() {
-                note_context_rebuilt(&step.plan.dispatcher, sid, run, continues).await;
-            }
-        }
+    // The gateway answers under the same name, so its turns do not show that the CLI missed them.
+    let continues =
+        !from_gateway && activation.is_none() && (resume_ref.is_some() || agy.session_conversation_id(sid).is_some());
+    let handed_over = activation.as_ref().map(|(_, spec)| spec.active_messages.as_slice());
+    // A step that was cut without a word leaves no answer between the messages of the user.
+    if let Some(from) = unread.filter(|_| continues) {
+        prompt = native_user_text(&request.messages[from..]);
+    }
+    let kind = &step.plan.entry.kind;
+    let (_, unseen) = unseen_history(&request.messages, handed_over, continues, kind, step.context_window());
+    prompt = with_unseen_history(prompt, &unseen);
+    // An activation and a change of the route were reported above; this notice is about other models.
+    if activation.is_none() && !from_gateway && !unseen.is_empty() {
+        note_context_rebuilt(&step.plan.dispatcher, sid, run, continues).await;
     }
     // A change of the context opens a new conversation, so nobody expects the old one.
     let resume_ref = resume_ref.filter(|_| activation.is_none());

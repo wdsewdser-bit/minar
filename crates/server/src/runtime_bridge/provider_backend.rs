@@ -25,8 +25,7 @@ use agy_route::load_agy_last_route;
 use cli_conversation::{end_for_input, Conversation};
 pub(super) use history_text::message_text;
 use history_text::{
-    conversation_text, native_user_prompt, native_user_text, note_context_rebuilt,
-    summarize_gateway_history_for_native_switch, unseen_history, with_unseen_history,
+    conversation_text, native_user_prompt, native_user_text, note_context_rebuilt, unseen_history, with_unseen_history,
 };
 #[cfg(test)]
 pub(super) use native_api::append_team_offer;

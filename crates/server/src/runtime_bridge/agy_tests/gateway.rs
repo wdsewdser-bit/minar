@@ -236,10 +236,18 @@ async fn agy_gateway_mid_session_switch_both_directions_and_pins_route_during_tu
         vec![agy_init_line("conv-pre-switch"), agy_result_line("conv-pre-switch", "legacy native answer")],
         Duration::ZERO,
     );
+    let requirement =
+        format!("first question on native {} and never touch the changelog", "with a long story ".repeat(40));
     f.service
-  .turn_send(&f.admin, command("sw-t1", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "first question on native"}]})))
-  .await
-  .unwrap();
+        .turn_send(
+            &f.admin,
+            command(
+                "sw-t1",
+                json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": requirement}]}),
+            ),
+        )
+        .await
+        .unwrap();
     f.runs_finish(&sid, 1).await;
     assert_eq!(load_backend_resume(&f.service.store, "agy", &sid).unwrap().as_deref(), Some("conv-pre-switch"));
 
@@ -349,7 +357,7 @@ async fn agy_gateway_mid_session_switch_both_directions_and_pins_route_during_tu
         "expected off_to_on AGY_ROUTE_SWITCH warning"
     );
 
-    // Turn 3 (on -> off: agy_gateway is now false): must NOT resume conv-pre-switch, and must prepend gateway summary!
+    // Turn 3 (on -> off: agy_gateway is now false): must NOT resume conv-pre-switch, and gets every earlier turn as text.
     mock.push(
         vec![agy_init_line("conv-fresh-after-gw"), agy_result_line("conv-fresh-after-gw", "back on native ok")],
         Duration::ZERO,
@@ -370,11 +378,12 @@ async fn agy_gateway_mid_session_switch_both_directions_and_pins_route_during_tu
     let t3_stdin_json: Value = serde_json::from_str(t3_stdin_raw.trim()).expect("valid agy stdin json");
     let t3_prompt = t3_stdin_json["message"]["content"].as_str().unwrap_or_default();
     assert!(
-        t3_prompt.starts_with("[AGY Gateway Route-Switch Summary]"),
-        "expected gateway summary prefix in first native prompt: {t3_prompt}"
+        t3_prompt.starts_with("[Accepted public conversation so far, for context only]"),
+        "expected the earlier turns in the first native prompt: {t3_prompt}"
     );
-    assert!(t3_prompt.contains("Gateway computed 42"), "expected gateway assistant answer in summary: {t3_prompt}");
-    assert!(t3_prompt.ends_with("continue on native cli"), "expected current user prompt after summary: {t3_prompt}");
+    assert!(t3_prompt.contains(&requirement), "expected the whole first request: {t3_prompt}");
+    assert!(t3_prompt.contains("Gateway computed 42"), "expected the answer of the gateway: {t3_prompt}");
+    assert!(t3_prompt.ends_with("continue on native cli"), "expected current user prompt at the end: {t3_prompt}");
     assert!(
         f.events(&sid, "provider.warning")
             .iter()
