@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 pub(super) const USAGE: &str = "Harness CLI
-  harness ops list | clean [--keep N] [--yes] | rollback COMMIT
+  harness ops list | clean [--keep N] [--yes] | rollback COMMIT  (Windows)
   harness [tui] [--session ID | --new [--cwd DIR]] [--url URL]
   harness serve [server options]
   harness backup verify --snapshot-db FILE --session-id ID  (offline; no restore)

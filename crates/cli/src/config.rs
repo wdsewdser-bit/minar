@@ -10,10 +10,10 @@ use std::{
 };
 
 use harness_providers::{
-    AgyBridge, AgyBridgeConfig, AnthropicConfig, AnthropicProvider, ChatCompletionsConfig, ChatCompletionsDialect,
-    ChatCompletionsProvider, ClaudeBridge, ClaudeBridgeConfig, RequestProvider, ResponsesProvider,
+    catalog::assemble_with_images, AgyBridge, AgyBridgeConfig, ClaudeBridge, ClaudeBridgeConfig, ImageResolver,
 };
 use harness_server::{
+    image_resolver::StoreImageResolver,
     replay::Dispatcher,
     runtime_bridge::{ProviderEntry, ProviderRegistry},
 };
@@ -253,7 +253,8 @@ impl AppConfig {
 
     /// 仅正式服务传入自身数据目录，测试/未知归属默认不清理。/ Serve supplies its data directory; unknown ownership never permits cleanup.
     pub fn build_registry_for_data(&self, dispatcher: Dispatcher, data: Option<PathBuf>) -> Arc<ProviderRegistry> {
-        let image_store = dispatcher.commit(|store| Ok(store.clone())).ok();
+        let images = dispatcher.commit(|store| Ok(store.clone())).ok();
+        let images = images.map(|store| Arc::new(StoreImageResolver(store)) as Arc<dyn ImageResolver>);
         let registry = ProviderRegistry::new(dispatcher);
         let registry = Arc::new(if data.is_some() { registry.with_agy_gateway_autostart() } else { registry });
         registry.configure_decision(self.decision_api.clone());
@@ -288,40 +289,7 @@ impl AppConfig {
                 harness_providers::user_env::key(&p.api_key_env).filter(|v| !v.trim().is_empty())
             };
             let has_key = key.is_some();
-            let provider: Option<Arc<dyn RequestProvider>> = key.as_ref().and_then(|api_key| match p.kind.as_str() {
-                "anthropic" => {
-                    let mut cfg = AnthropicConfig::default();
-                    cfg.base_url = p.base_url.clone();
-                    cfg.api_key = Some(api_key.clone());
-                    Some(Arc::new(AnthropicProvider::new(cfg).with_image_resolver(Arc::new(
-                        harness_server::image_resolver::StoreImageResolver(image_store.clone()?),
-                    ))) as Arc<dyn RequestProvider>)
-                }
-                "responses" => {
-                    let cfg = p.responses_config(api_key.clone());
-                    Some(Arc::new(ResponsesProvider::new(cfg).with_image_resolver(Arc::new(
-                        harness_server::image_resolver::StoreImageResolver(image_store.clone()?),
-                    ))) as Arc<dyn RequestProvider>)
-                }
-                "chat_completions" => {
-                    let mut cfg = ChatCompletionsConfig::openai();
-                    cfg.base_url = p.base_url.clone();
-                    cfg.api_key = Some(api_key.clone());
-                    Some(Arc::new(ChatCompletionsProvider::new(cfg).with_image_resolver(Arc::new(
-                        harness_server::image_resolver::StoreImageResolver(image_store.clone()?),
-                    ))) as Arc<dyn RequestProvider>)
-                }
-                "deepseek" => {
-                    let mut cfg = ChatCompletionsConfig::openai();
-                    cfg.dialect = ChatCompletionsDialect::DeepSeek;
-                    cfg.base_url = p.base_url.clone();
-                    cfg.api_key = Some(api_key.clone());
-                    Some(Arc::new(ChatCompletionsProvider::new(cfg).with_image_resolver(Arc::new(
-                        harness_server::image_resolver::StoreImageResolver(image_store.clone()?),
-                    ))) as Arc<dyn RequestProvider>)
-                }
-                _ => None,
-            });
+            let provider = key.and_then(|key| assemble_with_images(p, key, images.clone()));
             registry.register(ProviderEntry {
                 id: p.id.clone(),
                 kind: p.kind.clone(),

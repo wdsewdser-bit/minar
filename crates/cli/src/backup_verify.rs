@@ -45,7 +45,7 @@ fn snapshot(db: &Path) -> Check<Store> {
         return Err(Stop::Unreadable);
     }
     let db = db.canonicalize().map_err(|_| Stop::Unreadable)?;
-    if harness_cli::paths::harness_home()
+    if crate::paths::harness_home()
         .ok()
         .and_then(|h| h.join("data/database.sqlite").canonicalize().ok())
         .is_some_and(|live| live == db)
