@@ -1,4 +1,4 @@
-<!-- source: docs/operations/deploy-windows.md c4db39914cf9 -->
+<!-- source: docs/operations/deploy-windows.md 05426ecf9080 -->
 
 [English](../../operations/deploy-windows.md)
 
@@ -86,7 +86,7 @@ Invoke-RestMethod http://127.0.0.1:8787/healthz | Select-Object backend_commit,f
 .\scripts\harness-service.ps1 start
 ```
 
-这个脚本操作的是最后部署的版本。服务不会跟着 Windows 启动：登录以后运行 `start`。这个脚本输出的消息是中文。
+这个脚本操作的是最后部署的版本。服务不会跟着 Windows 启动：登录以后运行 `start`。
 
 ## 开发时
 

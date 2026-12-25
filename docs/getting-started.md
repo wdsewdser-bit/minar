@@ -5,8 +5,8 @@
 Minar is a coding assistant that runs on your own computer. You install one program, start it, connect a model and work with it in the browser, in the
 terminal or from your phone.
 
-The web interface is in Chinese. This guide quotes its labels the way you see them, with the meaning next to them. The terminal interface and the command
-line are in English.
+The web interface starts in English. For Chinese, open `Settings` → `Appearance and general` and change `Language` to `中文`. The terminal
+interface and the command line are in English.
 
 ## What you need
 

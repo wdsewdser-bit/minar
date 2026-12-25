@@ -1,4 +1,4 @@
-<!-- source: README.md e81ade7eda56 -->
+<!-- source: README.md 43d896baff27 -->
 
 [English](README.md)
 
@@ -6,7 +6,7 @@
 
 Minar 是运行在你自己电脑上的编程助手。你在浏览器、终端或手机上说要做什么，它来读写文件、运行命令、检查结果。它可以用你的 Claude 或 ChatGPT 订阅、AGY 命令行，也可以用 API 密钥，几种方式能同时使用。
 
-Minar 是为一个人和这个人的设备做的。网页界面是中文，终端界面和命令行是英文。
+Minar 是为一个人和这个人的设备做的。网页界面有英文和中文，终端界面和命令行是英文。
 
 <!-- screenshot -->
 

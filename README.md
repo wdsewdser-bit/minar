@@ -6,7 +6,8 @@ Minar is a coding assistant that runs on your own computer. You say what you wan
 your files, runs commands and checks the result. It works with your Claude or ChatGPT subscription, with the AGY command line and with API keys, and you
 can use them side by side.
 
-Minar is made for one person and the devices of this person. The web interface is in Chinese; the terminal interface and the command line are in English.
+Minar is made for one person and the devices of this person. The web interface is in English and Chinese; the terminal interface and the command
+line are in English.
 
 <!-- screenshot -->
 
