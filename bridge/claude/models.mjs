@@ -3,7 +3,8 @@ import { isMain } from "../is-main.mjs";
 import { claudeChannel, claudeProcessEnv, INTERACTIVE, SDK_HARNESS } from "./channel.mjs";
 import { checkInteractiveCli } from "./selfcheck.mjs";
 export async function supportedModels(channel = claudeChannel()) {
-  if (channel === INTERACTIVE) throw new Error("交互式 CLI 无动态模型探测；使用标注的静态列表，不调用 SDK。");
+  if (channel === INTERACTIVE)
+    throw new Error("The interactive CLI cannot list its models. The built-in list is used; the SDK is not called.");
   const { query } = await import("@anthropic-ai/claude-agent-sdk");
   let release;
   const gate = new Promise((r) => {

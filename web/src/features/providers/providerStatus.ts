@@ -1,5 +1,5 @@
 import { t } from "../../i18n/translate.ts";
-import { errorText } from "../../lib/errors.ts";
+import { rawError } from "../../lib/errors.ts";
 import type { ProviderModelCapability, ProviderStatus } from "../../rpc/wire.ts";
 import type { ModelPoolItem, ThinkingLevel, TierBindingTarget } from "../../types.ts";
 
@@ -246,9 +246,9 @@ export function restoreThinking(
   return candidate.default_thinking === remembered ? candidate : t;
 }
 
-/** Chinese text for provider.delete errors. */
+/** Why a provider could not be deleted, and what to do about it. */
 export function providerDeleteError(err: unknown): string {
-  const raw = errorText(err);
+  const raw = rawError(err);
   const code = (err as { codeName?: string } | null)?.codeName ?? raw;
   if (/PROVIDER_BUSY/.test(code + raw)) return t("A turn is running or waiting. Delete it after that");
   if (/BUILTIN_CHATGPT/.test(code + raw))

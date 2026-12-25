@@ -21,7 +21,7 @@ fn a_failed_self_check_without_warnings_still_says_what_is_missing() {
     assert!(report
         .warnings
         .iter()
-        .any(|w| w.code == "REWIND_UNAVAILABLE_DEGRADED" && w.message.contains("仍可正常对话")));
+        .any(|w| w.code == "REWIND_UNAVAILABLE_DEGRADED" && w.message.contains("chat still works")));
     assert!(report.warnings.iter().any(|w| w.code == "TAIL_STRIP_UNAVAILABLE_DEGRADED"));
 }
 

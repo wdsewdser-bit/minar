@@ -191,7 +191,7 @@ async fn actual_auth_failure_disables_provider_and_recheck_only_fetches_models()
     assert_eq!(disabled["available"], false);
     assert_eq!(disabled["conversation_status"], "auth_invalid");
     assert!(disabled["reason"].as_str().unwrap().contains("command"));
-    assert!(disabled["reason"].as_str().unwrap().contains("重新检测"));
+    assert!(disabled["reason"].as_str().unwrap().contains("check again"));
     assert!(f.events(&sid, "provider.warning").iter().any(|v| v["code"] == "PROVIDER_AUTH_INVALID"));
     let restored = f.service.registry.recheck_provider("command").await.unwrap();
     assert_eq!(restored["available"], true);
@@ -232,7 +232,7 @@ async fn a_signed_out_account_is_reported_as_such_and_does_not_disable_its_provi
         let warning = warnings.iter().find(|v| v["provider_id"] == id).expect("a warning");
         assert_eq!(warning["code"], "PROVIDER_AUTH_INVALID");
         let message = warning["message"].as_str().unwrap();
-        assert!(message.contains("please sign in again") && !message.contains("密钥"), "{message}");
+        assert!(message.contains("please sign in again") && !message.contains("the key"), "{message}");
     }
     let stuck: i64 = f
         .service

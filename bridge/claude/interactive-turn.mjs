@@ -100,7 +100,7 @@ export class InteractiveTurn {
     if (this.#submittedAt) return; // From here on the screen repeats the prompt.
     this.#screenTail = (this.#screenTail + text).slice(-MAX_SCREEN_CHARS);
     const issue = terminalIssue(this.#screenTail);
-    if (issue?.code === "PTY_WORKSPACE_UNTRUSTED") issue.message += " 需要信任的目录 / Directory: " + this.#plan.cwd;
+    if (issue?.code === "PTY_WORKSPACE_UNTRUSTED") issue.message += " Directory: " + this.#plan.cwd;
     if (issue) throw issue;
   }
 

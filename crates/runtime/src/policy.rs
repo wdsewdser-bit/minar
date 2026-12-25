@@ -84,7 +84,7 @@ pub fn evaluate_idle_squash_policy(ctx: &IdleSquashContext) -> SquashDecision {
         Some(SquashVeto::ReadOnly) => {
             let rejection = RejectionError::new(
                 RejectionCode::ReadonlyTxNoAutoSquash,
-                "只读探查回合无 applied 文件写入且未显式声明 squash_transaction，保持热缓存不触发自动折叠",
+                "A turn that only read has written no file and did not ask for squash_transaction: the warm cache is kept and nothing is folded",
             )
             .with_detail(json!({
                 "applied_file_changes": ctx.applied_file_changes,
@@ -96,7 +96,7 @@ pub fn evaluate_idle_squash_policy(ctx: &IdleSquashContext) -> SquashDecision {
         Some(SquashVeto::PreflightFailed) => {
             let rejection = RejectionError::new(
                 RejectionCode::PreflightFailedNoSquash,
-                "批次静默预检未通过：保留文件写入与热缓存，禁止触发 Rewind-Squash",
+                "The quiet check of the batch failed: the written files and the warm cache are kept and nothing is folded",
             )
             .with_detail(json!({
                 "applied_file_changes": ctx.applied_file_changes,

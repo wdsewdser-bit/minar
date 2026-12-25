@@ -279,7 +279,7 @@ fn report_unrestored_files_in_tx(tx: &Transaction<'_>, id: &str, intent: &Rewind
         run_id: None,
         payload: &json!({
             "code": "REVERT_INCOMPLETE",
-            "message": format!("上次回退中途被打断，以下文件未能恢复，保持现状：{}", files.join("；")),
+            "message": format!("An earlier revert was interrupted. These files could not be restored and stay as they are: {}", files.join("; ")),
         }),
     };
     match append_in_tx(tx, &notice) {

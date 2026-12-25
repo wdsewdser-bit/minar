@@ -43,7 +43,9 @@ pub(in crate::runtime_bridge) fn tool_permission_preview(workspace: &Path, tool:
         return json!(shown);
     }
     let head: String = shown.chars().take(PERMISSION_PREVIEW_CHARS).collect();
-    json!(format!("{head}\n…（预览已截断：共 {total} 字，只显示前 {PERMISSION_PREVIEW_CHARS} 字）"))
+    json!(format!(
+        "{head}\n…(Preview cut short: {total} characters, only the first {PERMISSION_PREVIEW_CHARS} are shown)"
+    ))
 }
 
 /// A stale or mismatched edit is rejected after approval anyway; still list what the model asked for.

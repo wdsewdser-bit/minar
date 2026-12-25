@@ -74,7 +74,9 @@ impl RuntimeService {
     pub async fn hot_resume_native(&self, id: u64, deployer: Option<&str>, line: Option<&str>) -> Hot<()> {
         // The installed keeper already distinguishes success from recovery
         // in its verdict. Keep compatibility with that keeper's wire.
-        let switched = line.is_some_and(|l| l.starts_with(&format!("[部署 {id}] 已切换到 ")));
+        // Older keepers write Chinese.
+        let starts = [format!("[Deployment {id}] Switched to "), format!("[部署 {id}] 已切换到 ")];
+        let switched = line.is_some_and(|l| starts.iter().any(|start| l.starts_with(start.as_str())));
         let mut errors = Vec::new();
         for (sid, handle, runner) in self.hot_sessions() {
             // One session that cannot go on must not leave the ones behind it parked for good.

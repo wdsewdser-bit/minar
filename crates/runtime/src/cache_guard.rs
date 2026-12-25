@@ -132,7 +132,7 @@ impl CacheDowngradeEvent {
         EphemeralNotification::ServerWarning {
             code: CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE.to_owned(),
             message: format!(
-                "持久化 {}/{} 能力降级记录失败（{err}），当前进程内降级仍生效",
+                "The lower capability of {}/{} could not be saved ({err}); it still applies while this process runs",
                 self.key.provider_id.0, self.key.model_id
             ),
         }
@@ -237,7 +237,7 @@ impl CacheInvalidationGuard {
         let notification = EphemeralNotification::ServerWarning {
             code: CACHE_INVALIDATION_WARNING_CODE.to_owned(),
             message: format!(
-                "检测到 {}/{} 同模型切换思考后 cache_read 由 {expected} 跌至 {cache_read_tokens}（下跌 {drop_percent}% > {CACHE_DROP_THRESHOLD_PERCENT}%），已将 lossless_thinking_switch 动态降级为 false",
+                "After a change of the thinking level with the same model on {}/{}, cache_read fell from {expected} to {cache_read_tokens} (by {drop_percent}% > {CACHE_DROP_THRESHOLD_PERCENT}%); lossless_thinking_switch is now false for it",
                 key.provider_id.0, key.model_id
             ),
         };

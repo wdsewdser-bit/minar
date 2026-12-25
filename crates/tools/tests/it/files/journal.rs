@@ -31,7 +31,10 @@ fn a_batch_whose_store_is_full_is_undone_and_the_error_names_the_full_disk() {
     assert!(matches!(error, ToolsError::Store(_)), "{error:?}");
     // A full disk must be named, never reported as a transient failure.
     let text = error.to_string();
-    assert!(text.contains("空间不足") && text.contains("1024 MB") && !text.contains("暂时出错"), "{text}");
+    assert!(
+        text.contains("low on space") && text.contains("1024 MB") && !text.contains("failed for a moment"),
+        "{text}"
+    );
     // The change was journaled before the write, so the batch can undo it although storing the new bytes failed.
     assert_eq!(fx.read_disk("src/small.rs"), b"orig");
     let events = gw.journal().store().list_events(session.as_str(), 0, 100).unwrap();
@@ -298,7 +301,7 @@ fn a_storage_error_tells_the_next_step_and_no_details_of_the_database() {
     let shown = error.to_string();
     assert!(!shown.contains("UNIQUE"));
     assert!(!shown.contains("event.id"));
-    assert!(shown.contains("重试"));
+    assert!(shown.contains("try again"));
     assert!(format!("{error:?}").contains("UNIQUE"));
 }
 

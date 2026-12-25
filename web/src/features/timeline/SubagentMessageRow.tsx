@@ -1,4 +1,5 @@
 import { Show } from "solid-js";
+import { serverText } from "../../i18n/serverText.ts";
 import { t } from "../../i18n/translate.ts";
 import { messageLabel } from "../../lib/labels.ts";
 import { asStr } from "../../lib/text.ts";
@@ -44,7 +45,7 @@ export function SubagentMessageRow(props: { tool: ToolData }) {
         time=""
       >
         <div class="fold-body">
-          <Show when={problem()}>{(reason) => <p>{reason()}</p>}</Show>
+          <Show when={problem()}>{(reason) => <p>{serverText(reason())}</p>}</Show>
           <pre>{text()}</pre>
         </div>
       </ToolRow>

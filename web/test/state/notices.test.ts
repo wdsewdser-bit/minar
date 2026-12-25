@@ -9,15 +9,17 @@ const ev = (seq: string, type: string, data: Record<string, unknown>, run_id = "
   event(seq, type, data, { run_id });
 
 test("what a failed self-check switched off is said live and in the replay", () => {
+  const rewind = "The rewind check of Claude failed: no automatic rewind, only new windows; chat still works";
+  const tail = "The check for removing trailing thinking failed: the transcript is kept as it is";
   const events = [
-    ev("1", "provider.warning", { code: "REWIND_UNAVAILABLE_DEGRADED", message: "闪回自检未通过，仍可正常对话" }),
-    ev("2", "provider.warning", { code: "TAIL_STRIP_UNAVAILABLE_DEGRADED", message: "保留原转写" }),
+    ev("1", "provider.warning", { code: "REWIND_UNAVAILABLE_DEGRADED", message: rewind }),
+    ev("2", "provider.warning", { code: "TAIL_STRIP_UNAVAILABLE_DEGRADED", message: tail }),
   ];
-  assert.deepEqual(backendNotices(events), ["闪回自检未通过，仍可正常对话", "保留原转写"]);
+  assert.deepEqual(backendNotices(events), [rewind, tail]);
 });
 
-test("quota warning remains visible as its actionable Chinese message", () => {
-  const message = "订阅额度提醒：5 小时额度已用 90.0%，已安排收尾，重置后将自动唤醒。";
+test("a quota warning says what the server arranged", () => {
+  const message = "Subscription: 5-hour quota 90.1% used; the work wraps up now and wakes by itself after the reset.";
   const events = [ev("1", "provider.warning", { code: "QUOTA_HIGH", message })];
   assert.deepEqual(backendNotices(events).map(explainError), [message]);
 });
@@ -25,8 +27,8 @@ test("quota warning remains visible as its actionable Chinese message", () => {
 test("normal news of AGY is no warning", () => {
   const events = [
     ev("1", "run.started", {}),
-    ev("2", "provider.warning", { code: "AGY_HANDOFF_REBUILD", message: "AGY 不支持闪回" }),
-    ev("3", "provider.warning", { code: "AGY_STARTING", message: "AGY 回合已提交" }),
+    ev("2", "provider.warning", { code: "AGY_HANDOFF_REBUILD", message: "AGY cannot rewind" }),
+    ev("3", "provider.warning", { code: "AGY_STARTING", message: "The turn was handed to AGY" }),
     ev("4", "provider.warning", { code: "AGY_QUOTA_LOW", message: "quota low" }),
   ];
   assert.deepEqual(backendNotices(events), ["quota low"]);
@@ -52,8 +54,7 @@ test("REWIND_RECOVERED is a phase in the status row, no lasting warning", () => 
     ev("1", "run.started", {}),
     ev("2", "provider.warning", {
       code: "REWIND_RECOVERED",
-      message:
-        "已用 Squash 上下文新开 Claude 会话 / Rebuilt Claude conversation with Squash context: no deliverable sealed native checkpoint",
+      message: "A new Claude session starts with the folded context: no deliverable sealed native checkpoint",
     }),
   ];
   const uncoded = [
@@ -74,8 +75,7 @@ test("MODEL_SWITCH_CONTEXT_REBUILT is a phase in the status row, no lasting warn
     ev("1", "run.started", {}),
     ev("2", "provider.warning", {
       code: "MODEL_SWITCH_CONTEXT_REBUILT",
-      message:
-        "切换模型：已使用公开正文重建独立原生会话，不转交前一模型的 thinking / Model switched with public text only",
+      message: "Model changed: a separate native session was built from the public text",
     }),
   ];
   assert.deepEqual(backendNotices(switched), []);
@@ -86,21 +86,23 @@ test("MODEL_SWITCH_CONTEXT_REBUILT is a phase in the status row, no lasting warn
 });
 
 test("a planned rebuild of the context is only a phase, an unexpected reset still warns", () => {
+  const rebuilt = (message: string) => ev("2", "provider.warning", { code: "BACKEND_CONTEXT_RESET", message });
   const normal = [
     ev("1", "run.started", {}),
-    ev("2", "provider.warning", {
-      code: "BACKEND_CONTEXT_RESET",
-      message: "闪回不可用或抽骨换窗：新建 Claude 会话并带上下文前缀 / New Claude conversation with context prefix",
-    }),
+    rebuilt("A new Claude session starts with the context so far (no rewind possible, or a new window)"),
     ev("3", "provider.warning", {
       code: "AGY_ROUTE_SWITCH",
-      message: "AGY 路由切换（原生→网关）：切换前的工具与思考历史已转为普通文本上下文 / Switched to AGY gateway",
+      message: "Switched from the AGY CLI to the AGY gateway: earlier tools and thinking are now plain text",
     }),
     ev("4", "provider.warning", {
       code: "REWIND_SQUASH_SKIPPED",
-      message: "自动挤压未执行 / Automatic squash skipped: invalid argument: UNSAFE_REWIND_ANCHOR",
+      message: "The automatic squash was skipped: invalid argument: UNSAFE_REWIND_ANCHOR",
     }),
   ];
+  const beforeVersion1 = rebuilt(
+    "闪回不可用或抽骨换窗：新建 Claude 会话并带上下文前缀 / New Claude conversation with context prefix",
+  );
+  assert.deepEqual(backendNotices([normal[0], beforeVersion1]), []);
   assert.deepEqual(backendNotices(normal), []);
   assert.match(runPhaseLabel(normal.slice(0, 2), "run-2") ?? "", /A new session started with the context so far/);
   assert.match(runPhaseLabel(normal.slice(0, 3), "run-2") ?? "", /The AGY route was changed and the context rebuilt/);
@@ -114,10 +116,10 @@ test("a planned rebuild of the context is only a phase, an unexpected reset stil
     ev("1", "run.started", {}),
     ev("2", "provider.warning", {
       code: "BACKEND_CONTEXT_RESET",
-      message: "BACKEND_CONTEXT_RESET: 期望续接旧会话",
+      message: "BACKEND_CONTEXT_RESET: the native session a was expected, but the backend uses b",
     }),
   ];
-  assert.deepEqual(backendNotices(unexpected), ["BACKEND_CONTEXT_RESET: 期望续接旧会话"]);
+  assert.deepEqual(backendNotices(unexpected), [unexpected[1].data.message]);
 });
 
 test("an unknown error shows its own reason", () => {

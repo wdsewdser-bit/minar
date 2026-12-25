@@ -158,7 +158,7 @@ async fn agy_is_disabled_and_never_launches_probe_even_when_configured() {
     assert!(!p.enabled);
     assert!(p.blocked_reason.as_deref().unwrap().contains("AGY"));
     let result = f.service.registry.keeper_probe(req, CancellationToken::new()).await;
-    assert!(result.unwrap_err().to_string().contains("已停用保活"));
+    assert!(result.unwrap_err().to_string().contains("keep-alive is off"));
 }
 struct KeeperRecorder {
     sent: Mutex<Vec<WireRequest>>,

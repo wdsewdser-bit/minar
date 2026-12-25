@@ -49,9 +49,8 @@ function AssertBackupDiskSpace([string]$HomePath, [string]$TargetBackupRoot = $H
     }
     Log ("Pre-stop backup space check on {0} (backup root {1}): database={2}, required(1.2x)={3}, available={4}" -f $rootPath, $TargetBackupRoot, (FormatByteSize $sourceBytes), (FormatByteSize $requiredBytes), (FormatByteSize $freeBytes))
     if ($freeBytes -lt $requiredBytes) {
-        $enMsg = "Insufficient disk space on {0} for pre-stop backup: required {1} (database {2} * 1.2), available {3}. Clean up old backups under {4} or free disk space before deploying."
-        $cnMsg = '备份所在盘 {0} 可用空间不足：预计需要 {1}（源数据 {2} 的 1.2 倍），当前可用 {3}。请先清理 {4} 下的旧备份或释放磁盘空间后再部署。'
-        throw (("$enMsg / $cnMsg") -f $rootPath, (FormatByteSize $requiredBytes), (FormatByteSize $sourceBytes), (FormatByteSize $freeBytes), $TargetBackupRoot)
+        $message = "Insufficient disk space on {0} for pre-stop backup: required {1} (database {2} * 1.2), available {3}. Clean up old backups under {4} or free disk space before deploying."
+        throw ($message -f $rootPath, (FormatByteSize $requiredBytes), (FormatByteSize $sourceBytes), (FormatByteSize $freeBytes), $TargetBackupRoot)
     }
 }
 function CopySnapshot([string]$Destination) {

@@ -49,7 +49,7 @@ test("subagent card renders tier, model, automatic tag and separated trigger vs 
         state: "running",
         tier: "med",
         automatic: true,
-        trigger_reason: "2 failed tool calls in a row: BASH_NON_ZERO_EXIT → BASH_NON_ZERO_EXIT",
+        trigger_reason: "2 tools failed in a row: BASH_NON_ZERO_EXIT → BASH_NON_ZERO_EXIT",
         brief: "Original user request: fix build",
       },
     },
@@ -112,7 +112,7 @@ test("subagent.completed event updates card state and separates trigger from con
         state: "running",
         tier: "med",
         automatic: true,
-        trigger_reason: "2 failed tool calls in a row: BASH_NON_ZERO_EXIT → BASH_NON_ZERO_EXIT",
+        trigger_reason: "2 tools failed in a row: BASH_NON_ZERO_EXIT → BASH_NON_ZERO_EXIT",
         brief: "Consecutive failed tool operations: BASH_NON_ZERO_EXIT",
       },
     },
@@ -141,7 +141,7 @@ test("subagent.completed event updates card state and separates trigger from con
   assert.match(visibleText(html), /Dispatch med · claude-sonnet-5-5 · Help for the low tier Finished/);
   assert.match(html, /class="st st-completed has-rest">Finished<\/span>/);
   assert.match(html, /Why it was started/);
-  assert.match(html, /2 failed tool calls in a row: BASH_NON_ZERO_EXIT → BASH_NON_ZERO_EXIT/);
+  assert.match(html, /2 tools failed in a row: BASH_NON_ZERO_EXIT → BASH_NON_ZERO_EXIT/);
   assert.match(html, /Result of the subagent/);
   assert.match(html, /Use python3 instead of node./);
   assert.match(html, /1234 ms/);

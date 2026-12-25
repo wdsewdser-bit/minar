@@ -250,7 +250,7 @@ async fn slow_upstream_header_timeout_caps_at_one_retry_and_notifies_observer() 
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].attempt, 1);
     assert_eq!(recorded[0].max_retries, 5);
-    assert_eq!(recorded[0].reason, "上游响应超时");
+    assert_eq!(recorded[0].reason, "The provider did not answer in time");
 }
 
 /// The gateway gives up after 300 s; its error has to arrive before this side stops listening.

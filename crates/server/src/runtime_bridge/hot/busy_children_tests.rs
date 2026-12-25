@@ -182,7 +182,7 @@ impl Busy {
         new.hot_attach_after_go(manifest).await.unwrap();
         self.keeper.verdict.set("switched");
         self.keeper.bridges.release_all(deploy);
-        new.hot_resume_native(deploy, None, Some("[部署 81] 已切换到 next。")).await.unwrap();
+        new.hot_resume_native(deploy, None, Some("[Deployment 81] Switched to next.")).await.unwrap();
         new
     }
 

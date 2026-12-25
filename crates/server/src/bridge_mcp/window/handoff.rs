@@ -680,7 +680,7 @@ impl WindowTurn {
                 self.state.lock().await.degraded = true;
                 self.event(
                     "context.bridge_handoff_mode",
-                    json!({"enabled":false,"transport":"cli","message":"Claude CLI 降级：本回合未启用回合内换窗。"}),
+                    json!({"enabled":false,"transport":"cli","message":"The Claude CLI cannot open a new window inside this turn."}),
                 )?;
                 Ok(json!({"ok":true}))
             }

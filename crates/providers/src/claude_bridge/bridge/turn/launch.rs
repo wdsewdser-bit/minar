@@ -189,7 +189,7 @@ impl TurnStart {
         let started_in_other = state.process_self_check.is_some()
             && (state.process_channel == ClaudeChannel::InteractiveCli) != interactive;
         if started_in_other || (!interactive && has_interactive_transcript(native, &state.workspace_root)) {
-            return unsupported("旧会话属于另一 Claude 配置目录；请切回原通道或新建 Harness 会话 / Native conversation belongs to a different Claude profile");
+            return unsupported("This native conversation belongs to another Claude profile; go back to the earlier channel or start a new session");
         }
         Ok(())
     }

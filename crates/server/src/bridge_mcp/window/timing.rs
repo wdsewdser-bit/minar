@@ -406,7 +406,8 @@ impl WindowTurn {
         }
         self.rollover_budget?;
         let state = self.state.lock().await;
-        let reason = state.unfinished.clone().or_else(|| state.requested.then(|| "请求没有得到答复".to_owned()))?;
+        let reason =
+            state.unfinished.clone().or_else(|| state.requested.then(|| "the request was not answered".to_owned()))?;
         Some(harness_runtime::rollover::lost_window_message(&reason))
     }
 

@@ -85,7 +85,7 @@ export function verifyPostStripCacheHit({
       baseline,
       nextCacheRead,
       minExpected,
-      reason: `不可比较 / Incomparable: ${incomparable}`,
+      reason: `Incomparable: ${incomparable}`,
     };
   }
   const hit = nextCacheRead >= minExpected;

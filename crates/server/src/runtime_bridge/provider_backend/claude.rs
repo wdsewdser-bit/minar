@@ -288,7 +288,7 @@ impl Course {
                 claude.close_session(sid);
                 reset = true;
                 request.system_layers.push(conversation_text(spec.active_messages.iter(), step.context_window()));
-                step.warn(json!({"code":"BACKEND_CONTEXT_RESET","message":"闪回不可用或抽骨换窗：新建 Claude 会话并带上下文前缀 / New Claude conversation with context prefix"})).await;
+                step.warn(json!({"code":"BACKEND_CONTEXT_RESET","message":"A new Claude session starts with the context so far (no rewind possible, or a new window)"})).await;
             } else {
                 match prepare_rewind(step, claude, spec, resume_ref.as_deref(), workspace) {
                     Ok(prepared) => rewind = Some(prepared),
@@ -298,7 +298,7 @@ impl Course {
                         reset = true;
                         let earlier = conversation_text(spec.active_messages.iter(), step.context_window());
                         prompt = format!("[Rewind-Squash Summary]\n{earlier}\n\n{prompt}");
-                        step.warn(json!({"code":"REWIND_RECOVERED","message":format!("已用 Squash 上下文新开 Claude 会话 / Rebuilt Claude conversation with Squash context: {reason}"),"reason":reason})).await;
+                        step.warn(json!({"code":"REWIND_RECOVERED","message":format!("A new Claude session starts with the folded context: {reason}"),"reason":reason})).await;
                     }
                 }
             }
@@ -428,7 +428,7 @@ async fn turn_options(
     if plan.channel.image_delivery() == ImageDelivery::Everywhere {
         options.image_content = images;
     } else if !images.is_empty() {
-        step.warn(json!({"code":"CLAUDE_IMAGES_SKIPPED", "message":"图片未送达：Claude 命令行通道不支持图片 / Images skipped: the command line of Claude takes none"})).await;
+        step.warn(json!({"code":"CLAUDE_IMAGES_SKIPPED", "message":"The images were not sent: the command line of Claude takes none"})).await;
     }
     // Idle transcript stripping must not rewrite a window owned by handoff or squash.
     options.enable_thinking_tail_strip = tools.features.as_ref().map(|features| {
@@ -441,7 +441,7 @@ async fn turn_options(
     // Never fall back to sending a safety retry in the blocked native window.
     if plan.safety_switch && (own_window.is_none() || native.is_none()) {
         return Err(ProviderError::Protocol {
-            message: "安全拦截后无法切换新窗口，已停止重试 / Safety handoff unavailable; retry stopped".into(),
+            message: "No new window can be opened after the safety block; it is not tried again".into(),
         });
     }
     if let Some(window) = own_window {

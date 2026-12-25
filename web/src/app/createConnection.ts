@@ -1,7 +1,7 @@
 import { createSignal, onCleanup } from "solid-js";
 import type { createUsagePolling } from "../features/usage/createUsagePolling.ts";
 import { t } from "../i18n/translate.ts";
-import { errorText } from "../lib/errors.ts";
+import { errorText, rawError } from "../lib/errors.ts";
 import { compareSeq, laterSeq } from "../lib/seq.ts";
 import { visibleTimer } from "../lib/visibility.ts";
 import { HarnessRpcClient, type RpcNotification } from "../rpc/client.ts";
@@ -145,7 +145,7 @@ export function createConnection(deps: {
         ...later().bootstrap.catalogTargets,
         applyDirectory,
         activeSession: () => state().activeSessionId,
-        onError: (err) => dispatch({ type: "notice.push", message: errorText(err) }),
+        onError: (err) => dispatch({ type: "notice.push", message: rawError(err) }),
       });
       const features = firstBootstrap ? safeRpc(() => later().bootstrap.loadMachineFeatures(connection)) : undefined;
       await boot;

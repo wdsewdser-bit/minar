@@ -2,10 +2,10 @@
 
 use super::hot_child::{HotChild, OwnedChild};
 use super::*;
-use harness_runtime::rollover::ROLLOVER_PAUSE_PREFIX;
+use harness_runtime::rollover::rollover_pause;
 use harness_runtime::{stopped_by_model, TurnOutcome};
 
-const CHILD_CANCELLED: &str = "子代理已取消 / cancelled";
+const CHILD_CANCELLED: &str = "The subagent was cancelled";
 
 pub(super) type Reply = oneshot::Receiver<std::result::Result<TurnOutcome, RuntimeError>>;
 
@@ -188,7 +188,7 @@ impl Watch<'_> {
 
     /// A pause at the window limit and a stop by the model itself are reasons of the run, not errors.
     fn record_error(&self, outcome: &TurnOutcome) {
-        let own_reason = |error: &str| error.contains(ROLLOVER_PAUSE_PREFIX) || stopped_by_model(error);
+        let own_reason = |error: &str| rollover_pause(error).is_some() || stopped_by_model(error);
         let Some(error) = self.stopped.or(outcome.error.as_deref()).filter(|error| !own_reason(error)) else {
             return;
         };
@@ -296,7 +296,7 @@ impl Watch<'_> {
         let answer = self.without_notes(&outcome.final_assistant_text);
         let error = self.stopped.map(str::to_owned).or_else(|| self.failure.clone()).or_else(|| {
             if outcome.status != RunStatus::Succeeded {
-                return Some(outcome.error.clone().unwrap_or_else(|| "子代理回合未完成".into()));
+                return Some(outcome.error.clone().unwrap_or_else(|| "The turn of the subagent did not finish".into()));
             }
             answer.trim().is_empty().then(|| "subagent returned no public answer".into())
         });
@@ -342,42 +342,40 @@ impl Watch<'_> {
 
     /// What a child that did not finish leaves to its parent: the open work, its last text, its ledger and its findings.
     fn salvage(&self, error: &str, work: &SubagentPartialState) -> Option<String> {
-        let paused = !self.timed_out && error.contains(ROLLOVER_PAUSE_PREFIX);
+        let pause = rollover_pause(error).filter(|_| !self.timed_out);
         let (store, child_id) = (&self.host.store, self.saved.child_id.as_str());
         let mut sections = Vec::new();
         // An interruption leads with what is left, then the progress report.
-        if paused {
+        if pause.is_some() {
             let open = unfinished_tasks(store, child_id);
-            sections.push(format!("未结束的账本任务和下一步：\n{}", bounded(&open, 6000)));
+            sections.push(format!("Open tasks of the ledger and their next steps:\n{}", bounded(&open, 6000)));
         }
         let texts = std::iter::once(&work.current_text).chain(work.completed_texts.iter().rev());
         if let Some(text) = texts.map(|text| self.without_notes(text)).find(|text| !text.trim().is_empty()) {
             let label = if paused {
-                "阶段总结（中断前的最后文本，不代表验收通过）"
+                "Interim summary (the last text before the stop; it does not mean that the work was accepted)"
             } else {
-                "最后文本"
+                "Last text"
             };
-            sections.push(format!("{label}：\n{}", bounded(&text, 6000)));
+            sections.push(format!("{label}:\n{}", bounded(&text, 6000)));
         }
         let ledger = recent_notes(store, child_id);
         if !ledger.trim().is_empty() {
-            sections.push(format!("子会话账本：\n{}", bounded(&ledger, 8000)));
+            sections.push(format!("Ledger of the child session:\n{}", bounded(&ledger, 8000)));
         }
         if !work.tool_findings.is_empty() {
             let readonly = self.saved.recipe.settings.readonly;
-            let label = if readonly { "已收集只读工具证据" } else { "已收集工具证据" };
-            sections.push(format!("{label}：\n{}", work.recent_findings(8000)));
+            let label = if readonly { "Evidence from read-only tools" } else { "Evidence from tools" };
+            sections.push(format!("{label}:\n{}", work.recent_findings(8000)));
         }
         if sections.is_empty() {
             return None;
         }
         let header = if self.timed_out {
-            "未完成：子代理达到时间上限"
-        } else if paused {
-            // Without the type of the error, the first line says what happened.
-            &error[error.find(ROLLOVER_PAUSE_PREFIX).unwrap_or(0)..]
+            "Not finished: the subagent reached its time limit"
         } else {
-            error
+            // Without the type of the error, the first line says what happened.
+            pause.unwrap_or(error)
         };
         Some(format!("[{header}]\n\n{}", sections.join("\n\n")))
     }
@@ -412,9 +410,9 @@ fn unfinished_tasks(store: &Store, child_id: &str) -> String {
         }
         let detail = match serde_json::from_str::<Value>(&content) {
             Ok(entry) if entry["title"].is_string() => format!(
-                "{} — 下一步：{}",
+                "{} — next step: {}",
                 entry["title"].as_str().unwrap_or(""),
-                entry["next_step"].as_str().filter(|v| !v.is_empty()).unwrap_or("未写")
+                entry["next_step"].as_str().filter(|v| !v.is_empty()).unwrap_or("not given")
             ),
             _ => content,
         };
@@ -424,7 +422,7 @@ fn unfinished_tasks(store: &Store, child_id: &str) -> String {
         }
     }
     if lines.is_empty() {
-        "账本里没有未结束的任务记录；按完成条件逐条核对。".into()
+        "The ledger has no open task; check each completion criterion.".into()
     } else {
         lines.join("\n")
     }

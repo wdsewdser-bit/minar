@@ -130,13 +130,16 @@ async fn api_child_stalled_windows_interrupt_with_remaining_tasks_first_and_resu
     assert_eq!(result["child_id"], child);
     let text = result["output"].as_str().unwrap();
     assert!(
-        text.starts_with("[被程序中断，不是做完了")
-            && text.contains("连续 2 个窗口")
+        text.starts_with("[Stopped by the program, not finished")
+            && text.contains("in 2 windows in a row")
             && text.contains("Progress 3.")
             && text.contains("SAME_NOTE"),
         "{text}"
     );
-    assert!(text.find("未结束的账本任务和下一步").unwrap() < text.find("阶段总结").unwrap(), "{text}");
+    assert!(
+        text.find("Open tasks of the ledger and their next steps").unwrap() < text.find("Interim summary").unwrap(),
+        "{text}"
+    );
     assert_eq!(f.events(&sid, "subagent.completed")[0]["status"], "paused");
     assert!(f.events(&sid, "note.recorded").is_empty());
     let stored = f
@@ -184,7 +187,9 @@ async fn api_child_stalled_windows_interrupt_with_remaining_tasks_first_and_resu
     let resumed = requests.iter().find(|r| r.session_id.as_str() == child).expect("resumed child request");
     let last = format!("{:?}", resumed.messages.last().unwrap().blocks);
     assert!(
-        last.contains("上次是被换窗上限中断的") && last.contains("CARRY_ON") && last.contains("ALL_CHECKS_GREEN"),
+        last.contains("Last time it was stopped by the limit of windows")
+            && last.contains("CARRY_ON")
+            && last.contains("ALL_CHECKS_GREEN"),
         "{last}"
     );
 }
@@ -235,7 +240,7 @@ async fn api_child_progressing_windows_run_to_the_hard_cap() {
     let text = states.iter().find(|e| e["call_id"] == "delegation" && e["partial"] == true).unwrap()["output"]
         .as_str()
         .unwrap();
-    assert!(text.contains("换窗预算已用尽（12 次）") && text.contains("LEDGER_STEP_13"), "{text}");
+    assert!(text.contains("has used up its windows (12)") && text.contains("LEDGER_STEP_13"), "{text}");
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -381,7 +386,10 @@ fn note_test_requests(provider: &RecordingSubagentProvider, child: &str) -> Vec<
 fn assert_note_followup(request: &PreparedRequest) {
     let last = request.messages.last().expect("continuation requires a user tail");
     assert_eq!(last.role, Role::User);
-    assert!(last.blocks.iter().any(|block| matches!(block, Block::Text { text } if text.contains("请继续原任务"))));
+    assert!(last
+        .blocks
+        .iter()
+        .any(|block| matches!(block, Block::Text { text } if text.contains("Continue the original task"))));
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -421,7 +429,7 @@ async fn api_child_note_only_with_zero_budget_continues_at_urge_but_hands_back_a
     assert_eq!(reports[0]["partial"], true);
     let summary = reports[0]["summary"].as_str().unwrap();
     assert!(
-        summary.contains("换窗预算已用尽（0 次）")
+        summary.contains("has used up its windows (0)")
             && summary.contains("URGE_LEDGER")
             && summary.contains("FORCE_LEDGER"),
         "{summary}"
@@ -467,12 +475,12 @@ async fn api_child_two_note_only_responses_without_rollover_return_partial_ledge
     assert_eq!(reports[0]["partial"], true);
     let summary = reports[0]["summary"].as_str().unwrap();
     assert!(
-        summary.contains("连续两次只记录笔记")
+        summary.contains("only wrote notes twice in a row")
             && summary.contains("FIRST_DIFFERENT_NOTE")
             && summary.contains("SECOND_DIFFERENT_NOTE"),
         "{summary}"
     );
-    assert!(!summary.contains("换窗预算已用尽"), "{summary}");
+    assert!(!summary.contains("has used up its windows"), "{summary}");
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -549,7 +557,7 @@ async fn api_child_prose_with_note_at_force_returns_partial_after_budget_is_used
     assert_eq!(reports[0]["partial"], true);
     let summary = reports[0]["summary"].as_str().unwrap();
     assert!(
-        summary.contains("换窗预算已用尽（1 次）")
+        summary.contains("has used up its windows (1)")
             && summary.contains("只读完部分文件")
             && summary.contains("FORCE_PROGRESS"),
         "{summary}"

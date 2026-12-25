@@ -91,7 +91,7 @@ impl SessionToolRunner {
             if let Some((request, recent)) = automatic {
                 let labels: Vec<String> = recent.iter().map(|(l, _)| l.clone()).collect();
                 let failures: Vec<String> = recent.into_iter().map(|(_, d)| d).collect();
-                let trigger_reason = format!("连续 {} 次工具失败：{}", labels.len(), labels.join(" → "));
+                let trigger_reason = format!("{} tools failed in a row: {}", labels.len(), labels.join(" → "));
                 // Files named by the failed commands are added too: a bash-only failure turn often has an
                 // empty file_workset, and a brief without anchors yields a conclusion made of failure labels.
                 let (owner, failed) = (runner.clone(), failures.clone());

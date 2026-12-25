@@ -1,6 +1,7 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { Fold } from "../../components/Fold.tsx";
 import { Icon } from "../../components/Icon.tsx";
+import { serverText } from "../../i18n/serverText.ts";
 import { count, t } from "../../i18n/translate.ts";
 import type { PinnedItem, SessionView } from "../../types.ts";
 import type { TowerSnapshot } from "./createLedger.ts";
@@ -71,7 +72,9 @@ export function LedgerPanel(props: {
       <Show
         when={props.session?.claudeInTurnHandoff?.enabled === false ? props.session.claudeInTurnHandoff : undefined}
       >
-        {(mode) => <p class="inline-note">{mode().message ?? t("New windows inside a Claude turn are off")}</p>}
+        {(mode) => (
+          <p class="inline-note">{serverText(mode().message ?? t("New windows inside a Claude turn are off"))}</p>
+        )}
       </Show>
 
       <section class="lg-overview">

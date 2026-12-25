@@ -61,7 +61,7 @@ async fn assert_direct_agy_subagent_usage(
     assert_eq!(events.len(), 1, "{}", result.output);
     // The words of a child that fails are its report, as on every other channel.
     assert_eq!(events[0]["partial"], !succeeds, "{}", result.output);
-    assert_eq!(result.output.contains("最后文本：\nfinding finding"), !succeeds, "{}", result.output);
+    assert_eq!(result.output.contains("Last text:\nfinding finding"), !succeeds, "{}", result.output);
     let usage = meta.usage.expect("AGY subagent usage");
     assert_eq!(events[0]["usage"], json!(usage));
     assert_eq!(events[0]["usage_request_key"], meta.request_key);

@@ -109,9 +109,7 @@ pub(super) fn configure_runner(runner: &mut SessionToolRunner, settings_raw: &st
         runner.child_slots = Some(Arc::new(Semaphore::new(2)));
         let target: Option<TierBindingTarget> = serde_json::from_value(value["makefun_child"].clone())?;
         runner.child_override =
-            target.map(|t| ChildRouteOverride {
-                target: t, slots: Some(2), label: Some("定时自动任务".to_owned())
-            });
+            target.map(|t| ChildRouteOverride { target: t, slots: Some(2), label: Some("Scheduled task".to_owned()) });
     }
     Ok(())
 }

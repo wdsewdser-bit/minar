@@ -466,7 +466,7 @@ async fn rule_a_explicit_file_path_skips_decision_api_and_locates_locally() {
         assert!(out.harness_notes[0].1.contains("target_entry"));
         let completed = &f.events(&sid, "prefetch.completed")[0];
         assert_eq!(completed["reason_code"], "precise_local");
-        assert_eq!(completed["reason_label"], "本地精确定位完成");
+        assert_eq!(completed["reason_label"], "Located in the local files");
         task.abort();
         let _ = task.await;
     }
@@ -516,7 +516,7 @@ async fn rule_b_empty_candidates_skips_decision_api_and_records_reason_code() {
     assert_eq!(out.action, harness_types::events::PrefetchAction::Skipped);
     let completed = &f.events(&sid, "prefetch.completed")[0];
     assert_eq!(completed["reason_code"], "no_source_workset");
-    assert_eq!(completed["reason_label"], "没有可定位的源码文件");
+    assert_eq!(completed["reason_label"], "There are no source files to look at");
     task.abort();
     let _ = task.await;
 }
@@ -622,7 +622,7 @@ async fn net_negative_outcomes_auto_disable_decision_api_and_can_reenable() {
     assert_eq!(ao_events[0]["net"], -3);
     let completed = &f.events(&sid, "prefetch.completed")[0];
     assert_eq!(completed["reason_code"], "net_negative_auto_off");
-    assert_eq!(completed["reason_label"], "净收益为负，已自动关闭决策 API");
+    assert_eq!(completed["reason_label"], "It cost more than it saved, so the decision API was switched off");
 
     // With the default switches, off means off: the low tier must not be asked on every later turn instead.
     let mut default_switches = f.service.registry.decision.stored_config();

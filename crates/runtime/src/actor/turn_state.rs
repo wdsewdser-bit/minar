@@ -232,7 +232,7 @@ pub(super) const DEFERRED_JOB_NOTE_OVERHEAD: usize = 64;
 pub(super) fn render_deferred_job(kind: &str, receipt: &str, payload: &Value) -> String {
     let id = payload["job_id"].as_str().unwrap_or(receipt);
     let status = payload["status"].as_str().unwrap_or("unknown");
-    let mut text = format!("后台作业 {id} ({kind}) · {status}");
+    let mut text = format!("Background job {id} ({kind}) · {status}");
     for key in ["command", "summary", "error", "output"] {
         if let Some(value) = payload[key].as_str() {
             text.push_str(&format!("\n{key}: {value}"));
@@ -250,10 +250,10 @@ pub(super) fn render_deferred_job(kind: &str, receipt: &str, payload: &Value) ->
     {
         let original = match (kind, output_access) {
             (_, Some(access)) => access,
-            ("job.subagent", None) => format!("可在子代理 {id} 的会话记录中查看原结果"),
-            _ => format!("可查作业 {id} 的原始通知记录（回执 {receipt}）"),
+            ("job.subagent", None) => format!("The full result is in the conversation of subagent {id}"),
+            _ => format!("The full notice of job {id} is in the records (receipt {receipt})"),
         };
-        let truncated = format!("\n[结果已截断；{}]", original.trim());
+        let truncated = format!("\n[The result was cut short; {}]", original.trim());
         let mut end =
             DEFERRED_JOB_NOTE_BYTES.saturating_sub(DEFERRED_JOB_NOTE_OVERHEAD + truncated.len()).min(text.len());
         while !text.is_char_boundary(end) {

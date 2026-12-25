@@ -498,7 +498,7 @@ impl BackendStreamAdapter {
             self.warn(json!({
                 "code": "BACKEND_CONTEXT_RESET",
                 "message": format!(
-                    "BACKEND_CONTEXT_RESET: 期望续接的原生会话为 {expected}，后端实际使用 {native_ref}；此前对话历史对该后端不可见（未静默当作新会话）。"
+                    "BACKEND_CONTEXT_RESET: the native session {expected} was expected, but the backend uses {native_ref}; it cannot see the earlier conversation (this was not taken for a new session)."
                 ),
                 "expected_session_ref": expected,
                 "observed_session_ref": native_ref,

@@ -40,10 +40,10 @@ impl DaemonManagerShared {
             DaemonState::Running => "running",
         };
         let summary = format!(
-            "后台守护命令 {} 已结束，状态：{}{}。",
+            "Background process {} ended, status: {}{}.",
             status.daemon_id.as_str(),
             status_str,
-            status.exit_code.map(|c| format!("，退出码 {c}")).unwrap_or_default()
+            status.exit_code.map(|c| format!(", exit code {c}")).unwrap_or_default()
         );
         let payload = JobNotificationPayload {
             version: 1,

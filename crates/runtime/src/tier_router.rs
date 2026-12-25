@@ -455,7 +455,9 @@ impl TierRouter {
                 Self::find_enabled_model(&self.enabled_pool, requested_model).ok_or_else(|| {
                     RejectionError::new(
                         RejectionCode::UnavailableModelOverride,
-                        format!("请求的模型 '{requested_model}' 不在已启用/已认证的模型池中"),
+                        format!(
+                            "The requested model '{requested_model}' is not among the enabled and authenticated models"
+                        ),
                     )
                     .with_detail(json!({
                         "requested_model": requested_model,
@@ -476,7 +478,7 @@ impl TierRouter {
                 let binding = self.tier_bindings.get(&tier).ok_or_else(|| {
                     RejectionError::new(
                         RejectionCode::UnavailableModelOverride,
-                        format!("档位 {tier:?} 未配置可用模型绑定"),
+                        format!("The tier {tier:?} has no available model"),
                     )
                     .with_detail(json!({
                         "requested_tier": tier,

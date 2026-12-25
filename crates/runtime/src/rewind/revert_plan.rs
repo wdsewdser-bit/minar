@@ -52,7 +52,7 @@ impl RevertPlan {
         };
         let plan = Self { target, files, context, current };
         if !plan.changes_files() && !plan.changes_conversation(store)? {
-            return Err(RuntimeError::InvalidArgument("NOTHING_TO_REVERT: 没有可回退的内容".into()));
+            return Err(RuntimeError::InvalidArgument("NOTHING_TO_REVERT: there is nothing to revert".into()));
         }
         Ok(plan)
     }
@@ -253,8 +253,9 @@ fn fold_message(mode: &ContextRevertMode, through_seq: u64, dropped: usize) -> O
     if dropped == 0 && summary.is_none() {
         return None;
     }
-    let text =
-        summary.clone().unwrap_or_else(|| format!("已回退至 seq #{through_seq}（截断并折叠 {dropped} 条后续消息）"));
+    let text = summary.clone().unwrap_or_else(|| {
+        format!("Reverted to seq #{through_seq} ({dropped} later messages were cut off and folded)")
+    });
     let text = normalize_newlines(&text);
     Some(Message {
         id: MessageId(next_uid("msg-revert-squash")),

@@ -159,7 +159,7 @@ fn synthetic_cancellation_keeps_earlier_gemini_native_parts() {
         }],
     );
     let user = sample_message("cancel-user", 2, Role::User, vec![Block::Text { text: "cancel me".into() }], vec![]);
-    for text in ["（上一回合已被取消，未完成。）", "part of the reply"] {
+    for text in ["(The last turn was cancelled and is not finished.)", "part of the reply"] {
         let mut closing =
             sample_message("cancel-assistant", 3, Role::Assistant, vec![Block::Text { text: text.into() }], vec![]);
         closing.source = Provenance::CoreSynthetic;

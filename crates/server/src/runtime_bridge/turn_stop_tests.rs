@@ -91,7 +91,7 @@ async fn the_first_stop_cancels_a_streaming_turn_and_keeps_its_partial_text() {
         let finalized = f.finalized(&sid).await;
         let msg_id = format!("msg_{run}");
         let expected =
-            if partial.is_some() { "partial output" } else { "（上一回合已被取消，未完成。）" };
+            if partial.is_some() { "partial output" } else { "(The last turn was cancelled and is not finished.)" };
         assert_eq!(finalized["message_id"], msg_id);
         assert_eq!(finalized["text"].as_str().unwrap().trim(), expected);
         assert_eq!(finalized["complete"], false);

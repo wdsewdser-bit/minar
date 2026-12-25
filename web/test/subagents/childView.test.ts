@@ -606,7 +606,10 @@ test("tools left running by a finished child run show as interrupted", () => {
   assert.equal(buildChildSessionView(events).toolEvents[0].data?.state, "running");
   const done = buildChildSessionView([
     ...events,
-    ev(3, "run.finished", { status: "failed", reason: "宿主重启中断，可重试" }),
+    ev(3, "run.finished", {
+      status: "failed",
+      reason: "Interrupted by a restart of the server; it can be tried again",
+    }),
   ]);
   assert.equal(done.toolEvents[0].data?.state, "interrupted");
 });
@@ -696,7 +699,8 @@ test("a successful child run does not surface its finish reason as an error", ()
       } as unknown as DurableEvent,
     ]);
   assert.equal(view("succeeded", "succeeded").terminalReason, undefined);
-  assert.equal(view("cancelled", "宿主重启中断，可重试").terminalReason, "宿主重启中断，可重试");
+  const restarted = "Interrupted by a restart of the server; it can be tried again";
+  assert.equal(view("cancelled", restarted).terminalReason, restarted);
 });
 
 test("a failed older page keeps what the log already shows", () => {

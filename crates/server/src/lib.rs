@@ -114,9 +114,9 @@ impl Server {
         let entries = self.lan_entries.read().expect("LAN entry lock");
         let base = entries.iter().find_map(|entry| entry.base.as_ref());
         let reason = match (base, entries.iter().find_map(|entry| entry.problem.as_ref())) {
-            (Some(_), _) => "手机需在同一可信 LAN 或 VPN / Use the same trusted LAN or VPN".to_owned(),
-            (None, Some(problem)) => format!("局域网入口打不开，会自动重试。电脑可继续使用。/ The LAN entry cannot be opened and is tried again. Desktop still works. {problem}"),
-            (None, None) => "未开启局域网监听或配置的网卡尚未就绪。电脑可继续使用。下次启动加 --lan 或 --lan-address <本机私网IP> --save-lan；网卡晚到会自动重试。勿开放公网端口。/ LAN is disabled or the interface is not ready. Desktop still works. Next start: --lan or --lan-address <private-IP> --save-lan; late interfaces retry automatically. Never expose a public port.".to_owned(),
+            (Some(_), _) => "The phone must be in the same trusted LAN or VPN".to_owned(),
+            (None, Some(problem)) => format!("The LAN entry cannot be opened and is tried again. This computer still works. {problem}"),
+            (None, None) => "The LAN entry is off, or its network interface is not ready. This computer still works. Start with --lan, or with --lan-address <private IP> --save-lan; an interface that comes later is tried again by itself. Never open a public port.".to_owned(),
         };
         let pair_url = base.map(|base| format!("{base}/#p={}", code.replace('-', "")));
         json!({"code":code,"pair_url":pair_url,"lan_url":base,"phone_entry_ready":base.is_some(),"phone_entry_reason":reason,"expires_at_ms":expires})
@@ -360,7 +360,7 @@ impl Server {
                 };
                 server.register_lan_listener(index, &listener)?;
                 let base = format!("http://{}", listener.local_addr()?);
-                eprintln!("Harness LAN entry / 手机入口: {base}");
+                eprintln!("Harness LAN entry: {base}");
                 let auth = server.auth.clone();
                 if let Ok(Some(code)) = blocking(move || {
                     let Ok(actor) = auth.local_admin() else {
@@ -384,7 +384,7 @@ impl Server {
                 })
                 .await
                 {
-                    eprintln!("Phone pairing / 手机配对 (120s, one use): {base}/#p={code}");
+                    eprintln!("Phone pairing (120 s, one use): {base}/#p={code}");
                 }
                 let router = server.clone().router_lan();
                 let result = axum::serve(listener, router)

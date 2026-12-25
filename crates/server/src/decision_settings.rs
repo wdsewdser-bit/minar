@@ -37,7 +37,7 @@ impl ProviderRegistry {
             }
             delete_key(name).map_err(|error| match error {
                 DeleteKeyError::Inherited(_) => {
-                    Error::rpc(-32000, "此密钥来自启动 Harness 时的环境变量，请在设置它的地方删除，再重新启动 Harness")
+                    Error::rpc(-32000, "This key comes from an environment variable that was set when Harness started. Remove it there and start Harness again")
                 }
                 _ => Error::rpc(-32000, "KEY_DELETE_FAILED"),
             })?;
@@ -117,7 +117,14 @@ impl ProviderRegistry {
             }
             config.api_keys_encrypted = keys
                 .into_iter()
-                .map(|key| encrypt(key).map_err(|_| Error::rpc(-32000, "密钥加密存储不可用，请使用环境变量引用")))
+                .map(|key| {
+                    encrypt(key).map_err(|_| {
+                        Error::rpc(
+                            -32000,
+                            "The keys cannot be stored encrypted here; refer to an environment variable instead",
+                        )
+                    })
+                })
                 .collect::<Result<Vec<_>>>()?;
         }
         if let Some(id) = params["delete_saved_key_id"].as_str() {
@@ -177,7 +184,7 @@ impl ProviderRegistry {
         }
         let at_ms = self.clock.now_ms();
         let reason = format!(
-            "近 {} 轮预取净收益为负（覆盖 {} / 重复 {} / 未命中 {}，净收益 {}），已自动关闭决策 API 分流",
+            "The prefetch of the last {} turns cost more than it saved (covered {}, repeated {}, missed {}, net {}); the decision API was switched off",
             summary.samples, summary.covered, summary.redundant, summary.miss, summary.net
         );
         let status = PrefetchAutoOffStatus {
@@ -215,7 +222,7 @@ impl ProviderRegistry {
                 "input_id": input_id,
                 "reason_code": "net_negative_auto_off",
                 "persisted": persisted,
-                "reason_label": "净收益为负，已自动关闭决策 API",
+                "reason_label": "It cost more than it saved, so the decision API was switched off",
                 "reason": reason,
                 "window": status.window,
                 "samples": status.samples,

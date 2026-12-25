@@ -3,8 +3,8 @@ import { ErrorText } from "../components/ErrorNote.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { QuotaBanners } from "../features/usage/QuotaBanners.tsx";
 import { quotaWarnings } from "../features/usage/quotaWarning.ts";
+import { serverText } from "../i18n/serverText.ts";
 import { t } from "../i18n/translate.ts";
-import { oneLanguage } from "../lib/text.ts";
 import { useApp } from "./context.ts";
 
 /** Notices over the page: a new build, the connection, quotas, and errors. */
@@ -32,7 +32,7 @@ export function Banners() {
       <Show when={build.mismatch()}>
         <div class="banner warn" role="alert">
           <Icon name="alert" size={15} />
-          <span>{oneLanguage(build.mismatch())}</span>
+          <span>{serverText(build.mismatch())}</span>
           <button type="button" onClick={() => window.location.reload()}>
             {t("Reload the page")}
           </button>
@@ -78,7 +78,7 @@ export function Banners() {
       <Show when={view() !== "chat" && actionFeedback() && !showLogin()}>
         <div class="banner info" role="status">
           <Icon name="info" size={15} />
-          <span>{oneLanguage(actionFeedback())}</span>
+          <span>{serverText(actionFeedback())}</span>
           <button type="button" class="icon-btn" aria-label={t("Close")} onClick={() => setActionFeedback("")}>
             <Icon name="close" size={14} />
           </button>
@@ -87,7 +87,7 @@ export function Banners() {
       <Show when={pairError() && !showLogin()}>
         <div role="alert" class="banner warn">
           <Icon name="alert" size={15} />
-          <span>{oneLanguage(pairError())}</span>
+          <span>{serverText(pairError())}</span>
           <button type="button" class="icon-btn" aria-label={t("Close")} onClick={() => setPairError("")}>
             <Icon name="close" size={14} />
           </button>

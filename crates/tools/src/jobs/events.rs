@@ -110,11 +110,11 @@ impl JobRegistry {
         let kind = format!("job.{}", record.kind.as_str());
         let err_str = error.map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()));
         let summary = format!(
-            "后台作业 {} ({}) 已结束，状态：{}{}。",
+            "Background job {} ({}) ended, status: {}{}.",
             record.job_id.as_str(),
             record.kind.as_str(),
             record.state.as_str(),
-            record.exit_code.map(|c| format!("，退出码 {c}")).unwrap_or_default()
+            record.exit_code.map(|c| format!(", exit code {c}")).unwrap_or_default()
         );
         let payload = JobNotificationPayload {
             version: 1,

@@ -2,6 +2,7 @@ import { createSignal, For, Show } from "solid-js";
 import { confirmDialog } from "../../../components/ConfirmDialog.tsx";
 import { Icon } from "../../../components/Icon.tsx";
 import { SettingsRow } from "../../../components/SettingsCard.tsx";
+import { serverText } from "../../../i18n/serverText.ts";
 import { t } from "../../../i18n/translate.ts";
 import { errorText } from "../../../lib/errors.ts";
 import { formatTime } from "../../../lib/format/time.ts";
@@ -118,7 +119,7 @@ export function DecisionKeys(props: { decision: DecisionDraft; settings: Decisio
             {(key) => (
               <SettingsRow title={<>Key {key.index}</>} desc={<>…{key.suffix}</>} mono>
                 <span class="muted">
-                  {key.status}
+                  {serverText(key.status)}
                   <Show when={key.cooldown_until_ms > Date.now()}>
                     {t(" · paused until {time}", { time: formatTime(key.cooldown_until_ms) })}
                   </Show>

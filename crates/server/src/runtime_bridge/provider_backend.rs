@@ -55,10 +55,7 @@ pub(super) fn make_retry_observer(
             notice.delay_ms,
             notice.reason
         );
-        let message = format!(
-            "{}，正在重试（第 {}/{} 次） / Retrying ({}/{})",
-            notice.reason, notice.attempt, notice.max_retries, notice.attempt, notice.max_retries
-        );
+        let message = format!("{}; trying again ({} of {})", notice.reason, notice.attempt, notice.max_retries);
         // Called between two attempts: the notice must not hold up the retry.
         let queued = persistence::queue_event(
             &dispatcher,

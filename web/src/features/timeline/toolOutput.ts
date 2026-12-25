@@ -1,3 +1,4 @@
+import { serverText } from "../../i18n/serverText.ts";
 import { t } from "../../i18n/translate.ts";
 import { toolDisplayName } from "../../lib/toolNames.ts";
 
@@ -60,7 +61,8 @@ export function formatToolDisplay(display: unknown, name?: string): string | nul
   if (!display || typeof display !== "object" || Array.isArray(display)) return null;
   const d = display as Record<string, unknown>;
   if (typeof d.body !== "string") return null;
-  const summary = typeof d.summary === "string" ? d.summary.trim() : "";
+  const said = typeof d.summary === "string" ? d.summary.trim() : "";
+  const summary = serverText(said);
   const body = normalizeLines(d.body);
   if (isMcpTool(name)) {
     const parsed = parseJson(body);
@@ -73,8 +75,7 @@ export function formatToolDisplay(display: unknown, name?: string): string | nul
       .split("\n")
       .map((l) => l.trim())
       .find(Boolean) ?? "";
-  if (first === summary) return body;
-  return `${summary}\n\n${body}`;
+  return first && first === said ? body.replace(said, () => summary) : `${summary}\n\n${body}`;
 }
 
 /** Tool output as readable text: files as numbered lines, other JSON indented. */
