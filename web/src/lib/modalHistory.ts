@@ -83,7 +83,8 @@ export function createModalHistory(options: ModalHistoryOptions) {
         closed.add(layer.serial);
         if (layer.popped) return;
         defer(() => {
-          if (modalSerial(options.history.state, options.token) === layer.serial) stepBack();
+          // A step back that is still under way goes on over closed entries. A second one would leave the page.
+          if (!returning && modalSerial(options.history.state, options.token) === layer.serial) stepBack();
         });
       };
     },

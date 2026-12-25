@@ -5,6 +5,7 @@ import { createModalHistory, MODAL_STATE_KEY, modalSerial } from "../../src/lib/
 function fakeHistory() {
   const entries: unknown[] = [{ other: "kept" }];
   let index = 0;
+  let left = false;
   const listeners: ((state: unknown) => void)[] = [];
   const queue: (() => void)[] = [];
   return {
@@ -13,6 +14,10 @@ function fakeHistory() {
     queue,
     get index() {
       return index;
+    },
+    /** Whether a step back went beyond the page. */
+    get left() {
+      return left;
     },
     port: {
       get state() {
@@ -25,10 +30,12 @@ function fakeHistory() {
       },
       back() {
         queue.push(() => {
-          if (index > 0) {
-            index--;
-            for (const l of listeners) l(entries[index]);
+          if (index === 0) {
+            left = true;
+            return;
           }
+          index--;
+          for (const l of listeners) l(entries[index]);
         });
       },
     },
@@ -91,6 +98,33 @@ test("a layer opened while the last one still steps back stays open", () => {
   h.userBack();
   assert.equal(closed, 1);
   assert.equal(h.index, 0);
+});
+
+test("layers that close never take the page along, however late the browser goes back", () => {
+  const untried: number[][] = [[]];
+  /** Lets the user, the timers and the browser act in the order of `choices`, and notes which orders it leaves out. */
+  const play = (choices: number[]) => {
+    const h = fakeHistory();
+    const timers: (() => void)[] = [];
+    const mh = createModalHistory({ history: h.port, token: "t", defer: (fn) => timers.push(fn) });
+    h.listeners.push((state) => mh.popstate(state));
+    const releases: (() => void)[] = [];
+    const open = () => void releases.push(mh.open(() => {}));
+    const close = () => releases.pop()!();
+    const user = [open, open, close, close, open, close];
+    const order: number[] = [];
+    for (;;) {
+      const ready = [user, timers, h.queue].filter((actions) => actions.length);
+      if (!ready.length) break;
+      if (order.length >= choices.length)
+        for (let other = 1; other < ready.length; other++) untried.push([...order, other]);
+      order.push(choices[order.length] ?? 0);
+      ready[order.at(-1)!].shift()!();
+    }
+    assert.ok(!h.left, "left the page in the order " + order);
+    assert.equal(h.index, 0, "an entry stays in the order " + order);
+  };
+  while (untried.length) play(untried.pop()!);
 });
 
 test("closing and opening at once leaves an entry that Back skips, and a busy layer stays", () => {
