@@ -90,64 +90,6 @@ function New-SlimDevStage([string]$RepoPath, [string]$BuiltExe, [string]$StageDi
     [IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 6), $Utf8)
     return $stagedExe
 }
-function Invoke-DevLightSmoke([int]$InstancePort, [string]$HomeDir, [string]$ExpectedCommit, [switch]$CheckClaude) {
-    if ($CheckClaude) {
-        Invoke-HarnessSmoke $InstancePort $HomeDir $ExpectedCommit -RequireClaudeReady:$true
-        return
-    }
-    # Fast <0.5s smoke: verify /healthz backend_commit + authenticated WS /rpc initialize.
-    $nodeCode = @'
-import { readFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
-const [portText, keyFile, expectedCommit] = process.argv.slice(1);
-const port = Number(portText);
-const timer = setTimeout(() => { console.error('Dev smoke timed out'); process.exit(1); }, 10000);
-let ws;
-try {
-  const res = await fetch(`http://127.0.0.1:${port}/healthz`, { redirect: 'error' });
-  if (res.status !== 200) throw new Error(`healthz HTTP ${res.status}`);
-  const health = await res.json();
-  if (health.ok !== true || health.protocol_major !== 1) throw new Error('Unexpected healthz payload');
-  if (expectedCommit && health.backend_commit !== expectedCommit) {
-    throw new Error(`backend_commit mismatch: expected ${expectedCommit}, got ${health.backend_commit}`);
-  }
-  const token = readFileSync(keyFile, 'utf8').trim();
-  ws = new WebSocket(`ws://127.0.0.1:${port}/rpc`, {
-    protocols: ['harness.rpc.v1'],
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  await new Promise((resolve, reject) => {
-    ws.addEventListener('open', resolve, { once: true });
-    ws.addEventListener('error', () => reject(new Error('WS open failed')), { once: true });
-    ws.addEventListener('close', e => reject(new Error(`WS closed (${e.code})`)), { once: true });
-  });
-  const init = await new Promise((resolve, reject) => {
-    ws.addEventListener('message', ev => {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (msg.id !== '1') return;
-        if (msg.error) reject(new Error(`RPC error ${msg.error.code}`));
-        else resolve(msg.result);
-      } catch (e) { reject(e); }
-    });
-    ws.send(JSON.stringify({
-      jsonrpc: '2.0', id: '1', method: 'initialize',
-      params: { client: { name: 'hot-dev-smoke', version: '1' }, protocol: { major: 1, min_minor: 0, max_minor: 0 }, client_instance_id: randomUUID() },
-    }));
-  });
-  if (init?.protocol?.major !== 1) throw new Error('Invalid RPC initialize result');
-  console.log(`Dev smoke OK: backend_commit=${health.backend_commit} rpc=v${init.protocol.major}`);
-} catch (err) {
-  console.error(`Dev smoke failed: ${err.message}`);
-  process.exit(1);
-} finally {
-  ws?.close();
-  clearTimeout(timer);
-}
-'@
-    & node --input-type=module -e $nodeCode "$InstancePort" (Join-Path $HomeDir 'auth.key') $ExpectedCommit | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "Lightweight dev smoke failed (exit $LASTEXITCODE)" }
-}
 function Remove-OldDevReleases([string]$DevRoot, [string[]]$ProtectedDirs, [int]$KeepCount) {
     if (!(Test-Path -LiteralPath $DevRoot -PathType Container)) { return }
     $protected = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -259,7 +201,7 @@ try {
     # Lightweight smoke (<0.5s): /healthz + RPC initialize (skips heavy Claude self-check by default).
     $smokeTimer = [Diagnostics.Stopwatch]::StartNew()
     if (!$SkipSmoke) {
-        Invoke-DevLightSmoke $Port $HarnessHome $devStamp -CheckClaude:$RequireClaudeReady
+        Invoke-HarnessSmoke $Port $HarnessHome $devStamp -Light:(!$RequireClaudeReady)
     }
     $smokeTimer.Stop()
 

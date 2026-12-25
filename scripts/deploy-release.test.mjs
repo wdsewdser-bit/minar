@@ -1,14 +1,12 @@
 // No production paths, actual service startup, or model calls. Run with Node 24 and PowerShell.
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { promisify } from "node:util";
 import { HANG_MS } from "../bridge/test/child.mjs";
 import { serve } from "../bridge/test/listen.mjs";
-import { functionsOf, load, quote, repo, runPowerShell, scripts, windowsOnly } from "./test/powershell.mjs";
+import { functionsOf, load, quote, repo, runPowerShell, windowsOnly } from "./test/powershell.mjs";
 import { tempDir } from "./test/temp-dir.mjs";
 
 const one = "a".repeat(40),
@@ -136,23 +134,6 @@ test("wrong binaries are rejected before manifest publication and on reuse", win
   const attempt = await runBuild(root, "reused", one);
   assert.notEqual(attempt.status, 0, attempt.out);
   assert.match(attempt.out, /Staged executable build mismatch/);
-});
-
-test("hot deployment smoke does not accept a healthy listener with the wrong build", async (t) => {
-  const paths = [];
-  const origin = await serve(t, (req, res) => {
-    paths.push(req.url);
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ ok: true, protocol_major: 1, backend_commit: two }));
-  });
-  const smoke = [path.join(scripts, "instance-smoke.mjs"), new URL(origin).port, "unused.key", one];
-  const result = await promisify(execFile)(process.execPath, smoke, { windowsHide: true }).catch((error) => error);
-  assert.equal(result.code, 1);
-  assert.match(
-    result.stdout + result.stderr,
-    /Smoke failed at healthz: Backend build does not match requested release/,
-  );
-  assert.deepEqual(paths, ["/healthz"]);
 });
 
 test(

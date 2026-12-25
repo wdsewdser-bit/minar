@@ -150,10 +150,11 @@ function Assert-HarnessListener($Running, [int]$InstancePort) {
     $p = Get-Process -Id $Running.id
     if ($p.StartTime.ToUniversalTime().Ticks -ne $Running.ticks) { throw 'PID changed after readiness' }
 }
-function Invoke-HarnessSmoke([int]$InstancePort, [string]$HomeDirectory, [string]$ExpectedCommit = '', [switch]$RequireClaudeReady = $true) {
-    $smokeArgs = @((Join-Path $PSScriptRoot '../../instance-smoke.mjs'), "$InstancePort", (Join-Path $HomeDirectory 'auth.key'))
+# -Light: only health and sign-in, in less than half a second.
+function Invoke-HarnessSmoke([int]$InstancePort, [string]$HomeDirectory, [string]$ExpectedCommit = '', [switch]$RequireClaudeReady = $true, [switch]$Light) {
+    $smokeArgs = @((Join-Path $PSScriptRoot '../smoke.mjs'), "$InstancePort", (Join-Path $HomeDirectory 'auth.key'))
     if ($ExpectedCommit) { $smokeArgs += $ExpectedCommit }
-    if (!$RequireClaudeReady) { $smokeArgs += '--skip-claude-ready' }
+    if ($Light) { $smokeArgs += '--light' } elseif (!$RequireClaudeReady) { $smokeArgs += '--skip-claude-ready' }
     & node @smokeArgs | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "Headless smoke failed (exit $LASTEXITCODE)" }
 }

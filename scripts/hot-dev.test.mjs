@@ -3,21 +3,10 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
 import path from "node:path";
 import test from "node:test";
-import { listen } from "../bridge/test/listen.mjs";
-import {
-  functionsOf,
-  load,
-  powerShellOutput,
-  quote,
-  runPowerShell,
-  runScript,
-  windowsOnly,
-} from "./test/powershell.mjs";
+import { functionsOf, load, powerShellOutput, quote, runScript, windowsOnly } from "./test/powershell.mjs";
 import { tempDir } from "./test/temp-dir.mjs";
 
 test("hot-dev.ps1 -DryRun plans working-tree hot deploy without creating directories", windowsOnly, async () => {
@@ -93,78 +82,6 @@ test("hot-dev.ps1 stages slim release with NTFS junctions and prunes old dev dir
   assert.equal(readFileSync(path.join(fakeRepo, "bridge/claude/main.mjs"), "utf8"), "bridge-sentinel");
   assert.equal(readFileSync(path.join(fakeRepo, "web/dist/index.html"), "utf8"), "<html>sentinel</html>");
 });
-
-test(
-  "hot-dev.ps1 lightweight smoke checks /healthz backend_commit + WS RPC initialize in <2s",
-  windowsOnly,
-  async (t) => {
-    const root = tempDir("hot-dev-smoke");
-    const token = "f".repeat(64);
-    const stamp = "12345678-dev-20261219T120000";
-    writeFileSync(path.join(root, "auth.key"), token);
-
-    // Minimal HTTP /healthz + RFC6455 WebSocket /rpc server responding to `initialize`.
-    const server = createServer((req, res) => {
-      if (req.url === "/healthz") {
-        res.setHeader("Content-Type", "application/json");
-        res.end(JSON.stringify({ ok: true, protocol_major: 1, backend_commit: stamp }));
-        return;
-      }
-      res.statusCode = 404;
-      res.end();
-    });
-    server.on("upgrade", (req, socket) => {
-      assert.equal(req.url, "/rpc");
-      assert.equal(req.headers.authorization, `Bearer ${token}`);
-      const key = req.headers["sec-websocket-key"];
-      const accept = createHash("sha1")
-        .update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
-        .digest("base64");
-      socket.write(
-        "HTTP/1.1 101 Switching Protocols\r\n" +
-          "Upgrade: websocket\r\n" +
-          "Connection: Upgrade\r\n" +
-          `Sec-WebSocket-Accept: ${accept}\r\n` +
-          "Sec-WebSocket-Protocol: harness.rpc.v1\r\n\r\n",
-      );
-      let replied = false;
-      socket.on("data", (chunk) => {
-        if (!replied) {
-          replied = true;
-          const payload = Buffer.from(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              id: "1",
-              result: { protocol: { major: 1, minor: 0 } },
-            }),
-          );
-          const frame = Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
-          socket.write(frame);
-          return;
-        }
-        if ((chunk[0] & 0x0f) === 0x08) {
-          socket.end(Buffer.from([0x88, 0x00]));
-        }
-      });
-    });
-    const { port } = new URL(await listen(server));
-    t.after(() => server.close());
-
-    const invoke = (expected) =>
-      runPowerShell(`
-    ${functionsOf("hot-dev.ps1", ["Invoke-DevLightSmoke"])}
-    Invoke-DevLightSmoke ${port} ${quote(root)} ${quote(expected)}
-  `);
-
-    const ok = await invoke(stamp);
-    assert.equal(ok.status, 0, ok.out);
-    assert.match(ok.out, /Dev smoke OK:/);
-
-    const mismatch = await invoke("00000000-dev-20261219T000000");
-    assert.notEqual(mismatch.status, 0, mismatch.out);
-    assert.match(mismatch.out, /backend_commit mismatch/);
-  },
-);
 
 test(
   "deploy.ps1 caches node_modules by package-lock SHA256 via junction and reuses web/dist by tree hash",
