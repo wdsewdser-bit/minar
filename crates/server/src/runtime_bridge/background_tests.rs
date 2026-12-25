@@ -27,7 +27,7 @@ async fn run_finished_keeps_the_shell_group_until_session_close() {
         let shell = "$p = Start-Process ping.exe -ArgumentList '-n 60 127.0.0.1' -NoNewWindow -PassThru; [IO.File]::WriteAllText((Join-Path (Get-Location) 'background.pid'), [string]$p.Id)";
         format!("return await h.bash({}, {{shell: 'power_shell'}});", json!(shell))
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let code =
         format!("return await h.bash({});", json!("sleep 30 </dev/null >/dev/null 2>&1 & echo $! > background.pid"));
     f.model.scripts.lock().unwrap().extend([
@@ -72,10 +72,8 @@ async fn run_code_daemon_persist_reaches_daemon_manager() {
         .as_str()
         .unwrap()
         .to_owned();
-    #[cfg(windows)]
-    let code = r#"return await h.daemon_start('persist-test', 'ping -n 60 127.0.0.1', {shell: 'cmd', persist: true});"#;
-    #[cfg(target_os = "linux")]
-    let code = r#"return await h.daemon_start('persist-test', 'sleep 30', {persist: true});"#;
+    let (service, shell) = if cfg!(windows) { ("ping -n 60 127.0.0.1", "shell: 'cmd', ") } else { ("sleep 60", "") };
+    let code = format!("return await h.daemon_start('persist-test', '{service}', {{{shell}persist: true}});");
     f.model.scripts.lock().unwrap().extend([
         vec![ModelEvent::ToolCall {
             call_id: CallId::new("start-persistent"),
@@ -95,41 +93,28 @@ async fn run_code_daemon_persist_reaches_daemon_manager() {
         .find(|e| e["name"] == "run_code" && matches!(e["state"].as_str(), Some("completed" | "failed")))
         .expect("terminal run_code state");
 
-    #[cfg(target_os = "linux")]
-    let delete_pid;
-    {
-        assert_eq!(state["state"], "completed", "{state}");
-        let output: Value = serde_json::from_str(state["output"].as_str().unwrap()).unwrap();
-        let pid = output["value"]["pid"].as_u64().unwrap() as u32;
-        let alive = harness_tools::is_process_alive(pid);
-        // Only a persistent daemon is discoverable through a new gateway for the same session.
-        let root = f.service.resolve_workspace_path("isolated").unwrap();
-        let mut gateway = ToolGateway::new(&root, f.service.store.clone(), HarnessFeatures::default());
-        gateway.attach_session(WorkspaceId::new("isolated"), SessionId::new(&sid));
-        let stopped = gateway.daemon_stop("persist-test").expect("stop registered daemon by id");
-        assert_eq!(stopped.pid, Some(pid));
-        assert!(alive, "daemon must still be alive after run.finished");
-        assert!(!harness_tools::is_process_alive(pid), "explicit stop must terminate the daemon");
-        #[cfg(target_os = "linux")]
-        {
-            delete_pid = gateway
-                .daemon_start(
-                    "delete-test",
-                    "sleep 30",
-                    harness_tools::DaemonStartOptions { persist: true, ..Default::default() },
-                )
-                .unwrap()
-                .pid
-                .unwrap();
-            assert!(harness_tools::is_process_alive(delete_pid));
-        }
-    }
+    assert_eq!(state["state"], "completed", "{state}");
+    let output: Value = serde_json::from_str(state["output"].as_str().unwrap()).unwrap();
+    let pid = output["value"]["pid"].as_u64().unwrap() as u32;
+    let alive = harness_tools::is_process_alive(pid);
+    // Only a persistent daemon is discoverable through a new gateway for the same session.
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    let mut gateway = ToolGateway::new(&root, f.service.store.clone(), HarnessFeatures::default());
+    gateway.attach_session(WorkspaceId::new("isolated"), SessionId::new(&sid));
+    let stopped = gateway.daemon_stop("persist-test").expect("stop registered daemon by id");
+    assert_eq!(stopped.pid, Some(pid));
+    assert!(alive, "daemon must still be alive after run.finished");
+    assert!(!harness_tools::is_process_alive(pid), "explicit stop must terminate the daemon");
+
+    let shell = if cfg!(windows) { harness_tools::BashShell::Cmd } else { Default::default() };
+    let options = harness_tools::DaemonStartOptions { persist: true, shell, ..Default::default() };
+    let delete_pid = gateway.daemon_start("delete-test", service, options).unwrap().pid.unwrap();
+    assert!(harness_tools::is_process_alive(delete_pid));
 
     f.service
         .session_delete(&f.admin, command("delete-persist-daemon-session", json!({"session_id": sid})))
         .await
         .unwrap();
-    #[cfg(target_os = "linux")]
     f.until("the end of the persistent service after the deletion", || !harness_tools::is_process_alive(delete_pid))
         .await;
 }

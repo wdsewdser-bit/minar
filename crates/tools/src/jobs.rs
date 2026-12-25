@@ -486,9 +486,6 @@ impl JobRegistry {
     }
 
     pub fn background_owner(&self) -> Option<crate::BackgroundOwner> {
-        if !cfg!(any(windows, target_os = "linux")) {
-            return None;
-        }
         let (policy, breakaway) = *self.background_policy.lock().unwrap();
         Some(crate::BackgroundOwner {
             // The keeper and brain can have different working directories.
