@@ -212,15 +212,6 @@ impl ChangeJournal {
         Self { store: self.store.clone(), session_ctx: self.session_ctx.clone(), entries: Vec::new() }
     }
 
-    /// 创建绑定指定会话上下文的变更日志 / Create a journal bound to an existing workspace/session.
-    pub fn with_session(store: Store, workspace_id: WorkspaceId, session_id: SessionId) -> Self {
-        Self {
-            store,
-            session_ctx: Some(SessionContext { workspace_id, session_id, device_id: None }),
-            entries: Vec::new(),
-        }
-    }
-
     /// 绑定已存在的 workspace/session，使每次 Prepared/Applied/Uncertain/Restored 同步写入 file_change 表。
     /// Attach an existing workspace/session so Prepared/Applied/Uncertain/Restored mirror into file_change.
     pub fn attach_session(&mut self, workspace_id: WorkspaceId, session_id: SessionId) {
@@ -290,26 +281,9 @@ impl ChangeJournal {
         self.entries = entries;
     }
 
-    /// 从 harness-store 读回指定 BLAKE3 哈希的快照字节 / Read snapshot bytes from harness-store by BLAKE3 hash.
-    pub fn load_snapshot_bytes(&self, blake3_hash: &str) -> Result<Option<Vec<u8>>, ToolsError> {
-        Ok(self.store.get_blob(blake3_hash)?)
-    }
-
-    /// 第一阶段：写入工作区磁盘前，先将写前内容通过 harness-store 持久化为 BLAKE3 快照，
-    /// 若已绑定会话，同时落一条 phase = 'prepared' 的 file_change 审计记录。
-    /// Phase 1: Persist pre-write BLAKE3 blob in harness-store and record file_change phase='prepared'
-    /// (when session attached) before touching workspace disk.
+    /// Phase 1: stores the content before the write as a snapshot and, with a session, records the change as 'prepared',
+    /// before anything on the disk of the workspace changes.
     pub fn prepare_change(
-        &mut self,
-        batch_id: Option<u64>,
-        wp: &WorkspacePath,
-        operation: ChangeOperation,
-        before_bytes: Option<&[u8]>,
-    ) -> Result<usize, ToolsError> {
-        self.prepare_change_with_origin(batch_id, wp, operation, before_bytes, None)
-    }
-
-    pub(crate) fn prepare_change_with_origin(
         &mut self,
         batch_id: Option<u64>,
         wp: &WorkspacePath,
@@ -460,25 +434,6 @@ impl ChangeJournal {
         }
     }
 
-    /// 兼容旧调用的二阶段提交辅助方法：先标内存 Applied，再持久化到 store。
-    /// Two-step helper: mark Applied in memory first, then persist to harness-store.
-    pub fn commit_change(
-        &mut self,
-        entry_idx: usize,
-        before_bytes: Option<&[u8]>,
-        after_bytes: Option<&[u8]>,
-        unified_diff: String,
-    ) -> Result<(), ToolsError> {
-        if let Some(bytes) = after_bytes {
-            let after_blob = BlobRef::from_bytes(bytes, "application/octet-stream");
-            self.mark_applied_in_memory(entry_idx, after_blob, unified_diff.clone());
-        } else if let Some(entry) = self.entries.get_mut(entry_idx) {
-            entry.unified_diff = unified_diff.clone();
-            entry.phase = ChangePhase::Applied;
-        }
-        self.persist_applied_in_store(entry_idx, before_bytes, after_bytes, &unified_diff)
-    }
-
     /// 若写盘阶段失败，将内存与 SQLite 审计记录同时标为 uncertain（尽最大努力落盘）。
     /// Mark entry uncertain both in memory and in SQLite file_change (best-effort) on disk write failure.
     pub fn mark_uncertain(&mut self, entry_idx: usize) {
@@ -523,12 +478,6 @@ impl ChangeJournal {
                 );
             }
         }
-    }
-
-    /// 更新指定日志索引的预检状态；若绑定了会话上下文，同时追加一条 file.preflight 持久化事件。
-    /// Each change inherits the batch outcome; a check may span files or stop before reaching one.
-    pub fn set_preflight_status(&mut self, batch_id: u64, indices: &[usize], outcome: &PreflightOutcome) {
-        self.set_preflight_results(batch_id, indices, outcome, None);
     }
 
     pub(crate) fn set_preflight_results(

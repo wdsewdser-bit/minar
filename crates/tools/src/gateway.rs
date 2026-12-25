@@ -25,7 +25,7 @@ use crate::files::{
 use crate::jobs::JobRegistry;
 use crate::journal::{ChangeJournal, ChangeOperation, RollbackReport};
 use crate::preflight::{
-    run_preflight_gate_arc, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic, PreflightOutcome,
+    run_preflight_gate, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic, PreflightOutcome,
     PreflightStatus, TouchedFile, DEFAULT_SYNTAX_TOOL_TIMEOUT,
 };
 use crate::ToolsError;
@@ -201,11 +201,8 @@ pub struct ToolGateway {
     pub(crate) attachment_session: Option<String>,
     pub(crate) fallback_attachment_session: Option<String>,
     browser: crate::browser::BrowserSession,
-    baseline_failures: Option<Vec<String>>,
     pytest_bin: Option<String>,
     last_verify_result: Option<crate::targeted_verify::VerifyTargetsResult>,
-    evidence_max_handle_bytes: Option<usize>,
-    evidence_max_session_bytes: Option<usize>,
     kept_writes: Arc<Mutex<VecDeque<KeptWrite>>>,
 }
 
@@ -334,11 +331,8 @@ impl ToolGateway {
             daemons: Arc::new(daemons),
             attachment_session: None,
             fallback_attachment_session: None,
-            baseline_failures: None,
             pytest_bin: None,
             last_verify_result: None,
-            evidence_max_handle_bytes: None,
-            evidence_max_session_bytes: None,
             kept_writes: Default::default(),
         }
     }
@@ -384,11 +378,8 @@ impl ToolGateway {
             attachment_session: self.attachment_session.clone(),
             fallback_attachment_session: self.fallback_attachment_session.clone(),
             browser: self.browser.clone(),
-            baseline_failures: self.baseline_failures.clone(),
             pytest_bin: self.pytest_bin.clone(),
             last_verify_result: self.last_verify_result.clone(),
-            evidence_max_handle_bytes: self.evidence_max_handle_bytes,
-            evidence_max_session_bytes: self.evidence_max_session_bytes,
             kept_writes: self.kept_writes.clone(),
         }
     }
@@ -418,9 +409,6 @@ impl ToolGateway {
     /// Clone before waiting on browser I/O; callers must release the gateway mutex.
     pub fn browser(&self) -> crate::browser::BrowserSession {
         self.browser.clone()
-    }
-    pub fn browser_store(&self) -> Store {
-        self.store.clone()
     }
 
     pub fn workspace_root(&self) -> &Path {
@@ -468,14 +456,6 @@ impl ToolGateway {
         self.daemons.set_wake_notify(notify);
     }
 
-    /// h.bash：在工作区写租约与 Windows Job Object 保护下执行受控命令（支持超时、取消、exit 0 折叠与前后 10 行栈提取）。
-    /// h.bash: admit a shell command under workspace write lease and Windows Job Object isolation.
-    /// 设置或清除当前会话/工作区已知基线失败集合 / Set or clear known baseline failures for TargetedVerify.
-    pub fn set_evidence_read_quota(&mut self, max_handle_bytes: Option<usize>, max_session_bytes: Option<usize>) {
-        self.evidence_max_handle_bytes = max_handle_bytes;
-        self.evidence_max_session_bytes = max_session_bytes;
-    }
-
     pub fn evidence_read_meter(&self) -> Result<Option<Value>, ToolsError> {
         let Some(sid) = self.attachment_session.as_deref() else {
             return Ok(None);
@@ -521,15 +501,6 @@ impl ToolGateway {
         self.pytest_bin = executable;
     }
 
-    pub fn set_baseline_failures(&mut self, failures: Option<Vec<String>>) {
-        self.baseline_failures = failures;
-    }
-
-    /// 获取当前已记录的基线失败集合 / Get recorded baseline failures if known.
-    pub fn baseline_failures(&self) -> Option<&[String]> {
-        self.baseline_failures.as_deref()
-    }
-
     /// h.verify_targets：写后受控定向验证（复用 exec.rs 执行器与工作区写租约）。
     /// h.verify_targets: controlled post-write targeted pytest verification.
     pub fn verify_targets(
@@ -558,9 +529,6 @@ impl ToolGateway {
         // Do not fall back implicitly to an older green attempt after a new
         // check fails before it can return a receipt.
         self.last_verify_result = None;
-        if opts.baseline_failures.is_none() {
-            opts.baseline_failures = self.baseline_failures.clone();
-        }
         Ok((
             guard,
             VerificationContext {
@@ -835,9 +803,8 @@ impl ToolGateway {
         limit: Option<usize>,
         caller: &str,
     ) -> Result<EvidenceSlice, ToolsError> {
-        self.store
-            .read_evidence_slice_metered(session_id, blob_hash, offset, limit, caller, self.evidence_max_session_bytes)
-            .map_err(|err| match err {
+        self.store.read_evidence_slice_metered(session_id, blob_hash, offset, limit, caller, None).map_err(|err| {
+            match err {
                 StoreError::InvalidArgument(msg)
                     if msg.starts_with("PERMISSION_DENIED:") || msg.starts_with("QUOTA_EXCEEDED:") =>
                 {
@@ -848,7 +815,8 @@ impl ToolGateway {
                     "EVIDENCE_BLOB_MISSING: {entity} not found for evidence ref '{id}'"
                 )),
                 other => ToolsError::Store(other),
-            })
+            }
+        })
     }
 
     pub fn evidence_slice_by_handle_for_session(
@@ -868,8 +836,8 @@ impl ToolGateway {
                 offset,
                 limit,
                 caller,
-                max_handle_bytes: self.evidence_max_handle_bytes,
-                max_session_bytes: self.evidence_max_session_bytes,
+                max_handle_bytes: None,
+                max_session_bytes: None,
             })
             .map_err(|err| match err {
                 StoreError::InvalidArgument(msg)
@@ -880,10 +848,6 @@ impl ToolGateway {
                 StoreError::InvalidArgument(msg) => ToolsError::InvalidArgument(msg),
                 other => ToolsError::Store(other),
             })
-    }
-
-    pub fn evidence_slice_from_args(&self, session_override: Option<&str>, args: &Value) -> Result<Value, ToolsError> {
-        self.evidence_slice_from_args_with_caller(session_override, args, "classic")
     }
 
     pub fn evidence_slice_from_args_with_caller(
@@ -1129,7 +1093,7 @@ impl ToolGateway {
         before: Option<&[u8]>,
     ) -> Result<usize, ToolsError> {
         let (batch_id, origin) = self.active_batch.as_ref().map(|b| (b.batch_id, b.bridge_origin.clone())).unzip();
-        let entry_idx = self.journal.prepare_change_with_origin(batch_id, wp, operation, before, origin.flatten())?;
+        let entry_idx = self.journal.prepare_change(batch_id, wp, operation, before, origin.flatten())?;
         if let Some(batch) = self.active_batch.as_mut() {
             batch.entry_indices.push(entry_idx);
         }
@@ -1463,7 +1427,7 @@ impl ToolGateway {
         let reporting =
             self.checker.reporting_files_with_tier2(Arc::clone(&file_results), self.features.enable_tier2_preflight);
         let tracked = reporting.is_some();
-        let outcome = run_preflight_gate_arc(
+        let outcome = run_preflight_gate(
             reporting.unwrap_or_else(|| Arc::clone(&self.checker)),
             &self.workspace_root,
             &batch.touched_files,

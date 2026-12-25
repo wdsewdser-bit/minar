@@ -1,10 +1,14 @@
-//! 批次级双层静默预检门禁（SPEC 4.4 / W04）：
-//! Tier 1 遵循“拿不准就放行（宁可标 skipped 绝不误报 Failed）”原则：
-//! - rs 优先通过 stdin 喂给 rustfmt（按 Cargo.toml 读取 edition，找不到回退 2021，不传路径避免追踪未创建的 mod 文件）；
-//! - js/mjs/cjs 优先通过 node --check -- <path> 检查；
-//! - 外部进程带超时预算（默认 10s，超时强制 kill 并标 skipped）；仅解析出明确语法错误才判 Failed；
-//! - 找不到工具时退化为保守词法检查，无可靠手段语言直接标 skipped。
-//! Batch two-tier silent preflight gate (SPEC 4.4 / W04).
+//! Silent check of a batch of written files, in two tiers.
+//!
+//! Tier 1 looks at the syntax and lets a file pass when in doubt: "skipped" is always better than a wrong "failed".
+//! - .rs goes to rustfmt through stdin, with the edition of its Cargo.toml (2021 if there is none). It gets no path,
+//!   because rustfmt would then look for `mod` files that may not exist yet.
+//! - .js, .mjs and .cjs go to `node --check`.
+//! - The external programs have a time limit; one that is stopped counts as skipped. Only a clear syntax error is a
+//!   failure.
+//! - Without the program a careful lexical check takes over; other languages are skipped.
+//!
+//! Tier 2 compiles the Rust targets that were touched.
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
@@ -25,7 +29,6 @@ use crate::windows_process::{run_command_in_job, ProcessTreeRunConfig, ProcessTr
 
 pub const DEFAULT_SYNTAX_TOOL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 预检执行状态（与 SQLite file_change.preflight_status 枚举对齐）。
 /// Whether the first tier can check the syntax of a file with this name.
 pub(crate) fn has_syntax_check(path: &str) -> bool {
     let extension = Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
@@ -381,12 +384,10 @@ pub fn safe_cli_path_arg(path: &Path) -> PathBuf {
     }
 }
 
-/// 默认系统语法工具执行器：
-/// - js/mjs/cjs：node --check -- <safe_path>（仅 SyntaxError 判 Failed，其余判 Skipped）；
-///   最近的 package.json 没有声明 type 时，.js 经 stdin 依次按 CommonJS 和模块解析
-/// - rs：通过 stdin 喂给 rustfmt --edition <Cargo.toml edition> --emit stdout（不追踪 mod xxx;）
-/// - 进程带超时（默认 10s，超时 kill 并判 Skipped）
-/// Default host syntax tool runner with timeout, stdin rustfmt (edition-aware), and option barrier.
+/// Runs the syntax tools of the machine: `node --check -- <path>` and `rustfmt --edition <edition>`.
+///
+/// Only a SyntaxError of node is a failure. A .js file without a `type` in the nearest package.json is parsed as
+/// CommonJS first and then as a module.
 #[derive(Clone, Debug)]
 pub struct SystemSyntaxToolRunner {
     timeout: Duration,
@@ -398,11 +399,7 @@ impl Default for SystemSyntaxToolRunner {
     }
 }
 
-impl SystemSyntaxToolRunner {
-    pub fn with_timeout(timeout: Duration) -> Self {
-        Self { timeout }
-    }
-}
+impl SystemSyntaxToolRunner {}
 
 impl SyntaxToolRunner for SystemSyntaxToolRunner {
     fn check_syntax(&self, workspace_root: &Path, ext_lower: &str, file_path: &Path) -> SyntaxToolOutcome {
@@ -1082,13 +1079,7 @@ impl PreflightChecker for SyntaxPreflightChecker {
         if !self.enable_tier2_compile {
             return TierCheckResult::Skipped;
         }
-        run_tier2_compile_check_inner(
-            workspace_root,
-            touched_files,
-            timeout,
-            cancel,
-            self.tier2_cargo_target_dir.as_deref(),
-        )
+        run_tier2_compile_check(workspace_root, touched_files, timeout, cancel, self.tier2_cargo_target_dir.as_deref())
     }
 }
 
@@ -1315,18 +1306,7 @@ fn resolve_tsc_program(tsconfig_dir: &Path, workspace_root: &Path) -> PathBuf {
     PathBuf::from("tsc")
 }
 
-/// Genuine opt-in Tier 2 compile preflight for Rust (`cargo check --message-format=short`)
-/// and TypeScript (`tsc --noEmit --pretty false`) workspaces, bounded by timeout and cancel token.
-pub fn run_tier2_compile_check(
-    workspace_root: &Path,
-    touched_files: &[TouchedFile],
-    timeout: Duration,
-    cancel: &CancelToken,
-) -> TierCheckResult {
-    run_tier2_compile_check_inner(workspace_root, touched_files, timeout, cancel, None)
-}
-
-fn run_tier2_compile_check_inner(
+fn run_tier2_compile_check(
     workspace_root: &Path,
     touched_files: &[TouchedFile],
     timeout: Duration,
@@ -1458,24 +1438,6 @@ fn run_tier2_compile_check_inner(
     } else {
         TierCheckResult::Passed
     }
-}
-
-/// 运行批次级双层静默预检门禁（使用默认 Tier 1 超时预算）/ Execute the two-tier batch preflight gate.
-pub fn run_preflight_gate(
-    checker: &dyn PreflightChecker,
-    workspace_root: &Path,
-    touched_files: &[TouchedFile],
-    run_tier2: bool,
-    tier2_timeout: Duration,
-) -> PreflightOutcome {
-    run_preflight_gate_with_timeouts(
-        checker,
-        workspace_root,
-        touched_files,
-        DEFAULT_SYNTAX_TOOL_TIMEOUT,
-        run_tier2,
-        tier2_timeout,
-    )
 }
 
 /// 运行带显式 Tier 1 + Tier 2 超时预算的批次级双层静默预检门禁。
@@ -1831,111 +1793,9 @@ fn run_tier1_files_until_deadline(
     }
 }
 
-/// 运行带显式 Tier 1 + Tier 2 超时预算的批次级双层静默预检门禁。
-/// Execute the two-tier batch preflight gate with explicit Tier 1 and Tier 2 timeout budgets.
-pub fn run_preflight_gate_with_timeouts(
-    checker: &dyn PreflightChecker,
-    workspace_root: &Path,
-    touched_files: &[TouchedFile],
-    tier1_timeout: Duration,
-    run_tier2: bool,
-    tier2_timeout: Duration,
-) -> PreflightOutcome {
-    let started = Instant::now();
-    if touched_files.is_empty() {
-        return PreflightOutcome {
-            status: PreflightStatus::NotRun,
-            tier1_status: PreflightStatus::NotRun,
-            tier2_status: PreflightStatus::NotRun,
-            diagnostics: Vec::new(),
-            elapsed_ms: 0,
-            allow_squash: true,
-        };
-    }
-
-    let mut diagnostics = Vec::new();
-    let tier1_status = if tier1_timeout.is_zero() {
-        PreflightStatus::Skipped
-    } else {
-        let tier1_deadline = Instant::now() + tier1_timeout;
-        let tier1_res = checker.check_tier1_with_timeout(workspace_root, touched_files, tier1_timeout);
-        match tier1_res {
-            TierCheckResult::Passed => {
-                if Instant::now() >= tier1_deadline {
-                    PreflightStatus::Skipped
-                } else {
-                    PreflightStatus::Passed
-                }
-            }
-            TierCheckResult::Skipped | TierCheckResult::TimedOut => PreflightStatus::Skipped,
-            TierCheckResult::Failed { diagnostics: diags } => {
-                diagnostics.extend(diags);
-                return PreflightOutcome {
-                    status: PreflightStatus::Failed,
-                    tier1_status: PreflightStatus::Failed,
-                    tier2_status: PreflightStatus::NotRun,
-                    diagnostics,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    allow_squash: false,
-                };
-            }
-        }
-    };
-
-    let tier2_status = if run_tier2 && checker.has_tier2() {
-        if tier2_timeout.is_zero() {
-            PreflightStatus::Skipped
-        } else {
-            let tier2_deadline = Instant::now() + tier2_timeout;
-            let tier2_res = checker.check_tier2(workspace_root, touched_files, tier2_timeout);
-            match tier2_res {
-                TierCheckResult::Passed => {
-                    if Instant::now() >= tier2_deadline {
-                        PreflightStatus::Skipped
-                    } else {
-                        PreflightStatus::Passed
-                    }
-                }
-                TierCheckResult::Skipped | TierCheckResult::TimedOut => PreflightStatus::Skipped,
-                TierCheckResult::Failed { diagnostics: diags } => {
-                    diagnostics.extend(diags);
-                    return PreflightOutcome {
-                        status: PreflightStatus::Failed,
-                        tier1_status,
-                        tier2_status: PreflightStatus::Failed,
-                        diagnostics,
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                        allow_squash: false,
-                    };
-                }
-            }
-        }
-    } else {
-        PreflightStatus::NotRun
-    };
-
-    let overall = if tier1_status == PreflightStatus::Skipped || tier2_status == PreflightStatus::Skipped {
-        PreflightStatus::Skipped
-    } else {
-        PreflightStatus::Passed
-    };
-
-    if overall == PreflightStatus::Skipped {
-        diagnostics.push(PreflightDiagnostic { tier: 0, path: None, line: None, message: "PRECHECK_SKIPPED: syntax/compiler check unavailable, unsupported, or timed out; not a successful validation".into() });
-    }
-    PreflightOutcome {
-        status: overall,
-        tier1_status,
-        tier2_status,
-        diagnostics,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-        allow_squash: true,
-    }
-}
-
 /// 使用独立工作线程限时隔离自定义 PreflightChecker 的双层预检入口（供 ToolGateway 使用）。
 /// Thread-isolated bounded preflight gate for Arc<dyn PreflightChecker> (protects against uncooperative checkers).
-pub fn run_preflight_gate_arc(
+pub fn run_preflight_gate(
     checker: Arc<dyn PreflightChecker>,
     workspace_root: &Path,
     touched_files: &[TouchedFile],
@@ -1943,7 +1803,7 @@ pub fn run_preflight_gate_arc(
     run_tier2: bool,
     tier2_timeout: Duration,
 ) -> PreflightOutcome {
-    run_preflight_gate_arc_with_cancel(
+    run_preflight_gate_with_cancel(
         checker,
         workspace_root,
         touched_files,
@@ -1955,7 +1815,7 @@ pub fn run_preflight_gate_arc(
 }
 
 /// Cancel-aware thread-isolated bounded preflight gate for Arc<dyn PreflightChecker>.
-pub fn run_preflight_gate_arc_with_cancel(
+pub fn run_preflight_gate_with_cancel(
     checker: Arc<dyn PreflightChecker>,
     workspace_root: &Path,
     touched_files: &[TouchedFile],
@@ -2351,7 +2211,7 @@ mod tests {
             cancel_bg.cancel();
             Instant::now()
         });
-        let outcome = run_preflight_gate_arc_with_cancel(
+        let outcome = run_preflight_gate_with_cancel(
             checker,
             dir.path(),
             &touched,
@@ -2372,7 +2232,7 @@ mod tests {
         let checker2: Arc<dyn PreflightChecker> =
             Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(runner2.clone())));
         let started2 = Instant::now();
-        let outcome2 = run_preflight_gate_arc(
+        let outcome2 = run_preflight_gate(
             checker2,
             dir.path(),
             &touched,
@@ -2434,13 +2294,18 @@ src/util.ts:22:3 - error TS2304: Cannot find name 'missing'.
         let checker =
             DefaultPreflightChecker::with_tier2_compile().with_tier2_cargo_target_dir(dir.path().join("target"));
         assert!(checker.has_tier2());
-        let ok = run_preflight_gate(&checker, dir.path(), &touched, true, Duration::from_secs(30));
+        let checker: Arc<dyn PreflightChecker> = Arc::new(checker);
+        let gate = || {
+            let limit = Duration::from_secs(30);
+            run_preflight_gate(Arc::clone(&checker), dir.path(), &touched, limit, true, limit)
+        };
+        let ok = gate();
         assert_eq!(ok.tier2_status, PreflightStatus::Passed, "{ok:?}");
         assert!(ok.allow_squash);
 
         // Introduce a real Rust type error (syntactically valid for Tier 1, caught by Tier 2 cargo check).
         std::fs::write(&lib_rs, "pub fn add(a: i32, b: i32) -> i32 {\n    \"wrong\"\n}\n").unwrap();
-        let fail = run_preflight_gate(&checker, dir.path(), &touched, true, Duration::from_secs(30));
+        let fail = gate();
         assert_eq!(fail.tier2_status, PreflightStatus::Failed, "{fail:?}");
         assert_eq!(fail.status, PreflightStatus::Failed);
         assert!(!fail.allow_squash);

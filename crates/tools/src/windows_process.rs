@@ -499,6 +499,7 @@ mod win_impl {
         }
 
         #[cfg(test)]
+        #[cfg(test)]
         pub(crate) fn kill_on_close(&self) -> io::Result<bool> {
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
             let ok = unsafe {

@@ -768,17 +768,6 @@ impl DaemonManager {
         *guard = Some(notify);
     }
 
-    /// 配置默认日志环形缓冲行数上限 / Override default max ring-buffer lines for new daemons.
-    pub fn with_default_max_log_lines(mut self, max_lines: usize) -> Result<Self, ToolsError> {
-        if max_lines == 0 {
-            return Err(ToolsError::InvalidArgument("max_log_lines must be >= 1".to_owned()));
-        }
-        Arc::get_mut(&mut self.shared)
-            .expect("DaemonManager shared uniquely owned during builder")
-            .default_max_log_lines = max_lines;
-        Ok(self)
-    }
-
     /// 绑定会话上下文以同步写入 daemon.changed 持久化事件 / Attach workspace/session for daemon.changed events.
     pub fn attach_session(&self, workspace_id: WorkspaceId, session_id: SessionId, device_id: Option<DeviceId>) {
         let mut ctx = self.shared.session_ctx.lock().unwrap_or_else(|e| e.into_inner());

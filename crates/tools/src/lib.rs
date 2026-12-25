@@ -62,7 +62,7 @@ pub use journal::{ChangeJournal, ChangeOperation, ChangePhase, JournalEntry, Rol
 pub use model_view::{
     classic_read_preview, compact_file_mutation_ack, logs_truncated_hint, object_object_log_hint,
     project_file_mutation_ack, project_run_code_logs_for_model, project_tool_result, project_tool_result_js_additive,
-    project_tool_result_with_context, project_tool_result_with_features, run_code_model_text,
+    project_tool_result_with_context, run_code_model_text,
 };
 pub use output_summary::{
     clamp_snippet_chars, normalize_summary_path, FailureSnippet, SummaryCounts, MAX_FAILURE_ITEMS,
@@ -71,11 +71,10 @@ pub use output_summary::{
 pub use preflight::{
     broken_json_since, classify_node_output, classify_rustfmt_output, detect_rust_edition,
     parse_cargo_short_diagnostics, parse_tsc_diagnostics, run_command_with_deadline, run_command_with_deadline_cancel,
-    run_command_with_timeout, run_command_with_timeout_clock, run_preflight_gate, run_preflight_gate_arc,
-    run_preflight_gate_arc_with_cancel, run_preflight_gate_with_timeouts, run_tier2_compile_check, safe_cli_path_arg,
-    CommandExecOutcome, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic, PreflightOutcome,
-    PreflightStatus, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner, SystemSyntaxToolRunner,
-    TierCheckResult, TouchedFile, UnavailableSyntaxToolRunner, DEFAULT_SYNTAX_TOOL_TIMEOUT,
+    run_command_with_timeout, run_command_with_timeout_clock, run_preflight_gate, run_preflight_gate_with_cancel,
+    safe_cli_path_arg, CommandExecOutcome, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic,
+    PreflightOutcome, PreflightStatus, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner,
+    SystemSyntaxToolRunner, TierCheckResult, TouchedFile, UnavailableSyntaxToolRunner, DEFAULT_SYNTAX_TOOL_TIMEOUT,
 };
 pub use proof_carrying_patch::{
     create_patch_proof, exact_pytest_fixtures, verification_receipt_is_current, verify_patch_proof,
@@ -90,9 +89,7 @@ pub use targeted_verify::{
     execute_verify_targets, BaselineChanges, VerifyTargetsOptions, VerifyTargetsResult,
     DEFAULT_VERIFY_MAX_CAPTURE_BYTES, DEFAULT_VERIFY_TARGETS_TIMEOUT_MS, MAX_VERIFY_TARGETS_TIMEOUT_MS,
 };
-pub use trace_bundling::{
-    build_trace_bundle, extract_trace_frames, project_trace_bundle, TraceBundle, TraceBundleOptions, TraceFrameSnippet,
-};
+pub use trace_bundling::{extract_trace_frames, project_trace_bundle, TraceBundle, TraceFrameSnippet};
 pub use windows_process::{
     decode_raw_output, is_process_alive, run_command_in_job, spawn_in_job, spawn_tree_with_hooks,
     terminate_process_tree_toolhelp, DecodedOutput, JobAssigner, JobObject, ProcessControlHooks, ProcessTreeOutcome,

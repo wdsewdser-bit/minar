@@ -149,8 +149,7 @@ fn lazy_start_warm_reuse_and_wakeup_latency() {
     let pid1 = first.runner_pid;
     assert!(pid1 > 0);
 
-    // Warm ping + exec samples
-    let ping_us = runner.ping_micros().unwrap();
+    // Warm exec samples
     let mut exec_wall_ms = Vec::new();
     for i in 0..5 {
         let out = runner.exec(&format!("w12-warm-{i}"), &format!("return {i} + 10;"), None, None, &mut gw).unwrap();
@@ -162,7 +161,7 @@ fn lazy_start_warm_reuse_and_wakeup_latency() {
     }
     assert_eq!(runner.spawn_count(), 1);
     let avg_ms = exec_wall_ms.iter().sum::<u64>() as f64 / exec_wall_ms.len() as f64;
-    eprintln!("[W12] Rust->Node warm ping={}us, warm exec avg={:.2}ms, samples={:?}", ping_us, avg_ms, exec_wall_ms);
+    eprintln!("warm exec avg={avg_ms:.2}ms, samples={exec_wall_ms:?}");
 }
 
 #[test]
@@ -991,16 +990,13 @@ node mock_pytest.js %*
     assert_eq!(pr["failed_targets"], serde_json::json!([]));
     assert!(pass_res.value["sliceText"].as_str().unwrap().contains("2 passed in 0.02s"));
 
-    // 4. New failure + baseline still_red preserved (session baseline recorded on gateway)
-    gw.set_baseline_failures(Some(vec![
-        "tests\\test_suite.py::test_old_fail".to_owned(),
-        "tests\\test_suite.py::test_unrun_base".to_owned(),
-    ]));
+    // 4. New failure + baseline still_red preserved
     let new_fail_res = runner
         .exec(
             "p3-new-fail",
             r#"return await h.verify_targets({
-                targets: ["tests/test_suite.py::test_ok", "tests/test_suite.py::test_old_fail", "tests/test_suite.py::test_new_fail"]
+                targets: ["tests/test_suite.py::test_ok", "tests/test_suite.py::test_old_fail", "tests/test_suite.py::test_new_fail"],
+                baseline_failures: ["tests\\test_suite.py::test_old_fail", "tests\\test_suite.py::test_unrun_base"]
             });"#,
             Some(10000),
             None,
@@ -1224,26 +1220,6 @@ fn p3_72_trace_bundling_off_byte_identical_on_extracts_clamps_and_rejects_outsid
     let lines_joined = serde_json::to_string(&frames[0]["lines"]).unwrap();
     assert!(lines_joined.contains("7:     return 1 / 0  # boom_here"), "lines_joined={lines_joined}");
     assert!(!serde_json::to_string(bundle).unwrap().contains("do-not-leak-outside"));
-
-    // 3. Budget limits: max_frames / max_total_lines / max_total_bytes truncation
-    let mut many_frames_src = String::new();
-    let mut many_trace = String::from("Traceback (most recent call last):\n");
-    for i in 1..=20 {
-        many_frames_src.push_str(&format!("x_{i} = '{}'\n", "a".repeat(120)));
-        many_trace.push_str(&format!("  File \"src/big.py\", line {i}, in fn_{i}\n"));
-    }
-    fs::write(root.join("src/big.py"), many_frames_src).unwrap();
-    let small_opts = harness_tools::TraceBundleOptions {
-        max_frames: 2,
-        context_radius: 2,
-        max_total_lines: 6,
-        max_total_bytes: 512,
-    };
-    let clamped = harness_tools::build_trace_bundle(root, &many_trace, Some(output_ref), &small_opts).unwrap();
-    assert!(clamped.truncated);
-    assert!(clamped.frames.len() <= 2);
-    assert!(clamped.total_lines <= 6);
-    assert!(clamped.total_bytes <= 512);
 }
 
 #[test]

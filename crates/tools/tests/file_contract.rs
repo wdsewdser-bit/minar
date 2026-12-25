@@ -20,7 +20,7 @@ use harness_tools::{
     SystemSyntaxToolRunner, TierCheckResult, ToolGateway, ToolsError, TouchedFile, UnavailableSyntaxToolRunner,
     WriteOptions,
 };
-use harness_types::{HarnessFeatures, RejectionCode, RevertMode};
+use harness_types::{HarnessFeatures, RejectionCode, RevertMode, SessionId, WorkspaceId};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -111,6 +111,21 @@ impl PreflightChecker for FakePreflightChecker {
         self.tier2_calls.fetch_add(1, Ordering::SeqCst);
         self.tier2_result.clone()
     }
+}
+
+/// The gate of a batch without a compile tier.
+fn syntax_gate<C>(checker: &C, root: &Path, files: &[TouchedFile]) -> harness_tools::PreflightOutcome
+where
+    C: PreflightChecker + Clone + 'static,
+{
+    let limit = Duration::from_secs(10);
+    run_preflight_gate(Arc::new(checker.clone()), root, files, limit, true, limit)
+}
+
+fn journal_of(fx: &TestFixture, workspace: &WorkspaceId, session: &SessionId) -> ChangeJournal {
+    let mut journal = ChangeJournal::new(fx.open_store());
+    journal.attach_session(workspace.clone(), session.clone());
+    journal
 }
 
 #[test]
@@ -295,7 +310,7 @@ fn edit_and_write_persist_two_phase_blake3_snapshot_and_similar_diff() {
     // 验证写前快照真实持久化进 harness-store，且字节 100% 相同。
     // Verify pre-write snapshot was persisted in harness-store and matches original bytes verbatim.
     let before_hash = edit_res.before_blake3.as_deref().expect("before_blake3");
-    let stored_before = gw.journal().load_snapshot_bytes(before_hash).expect("load blob").expect("blob exists");
+    let stored_before = fx.open_store().get_blob(before_hash).expect("load blob").expect("blob exists");
     assert_eq!(stored_before, original.as_bytes());
     assert_eq!(fx.read_disk("src/lib.rs"), b"fn value() -> i32 {\n    42\n}\n");
 
@@ -831,7 +846,7 @@ impl<'x> Holder<'x> {
 
     for rel in ["src/life_fixture.rs", "src/raw_stmt.rs", "src/raw_fn.rs", "src/tpl.js", "src/script.py", "src/app.ts"]
     {
-        let out = run_preflight_gate(&fallback_checker, &fx.workspace_root, &[tf(rel)], false, Duration::from_secs(1));
+        let out = syntax_gate(&fallback_checker, &fx.workspace_root, &[tf(rel)]);
         assert_ne!(
             out.tier1_status,
             PreflightStatus::Failed,
@@ -842,30 +857,18 @@ impl<'x> Holder<'x> {
         assert!(out.allow_squash);
     }
 
-    let js_single_fallback = run_preflight_gate(
-        &fallback_checker,
-        &fx.workspace_root,
-        &[tf("src/js_single.js")],
-        false,
-        Duration::from_secs(1),
-    );
+    let js_single_fallback = syntax_gate(&fallback_checker, &fx.workspace_root, &[tf("src/js_single.js")]);
     assert_ne!(js_single_fallback.tier1_status, PreflightStatus::Failed);
     assert!(js_single_fallback.allow_squash);
 
-    let fallback_bad = run_preflight_gate(
-        &fallback_checker,
-        &fx.workspace_root,
-        &[tf("src/bad_line.rs")],
-        false,
-        Duration::from_secs(1),
-    );
+    let fallback_bad = syntax_gate(&fallback_checker, &fx.workspace_root, &[tf("src/bad_line.rs")]);
     assert_eq!(fallback_bad.tier1_status, PreflightStatus::Failed);
     assert_eq!(fallback_bad.diagnostics[0].line, Some(2));
 
     // 2. 默认预检器（优先调用 node/rustfmt，若机器无对应工具则自动降级且同样绝不误报 Failed）：
     let default_checker = DefaultPreflightChecker;
     for rel in ["src/life_fixture.rs", "src/js_single.js", "src/raw_fn.rs"] {
-        let out = run_preflight_gate(&default_checker, &fx.workspace_root, &[tf(rel)], false, Duration::from_secs(1));
+        let out = syntax_gate(&default_checker, &fx.workspace_root, &[tf(rel)]);
         assert_ne!(
             out.tier1_status,
             PreflightStatus::Failed,
@@ -874,25 +877,17 @@ impl<'x> Holder<'x> {
         );
         assert!(out.allow_squash);
     }
-    let no_tool_lang = run_preflight_gate(
-        &fallback_checker,
-        &fx.workspace_root,
-        &[tf("src/script.py")],
-        false,
-        Duration::from_secs(1),
-    );
+    let no_tool_lang = syntax_gate(&fallback_checker, &fx.workspace_root, &[tf("src/script.py")]);
     assert_eq!(no_tool_lang.tier1_status, PreflightStatus::Skipped);
     assert!(no_tool_lang.allow_squash);
 
     // 3. 可注入 SyntaxToolRunner trait 验证：mock 工具通过与报错无需真实外部命令。
     let mocked_ok = SyntaxPreflightChecker::with_runner(Arc::new(MockToolRunner { fail_ext: "never" }));
-    let mock_ok_out =
-        run_preflight_gate(&mocked_ok, &fx.workspace_root, &[tf("src/app.ts")], false, Duration::from_secs(1));
+    let mock_ok_out = syntax_gate(&mocked_ok, &fx.workspace_root, &[tf("src/app.ts")]);
     assert_eq!(mock_ok_out.tier1_status, PreflightStatus::Passed);
 
     let mocked_fail = SyntaxPreflightChecker::with_runner(Arc::new(MockToolRunner { fail_ext: "js" }));
-    let mock_fail_out =
-        run_preflight_gate(&mocked_fail, &fx.workspace_root, &[tf("src/js_single.js")], false, Duration::from_secs(1));
+    let mock_fail_out = syntax_gate(&mocked_fail, &fx.workspace_root, &[tf("src/js_single.js")]);
     assert_eq!(mock_fail_out.tier1_status, PreflightStatus::Failed);
     assert!(!mock_fail_out.allow_squash);
     assert_eq!(mock_fail_out.diagnostics[0].line, Some(3));
@@ -1506,9 +1501,9 @@ fn force_write_cas_and_stale_abort_cleanup_and_preflight_sqlite_sync() {
     // 1. STALE_REVISION 中止清理验证：在 prepare 与 write 之间模拟磁盘外部并发篡改，abort 后 SQLite 无任何 prepared 残留。
     fx.seed_file("src/abort_me.txt", b"initial");
     let wp = resolve_workspace_path(&fx.workspace_root, "src/abort_me.txt").expect("resolve");
-    let mut direct_journal = ChangeJournal::with_session(fx.open_store(), ws_id.clone(), sess_id);
+    let mut direct_journal = journal_of(&fx, &ws_id, &sess_id);
     let idx = direct_journal
-        .prepare_change(None, &wp, ChangeOperation::Replace, Some(b"initial"))
+        .prepare_change(None, &wp, ChangeOperation::Replace, Some(b"initial"), None)
         .expect("prepare change in SQLite");
     assert_eq!(fx.open_store().count_file_changes_in_phase(&ws_id, "prepared").expect("count prepared"), 1);
 
@@ -1717,7 +1712,7 @@ fn default_preflight_persists_a_real_syntax_pass_without_a_compiler() {
     assert_eq!(store.get_file_change_status(id).unwrap(), Some(("applied".into(), "passed".into())));
 
     // The direct gate and ToolGateway's thread-bounded gate report the same tiers.
-    let direct = run_preflight_gate(
+    let direct = syntax_gate(
         &DefaultPreflightChecker,
         &fx.workspace_root,
         &[TouchedFile {
@@ -1725,8 +1720,6 @@ fn default_preflight_persists_a_real_syntax_pass_without_a_compiler() {
             abs_path: fx.workspace_root.join("valid.json"),
             operation: ChangeOperation::Create,
         }],
-        true,
-        Duration::from_secs(1),
     );
     assert_eq!((direct.status, direct.tier2_status), (pf.status, pf.tier2_status));
 }
@@ -1761,7 +1754,7 @@ fn default_preflight_accepts_jsonc_and_bom_json_without_false_failure() {
     fx.seed_file("tsconfig.bad.json", b"{\n  // c\n  \"a\":\n}\n");
     fx.seed_file("empty_comma.json", b"{,}");
     let gate = |rel: &str| {
-        run_preflight_gate(
+        syntax_gate(
             &DefaultPreflightChecker,
             &fx.workspace_root,
             &[TouchedFile {
@@ -1769,8 +1762,6 @@ fn default_preflight_accepts_jsonc_and_bom_json_without_false_failure() {
                 abs_path: fx.workspace_root.join(rel),
                 operation: ChangeOperation::Replace,
             }],
-            false,
-            Duration::from_secs(1),
         )
     };
 
@@ -2031,9 +2022,9 @@ fn round3_stale_revision_abort_cleans_prepared_in_memory_and_sqlite() {
     let wp = resolve_workspace_path(&fx.workspace_root, "src/a.rs").expect("resolve src/a.rs");
     let (before_hash, _) = compute_blake3(b"before_content");
 
-    let mut journal = ChangeJournal::with_session(fx.open_store(), ws_id.clone(), sess_id);
+    let mut journal = journal_of(&fx, &ws_id, &sess_id);
     let idx = journal
-        .prepare_change(None, &wp, ChangeOperation::Replace, Some(b"before_content"))
+        .prepare_change(None, &wp, ChangeOperation::Replace, Some(b"before_content"), None)
         .expect("insert prepared row");
     assert_eq!(journal.entries().len(), 1);
     assert_eq!(journal.entries()[idx].phase, ChangePhase::Prepared);
@@ -2108,8 +2099,9 @@ fn round4_stale_abort_emits_paired_abort_event_preserving_seq_continuity() {
     let (before_hash, _) = compute_blake3(b"before_v1");
 
     // 1. 准备变更（按 SPEC 1.4 写入 phase=prepared 的 file.change 事件并分配 prepared_gseq）。
-    let mut journal = ChangeJournal::with_session(fx.open_store(), ws_id.clone(), sess_id.clone());
-    let idx = journal.prepare_change(None, &wp, ChangeOperation::Replace, Some(b"before_v1")).expect("prepare change");
+    let mut journal = journal_of(&fx, &ws_id, &sess_id);
+    let idx =
+        journal.prepare_change(None, &wp, ChangeOperation::Replace, Some(b"before_v1"), None).expect("prepare change");
     let aborted_cid = journal.entries()[idx].change_id.clone();
 
     // 2. 模拟外部并发篡改导致 rename 前置 CAS 检出 STALE_REVISION，随后调用 abort_prepared_change 中止。
@@ -2230,8 +2222,8 @@ fn r2_write_child_process() {
     let store = Store::open(StoreConfig::new(Path::new(&root).join("store"))).unwrap();
     let mut gateway = ToolGateway::new(Path::new(&root).join("workspace"), store, HarnessFeatures::vanilla_classic());
     gateway.attach_session(
-        harness_types::WorkspaceId::new(std::env::var("HARNESS_R2_WS").unwrap()),
-        harness_types::SessionId::new(std::env::var("HARNESS_R2_SID").unwrap()),
+        WorkspaceId::new(std::env::var("HARNESS_R2_WS").unwrap()),
+        SessionId::new(std::env::var("HARNESS_R2_SID").unwrap()),
     );
     let revision = fs::read(Path::new(&root).join("workspace/restart.txt")).ok().map(|bytes| compute_blake3(&bytes).0);
     gateway
@@ -2693,7 +2685,7 @@ fn native_python_and_typescript_syntax_checks_parse_without_running_files() {
                 path_display: rel,
                 operation: ChangeOperation::Replace,
             };
-            run_preflight_gate(&DefaultPreflightChecker, &fx.workspace_root, &[file], false, Duration::from_secs(5))
+            syntax_gate(&DefaultPreflightChecker, &fx.workspace_root, &[file])
         };
         let valid = check(good);
         let invalid = check(bad);
