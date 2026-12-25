@@ -1,13 +1,10 @@
 //! Cancellation, time limits and shutdown.
 
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use harness_providers::agy_bridge::{
-    AgyBridge, AgyBridgeConfig, AgyCommandRunner, AgyMcpSessionEnv, SpawnedAgyTurn, SystemAgyCommandRunner,
-};
+use harness_providers::agy_bridge::{AgyBridge, AgyBridgeConfig, AgyMcpSessionEnv};
 use harness_types::{BackendEvent, ModelEvent, ProviderError};
 use tokio_util::sync::CancellationToken;
 
@@ -191,6 +188,10 @@ async fn a_stop_gives_a_running_tool_its_grace_period_and_the_next_turn_says_so(
 #[cfg(windows)]
 #[tokio::test]
 async fn shutdown_kills_live_child_processes() {
+    use std::path::Path;
+
+    use harness_providers::agy_bridge::{AgyCommandRunner, SpawnedAgyTurn, SystemAgyCommandRunner};
+
     struct LongRunningRunner;
 
     impl AgyCommandRunner for LongRunningRunner {

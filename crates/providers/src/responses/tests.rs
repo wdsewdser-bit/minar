@@ -6,37 +6,10 @@ use crate::stream::SseEventDecoder;
 use crate::SseEvent;
 
 #[tokio::test]
-async fn native_responses_meters_reported_openai_writes_without_applying_them_to_relays() {
-    use std::sync::Arc;
-    use std::task::{Context, Poll};
-
-    use crate::{HttpTransport, RequestProvider};
-
-    struct BytesOnce(Option<bytes::Bytes>);
-    impl futures_core::Stream for BytesOnce {
-        type Item = Result<bytes::Bytes, ProviderError>;
-        fn poll_next(mut self: std::pin::Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Poll::Ready(self.0.take().map(Ok))
-        }
-    }
-    struct Mock(Value);
-    impl HttpTransport for Mock {
-        fn post_sse(
-            &self,
-            _: HttpRequestSpec,
-            _: CancellationToken,
-        ) -> BoxFuture<Result<crate::HttpSseResponse, crate::HttpTransportError>> {
-            let data = json!({ "type":"response.completed", "response":{"status":"completed","usage":self.0} });
-            Box::pin(async move {
-                Ok(crate::HttpSseResponse {
-                    status: 200,
-                    stream: Box::pin(BytesOnce(Some(bytes::Bytes::from(format!(
-                        "event: response.completed\ndata: {data}\n\n"
-                    ))))),
-                })
-            })
-        }
-    }
+async fn only_openai_itself_is_charged_for_cache_writes() {
+    use crate::conversation::request;
+    use crate::fake_transport::{answer, FakeTransport};
+    use crate::RequestProvider;
 
     let usage = json!({
         "input_tokens":12000,"output_tokens":100,
@@ -47,30 +20,17 @@ async fn native_responses_meters_reported_openai_writes_without_applying_them_to
         "output_tokens_details":{"reasoning_tokens":20}
     });
     let decode = async |base_url: &str, usage: Value| {
-        let provider = ResponsesProvider::with_transport(
-            ResponsesConfig {
-                base_url: base_url.into(),
-                api_key: Some("fixture-not-a-key".into()),
-                ..Default::default()
-            },
-            Arc::new(Mock(usage)),
-        );
-        let wire = provider
-            .prepare(PreparedRequest {
-                session_id: "fixture".into(),
-                run_id: "r".into(),
-                step_id: "s".into(),
-                provider_id: "openai".into(),
-                model_id: "gpt-5".into(),
-                tier: harness_types::Tier::Low,
-                thinking: harness_types::ThinkingLevel::Low,
-                quota_bucket_id: "fixture".into(),
-                system_layers: vec![],
-                messages: vec![],
-                tools_schema: json!([]),
-                max_output_tokens: 100,
-            })
-            .unwrap();
+        let event = json!({"type":"response.completed","response":{"status":"completed","usage":usage}});
+        let transport = FakeTransport::new([answer([format!("event: response.completed\ndata: {event}\n\n")])]);
+        let config = ResponsesConfig {
+            base_url: base_url.into(),
+            api_key: Some("fixture-not-a-key".into()),
+            ..Default::default()
+        };
+        let provider = ResponsesProvider::with_transport(config, transport);
+        let mut request = request("openai", "gpt-5", vec![]);
+        request.thinking = harness_types::ThinkingLevel::Low;
+        let wire = provider.prepare(request).unwrap();
         let mut stream = provider.start(wire, CancellationToken::new()).await.unwrap();
         while let Some(event) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
             if let ModelEvent::Usage { usage } = event.unwrap() {
