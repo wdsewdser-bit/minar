@@ -277,8 +277,7 @@ async fn idless_function_calls_get_unique_local_ids_without_wire_id_and_orphan_r
 }
 
 #[tokio::test]
-async fn coalesces_adjacent_same_kind_parts_and_protects_echoed_api_key() {
-    // 1) Adjacent plain text and unsigned thought parts coalesce while preserving signed boundaries.
+async fn the_pieces_of_an_answer_are_kept_as_one_part_of_each_kind() {
     let sse = concat!(
             "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Think A \",\"thought\":true}]}}]}\n\n",
             "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Think B\",\"thought\":true,\"thoughtSignature\":\"sig_t\"}]}}]}\n\n",
@@ -308,8 +307,41 @@ async fn coalesces_adjacent_same_kind_parts_and_protects_echoed_api_key() {
             json!({ "text": "Hello world!" }),
         ]
     );
+}
 
-    // 2) GeminiNativeProvider::start wraps decoder with ProtectedDecoder so echoed x-goog-api-key is suppressed.
+/// A signature belongs to exactly the part it came with.
+#[test]
+fn only_parts_of_the_same_kind_are_joined() {
+    let text = |text: &str| json!({ "text": text });
+    let thought = |text: &str| json!({ "text": text, "thought": true });
+    let with = |mut part: Value, key: &str| {
+        part[key] = json!("s");
+        part
+    };
+    let signed = |part| with(part, "thoughtSignature");
+    let call = || json!({ "functionCall": { "name": "f" } });
+    for (first, second, joined) in [
+        (text("a"), text("b"), Some(text("ab"))),
+        (thought("a"), thought("b"), Some(thought("ab"))),
+        (thought("a"), signed(thought("b")), Some(signed(thought("ab")))),
+        (text("a"), signed(text("b")), None),
+        (signed(text("a")), text("b"), None),
+        (signed(thought("a")), thought("b"), None),
+        (text("a"), thought("b"), None),
+        (thought("a"), text("b"), None),
+        (signed(text("a")), thought("b"), None),
+        (thought("a"), with(thought("b"), "new"), None),
+        (text("a"), call(), None),
+        (call(), call(), None),
+    ] {
+        let mut parts = vec![first.clone()];
+        crate::gemini_native::history::push_coalesced_part(&mut parts, second.clone());
+        assert_eq!(parts, joined.map_or(vec![first, second], |part| vec![part]));
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_repeats_the_key_is_cut_off() {
     struct EchoKeyTransport;
     impl HttpTransport for EchoKeyTransport {
         fn post_sse(

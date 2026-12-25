@@ -260,7 +260,7 @@ impl TurnPump {
             safe_rewind_anchors: state.safe_rewind_anchors.clone(),
             last_safe_rewind_anchor: state.last_safe_rewind_anchor.clone(),
             last_assistant_uuid: state.last_assistant_uuid.clone(),
-            selfcheck: state.process_selfcheck.clone().expect("initialized active bridge"),
+            self_check: state.process_self_check.clone().expect("initialized active bridge"),
             mcp_file: state.mcp_config_file.clone(),
             parser: self.parser.clone(),
             tail_guard: *self.turn.entry.tail_strip_guard.lock().expect("tail_strip_guard"),

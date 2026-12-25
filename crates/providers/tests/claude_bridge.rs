@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 #[test]
 fn selfcheck_false_without_upstream_warnings_still_explains_degradation() {
-    let report = harness_providers::claude_bridge::parse_selfcheck_from_init_result(
+    let report = harness_providers::claude_bridge::self_check_from_init(
         &json!({"selfcheck":{"sdk":{"available":true,"resume_session_at_supported":false},"cli":{"available":false},"preferred_transport":"sdk","rewind_available":false,"can_tail_strip_thinking":false,"warnings":[]}}),
         true,
     );
@@ -875,7 +875,7 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
 
 #[tokio::test]
 async fn real_node_bridge_offline_strip_tail_rewrites_transcript_in_idle_state() {
-    // Exercises the real W13a Node bridge (`bridge/claude/main.mjs`) offline for strip_tail + selfcheck.
+    // Exercises the real W13a Node bridge (`bridge/claude/main.mjs`) offline for strip_tail and the self-check.
     let tmp = TempDir::new("real_node_strip");
     let transcript = tmp.path.join("sess-offline.jsonl");
     let original = [
@@ -888,7 +888,7 @@ async fn real_node_bridge_offline_strip_tail_rewrites_transcript_in_idle_state()
     let bridge = ClaudeBridge::new(ClaudeBridgeConfig::default());
     let sc = bridge.startup_self_check().await;
     // Node + bridge/claude/main.mjs should run cleanly on this host.
-    assert!(sc.can_tail_strip_thinking, "selfcheck tail strip should pass: {sc:?}");
+    assert!(sc.can_tail_strip_thinking, "tail strip should pass the self-check: {sc:?}");
 
     assert!(sc.available, "node bridge should be available: {sc:?}");
     assert_eq!(sc.preferred_transport, "sdk", "needs the SDK of the bridge: run `npm ci` in bridge/claude; {sc:?}");

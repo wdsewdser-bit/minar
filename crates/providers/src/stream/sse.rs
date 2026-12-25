@@ -14,7 +14,7 @@ pub struct SseEvent {
 #[derive(Clone, Debug, Default)]
 struct SseFrameState {
     event_type: Option<String>,
-    data_lines: Vec<String>,
+    data: Option<String>,
     last_event_id: Option<String>,
     retry_ms: Option<u64>,
 }
@@ -103,8 +103,6 @@ impl SseParser {
         }
         self.byte_buf.clear();
         self.scanned = 0;
-        self.state.data_lines.clear();
-        self.state.event_type = None;
         Ok(out)
     }
 }
@@ -125,9 +123,13 @@ impl SseFrameState {
             "event" => {
                 self.event_type = Some(value.to_owned());
             }
-            "data" => {
-                self.data_lines.push(value.to_owned());
-            }
+            "data" => match &mut self.data {
+                Some(data) => {
+                    data.push('\n');
+                    data.push_str(value);
+                }
+                None => self.data = Some(value.to_owned()),
+            },
             "id" => {
                 if !value.contains('\0') {
                     self.last_event_id = Some(value.to_owned());
@@ -145,11 +147,6 @@ impl SseFrameState {
 
     fn dispatch_event(&mut self) -> Option<SseEvent> {
         let event = self.event_type.take();
-        if self.data_lines.is_empty() {
-            return None;
-        }
-        let data = self.data_lines.join("\n");
-        self.data_lines.clear();
-        Some(SseEvent { event, data, id: self.last_event_id.clone(), retry_ms: self.retry_ms })
+        Some(SseEvent { event, data: self.data.take()?, id: self.last_event_id.clone(), retry_ms: self.retry_ms })
     }
 }
