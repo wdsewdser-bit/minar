@@ -10,6 +10,7 @@ pub use harness_server_core::{
 pub use harness_server_export::{prefetch_outcome, replay};
 
 mod agy_accounts;
+mod blob_packing;
 mod cache_keepalive;
 mod chatgpt;
 mod codex_companion;
@@ -314,6 +315,14 @@ impl Server {
                 }
             }));
         }
+        let (store, packing_stop) = (self.store.clone(), stop_rx.clone());
+        tasks.push(tokio::spawn(async move {
+            supervise::supervised("the packing of blob files", packing_stop, |stop| {
+                blob_packing::pack_old_files(store.clone(), stop)
+            })
+            .await;
+            Ok(())
+        }));
         if let Some(runtime) = self.runtime.clone() {
             let scheduler = runtime.clone();
             let scheduler_stop = stop_rx.clone();

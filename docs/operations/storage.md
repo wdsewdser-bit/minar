@@ -10,6 +10,9 @@ What Minar keeps on disk, what it deletes by itself, and how to free space.
 | `logs` | Output of the server | Never. Delete old files yourself |
 | `releases`, `backups` | Only for the Windows deployment | See [Old versions](#old-versions) and [Backups](backup.md#copies-made-by-a-deployment) |
 
+Texts in `data/blobs` are packed with gzip. After the update to version 1.0, Minar also packs the files that are there already, in the background and with pauses,
+which can take an hour. Earlier versions cannot read packed files: to go back to one, use a copy of the data from before the update.
+
 ## Delete sessions
 
 Open the menu `⋯` of a session in the sidebar and choose `删除…` (delete), then `永久删除` (delete permanently). This needs a device that may manage Minar.
