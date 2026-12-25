@@ -48,6 +48,24 @@ test("the line that goes over the limit of characters is cut, those after it are
   assert.deepEqual([several.logs_truncated, several.dropped_log_calls, several.dropped_error_calls], [true, 1, 1]);
 });
 
+test("a call with live logs sends each line while it runs, long ones cut", async (t) => {
+  const runner = await startRunner(t, () => runner.liveLogs.length);
+  const code = 'console.log("one"); console.log("x".repeat(3000)); return await h.read("a.txt");';
+  const quiet = await runner.exec("quiet", code);
+  assert.deepEqual([quiet.value, runner.liveLogs], [0, []]);
+
+  const live = await runner.exec("live", code, 10_000, { live_logs: true });
+  assert.equal(live.value, 2, "both lines came before the tool call");
+  assert.deepEqual(
+    runner.liveLogs.map((line) => [line.call_id, line.text]),
+    [
+      ["live", "one"],
+      ["live", "x".repeat(2048)],
+    ],
+  );
+  assert.deepEqual(live.logs, quiet.logs);
+});
+
 test("large multibyte return is explicitly truncated before host transit", async (t) => {
   const runner = await startRunner(t);
   const { value } = await runner.run("return '中'.repeat(100000);");

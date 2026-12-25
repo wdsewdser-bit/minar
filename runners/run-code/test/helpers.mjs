@@ -11,6 +11,7 @@ export class RunnerHarness {
   constructor(toolHandler = null, runnerPath = RUNNER_PATH) {
     this.toolHandler = toolHandler;
     this.rpcCalls = [];
+    this.liveLogs = [];
     this.calls = 0;
     this.waiters = new Map();
     this.child = spawn(process.execPath, [runnerPath], { stdio: ["pipe", "pipe", "pipe"] });
@@ -41,6 +42,10 @@ export class RunnerHarness {
       void this.answer(msg);
       return;
     }
+    if (msg.type === "exec_log") {
+      this.liveLogs.push(msg);
+      return;
+    }
     const key = msg.type === "exec_result" ? `exec:${msg.call_id}` : msg.type;
     if (msg.type === "exec_result" && !this.waiters.has(key)) this.giveUp(`${msg.call_id} ended twice`);
     this.waiters.get(key)?.resolve(msg);
@@ -67,9 +72,9 @@ export class RunnerHarness {
     return this.readyPromise;
   }
 
-  exec(callId, code, timeoutMs = 10_000) {
+  exec(callId, code, timeoutMs = 10_000, options = {}) {
     const result = this.waitFor(`exec:${callId}`);
-    this.send({ type: "exec", call_id: callId, code, timeout_ms: timeoutMs });
+    this.send({ type: "exec", call_id: callId, code, timeout_ms: timeoutMs, ...options });
     return result;
   }
 
