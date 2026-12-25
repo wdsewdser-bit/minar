@@ -33,7 +33,7 @@ impl Silence {
 }
 
 /// Whether a request or its answer got lost on the way, unlike one the keeper refused.
-fn unanswered(err: &io::Error) -> bool {
+pub(crate) fn unanswered(err: &io::Error) -> bool {
     match err.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => false, // the keeper is gone
         io::ErrorKind::TimedOut | io::ErrorKind::UnexpectedEof => true,
