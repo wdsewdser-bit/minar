@@ -12,8 +12,8 @@ use futures_core::Stream;
 use harness_providers::claude_bridge::{
     compute_claude_project_slug, default_claude_bridge_script, normalize_claude_model, resolve_claude_transcript_path,
     resolve_node_bin, restore_mcp_tool_name, thinking_level_to_bridge_params, ClaudeBridge, ClaudeBridgeConfig,
-    ClaudeBridgeRunner, ClaudeMcpSessionEnv, ClaudeStreamParser, ClaudeTurnOptions, SpawnedClaudeBridge,
-    SystemClaudeBridgeRunner,
+    ClaudeBridgeRunner, ClaudeContextHandoff, ClaudeMcpSessionEnv, ClaudeStreamParser, ClaudeTurnOptions,
+    SpawnedClaudeBridge, SystemClaudeBridgeRunner,
 };
 use harness_types::{BackendEvent, ModelEvent, ProviderError, SquashStrategy, ThinkingLevel};
 use serde_json::{json, Value};
@@ -1462,6 +1462,137 @@ fn window_metering_replaces_snapshots_and_preserves_rejected_candidate() {
             [(rejected, 25 + extra_in, 50 + extra_read, 20 + extra_out)]
         );
     }
+}
+
+/// Like the keeper, which can hand a running process to another server.
+struct HotRunner(MockClaudeBridgeRunner);
+
+impl ClaudeBridgeRunner for HotRunner {
+    fn supports_hot_attach(&self) -> bool {
+        true
+    }
+    fn spawn(
+        &self,
+        node: &Path,
+        script: &Path,
+        cwd: &Path,
+        env: &[(String, String)],
+    ) -> Result<SpawnedClaudeBridge, ProviderError> {
+        self.0.spawn(node, script, cwd, env)
+    }
+}
+
+#[tokio::test]
+async fn every_option_of_a_turn_reaches_the_bridge() {
+    let runner =
+        Arc::new(HotRunner(MockClaudeBridgeRunner::new(Arc::new(|req, emit| match req["op"].as_str().unwrap() {
+            "initialize" => regression_init(req, emit),
+            "send_turn" | "rewind" => {
+                regression_ack(req, emit);
+                emit(json!({"type":"event","event":"warning","data":{"code":"TAIL_STRIP_RESTORED","message":""}}));
+                regression_complete(emit, "anchor-1");
+            }
+            _ => regression_ack(req, emit),
+        }))));
+    let home = TempDir::new("params");
+    let config = ClaudeBridgeConfig {
+        cli_executable: Some("claude-cli".into()),
+        claude_config_dir: Some(home.path.clone()),
+        ..regression_config()
+    };
+    let bridge = ClaudeBridge::with_runner(config, runner.clone());
+    let image = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}});
+    let everything = ClaudeTurnOptions {
+        image_content: vec![image.clone()],
+        effort_levels: Some(vec![ThinkingLevel::Low, ThinkingLevel::High]),
+        restore_session_id: Some("cs-regression".to_owned()),
+        system_squash: Some("the old turns".to_owned()),
+        streaming_input: false,
+        poll_quota: true,
+        cache_ttl_secs: Some(3600),
+        context_handoff: Some(ClaudeContextHandoff(json!({"at":0.8}))),
+        input_boundary_endpoint: Some("http://127.0.0.1:1/boundary".to_owned()),
+        team_updates_endpoint: Some("http://127.0.0.1:1/team".to_owned()),
+        team_resume: true,
+        team_root: true,
+        ..ClaudeTurnOptions::with_thinking(ThinkingLevel::High)
+    };
+    let everything = ClaudeTurnOptions { mcp_env: regression_tool_options(Arc::default()).mcp_env, ..everything };
+    let rewind = ClaudeTurnOptions {
+        resume_session_at: Some("anchor-1".to_owned()),
+        ..ClaudeTurnOptions::with_thinking(ThinkingLevel::Low)
+    };
+    for (run, options) in [("first", everything), ("second", rewind)] {
+        let layers = vec!["layer one".to_owned(), "layer two".to_owned()];
+        let turn = bridge.run_turn_with_options(
+            "all",
+            run,
+            "claude-opus-5-5",
+            ".",
+            layers,
+            "go",
+            options,
+            CancellationToken::new(),
+        );
+        let events = regression_drain(turn.await.unwrap()).await;
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+    }
+    let sent = runner.0.recorded_rpcs.lock().unwrap().clone();
+    let params = |op: &str| sent.iter().find(|rpc| rpc["op"] == op).unwrap()["params"].clone();
+    let (mut start, mut first) = (params("initialize"), params("send_turn"));
+    for key in ["mcp_servers", "mcp_config_path"] {
+        let (at_start, in_turn) = (start[key].take(), first[key].take());
+        assert!(!at_start.is_null(), "{key}");
+        assert_eq!(at_start, in_turn, "{key}");
+    }
+    let expected_start = json!({
+        "cwd": ".",
+        "cli_executable": "claude-cli",
+        "enable_thinking_tail_strip": true,
+        "model": "claude-opus-5-5",
+        "session_id": "cs-regression",
+        "system_prompt": "layer one\n\nlayer two",
+        "mcp_servers": null,
+        "mcp_config_path": null,
+    });
+    assert_eq!(start, expected_start);
+    let expected_first = json!({
+        "prompt": [{"type":"text","text":"[Rewind-Squash Summary]\nthe old turns\n\ngo"}, image],
+        "model": "claude-opus-5-5",
+        "session_id": "cs-regression",
+        "system_prompt": "layer one\n\nlayer two",
+        "streaming_input": true,
+        "turn_id": "first",
+        "poll_quota": true,
+        "quota_run_id": "first",
+        "effort": "high",
+        "max_thinking_tokens": 8192,
+        "env": {"CLAUDE_CODE_PROMPT_CACHE_TTL": "1h"},
+        "context_handoff": {"at": 0.8},
+        "input_boundary_endpoint": "http://127.0.0.1:1/boundary",
+        "team_updates_endpoint": "http://127.0.0.1:1/team",
+        "team_resume": true,
+        "team_root": true,
+        "mcp_servers": null,
+        "mcp_config_path": null,
+    });
+    assert_eq!(first, expected_first);
+    let transcript = resolve_claude_transcript_path("cs-regression", Path::new("."), Some(&home.path)).unwrap();
+    let expected_second = json!({
+        "prompt": "go",
+        "model": "claude-opus-5-5",
+        "session_id": "cs-regression",
+        "system_prompt": "layer one\n\nlayer two",
+        "streaming_input": true,
+        "turn_id": "second",
+        "poll_quota": false,
+        "effort": "low",
+        "max_thinking_tokens": 1024,
+        "resume_session_at": "anchor-1",
+        "transcript_path": transcript,
+        "tail_strip_guard": {"strikes": 1, "cooldown_turns_remaining": 0},
+    });
+    assert_eq!(params("rewind"), expected_second);
 }
 
 #[tokio::test]
