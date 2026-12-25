@@ -28,6 +28,9 @@ const cases = [
   { script: "scripts/bench/eval-launch.mjs", status: 2, output: /Cannot capture benchmark launch/ },
   { script: "scripts/bench/eval-manifest.mjs", status: 1, output: /\S/ },
   { script: "scripts/bench/continuation-eval.mjs", status: 0, output: /"synthetic": true/ },
+  { script: "scripts/release/licenses.mjs", status: 1, output: /missing the file to write/ },
+  { script: "scripts/release/notes.mjs", args: ["v0"], status: 1, output: /the tag is v0/ },
+  { script: "scripts/release/pack.mjs", status: 1, output: /missing --exe/ },
 ];
 
 for (const { script, args = [], env, input = "", status, output } of cases) {
