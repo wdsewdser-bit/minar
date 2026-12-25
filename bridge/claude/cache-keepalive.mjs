@@ -211,7 +211,7 @@ export class CacheKeepalive {
         }
         if ((!result || result.is_error) && !truncated)
           throw new BridgeError("KEEPALIVE_FAILED", "Ephemeral query failed or ended without result");
-        // Never feed these messages through #handleStreamMessage: no session ID, anchors, or UI history changes.
+        // These messages never go to the session: they change no session ID, no anchor and no history of the page.
         const modelUsage = {};
         for (const [model, current] of Object.entries(result?.modelUsage ?? {})) {
           const previous = this.#modelUsage[model] ?? {};

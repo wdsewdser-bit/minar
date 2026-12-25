@@ -204,6 +204,9 @@ function fakeHost(scenario, files, { inputs, prompted, dirs }) {
   return host;
 }
 
+/** The folder with the files that one start of the CLI got. */
+const launchFolder = ({ args }) => path.dirname(args[args.indexOf("--mcp-config") + 1]);
+
 function fixture(t, scenario, options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-pty-test-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 70 }));
@@ -304,7 +307,7 @@ test("spawns only interactive CLI, derives SDK-shaped frames and quota, then clo
   assert.deepEqual(f.inputs, [{ type: "input", text: "hello", paste: true }, { type: "kill" }]);
   const { args, env, mcp } = f.calls[0];
   // The startup sweep finds a crashed bridge's token directory by this pid.
-  const launchFiles = path.dirname(args[args.indexOf("--mcp-config") + 1]);
+  const launchFiles = launchFolder(f.calls[0]);
   assert.match(path.basename(launchFiles), new RegExp("^harness-claude-pty-" + process.pid + "-"));
   assert.equal(fs.existsSync(launchFiles), false);
   for (const key of ["-p", "--input-format", "--output-format"]) assert.ok(!args.includes(key), key);
@@ -533,6 +536,10 @@ test("a PTY host that does not end is an error, for the turn and for everyone wh
   await assert.rejects(collect(query), { code: "PTY_EXIT_UNCONFIRMED" });
   await assert.rejects(query.close(), { code: "PTY_EXIT_UNCONFIRMED" });
   assert.equal(f.calls[0].host.killed, true);
+  // A host that may still run keeps its files. A later bridge deletes them; here the test does.
+  const files = launchFolder(f.calls[0]);
+  assert.equal(fs.existsSync(files), true);
+  fs.rmSync(files, { recursive: true });
 });
 
 test("self-check no-login is explicit and does not load SDK", async (t) => {
