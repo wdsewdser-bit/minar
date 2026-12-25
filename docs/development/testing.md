@@ -25,7 +25,7 @@ Run the commands in the top folder of the repository unless the table names anot
 | `web` | In `web`: `npm run typecheck` and `npm test` |
 | `bridge` | `node --test "bridge/**/*.test.mjs"` |
 | `runners`, `sidecars` | `node --test "runners/**/*.test.mjs" "sidecars/**/*.test.mjs"` |
-| `scripts` | `node --test "scripts/**/*.test.mjs"`, and the files `scripts/test-*.py` with Python 3 |
+| `scripts` | `node --test "scripts/**/*.test.mjs"` |
 | Any JavaScript, TypeScript, CSS or JSON | `npm run lint` |
 | Documentation | `node scripts/docs-check.mjs` |
 
@@ -107,7 +107,7 @@ cargo test --locked -p harness-cli --test it -- --ignored hot_deploy:: --test-th
 | `hot_deploy::` in `harness-cli`: a server hands its work over to a new version | Node.js, the packages of `bridge/claude`, for one test Chrome or Edge | Nothing |
 | `live::` in `harness-cli` | A signed-in Claude Code, a signed-in `agy`, or a server with the Responses interface | The quota of this account |
 | `lan::` in `harness-cli` | A private network; the firewall may ask | Nothing |
-| `test/live_smoke.test.mjs` in `bridge/claude`, with `HARNESS_LIVE_SMOKE=1` | A signed-in Claude Code | Your Claude subscription |
+| `test/live-smoke.test.mjs` in `bridge/claude`, with `HARNESS_LIVE_SMOKE=1` | A signed-in Claude Code | Your Claude subscription |
 
 ## What CI runs
 

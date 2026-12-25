@@ -1,12 +1,14 @@
-// 令牌临时文件：只清理属主进程已退出的，其余一律不动 / Token temp files: only those whose owner is gone may be removed.
+// Token temp files: only those whose owner is gone may be removed.
 
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { HANG_MS, startNode } from "../../test/child.mjs";
 
 const MAIN = fileURLToPath(new URL("../main.mjs", import.meta.url));
 // A pid that really existed and has exited.
@@ -58,24 +60,18 @@ test("the sweep removes token files of exited owners and nothing else", async (t
   assert.deepEqual(await sweepTokenFiles(path.join(root, "missing")), []);
 });
 
-test("the bridge sweeps on start only when the Harness launched it", { timeout: 20_000 }, async (t) => {
+test("the bridge sweeps on start only when the Harness launched it", { timeout: HANG_MS }, async (t) => {
   const { root, file } = tempRoot(t);
   const leftover = path.join(root, file(`harness-claude-mcp-${deadPid()}-ses_a.json`));
   const start = async (channel) => {
     const env = { ...process.env, TEMP: root, TMP: root, TMPDIR: root };
     delete env.HARNESS_CLAUDE_CHANNEL;
     if (channel) env.HARNESS_CLAUDE_CHANNEL = channel;
-    const child = spawn(process.execPath, [MAIN], { env, stdio: ["pipe", "ignore", "pipe"], windowsHide: true });
-    let stderr = "";
-    child.stderr.on("data", (d) => {
-      stderr += d;
-    });
-    const closed = new Promise((resolve) => child.once("close", resolve));
-    for (let i = 0; channel && i < 100 && !stderr.includes("stale token"); i++)
-      await new Promise((r) => setTimeout(r, 50));
-    child.stdin.end();
-    assert.equal(await closed, 0, stderr);
-    return stderr;
+    const bridge = startNode(t, [MAIN], env);
+    while (channel && !bridge.stderr().includes("stale token")) await once(bridge.child.stderr, "data");
+    bridge.child.stdin.end();
+    assert.equal(await bridge.exited, 0, bridge.stderr());
+    return bridge.stderr();
   };
   assert.doesNotMatch(await start(null), /stale token/);
   assert.ok(fs.existsSync(leftover), "a checkout or test run leaves the temp directory alone");

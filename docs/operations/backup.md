@@ -41,7 +41,7 @@ directory.
 **While the server is running.** This needs a checkout of the repository and Node.js 24 or later. The destination must be a new folder:
 
 ```bash
-node scripts/deploy-snapshot.mjs "$HOME/.harness" "<new folder>"
+node scripts/deploy/db.mjs snapshot "$HOME/.harness" "<new folder>"
 ```
 
 The script copies the database in one consistent state and checks the copy. After that it copies the other files in `data`, `config.json` and `auth.key`.

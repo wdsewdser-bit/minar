@@ -1,13 +1,15 @@
-// Claude 订阅桥接主进程：stdio 私有 JSON 行协议、唯一 stdin 读取器、非阻塞分发、stdout 排空后退出。
-// Claude bridge main process: stdio JSON-line protocol, single stdin reader, non-blocking dispatch, stdout drain before exit.
+// The bridge process between the Harness server and Claude: requests come in over stdin, answers and events leave over
+// stdout, one JSON value per line. docs/development/claude-bridge-protocol.md describes them.
+
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { isMain } from "../is-main.mjs";
+import { BridgeError } from "./errors.mjs";
+import { lineReader } from "./lines.mjs";
+import { OPERATIONS, PROTOCOL_VERSION } from "./operations.mjs";
 import { ClaudeBridgeSession } from "./session.mjs";
-import { sweepTokenFiles } from "./temp-files.mjs";
-
-const protocol = JSON.parse(readFileSync(new URL("./protocol.json", import.meta.url), "utf8"));
-export const PROTOCOL_VERSION = protocol.version;
+import { FrameWriter } from "./stdio.mjs";
+import { sweepTokenFiles, transcriptBackupDir } from "./temp-files.mjs";
 
 export function createBridgeServer({
   stdin = process.stdin,
@@ -18,354 +20,150 @@ export function createBridgeServer({
   onOutputClosed = null,
   flushTimeoutMs = 5000,
 } = {}) {
-  const inFlightWrites = new Set();
-  const writeWaiters = new Set();
-
-  // Without a listener, a host that closes stdout would crash the process before the session has
-  // stopped its Claude process.
-  stdout.on("error", () => onOutputClosed?.());
-
-  const writeLine = (obj) => {
-    if (stdout.writableEnded || stdout.destroyed) return Promise.resolve();
-    const frame = JSON.stringify(obj) + "\n";
-    // The callback also runs when the stream fails; nobody is left to read the frame then.
-    const written = new Promise((resolve) => stdout.write(frame, () => resolve()));
-    inFlightWrites.add(written);
-    for (const notify of writeWaiters) notify();
-    written.finally(() => inFlightWrites.delete(written));
-    return written;
-  };
-
-  async function flushStdout(timeoutMs = flushTimeoutMs) {
-    const deadline = Date.now() + timeoutMs;
-    while (inFlightWrites.size > 0) {
-      let timer;
-      let done;
-      try {
-        done = await Promise.race([
-          Promise.allSettled([...inFlightWrites]).then(() => true),
-          new Promise((resolve) => {
-            timer = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now()));
-          }),
-        ]);
-      } finally {
-        clearTimeout(timer);
-      }
-      if (!done) {
-        const err = new Error("stdout flush timed out; output may be truncated");
-        err.code = "STDOUT_FLUSH_TIMEOUT";
-        stderr.write("[claude-bridge] STDOUT_FLUSH_TIMEOUT: " + err.message + "\n");
-        throw err;
-      }
-    }
-  }
-
+  const output = new FrameWriter(stdout, { stderr, flushTimeoutMs, onClosed: onOutputClosed });
   const session = new ClaudeBridgeSession({
     ...sessionOptions,
     emitEvent: (ev) => {
-      void writeLine(ev);
+      void output.write(ev);
     },
   });
 
-  const sendResponse = (id, result) => writeLine({ type: "response", id, ok: true, result });
-
-  const sendError = (id, err) =>
-    writeLine({
-      type: "response",
-      id,
-      ok: false,
-      error: {
-        code: err?.code || "INTERNAL_ERROR",
-        message: err?.message || String(err),
-        details: err?.details || (err?.from ? { from: err.from, to: err.to } : {}),
-      },
-    });
-
-  const inFlight = new Set();
-  const trackDispatch = (req) => {
-    const p = dispatch(req);
-    inFlight.add(p);
-    p.finally(() => inFlight.delete(p));
-    return p;
+  const refuse = (id, error) => {
+    const code = error?.code || "INTERNAL_ERROR";
+    const message = error?.message || String(error);
+    void output.write({ type: "response", id, ok: false, error: { code, message, details: error?.details || {} } });
   };
 
-  async function waitForInFlight() {
-    while (inFlight.size > 0) {
-      // Dispatches can await stdout callbacks. Wake on newly queued writes so EOF
-      // also enforces the flush deadline when a response is produced later.
-      let notify;
-      const writeQueued = new Promise((resolve) => {
-        notify = resolve;
-      });
-      writeWaiters.add(notify);
-      try {
-        if (inFlightWrites.size > 0) await flushStdout();
-        else await Promise.race([Promise.allSettled([...inFlight]), writeQueued]);
-      } finally {
-        writeWaiters.delete(notify);
-      }
+  // Requests do not wait for each other: a turn can be stopped while it is starting.
+  const running = new Set();
+  const start = (request) => {
+    const work = dispatch(request).finally(() => running.delete(work));
+    running.add(work);
+  };
+  const waitForInFlight = async () => {
+    while (running.size > 0) await Promise.all(running);
+  };
+
+  async function dispatch(request) {
+    const id = request?.id ?? null;
+    const reason = whyRefused(request);
+    if (reason) return refuse(id, reason);
+
+    const respond = (result) => void output.write({ type: "response", id, ok: true, result });
+    let exitCode = 0;
+    try {
+      const result = await OPERATIONS[request.op](session, request.params || {}, respond);
+      if (result !== undefined) respond(result);
+    } catch (error) {
+      exitCode = 1;
+      refuse(id, error);
     }
+    if (request.op !== "shutdown") return;
+    await output.flush().catch(() => {
+      exitCode = 1;
+    });
+    cleanup();
+    onShutdown?.(exitCode);
   }
 
-  async function dispatch(req) {
-    const id = req?.id ?? null;
-    const op = req?.op;
-    const params = req?.params || {};
-    if (!op || typeof op !== "string") {
-      await sendError(id, { code: "INVALID_REQUEST", message: 'Missing string "op" field' });
+  const input = lineReader((line) => {
+    let request;
+    try {
+      request = JSON.parse(line);
+    } catch (error) {
+      refuse(null, new BridgeError("INVALID_JSON", `Malformed JSON request: ${error.message}`));
       return;
     }
-
-    try {
-      if (req.protocol_version !== undefined && req.protocol_version !== PROTOCOL_VERSION) {
-        await sendError(id, { code: "PROTOCOL_MISMATCH", message: "Expected bridge protocol " + PROTOCOL_VERSION });
-        return;
+    start(request);
+  });
+  const listeners = {
+    data: (chunk) => input.push(chunk),
+    end: () => input.end(),
+    error: (error) => {
+      session.hot.end("stdin_error");
+      if (!stderr.writableEnded && !stderr.destroyed) {
+        stderr.write(`[claude-bridge] stdin error: ${error?.message || error}\n`);
       }
-      switch (op) {
-        case "ping":
-          await sendResponse(id, {
-            pong: true,
-            protocol_version: PROTOCOL_VERSION,
-            state: session.state,
-            ts: Date.now(),
-          });
-          break;
-
-        case "initialize":
-        case "start": {
-          const res = await session.initialize(params);
-          await sendResponse(id, { protocol_version: PROTOCOL_VERSION, ...res });
-          break;
-        }
-
-        case "hot_arm":
-          await sendResponse(id, session.hotArm(params));
-          break;
-        case "hot_park_stream":
-          await sendResponse(id, session.hotParkStream(params));
-          break;
-        case "hot_park_wait":
-          await sendResponse(id, session.hotParkWait(params));
-          break;
-        case "hot_fence": {
-          await session.hotFreeze(params);
-          // Enqueue the final control response *before* the ordered marker.
-          // This is only a stream fence; persistence is acknowledged by the brain.
-          const response = sendResponse(id, { fenced: true });
-          session.emit("hot_fence", { deploy_id: params.deploy_id });
-          await response;
-          break;
-        }
-        case "hot_release":
-        case "hot_terminate":
-          await sendResponse(id, session.hotRelease(params, op === "hot_terminate"));
-          break;
-
-        case "usage":
-          await sendResponse(
-            id,
-            await (params.fresh === true ? session.sampleUsage(params.run_id) : session.queryUsageFrame()),
-          );
-          break;
-        case "status":
-        case "capabilities":
-          await sendResponse(id, session.getStatus());
-          break;
-
-        case "cache_baseline":
-          await sendResponse(id, await session.cacheBaseline(params));
-          break;
-        case "restore_cache_baseline":
-          await sendResponse(id, await session.restoreCacheBaseline(params));
-          break;
-        case "cache_keepalive": {
-          await sendResponse(id, await session.cacheKeepalive(params));
-          break;
-        }
-
-        case "send_turn":
-        case "rewind": {
-          const turnHandle = await session.sendTurn(op === "rewind" ? { ...params, use_safe_anchor: true } : params);
-          turnHandle.completion.catch(() => {});
-          await sendResponse(id, {
-            accepted: turnHandle.accepted,
-            turn_id: turnHandle.turn_id,
-            transport: turnHandle.transport,
-            rewind_used: turnHandle.rewind_used,
-          });
-          break;
-        }
-
-        case "steer": {
-          const res = await session.steer(params.content ?? "");
-          await sendResponse(id, res);
-          break;
-        }
-
-        case "interrupt": {
-          const res = await session.interrupt(params.reason || "rpc_interrupt");
-          await sendResponse(id, {
-            interrupted: res.interrupted,
-            transport: res.transport,
-            ...(res.receipt !== undefined ? { receipt: res.receipt } : {}),
-            ...(res.request_id ? { request_id: res.request_id } : {}),
-          });
-          break;
-        }
-
-        case "strip_tail": {
-          const res = await session.stripTail(params);
-          await sendResponse(id, res);
-          break;
-        }
-
-        case "shutdown":
-        case "stop": {
-          let exitCode = 0;
-          try {
-            const res = await session.stop(params.reason || "rpc_shutdown");
-            void sendResponse(id, res);
-            try {
-              await flushStdout();
-            } catch {
-              exitCode = 1;
-            }
-          } catch (err) {
-            exitCode = 1;
-            try {
-              await sendError(id, err);
-              await flushStdout();
-            } catch {
-              /* ignore best-effort flush error */
-            }
-          } finally {
-            cleanup();
-            if (onShutdown) onShutdown(exitCode);
-          }
-          break;
-        }
-
-        default:
-          await sendError(id, { code: "UNKNOWN_OP", message: `Unknown op: ${op}` });
-      }
-    } catch (err) {
-      await sendError(id, err);
-    }
-  }
-
-  let buffer = "";
-  let closed = false;
-
-  const onData = (chunk) => {
-    buffer += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
-    let nl;
-    while ((nl = buffer.indexOf("\n")) >= 0) {
-      const line = buffer.slice(0, nl).trim();
-      buffer = buffer.slice(nl + 1);
-      if (!line) continue;
-      let parsed;
-      try {
-        parsed = JSON.parse(line);
-      } catch (err) {
-        void sendError(null, { code: "INVALID_JSON", message: `Malformed JSON request: ${err.message}` });
-        continue;
-      }
-      void trackDispatch(parsed);
-    }
+    },
   };
-
-  const onEnd = () => {
-    if (buffer.trim()) {
-      const rest = buffer.trim();
-      buffer = "";
-      try {
-        void trackDispatch(JSON.parse(rest));
-      } catch (err) {
-        void sendError(null, { code: "INVALID_JSON", message: `Malformed trailing JSON request: ${err.message}` });
-      }
-    }
-  };
-
-  const onError = (err) => {
-    session.endHotGate("stdin_error");
-    if (!stderr.writableEnded && !stderr.destroyed) {
-      stderr.write(`[claude-bridge] stdin error: ${err?.message || err}\n`);
-    }
-  };
-
-  const cleanup = () => {
-    if (closed) return;
-    closed = true;
-    stdin.off("data", onData);
-    stdin.off("end", onEnd);
-    stdin.off("error", onError);
-  };
-
   stdin.setEncoding?.("utf8");
-  stdin.on("data", onData);
-  stdin.on("end", onEnd);
-  stdin.on("error", onError);
+  for (const [event, listener] of Object.entries(listeners)) stdin.on(event, listener);
+  const cleanup = () => {
+    for (const [event, listener] of Object.entries(listeners)) stdin.off(event, listener);
+  };
 
-  return { session, cleanup, writeLine, waitForInFlight, flushStdout };
+  return {
+    session,
+    cleanup,
+    waitForInFlight,
+    writeLine: (frame) => output.write(frame),
+    flushStdout: () => output.flush(),
+  };
 }
 
-// Shared executable exit path, injectable for offline timeout regression tests.
+function whyRefused(request) {
+  const op = request?.op;
+  if (!op || typeof op !== "string") return new BridgeError("INVALID_REQUEST", 'Missing string "op" field');
+  if (request.protocol_version !== undefined && request.protocol_version !== PROTOCOL_VERSION)
+    return new BridgeError("PROTOCOL_MISMATCH", "Expected bridge protocol " + PROTOCOL_VERSION);
+  if (!Object.hasOwn(OPERATIONS, op)) return new BridgeError("UNKNOWN_OP", `Unknown op: ${op}`);
+  return null;
+}
+
+/** The end of the process when its host is gone. */
 export async function finishBridgeOnEof(server, { exit = (code) => process.exit(code), stderr = process.stderr } = {}) {
   let exitCode = 0;
   try {
-    // A keeper EOF is terminal (unlike a brain detaching from the keeper).
-    // Unblock callbacks before waiting on any dispatch that might depend on them.
-    server.session.endHotGate("stdin_eof");
-    // Drain already queued writes first: an in-flight dispatch can itself be awaiting a stuck write.
+    // The end of stdin is final: a server that only hands over to the next one leaves the keeper connected. Release a
+    // held turn first, because the requests below may wait for it.
+    server.session.hot.end("stdin_eof");
     await server.flushStdout();
     await server.waitForInFlight();
     await server.session.stop("stdin_eof");
     await server.flushStdout();
-  } catch (err) {
+  } catch (error) {
     exitCode = 1;
-    if (err.code !== "STDOUT_FLUSH_TIMEOUT") stderr.write("[claude-bridge] shutdown failed: " + err.message + "\n");
+    if (error.code !== "STDOUT_FLUSH_TIMEOUT") stderr.write(`[claude-bridge] shutdown failed: ${error.message}\n`);
   }
   server.cleanup();
   exit(exitCode);
 }
 
-if (isMain(import.meta.url)) {
-  // Read beside the loaded script, not from the workspace cwd or keeper's
-  // release: the keeper itself can predate the code it is now spawning.
-  const release = new URL("../../deploy-release.json", import.meta.url);
-  let commit;
+/** Read beside this script: the working directory is another project, and the keeper can be older than this release. */
+function releaseCommit() {
   try {
-    commit = JSON.parse(readFileSync(release, "utf8")).commit;
+    const { commit } = JSON.parse(readFileSync(new URL("../../deploy-release.json", import.meta.url), "utf8"));
+    return typeof commit === "string" ? commit : null;
   } catch {
-    /* checkout, not a staged release */
+    return null; // a checkout, not a release
   }
-  if (typeof commit === "string") {
-    process.stderr.write(
-      `[claude-bridge] started pid=${process.pid} release=${commit} script=${fileURLToPath(import.meta.url)}\n`,
-    );
-  }
-  let exitScheduled = false;
-  const finish = () => {
-    if (exitScheduled) return;
-    exitScheduled = true;
-    void finishBridgeOnEof(server);
-  };
-  const server = createBridgeServer({
-    onShutdown: (exitCode) => {
-      if (!exitScheduled) {
-        exitScheduled = true;
-        process.exit(exitCode);
-      }
-    },
-    onOutputClosed: finish,
-  });
+}
 
-  // 服务端拉起时才有这个变量，跑测试或手动启动不清理 / Only the Harness host sets this, so tests and manual runs never sweep.
+if (isMain(import.meta.url)) {
+  const commit = releaseCommit();
+  if (commit) {
+    const script = fileURLToPath(import.meta.url);
+    process.stderr.write(`[claude-bridge] started pid=${process.pid} release=${commit} script=${script}\n`);
+  }
+
+  let ending = false;
+  const endOnce = (end) => {
+    if (ending) return;
+    ending = true;
+    end();
+  };
+  const hostGone = () => endOnce(() => void finishBridgeOnEof(server));
+  const server = createBridgeServer({
+    sessionOptions: { backupDir: transcriptBackupDir() },
+    onShutdown: (exitCode) => endOnce(() => process.exit(exitCode)),
+    onOutputClosed: hostGone,
+  });
+  process.stdin.on("end", hostGone);
+
+  // Only the Harness server sets this variable, so tests and manual runs never delete anything.
   if (process.env.HARNESS_CLAUDE_CHANNEL) {
     void sweepTokenFiles().then(({ length }) => {
       if (length) process.stderr.write(`[claude-bridge] removed ${length} stale token file(s)\n`);
     });
   }
-
-  process.stdin.on("end", finish);
 }

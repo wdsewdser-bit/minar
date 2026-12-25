@@ -1,7 +1,8 @@
-// 上游转发器：网关把改写好的请求交给它，它用 Go 标准库 net/http + crypto/tls 发往上游，
-// 让 TLS ClientHello（JA3/JA4）与 agy（同为 Go 客户端）一致。只听 127.0.0.1。
-// 请求：任意方法 http://127.0.0.1:<port><原路径>，头 X-Upstream-Host 指定上游主机（必须在白名单里），其余头原样转发。
-// 响应：状态码、头、正文原样流式回传（SSE 逐块 Flush）。
+// The forwarder: it sends the requests that the gateway prepared, with net/http and crypto/tls of Go. agy is a Go
+// program too, so the TLS ClientHello (JA3/JA4) is the same. It listens on 127.0.0.1 only.
+// Request: any method, http://127.0.0.1:<port><path>. The header X-Upstream-Host names the host, which has to be in the
+// list of allowed hosts; the other headers go on unchanged.
+// Response: status, headers and body come back as they are, each piece at once (SSE).
 package main
 
 import (
@@ -61,7 +62,8 @@ func copyFilteredHeaders(dst, src http.Header, extraSkip ...string) {
 }
 
 func newTransport() *http.Transport {
-	// 和 agy 一样只协商 http/1.1。代理按环境变量（正常运行不设，测试指纹时指向记录代理）。
+	// Only http/1.1, like agy. The proxy comes from the environment: normally there is none, and a test of the fingerprint
+	// sets one that records.
 	var protos http.Protocols
 	protos.SetHTTP1(true)
 	dialer := &net.Dialer{
@@ -71,13 +73,13 @@ func newTransport() *http.Transport {
 	return &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           dialer.DialContext,
-		TLSClientConfig:       &tls.Config{NextProtos: []string{"http/1.1"}}, // agy 的 ClientHello 带 ALPN http/1.1
+		TLSClientConfig:       &tls.Config{NextProtos: []string{"http/1.1"}}, // agy sends ALPN http/1.1
 		Protocols:             &protos,
 		MaxIdleConnsPerHost:   8,
 		IdleConnTimeout:       15 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 300 * time.Second,
-		DisableCompression:    true, // Accept-Encoding 由调用方原样带（agy 发 gzip），不自动解压
+		DisableCompression:    true, // The caller sends its own Accept-Encoding (agy: gzip) and unpacks the answer.
 	}
 }
 

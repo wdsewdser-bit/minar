@@ -23,7 +23,7 @@ async fn a_429_is_tried_again_unless_the_bucket_is_empty() {
 
     // Case 1: quota still > 0 -> backoff retry succeeds
     let runner = Arc::new(ScriptedAgy::new());
-    runner.usage_responses.lock().unwrap().push_back(read_fixture("w14p/usage.json"));
+    runner.usage_responses.lock().unwrap().push_back(read_fixture("usage.json"));
     runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
         lines: vec![
             r#"{"event":"result","result":{"conversation_id":"conv-rl","status":"ERROR","error":"429 RESOURCE_EXHAUSTED: transient"}}"#.to_owned(),

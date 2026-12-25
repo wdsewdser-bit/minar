@@ -703,8 +703,6 @@ impl Catalog {
                 .collect();
             let reason = if direct(&p) {
                 format!("不可用：{} 密钥无效或过期，请编辑供应商并替换密钥后重新检测", p.id)
-            } else if p.base_url.contains("commandcode.ai") {
-                format!("不可用：{} 密钥已过期，请到 commandcode 控制台重新生成密钥，更新导入源并运行 node scripts/import-w16d-keys.mjs --only command 后点重新检测 / Invalid or expired key: regenerate in commandcode, update import source, run the importer, then recheck",p.id)
             } else {
                 format!("不可用：{} 密钥无效或过期，请到供应商控制台重新生成密钥，更新用户级环境变量后点重新检测 / Invalid or expired key: regenerate it, update the user environment variable and recheck",p.id)
             };

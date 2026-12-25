@@ -104,8 +104,8 @@ Any other change is refused with `INVALID_STATE_TRANSITION`, in the response and
 | Operation | Allowed in | Parameters | Result |
 |---|---|---|---|
 | `ping` | any state | | `pong`, `protocol_version`, `state`, `ts` |
-| `initialize`, `start` | `Closed` | `cwd`, `model`, `system_prompt`, `mcp_servers`, `mcp_config_path`, `session_id`, `transcript_path`, `backup_dir`, `env`, `cli_executable`, `enable_thinking_tail_strip`; all optional | `protocol_version`, `state`, `session_id`, `preferred_transport`, `capabilities`, `selfcheck`, `baseline` |
-| `status`, `capabilities` | any state | | `state`, `session_id`, `turn_id`, `preferred_transport`, `capabilities`, `selfcheck`, `pending`, `last_turn_summary`, `hot_replace_ready` |
+| `initialize` | `Closed` | `cwd`, `model`, `system_prompt`, `mcp_servers`, `mcp_config_path`, `session_id`, `transcript_path`, `env`, `cli_executable`, `enable_thinking_tail_strip`; all optional | `protocol_version`, `state`, `session_id`, `preferred_transport`, `capabilities`, `selfcheck`, `baseline` |
+| `status` | any state | | `state`, `session_id`, `turn_id`, `preferred_transport`, `capabilities`, `selfcheck`, `pending`, `last_turn_summary`, `hot_replace_ready` |
 | `send_turn` | `Idle` | See below | `accepted`, `turn_id`, `transport`, `rewind_used`. Returns at once; the answer arrives as events |
 | `rewind` | `Idle` | As `send_turn` | The same, but Claude continues from the last safe point |
 | `steer` | `Requesting`, `Gated` | `content` | `queued`, `transport`, `turn_id` |
@@ -114,9 +114,9 @@ Any other change is refused with `INVALID_STATE_TRANSITION`, in the response and
 | `cache_baseline` | `Idle` | `transcript_path` | What is needed to send the same beginning again later, or `null` |
 | `restore_cache_baseline` | `Idle`, before the first turn | `transcript_path`, `recipe`, `mcp_script` | `restored` |
 | `cache_keepalive` | `Idle` | `timeout_ms` (60000) | `usage`, `cost_usd`, `model_usage`, `output_truncated`, `max_output_tokens` |
-| `strip_tail` | `Idle` | `transcript_path`, `session_id`, `backup_dir`, `dry_run` | `changed`, `filePath`, `backupPath`, `strippedBlocks`, `droppedEntries`, `restored` |
+| `strip_tail` | `Idle` | `transcript_path`, `session_id`, `protected_uuids`, `drain_timeout_ms` (2500) | `changed`, `filePath`, `backupPath`, `strippedBlocks`, `droppedEntries`, `restored` |
 | `hot_arm`, `hot_park_wait`, `hot_park_stream`, `hot_fence`, `hot_release`, `hot_terminate` | during a turn | `deploy_id` and others | Used by a hot update: stop the flow of messages at a safe point so that the new server can take over |
-| `shutdown`, `stop` | any state | `reason` | `state`. The program ends afterwards |
+| `shutdown` | any state | `reason` | `state`. The program ends afterwards |
 
 Parameters of `send_turn`:
 
@@ -124,9 +124,9 @@ Parameters of `send_turn`:
 |---|---|
 | `prompt` | The message. Required |
 | `session_id`, `transcript_path` | The Claude conversation to continue, and its file |
-| `resume_session_at`, `resume_drops_turn` | Go back to this entry first |
+| `resume_session_at` | Go back to this entry first |
 | `model`, `effort`, `max_thinking_tokens`, `system_prompt`, `env` | Settings of this turn |
-| `mcp_servers`, `mcp_config_path`, `allowed_tools` | The tools Claude may use |
+| `mcp_servers`, `mcp_config_path` | The tools Claude may use |
 | `transport` | `sdk` or `cli`. Missing means: the one the self-check preferred |
 | `streaming_input` | Keep the input open, so that `steer` can add messages |
 | `context_handoff`, `input_boundary_endpoint`, `team_updates_endpoint`, `team_resume`, `team_root` | Local addresses and marks for changing the window and delivering messages during a turn |
@@ -140,7 +140,7 @@ Parameters of `send_turn`:
 |---|---|
 | `state_changed` | `from`, `to`, `reason` |
 | `turn_started` | `turn_id`, `transport`, `model`, `rewind_used`, `resume_session_at` |
-| `stream_message` | One message from Claude: `system`, `assistant`, `user`, `rate_limit_event`, `control_response` or `result` |
+| `stream_message` | One message from Claude: `system`, `assistant`, `user`, `stream_event`, `control_response` or `result`. A `stream_event` that the server does not read is left out, unless nothing else was sent for ten seconds |
 | `window_handoff` | `session_id`, `previous_session_id`. Claude continues the same turn in a new conversation |
 | `window_usage` | `usage`, `rejected_candidate`. Tokens of a window that ended during the turn, or of an attempt that was thrown away. Used only for counting. The final `result` holds the last window in `harness_window_result_usage` and the sum in `usage` |
 | `quota` | The subscription limits |
@@ -186,9 +186,9 @@ The conversation file belongs to Claude, so the rules are strict:
   `STRIP_FORBIDDEN_IN_STATE`.
 - It must never run at the same time as Claude writes. The lock file only serializes this bridge's own strippers; CLI appenders do not hold it, so it does
   not keep other programs out.
-- The bridge makes a backup, writes a new file next to the old one and swaps them. Then it reads the result back: every line must be valid JSON, the chain
-  of entries must be complete, and nothing but thinking blocks may be gone. If one of these fails, it restores the backup and sends
-  `TAIL_STRIP_VERIFICATION_FAILED_RESTORED`.
+- The bridge makes a backup in `tmp/claude-transcripts` of the home directory, writes a new file next to the old one and swaps them. Then it reads the
+  result back: every line must be valid JSON, the chain of entries must be complete, and nothing but thinking blocks may be gone. If one of these fails, it
+  restores the backup and sends `TAIL_STRIP_VERIFICATION_FAILED_RESTORED`.
 
 Stripping pays off only if the provider still recognises the beginning of the conversation. So the bridge compares two requests: the last one before
 stripping and the first one after it. If the second read clearly less from the cache, more than 740 tokens below the expected value, that is a miss.
@@ -207,7 +207,7 @@ the next turn, so a restarted bridge continues with it.
 | Group | Codes |
 |---|---|
 | Request | `INVALID_JSON`, `INVALID_REQUEST`, `INVALID_ARGUMENT`, `UNKNOWN_OP`, `PROTOCOL_MISMATCH`, `INTERNAL_ERROR` |
-| State | `INVALID_STATE_TRANSITION`, `READER_ALREADY_ACTIVE`, `INVALID_STATE_FOR_STEER`, `INVALID_STATE_FOR_INTERRUPT`, `NO_ACTIVE_INPUT_STREAM`, `NO_ACTIVE_STREAM_TO_INTERRUPT`, `HANDOFF_IN_PROGRESS`, `SESSION_NOT_ACTIVE`, `SESSION_STOPPED` |
+| State | `INVALID_STATE_TRANSITION`, `READER_ALREADY_ACTIVE`, `INVALID_STATE_FOR_STEER`, `INVALID_STATE_FOR_INTERRUPT`, `NO_ACTIVE_INPUT_STREAM`, `NO_ACTIVE_STREAM_TO_INTERRUPT`, `HANDOFF_IN_PROGRESS`, `SESSION_STOPPED` |
 | Start and going back | `INITIALIZE_FAILED`, `NO_TRANSPORT_AVAILABLE`, `UNSAFE_EXECUTABLE`, `REWIND_UNAVAILABLE`, `UNSAFE_REWIND_ANCHOR` |
 | Turn | `TURN_EXECUTION_FAILED`, `SDK_EOF_WITHOUT_RESULT`, `CLI_EOF_WITHOUT_RESULT`, `CLI_EXITED_NONZERO`, `CONTROL_REQUEST_REJECTED`, `CONTROL_REQUEST_TIMEOUT`, `CHILD_FORCE_KILL_UNCONFIRMED` |
 | Window change | `AUTO_HANDOFF_UNAVAILABLE`, `AUTO_HANDOFF_SKIPPED`, `AUTO_HANDOFF_FAILED`, `SAFETY_HANDOFF_UNAVAILABLE`, `SAFETY_HANDOFF_FAILED`, `HANDOFF_PREFIX_TOO_LARGE`, `HANDOFF_COMMIT_UNCERTAIN` |
@@ -220,6 +220,6 @@ A `warning` event does not end the turn:
 
 | Group | Codes |
 |---|---|
-| Self-check | `SDK_UNAVAILABLE_OR_NO_REWIND`, `CLI_UNAVAILABLE_OR_NO_REWIND`: one of the two ways to run Claude is missing or cannot go back. `REWIND_UNAVAILABLE_DEGRADED`: neither can. `TAIL_STRIP_SELFCHECK_FAILED`, `INTERACTIVE_CLI_DEGRADED` |
+| Self-check | `NODE_TOO_OLD`: Claude cannot run with this version of Node.js. `SDK_UNAVAILABLE_OR_NO_REWIND`, `CLI_UNAVAILABLE_OR_NO_REWIND`: one of the two ways to run Claude is missing or cannot go back. `REWIND_UNAVAILABLE_DEGRADED`: neither can. `TAIL_STRIP_SELFCHECK_FAILED`, `INTERACTIVE_CLI_DEGRADED` |
 | Turn | `CLI_NON_JSON_STDOUT`, `BATCH_TRANSCRIPT_UNCONFIRMED`, `IN_TURN_HANDOFF_UNAVAILABLE`, `INTERRUPT_CONTROL_REJECTED`, `INTERRUPT_CONTROL_TIMEOUT`, `CHILD_KILL_TIMEOUT_FORCE_TREE`, `ULTRA_OFFER_FAILED`, `ULTRA_SENT_UNCONFIRMED` |
 | Tail strip | `TAIL_STRIP_CACHE_MISS_DEGRADED`, `TAIL_STRIP_RESTORED`, `TAIL_STRIP_VERIFICATION_FAILED_RESTORED`, `TAIL_STRIP_RESTORE_SKIPPED_CONCURRENT_APPEND`, `TAIL_STRIP_CONCURRENT_MODIFICATION` |
