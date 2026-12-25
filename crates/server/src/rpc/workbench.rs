@@ -23,14 +23,6 @@ pub(super) const ROUTES: &[Route] = &[
         }),
     ),
     Route::runtime(
-        JobGet,
-        Read,
-        handler!(|server, _, _, params| match &server.runtime {
-            Some(rt) => rt.job_get(params),
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        }),
-    ),
-    Route::runtime(
         JobCancel,
         Send,
         handler!(|server, device, _, params| match &server.runtime {

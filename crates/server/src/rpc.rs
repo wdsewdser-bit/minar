@@ -332,7 +332,6 @@ fn is_parallel_read(method: &str) -> bool {
             | "ledger.evidence"
             | "ledger.get"
             | "job.list"
-            | "job.get"
             | "daemon.list"
             | "automation.list"
             | "system.health"

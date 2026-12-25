@@ -165,3 +165,6 @@ pub(in crate::runtime_bridge) fn history_tool_from_store(
         ))),
     }
 }
+
+#[cfg(test)]
+mod tests;
