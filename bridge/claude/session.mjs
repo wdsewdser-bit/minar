@@ -3,6 +3,7 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { ActiveRun } from "./active-run.mjs";
 import { CacheKeepalive } from "./cache-keepalive.mjs";
 import { claudeChannel, claudeProcessEnv, INTERACTIVE } from "./channel.mjs";
 import { spawnHidden, terminateChild } from "./child-process.mjs";
@@ -144,7 +145,7 @@ export class ClaudeBridgeSession {
       quota: this.#quota,
       loadQuery: () => this.#loadSdkQuery(),
       executable: () => this.#resolvedSdkExecutable(),
-      isReading: () => this.#activeReader,
+      isReading: () => this.#run.reading,
     });
     this.#sdkQuery = options.sdkQuery || null;
     this.#sdkQueryLoader = options.sdkQueryLoader || defaultSdkQueryLoader;
@@ -157,20 +158,13 @@ export class ClaudeBridgeSession {
     this.#stripTailFn = options.stripTailFn || stripTailFile;
     this.#fsOps = options.fsOps || fs;
 
-    this.#activeReader = false;
-    this.#activeQuery = null;
-    this.#activeChild = null;
-    this.#activeInputQueue = null;
-    this.#activeAbortController = null;
     this.#pendingStripCacheCheck = null;
-    // 单一单调代际计数器：stop() 与 #runTurnLoop() 共享同一变量
-    this.#turnGeneration = 0;
     this.#initGeneration = 0;
   }
 
   /** Asks the running query for the usage of the account, if the last time is long enough ago. */
   async queryUsage(afterResult = false) {
-    return this.#quota.poll(this.#activeQuery, afterResult);
+    return this.#quota.poll(this.#run.query, afterResult);
   }
 
   async queryUsageFrame() {
@@ -233,15 +227,10 @@ export class ClaudeBridgeSession {
   #rawCliExecutable;
   #explicitCliExecutable;
   #cliResolutionError;
-  #activeReader;
-  #activeQuery;
-  #activeChild;
-  #activeInputQueue;
-  #activeAbortController;
+  #run = new ActiveRun();
   #pendingStripCacheCheck;
   #lastCacheRequest;
   #tailStripGuard = { strikes: 0, cooldown_turns_remaining: 0 };
-  #turnGeneration;
   #initGeneration;
   #stopPromise = null;
   #stripProtectedAnchors = new Map();
@@ -388,7 +377,7 @@ export class ClaudeBridgeSession {
 
   async sendTurn(params = {}) {
     await this.cache.settled();
-    if (this.#activeReader) {
+    if (this.#run.reading) {
       throw new BridgeError("READER_ALREADY_ACTIVE", "Single stream reader already active");
     }
     if (this.state !== SessionState.IDLE) {
@@ -578,29 +567,27 @@ export class ClaudeBridgeSession {
   }
 
   async #runTurnLoop(turnParams) {
-    // 使用与 stop() 共享的单一单调代数 #turnGeneration
-    const turnGen = ++this.#turnGeneration;
-    this.#activeReader = true;
+    const isCurrent = this.#run.take();
+    this.#run.reading = true;
     let retainChild = false;
 
     try {
       if (this.channel === INTERACTIVE) {
-        await this.#executeSdkSegment(turnParams, turnGen, null);
+        await this.#executeSdkSegment(turnParams, isCurrent, null);
       } else if (turnParams.transport === "sdk") {
-        await this.#executeSdkTurn(turnParams, turnGen);
+        await this.#executeSdkTurn(turnParams, isCurrent);
       } else if (turnParams.transport === "cli") {
         const window = windowClient(turnParams.contextHandoff, turnParams.mcpServers);
         if (window) {
           await window.call("degraded").catch(() => {});
           this.emitWarning("IN_TURN_HANDOFF_UNAVAILABLE", "Claude CLI transport: in-turn handoff is not enabled.");
         }
-        if (this.#turnGeneration === turnGen && !this.activeTurn?.interrupted)
-          await this.#executeCliTurn(turnParams, turnGen);
+        if (isCurrent() && !this.activeTurn?.interrupted) await this.#executeCliTurn(turnParams, isCurrent);
       } else {
         throw new BridgeError("NO_TRANSPORT_AVAILABLE", `Unsupported transport: ${turnParams.transport}`);
       }
 
-      if (this.#turnGeneration !== turnGen) {
+      if (!isCurrent()) {
         return null;
       }
 
@@ -615,29 +602,29 @@ export class ClaudeBridgeSession {
       return summary;
     } catch (cause) {
       let err = cause;
-      if (this.#turnGeneration !== turnGen) {
+      if (!isCurrent()) {
         return null;
       }
 
       try {
-        this.#activeAbortController?.abort();
+        this.#run.abort?.abort();
       } catch {
         /* ignore */
       }
       try {
-        this.#activeInputQueue?.end();
+        this.#run.input?.end();
       } catch {
         /* ignore */
       }
       try {
-        const closing = this.#activeQuery?.close?.();
+        const closing = this.#run.query?.close?.();
         if (this.channel === INTERACTIVE) await closing;
       } catch {
         /* preserve original error */
       }
-      if (this.#activeChild) {
-        const child = this.#activeChild;
-        const owns = () => this.#turnGeneration === turnGen && this.#activeChild === child;
+      if (this.#run.child) {
+        const child = this.#run.child;
+        const owns = () => isCurrent() && this.#run.child === child;
         const termination = await this.#terminateChild(child, owns);
         if (!owns()) return null;
         retainChild = !termination.exited;
@@ -648,7 +635,7 @@ export class ClaudeBridgeSession {
       }
 
       // 在清理过程中若代际已被 stop()/重启推进，放弃后续状态迁移
-      if (this.#turnGeneration !== turnGen) {
+      if (!isCurrent()) {
         return null;
       }
 
@@ -683,17 +670,11 @@ export class ClaudeBridgeSession {
       }
       throw err;
     } finally {
-      if (this.#turnGeneration === turnGen) {
-        this.#activeReader = false;
-        this.#activeQuery = null;
-        if (!retainChild) this.#activeChild = null;
-        this.#activeInputQueue = null;
-        this.#activeAbortController = null;
-      }
+      if (isCurrent()) this.#run.release({ keepChild: retainChild });
     }
   }
 
-  async #executeSdkTurn(p, turnGen) {
+  async #executeSdkTurn(p, isCurrent) {
     const window = windowClient(p.contextHandoff, p.mcpServers, (work) => this.hot.hostCall(work));
     if (!window) {
       if (p.contextHandoff?.after_turn) {
@@ -708,14 +689,14 @@ export class ClaudeBridgeSession {
           "Safety context handoff requires a Harness window controller.",
         );
       }
-      return this.#executeSdkSegment(p, turnGen, null);
+      return this.#executeSdkSegment(p, isCurrent, null);
     }
     await window.call("enabled").catch(() => {});
     let next = { ...p, mcpServers: window.servers };
     let candidate = null;
     let priorUsage = null;
     let hasWindowUsage = false;
-    const active = () => this.#turnGeneration === turnGen && this.activeTurn && !this.activeTurn.interrupted;
+    const active = () => isCurrent() && this.activeTurn && !this.activeTurn.interrupted;
     const fresh = (plan) => {
       const prompt = plan.include_images === false ? plan.prompt : handoffPrompt(plan.prompt, p.prompt);
       return {
@@ -960,7 +941,7 @@ export class ClaudeBridgeSession {
         },
       };
       try {
-        await this.#executeSdkSegment(next, turnGen, control);
+        await this.#executeSdkSegment(next, isCurrent, control);
         await observed;
       } catch (error) {
         failed = error;
@@ -968,7 +949,7 @@ export class ClaudeBridgeSession {
       } finally {
         readyResolve?.(false);
       }
-      if (candidate && !committed && candidateUsage && this.#turnGeneration === turnGen) {
+      if (candidate && !committed && candidateUsage && isCurrent()) {
         // Activation gates tools and text, not billing. A rejected candidate may already have called the model.
         hasWindowUsage = true;
         priorUsage = addUsage(priorUsage, candidateUsage);
@@ -1011,11 +992,11 @@ export class ClaudeBridgeSession {
     }
   }
 
-  async #executeSdkSegment(p, turnGen, control) {
+  async #executeSdkSegment(p, isCurrent, control) {
     const interactive = this.channel === INTERACTIVE;
     const queryFn = interactive ? this.interactiveQuery : await this.#loadSdkQuery();
     // await loader 返回后立刻检查代际：若已过期绝不启动或发布新句柄
-    if (this.#turnGeneration !== turnGen) {
+    if (!isCurrent()) {
       return;
     }
 
@@ -1033,7 +1014,7 @@ export class ClaudeBridgeSession {
       confirmFirstTeamOffer;
     if ((control?.candidate || p.teamResume || p.teamRoot) && team) {
       const update = await team.offer("offer_window");
-      if (this.#turnGeneration !== turnGen || this.activeTurn?.interrupted) return;
+      if (!isCurrent() || this.activeTurn?.interrupted) return;
       if (update) {
         teamTail = "\n\n" + update.text;
         initialPrompt = Array.isArray(p.prompt) ? [...p.prompt, { type: "text", text: teamTail }] : p.prompt + teamTail;
@@ -1053,11 +1034,7 @@ export class ClaudeBridgeSession {
     const tryBatchStop = async () => {
       const turn = this.activeTurn;
       const active = () =>
-        this.#turnGeneration === turnGen &&
-        turn &&
-        turn === this.activeTurn &&
-        !turn.interrupted &&
-        !turn.windowTransition;
+        isCurrent() && turn && turn === this.activeTurn && !turn.interrupted && !turn.windowTransition;
       if (!active()) return false;
       let waiting = false;
       const token = p.mcpServers?.harness?.env?.HARNESS_MCP_TOKEN;
@@ -1095,13 +1072,13 @@ export class ClaudeBridgeSession {
         stoppedBatch = args[0] ?? {};
         return stop;
       }
-      if (team && decision.continue !== false && this.#turnGeneration === turnGen && !this.activeTurn?.interrupted) {
+      if (team && decision.continue !== false && isCurrent() && !this.activeTurn?.interrupted) {
         decision = await team.append(decision, args[0]);
       }
       const turn = this.activeTurn;
       if (
         (turn?.hotGate || turn?.hotVerdict) &&
-        this.#turnGeneration === turnGen &&
+        isCurrent() &&
         !turn.interrupted &&
         !turn.windowTransition &&
         decision.continue !== false
@@ -1140,7 +1117,7 @@ export class ClaudeBridgeSession {
     const q = queryFn({ prompt: promptArg, options: sdkOptions });
 
     // 若调用同步期内状态已被 stop() 推进，立刻关闭并丢弃，禁止写入成员句柄
-    if (this.#turnGeneration !== turnGen) {
+    if (!isCurrent()) {
       inputQueue.end();
       try {
         abortController.abort();
@@ -1151,9 +1128,9 @@ export class ClaudeBridgeSession {
       return;
     }
 
-    this.#activeAbortController = abortController;
-    this.#activeInputQueue = inputQueue;
-    this.#activeQuery = q;
+    this.#run.abort = abortController;
+    this.#run.input = inputQueue;
+    this.#run.query = q;
 
     let receivedResult = false;
     let cutAtStop = false;
@@ -1166,7 +1143,7 @@ export class ClaudeBridgeSession {
           if (cutAtStop) return { done: true }; // The SDK throws the error result settled below once more.
           throw error;
         });
-        if (done || this.#turnGeneration !== turnGen) break;
+        if (done || !isCurrent()) break;
         // Our hook stopped the CLI after a finished tool batch, but the connection had dropped behind
         // that batch. The CLI flags the result as an error although every tool result is recorded.
         cutAtStop =
@@ -1202,7 +1179,7 @@ export class ClaudeBridgeSession {
           void this.queryUsage();
         }
         const accepted = !control || (await control.frame(msg, confirmFirstTeamOffer));
-        if (this.#turnGeneration !== turnGen) break;
+        if (!isCurrent()) break;
         if (accepted) {
           const start = msg?.type === "stream_event" && msg.event?.type === "message_start" && msg.event.message;
           if (
@@ -1217,12 +1194,12 @@ export class ClaudeBridgeSession {
             const confirm = confirmFirstTeamOffer;
             confirmFirstTeamOffer = undefined;
             await confirm();
-            if (this.#turnGeneration !== turnGen) break;
+            if (!isCurrent()) break;
           }
           const recording = team?.frame(msg);
           if (recording) {
             await recording;
-            if (this.#turnGeneration !== turnGen) break;
+            if (!isCurrent()) break;
           }
           if (startupTimer) clearTimeout(startupTimer);
           // The batch hook is a dispatch barrier, not a transcript commit. Report
@@ -1243,7 +1220,7 @@ export class ClaudeBridgeSession {
               details: { timeout_ms: this.batchTranscriptTimeoutMs },
             });
           }
-          if (this.#turnGeneration !== turnGen) break;
+          if (!isCurrent()) break;
           this.#handleStreamMessage(boundaryEnd ? { ...msg, harness_batch_boundary_end: true } : msg);
         }
         if (resultAt !== null) {
@@ -1277,7 +1254,7 @@ export class ClaudeBridgeSession {
       if (!detached) inputQueue.end();
     }
 
-    if (this.#turnGeneration !== turnGen) {
+    if (!isCurrent()) {
       return;
     }
     if (
@@ -1302,7 +1279,7 @@ export class ClaudeBridgeSession {
     return waitForToolResults(file, ids, this.batchTranscriptTimeoutMs);
   }
 
-  async #executeCliTurn(p, turnGen) {
+  async #executeCliTurn(p, isCurrent) {
     const args = buildCliArgs({
       model: p.model,
       systemPrompt: p.systemPrompt,
@@ -1320,7 +1297,7 @@ export class ClaudeBridgeSession {
       cwd: this.cwd,
       env: claudeProcessEnv({ ...process.env, ...LEAN_ENV, ...this.env, ...(p.env || {}) }, this.channel),
     });
-    if (this.#turnGeneration !== turnGen) {
+    if (!isCurrent()) {
       try {
         child.kill?.();
       } catch {
@@ -1329,7 +1306,7 @@ export class ClaudeBridgeSession {
       return;
     }
     child._bridgeExited = false;
-    this.#activeChild = child;
+    this.#run.child = child;
 
     child.stdout?.setEncoding?.("utf8");
     child.stderr?.setEncoding?.("utf8");
@@ -1350,7 +1327,7 @@ export class ClaudeBridgeSession {
       };
 
       const processLine = (line) => {
-        if (this.#turnGeneration !== turnGen) return;
+        if (!isCurrent()) return;
         let msg;
         try {
           msg = JSON.parse(line);
@@ -1407,7 +1384,7 @@ export class ClaudeBridgeSession {
       child.on("close", (code, signal) => {
         child._bridgeExited = true;
         if (settled) return;
-        if (this.#turnGeneration !== turnGen) {
+        if (!isCurrent()) {
           settleResolve();
           return;
         }
@@ -1684,22 +1661,22 @@ export class ClaudeBridgeSession {
         state: this.state,
       });
     }
-    if (this.#activeInputQueue && !this.#activeInputQueue.ended) {
+    if (this.#run.input && !this.#run.input.ended) {
       if (this.activeTurn?.windowTransition)
         throw new BridgeError("HANDOFF_IN_PROGRESS", "Context window is switching; retry steer shortly");
       if (this.activeTurn) this.activeTurn.windowSteered = true;
-      this.#activeInputQueue.pushUserText(content, this.sessionId || "");
+      this.#run.input.pushUserText(content, this.sessionId || "");
       this.emit("steered", { transport: "sdk", content_length: String(content).length });
       return { queued: true, transport: "sdk", turn_id: this.activeTurn?.turnId || null };
     }
-    if (this.#activeChild?.stdin && !this.#activeChild.stdin.writableEnded) {
+    if (this.#run.child?.stdin && !this.#run.child.stdin.writableEnded) {
       const frame = {
         type: "user",
         message: { role: "user", content: String(content) },
         parent_tool_use_id: null,
         session_id: this.sessionId || "",
       };
-      this.#activeChild.stdin.write(JSON.stringify(frame) + "\n");
+      this.#run.child.stdin.write(JSON.stringify(frame) + "\n");
       this.emit("steered", { transport: "cli", content_length: String(content).length });
       return { queued: true, transport: "cli", turn_id: this.activeTurn?.turnId || null };
     }
@@ -1718,11 +1695,11 @@ export class ClaudeBridgeSession {
     }
     this.emit("interrupt_requested", { reason, turn_id: this.activeTurn?.turnId || null });
 
-    if (this.#activeQuery && typeof this.#activeQuery.interrupt === "function") {
-      const receipt = await this.#activeQuery.interrupt();
+    if (this.#run.query && typeof this.#run.query.interrupt === "function") {
+      const receipt = await this.#run.query.interrupt();
       return { interrupted: true, transport: this.channel === INTERACTIVE ? "cli" : "sdk", receipt: receipt ?? null };
     }
-    if (this.#activeChild?.stdin && !this.#activeChild.stdin.writableEnded) {
+    if (this.#run.child?.stdin && !this.#run.child.stdin.writableEnded) {
       const reqId = `int-${crypto.randomBytes(4).toString("hex")}`;
       const { promise: ackPromise } = this.pendingRequests.add(reqId, {
         subtype: "interrupt",
@@ -1745,7 +1722,7 @@ export class ClaudeBridgeSession {
         request_id: reqId,
         request: { subtype: "interrupt" },
       };
-      this.#activeChild.stdin.write(JSON.stringify(ctrl) + "\n");
+      this.#run.child.stdin.write(JSON.stringify(ctrl) + "\n");
       return { interrupted: true, transport: "cli", request_id: reqId, ack_promise: ackPromise };
     }
     throw new BridgeError("NO_ACTIVE_STREAM_TO_INTERRUPT", "No active query or child process to interrupt");
@@ -1753,20 +1730,14 @@ export class ClaudeBridgeSession {
 
   async stripTail(params = {}) {
     const assertStripIdle = () => {
-      if (
-        this.state !== SessionState.IDLE ||
-        this.#activeReader ||
-        this.#activeChild ||
-        this.#activeQuery ||
-        this.pendingTools.hasOpenTools()
-      ) {
+      if (this.state !== SessionState.IDLE || !this.#run.empty || this.pendingTools.hasOpenTools()) {
         throw new StripForbiddenError(
-          `Tail strip forbidden: state=${this.state}, activeReader=${this.#activeReader}, openTools=${this.pendingTools.hasOpenTools()}`,
+          `Tail strip forbidden: state=${this.state}, activeReader=${this.#run.reading}, openTools=${this.pendingTools.hasOpenTools()}`,
           {
             state: this.state,
-            activeReader: this.#activeReader,
-            activeChild: Boolean(this.#activeChild),
-            activeQuery: Boolean(this.#activeQuery),
+            activeReader: this.#run.reading,
+            activeChild: Boolean(this.#run.child),
+            activeQuery: Boolean(this.#run.query),
             hasOpenTools: this.pendingTools.hasOpenTools(),
           },
         );
@@ -1812,8 +1783,8 @@ export class ClaudeBridgeSession {
       const result = this.#stripTailFn(targetPath, {
         guard: {
           state: this.state,
-          activeProcess: this.#activeChild,
-          activeQuery: this.#activeQuery,
+          activeProcess: this.#run.child,
+          activeQuery: this.#run.query,
           hasOpenTools: this.pendingTools.hasOpenTools(),
         },
         backupDir: params.backup_dir ?? this.backupDir,
@@ -1868,18 +1839,9 @@ export class ClaudeBridgeSession {
 
   async #stopOwned(reason, promise) {
     const initGen = ++this.#initGeneration;
-    const turnGen = ++this.#turnGeneration;
-    const child = this.#activeChild;
-    const query = this.#activeQuery;
-    const queue = this.#activeInputQueue;
-    const abort = this.#activeAbortController;
-    const owns = () =>
-      this.#initGeneration === initGen &&
-      this.#turnGeneration === turnGen &&
-      this.#activeChild === child &&
-      this.#activeQuery === query &&
-      this.#activeInputQueue === queue &&
-      this.#activeAbortController === abort;
+    const isCurrent = this.#run.take();
+    const { child, query, input, abort } = this.#run;
+    const owns = () => this.#initGeneration === initGen && isCurrent();
     if (this.state !== SessionState.STOPPING) this.transition(SessionState.STOPPING, reason);
     this.#quota.stop();
     try {
@@ -1888,7 +1850,7 @@ export class ClaudeBridgeSession {
       /* ignore */
     }
     try {
-      queue?.end();
+      input?.end();
     } catch {
       /* ignore */
     }
@@ -1915,11 +1877,7 @@ export class ClaudeBridgeSession {
         throw err;
       }
     }
-    this.#activeReader = false;
-    this.#activeQuery = null;
-    this.#activeChild = null;
-    this.#activeInputQueue = null;
-    this.#activeAbortController = null;
+    this.#run.release();
     this.pendingTools.clear();
     const err = new BridgeError("SESSION_STOPPED", "Session stopped: " + reason);
     this.pendingRequests.rejectAll(err);
@@ -1946,9 +1904,7 @@ export class ClaudeBridgeSession {
       // outlive it. A pending strip check belongs to the next real request.
       hot_replace_ready:
         this.state === SessionState.IDLE &&
-        !this.#activeReader &&
-        !this.#activeQuery &&
-        !this.#activeChild &&
+        this.#run.empty &&
         !this.#stopPromise &&
         !this.#quota.polling &&
         !this.#quota.draining &&
