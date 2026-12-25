@@ -1011,7 +1011,10 @@ fn a_file_that_another_program_holds_open_is_written_once_it_is_free_and_left_al
     for error in refused {
         assert!(matches!(error, ToolsError::Io(_)), "{error:?}");
         let text = error.to_string();
-        assert!(text.contains("held.txt was not changed: ") && text.contains("another program may have it open"), "{text}");
+        assert!(
+            text.contains("held.txt was not changed: ") && text.contains("another program may have it open"),
+            "{text}"
+        );
     }
     assert_eq!(fx.read_disk("held.txt"), b"old");
     assert_eq!(files(), files_before, "a temporary file is left");
