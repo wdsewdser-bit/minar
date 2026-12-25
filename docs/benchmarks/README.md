@@ -44,7 +44,7 @@ There are also **49 constraints**. 40 of them test whether early requirements ar
 context window of 256k: one run changes or compacts its window 8 to 11 times. So the task tests more than writing code. It tests **whether requirements
 survive a window change and whether work is done twice**.
 
-**Score**: `(0.4 × milestones passed + 0.4 × constraints passed) × share of finished incidents + 0.2 × all incidents right and unseen cases handled`. The
+**Score** = (0.4 × milestones passed + 0.4 × constraints passed) × share of finished incidents + 0.2 × all incidents right and unseen cases handled. The
 maximum is 1. The tested program never sees the scoring tests. The task is usable only if the reference solution gets 1 and an empty project gets 0.
 
 ### Second long task

@@ -5,24 +5,24 @@
 One program, `harness` (`harness.exe` on Windows), is the server, the terminal interface and the command-line client. Everything you do here shows up in
 the web interface too: all clients work on the same sessions.
 
-```text
-harness                 terminal interface (same as harness tui)
-harness serve           start the server
-harness chat            line-by-line chat
-harness run "PROMPT"    one task, then exit
-harness sessions        list sessions
-harness session ...     create, change or read one session
-harness settings        show the settings
-harness chatgpt ...     sign in to ChatGPT
-harness cache-keepalive show or change the cache keep-alive
-harness backup verify   check a backup copy
-harness vacuum          shrink the database
-harness ops ...         list, clean or roll back releases (Windows)
-harness deploy --hot    switch to a staged release
-harness keeper ...      the process behind managed deployments
-harness --help          short help
-harness --version       version
-```
+| Command | What it does |
+|---|---|
+| `harness` | Terminal interface, the same as `harness tui` |
+| `harness serve` | Start the server |
+| `harness chat` | Chat line by line |
+| `harness run "PROMPT"` | Do one task and exit |
+| `harness sessions` | List the sessions |
+| `harness session` | Create, change or read one session |
+| `harness settings` | Show the settings |
+| `harness chatgpt` | Sign in to ChatGPT |
+| `harness cache-keepalive` | Show or change the cache keep-alive |
+| `harness backup verify` | Check a backup copy |
+| `harness vacuum` | Shrink the database |
+| `harness ops` | List, clean or roll back releases (Windows) |
+| `harness deploy --hot` | Switch to a prepared release |
+| `harness keeper` | The process behind managed deployments; the scripts start it |
+| `harness --help` | Short help |
+| `harness --version` | Version |
 
 ## Which server is used
 

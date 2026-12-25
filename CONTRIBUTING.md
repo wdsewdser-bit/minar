@@ -70,7 +70,7 @@ GitHub runs the tests for every pull request on Windows, Linux and macOS.
 
 ## Documentation
 
-- Every page exists in English and in Chinese: `docs/NAME.md` and `docs/zh-CN/NAME.md`, in the top folder `NAME.md` and `NAME.zh-CN.md`. A page has one
+- Every page exists in English and in Chinese: `docs/cli.md` and `docs/zh-CN/cli.md`, in the top folder `README.md` and `README.zh-CN.md`. A page has one
   language.
 - Change both pages in the same pull request. If you write only one of the languages, say so: we help with the other one.
 - When the Chinese page fits the English one again, run `node scripts/docs-check.mjs --stamp` with the path of the Chinese page.
