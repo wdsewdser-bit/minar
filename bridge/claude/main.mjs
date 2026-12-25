@@ -174,13 +174,13 @@ export function createBridgeServer({
           break;
 
         case "cache_baseline":
-          await sendResponse(id, await session.cacheBaseline(params));
+          await sendResponse(id, await session.cache.baseline(params));
           break;
         case "restore_cache_baseline":
-          await sendResponse(id, await session.restoreCacheBaseline(params));
+          await sendResponse(id, await session.cache.restore(params));
           break;
         case "cache_keepalive": {
-          await sendResponse(id, await session.cacheKeepalive(params));
+          await sendResponse(id, await session.cache.keepalive(params));
           break;
         }
 

@@ -459,7 +459,7 @@ test("session rejects unsupported modes, tools, forks, and steer; interrupt conf
   await assert.rejects(s.sendTurn({ prompt: "hi", transport: "sdk" }), { code: "PTY_NO_SDK_FALLBACK" });
   await assert.rejects(s.sendTurn({ prompt: "hi", context_handoff: {} }), { code: "PTY_HANDOFF_UNAVAILABLE" });
   await assert.rejects(s.sendTurn({ prompt: "hi", resume_session_at: "a1" }), { code: "PTY_REWIND_UNAVAILABLE" });
-  await assert.rejects(s.cacheKeepalive(), { code: "PTY_KEEPALIVE_UNAVAILABLE" });
+  await assert.rejects(s.cache.keepalive(), { code: "PTY_KEEPALIVE_UNAVAILABLE" });
   await assert.rejects(s.sampleUsage(), { code: "PTY_FRESH_QUOTA_UNAVAILABLE" });
   const turn = await s.sendTurn({ prompt: "hi" });
   await assert.rejects(s.steer("new input"), { code: "PTY_STEER_UNAVAILABLE" });

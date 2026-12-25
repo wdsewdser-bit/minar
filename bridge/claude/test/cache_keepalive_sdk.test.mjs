@@ -101,7 +101,7 @@ test("real SDK restores the native system and tools against a loopback model fix
       projects,
       files.find((x) => x.endsWith(sid + ".jsonl")),
     );
-    const recipe = JSON.parse(JSON.stringify(await a.cacheBaseline({ transcript_path })));
+    const recipe = JSON.parse(JSON.stringify(await a.cache.baseline({ transcript_path })));
     await a.stop();
     const native = await readFile(transcript_path);
     assert.equal(
@@ -111,8 +111,8 @@ test("real SDK restores the native system and tools against a loopback model fix
     );
     phase = "B";
     await b.initialize({ cwd, model, session_id: sid, env });
-    await b.restoreCacheBaseline({ transcript_path, recipe, mcp_script: script });
-    const result = await b.cacheKeepalive();
+    await b.cache.restore({ transcript_path, recipe, mcp_script: script });
+    const result = await b.cache.keepalive();
     assert.deepEqual(await readFile(transcript_path), native);
     const main = requests.filter((x) => x.body.system?.some((x) => x.text === prompt));
     assert.deepEqual(

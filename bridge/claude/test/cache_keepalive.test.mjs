@@ -93,7 +93,7 @@ test("ephemeral fork reuses real options, preserves identity and emits no sessio
   const before = events.length,
     summary = structuredClone(s.lastTurnSummary),
     id = s.sessionId;
-  const result = await s.cacheKeepalive();
+  const result = await s.cache.keepalive();
   assert.equal(result.usage.cache_read_input_tokens, 2048);
   assert.equal(events.length, before);
   assert.deepEqual(s.lastTurnSummary, summary);
@@ -148,12 +148,12 @@ test("real turn waits for fork to drain and never runs concurrently", async () =
   });
   await s.initialize({ cwd: process.cwd(), model: "claude-haiku-5-5" });
   await (await s.sendTurn({ prompt: "baseline" })).completion;
-  const probe = s.cacheKeepalive();
+  const probe = s.cache.keepalive();
   await ready;
   const next = s.sendTurn({ prompt: "real next" });
   await Promise.resolve();
   assert.equal(calls, 2);
-  await assert.rejects(s.cacheKeepalive(), /already running/);
+  await assert.rejects(s.cache.keepalive(), /already running/);
   release();
   await probe;
   await (await next).completion;
@@ -230,22 +230,22 @@ test("completed SDK recipe restores across bridge instances with rotated list-on
     await write();
     await a.initialize({ cwd, model: "claude-haiku-5-5", system_prompt, mcp_servers: old.mcpServers });
     await (await a.sendTurn({ prompt: "real", effort: "low", max_thinking_tokens: 0 })).completion;
-    const recipe = JSON.parse(JSON.stringify(await a.cacheBaseline({ transcript_path })));
+    const recipe = JSON.parse(JSON.stringify(await a.cache.baseline({ transcript_path })));
     await a.stop();
     assert.ok(recipe.options_digest);
     assert.doesNotMatch(JSON.stringify(recipe), /historical unique|HARNESS_MCP_TOKEN|127\.0\.0\.1|stable tool/);
     await b.initialize({ cwd, model: "claude-haiku-5-5", session_id: sid });
     rows[2].uuid = "rewound";
     await write();
-    await assert.rejects(b.restoreCacheBaseline({ transcript_path, recipe, mcp_script }), {
+    await assert.rejects(b.cache.restore({ transcript_path, recipe, mcp_script }), {
       code: "KEEPALIVE_PREFIX_CHANGED",
     });
-    await assert.rejects(b.cacheKeepalive(), { code: "KEEPALIVE_NO_BASELINE" });
+    await assert.rejects(b.cache.keepalive(), { code: "KEEPALIVE_NO_BASELINE" });
     assert.equal(probes, 0);
     rows[2].uuid = "a1";
     await write();
-    await b.restoreCacheBaseline({ transcript_path, recipe, mcp_script });
-    assert.equal((await b.cacheKeepalive()).usage.cache_read_input_tokens, 2048);
+    await b.cache.restore({ transcript_path, recipe, mcp_script });
+    assert.equal((await b.cache.keepalive()).usage.cache_read_input_tokens, 2048);
     assert.equal(probes, 1);
   } finally {
     await a.stop();
@@ -339,20 +339,20 @@ for (const windowControl of [true, false])
           }),
         })
       ).completion;
-      const baseline = await live.cacheBaseline({ transcript_path });
+      const baseline = await live.cache.baseline({ transcript_path });
       const recipe = JSON.parse(JSON.stringify(Object.fromEntries(RECIPE_FIELDS.map((key) => [key, baseline[key]]))));
       await live.stop();
       await restored.initialize({ cwd, model, session_id: sid });
       // A baseline from another configuration is dropped without leaving a half-restored bridge.
       await assert.rejects(
-        restored.restoreCacheBaseline({ transcript_path, recipe: { ...recipe, options_digest: "other" }, mcp_script }),
+        restored.cache.restore({ transcript_path, recipe: { ...recipe, options_digest: "other" }, mcp_script }),
         { code: "KEEPALIVE_PREFIX_CHANGED" },
       );
-      await assert.rejects(restored.cacheKeepalive(), { code: "KEEPALIVE_NO_BASELINE" });
-      assert.deepEqual(await restored.restoreCacheBaseline({ transcript_path, recipe, mcp_script }), {
+      await assert.rejects(restored.cache.keepalive(), { code: "KEEPALIVE_NO_BASELINE" });
+      assert.deepEqual(await restored.cache.restore({ transcript_path, recipe, mcp_script }), {
         restored: true,
       });
-      assert.equal((await restored.cacheKeepalive()).usage.cache_read_input_tokens, 2048);
+      assert.equal((await restored.cache.keepalive()).usage.cache_read_input_tokens, 2048);
       const [real, fork] = calls;
       assert.equal(calls.length, 2);
       assert.equal(real.env.DISABLE_AUTO_COMPACT, windowControl ? "1" : process.env.DISABLE_AUTO_COMPACT);

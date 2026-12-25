@@ -78,13 +78,13 @@ test("truncated fork is metered without retry and failed fork never emits histor
   await s.initialize({ cwd: process.cwd(), model: "claude-haiku-5-5" });
   await (await s.sendTurn({ prompt: "real" })).completion;
   const count = events.length;
-  const p = await s.cacheKeepalive();
+  const p = await s.cache.keepalive();
   assert.equal(p.output_truncated, true);
   assert.equal(p.usage.cache_read_input_tokens, 4096);
   assert.equal(calls, 2);
   assert.equal(events.length, count);
   fail = true;
-  await assert.rejects(s.cacheKeepalive(), /transport unavailable/);
+  await assert.rejects(s.cache.keepalive(), /transport unavailable/);
   assert.equal(events.length, count);
   assert.equal(s.sessionId, sid);
   await s.stop();

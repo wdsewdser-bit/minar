@@ -3,15 +3,7 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
-import {
-  cacheOptionFingerprint,
-  mcpScriptDigest,
-  nativeCachePrefix,
-  openCacheCatalog,
-  recoverCatalog,
-  recoverSystem,
-  systemDigest,
-} from "./cache-baseline.mjs";
+import { CacheKeepalive } from "./cache-keepalive.mjs";
 import { claudeChannel, claudeProcessEnv, INTERACTIVE } from "./channel.mjs";
 import { spawnHidden, terminateChild } from "./child-process.mjs";
 import { BridgeError } from "./errors.mjs";
@@ -148,6 +140,12 @@ export class ClaudeBridgeSession {
       resultMinMs: options.quotaResultMinIntervalMs,
       backoffMaxMs: options.quotaBackoffMaxMs,
     });
+    this.cache = new CacheKeepalive(this, {
+      quota: this.#quota,
+      loadQuery: () => this.#loadSdkQuery(),
+      executable: () => this.#resolvedSdkExecutable(),
+      isReading: () => this.#activeReader,
+    });
     this.#sdkQuery = options.sdkQuery || null;
     this.#sdkQueryLoader = options.sdkQueryLoader || defaultSdkQueryLoader;
     this.#sdkModuleLoader = options.sdkModuleLoader || null;
@@ -223,11 +221,6 @@ export class ClaudeBridgeSession {
   #quota;
   #tasks = new BackgroundTasks();
   #sdkQuery;
-  #lastSdkOptions = null;
-  #restoredCache = null;
-  #lastSdkCost = 0;
-  #lastSdkModelUsage = {};
-  #probePromise = null;
   #sdkQueryLoader;
   #sdkModuleLoader;
   #sdkInspector;
@@ -393,192 +386,8 @@ export class ClaudeBridgeSession {
     }
   }
 
-  async cacheBaseline({ transcript_path } = {}) {
-    const options = this.#lastSdkOptions;
-    if (
-      this.channel === INTERACTIVE ||
-      !options ||
-      this.state !== SessionState.IDLE ||
-      !this.lastTurnSummary?.cache_baseline_available ||
-      !this.sessionId
-    )
-      return null;
-    const { shape, fingerprint } = await nativeCachePrefix(transcript_path, this.sessionId, options.model);
-    const system_digest = systemDigest(options.systemPrompt);
-    recoverSystem(shape, system_digest);
-    const servers = Object.entries(options.mcpServers).map(([name, cfg]) => ({
-      name,
-      always_load: cfg.alwaysLoad === true,
-    }));
-    recoverCatalog(shape, servers);
-    const scripts = Object.values(options.mcpServers).map((cfg) => cfg.args?.length === 1 && cfg.args[0]);
-    if (scripts.some((script) => !script || script !== scripts[0]))
-      throw new BridgeError("KEEPALIVE_PREFIX_CHANGED", "Unknown MCP shim configuration");
-    const mcp_digest = scripts.length ? mcpScriptDigest(scripts[0]) : null;
-    const ttl = options.env.CLAUDE_CODE_PROMPT_CACHE_TTL;
-    return {
-      model: options.model,
-      effort: options.effort,
-      max_thinking_tokens: options.maxThinkingTokens,
-      ttl: ttl === "1h" || ttl === "5m" ? ttl : null,
-      servers,
-      mcp_digest,
-      system_digest,
-      transcript_digest: fingerprint,
-      options_digest: cacheOptionFingerprint(options, this.channel, this.selfcheck),
-    };
-  }
-
-  async restoreCacheBaseline({ transcript_path, recipe, mcp_script }) {
-    if (this.channel === INTERACTIVE || this.state !== SessionState.IDLE || !this.sessionId || this.lastTurnSummary) {
-      throw new BridgeError("KEEPALIVE_PREFIX_CHANGED", "Cannot restore a cache baseline into an active bridge");
-    }
-    const { shape, fingerprint } = await nativeCachePrefix(transcript_path, this.sessionId, recipe.model);
-    const systemPrompt = recoverSystem(shape, recipe.system_digest);
-    const tools = recoverCatalog(shape, recipe.servers);
-    const allowedTools = [
-      ...LEAN_SDK_BASELINE.allowedTools,
-      ...recipe.servers.filter((s) => s.name !== "harness").map((s) => "mcp__" + s.name + "__*"),
-    ];
-    // The stored recipe does not say whether the turn had a window controller, so try both real-turn forms.
-    const candidates = [true, false].map((windowControl) =>
-      buildSdkOptions({
-        cwd: this.cwd,
-        model: recipe.model,
-        systemPrompt,
-        allowedTools,
-        effort: recipe.effort,
-        maxThinkingTokens: recipe.max_thinking_tokens,
-        channel: this.channel,
-        pathToClaudeCodeExecutable: this.#resolvedSdkExecutable(),
-        env: queryEnv(this.env, recipe.ttl && { CLAUDE_CODE_PROMPT_CACHE_TTL: recipe.ttl }, windowControl),
-      }),
-    );
-    if (fingerprint !== recipe.transcript_digest) {
-      throw new BridgeError("KEEPALIVE_PREFIX_CHANGED", "Claude native transcript changed");
-    }
-    if (recipe.servers.length && mcpScriptDigest(mcp_script) !== recipe.mcp_digest) {
-      throw new BridgeError("KEEPALIVE_PREFIX_CHANGED", "Claude MCP shim changed");
-    }
-    const options = candidates.find(
-      (o) => cacheOptionFingerprint(o, this.channel, this.selfcheck) === recipe.options_digest,
-    );
-    if (!options) throw new BridgeError("KEEPALIVE_PREFIX_CHANGED", "Claude SDK configuration changed");
-    this.#lastSdkOptions = options;
-    this.#restoredCache = { tools, servers: recipe.servers, script: mcp_script };
-    return { restored: true };
-  }
-
-  async cacheKeepalive({ timeout_ms = 60000 } = {}) {
-    if (this.channel === INTERACTIVE)
-      throw new BridgeError(
-        "PTY_KEEPALIVE_UNAVAILABLE",
-        "Interactive Claude CLI has no verified ephemeral fork; keepalive is unavailable",
-      );
-    if (this.#probePromise) throw new BridgeError("KEEPALIVE_BUSY", "A keepalive is already running");
-    if (this.#quota.draining) await this.#quota.settle(Math.min(2500, Math.max(0, Number(timeout_ms) || 60000)));
-    if (this.#probePromise) throw new BridgeError("KEEPALIVE_BUSY", "A keepalive is already running");
-    if (
-      this.state !== SessionState.IDLE ||
-      this.#activeReader ||
-      this.#quota.draining ||
-      !this.#lastSdkOptions ||
-      !this.sessionId ||
-      (!this.#restoredCache && !this.lastTurnSummary?.cache_baseline_available)
-    ) {
-      throw new BridgeError("KEEPALIVE_NO_BASELINE", "An idle completed SDK turn is required");
-    }
-    const run = async () => {
-      const queryFn = await this.#loadSdkQuery();
-      const abortController = new AbortController();
-      // No new configuration path: same real-turn options; only isolation and lifecycle differ.
-      const catalog =
-        this.#restoredCache &&
-        (await openCacheCatalog(this.#restoredCache.tools, this.#restoredCache.servers, this.#restoredCache.script));
-      const options = {
-        ...this.#lastSdkOptions,
-        resume: this.sessionId,
-        resumeSessionAt: undefined,
-        ...(catalog && { mcpServers: catalog.mcpServers }),
-        forkSession: true,
-        persistSession: false,
-        abortController,
-        env: {
-          ...this.#lastSdkOptions.env,
-          CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(Math.max(4, (this.#lastSdkOptions.maxThinkingTokens ?? 0) + 1)),
-        },
-      };
-      const timer = setTimeout(() => abortController.abort(), Math.min(120000, Math.max(1000, timeout_ms)));
-      let q;
-      try {
-        q = queryFn({ prompt: "Reply with OK only.", options });
-        let usage = null,
-          cost = null,
-          result = null;
-        let truncated = false;
-        try {
-          for await (const msg of q) {
-            if (msg?.type === "assistant" && msg.message?.usage) usage = msg.message.usage;
-            if (msg?.type === "result") {
-              result = msg;
-              cost =
-                !this.#restoredCache && typeof msg.total_cost_usd === "number"
-                  ? Math.max(0, msg.total_cost_usd - this.#lastSdkCost)
-                  : null;
-              usage = msg.usage ?? usage;
-            }
-          }
-        } catch (err) {
-          // SDK turns max_tokens termination into an exception at a one-token cap.
-          // A reported assistant usage proves the request completed; never retry it.
-          if (usage && /response exceeded the \d+ output token maximum/.test(err.message)) truncated = true;
-          else throw err;
-        }
-        if ((!result || result.is_error) && !truncated)
-          throw new BridgeError("KEEPALIVE_FAILED", "Ephemeral query failed or ended without result");
-        // Never feed these messages through #handleStreamMessage: no session ID, anchors, or UI history changes.
-        const modelUsage = {};
-        for (const [model, current] of Object.entries(result?.modelUsage ?? {})) {
-          const previous = this.#lastSdkModelUsage[model] ?? {};
-          modelUsage[model] = Object.fromEntries(
-            Object.entries(current).map(([k, v]) => [
-              k,
-              typeof v === "number" &&
-              /^(inputTokens|outputTokens|thinkingTokens|cacheReadInputTokens|cacheCreationInputTokens|cacheCreationEphemeral5mInputTokens|cacheCreationEphemeral1hInputTokens|costUSD|webSearchRequests)$/.test(
-                k,
-              )
-                ? Math.max(0, v - (previous[k] ?? 0))
-                : v,
-            ]),
-          );
-        }
-        return {
-          usage,
-          cost_usd: cost,
-          model_usage: modelUsage,
-          output_truncated: truncated,
-          max_output_tokens: Number(options.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS),
-        };
-      } finally {
-        clearTimeout(timer);
-        try {
-          q?.close?.();
-        } finally {
-          catalog?.close();
-        }
-      }
-    };
-    this.#probePromise = run();
-    try {
-      return await this.#probePromise;
-    } finally {
-      this.#probePromise = null;
-    }
-  }
-
   async sendTurn(params = {}) {
-    // A real turn waits for the ephemeral fork to completely drain.
-    if (this.#probePromise) await this.#probePromise.catch(() => {});
+    await this.cache.settled();
     if (this.#activeReader) {
       throw new BridgeError("READER_ALREADY_ACTIVE", "Single stream reader already active");
     }
@@ -664,8 +473,7 @@ export class ClaudeBridgeSession {
     if (process.env.HARNESS_CLAUDE_API_KEY_MODE === "1" && (transport !== "sdk" || this.channel === INTERACTIVE)) {
       throw new BridgeError("NO_TRANSPORT_AVAILABLE", "Claude API key mode requires the non-interactive Agent SDK");
     }
-    this.#lastSdkOptions = null;
-    this.#restoredCache = null;
+    this.cache.forget();
     if (params.context_handoff?.after_turn && transport !== "sdk") {
       throw new BridgeError(
         "AUTO_HANDOFF_UNAVAILABLE",
@@ -1326,7 +1134,7 @@ export class ClaudeBridgeSession {
 
     // Keep the exact options produced by the real-turn builder, including MCP and thinking.
     const { hooks: _turnHooks, ...cacheOptions } = sdkOptions;
-    if (!interactive) this.#lastSdkOptions = cacheOptions;
+    if (!interactive) this.cache.remember(cacheOptions);
     const promptArg = !interactive && (p.streamingInput || p.quotaRunId) ? inputQueue : initialPrompt;
     if (!interactive) control?.captureFirstRequest?.(initialPrompt, Buffer.byteLength(teamTail));
     const q = queryFn({ prompt: promptArg, options: sdkOptions });
@@ -1440,8 +1248,7 @@ export class ClaudeBridgeSession {
         }
         if (resultAt !== null) {
           receivedResult = true;
-          this.#lastSdkCost = msg.total_cost_usd ?? 0;
-          this.#lastSdkModelUsage = msg.modelUsage ?? {};
+          this.cache.recordResult(msg);
           if (!interactive && accepted && p.quotaRunId) {
             detached = true;
             this.#quota.sampleAtEnd(p.quotaRunId, resultAt, {
@@ -1832,7 +1639,7 @@ export class ClaudeBridgeSession {
       session_id: this.sessionId,
       is_error: Boolean(turn?.resultEvent?.is_error),
       ...(this.channel !== INTERACTIVE &&
-      this.#lastSdkOptions &&
+      this.cache.hasOptions &&
       turn?.resultEvent &&
       !turn.resultEvent.is_error &&
       !turn.interrupted
@@ -2145,7 +1952,7 @@ export class ClaudeBridgeSession {
         !this.#stopPromise &&
         !this.#quota.polling &&
         !this.#quota.draining &&
-        !this.#probePromise &&
+        !this.cache.running &&
         !this.#pendingStripCacheCheck &&
         !this.#tasks.size &&
         !this.pendingTools.hasOpenTools() &&

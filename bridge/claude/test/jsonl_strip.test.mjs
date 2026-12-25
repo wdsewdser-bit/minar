@@ -1001,7 +1001,7 @@ test("strip_tail_and_cache_keepalive_await_pending_quota_drains", async (t) => {
   await turn2.completion;
   assert.equal(session.state, SessionState.IDLE);
   setTimeout(() => releaseQuota(), 80);
-  const ka = await session.cacheKeepalive({ timeout_ms: 5000 });
+  const ka = await session.cache.keepalive({ timeout_ms: 5000 });
   assert.equal(ka.usage.cache_read_input_tokens, 100);
   assert.equal(queryCount, 3);
 });

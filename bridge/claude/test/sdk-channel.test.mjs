@@ -61,7 +61,7 @@ test("all SDK queries, including a fresh quota sample and a keepalive fork, use 
     await s.initialize({ env: { CLAUDE_CODE_ENTRYPOINT: "old" } });
     await (await s.sendTurn({ prompt: "fixture", env: { CLAUDE_CODE_ENTRYPOINT: "turn" } })).completion;
     await s.sampleUsage();
-    await s.cacheKeepalive();
+    await s.cache.keepalive();
     assert.deepEqual(
       calls.map(({ env }) => env.CLAUDE_CODE_ENTRYPOINT),
       ["harness", "harness", "harness"],
