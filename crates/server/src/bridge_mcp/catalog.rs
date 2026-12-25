@@ -109,6 +109,15 @@ impl BridgeMcpServer {
         Ok(())
     }
 
+    /// The tools that the newest run of a session offers.
+    #[cfg(test)]
+    pub(crate) fn last_catalog(&self, session_id: &str) -> Vec<Value> {
+        let sessions = self.inner.sessions.lock().unwrap();
+        let catalogs = sessions[session_id].catalogs.lock().unwrap();
+        let newest = catalogs.iter().last().expect("a pinned catalog").1.to_vec();
+        newest
+    }
+
     pub(crate) fn pinned_catalog(&self, session_id: &str, id: &str) -> Option<PinnedBridgeCatalog> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
         let tools = sessions.get(session_id)?.catalogs.lock().expect("mcp catalogs").get(id).cloned()?;

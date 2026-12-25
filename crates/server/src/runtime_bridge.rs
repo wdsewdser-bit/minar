@@ -607,6 +607,8 @@ pub(crate) mod tool_display;
 #[cfg(test)]
 mod behavior_gate_tests;
 #[cfg(test)]
+mod channel_parity_tests;
+#[cfg(test)]
 mod claude_channel_tests;
 #[cfg(test)]
 mod claude_rewind_tests;
