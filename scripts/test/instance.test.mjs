@@ -17,6 +17,15 @@ test("a server counts as responsive only when /healthz answers in time", windows
   assert.deepEqual(out.trim().split(/\r?\n/), ["True", "False", "False", "False"]);
 });
 
+test("a switch that is off is refused where it would be lost", windowsOnly, async () => {
+  const out = await powerShellOutput(`
+    ${load("deploy/lib/instance.ps1")}
+    function Test-HarnessInJob { $true }
+    try { Invoke-HarnessOutsideJob 'none.ps1' @{ RequireClaudeReady = [switch]$false } '${tempDir("instance")}' } catch { $_.Exception.Message }
+  `);
+  assert.match(out, /^-RequireClaudeReady:\$false does not work /);
+});
+
 test("a server that ends at its start is reported with its exit code", windowsOnly, async () => {
   const dir = tempDir("instance");
   const out = await powerShellOutput(`

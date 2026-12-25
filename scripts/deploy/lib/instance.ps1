@@ -21,7 +21,11 @@ function Invoke-HarnessOutsideJob([string]$Script, $Bound, [string]$LogDir) {
     if ($Bound.ContainsKey('Detached') -or !(Test-HarnessInJob)) { return $null }
     $arguments = foreach ($name in $Bound.Keys) {
         $value = $Bound[$name]
-        if ($value -is [Management.Automation.SwitchParameter]) { if ($value) { "-$name" } }
+        if ($value -is [Management.Automation.SwitchParameter]) {
+            # powershell.exe -File knows no way to pass a switch that is off.
+            if (!$value) { throw "-${name}:`$false does not work from a program that ends its processes with it. Run this in a terminal of its own." }
+            "-$name"
+        }
         else { "-$name $(QuoteArg (@($value) -join ','))" }
     }
     $LogDir = [IO.Path]::GetFullPath($LogDir)
