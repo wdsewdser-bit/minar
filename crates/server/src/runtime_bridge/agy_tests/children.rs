@@ -251,6 +251,36 @@ async fn a_running_agy_child_reads_the_quota_notice_as_the_input_of_its_next_tur
     }
 }
 
+/// Only the session that dispatched a child writes to it, as on every other channel.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_user_can_read_an_agy_child_but_not_write_to_it() {
+    let f = Fixture::new();
+    let mock = Arc::new(AgyMock::new());
+    install_agy(&f.service.registry, mock.clone());
+    f.service.registry.set_test_availability("agy", true);
+    let sid = f.create();
+    mock.push(vec![agy_init_line("scan"), agy_result_line("scan", "NOTHING FOUND")], Duration::ZERO);
+    let mut check: Value = serde_json::from_str(CHECK).unwrap();
+    check["background"] = json!(false);
+    let done = f.subagent(&sid, check).await;
+    assert!(!done.is_error && done.output.contains("NOTHING FOUND"), "{}", done.output);
+    let child = f.events(&sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
+
+    let shown = f.service.session_get(json!({"session_id":child, "include":"summary"})).unwrap();
+    assert_eq!(shown["summary"]["session_id"], child, "{shown}");
+    let turn = json!({"session_id":child, "content":[{"type":"text", "text":"hi"}]});
+    let title = json!({"session_id":child, "expected_seq":f.seq(&child), "patch":{"title":"Mine"}});
+    let refused = [
+        f.service.turn_send(&f.admin, command("turn", turn)).await.unwrap_err(),
+        f.service.session_update(&f.admin, command("title", title)).await.unwrap_err(),
+        f.service.ensure_session(&child).err().expect("it has no actor of its own"),
+    ];
+    for error in refused {
+        assert!(error.to_string().contains("PRIVATE_SUBAGENT_SESSION"), "{error}");
+    }
+    assert_eq!(mock.call_count(), 1);
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_to_a_running_agy_child_is_the_input_of_its_next_turn() {
     let f = Fixture::new();
