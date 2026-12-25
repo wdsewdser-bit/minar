@@ -269,3 +269,34 @@ export class TurnTracker {
     return { perRequest, lastRequest: lastReq, resultUsage };
   }
 }
+
+/** The background tasks inside the SDK that still run, by native conversation. */
+export class BackgroundTasks {
+  #running = new Map();
+
+  get size() {
+    return this.#running.size;
+  }
+
+  observe(msg) {
+    if (msg?.type !== "system" || !msg.session_id) return;
+    // Native windows can differ within a Harness run. A snapshot only replaces
+    // the set belonging to the native conversation that emitted it.
+    let tasks = this.#running.get(msg.session_id) ?? new Set();
+    if (msg.subtype === "background_tasks_changed") {
+      if (!Array.isArray(msg.tasks)) return;
+      tasks = new Set(msg.tasks.map((task) => task?.task_id).filter(Boolean));
+    } else if (
+      (msg.subtype === "task_started" && msg.is_backgrounded !== false) ||
+      (msg.subtype === "task_updated" && msg.patch?.is_backgrounded === true)
+    ) {
+      tasks.add(msg.task_id);
+    } else if (msg.subtype === "task_notification") {
+      tasks.delete(msg.task_id);
+    } else {
+      return;
+    }
+    if (tasks.size) this.#running.set(msg.session_id, tasks);
+    else this.#running.delete(msg.session_id);
+  }
+}

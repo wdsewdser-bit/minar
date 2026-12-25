@@ -42,8 +42,9 @@ import {
   LEAN_SDK_BASELINE,
   queryEnv,
 } from "./launch-options.mjs";
-import { AsyncInputQueue, PendingRequestTracker, ToolGateTracker, TurnTracker } from "./pending.mjs";
-import { mergeWindows, quotaSampleOrder, rateLimitWindow, usageWindows } from "./quota.mjs";
+import { AsyncInputQueue, BackgroundTasks, PendingRequestTracker, ToolGateTracker, TurnTracker } from "./pending.mjs";
+import { quotaSampleOrder, rateLimitWindow, usageWindows } from "./quota.mjs";
+import { QuotaSampler, UNKNOWN_QUOTA } from "./quota-sampler.mjs";
 import { assertDirectExecutable, runSelfCheck, safeResolveClaudeExecutable } from "./selfcheck.mjs";
 import { ALLOWED_TRANSITIONS, InvalidStateTransitionError, SessionState } from "./states.mjs";
 import { teamUpdates } from "./team-updates.mjs";
@@ -140,11 +141,12 @@ export class ClaudeBridgeSession {
     this.lastTurnSummary = null;
 
     this.#emitEvent = options.emitEvent || (() => {});
-    // 额度接口与 Claude 桌面版共用账号限流：最多每分钟查一次，失败从 1 分钟指数退避到 60 分钟。
-    // The usage endpoint shares the account rate limit with the Claude app; poll sparingly and back off on failure.
-    this.#quotaMinMs = options.quotaMinIntervalMs ?? 60_000;
-    this.#quotaResultMinMs = options.quotaResultMinIntervalMs ?? 60_000;
-    this.#quotaBackoffMaxMs = options.quotaBackoffMaxMs ?? 60 * 60_000;
+    this.#quota = new QuotaSampler({
+      emit: (frame) => this.emit("quota", frame),
+      minMs: options.quotaMinIntervalMs,
+      resultMinMs: options.quotaResultMinIntervalMs,
+      backoffMaxMs: options.quotaBackoffMaxMs,
+    });
     this.#sdkQuery = options.sdkQuery || null;
     this.#sdkQueryLoader = options.sdkQueryLoader || defaultSdkQueryLoader;
     this.#sdkModuleLoader = options.sdkModuleLoader || null;
@@ -167,248 +169,45 @@ export class ClaudeBridgeSession {
     this.#initGeneration = 0;
   }
 
-  #quota = { windows: [], observed_at_ms: null, stale: true };
-  #quotaDelta = null;
-  #quotaOrder = 0n;
-  // Local callers can inspect all known windows. The host shares one account
-  // across bridges: never stamp another window's cached value with this order.
-  #quotaFrame() {
-    return this.#quotaDelta ? { ...this.#quota, windows: this.#quotaDelta } : this.#quota;
+  /** Asks the running query for the usage of the account, if the last time is long enough ago. */
+  async queryUsage(afterResult = false) {
+    return this.#quota.poll(this.#activeQuery, afterResult);
   }
+
   async queryUsageFrame() {
     await this.queryUsage();
-    return this.#quotaFrame();
+    return this.#quota.frame();
   }
-  #publishQuota(reading, order, delta = false) {
-    if (order <= this.#quotaOrder) return false;
-    this.#quotaOrder = order;
-    this.#quotaDelta = delta ? reading.windows : null;
-    const windows = delta ? mergeWindows(this.#quota.windows, reading.windows) : reading.windows;
-    this.#quota = { ...reading, windows, sample_order: order.toString() };
-    this.emit("quota", this.#quotaFrame());
-    return true;
-  }
-  #quotaPromise = null;
-  #turnQuotaSamples = new Map();
-  #quotaDrains = new Map();
-  #liveSdkTasks = new Map();
 
-  #observeSdkTasks(msg) {
-    if (msg?.type !== "system" || !msg.session_id) return;
-    // Native windows can differ within a Harness run. A snapshot only replaces
-    // the set belonging to the native conversation that emitted it.
-    let tasks = this.#liveSdkTasks.get(msg.session_id) ?? new Set();
-    if (msg.subtype === "background_tasks_changed") {
-      if (!Array.isArray(msg.tasks)) return;
-      tasks = new Set(msg.tasks.map((task) => task?.task_id).filter(Boolean));
-    } else if (
-      (msg.subtype === "task_started" && msg.is_backgrounded !== false) ||
-      (msg.subtype === "task_updated" && msg.patch?.is_backgrounded === true)
-    ) {
-      tasks.add(msg.task_id);
-    } else if (msg.subtype === "task_notification") {
-      tasks.delete(msg.task_id);
-    } else {
-      return;
-    }
-    if (tasks.size) this.#liveSdkTasks.set(msg.session_id, tasks);
-    else this.#liveSdkTasks.delete(msg.session_id);
-  }
-  #quotaAttempt = 0;
-  #quotaFailures = 0;
-  #quotaMinMs = 60_000;
-  #quotaResultMinMs = 60_000;
-  #quotaBackoffMaxMs = 60 * 60_000;
-  #quotaGapMs(force) {
-    const base = force ? this.#quotaResultMinMs : this.#quotaMinMs;
-    if (!this.#quotaFailures) return base;
-    return Math.max(base, Math.min(this.#quotaBackoffMaxMs, this.#quotaMinMs * 2 ** (this.#quotaFailures - 1)));
-  }
-  async queryUsage(force = false) {
-    if (this.#quotaPromise) return this.#quotaPromise;
-    if (!this.#activeQuery || (this.#quotaAttempt && Date.now() - this.#quotaAttempt < this.#quotaGapMs(force)))
-      return this.#quota;
-    const method = this.#activeQuery.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
-    if (typeof method !== "function") return this.#quota;
-    this.#quotaAttempt = Date.now();
-    const order = quotaSampleOrder();
-    this.#quotaPromise = (async () => {
-      let timer, windows;
-      try {
-        const data = await Promise.race([
-          method.call(this.#activeQuery, { skipBehaviors: true }),
-          new Promise((_, reject) => {
-            timer = setTimeout(() => reject(new Error("quota timeout")), 1500);
-          }),
-        ]);
-        windows = usageWindows(data);
-      } catch {
-        /* a failed poll is not a new reading */
-      } finally {
-        clearTimeout(timer);
-      }
-      if (windows?.length) {
-        if (this.#publishQuota({ windows, observed_at_ms: Date.now(), stale: false }, order)) this.#quotaFailures = 0;
-      } else if (order > this.#quotaOrder) {
-        this.#quota = { ...this.#quota, stale: true };
-        this.#quotaFailures++;
-        this.emit("quota", this.#quotaFrame());
-      }
-      return this.#quota;
-    })();
-    try {
-      return await this.#quotaPromise;
-    } finally {
-      this.#quotaPromise = null;
-    }
-  }
-  // A fresh run-boundary sample cannot reuse an in-flight/throttled poll. Use an
-  // isolated SDK control channel with NO user input, even while another turn starts.
+  /** The reading at the end of this run; without a run id, one of this moment. */
   async sampleUsage(runId) {
-    const unknown = { windows: [], observed_at_ms: null, stale: true };
-    if (typeof runId === "string") return this.#turnQuotaSamples.get(runId) ?? unknown;
+    if (typeof runId === "string") return this.#quota.sampleOf(runId);
     if (this.channel === INTERACTIVE)
       throw new BridgeError(
         "PTY_FRESH_QUOTA_UNAVAILABLE",
         "Interactive CLI can report quota only from a completed turn status line",
       );
-    if (!this.selfcheck?.sdk?.available) return unknown;
-    const abortController = new AbortController();
-    const input = new AsyncInputQueue();
-    let q, timer;
-    try {
-      const fetchUsage = async () => {
-        const query = this.#sdkQuery || (await this.#sdkQueryLoader());
-        if (abortController.signal.aborted) return unknown;
-        q = query({
-          prompt: input,
-          options: buildSdkOptions({
-            cwd: this.cwd,
-            model: this.model,
-            env: this.env,
-            channel: this.channel,
-            abortController,
-            persistSession: false,
-            pathToClaudeCodeExecutable: this.#resolvedSdkExecutable(),
-          }),
-        });
-        const order = quotaSampleOrder();
-        const data = await q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true });
-        const observed = Date.now();
-        const windows = usageWindows(data, observed);
-        return windows.length
-          ? { windows, observed_at_ms: observed, stale: false, sample_order: order.toString() }
-          : unknown;
-      };
-      return await Promise.race([
-        fetchUsage(),
-        new Promise((resolve) => {
-          timer = setTimeout(() => resolve(unknown), 1500);
+    if (!this.selfcheck?.sdk?.available) return UNKNOWN_QUOTA;
+    return this.#quota.fresh(async (prompt, abortController) => {
+      const query = await this.#loadSdkQuery();
+      if (abortController.signal.aborted) return null;
+      return query({
+        prompt,
+        options: buildSdkOptions({
+          cwd: this.cwd,
+          model: this.model,
+          env: this.env,
+          channel: this.channel,
+          abortController,
+          persistSession: false,
+          pathToClaudeCodeExecutable: this.#resolvedSdkExecutable(),
         }),
-      ]);
-    } catch {
-      return unknown;
-    } finally {
-      clearTimeout(timer);
-      input.end();
-      abortController.abort();
-      try {
-        q?.close?.();
-      } catch {
-        /* isolated probe already closed */
-      }
-    }
-  }
-  #sampleResultQuota(runId, boundary, q, frames, input, abortController) {
-    // On the final result, retain only the old control channel. Its reader never
-    // publishes tail frames or touches the next turn's SDK handles.
-    let finish;
-    let settleDrain;
-    const closed = new Promise((resolve) => {
-      finish = resolve;
-    });
-    const drainDone = new Promise((resolve) => {
-      settleDrain = resolve;
-    });
-    const close = () => {
-      if (!this.#quotaDrains.delete(close)) return;
-      clearTimeout(timer);
-      finish();
-      input.end();
-      abortController.abort();
-      try {
-        q.close?.();
-      } catch {
-        /* SDK already exited */
-      }
-      settleDrain();
-    };
-    const timer = setTimeout(close, 1500);
-    this.#quotaDrains.set(close, drainDone);
-    const order = quotaSampleOrder();
-    const sample = (async () => {
-      const key = { run_id: runId, boundary_at_ms: boundary };
-      try {
-        const data = await Promise.race([
-          q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET?.({ skipBehaviors: true }),
-          closed,
-        ]);
-        const observed = Date.now();
-        const windows = usageWindows(data, observed);
-        if (windows.length && this.#quotaDrains.has(close)) {
-          const reading = { windows, observed_at_ms: observed, stale: false };
-          // Keep the original run reading even if a later sample already won. The
-          // host compares sample_order across bridges, independent of this local cache.
-          const superseded = !this.#publishQuota(reading, order);
-          if (!superseded) this.#quotaFailures = 0;
-          return { ...key, ...reading, sample_order: order.toString(), ...(superseded && { superseded }) };
-        }
-      } catch {
-        /* usage is best effort, never a turn error */
-      } finally {
-        input.end();
-      }
-      return { ...key, windows: [], observed_at_ms: null, stale: true };
-    })();
-    this.#turnQuotaSamples.set(runId, sample);
-    if (this.#turnQuotaSamples.size > 32) this.#turnQuotaSamples.delete(this.#turnQuotaSamples.keys().next().value);
-    void sample.then(async () => {
-      try {
-        const drain = async () => {
-          while (this.#quotaDrains.has(close)) {
-            const { value, done } = await frames.next();
-            if (done || !this.#quotaDrains.has(close)) break;
-            this.#observeSdkTasks(value);
-          }
-        };
-        if (this.#quotaDrains.has(close)) await Promise.race([drain(), closed]);
-      } catch {
-        /* a detached reader cannot fail another turn */
-      } finally {
-        close();
-      }
+      });
     });
   }
 
-  async #awaitQuotaDrains(timeoutMs = 2500) {
-    if (!this.#quotaDrains.size) return true;
-    const bounded = Math.max(0, Math.min(10_000, Number.isFinite(Number(timeoutMs)) ? Number(timeoutMs) : 2500));
-    const deadline = Date.now() + bounded;
-    while (this.#quotaDrains.size) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) return false;
-      const pending = Array.from(this.#quotaDrains.values());
-      let timer;
-      const timedOut = await Promise.race([
-        Promise.allSettled(pending).then(() => false),
-        new Promise((resolve) => {
-          timer = setTimeout(() => resolve(true), remaining);
-        }),
-      ]);
-      clearTimeout(timer);
-      if (timedOut) return !this.#quotaDrains.size;
-    }
-    return true;
+  async #loadSdkQuery() {
+    return this.#sdkQuery || this.#sdkQueryLoader();
   }
 
   #resolvedSdkExecutable() {
@@ -419,6 +218,8 @@ export class ClaudeBridgeSession {
       : undefined;
   }
   #emitEvent;
+  #quota;
+  #tasks = new BackgroundTasks();
   #sdkQuery;
   #lastSdkOptions = null;
   #restoredCache = null;
@@ -831,14 +632,12 @@ export class ClaudeBridgeSession {
         "Interactive Claude CLI has no verified ephemeral fork; keepalive is unavailable",
       );
     if (this.#probePromise) throw new BridgeError("KEEPALIVE_BUSY", "A keepalive is already running");
-    if (this.#quotaDrains.size) {
-      await this.#awaitQuotaDrains(Math.min(2500, Math.max(0, Number(timeout_ms) || 60000)));
-    }
+    if (this.#quota.draining) await this.#quota.settle(Math.min(2500, Math.max(0, Number(timeout_ms) || 60000)));
     if (this.#probePromise) throw new BridgeError("KEEPALIVE_BUSY", "A keepalive is already running");
     if (
       this.state !== SessionState.IDLE ||
       this.#activeReader ||
-      this.#quotaDrains.size ||
+      this.#quota.draining ||
       !this.#lastSdkOptions ||
       !this.sessionId ||
       (!this.#restoredCache && !this.lastTurnSummary?.cache_baseline_available)
@@ -846,7 +645,7 @@ export class ClaudeBridgeSession {
       throw new BridgeError("KEEPALIVE_NO_BASELINE", "An idle completed SDK turn is required");
     }
     const run = async () => {
-      const queryFn = this.#sdkQuery || (await this.#sdkQueryLoader());
+      const queryFn = await this.#loadSdkQuery();
       const abortController = new AbortController();
       // No new configuration path: same real-turn options; only isolation and lifecycle differ.
       const catalog =
@@ -1064,7 +863,7 @@ export class ClaudeBridgeSession {
     const turnId = params.turn_id || crypto.randomUUID();
     const quotaRunId =
       params.poll_quota === true && typeof params.quota_run_id === "string" ? params.quota_run_id : null;
-    if (quotaRunId) this.#turnQuotaSamples.delete(quotaRunId);
+    if (quotaRunId) this.#quota.forget(quotaRunId);
     this.pendingTools.clear();
     this.activeTurn = new TurnTracker({
       turnId,
@@ -1562,7 +1361,7 @@ export class ClaudeBridgeSession {
 
   async #executeSdkSegment(p, turnGen, control) {
     const interactive = this.channel === INTERACTIVE;
-    const queryFn = interactive ? this.interactiveQuery : this.#sdkQuery || (await this.#sdkQueryLoader());
+    const queryFn = interactive ? this.interactiveQuery : await this.#loadSdkQuery();
     // await loader 返回后立刻检查代际：若已过期绝不启动或发布新句柄
     if (this.#turnGeneration !== turnGen) {
       return;
@@ -1725,23 +1524,21 @@ export class ClaudeBridgeSession {
           value.stop_reason === "tool_use" &&
           value.terminal_reason === "hook_stopped";
         const msg = cutAtStop ? { ...value, is_error: false, result: "" } : value;
-        if (!interactive) this.#observeSdkTasks(msg);
+        if (!interactive) this.#tasks.observe(msg);
         const resultAt = msg?.type === "result" ? Date.now() : null;
         if (interactive && resultAt !== null) {
           const order = quotaSampleOrder();
           const rate = await q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET?.();
           const windows = usageWindows(rate, resultAt);
           const reading = { windows, observed_at_ms: windows.length ? resultAt : null, stale: !windows.length };
-          if (windows.length) this.#publishQuota(reading, order);
+          if (windows.length) this.#quota.publish(reading, order);
           if (p.quotaRunId) {
-            this.#turnQuotaSamples.set(p.quotaRunId, {
+            this.#quota.remember(p.quotaRunId, {
               ...reading,
               sample_order: order.toString(),
               run_id: p.quotaRunId,
               boundary_at_ms: resultAt,
             });
-            if (this.#turnQuotaSamples.size > 32)
-              this.#turnQuotaSamples.delete(this.#turnQuotaSamples.keys().next().value);
           }
         } else if (
           !interactive &&
@@ -1803,7 +1600,13 @@ export class ClaudeBridgeSession {
           this.#lastSdkModelUsage = msg.modelUsage ?? {};
           if (!interactive && accepted && p.quotaRunId) {
             detached = true;
-            this.#sampleResultQuota(p.quotaRunId, resultAt, q, frames, inputQueue, abortController);
+            this.#quota.sampleAtEnd(p.quotaRunId, resultAt, {
+              query: q,
+              frames,
+              input: inputQueue,
+              abortController,
+              onFrame: (frame) => this.#tasks.observe(frame),
+            });
             return;
           }
           inputQueue.end();
@@ -1999,7 +1802,7 @@ export class ClaudeBridgeSession {
         if (Number.isSafeInteger(reset) && reset > Date.now()) this.activeTurn.quotaResetAtMs = reset;
       }
       if (windows.length)
-        this.#publishQuota({ windows, observed_at_ms: Date.now(), stale: false }, quotaSampleOrder(), true);
+        this.#quota.publish({ windows, observed_at_ms: Date.now(), stale: false }, quotaSampleOrder(), true);
       return; // Raw SDK data must never enter persisted native items.
     }
     if (msg.type === "result" && msg.is_error && this.activeTurn?.quotaResetAtMs) {
@@ -2328,15 +2131,15 @@ export class ClaudeBridgeSession {
 
     // The old query may still be draining quota/tail frames on this transcript.
     // Wait up to a bounded timeout for pending drains to complete instead of immediately skipping.
-    if (this.#quotaDrains.size) {
-      await this.#awaitQuotaDrains(params.drain_timeout_ms ?? 2500);
+    if (this.#quota.draining) {
+      await this.#quota.settle(params.drain_timeout_ms ?? 2500);
       assertStripIdle();
       if (!this.capabilities.can_tail_strip_thinking || !this.enableThinkingTailStrip) {
         throw new BridgeError("TAIL_STRIP_DISABLED", "Tail thinking strip is disabled or degraded for this session", {
           can_tail_strip_thinking: this.capabilities.can_tail_strip_thinking,
         });
       }
-      if (this.#quotaDrains.size) return { changed: false, reason: "quota_query_draining" };
+      if (this.#quota.draining) return { changed: false, reason: "quota_query_draining" };
     }
     const targetPath =
       params.transcript_path ||
@@ -2427,8 +2230,7 @@ export class ClaudeBridgeSession {
       this.#activeInputQueue === queue &&
       this.#activeAbortController === abort;
     if (this.state !== SessionState.STOPPING) this.transition(SessionState.STOPPING, reason);
-    for (const close of Array.from(this.#quotaDrains.keys())) close();
-    this.#turnQuotaSamples.clear();
+    this.#quota.stop();
     try {
       abort?.abort();
     } catch {
@@ -2497,11 +2299,11 @@ export class ClaudeBridgeSession {
         !this.#activeQuery &&
         !this.#activeChild &&
         !this.#stopPromise &&
-        !this.#quotaPromise &&
-        !this.#quotaDrains.size &&
+        !this.#quota.polling &&
+        !this.#quota.draining &&
         !this.#probePromise &&
         !this.#pendingStripCacheCheck &&
-        !this.#liveSdkTasks.size &&
+        !this.#tasks.size &&
         !this.pendingTools.hasOpenTools() &&
         !this.pendingRequests.list().length,
     };
