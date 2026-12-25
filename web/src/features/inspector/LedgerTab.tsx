@@ -43,10 +43,10 @@ export function LedgerTab(props: {
               value={props.draft.kind}
               onChange={(e) => props.onDraft({ kind: e.currentTarget.value })}
             >
-              <option value="constraint">{t("Rule (constraint)")}</option>
+              <option value="constraint">{t("Rule")}</option>
               <option value="progress">{t("Progress")}</option>
               <option value="decision">{t("Decision")}</option>
-              <option value="reasoning">{t("Reason (reasoning)")}</option>
+              <option value="reasoning">{t("Explanation")}</option>
             </select>
             <label class="inline-check">
               <input

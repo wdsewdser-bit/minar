@@ -5,7 +5,8 @@ import { t } from "../../i18n/translate.ts";
 import { shortcut } from "../../lib/shortcut.ts";
 import type { WorkbenchTab } from "./types.ts";
 
-const TABS: Record<WorkbenchTab, string> = {
+/** Full names. The tabs show short ones: all six must fit side by side on a small phone. */
+const NAMES: Record<WorkbenchTab, string> = {
   diff: t("Changes"),
   context: t("Context"),
   jobs: t("Jobs"),
@@ -13,7 +14,8 @@ const TABS: Record<WorkbenchTab, string> = {
   ledger: t("Ledger"),
   auto: t("Automation"),
 };
-const TAB_IDS = Object.keys(TABS) as WorkbenchTab[];
+const LABELS = { ...NAMES, agents: t("Agents"), auto: t("Auto") };
+const TAB_IDS = Object.keys(NAMES) as WorkbenchTab[];
 
 export interface InspectorTabsProps {
   active: WorkbenchTab;
@@ -40,12 +42,12 @@ export function InspectorTabs(props: InspectorTabsProps) {
           id: `insp-tab-${id}`,
           "aria-controls": "insp-panel",
           "data-insp-tab": id,
-          title: count(id) > 0 ? `${TABS[id]} ${count(id)}` : undefined,
+          title: count(id) > 0 ? `${NAMES[id]} ${count(id)}` : NAMES[id],
         })}
       >
         {(id) => (
           <span class="insp-tab-label">
-            {TABS[id]}
+            {LABELS[id]}
             <Show when={count(id) > 0}>
               <span class="tab-cnt mono">{count(id) > 99 ? "99+" : count(id)}</span>
             </Show>

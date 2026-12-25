@@ -64,7 +64,9 @@ export function AppearanceSection(props: { appearance: AppearanceDraft }) {
                 </span>
                 <span class="settings-theme-label">
                   <strong>{card.label}</strong>
-                  <small>{card.sub}</small>
+                  <Show when={card.sub !== card.label}>
+                    <small>{card.sub}</small>
+                  </Show>
                 </span>
               </>
             );

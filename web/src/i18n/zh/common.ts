@@ -68,13 +68,13 @@ export const common = {
   "Restore the page": "恢复页面",
   "Load again": "重新加载",
   "The master key works only on the computer itself. On the phone, scan the QR code that the computer shows":
-    "主密钥只能在电脑本机使用，手机请扫电脑上的配对二维码 / Master key is local-only; scan the PC pairing QR on your phone",
+    "主密钥只能在电脑本机使用，手机请扫电脑上的配对二维码",
   "This sign-in link has expired or was used already. Restart the service, or sign in with the master key":
-    "本机登录链接已过期或已使用，请重启服务或用主密钥登录 / Local link expired or used; restart or use the master key",
+    "本机登录链接已过期或已使用，请重启服务或用主密钥登录",
   "This pairing code is wrong, was used already or has expired. Create a new one on a computer that is signed in":
-    "配对码无效、已使用或已过期，请在已登录电脑重新生成配对码后重试 / Pair code invalid, used or expired; generate a fresh code on the paired desktop",
+    "配对码无效、已使用或已过期，请在已登录电脑重新生成配对码后重试",
   "Pairing failed (HTTP {status}). Check the network and the address of the server":
-    "配对失败，请检查网络或服务地址后重试 / Pair failed; check connectivity and server address ({status})",
+    "配对失败（HTTP {status}），请检查网络或服务地址后重试",
   "The server is being updated. It is tried again by itself": "服务更新中，稍后自动重试",
   "The turn could not be stopped (HTTP {status})": "停止请求失败（HTTP {status}）",
   Pin: "钉住",
@@ -218,21 +218,20 @@ export const common = {
   "This cannot be saved for the project: its working directory is not known. Open a session of the project first.":
     "无法保存到当前项目：没有工作区 ID，请先打开一个项目会话。",
   "{method}: CAPABILITY_UNSUPPORTED (not available on this server)":
-    "{method}: CAPABILITY_UNSUPPORTED (服务端暂不支持 / Unavailable on server)",
+    "{method}: CAPABILITY_UNSUPPORTED（服务端暂不支持）",
   "The new window failed: {error}": "换窗失败：{error}",
   "unknown error": "未知错误",
   "New windows inside a Claude turn are off": "Claude 回合内换窗未启用",
-  "AGY is starting": "AGY 启动中 / AGY starting",
-  "The session was rebuilt with the earlier context": "已用回退上下文重建会话 / Rebuilt session with rewind context",
-  "The model was changed and the session rebuilt": "已切换模型并重建会话 / Switched model and rebuilt session",
-  "A new session started with the context so far": "已新建会话并带上下文前缀 / Started new session with context prefix",
-  "The context of the AGY session was rebuilt": "已重建 AGY 会话上下文 / Rebuilt AGY session context",
-  "The AGY route was changed and the context rebuilt": "已切换 AGY 路由并重建上下文 / Switched AGY route",
+  "AGY is starting": "AGY 启动中",
+  "The session was rebuilt with the earlier context": "已用回退上下文重建会话",
+  "The model was changed and the session rebuilt": "已切换模型并重建会话",
+  "A new session started with the context so far": "已新建会话并带上下文前缀",
+  "The context of the AGY session was rebuilt": "已重建 AGY 会话上下文",
+  "The AGY route was changed and the context rebuilt": "已切换 AGY 路由并重建上下文",
   "default (the default directory)": "default（默认工作区）",
   "{path} (does not exist)": "{path}（目录不存在）",
   "Enter the path of the working directory": "请输入工作目录路径",
-  "The provider is tried again ({attempt} of {max})":
-    "上游重试中（第 {attempt}/{max} 次） / Retrying ({attempt}/{max})",
+  "The provider is tried again ({attempt} of {max})": "上游重试中（第 {attempt}/{max} 次）",
   Done: "已完成",
   "{n} entries": "{n} 条",
   "Cache time left": "提示缓存剩余",
