@@ -12,28 +12,48 @@ use harness_types::{
     WireRequest,
 };
 use serde_json::Value;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 /// The events of one answer, with a pause between any two of them.
 struct Script {
     events: Vec<ModelEvent>,
     pause: Duration,
+    /// What comes after the first event waits for this.
+    gate: Option<oneshot::Receiver<()>>,
 }
 
 impl Script {
     fn text(chunks: &[&str], pause: Duration) -> Self {
         let mut events: Vec<_> = chunks.iter().map(|text| ModelEvent::TextDelta { text: (*text).to_owned() }).collect();
         events.push(ModelEvent::Finished { finish_reason: "stop".to_owned(), native_finish_reason: None });
-        Self { events, pause }
+        Self { events, pause, gate: None }
+    }
+
+    /// An answer as a real provider ends it.
+    fn answer(chunks: &[&str]) -> Self {
+        let mut script = Self::text(chunks, Duration::from_millis(45));
+        script.events.pop();
+        script.events.push(FakeModel::usage_event());
+        script.events.push(ModelEvent::Finished {
+            finish_reason: "stop".to_owned(),
+            native_finish_reason: Some("end_turn".to_owned()),
+        });
+        script
     }
 
     fn play(self) -> ModelStream {
-        let Self { events, pause } = self;
+        let Self { events, pause, gate } = self;
         let left = VecDeque::from(events);
-        Box::pin(stream::unfold((left, Duration::ZERO), move |(mut left, wait)| async move {
+        Box::pin(stream::unfold((left, gate, false), move |(mut left, mut gate, started)| async move {
             let event = left.pop_front()?;
-            tokio::time::sleep(wait).await;
-            Some((Ok(event), (left, pause)))
+            if started {
+                tokio::time::sleep(pause).await;
+                if let Some(gate) = gate.take() {
+                    let _ = gate.await;
+                }
+            }
+            Some((Ok(event), (left, gate, true)))
         }))
     }
 }
@@ -42,7 +62,7 @@ impl Script {
 #[derive(Default)]
 pub struct FakeModel {
     requests: Mutex<Vec<PreparedRequest>>,
-    turns: Mutex<VecDeque<Script>>,
+    turns: Mutex<VecDeque<Result<Script, ProviderError>>>,
     prefetches: Mutex<VecDeque<Script>>,
     calls: AtomicU32,
 }
@@ -54,14 +74,20 @@ impl FakeModel {
 
     /// The next turn answers with this text, slowly enough to see the parts arrive.
     pub fn push_text(&self, chunks: &[&str]) {
-        let mut script = Script::text(chunks, Duration::from_millis(45));
-        script.events.pop();
-        script.events.push(Self::usage_event());
-        script.events.push(ModelEvent::Finished {
-            finish_reason: "stop".to_owned(),
-            native_finish_reason: Some("end_turn".to_owned()),
-        });
-        self.turns.lock().unwrap().push_back(script);
+        self.turns.lock().unwrap().push_back(Ok(Script::answer(chunks)));
+    }
+
+    /// The next turn says the first part. The rest waits until something is sent, or the sender is gone.
+    pub fn push_held(&self, first: &str, rest: &str) -> oneshot::Sender<()> {
+        let (go_on, gate) = oneshot::channel();
+        self.turns.lock().unwrap().push_back(Ok(Script { gate: Some(gate), ..Script::answer(&[first, rest]) }));
+        go_on
+    }
+
+    /// The provider refuses the next request, and would refuse it again.
+    pub fn push_refusal(&self) {
+        let error = ProviderError::Transport { message: "HTTP 400: refused by the test".to_owned(), retryable: false };
+        self.turns.lock().unwrap().push_back(Err(error));
     }
 
     /// The next step only calls this tool.
@@ -82,7 +108,7 @@ impl FakeModel {
     }
 
     pub fn push_events(&self, events: Vec<ModelEvent>, pause: Duration) {
-        self.turns.lock().unwrap().push_back(Script { events, pause });
+        self.turns.lock().unwrap().push_back(Ok(Script { events, pause, gate: None }));
     }
 
     /// The requests since the last call.
@@ -119,8 +145,11 @@ impl RequestProvider for FakeModel {
             let next = self.prefetches.lock().unwrap().pop_front();
             next.unwrap_or_else(|| Script::text(&[r#"{"action":"pass"}"#], Duration::from_millis(5)))
         } else {
-            let next = self.turns.lock().unwrap().pop_front();
-            next.unwrap_or_else(|| Script::text(&["default-part1 ", "default-part2"], Duration::from_millis(40)))
+            match self.turns.lock().unwrap().pop_front() {
+                Some(Ok(script)) => script,
+                Some(Err(error)) => return Box::pin(std::future::ready(Err(error))),
+                None => Script::text(&["default-part1 ", "default-part2"], Duration::from_millis(40)),
+            }
         };
         // A script may only call what the request offers.
         let offered = request.payload["tools"].as_array();

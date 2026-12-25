@@ -1,15 +1,19 @@
 //! Helpers that several tests use.
 
 mod chat;
+mod client;
 mod fake_model;
 mod free_port;
+mod http_model;
 mod program;
 mod rpc;
 mod server;
 
 pub use chat::{gseq, Chat};
+pub use client::Client;
 pub use fake_model::FakeModel;
 pub use free_port::free_port;
+pub use http_model::http_model;
 pub use program::Program;
 pub use rpc::{
     cmd_env, command, connect_token, connect_ws, hello, http_raw, local, pair_web, rpc_call, rpc_result, WsConn,
