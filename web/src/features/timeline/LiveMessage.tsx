@@ -15,6 +15,7 @@ export function LiveMessage(props: { id: string; block: LiveBlock; thinkingScrol
       <Thinking
         reasoning={props.block.reasoning}
         live
+        tokens={props.block.thinking_tokens}
         foldId={thinkingFoldId(props.id)}
         scrollPositions={props.thinkingScroll}
       />

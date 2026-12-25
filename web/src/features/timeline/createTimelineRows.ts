@@ -91,7 +91,9 @@ function createOrder(source: TimelineSource) {
   /** What streams in without a durable part so far. */
   const live = createMemo(() => {
     const { partMessageIds } = projection();
-    const shown = source.live.filter((b) => !partMessageIds.has(b.message_id) && (!!b.text || !!b.reasoning));
+    const shown = source.live.filter(
+      (b) => !partMessageIds.has(b.message_id) && (!!b.text || !!b.reasoning || !!b.thinking_tokens),
+    );
     return new Map(shown.map((b) => [b.message_id, b]));
   });
   const pending = createMemo(() => pendingTurnTails(projection(), source.live));

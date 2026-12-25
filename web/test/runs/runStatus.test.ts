@@ -185,11 +185,31 @@ test("tools without a run id count for the run that started", () => {
   const r = runActivity([...base, tool, settled, think], "r1");
   assert.equal(r.activity, "思考中");
   assert.equal(r.lastOutputAtMs, 400);
-  assert.equal(runActivity([...base, tool, settled], "r1", 3).activity, "等待3 个子代理");
   assert.equal(runActivity([], "r1").lastOutputAtMs, null);
   assert.equal(formatElapsed(1705), "28 分 25 秒");
   assert.equal(idleBackgroundNote(false, 9), "空闲 · 9 个子代理在后台运行");
   assert.equal(idleBackgroundNote(true, 9), null);
+});
+
+test("between its tools a run thinks, whatever runs in the background", () => {
+  restartEvents();
+  const events = [
+    nextEvent("run.started", { input_ids: [] }, "r-back", 100),
+    nextEvent("job.changed", { job_id: "j1", state: "running" }, undefined, 110),
+    nextEvent("tool.state", { call_id: "c1", name: "subagent", state: "running" }, undefined, 200),
+    nextEvent("tool.state", { call_id: "c1", name: "subagent", state: "completed" }, undefined, 300),
+  ];
+  assert.equal(runActivity(events, "r-back").activity, "思考中");
+});
+
+test("a model that counts thinking tokens after a text thinks, and does not write", () => {
+  restartEvents();
+  const events = [
+    nextEvent("run.started", { input_ids: [] }, "r-again", 100),
+    nextEvent("message.part", { message_id: "m", kind: "text", text: "先看日志。" }, "r-again", 200),
+  ];
+  assert.equal(runActivity(events, "r-again").activity, "输出正文");
+  assert.equal(runActivity(events, "r-again", true).activity, "思考中");
 });
 
 test("keepalive and usage events do not count as output", () => {

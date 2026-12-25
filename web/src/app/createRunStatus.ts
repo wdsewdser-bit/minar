@@ -29,7 +29,6 @@ export function createRunStatus(deps: {
   >;
   bootstrap: Pick<ReturnType<typeof createRpcBootstrap>, "checkWaitExpired" | "providerStatus">;
   currentTarget: () => TierBindingTarget;
-  runningSubagents: () => number;
   nowMs: () => number;
 }) {
   const {
@@ -43,7 +42,7 @@ export function createRunStatus(deps: {
     activeRunId,
     activeEvents,
   } = deps;
-  const { liveBlockList, pendingPermissions, composer, bootstrap, currentTarget, runningSubagents, nowMs } = deps;
+  const { liveBlockList, pendingPermissions, composer, bootstrap, currentTarget, nowMs } = deps;
   const waitingSince = createMemo(() => {
     const sid = activeSessionId();
     return sid ? waitingSinceMs(activeEvents(), activeRunId(), composer.sendingSince()[sid]) : null;
@@ -56,8 +55,8 @@ export function createRunStatus(deps: {
     const rid = activeRunId();
     const live = liveBlockList();
     const phase = runPhaseLabel(evs, rid, live.length > 0, latestLiveBlockSeq(live));
-    const act = runActivity(evs, rid, runningSubagents());
     const liveProg = liveThinkingProgress(live);
+    const act = runActivity(evs, rid, liveProg.thinkingTokens !== null);
     const lastOutputAtMs =
       act.lastOutputAtMs === null
         ? liveProg.lastLiveAtMs
