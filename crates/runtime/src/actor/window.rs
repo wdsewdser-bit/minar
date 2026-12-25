@@ -57,6 +57,15 @@ pub(super) enum Boundary {
     Notes,
     /// The step of a native run was ended, maybe because its model asked for a new window.
     NativeStep,
+    /// The provider refused the step of a native run, and its conversation keeps what was refused.
+    Refused,
+}
+
+impl Boundary {
+    /// A client ran the step. It is over, so the next one can begin with a new conversation.
+    fn of_native_run(self) -> bool {
+        matches!(self, Self::NativeStep | Self::Refused)
+    }
 }
 
 impl<B, T> SessionActor<B, T>
@@ -299,12 +308,14 @@ where
         // The completed step owns the usage sample, even when an effort tool has already changed the router's target
         // for the next step.
         let provider = &turn.step_provider_id;
-        if self.is_claude_window(provider) {
-            return None;
-        }
         let engine = self.tower_engine.as_ref()?;
-        let (cut, cancelled) = (at == Boundary::NativeStep, turn.cancel.is_cancelled());
-        let can_change = if cut { !cancelled } else { limit.is_some() || (!cancelled && self.owns_tool_loop(turn)) };
+        let cancelled = turn.cancel.is_cancelled();
+        let can_change = match at {
+            Boundary::NativeStep => !cancelled,
+            Boundary::Refused => !cancelled && self.features.enable_skeletal_handoff,
+            Boundary::Tools | Boundary::Notes if self.is_claude_window(provider) => false,
+            Boundary::Tools | Boundary::Notes => limit.is_some() || (!cancelled && self.owns_tool_loop(turn)),
+        };
         if !can_change {
             return None;
         }
@@ -321,8 +332,9 @@ where
         let decision = engine.evaluate_handoff(input_tokens, &self.features, &caps, None);
         let auto_force = limit.is_some() || engine.config().auto_handoff_on_force;
         let reason = match decision.action {
+            _ if at == Boundary::Refused => Some(HandoffReason::SafetyBlock),
             // The step did not end for a full window, so only a request of the model counts.
-            _ if cut => None,
+            _ if at == Boundary::NativeStep => None,
             HandoffAction::ForceHandoff { reason } if auto_force => Some(reason),
             HandoffAction::MicroWindowRebuild if auto_force => Some(HandoffReason::AgyMicroWindow),
             HandoffAction::Urge if at == Boundary::Notes && limit.is_some_and(|n| turn.rollovers < n) => {
@@ -347,7 +359,7 @@ where
         boundary: &StepBoundary,
         at: Boundary,
     ) -> Option<WindowBoundary> {
-        let can_change = at == Boundary::NativeStep || self.owns_tool_loop(turn);
+        let can_change = at.of_native_run() || self.owns_tool_loop(turn);
         if !self.features.enable_skeletal_handoff || !can_change {
             return None;
         }
@@ -452,5 +464,6 @@ pub(super) fn handoff_reason_label(reason: HandoffReason) -> &'static str {
         HandoffReason::ForceThreshold => "force_threshold",
         HandoffReason::CacheExpired => "cache_expired",
         HandoffReason::AgyMicroWindow => "agy_micro_window",
+        HandoffReason::SafetyBlock => "safety_block",
     }
 }

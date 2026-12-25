@@ -24,6 +24,14 @@ fn answers(conversation: &str, text: &str) -> (Vec<String>, Duration) {
     (vec![agy_init_line(conversation), agy_result_line(conversation, text)], Duration::ZERO)
 }
 
+/// A process that says `text`, and whose request is then refused.
+fn is_refused(conversation: &str, text: &str) -> (Vec<String>, Duration) {
+    let (mut lines, _) = waits(conversation, text, 90);
+    let result = json!({"conversation_id":conversation, "status":"ERROR", "error":"safeguards flagged this message"});
+    lines.push(json!({"event":"result", "result":result}).to_string());
+    (lines, Duration::ZERO)
+}
+
 fn progress(next_step: &str) -> Value {
     json!({"task_id":"parser", "title":"Parser", "status":"in_progress", "text":"The lexer is done", "next_step":next_step})
 }
@@ -175,4 +183,19 @@ async fn a_user_who_stops_the_turn_gets_no_new_window() {
     });
     assert_eq!(s.f.events(&s.sid, "run.finished")[0]["status"], "cancelled");
     assert_eq!((s.mock.call_count(), s.said()), (1, vec![json!("Looking.")]));
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_request_goes_on_in_a_new_conversation() {
+    let s = Session::new().await;
+    s.send("go", "Fix the parser", vec![is_refused("first", "Looking."), answers("second", "Done.")]).await;
+    s.f.runs_finish(&s.sid, 1).await;
+    assert_eq!(s.f.events(&s.sid, "run.finished")[0]["status"], "succeeded");
+    assert_eq!(s.mock.call_count(), 2);
+    assert!(!s.mock.last_argv().contains("--conversation"), "{}", s.mock.last_argv());
+    let prompt = s.mock.stdin.lock().unwrap()[1].clone();
+    assert!(prompt.contains("Fix the parser") && !prompt.contains("Looking."), "{prompt}");
+    assert_eq!(s.said(), ["Done."]);
+    let warnings = s.f.events(&s.sid, "provider.warning");
+    assert_eq!(warnings.iter().filter(|w| w["code"] == "SAFETY_BLOCK_RETRY").count(), 1, "{warnings:?}");
 }

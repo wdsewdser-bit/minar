@@ -1,5 +1,6 @@
 //! What happens when the provider's safety classifier blocks a reply.
 
+use super::window::Boundary;
 use super::*;
 use harness_types::WindowMode;
 
@@ -14,10 +15,9 @@ where
     T: ToolRunner,
 {
     /// Prepares another try after a refused step, which said `text` and `reasoning`. Returns false when the turn must
-    /// end. The classifier judges the whole window: where the actor owns it, the next request leaves the refused step
-    /// out, but a native conversation keeps it, so the next try needs a new one. The turn goes on and never starts
-    /// again: what its tools did stays in the history or in the ledger of the bridge.
-    pub(super) fn safety_retry_or_stop(&mut self, turn: &mut ActiveTurn, text: &str, reasoning: &str) -> bool {
+    /// end. The turn goes on and never starts again: what its tools did stays in the history or in the ledger of the
+    /// bridge.
+    pub(super) async fn safety_retry_or_stop(&mut self, turn: &mut ActiveTurn, text: &str, reasoning: &str) -> bool {
         if self.safety_window_switched {
             turn.warn(SAFETY_RETRY_EXHAUSTED_CODE, "新窗口仍被拦截，已停止；建议检查任务内容或开新会话 / Still blocked in the new window; stopped. Review the task or start a new session".into());
             return false;
@@ -34,25 +34,15 @@ where
             );
             return false;
         }
-        let window_mode = self
-            .backend
-            .channel(&self.session_id, &turn.step_provider_id)
-            .map_or(WindowMode::Actor, ChannelKind::window_mode);
-        let (notice, message) = match window_mode {
-            WindowMode::Actor => {
-                self.backend.discard_step_output(&turn.run_id, text, reasoning);
-                (SAFETY_BLOCK_NOTICE_API, format!("回复被安全分类器拦截，已丢弃被拦步骤并重试（第 {k} 次） / Reply blocked by the safety classifier; blocked step dropped, retrying (attempt {k})"))
-            }
-            WindowMode::ClaudeSdk if self.can_switch_native_window() => {
-                self.backend.arm_safety_window_switch(&self.session_id);
-                self.safety_switch_pending = true;
-                (SAFETY_BLOCK_NOTICE_WINDOW, format!("回复被安全分类器拦截，已切换新窗口后重试（第 {k} 次） / Reply blocked by the safety classifier; retrying in a new window (attempt {k})"))
-            }
-            WindowMode::ClaudeSdk | WindowMode::BetweenTurns => {
+        let (notice, message) = match self.leave_refused_step(turn).await {
+            Some(Leave::Step) => (SAFETY_BLOCK_NOTICE_API, format!("回复被安全分类器拦截，已丢弃被拦步骤并重试（第 {k} 次） / Reply blocked by the safety classifier; blocked step dropped, retrying (attempt {k})")),
+            Some(Leave::Window) => (SAFETY_BLOCK_NOTICE_WINDOW, format!("回复被安全分类器拦截，已切换新窗口后重试（第 {k} 次） / Reply blocked by the safety classifier; retrying in a new window (attempt {k})")),
+            None => {
                 turn.warn(SAFETY_RETRY_EXHAUSTED_CODE, "回复被安全分类器拦截，且当前无法切换新窗口，已停止自动重试 / Reply blocked by the safety classifier and a new window is unavailable; automatic retry stopped".into());
                 return false;
             }
         };
+        self.backend.discard_step_output(&turn.run_id, text, reasoning);
         turn.safety_retries = k;
         self.safety_retry_count = k;
         self.push_note(turn, "safety_block", notice.into());
@@ -60,9 +50,31 @@ where
         true
     }
 
-    fn can_switch_native_window(&self) -> bool {
-        self.features.enable_claude_in_turn_handoff
-            && self.features.enable_skeletal_handoff
-            && self.tower_engine.is_some()
+    /// The classifier judges the whole window. Where the actor calls the tools, its next request leaves the refused step
+    /// out. A client keeps the step in its conversation, so the next try needs a new window. `None`: there is none.
+    async fn leave_refused_step(&mut self, turn: &mut ActiveTurn) -> Option<Leave> {
+        let channel = self.backend.channel(&self.session_id, &turn.step_provider_id);
+        let Some(channel) = channel.filter(|channel| channel.calls_tools_itself()) else {
+            return Some(Leave::Step);
+        };
+        self.tower_engine.as_ref()?;
+        if channel.window_mode(self.features.changes_window_in_turn()) == WindowMode::ClaudeSdk {
+            self.backend.arm_safety_window_switch(&self.session_id);
+            self.safety_switch_pending = true;
+            return Some(Leave::Window);
+        }
+        match self.maybe_roll_over(turn, Boundary::Refused).await {
+            Ok(changed) => self.safety_window_switched = changed,
+            Err(error) => turn.notify("HANDOFF_PERSIST_ERROR", error.to_string()),
+        }
+        self.safety_window_switched.then_some(Leave::Window)
     }
+}
+
+/// What the next try after a refusal leaves behind.
+enum Leave {
+    /// The refused step.
+    Step,
+    /// The whole window.
+    Window,
 }

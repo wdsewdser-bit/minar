@@ -13,6 +13,8 @@ pub enum HandoffReason {
     ForceThreshold,
     CacheExpired,
     AgyMicroWindow,
+    /// The provider refused what the window holds.
+    SafetyBlock,
 }
 
 /// Evaluated handoff action.

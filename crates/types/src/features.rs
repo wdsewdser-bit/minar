@@ -292,6 +292,11 @@ impl HarnessFeatures {
         *self = serde_json::from_value(Value::Object(mine)).expect("merged features stay valid");
     }
 
+    /// Whether the window of a running turn may change. Otherwise the next window begins with the next turn.
+    pub fn changes_window_in_turn(&self) -> bool {
+        self.enable_skeletal_handoff && self.enable_claude_in_turn_handoff
+    }
+
     /// Resolve effective image TTL turns.
     pub fn effective_image_ttl_turns(&self, config_ttl: u64) -> u64 {
         if self.image_ttl_turns != DEFAULT_IMAGE_TTL_TURNS {

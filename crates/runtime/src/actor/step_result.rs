@@ -137,7 +137,7 @@ where
         }
         let message = error.to_string();
         if StopClass::is_safety_error(&message) {
-            if self.safety_retry_or_stop(&mut turn, &text, &reasoning_text) {
+            if self.safety_retry_or_stop(&mut turn, &text, &reasoning_text).await {
                 self.go_on(turn).await;
                 return;
             }

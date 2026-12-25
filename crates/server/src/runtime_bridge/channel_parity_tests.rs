@@ -8,8 +8,10 @@ use super::*;
 use harness_providers::{ClaudeBridgeConfig, ClaudeChannel};
 use harness_types::features::ToolSurfaceMode;
 use std::collections::BTreeMap;
+use std::path::Path;
 
 mod ledger;
+mod new_window;
 mod windows;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,7 +53,7 @@ impl Case {
     }
 
     fn switches_inside_a_turn(&self) -> bool {
-        self.features.enable_skeletal_handoff && self.features.enable_claude_in_turn_handoff
+        self.features.changes_window_in_turn()
     }
 
     fn switches_only_between_turns(&self) -> bool {
@@ -244,6 +246,29 @@ impl Channels {
         });
         bridge.set_channel(claude_channel(channel));
         self.f.service.registry.set_claude_bridge(Arc::new(bridge));
+    }
+
+    /// Claude on this channel with a bridge that runs `script`, in a directory of its own.
+    fn use_script(&self, channel: Channel, dir: &Path, script: &str) -> Arc<ClaudeBridge> {
+        std::fs::create_dir_all(dir).unwrap();
+        let file = dir.join("model.mjs");
+        std::fs::write(&file, script).unwrap();
+        let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
+            bridge_script: Some(file),
+            auto_strip_tail_on_idle: false,
+            ..Default::default()
+        }));
+        bridge.set_channel(claude_channel(channel));
+        self.f.service.registry.set_claude_bridge(bridge.clone());
+        bridge
+    }
+
+    /// A new session that lets its window change inside a turn, or only between two.
+    async fn open_with(&self, channel: Channel, name: &str, in_turn: bool) -> String {
+        let sid = self.open(channel, name, false).await;
+        let switch = json!({"scope": "session", "id": sid, "patch": {"enable_claude_in_turn_handoff": in_turn}});
+        self.f.service.features_set(&self.f.admin, command(&format!("{sid}-switch"), switch)).await.unwrap();
+        sid
     }
 
     /// A new session on this channel. It takes the switches of the machine.

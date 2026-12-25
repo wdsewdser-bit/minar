@@ -49,6 +49,18 @@ async fn simulate_bridge_switch(handle: &SessionActorHandle, run: &str, old: &st
         .unwrap();
 }
 
+const SAFEGUARDS: &str = "API Error: the safeguards flagged this message (https://www.anthropic.com/legal/aup).";
+
+/// The clients that keep their conversation by themselves, and with it a refused step, and whether the session lets its
+/// window change inside a turn. The bridge of the Claude SDK opens the new window itself while it does.
+const CLIENTS: [(ChannelKind, bool); 5] = [
+    (ChannelKind::ClaudeSdk, false),
+    (ChannelKind::ClaudeInteractive, false),
+    (ChannelKind::ClaudeInteractive, true),
+    (ChannelKind::AgyCli, false),
+    (ChannelKind::AgyCli, true),
+];
+
 /// A session on the Claude SDK that can move to a new window inside a turn.
 async fn safety_handoff_fixture(
     sid: &str,
@@ -58,6 +70,15 @@ async fn safety_handoff_fixture(
 }
 
 fn fixture_on(
+    channel: ChannelKind,
+    sid: &str,
+    scripts: Vec<FakeStepScript>,
+) -> (TempDir, Arc<FakeBackend>, Arc<FakeToolRunner>, SessionActorHandle) {
+    fixture_with(HarnessFeatures::default(), channel, sid, scripts)
+}
+
+fn fixture_with(
+    features: HarnessFeatures,
     channel: ChannelKind,
     sid: &str,
     scripts: Vec<FakeStepScript>,
@@ -72,7 +93,7 @@ fn fixture_on(
     caps.rewind_available = true;
     let backend = Arc::new(FakeBackend::new(caps).with_channel(channel));
     backend.push_scripts(scripts);
-    let mut cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), one_provider_router(&sid))
+    let mut cfg = SessionActorConfig::new(sid.clone(), features, one_provider_router(&sid))
         .with_store(store)
         .with_workspace(wid, root)
         .with_context_config(test_context_config(200_000, ContextLimits::default()));
@@ -341,21 +362,62 @@ async fn safety_block_after_tool_is_not_replayed() {
 }
 
 #[tokio::test]
-async fn bridge_safeguards_error_without_window_support_stops_with_reason() {
-    // Vanilla features have no in-turn window switch: retrying in the same native window cannot help, so stop.
-    let backend = Arc::new(FakeBackend::default().with_channel(ChannelKind::ClaudeSdk));
-    backend.push_scripts([bridge_safeguards_error(), FakeStepScript::text("must not run")]);
-    let actor =
-        spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), Arc::new(FakeToolRunner::new()));
-    let outcome = actor.submit_turn(TurnRequest::new("do it")).await.unwrap();
-    assert_eq!(outcome.status, RunStatus::Failed);
-    assert_eq!(backend.recorded_requests().len(), 1);
-    assert_eq!(backend.safety_window_arms(), 0);
-    assert_eq!(warning_codes(&outcome.events), vec!["SAFETY_BLOCK_RETRY_EXHAUSTED"]);
-    assert!(outcome
-        .events
-        .iter()
-        .any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. } if message.contains("无法切换新窗口"))));
+async fn a_refusal_on_a_client_ends_the_turn_where_the_session_never_changes_its_window() {
+    // Another try in the same native window cannot help.
+    for channel in [ChannelKind::ClaudeSdk, ChannelKind::ClaudeInteractive, ChannelKind::AgyCli] {
+        let backend = Arc::new(FakeBackend::default().with_channel(channel));
+        backend.push_scripts([bridge_safeguards_error(), FakeStepScript::text("must not run")]);
+        let tools = Arc::new(FakeToolRunner::new());
+        let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools);
+        let outcome = actor.submit_turn(TurnRequest::new("do it")).await.unwrap();
+        assert_eq!(outcome.status, RunStatus::Failed, "{channel:?}");
+        assert_eq!(backend.recorded_requests().len(), 1, "{channel:?}");
+        assert_eq!(backend.safety_window_arms(), 0, "{channel:?}");
+        assert_eq!(warning_codes(&outcome.events), ["SAFETY_BLOCK_RETRY_EXHAUSTED"], "{channel:?}");
+        assert!(outcome.events.iter().any(
+            |e| matches!(e, PersistentEvent::ProviderWarning { message, .. } if message.contains("无法切换新窗口"))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_on_a_client_that_keeps_its_conversation_goes_on_in_a_new_window() {
+    for (channel, enable_claude_in_turn_handoff) in CLIENTS {
+        for blocked in
+            [blocked_after("PARTIAL-BLOCKED-TEXT", SAFEGUARDS), refusal_script("PARTIAL-BLOCKED-TEXT", "refusal", None)]
+        {
+            let case = format!("{channel:?}, in a turn: {enable_claude_in_turn_handoff}");
+            let features = HarnessFeatures { enable_claude_in_turn_handoff, ..HarnessFeatures::default() };
+            let scripts = vec![blocked, FakeStepScript::text("continued")];
+            let (_tmp, backend, _tools, handle) = fixture_with(features, channel, "safety-client", scripts);
+            let out = handle.submit_turn(TurnRequest::new("do it")).await.unwrap();
+            assert_eq!((out.status, out.assistant_text.as_str()), (RunStatus::Succeeded, "continued"), "{case}");
+            assert_eq!(warning_codes(&out.events), ["SAFETY_BLOCK_RETRY"], "{case}");
+            let windows = out.events.iter().filter(|e| matches!(e, PersistentEvent::ContextActivated { .. }));
+            assert_eq!(windows.count(), 1, "{case}");
+            assert_eq!(backend.safety_window_arms(), 0, "{case}: no bridge can open the window");
+            let requests = backend.recorded_requests();
+            assert_eq!(requests.len(), 2, "{case}");
+            let sent = format!("{:?} {:?}", requests[1].system_layers, requests[1].messages);
+            assert!(sent.contains("do it") && sent.contains("you are now in a new window"), "{case}: {sent}");
+            assert!(!sent.contains("PARTIAL-BLOCKED-TEXT"), "{case}: {sent}");
+            handle.shutdown().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_second_refusal_in_the_new_window_of_a_client_ends_the_turn() {
+    for (channel, enable_claude_in_turn_handoff) in CLIENTS {
+        let features = HarnessFeatures { enable_claude_in_turn_handoff, ..HarnessFeatures::default() };
+        let scripts = vec![safeguards_error(), safeguards_error(), FakeStepScript::text("must not run")];
+        let (_tmp, backend, _tools, handle) = fixture_with(features, channel, "safety-client-twice", scripts);
+        let out = handle.submit_turn(TurnRequest::new("do it")).await.unwrap();
+        assert_eq!((out.status, backend.recorded_requests().len()), (RunStatus::Failed, 2), "{channel:?}");
+        let codes = warning_codes(&out.events);
+        assert_eq!(codes, ["SAFETY_BLOCK_RETRY", "SAFETY_BLOCK_RETRY_EXHAUSTED"], "{channel:?}");
+        handle.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -410,7 +472,6 @@ async fn a_block_that_comes_as_an_error_only_drops_the_step_where_the_actor_owns
         "HTTP 400: The response was filtered due to the prompt triggering Azure OpenAI's content management policy.";
     const FLAGGED: &str =
         "HTTP 400: Your request was flagged as potentially violating our usage policy (code: invalid_prompt)";
-    const SAFEGUARDS: &str = "API Error: the safeguards flagged this message (https://www.anthropic.com/legal/aup).";
     for (channel, message) in [
         (ChannelKind::Anthropic, SAFEGUARDS),
         (ChannelKind::Responses, FLAGGED),

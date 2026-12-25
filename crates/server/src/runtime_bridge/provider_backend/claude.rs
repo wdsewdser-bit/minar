@@ -128,15 +128,13 @@ impl TurnTools {
             None => None,
         };
         let mistake_notes = step.store().is_some_and(machine_mistake_notes_enabled);
-        let hands_over = features.as_ref().filter(|features| {
-            !interactive
-                && features.enable_claude_in_turn_handoff
-                && features.enable_skeletal_handoff
-                && (agent_turn || plan.auto_handoff.is_some())
-        });
-        let pinned = hands_over.and_then(|features| {
+        let in_turn = features
+            .as_ref()
+            .filter(|features| features.changes_window_in_turn() && (agent_turn || plan.auto_handoff.is_some()));
+        let (by_bridge, by_actor) = if interactive { (None, None) } else { (in_turn, None) };
+        let pinned = by_bridge.and_then(|features| {
             let (tools, mistake_trial) =
-                bridge_mcp.pin_window_tools(sid, &catalog, plan.channel.window_mode(), mistake_notes)?;
+                bridge_mcp.pin_window_tools(sid, &catalog, plan.channel.window_mode(true), mistake_notes)?;
             Some((features, tools, mistake_trial))
         });
         let mut window_catalog = None;
@@ -167,7 +165,7 @@ impl TurnTools {
             }
             None => {
                 let window;
-                (catalog, window) = step.window_of_client(catalog, None).await;
+                (catalog, window) = step.window_of_client(catalog, by_actor).await;
                 window
             }
         };
