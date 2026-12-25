@@ -262,6 +262,9 @@ impl ClaudeRunningBatch {
 #[derive(Clone)]
 pub(super) struct ActiveClaudeTurn {
     pub(super) control: TurnControl,
+    /// Whether the bridge can hold the turn at a hook, so that another process goes on with it. The command line has no
+    /// such hook.
+    pub(super) can_park: bool,
     /// The deploy that parked the turn, if one did.
     pub(super) parked: Arc<tokio::sync::watch::Sender<Option<u64>>>,
     pub(super) process: Arc<BridgeProcessClient>,

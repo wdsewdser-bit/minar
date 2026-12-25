@@ -81,18 +81,10 @@ async fn hot_native_deployer_continues_one_run_after_writer_handoff() {
     assert_eq!(f.model.requests.lock().unwrap().len(), 1, "old brain sent a follow-up after arming");
     old.hot_commit_detach(43, &manifest).await.unwrap();
 
-    let dispatcher = Dispatcher::new(old.store.clone()).unwrap();
-    let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()));
-    registry.register(test_provider());
-    registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
-    registry.bridge_mcp().set_hot_deployer(|_, _| Box::pin(async { Err("must not replay deploy".into()) }));
-    let new = Arc::new(RuntimeService::assemble_pre_resume(
-        old.store.clone(),
-        dispatcher,
-        registry,
-        old.default_bindings.lock().unwrap().clone(),
-    ));
-    f.restarts.lock().unwrap().push(new.clone());
+    let new = f.successor(|registry| {
+        registry.register(test_provider());
+        registry.bridge_mcp().set_hot_deployer(|_, _| Box::pin(async { Err("must not replay deploy".into()) }));
+    });
     assert!(new.registry.get_provider("chatgpt").is_none(), "the successor skipped cold initialization");
     new.hot_bind_manifest(&manifest).await.unwrap();
     let builtin =
@@ -191,17 +183,7 @@ async fn hot_adopted_notification_turn_is_not_queued_again() {
     let manifest = old.hot_fence_manifest(47, &crate::HotWriteGate::default()).await.unwrap();
     old.hot_commit_detach(47, &manifest).await.unwrap();
 
-    let dispatcher = Dispatcher::new(old.store.clone()).unwrap();
-    let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()));
-    registry.register(test_provider());
-    registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
-    let new = Arc::new(RuntimeService::assemble_pre_resume(
-        old.store.clone(),
-        dispatcher,
-        registry,
-        old.default_bindings.lock().unwrap().clone(),
-    ));
-    f.restarts.lock().unwrap().push(new.clone());
+    let new = f.successor(|registry| registry.register(test_provider()));
     new.hot_bind_manifest(&manifest).await.unwrap();
     new.hot_attach_after_go(&manifest).await.unwrap();
     // Let the new worker look at the undelivered notice while the adopted run is still parked.
@@ -315,19 +297,11 @@ async fn exercise_persistent_hot_verdict(switched: bool) {
     assert!(packed["native_turns"][0]["persistent"].is_object());
     assert_eq!(f.model.requests.lock().unwrap().len(), 1);
     old.hot_commit_detach(59, &manifest).await.unwrap();
-    let dispatcher = Dispatcher::new(old.store.clone()).unwrap();
-    let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()));
-    registry.register(provider());
-    registry.chatgpt.set_test_account("persistent-owner");
-    registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
-    registry.bridge_mcp().set_hot_deployer(|_, _| Box::pin(async { Err("must not replay deploy".into()) }));
-    let new = Arc::new(RuntimeService::assemble_pre_resume(
-        old.store.clone(),
-        dispatcher,
-        registry,
-        old.default_bindings.lock().unwrap().clone(),
-    ));
-    f.restarts.lock().unwrap().push(new.clone());
+    let new = f.successor(|registry| {
+        registry.register(provider());
+        registry.chatgpt.set_test_account("persistent-owner");
+        registry.bridge_mcp().set_hot_deployer(|_, _| Box::pin(async { Err("must not replay deploy".into()) }));
+    });
     new.hot_bind_manifest(&manifest).await.unwrap();
     new.hot_attach_after_go(&manifest).await.unwrap();
     // Production GO primes the genuine native route; keep this acceptance offline.

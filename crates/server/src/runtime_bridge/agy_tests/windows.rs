@@ -84,7 +84,7 @@ impl Session {
     }
 
     /// What the model said, message by message.
-    fn said(&self) -> Vec<Value> {
+    pub(super) fn said(&self) -> Vec<Value> {
         let messages = self.f.events(&self.sid, "message.finalized");
         messages.iter().filter(|m| m["role"] == "assistant").map(|m| m["text"].clone()).collect()
     }

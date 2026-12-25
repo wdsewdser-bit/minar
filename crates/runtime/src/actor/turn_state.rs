@@ -278,6 +278,9 @@ macro_rules! active_turn {
             $( pub(super) $field: $ty, )*
             pub(super) fence: FenceSlot,
             pub(super) native_arm: Option<u64>,
+            /// The turn has asked for a deployment. The step of its command line client ends, so that the next one can say
+            /// what became of it.
+            pub(super) step_ends_for_deployment: bool,
             pub(super) pending_verdict: Option<String>,
             pub(super) input_control: Arc<crate::TurnInputControl>,
             pub(super) cancel_deadline: Option<tokio::time::Instant>,
@@ -315,7 +318,7 @@ macro_rules! active_turn {
                 cancel: CancellationToken, context_sample: Arc<std::sync::atomic::AtomicU64>,
                 observations: mpsc::Receiver<CacheRequestObservation>,
                 reply: Reply<TurnOutcome>) -> ActiveTurn {
-                ActiveTurn { $( $field: self.$field, )* phase, fence, native_arm: None, pending_verdict: None, input_control, cancel, context_sample, last_reported_sample: 0,
+                ActiveTurn { $( $field: self.$field, )* phase, fence, native_arm: None, step_ends_for_deployment: false, pending_verdict: None, input_control, cancel, context_sample, last_reported_sample: 0,
                     cache_observations: Some(observations), reply: Some(reply), dispatching: None, cancel_deadline: None, interrupted_text: String::new() }
             }
         }
@@ -486,6 +489,7 @@ impl ActiveTurn {
             window_start_notes: 0,
             fence: FenceSlot::default(),
             native_arm: None,
+            step_ends_for_deployment: false,
             pending_verdict: None,
             tool_boundary: false,
             input_control: Default::default(),

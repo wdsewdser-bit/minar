@@ -81,7 +81,7 @@ async fn pin_tools(
     let (endpoint, token, workspace) = bridge_mcp.session_env(&sid).map_err(protocol_error)?;
     // A child has only the tools of its own list.
     let root = step.child.is_none();
-    let options = CatalogOptions { effort: root, jobs: root, child_budget: root, claude_sdk: false };
+    let options = CatalogOptions { effort: root, jobs: root, child_budget: root };
     let catalog = bridge_mcp.pin_catalog(&sid, &request.tools_schema, options).map_err(protocol_error)?;
     let (catalog, line, window) = step.window_of_client(catalog, Some(features)).await;
     if let Some(line) = line {

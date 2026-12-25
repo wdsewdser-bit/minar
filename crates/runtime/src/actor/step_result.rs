@@ -153,8 +153,8 @@ where
         self.finish_turn(turn, RunStatus::Failed, Some(message)).await;
     }
 
-    /// The step was ended although nobody cancelled the turn. That is how a native run comes to a new window, and a
-    /// delegated one to an input.
+    /// The step was ended although nobody cancelled the turn. That is how a native run comes to a new window, a delegated
+    /// one to an input, and one that deploys to a stop before the switch.
     async fn on_step_cut(
         &mut self,
         mut turn: ActiveTurn,
@@ -168,7 +168,8 @@ where
             self.push_assistant_message(&mut turn, blocks, native_items);
         }
         let asked = self.maybe_roll_over(&mut turn, Boundary::NativeStep).await;
-        let failed = match asked.map(|asked| asked || self.next_input_joins(&turn)) {
+        let goes_on = |asked| asked || turn.step_ends_for_deployment || self.next_input_joins(&turn);
+        let failed = match asked.map(goes_on) {
             Ok(true) => {
                 append_paragraph(&mut turn.reasoning_text, &reasoning);
                 append_paragraph(&mut turn.assistant_text, &text);

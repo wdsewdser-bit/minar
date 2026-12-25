@@ -273,6 +273,39 @@ impl Fixture {
         self.restarts.lock().unwrap().push(Arc::clone(&svc));
         svc
     }
+    /// `deploy_hot` stops the turn that calls it before its next request, as the keeper makes it do, and deploys nothing.
+    pub(super) fn arm_on_deploy(&self, deploy: u64) {
+        let service = Arc::downgrade(&self.service);
+        self.service.registry.bridge_mcp().set_hot_deployer(move |sid, _| {
+            let service = service.clone();
+            Box::pin(async move {
+                service.upgrade().unwrap().hot_arm_session(&sid, deploy).await?;
+                Ok(json!({"ok": true, "status": "queued", "deploy_id": deploy}))
+            })
+        });
+    }
+    /// The process that takes over in a hot switch: made from the same store, before it takes anything. `register` gives it
+    /// its providers.
+    pub(super) fn successor(&self, register: impl FnOnce(&ProviderRegistry)) -> Arc<RuntimeService> {
+        let old = &self.service;
+        let dispatcher = Dispatcher::new(old.store.clone()).unwrap();
+        let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()));
+        registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
+        register(&registry);
+        let bindings = old.default_bindings.lock().unwrap().clone();
+        let new = Arc::new(RuntimeService::assemble_pre_resume(old.store.clone(), dispatcher, registry, bindings));
+        self.restarts.lock().unwrap().push(Arc::clone(&new));
+        new
+    }
+    /// Hands everything that runs over to a successor. The turns wait there for `hot_resume_native`.
+    pub(super) async fn hand_over(&self, deploy: u64, register: impl FnOnce(&ProviderRegistry)) -> Arc<RuntimeService> {
+        let manifest = self.service.hot_fence_manifest(deploy, &crate::HotWriteGate::default()).await.unwrap();
+        self.service.hot_commit_detach(deploy, &manifest).await.unwrap();
+        let new = self.successor(register);
+        new.hot_bind_manifest(&manifest).await.unwrap();
+        new.hot_attach_after_go(&manifest).await.unwrap();
+        new
+    }
     pub(super) fn events(&self, sid: &str, kind: &str) -> Vec<Value> {
         let events:Vec<Value>=self.service.store.read_with(|c| {
             let mut q=c.prepare("SELECT payload_json,seq FROM event WHERE stream_id=?1 AND type=?2 ORDER BY seq")?;

@@ -3,8 +3,9 @@
 
 use super::*;
 
-/// A Claude bridge. In its first window the model asks for a new one, or its request is refused. It writes down what it got.
-const MODEL: &str = r#"
+/// A Claude bridge. In its first step the model asks for a new window or for a deployment, or its request is refused. It
+/// writes down what it got.
+pub(super) const MODEL: &str = r#"
 import fs from 'node:fs';
 import readline from 'node:readline';
 const emit = message => console.log(JSON.stringify(message));
@@ -28,7 +29,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
   if (op !== 'send_turn') return;
   const turn = JSON.stringify(params);
   fs.appendFileSync(new URL('turns.jsonl', import.meta.url), turn + '\n');
-  const goes_on = ['Harness context handoff', 'you are now in a new window', 'the rollover budget is used up'];
+  const goes_on = ['Harness context handoff', 'you are now in a new window', 'the rollover budget is used up', 'THE VERDICT'];
   if (goes_on.some(part => turn.includes(part))) {
     say('Done.');
     return end('Done.', false);
@@ -43,11 +44,13 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     const body = JSON.stringify({ tool, arguments: args });
     return (await fetch(env.HARNESS_MCP_ENDPOINT, { method: 'POST', headers, body })).json();
   };
+  const note = (name, value) => fs.writeFileSync(new URL(name, import.meta.url), JSON.stringify(value));
+  if (turn.includes('Deploy it.')) return note('queued.json', { answer: await call('deploy_hot', { release_dir: process.cwd() }), session_id });
   const early = await call('context', { action: 'new' });
   await call('ledger_append', { task_id: 'measure', title: 'Measure it', status: 'in_progress',
     text: 'One half is done.', next_step: 'Measure the other half.' });
   const status = await call('context', { action: 'status' });
-  fs.writeFileSync(new URL('got.json', import.meta.url), JSON.stringify({ early, status }));
+  note('got.json', { early, status });
   await call('context', { action: 'new' });
 });
 "#;
@@ -69,7 +72,7 @@ async fn in_two_windows(channels: &Channels, channel: Channel, in_turn: bool, te
 }
 
 /// What the model said, message by message.
-fn said(f: &Fixture, sid: &str) -> Vec<Value> {
+pub(super) fn said(f: &Fixture, sid: &str) -> Vec<Value> {
     let messages = f.events(sid, "message.finalized");
     messages.iter().filter(|m| m["role"] == "assistant").map(|m| m["text"].clone()).collect()
 }

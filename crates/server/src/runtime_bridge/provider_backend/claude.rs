@@ -120,8 +120,8 @@ impl TurnTools {
             (Some(parent), _) => bridge_mcp.adopt_catalog(sid, parent).map(|()| parent.clone()),
             (None, Some(_)) => bridge_mcp.pin_tools(sid, schema),
             (None, None) => {
-                let (effort, sdk) = (plan.claude_supports_effort, !interactive);
-                let options = CatalogOptions { effort, jobs: true, child_budget: true, claude_sdk: sdk };
+                let effort = plan.claude_supports_effort;
+                let options = CatalogOptions { effort, jobs: true, child_budget: true };
                 bridge_mcp.pin_catalog(sid, schema, options)
             }
         }

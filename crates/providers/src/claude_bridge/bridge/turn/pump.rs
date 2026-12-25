@@ -42,6 +42,7 @@ impl StartedTurn {
         let parked = Arc::new(watch::channel(None).0);
         let active = ActiveClaudeTurn {
             control,
+            can_park: turn.channel == ClaudeChannel::Sdk,
             parked: Arc::clone(&parked),
             process: Arc::clone(&self.client),
             tool_cancel: turn.tool_cancel.clone(),

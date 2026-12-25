@@ -69,8 +69,6 @@ pub(crate) struct CatalogOptions {
     pub(crate) jobs: bool,
     /// Children open new windows by themselves: the model may say how many, and when the work of a child is done.
     pub(crate) child_budget: bool,
-    /// The Claude SDK drives the run: the service may be deployed.
-    pub(crate) claude_sdk: bool,
 }
 
 #[derive(Clone)]
@@ -211,8 +209,7 @@ impl BridgeMcpServer {
         if options.child_budget {
             advertise_subagent_rollover_budget(&mut tools, "inputSchema");
         }
-        if options.claude_sdk
-            && !reg.access.is_subagent
+        if !reg.access.is_subagent
             && !reg.access.disable_subagent
             && reg.tool_runner.readonly_tool_access().is_none()
             && self.inner.hot_deployer.lock().expect("hot deployer").is_some()

@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 mod agent_file;
 mod children;
 mod conversation;
+mod deploy;
 mod gateway;
 mod rewind;
 mod team;

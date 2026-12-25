@@ -97,10 +97,15 @@ where
         }
     }
 
+    /// Whether a command line client makes the requests of the turn: it reads its prompt only when its step starts.
+    pub(super) fn runs_in_client(&self, turn: &ActiveTurn) -> bool {
+        self.backend.input_boundary(&self.session_id, &turn.step_provider_id) == InputBoundary::NextTurn
+    }
+
     /// Tells a command line client whether its step has to end, because only the next one can take what waits.
     pub(super) fn ask_for_next_step(&self, turn: &ActiveTurn) {
-        let boundary = self.backend.input_boundary(&self.session_id, &turn.step_provider_id);
-        turn.input_control.end_step(boundary == InputBoundary::NextTurn && self.next_input_joins(turn));
+        let ends = self.runs_in_client(turn) && (turn.step_ends_for_deployment || self.next_input_joins(turn));
+        turn.input_control.end_step(ends);
     }
 
     /// Whether the input at the front of the queue can go out with the next step of the turn.

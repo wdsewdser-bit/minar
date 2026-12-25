@@ -10,6 +10,7 @@ use harness_types::features::ToolSurfaceMode;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+mod deploy;
 mod images;
 mod ledger;
 mod new_window;
@@ -40,10 +41,6 @@ struct Case {
 }
 
 impl Case {
-    fn any(&self) -> bool {
-        true
-    }
-
     fn switches_inside_a_turn(&self) -> bool {
         self.features.changes_window_in_turn()
     }
@@ -72,12 +69,6 @@ const ALLOWED: &[Allowed] = &[
         when: Case::switches_only_between_turns,
         differences: &["context: /properties/action/enum differs", "context: description differs"],
         reason: "only the Claude SDK has a switch that keeps a turn in its window",
-    },
-    Allowed {
-        channels: &[ClaudeInteractive, AgyCli],
-        when: Case::any,
-        differences: &["deploy_hot is missing"],
-        reason: "it was added for the Claude SDK only",
     },
 ];
 
@@ -140,6 +131,17 @@ fn claude_channel(channel: Channel) -> ClaudeChannel {
     }
 }
 
+/// A bridge on this channel that runs the script in a directory.
+fn scripted(channel: Channel, dir: &Path) -> Arc<ClaudeBridge> {
+    let bridge = ClaudeBridge::new(ClaudeBridgeConfig {
+        bridge_script: Some(dir.join("model.mjs")),
+        auto_strip_tail_on_idle: false,
+        ..Default::default()
+    });
+    bridge.set_channel(claude_channel(channel));
+    Arc::new(bridge)
+}
+
 /// The service with one provider for each channel. No request leaves the machine, and no bridge process starts.
 struct Channels {
     f: Fixture,
@@ -195,14 +197,8 @@ impl Channels {
     /// Claude on this channel with a bridge that runs `script`, in a directory of its own.
     fn use_script(&self, channel: Channel, dir: &Path, script: &str) -> Arc<ClaudeBridge> {
         std::fs::create_dir_all(dir).unwrap();
-        let file = dir.join("model.mjs");
-        std::fs::write(&file, script).unwrap();
-        let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
-            bridge_script: Some(file),
-            auto_strip_tail_on_idle: false,
-            ..Default::default()
-        }));
-        bridge.set_channel(claude_channel(channel));
+        std::fs::write(dir.join("model.mjs"), script).unwrap();
+        let bridge = scripted(channel, dir);
         self.f.service.registry.set_claude_bridge(bridge.clone());
         bridge
     }

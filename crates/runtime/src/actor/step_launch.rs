@@ -10,6 +10,9 @@ where
     // All continuations (including early-stop rescue, error fallback and rollover) join
     // here, after the previous step has settled and before taking Once or numbering a request.
     pub(super) async fn before_next_step(&mut self, turn: &mut ActiveTurn) {
+        if std::mem::take(&mut turn.step_ends_for_deployment) {
+            self.ask_for_next_step(turn);
+        }
         if turn.native_arm.is_some() {
             turn.phase = InFlightPhase::BeforeNextStep(turn.cancel.clone());
             return;

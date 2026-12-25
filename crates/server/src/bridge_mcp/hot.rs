@@ -141,7 +141,6 @@ pub(super) fn deployer_for(
     if name != "deploy_hot"
         || reg.access.is_subagent
         || reg.access.disable_subagent
-        || reg.scoped_token.is_none()
         || reg.turn_jobs.is_none()
         || reg.tool_runner.readonly_tool_access().is_some()
     {

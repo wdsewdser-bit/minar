@@ -11,8 +11,8 @@ use harness_runtime::actor::{ActorHandoff, ModelStream};
 use harness_runtime::{RuntimeError, SessionActorConfig, SessionActorHandle, ToolExecResult, TurnRequest};
 use harness_types::events::RunStatus;
 use harness_types::{
-    CallId, HarnessFeatures, ModelEvent, ModelSelector, NativeItem, OverrideDuration, ProviderError, ProviderId,
-    RequestCapabilities, SessionId, Tier, TokenUsage, WorkspaceId,
+    Block, CallId, ChannelKind, HarnessFeatures, ModelEvent, ModelSelector, NativeItem, OverrideDuration,
+    ProviderError, ProviderId, RequestCapabilities, Role, SessionId, Tier, TokenUsage, WorkspaceId,
 };
 use serde_json::json;
 use tokio::sync::Notify;
@@ -180,8 +180,8 @@ impl harness_runtime::RuntimeBackend for NativeBackend {
     fn capabilities(&self) -> RequestCapabilities {
         self.0.capabilities()
     }
-    fn channel(&self, _: &SessionId, _: &ProviderId) -> Option<harness_types::ChannelKind> {
-        Some(harness_types::ChannelKind::ChatGpt)
+    fn channel(&self, _: &SessionId, _: &ProviderId) -> Option<ChannelKind> {
+        Some(ChannelKind::ChatGpt)
     }
     fn run_step(
         &self,
@@ -312,14 +312,103 @@ async fn hot_native_boundary_abort_releases_original_once_without_reexecuting_to
     actor.shutdown().await.unwrap();
 }
 
+/// A turn on a command line client whose only step says something and then runs until it is cut.
+struct ClientTurn {
+    actor: SessionActorHandle,
+    backend: Arc<FakeBackend>,
+    cut: Arc<Notify>,
+    reply: tokio::sync::oneshot::Receiver<Result<harness_runtime::TurnOutcome, RuntimeError>>,
+}
+
+fn client_actor(backend: &Arc<FakeBackend>) -> SessionActorHandle {
+    let session = SessionId("client-deploys".into());
+    let config = stored_config(session, HarnessFeatures::default(), agy_claude_router(Tier::Low));
+    SessionActorHandle::spawn(config, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap()
+}
+
+async fn client_turn(channel: ChannelKind) -> ClientTurn {
+    let (started, cut) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()).with_channel(channel));
+    let step = FakeStepScript::from_events(vec![Ok(text("It is queued.")), Err(ProviderError::Cancelled)]);
+    backend.push_script(step.with_barriers(started.clone(), cut.clone()));
+    let actor = client_actor(&backend);
+    let entered = started.notified();
+    let reply = actor.submit_turn_channel(TurnRequest::new("deploy it")).await.unwrap();
+    entered.await;
+    ClientTurn { actor, backend, cut, reply }
+}
+
+fn said(backend: &FakeBackend, step: usize) -> Vec<(Role, String)> {
+    let words = |blocks: &[Block]| match blocks {
+        [Block::Text { text } | Block::HarnessNote { text, .. }] => text.clone(),
+        other => panic!("one text, not {other:?}"),
+    };
+    backend.recorded_requests()[step].messages.iter().map(|m| (m.role, words(&m.blocks))).collect()
+}
+
+async fn step_has_to_end(backend: &FakeBackend) {
+    let control = backend.input_controls()[0].clone();
+    tokio::time::timeout(Duration::from_secs(60), control.step_has_to_end()).await.expect("the step has to end");
+}
+
+/// A command line client makes its requests by itself, so nothing of its turn can wait for a switch but the next step.
+#[tokio::test]
+async fn a_turn_on_a_command_line_client_that_deploys_goes_on_in_the_new_process() {
+    for channel in [ChannelKind::AgyCli, ChannelKind::ClaudeInteractive] {
+        let ClientTurn { actor, backend, cut, reply } = client_turn(channel).await;
+        assert!(actor.hot_arm_native(7).await.unwrap().is_none(), "a switch waits for a turn that did not ask for it");
+        assert!(!backend.input_controls()[0].state().step_ends);
+        let run = actor.hot_arm_deployer(7).await.unwrap().expect("the deploying turn stops");
+        step_has_to_end(&backend).await;
+        assert_eq!(actor.hot_arm_native(7).await.unwrap(), Some(run.clone()), "the switch knows the turn");
+        cut.notify_one();
+        let saved = serde_json::to_vec(&checkpoint(&actor, 7).await).unwrap();
+        actor.hot_detach(7).await.unwrap();
+        assert!(reply.await.is_err());
+        actor.shutdown().await.unwrap();
+
+        let next = Arc::new(FakeBackend::new(RequestCapabilities::default()).with_channel(channel));
+        next.push_script(FakeStepScript::text("It runs."));
+        let actor = client_actor(&next);
+        let saved: ActorHandoff = serde_json::from_slice(&saved).unwrap();
+        let control = saved.new_input_control();
+        let reply = actor.hot_attach_native(7, saved, CancellationToken::new(), control).await.unwrap();
+        assert!(next.recorded_requests().is_empty(), "nothing goes out before the switch is done");
+        actor.hot_release_with_verdict(7, Some("switched".into())).await.unwrap();
+        let outcome = reply.await.unwrap().unwrap();
+        assert_eq!((outcome.run_id, outcome.steps_executed), (run, 2));
+        assert_eq!((outcome.status, &outcome.assistant_text[..]), (RunStatus::Succeeded, "It is queued.\nIt runs."));
+        let expected = [(Role::User, "deploy it"), (Role::Assistant, "It is queued."), (Role::User, "switched")];
+        assert_eq!(said(&next, 0), expected.map(|(role, text)| (role, text.to_owned())));
+        assert!(!next.input_controls()[0].state().step_ends, "the next step runs as long as it likes");
+        actor.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_command_line_client_hears_at_once_that_its_deployment_is_off() {
+    let ClientTurn { actor, backend, cut, reply } = client_turn(ChannelKind::AgyCli).await;
+    backend.push_script(FakeStepScript::text("I look why."));
+    actor.hot_arm_deployer(7).await.unwrap().expect("the deploying turn stops");
+    actor.hot_release_with_verdict(7, Some("not switched".into())).await.unwrap();
+    step_has_to_end(&backend).await;
+    cut.notify_one();
+    let outcome = reply.await.unwrap().unwrap();
+    assert_eq!((outcome.status, &outcome.assistant_text[..]), (RunStatus::Succeeded, "It is queued.\nI look why."));
+    let expected = [(Role::User, "deploy it"), (Role::Assistant, "It is queued."), (Role::User, "not switched")];
+    assert_eq!(said(&backend, 1), expected.map(|(role, text)| (role, text.to_owned())));
+    assert!(!backend.input_controls()[0].state().step_ends, "the next step runs as long as it likes");
+    actor.shutdown().await.unwrap();
+}
+
 /// Anthropic-compatible host (DeepSeek, etc.): not ChatGPT, so no Persistent state exists.
 struct AnthropicBackend(FakeBackend);
 impl harness_runtime::RuntimeBackend for AnthropicBackend {
     fn capabilities(&self) -> RequestCapabilities {
         self.0.capabilities()
     }
-    fn channel(&self, _: &SessionId, _: &ProviderId) -> Option<harness_types::ChannelKind> {
-        Some(harness_types::ChannelKind::Anthropic)
+    fn channel(&self, _: &SessionId, _: &ProviderId) -> Option<ChannelKind> {
+        Some(ChannelKind::Anthropic)
     }
     fn run_step(
         &self,
