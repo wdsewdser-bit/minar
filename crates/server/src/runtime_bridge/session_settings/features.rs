@@ -1,7 +1,21 @@
 //! The feature switches of the machine and of one session.
 
 use super::*;
+use harness_store::event_log::{append_in_tx, NewEvent};
+use harness_store::{meta, StoreError};
 use harness_types::tiers::UltraDefaultTiers;
+use harness_types::DeviceScope;
+use rusqlite::Transaction;
+
+/// What features.set changes on the machine besides the switches.
+struct MachineOptions {
+    makefun: Option<auto_makefun::Settings>,
+    ultra_tiers: Option<UltraDefaultTiers>,
+    /// Rows of the meta table. `None` removes the row, and the default is back.
+    limits: Vec<(&'static str, Option<u64>)>,
+    /// The same for the overrides of single models.
+    models: Vec<(String, Option<harness_providers::ModelCapabilityOverride>)>,
+}
 
 impl RuntimeService {
     pub(in crate::runtime_bridge) fn load_features(&self, scope: &str, owner_id: &str) -> Result<HarnessFeatures> {
@@ -59,289 +73,152 @@ impl RuntimeService {
     }
 
     pub async fn features_set(&self, device: &Device, params: Value) -> Result<Value> {
-        let scope = params
-            .get("scope")
-            .and_then(Value::as_str)
-            .filter(|s| matches!(*s, "machine" | "session"))
-            .ok_or_else(Error::invalid)?
-            .to_owned();
-        if scope == "session" {
-            device.require(harness_types::DeviceScope::Send)?;
-        } else {
-            device.require(harness_types::DeviceScope::Manage)?;
-        }
+        let on_session = match params.get("scope").and_then(Value::as_str) {
+            Some("session") => true,
+            Some("machine") => false,
+            _ => return Err(Error::invalid()),
+        };
+        device.require(if on_session { DeviceScope::Send } else { DeviceScope::Manage })?;
         // Serialize with session.update through commit and live application; a machine change also rewrites session features.
         let _update_guard = self.update_gate.lock().await;
         let cmd = parse_idempotent_command(device, "features.set", &params)?;
         if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
             return Ok(replayed);
         }
-
-        let owner_id = if scope == "machine" {
-            "default".to_owned()
+        if on_session {
+            self.set_session_features(cmd, &params).await
         } else {
-            params
-                .get("id")
-                .or_else(|| params.get("owner_id"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(Error::invalid)?
-                .to_owned()
-        };
+            self.set_machine_features(device, cmd, &params).await
+        }
+    }
 
-        let makefun = params
-            .get("auto_makefun")
-            .map(|value| {
-                if scope != "machine" {
-                    return Err(Error::invalid());
-                }
-                device.require(harness_types::DeviceScope::Send)?;
-                let config = auto_makefun::Settings::parse(value)?;
-                self.validate_makefun(&config)?;
-                Ok(config)
-            })
-            .transpose()?;
-        let makefun_changed = makefun.is_some();
-        let ultra_tiers = params
-            .get("ultra_default_tiers")
-            .map(|value| {
-                if scope != "machine" {
-                    return Err(Error::invalid());
-                }
-                serde_json::from_value::<UltraDefaultTiers>(value.clone()).map_err(|_| Error::invalid())
-            })
-            .transpose()?;
-        let mut features = self.load_features(&scope, &owner_id)?;
-        let initial_browser = features.enable_browser;
-        let initial = features.clone();
-        if let Some(preset_val) = params.get("preset").filter(|v| !v.is_null()) {
-            let preset: FeaturePreset = serde_json::from_value(preset_val.clone())?;
-            features = HarnessFeatures::from_preset(preset);
+    async fn set_session_features(&self, cmd: IdempotentCommand, params: &Value) -> Result<Value> {
+        if params.get("auto_makefun").is_some() || params.get("ultra_default_tiers").is_some() {
+            return Err(Error::invalid());
         }
-        if let Some(patch_val) = params.get("patch").filter(|v| !v.is_null()) {
-            let patch: HarnessFeaturesPatch = serde_json::from_value(patch_val.clone())?;
-            features.apply_patch(&patch);
-        }
-        let mut next_global_window: Option<Option<u64>> = None;
-        let mut next_default_output: Option<Option<u64>> = None;
-        if scope == "machine" {
-            if let Some(v) = params.get("default_max_output_tokens") {
-                if v.is_null() {
-                    next_default_output = Some(None);
-                } else {
-                    let tokens = v.as_u64().ok_or_else(Error::invalid)?;
-                    next_default_output = Some(Some(context_usage::validate_output_tokens(tokens)?));
-                }
-            }
-            if let Some(gw) = params.get("global_context_window") {
-                if gw.is_null() {
-                    next_global_window = Some(None);
-                } else {
-                    let tokens = gw.as_u64().ok_or_else(Error::invalid)?;
-                    next_global_window = Some(Some(context_usage::validate_context_window(tokens)?));
-                }
-            }
-        }
-
-        let mut model_override_ops: Vec<(String, Option<String>)> = Vec::new();
-        if scope == "machine" {
-            if let Some(overrides) = params.get("model_overrides").and_then(Value::as_object) {
-                let table = self.registry.capability_table();
-                for (key_pair, val) in overrides {
-                    let Some((prov, mod_id)) = key_pair.split_once('/') else {
-                        return Err(Error::invalid());
-                    };
-                    let canonical = table.get(prov, mod_id).map_or(mod_id, |e| e.model_id.as_str());
-                    let meta_key = format!("model_capability_override:{prov}/{canonical}");
-                    if val.is_null() {
-                        model_override_ops.push((meta_key, None));
-                    } else {
-                        let patch: harness_providers::ModelCapabilityOverride =
-                            serde_json::from_value(val.clone()).map_err(|_| Error::invalid())?;
-                        if patch.context_window == Some(0)
-                            || patch.max_output_tokens == Some(0)
-                            || patch.prices.as_ref().is_some_and(|p| !p.valid())
-                        {
-                            return Err(Error::invalid());
-                        }
-                        model_override_ops.push((meta_key, Some(serde_json::to_string(&patch)?)));
-                    }
-                }
-            }
-        }
-        let has_model_overrides = !model_override_ops.is_empty();
-
-        if scope == "session" {
-            browser::validate_feature_change(initial_browser, &features)?;
-        }
+        let session_id = params
+            .get("id")
+            .or_else(|| params.get("owner_id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(Error::invalid)?
+            .to_owned();
+        let before = self.load_features("session", &session_id)?;
+        let features = requested_features(&before, params)?;
+        browser::validate_feature_change(before.enable_browser, &features)?;
 
         let now = auth::now_ms();
-        let acceptance = json!({
-            "revision": now.to_string(),
-        });
-        let acceptance_str = serde_json::to_string(&acceptance)?;
-        let cmd_clone = cmd.clone();
-
-        let out = if scope == "session" {
-            let sid = owner_id.clone();
-            let f_str = serde_json::to_string(&features)?;
-            let f_val = serde_json::to_value(&features)?;
-            let evt_id = format!("evt_{}", auth::random_secret()?);
-            let payload_str = serde_json::to_string(&json!({
-                "session_id": sid,
-                "patch": { "features": f_val },
-                "revision_reason": "features.set",
-            }))?;
-            self.dispatcher.commit(move |store| {
-                store
-                    .write_with(move |tx, _| {
-                        if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
-                            return Ok(prev);
-                        }
-                        let current_seq: i64 =
-                            tx.query_row("SELECT last_seq FROM stream WHERE id = ?1", [&sid], |r| r.get(0))?;
-                        let next_seq = current_seq + 1;
-                        tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", (next_seq, &sid))?;
-                        tx.execute(
-                            "UPDATE session SET features_json=?1, updated_at_ms=?2 WHERE id=?3",
-                            (&f_str, now, &sid),
-                        )?;
-                        tx.execute(
-                            "INSERT INTO event (
-                                event_id, stream_id, seq, type, event_version, at_ms, payload_json
-                             ) VALUES (?1, ?2, ?3, 'session.changed', 1, ?4, ?5)",
-                            (&evt_id, &sid, next_seq, now, &payload_str),
-                        )?;
-                        let gseq = tx.last_insert_rowid() as u64;
-                        insert_dedupe_in_tx(tx, &cmd_clone, gseq, &acceptance_str)?;
-                        Ok(acceptance)
-                    })
-                    .map_err(Error::from)
-            })?
-        } else {
-            let sc = scope.clone();
-            let oid = owner_id.clone();
-            let f_val = serde_json::to_value(&features)?;
-            let sync_agy_gateway_off = scope == "machine" && initial.agy_gateway && !features.agy_gateway;
-            let (follow, old, new) = (scope == "machine" && initial != features, initial.clone(), features.clone());
-            self.store.write_with(move |tx, _| {
-                if let Some(prev) = query_dedupe_in_tx(tx, &cmd_clone)? {
-                    return Ok(prev);
-                }
-                if let Some(gw_opt) = next_global_window {
-                    match gw_opt {
-                        Some(valid) => {
-                            tx.execute(
-                                "INSERT INTO meta(key,value_json) VALUES('global_context_window',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-                                [valid.to_string()],
-                            )?;
-                        }
-                        None => {
-                            tx.execute("DELETE FROM meta WHERE key='global_context_window'", [])?;
-                        }
-                    }
-                }
-                if let Some(out_opt) = next_default_output {
-                    match out_opt {
-                        Some(valid) => {
-                            tx.execute(
-                                "INSERT INTO meta(key,value_json) VALUES('default_max_output_tokens',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-                                [valid.to_string()],
-                            )?;
-                        }
-                        None => {
-                            tx.execute("DELETE FROM meta WHERE key='default_max_output_tokens'", [])?;
-                        }
-                    }
-                }
-                for (meta_key, raw_opt) in model_override_ops {
-                    match raw_opt {
-                        Some(raw_json) => {
-                            tx.execute(
-                                "INSERT INTO meta(key,value_json) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-                                (meta_key, raw_json),
-                            )?;
-                        }
-                        None => {
-                            tx.execute("DELETE FROM meta WHERE key=?1", [meta_key])?;
-                        }
-                    }
-                }
-                stored_settings::update_config_in_tx(tx, &sc, &oid, |settings| {
-                    settings.insert("features".to_owned(), f_val);
-                    if let Some(config) = makefun {
-                        if config.enabled && !settings.get("auto_makefun").is_some_and(|v| v["enabled"] == true) {
-                            auto_makefun::run_soon(tx)?;
-                        }
-                        let owner = cmd_clone.device_id.as_str();
-                        settings.insert("makefun_owner".into(), json!(owner));
-                        settings.insert("auto_makefun".into(), json!(config));
-                        automation::sync_legacy_makefun_in_tx(tx, &config, Some(owner.to_owned()))?;
-                    }
-                    if let Some(tiers) = ultra_tiers {
-                        settings.insert("ultra_default_tiers".to_owned(), json!(tiers));
-                    }
-                    Ok(())
-                })?;
-                if follow {
-                    // 子代理的开关由父会话派发时定下，不跟随 / Subagents keep what their parent dispatched them with.
-                    let sessions = tx.prepare("SELECT id, features_json FROM session WHERE parent_session_id IS NULL AND state<>'deleted'")?
-                        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    for (id, stored) in sessions {
-                        let Ok(mut mine) = serde_json::from_str::<HarnessFeatures>(&stored) else { continue };
-                        let before = mine.clone();
-                        mine.follow_machine(&old, &new);
-                        if mine != before {
-                            tx.execute("UPDATE session SET features_json=?1 WHERE id=?2", (serde_json::to_string(&mine)?, id))?;
-                        }
-                    }
-                }
-                if sync_agy_gateway_off {
-                    tx.execute(
-                        "UPDATE session SET features_json = json_remove(features_json, '$.agy_gateway')
-                         WHERE json_extract(features_json, '$.agy_gateway') IS NOT NULL",
-                        [],
-                    )?;
-                }
-                persistence::insert_dedupe_only_in_tx(tx, &cmd_clone, &acceptance_str)?;
-                Ok(acceptance)
-            })?
+        let event_id = format!("evt_{}", auth::random_secret()?);
+        let payload =
+            json!({"session_id": session_id, "patch": {"features": features}, "revision_reason": "features.set"});
+        let (id, stored) = (session_id.clone(), serde_json::to_string(&features)?);
+        let write = move |tx: &Transaction<'_>| {
+            if let Some(reply) = query_dedupe_in_tx(tx, &cmd)? {
+                return Ok(reply);
+            }
+            tx.execute("UPDATE session SET features_json=?1, updated_at_ms=?2 WHERE id=?3", (&stored, now, &id))?;
+            let event = append_in_tx(
+                tx,
+                &NewEvent {
+                    event_id: &event_id,
+                    stream_id: &id,
+                    kind: "session.changed",
+                    at_ms: now,
+                    operation_id: None,
+                    run_id: None,
+                    payload: &payload,
+                },
+            )?;
+            let reply = json!({"revision": now.to_string()});
+            insert_dedupe_in_tx(tx, &cmd, event.gseq, &reply.to_string())?;
+            Ok(reply)
         };
+        let reply =
+            self.dispatcher.commit(move |store| store.write_with(move |tx, _| write(tx)).map_err(Error::from))?;
+        let _ = self.apply_live_features(&session_id, features, "features.set").await;
+        Ok(reply)
+    }
 
-        if scope == "machine" {
-            if makefun_changed {
-                self.registry.makefun.wake.notify_one();
+    async fn set_machine_features(&self, device: &Device, cmd: IdempotentCommand, params: &Value) -> Result<Value> {
+        let options = self.machine_options(device, params)?;
+        let (new_makefun, new_models) = (options.makefun.is_some(), !options.models.is_empty());
+        let before = self.load_features("machine", "default")?;
+        let features = requested_features(&before, params)?;
+
+        let (old, new) = (before.clone(), features.clone());
+        let reply = self.store.write_with(move |tx, _| {
+            persistence::accept_in_tx(tx, &cmd, |tx| {
+                options.write(tx, &new, cmd.device_id.as_str())?;
+                follow_in_store(tx, &old, &new)?;
+                Ok(json!({"revision": auth::now_ms().to_string()}))
+            })
+        })?;
+
+        if new_makefun {
+            self.registry.makefun.wake.notify_one();
+        }
+        if features != before {
+            self.follow_live(&before, &features).await;
+        }
+        if new_models {
+            self.refresh_catalog_sessions().await;
+        }
+        Ok(reply)
+    }
+
+    fn machine_options(&self, device: &Device, params: &Value) -> Result<MachineOptions> {
+        let mut options = MachineOptions { makefun: None, ultra_tiers: None, limits: Vec::new(), models: Vec::new() };
+        if let Some(value) = params.get("auto_makefun") {
+            device.require(DeviceScope::Send)?;
+            let config = auto_makefun::Settings::parse(value)?;
+            self.validate_makefun(&config)?;
+            options.makefun = Some(config);
+        }
+        if let Some(value) = params.get("ultra_default_tiers") {
+            options.ultra_tiers = Some(serde_json::from_value(value.clone()).map_err(|_| Error::invalid())?);
+        }
+        let check_limit = |key: &str, tokens: u64| match key {
+            "global_context_window" => context_usage::validate_context_window(tokens),
+            _ => context_usage::validate_output_tokens(tokens),
+        };
+        for key in ["default_max_output_tokens", "global_context_window"] {
+            let Some(value) = params.get(key) else { continue };
+            let tokens = if value.is_null() { None } else { Some(value.as_u64().ok_or_else(Error::invalid)?) };
+            options.limits.push((key, tokens.map(|tokens| check_limit(key, tokens)).transpose()?));
+        }
+        if let Some(changes) = params.get("model_overrides").and_then(Value::as_object) {
+            let table = self.registry.capability_table();
+            for (model, change) in changes {
+                let (provider, name) = model.split_once('/').ok_or_else(Error::invalid)?;
+                // A model has one row, whichever of its names the client uses.
+                let id = table.get(provider, name).map_or(name, |entry| entry.model_id.as_str());
+                let change = if change.is_null() { None } else { Some(checked_override(change)?) };
+                options.models.push((format!("{provider}/{id}"), change));
             }
-            if features != initial {
-                let live: Vec<(String, HarnessFeatures)> = self
-                    .sessions
-                    .lock()
-                    .expect("sessions")
-                    .iter()
-                    .map(|(id, st)| {
-                        let mut mine = st.features.lock().expect("features").clone();
-                        if st.session_tool_runner.api_child.is_none() {
-                            mine.follow_machine(&initial, &features);
-                        } else if features.agy_gateway != initial.agy_gateway {
-                            mine.agy_gateway = features.agy_gateway;
-                        }
-                        (id.clone(), mine)
-                    })
-                    .collect();
-                for (id, mine) in live {
-                    let _ = self.apply_live_features(&id, mine, "features.set").await;
+        }
+        Ok(options)
+    }
+
+    /// Brings a change of the machine to the running sessions, like `follow_in_store` to the stored ones.
+    async fn follow_live(&self, old: &HarnessFeatures, new: &HarnessFeatures) {
+        let live: Vec<(String, HarnessFeatures)> = self
+            .sessions
+            .lock()
+            .expect("sessions")
+            .iter()
+            .map(|(id, session)| {
+                let mut mine = session.features.lock().expect("features").clone();
+                if session.session_tool_runner.api_child.is_none() {
+                    mine.follow_machine(old, new);
+                } else if new.agy_gateway != old.agy_gateway {
+                    mine.agy_gateway = new.agy_gateway;
                 }
-            }
-            if has_model_overrides {
-                self.refresh_catalog_sessions().await;
-            }
+                (id.clone(), mine)
+            })
+            .collect();
+        for (id, mine) in live {
+            let _ = self.apply_live_features(&id, mine, "features.set").await;
         }
-        if scope == "session" {
-            let _ = self.apply_live_features(&owner_id, features, "features.set").await;
-        }
-
-        Ok(out)
     }
 
     /// Brings committed switches to a running session. An actor that does not take them is dropped: the next turn builds
@@ -381,4 +258,105 @@ impl RuntimeService {
         self.stop_actor(session_id).await;
         Error::internal()
     }
+}
+
+impl MachineOptions {
+    fn write(
+        self,
+        tx: &Transaction<'_>,
+        features: &HarnessFeatures,
+        device_id: &str,
+    ) -> std::result::Result<(), StoreError> {
+        for (key, tokens) in self.limits {
+            write_or_remove(tx, key, tokens.as_ref())?;
+        }
+        for (model, change) in &self.models {
+            write_or_remove(tx, &format!("model_capability_override:{model}"), change.as_ref())?;
+        }
+        let features = serde_json::to_value(features)?;
+        stored_settings::update_config_in_tx(tx, "machine", "default", |settings| {
+            settings.insert("features".to_owned(), features);
+            if let Some(config) = self.makefun {
+                if config.enabled && !settings.get("auto_makefun").is_some_and(|v| v["enabled"] == true) {
+                    auto_makefun::run_soon(tx)?;
+                }
+                settings.insert("makefun_owner".into(), json!(device_id));
+                settings.insert("auto_makefun".into(), json!(config));
+                automation::sync_legacy_makefun_in_tx(tx, &config, Some(device_id.to_owned()))?;
+            }
+            if let Some(tiers) = self.ultra_tiers {
+                settings.insert("ultra_default_tiers".to_owned(), json!(tiers));
+            }
+            Ok(())
+        })
+    }
+}
+
+fn write_or_remove(
+    tx: &Transaction<'_>,
+    key: &str,
+    value: Option<&impl serde::Serialize>,
+) -> std::result::Result<(), StoreError> {
+    match value {
+        Some(value) => meta::set(tx, key, value),
+        None => meta::delete(tx, key).map(|_| ()),
+    }
+}
+
+/// The switches that a request asks for: a preset, then single changes.
+fn requested_features(before: &HarnessFeatures, params: &Value) -> Result<HarnessFeatures> {
+    let given = |key: &str| params.get(key).filter(|value| !value.is_null()).cloned();
+    let mut features = match given("preset") {
+        Some(preset) => HarnessFeatures::from_preset(serde_json::from_value(preset)?),
+        None => before.clone(),
+    };
+    if let Some(patch) = given("patch") {
+        features.apply_patch(&serde_json::from_value(patch)?);
+    }
+    Ok(features)
+}
+
+fn checked_override(value: &Value) -> Result<harness_providers::ModelCapabilityOverride> {
+    let change: harness_providers::ModelCapabilityOverride =
+        serde_json::from_value(value.clone()).map_err(|_| Error::invalid())?;
+    let wrong = change.context_window == Some(0)
+        || change.max_output_tokens == Some(0)
+        || change.prices.as_ref().is_some_and(|prices| !prices.valid());
+    if wrong {
+        return Err(Error::invalid());
+    }
+    Ok(change)
+}
+
+/// A switch that a session has in common with the machine follows it. Subagents keep what their parent has dispatched
+/// them with.
+fn follow_in_store(
+    tx: &Transaction<'_>,
+    old: &HarnessFeatures,
+    new: &HarnessFeatures,
+) -> std::result::Result<(), StoreError> {
+    if old == new {
+        return Ok(());
+    }
+    let sessions = tx
+        .prepare("SELECT id, features_json FROM session WHERE parent_session_id IS NULL AND state<>'deleted'")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for (id, stored) in sessions {
+        let Ok(mut mine) = serde_json::from_str::<HarnessFeatures>(&stored) else { continue };
+        let before = mine.clone();
+        mine.follow_machine(old, new);
+        if mine != before {
+            tx.execute("UPDATE session SET features_json=?1 WHERE id=?2", (serde_json::to_string(&mine)?, id))?;
+        }
+    }
+    if old.agy_gateway && !new.agy_gateway {
+        // On the machine the gateway is on for every session, so turning it off has to reach them all.
+        tx.execute(
+            "UPDATE session SET features_json = json_remove(features_json, '$.agy_gateway')
+             WHERE json_extract(features_json, '$.agy_gateway') IS NOT NULL",
+            [],
+        )?;
+    }
+    Ok(())
 }
