@@ -226,22 +226,13 @@ fn keep_tail(mut pipe: impl Read, kept: &Mutex<Vec<u8>>) {
 
 /// Resolve `runners/run-code/runner.mjs` path.
 pub fn resolve_runner_script(explicit: Option<&Path>) -> Result<PathBuf, ToolsError> {
-    if let Some(p) = explicit {
-        if p.is_file() {
-            return Ok(p.to_path_buf());
-        }
-        return Err(ToolsError::NotFound { path: p.display().to_string() });
-    }
-    if let Some(env_path) = std::env::var_os("HARNESS_RUN_CODE_RUNNER").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(env_path);
-        if p.is_file() {
-            return Ok(p);
-        }
-        return Err(ToolsError::NotFound { path: p.display().to_string() });
-    }
-
     const RUNNER: &str = "runners/run-code/runner.mjs";
-    harness_process::resource(RUNNER).ok_or_else(|| ToolsError::NotFound { path: RUNNER.to_owned() })
+    let from_env = || std::env::var_os("HARNESS_RUN_CODE_RUNNER").filter(|path| !path.is_empty()).map(PathBuf::from);
+    match explicit.map(Path::to_owned).or_else(from_env) {
+        Some(path) if !path.is_file() => Err(ToolsError::NotFound { path: path.display().to_string() }),
+        Some(path) => Ok(path),
+        None => harness_process::resource(RUNNER).ok_or_else(|| ToolsError::NotFound { path: RUNNER.to_owned() }),
+    }
 }
 
 #[cfg(test)]

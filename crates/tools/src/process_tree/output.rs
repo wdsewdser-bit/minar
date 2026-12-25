@@ -284,11 +284,38 @@ mod tests {
     #[test]
     fn a_process_that_never_stops_writing_does_not_hold_the_reader() {
         let (reader, mut writer) = io::pipe().unwrap();
-        let endless = std::thread::spawn(move || while writer.write_all(&[b'x'; 4096]).is_ok() {});
+        // So much at once that the pipe is never empty.
+        let endless = std::thread::spawn(move || while writer.write_all(&vec![b'x'; 1 << 20]).is_ok() {});
         let stop = AtomicBool::new(true);
         let mut data = Vec::new();
         OutputPipe::new(reader, &stop, true).read_to_end(&mut data).unwrap();
         assert!(data.len() <= PIPE_CAPACITY, "{}", data.len());
         endless.join().unwrap();
+    }
+
+    #[test]
+    fn a_reader_that_waits_for_output_ends_with_the_last_writer_or_when_it_is_told_to() {
+        let waiting = |poll| {
+            let (reader, writer) = io::pipe().unwrap();
+            let (began, wait) = mpsc::channel();
+            let thread = PipeThread::spawn(reader, poll, move |pipe| {
+                began.send(()).unwrap();
+                let _ = pipe.read_to_end(&mut Vec::new());
+            });
+            wait.recv().unwrap();
+            (thread, writer)
+        };
+        for poll in [true, false] {
+            let (thread, writer) = waiting(poll);
+            drop(writer);
+            assert!(thread.has_ended_by(Instant::now() + Duration::from_secs(60)), "poll: {poll}");
+            let (thread, writer) = waiting(poll);
+            let can_stop = poll || cfg!(windows);
+            // On a busy machine the limit of one call may be too short.
+            let stopped = (0..if can_stop { 30 } else { 1 }).any(|_| thread.stop());
+            assert_eq!(stopped, can_stop, "poll: {poll}");
+            drop(writer);
+            assert!(thread.has_ended_by(Instant::now() + Duration::from_secs(60)));
+        }
     }
 }

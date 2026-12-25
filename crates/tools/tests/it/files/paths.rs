@@ -41,10 +41,37 @@ fn a_write_while_somebody_else_holds_the_write_lock_is_refused() {
 }
 
 #[test]
+fn a_relative_path_is_followed_step_by_step_and_never_out_of_the_workspace() {
+    let fx = TestFixture::new();
+    fx.seed_file("src/a.txt", b"a\n");
+    let circle = fx.workspace_root.join("circle");
+    link_dir_as_junction(&circle, &circle).unwrap();
+    let gw = fx.gateway();
+    let read = |path: &str| gw.read(path, ReadOptions::default());
+    for path in ["./src/a.txt", "src//a.txt", "src/nested/../a.txt", "src/gone/../a.txt", "target/../src/a.txt"] {
+        assert_eq!(read(path).expect(path).path, "src/a.txt", "{path}");
+    }
+    assert!(matches!(read("src/../gone.txt"), Err(ToolsError::NotFound { path }) if path == "gone.txt"));
+    for path in ["..", "src/../../workspace/src/a.txt", "gone/../../a.txt", "circle/a.txt"] {
+        let error = read(path).unwrap_err();
+        assert!(matches!(error, ToolsError::PathEscape { .. }), "{path}: {error:?}");
+    }
+    for path in ["", "src/a.txt\0"] {
+        let error = read(path).unwrap_err().to_string();
+        assert!(error.contains("path must be non-empty and free of NUL bytes"), "{path:?}: {error}");
+    }
+}
+
+#[test]
 fn a_path_outside_the_workspace_is_refused_with_the_root_and_a_hint() {
     let fx = TestFixture::new();
     let gw = fx.gateway();
-    for bad in ["../outside.txt", "/tmp/claude-0/x/scratchpad/a.txt"] {
+    fx.seed_file("a.txt", b"text");
+    // Whether a share leads into the workspace is not even asked: that is a login at a server that only the path names.
+    // A path by its device is refused by the same rule, and needs no server to show it.
+    let device = format!(r"\\.\{}\a.txt", fx.workspace_root.display());
+    let by_device = cfg!(windows).then_some(device.as_str());
+    for bad in ["../outside.txt", "/tmp/claude-0/x/scratchpad/a.txt"].into_iter().chain(by_device) {
         let err = gw.read(bad, ReadOptions::default()).expect_err("escape must fail");
         assert!(matches!(err, ToolsError::PathEscape { .. }), "{bad}");
         let msg = err.to_string();

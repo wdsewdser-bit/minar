@@ -71,7 +71,6 @@ const KEPT_WRITES_MAX: usize = 8;
 impl ToolGateway {
     /// h.edit: two phases (the old bytes go into the journal, then the file is replaced if it is still the same),
     /// with a check of the revision.
-    /// h.edit: two-phase write (pre-write BLAKE3 snapshot -> CAS disk write -> mark Applied -> persist) + CAS check.
     pub fn edit(
         &mut self,
         path: &str,

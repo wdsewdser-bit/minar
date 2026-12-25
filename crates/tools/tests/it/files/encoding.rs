@@ -3,7 +3,7 @@
 use harness_tools::{compute_blake3, EditHunk, GrepOptions, ReadOptions, ToolGateway, WriteOptions};
 use harness_types::HarnessFeatures;
 
-use super::support::{one_hunk, TestFixture};
+use super::support::{forced, one_hunk, TestFixture};
 
 #[test]
 fn a_byte_order_mark_is_kept_in_the_file_but_is_no_part_of_the_first_line() {
@@ -53,6 +53,31 @@ fn gbk_and_utf16_edits_keep_encoding_and_crlf() {
         let rev = gw.read(&path, ReadOptions::default()).unwrap().rev_short;
         gw.write(&path, "中文\n", WriteOptions { expected_rev: Some(rev), ..Default::default() }).unwrap();
         assert_eq!(fx.read_disk(&path), bytes);
+        // Without any text only the mark of the encoding is left.
+        gw.write(&path, "", forced()).unwrap();
+        assert_eq!(fx.read_disk(&path), bytes[..skip]);
+    }
+}
+
+#[test]
+fn a_file_that_is_no_text_is_refused_and_a_search_says_why_it_left_it_out() {
+    let fx = TestFixture::new();
+    let gw = fx.gateway();
+    // Half a character of UTF-16, half a pair, a first byte of GBK without its second.
+    for (bytes, skipped) in [
+        (&b"\xff\xfea\0b"[..], "unknown text encoding"),
+        (b"\xfe\xff\xd8\0", "unknown text encoding"),
+        (b"a\x81 \n", "unknown text encoding"),
+        (b"a\0b\n", "binary file"),
+    ] {
+        fx.seed_file("x.dat", bytes);
+        let found = gw.grep("a", GrepOptions::default()).unwrap();
+        assert_eq!((found.returned_count, found.skipped.len()), (0, 1), "{bytes:?}");
+        assert_eq!((found.skipped[0].path.as_str(), found.skipped[0].reason.as_str()), ("x.dat", skipped), "{bytes:?}");
+        if skipped != "binary file" {
+            let error = gw.read("x.dat", ReadOptions::default()).unwrap_err().to_string();
+            assert!(error.contains("Invalid text"), "{bytes:?}: {error}");
+        }
     }
 }
 

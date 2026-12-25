@@ -3,105 +3,99 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { startRunner, toolError } from "../helpers.mjs";
 
-test("a call starts with fresh globals and prototypes, and Node is out of its reach", async (t) => {
-  const runner = await startRunner(t);
-  const first = await runner.run(`
-    globalThis.leakedSecret = "secret-from-call-1";
-    var leakedVar = 999;
-    Object.prototype.pollutedFlag = "bad";
-    console.log("hello", 42);
-    return {
-      hasProcess: typeof process !== "undefined",
-      hasRequire: typeof require !== "undefined",
-      secret: globalThis.leakedSecret,
-    };
-  `);
-  assert.deepEqual(first.value, { hasProcess: false, hasRequire: false, secret: "secret-from-call-1" });
-  assert.deepEqual(first.logs, ["hello 42"]);
-
-  const second = await runner.run(`
-    return [typeof globalThis.leakedSecret, typeof leakedSecret, typeof leakedVar, typeof ({}).pollutedFlag];
-  `);
-  assert.deepEqual(second.value, ["undefined", "undefined", "undefined", "undefined"]);
-
-  const dynamicImport = await runner.exec("import", 'await import("node:fs");');
-  assert.equal(dynamicImport.ok, false);
-});
-
-test("nothing a script gets hold of leads to the host", async (t) => {
+test("nothing a script gets hold of leads to Node", async (t) => {
   const runner = await startRunner(t, ({ tool, args }) => {
-    if (tool === "h.read") return { path: args.path, content: "ok" };
+    if (tool === "h.read") return { path: args.path, outline: [{ line: 1 }] };
     throw toolError("PERMISSION_DENIED", "denied", { path: args.path });
   });
   const { value } = await runner.run(`
-    const url = new URL("http://a/b?x=1");
-    const buf = Buffer.from("hello");
-    const denied = await h.write("b.txt", "x").catch((e) => e);
-    const bytes = new ArrayBuffer(4);
-    const functions = {
-      "h.read": h.read,
-      "h.write": h.write,
-      "h.signal": h.signal.constructor,
-      "h.signal.addEventListener": h.signal.addEventListener,
-      "error of h.write": denied.constructor,
-      "console.log": console.log,
-      setTimeout,
-      "Buffer.from": Buffer.from,
-      "a buffer": buf.constructor,
-      "path.join": path.join,
-      "crypto.createHash": crypto.createHash,
-      URL,
-      "searchParams.get": url.searchParams.get,
-      "TextEncoder.encode": new TextEncoder().encode,
-      structuredClone,
-      "a moved buffer": structuredClone(bytes, { transfer: [bytes] }).constructor,
-      "a digest": (await crypto.subtle.digest("SHA-256", new Uint8Array(1))).constructor,
-      atob,
-    };
-    // A function of the host would build this one in the host, where there is a process.
-    const contained = Object.entries(functions).filter(([, f]) => {
+    const thrownBy = async (action) => {
       try {
-        f.constructor("return process")();
-        return false;
-      } catch {
-        return true;
+        await action();
+        throw "nothing was thrown";
+      } catch (e) {
+        return e;
       }
-    });
+    };
+    const url = new URL("http://a/b?x=1");
+    const read = await h.read("a.txt");
+    const denied = await thrownBy(() => h.write("b.txt", "x"));
+    const clone = structuredClone({ list: [1] });
+    const bytes = new ArrayBuffer(4);
+    let places;
+    const { prepareStackTrace } = Error;
+    Error.prepareStackTrace = (_error, frames) => { places = frames; };
+    new Error("x").stack;
+    Error.prepareStackTrace = prepareStackTrace;
+
+    const ofTheSandbox = {
+      "constructor of the global": globalThis.constructor,
+      h, "h.read": h.read, "h.signal": h.signal, "h.signal.addEventListener": h.signal.addEventListener,
+      "result of h.read": read, "list in it": read.outline, "object in that": read.outline[0],
+      "error of h.write": denied, "its detail": denied.detail,
+      console, "console.log": console.log, setTimeout, structuredClone, clone, "list of the clone": clone.list,
+      "moved buffer": structuredClone(bytes, { transfer: [bytes] }),
+      path, "path.join": path.join, "path.parse()": path.parse("src/main.rs"), "error of path": await thrownBy(() => path.join(5)),
+      Buffer, "Buffer.from": Buffer.from, buffer: Buffer.from("hello"), "error of a buffer": await thrownBy(() => Buffer.alloc(-1)),
+      URL, url, searchParams: url.searchParams, "error of URL": await thrownBy(() => new URL("b")),
+      TextEncoder, "encoded text": new TextEncoder().encode("x"), atob, "error of atob": await thrownBy(() => atob("%")),
+      crypto, hash: crypto.createHash("sha256"), "error of crypto": await thrownBy(() => crypto.createHash("none")),
+      digest: await crypto.subtle.digest("SHA-256", new Uint8Array(1)),
+      "promise of import()": Promise.resolve(import("node:fs")).catch(() => {}),
+      places, "a place": places[0], "a receiver": places.map((place) => place.getThis()).find((x) => x) ?? {},
+    };
+    // These two come from Node itself.
+    const strange = new Error("x");
+    Object.defineProperty(strange, "message", { value: { toString: () => ({}) } });
+    const foreign = {
+      globalThis,
+      "error of import()": await thrownBy(() => import("node:fs")),
+      "error of an error": await thrownBy(() => strange.stack),
+    };
+    // A host operation that fails on what the changed method gives it.
+    const { join } = Array.prototype;
+    Array.prototype.join = () => 5;
+    ofTheSandbox["error of the host"] = await thrownBy(() => console.log("x"));
+    Array.prototype.join = join;
+
+    // What is not of the sandbox could compile code outside of it, where there is a process.
+    const leadsOut = (object) => {
+      try {
+        return object.constructor.constructor("return typeof process")() !== "undefined";
+      } catch {
+        return false;
+      }
+    };
     return {
-      all: Object.keys(functions),
-      contained: contained.map(([name]) => name),
-      hasBridge: "__harnessBridge" in globalThis,
-      hasProcess: typeof process !== "undefined",
-      timerHandle: typeof setTimeout(() => {}, 1000),
-      fromTheSandbox: {
-        result: (await h.read("a.txt")) instanceof Object,
-        error: denied instanceof Error,
-        parsedPath: path.parse("src/main.rs") instanceof Object,
-        clone: structuredClone({ a: [1] }) instanceof Object,
-        buffer: buf instanceof Uint8Array,
-      },
-      denied: { code: denied.code, path: denied.detail.path },
+      strangers: Object.keys(ofTheSandbox).filter((name) => !(ofTheSandbox[name] instanceof Object)),
+      waysOut: Object.entries({ ...ofTheSandbox, ...foreign }).filter(([, object]) => leadsOut(object)).map(([name]) => name),
+      globals: [typeof process, typeof require, typeof __harnessBridge, typeof setTimeout(() => {}, 1000)],
+      evaluated: [eval("1 + 1"), new Function("return typeof process")()],
+      "WebAssembly gives": (await thrownBy(() => new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])))).name,
     };
   `);
-  assert.equal(value.all.length, 18);
-  assert.deepEqual(value.contained, value.all);
-  assert.deepEqual([value.hasBridge, value.hasProcess, value.timerHandle], [false, false, "number"]);
-  assert.deepEqual(value.fromTheSandbox, { result: true, error: true, parsedPath: true, clone: true, buffer: true });
-  assert.deepEqual(value.denied, { code: "PERMISSION_DENIED", path: "b.txt" });
+  assert.deepEqual(value, {
+    strangers: [],
+    waysOut: [],
+    globals: ["undefined", "undefined", "undefined", "number"],
+    evaluated: [2, "undefined"],
+    "WebAssembly gives": "CompileError",
+  });
 });
 
-test("changes to built-in objects end with the call", async (t) => {
+test("what a script changes in its globals ends with the call", async (t) => {
   const runner = await startRunner(t);
   const objects = `const objects = {
-    Array: Array.prototype, Uint8Array: Uint8Array.prototype, Error: Error.prototype, AbortSignal: AbortSignal.prototype,
-    "Buffer.prototype": Buffer.prototype, Buffer, URL: URL.prototype, URLSearchParams: URLSearchParams.prototype,
-    TextEncoder: TextEncoder.prototype, TextDecoder: TextDecoder.prototype, path, "path.posix": path.posix, crypto,
+    globalThis, Object: Object.prototype, Array: Array.prototype, Uint8Array: Uint8Array.prototype, Error: Error.prototype,
+    AbortSignal: AbortSignal.prototype, Buffer, "Buffer.prototype": Buffer.prototype, URL: URL.prototype,
+    URLSearchParams: URLSearchParams.prototype, TextEncoder: TextEncoder.prototype, TextDecoder: TextDecoder.prototype,
+    path, "path.posix": path.posix, crypto,
   };`;
   const marked = await runner.run(`${objects}
-    for (const object of Object.values(objects)) object.marker = 1;
-    return [Object.values(objects).filter((x) => x.marker === 1).length, Buffer.from("hi").marker, new URL("http://a").marker];
+    for (const object of Object.values(objects)) Object.defineProperty(object, "marker", { value: 1 });
+    return [Object.values(objects).filter((x) => x.marker === 1).length, marker, Buffer.from("hi").marker, new URL("http://a").marker];
   `);
-  assert.deepEqual(marked.value, [13, 1, 1]);
+  assert.deepEqual(marked.value, [15, 1, 1, 1]);
   const next = await runner.run(`${objects}
     return Object.keys(objects).filter((name) => objects[name].marker !== undefined);
   `);

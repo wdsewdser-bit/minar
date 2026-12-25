@@ -3,62 +3,170 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { requests, startRunner, toolError } from "../helpers.mjs";
 
-test("h.* calls go to the host, and a refused one throws with its code", async (t) => {
-  const runner = await startRunner(t, ({ tool, args }) => {
-    if (tool === "h.read") return { path: args.path, rev_short: "abcd1234", content: "REAL_DATA" };
-    if (tool === "h.write")
-      throw toolError("PERMISSION_DENIED", "PERMISSION_DENIED: write blocked", { path: args.path });
-    return { tool };
-  });
+/** What each call sends: every option that its tool has, and none that it does not have. */
+const SENT = {
+  'h.read("a")': { path: "a" },
+  'h.read("a", { start: 1, end: 2, outline_only: 1, force: 1, other: 1 })': {
+    path: "a",
+    start: 1,
+    end: 2,
+    outline_only: true,
+    force: true,
+  },
+  'h.read("a", { outline_only: false })': { path: "a", outline_only: false },
+  'h.read_many(["a", { path: "b", start: 2, end: 3 }])': { reads: [{ path: "a" }, { path: "b", start: 2, end: 3 }] },
+  'h.grep("x")': { pattern: "x" },
+  'h.grep("x", { path: "src", glob: "*.rs", context_lines: 2, max_matches: 9, other: 1 })': {
+    pattern: "x",
+    path: "src",
+    glob: "*.rs",
+    context_lines: 2,
+    max_matches: 9,
+  },
+  'h.glob("*")': { pattern: "*" },
+  'h.glob("*", { path: "src", max_files: 9, other: 1 })': { pattern: "*", path: "src", max_files: 9 },
 
-  const { value } = await runner.run(`
-    const f = await h.read("a.txt", { start: 1, end: 10 });
-    const others = [
-      await h.edit("a.txt", [{ start: 1, end: 1, old_anchor: "x", new_text: "y" }], { expected_rev: f.rev_short }),
-      await h.grep("REAL", { glob: "*.txt" }),
-      await h.glob("**/*.txt", { path: "." }),
-      await h.bash("echo hi", { timeout_ms: 1000 }),
-    ];
-    const denied = await h.write("b.txt", "data").catch((e) => ({ code: e.code, message: e.message }));
-    return { content: f.content, others: others.map((x) => x.tool), denied };
+  'h.edit("a", [{ start: 1 }])': { path: "a", edits: [{ start: 1 }] },
+  'h.edit("a", [], "r1")': { path: "a", edits: [], expected_rev: "r1" },
+  'h.edit("a", [], { expected_rev: "r1", other: 1 })': { path: "a", edits: [], expected_rev: "r1" },
+  'h.edit({ path: "a", edits: [], expected_rev: "r1", other: 1 })': {
+    path: "a",
+    edits: [],
+    expected_rev: "r1",
+    _object_overload: true,
+  },
+  'h.write("a", "x")': { path: "a", content: "x" },
+  'h.write("a", "x", { expected_rev: "r1", force: 1, kept: ["k"], other: 1 })': {
+    path: "a",
+    content: "x",
+    expected_rev: "r1",
+    force: true,
+    kept: ["k"],
+  },
+  'h.apply_patch("p")': { patch: "p" },
+  'h.apply_patch("p", { partial: 1, other: 1 })': { patch: "p", partial: true },
+  'h.apply_patch({ patch: "p" }, { partial: true })': { patch: "p", partial: true },
+  'h.apply_patch({ patchText: "p", partial: false, other: 1 })': { patch: "p", partial: false },
+  'h.patch_proof({ target: "t" })': { target: "t" },
+  "h.patch_proof()": {},
+
+  'h.bash("ls")': { cmd: "ls" },
+  'h.bash("ls", { cwd: "src", timeout_ms: 5, shell: "sh", pipefail: true, background: false, other: 1 })': {
+    cmd: "ls",
+    cwd: "src",
+    timeout_ms: 5,
+    shell: "sh",
+    pipefail: true,
+  },
+  'h.sh("ls", { cwd: "src" })': { cmd: "ls", cwd: "src" },
+  'h.daemon_start("d", "serve")': { id: "d", cmd: "serve" },
+  'h.daemon_start("d", "serve", { cwd: "src", shell: "sh", max_log_lines: 4, port: 5, ready_timeout_ms: 6, persist: false, other: 1 })':
+    { id: "d", cmd: "serve", cwd: "src", shell: "sh", max_log_lines: 4, port: 5, ready_timeout_ms: 6, persist: false },
+  'h.daemon_logs("d")': { id: "d" },
+  'h.daemon_logs("d", { lines: 5, other: 1 })': { id: "d", lines: 5 },
+  'h.daemon_stop("d")': { id: "d" },
+
+  'h.evidence_slice("blob")': { handle: "blob" },
+  'h.evidence_slice("blob", 5, 10)': { handle: "blob", offset: 5, limit: 10 },
+  'h.evidence_slice("blob", { anchor: "a", offset: 5, limit: 10, other: 1 })': {
+    handle: "blob",
+    anchor: "a",
+    offset: 5,
+    limit: 10,
+  },
+  'h.evidence_slice({ handle: "blob", anchor: "a", offset: 5, limit: 10, other: 1 })': {
+    handle: "blob",
+    anchor: "a",
+    offset: 5,
+    limit: 10,
+  },
+  'h.evidence_slice({ ref: "blob", blake3: "00" })': { ref: "blob" },
+  'h.evidence_slice({ blake3: "00", bytes: 9 }, 5)': { handle: { blake3: "00", bytes: 9 }, offset: 5 },
+  "h.evidence_slice({ limit: 10 })": { limit: 10 },
+  'h.verify_targets(["a"], 5)': { targets: ["a"], timeout_ms: 5 },
+  'h.verify_targets("a")': { targets: "a" },
+  'h.verify_targets({ targets: ["a"], timeout_ms: 5 })': { targets: ["a"], timeout_ms: 5 },
+  "h.subagent_wait()": {},
+  'h.subagent_wait({ names: ["n"], mode: "all", timeout_ms: 5, other: 1 })': {
+    names: ["n"],
+    mode: "all",
+    timeout_ms: 5,
+  },
+  "h.session_logs()": {},
+  'h.session_logs({ limit: 5, only_errors: true, keyword: "k", other: 1 })': {
+    limit: 5,
+    only_errors: true,
+    keyword: "k",
+  },
+  "h.ledger()": {},
+  "h.ledger([])": {},
+  'h.ledger({ action: "get", kind: "fact" })': { action: "get", kind: "fact" },
+  "h.history()": {},
+  "h.history([])": {},
+  'h.history("auth")': { action: "search", query: "auth" },
+  'h.history({ action: "read", seq: 42 })': { action: "read", seq: 42 },
+  'h.browser([{ action: "open" }])': { steps: [{ action: "open" }] },
+  'h.image_gen({ prompt: "p" })': { prompt: "p" },
+  'h.makefun_deliver({ title: "t" })': { title: "t" },
+};
+
+test("each h.* call sends its arguments to its tool and resolves with the answer", async (t) => {
+  const runner = await startRunner(t, ({ req_id }) => [{ answer: req_id }]);
+  const calls = Object.keys(SENT).filter((call) => !call.startsWith("h.sh("));
+  const { value } = await runner.run(`return Promise.all([${calls}]);`);
+  assert.deepEqual(
+    value,
+    runner.rpcCalls.map(({ req_id }) => [{ answer: req_id }]),
+  );
+  const nameOf = (call) => call.slice(0, call.indexOf("("));
+  assert.deepEqual(
+    requests(runner),
+    calls.map((call) => [nameOf(call), SENT[call]]),
+  );
+  // A new tool needs its row.
+  const { value: tools } = await runner.run('return Object.keys(h).filter((name) => typeof h[name] === "function");');
+  assert.deepEqual([...new Set(Object.keys(SENT).map(nameOf))].sort(), tools.map((name) => `h.${name}`).sort());
+});
+
+test("a call that cannot work is refused before it reaches the host", async (t) => {
+  const runner = await startRunner(t);
+  const detached = /^Nested h\.bash cannot use background or foreground_wait_ms; omit both/;
+  for (const [call, message] of [
+    ["h.read_many([])", /^read_many expects 1\.\.64 files$/],
+    ['h.read_many("a")', /^read_many expects/],
+    ['h.read_many(Array(65).fill("a"))', /^read_many expects/],
+    ['h.bash("ls", { background: true })', detached],
+    ['h.bash("ls", { foreground_wait_ms: 0 })', detached],
+    ['h.sh("ls", { background: true })', detached],
+    ["h.ledger({ size: 5n })", /^tool arguments are not JSON-serializable: .*BigInt/],
+    ["h.ledger({ toJSON() { throw 'no'; } })", /^tool arguments are not JSON-serializable: no$/],
+  ]) {
+    const { error } = await runner.fails("INVALID_ARGUMENT", `await ${call};`);
+    assert.match(error.message, message, call);
+  }
+  assert.deepEqual(requests(runner), []);
+  await runner.run('return h.read_many(Array(64).fill("a")).catch((e) => e.code);');
+  assert.equal(runner.rpcCalls.length, 1);
+});
+
+test("a tool that fails throws an error with its code, its message and its detail", async (t) => {
+  const runner = await startRunner(t, ({ args }) => {
+    throw toolError("PERMISSION_DENIED", "write blocked", args.path === "a" ? { path: "a" } : undefined);
+  });
+  const { value, logs } = await runner.run(`
+    const seen = [];
+    for (const path of ["a", "b"]) {
+      const e = await h.write(path, "x").catch((e) => e);
+      seen.push([e instanceof Error, e.name, e.code, e.message, "detail" in e, e.detail]);
+      if (path === "a") console.log(e);
+    }
+    return seen;
   `);
-  assert.deepEqual(value, {
-    content: "REAL_DATA",
-    others: ["h.edit", "h.grep", "h.glob", "h.bash"],
-    denied: { code: "PERMISSION_DENIED", message: "PERMISSION_DENIED: write blocked" },
-  });
-  assert.deepEqual(requests(runner), [
-    ["h.read", { path: "a.txt", start: 1, end: 10 }],
-    [
-      "h.edit",
-      {
-        path: "a.txt",
-        edits: [{ start: 1, end: 1, old_anchor: "x", new_text: "y" }],
-        expected_rev: "abcd1234",
-      },
-    ],
-    ["h.grep", { pattern: "REAL", glob: "*.txt" }],
-    ["h.glob", { pattern: "**/*.txt", path: "." }],
-    ["h.bash", { cmd: "echo hi", timeout_ms: 1000 }],
-    ["h.write", { path: "b.txt", content: "data" }],
+  assert.deepEqual(value, [
+    [true, "PERMISSION_DENIED", "PERMISSION_DENIED", "write blocked", true, { path: "a" }],
+    [true, "PERMISSION_DENIED", "PERMISSION_DENIED", "write blocked", false, null],
   ]);
-});
-
-test("h.read passes force on, so a script can get a large file whole", async (t) => {
-  const runner = await startRunner(t, () => ({ content: "all" }));
-  await runner.run("await h.read('a', { force: true, start: 2 }); return (await h.read('a')).content;");
-  assert.deepEqual(requests(runner), [
-    ["h.read", { path: "a", start: 2, force: true }],
-    ["h.read", { path: "a" }],
-  ]);
-});
-
-test("h.read_many sends all its reads in one call, in order", async (t) => {
-  const runner = await startRunner(t, () => [{ content: "a" }, { content: "b" }]);
-  const { value } = await runner.run("return (await h.read_many(['a',{path:'b',start:2,end:3}])).map(x=>x.content);");
-  assert.deepEqual(value, ["a", "b"]);
-  await runner.fails("INVALID_ARGUMENT", "return h.read_many([]);");
-  assert.deepEqual(requests(runner), [["h.read_many", { reads: [{ path: "a" }, { path: "b", start: 2, end: 3 }] }]]);
+  assert.deepEqual(logs, ["PERMISSION_DENIED: write blocked\n    at run_code.mjs:4:25"]);
 });
 
 test("only a rejected h.grep regex gets the String.raw hint; retry remains explicit", async (t) => {
@@ -90,94 +198,16 @@ test("only a rejected h.grep regex gets the String.raw hint; retry remains expli
   assert.equal(runner.rpcCalls.length, 6);
 });
 
-test("h.sh delegates to h.bash once, keeps failure and both streams, rejects nested detach", async (t) => {
-  const result = { status: "failed", exit_code: 7, stdout: "out\n", stderr: "err\n" };
-  const runner = await startRunner(t, () => ({ ...result, output: "out\nerr" }));
-  const { value } = await runner.run("return h.sh('check | tail', {cwd:'src', timeout_ms:750, pipefail:true});");
-  assert.deepEqual(value, result);
-  await runner.fails("INVALID_ARGUMENT", "return h.sh('check', {background:true});");
-  assert.deepEqual(requests(runner), [
-    ["h.bash", { cmd: "check | tail", cwd: "src", timeout_ms: 750, pipefail: true }],
-  ]);
-});
+test("h.sh gives the streams of h.bash, and what the model has to know about them", async (t) => {
+  let result = { status: "failed", exit_code: 7, stdout: "out\n", stderr: "err\n" };
+  const runner = await startRunner(t, () => ({ ...result, output: "out\nerr", output_ref: "blob" }));
+  const short = async () => (await runner.run('return h.sh("check");')).value;
+  assert.deepEqual(await short(), result);
 
-test("h.apply_patch takes the patch as text or as an object", async (t) => {
-  const runner = await startRunner(t, () => ({ ok: true }));
-  await runner.run(`
-    const patch = "*** Begin Patch\\n*** End Patch";
-    await h.apply_patch(patch);
-    await h.apply_patch(patch, { partial: true });
-    await h.apply_patch({ patch });
-    await h.apply_patch({ patch, partial: true });
-    await h.apply_patch({ patchText: patch, partial: false });
-  `);
-  const patch = "*** Begin Patch\n*** End Patch";
-  assert.deepEqual(requests(runner), [
-    ["h.apply_patch", { patch }],
-    ["h.apply_patch", { patch, partial: true }],
-    ["h.apply_patch", { patch }],
-    ["h.apply_patch", { patch, partial: true }],
-    ["h.apply_patch", { patch, partial: false }],
-  ]);
-});
-
-test("h.daemon_start forwards persist and preserves existing options", async (t) => {
-  const runner = await startRunner(t, () => ({ state: "running" }));
-  const { value } = await runner.run(`
-    await h.daemon_start("persistent", "serve", {
-      cwd: "site", shell: "sh", max_log_lines: 40, port: 5000, persist: true,
-    });
-    await h.daemon_start("temporary", "serve", { persist: false });
-    return await h.daemon_start("default", "serve");
-  `);
-  assert.deepEqual(value, { state: "running" });
-  const options = { cwd: "site", shell: "sh", max_log_lines: 40, port: 5000, persist: true };
-  assert.deepEqual(requests(runner), [
-    ["h.daemon_start", { id: "persistent", cmd: "serve", ...options }],
-    ["h.daemon_start", { id: "temporary", cmd: "serve", persist: false }],
-    ["h.daemon_start", { id: "default", cmd: "serve" }],
-  ]);
-});
-
-test("h.browser hands its steps to the host and returns the answer", async (t) => {
-  const answer = { completed: [{ step: 0 }], error: null };
-  const runner = await startRunner(t, () => answer);
-  const { value } = await runner.run('return await h.browser([{action:"open",url:"about:blank"}]);');
-  assert.deepEqual(value, answer);
-  assert.deepEqual(requests(runner), [["h.browser", { steps: [{ action: "open", url: "about:blank" }] }]]);
-});
-
-test("h.history and h.ledger pass their arguments on, and a refused change throws", async (t) => {
-  const runner = await startRunner(t, ({ tool, args }) => {
-    if (args.action === "delete") {
-      throw toolError("PERMISSION_DENIED", "readonly session blocks ledger mutations", { action: "delete" });
-    }
-    return { tool, args };
-  });
-  const { value } = await runner.run(`
-    return [
-      await h.history({ action: "search", query: "auth", limit: 5 }),
-      await h.history("shorthand query"),
-      await h.history({ action: "read", seq: 42 }),
-      await h.history(),
-      await h.ledger({ action: "get", kind: "fact" }),
-      await h.ledger({ action: "upsert", kind: "plan", content: "step 1", is_pinned: true }),
-      await h.ledger(),
-      await h.ledger({ action: "delete", note_id: "n1" }).catch((e) => [e instanceof Error, e.code, e.detail]),
-    ];
-  `);
-  const answered = [
-    ["h.history", { action: "search", query: "auth", limit: 5 }],
-    ["h.history", { action: "search", query: "shorthand query" }],
-    ["h.history", { action: "read", seq: 42 }],
-    ["h.history", {}],
-    ["h.ledger", { action: "get", kind: "fact" }],
-    ["h.ledger", { action: "upsert", kind: "plan", content: "step 1", is_pinned: true }],
-    ["h.ledger", {}],
-  ];
-  assert.deepEqual(value, [
-    ...answered.map(([tool, args]) => ({ tool, args })),
-    [true, "PERMISSION_DENIED", { action: "delete" }],
-  ]);
-  assert.deepEqual(requests(runner), [...answered, ["h.ledger", { action: "delete", note_id: "n1" }]]);
+  const cut = { stdout_truncated: false, stderr_truncated: true, evidence_handle: "blob" };
+  result = { ...result, ...cut, warnings: ["slow"] };
+  assert.deepEqual(await short(), result);
+  result = { status: "cancelled", stdout: "", stderr: "", stdout_truncated: false, evidence_handle: "blob" };
+  assert.deepEqual(await short(), { status: "cancelled", exit_code: null, stdout: "", stderr: "" });
+  assert.deepEqual(requests(runner), Array(3).fill(["h.bash", { cmd: "check" }]));
 });

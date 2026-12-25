@@ -120,12 +120,9 @@ fn check_file_url(u: &url::Url, root: Option<&Path>) -> Result<()> {
 }
 
 /// What the user approves for `url`: its host, and on this machine also the port, as in
-/// `localhost:5173`. One dev server says nothing about the other services running here.
+/// `localhost:5173`. One dev server says nothing about the other services running here. A file has no host.
 pub(super) fn domain(url: &str) -> Option<String> {
     let u = url::Url::parse(url).ok()?;
-    if u.scheme() == "file" {
-        return None;
-    }
     let host = u.host_str()?.to_ascii_lowercase();
     if u.host().is_some_and(|h| is_loopback_host(&h)) {
         return Some(format!("{host}:{}", u.port_or_known_default().unwrap_or(0)));
@@ -255,6 +252,12 @@ mod tests {
             {"action":"click","element":"e1"},
         ]});
         assert_eq!(requested_domains(&args, None).unwrap(), ["example.test"]);
+        for steps in [json!([]), json!(vec![json!({"action":"snapshot"}); 65])] {
+            assert_eq!(
+                requested_domains(&json!({ "steps": steps }), None).unwrap_err(),
+                "browser requires 1..64 steps"
+            );
+        }
     }
 
     #[test]
@@ -278,7 +281,8 @@ mod tests {
         assert!(valid_url(&escape, Some(root)).is_err(), "{escape}");
         assert!(valid_url(&encoded_escape, Some(root)).is_err(), "{encoded_escape}");
         assert!(valid_url(&missing, Some(root)).is_err());
-        assert!(valid_url("file://server/share/chart.svg", Some(root)).is_err());
+        let share = valid_url("file://server/share/chart.svg", Some(root)).unwrap_err();
+        assert!(share.contains("with a host"), "refused before the network is asked: {share}");
         let open = |url: &str| requested_domains(&json!({"steps":[{"action":"open","url":url}]}), Some(root));
         assert!(open(&inside).unwrap().is_empty());
         assert!(open(&secret).is_err());

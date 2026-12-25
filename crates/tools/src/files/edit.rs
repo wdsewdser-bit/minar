@@ -396,9 +396,6 @@ fn find_nearby_match_lines(
     total_lines: usize,
     old_anchor: &str,
 ) -> Vec<usize> {
-    if total_lines == 0 || old_anchor.is_empty() {
-        return Vec::new();
-    }
     let norm_anchor = old_anchor.replace("\r\n", "\n");
     let first_line = norm_anchor.split('\n').next().unwrap_or("");
     if first_line.is_empty() {
@@ -406,9 +403,6 @@ fn find_nearby_match_lines(
     }
     let win_start = start.saturating_sub(15).max(1);
     let win_end = end.saturating_add(15).min(total_lines);
-    if win_start > win_end {
-        return Vec::new();
-    }
     let mut hits = Vec::new();
     for ln in win_start..=win_end {
         if strip_line_ending(lines[ln - 1]).contains(first_line) {

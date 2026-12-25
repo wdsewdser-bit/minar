@@ -149,7 +149,17 @@ fn resolve_edit_args_string_hunks_only_when_enabled() {
     );
     // An ambiguous string is refused with its line numbers; line hunks can be mixed in; an explicit rev is still checked.
     let err = resolve_edit_args(tmp.path(), "s.py", json!([{"old": "b = 2", "new": "c"}]), None, true).unwrap_err();
-    assert!(err.to_string().contains("found 2"), "{err}");
+    assert!(err.to_string().contains("exactly once in s.py, found 2 (lines [2, 5]); add"), "{err}");
+    for (hunk, reason) in [
+        (json!({"old": "", "new": "c"}), "string hunk `old` must be non-empty"),
+        (json!({"old": "a = 1"}), "string hunk needs `new` (string)"),
+        (json!({"old": "gone", "new": "c"}), "found 0 (lines [])"),
+    ] {
+        let err = resolve_edit_args(tmp.path(), "s.py", hunk, None, true).unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+    let gone = resolve_edit_args(tmp.path(), "gone.py", json!({"old": "a", "new": "b"}), None, true).unwrap_err();
+    assert!(matches!(gone, ToolsError::NotFound { path } if path == "gone.py"));
     let (h, r2) = resolve_edit_args(
         tmp.path(),
         "s.py",
@@ -222,6 +232,47 @@ fn prepare_edit_relocates_unique_anchor_after_line_shift() {
     assert_eq!(
         String::from_utf8(prepared.after_bytes).unwrap(),
         "a = 1\r\nb = 2\r\n\r\ndef save():\r\n    return 1\r\n"
+    );
+}
+
+#[test]
+fn several_edits_apply_in_any_order_and_only_where_they_fit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let text = "a\nb\nc\nd";
+    fs::write(tmp.path().join("f"), text).unwrap();
+    let (_, rev) = compute_blake3(text.as_bytes());
+    let edit = |edits: &[(usize, usize, &str, &str)]| {
+        let hunk = |&(start, end, old, new): &(usize, usize, &str, &str)| EditHunk {
+            start,
+            end,
+            old_anchor: old.into(),
+            new_text: new.into(),
+        };
+        prepare_edit(tmp.path(), "f", edits.iter().map(hunk).collect(), &rev)
+            .map(|prepared| String::from_utf8(prepared.after_bytes).unwrap())
+            .map_err(|error| error.to_string())
+    };
+    // The last anchor ends with the file and stands on another line than the edit says.
+    assert_eq!(edit(&[(3, 3, "c", "C\nC2"), (1, 1, "a", "A"), (2, 2, "d", "D")]).unwrap(), "A\nb\nC\nC2\nD");
+    for (edits, reason) in [
+        (&[(2, 3, "c", "x"), (1, 2, "a", "y")][..], "overlapping edit ranges [1, 2] and [2, 3]"),
+        (&[], "edits must contain at least one edit hunk"),
+        (
+            &[(9, 9, "c\nz", "x")],
+            "out of bounds for f (total lines: 4); hint: anchor first line found near line(s) [3]",
+        ),
+        // An empty first line is on every line of the file, which would be no hint.
+        (&[(9, 9, "\nz", "x")], "out of bounds for f (total lines: 4); hint: check total_lines and actual_rev_short"),
+        (&[(0, 1, "gone", "x")], "edit range [0, 1] out of bounds for f"),
+    ] {
+        let error = edit(edits).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+    let hunk = || vec![EditHunk { start: 1, end: 1, old_anchor: "a".into(), new_text: "x".into() }];
+    let error = prepare_edit(tmp.path(), "f", hunk(), " ").unwrap_err().to_string();
+    assert!(error.contains("expected_rev must be non-empty"), "{error}");
+    assert!(
+        matches!(prepare_edit(tmp.path(), "gone", hunk(), &rev), Err(ToolsError::NotFound { path }) if path == "gone")
     );
 }
 

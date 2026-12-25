@@ -207,13 +207,6 @@ pub(crate) fn classify_rustfmt_output(status_success: bool, stderr: &str) -> Syn
     if status_success {
         return SyntaxToolOutcome::Passed;
     }
-    if stderr.contains("is not installed")
-        || stderr.contains("failed to resolve mod")
-        || stderr.contains("no such subcommand")
-        || stderr.contains("unknown toolchain")
-    {
-        return SyntaxToolOutcome::Skipped;
-    }
     if stderr.contains("error:") && stderr.contains("-->") {
         let line = parse_rustfmt_error_line(stderr);
         let message = stderr

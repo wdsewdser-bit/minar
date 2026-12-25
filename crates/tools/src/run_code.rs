@@ -283,17 +283,14 @@ struct Watchdog {
 impl Watchdog {
     fn arm(call: &Call, time_up: Instant, kill: Arc<KillHandle>) -> Result<Self, ToolsError> {
         let (stop, stopped) = mpsc::channel();
-        let (caller, token) = (call.caller.clone(), call.token.clone());
-        let (timed_out, kill_at) = (Arc::clone(&call.timed_out), call.kill_at);
+        let (token, timed_out, kill_at) = (call.token.clone(), Arc::clone(&call.timed_out), call.kill_at);
         let thread = std::thread::Builder::new().name("harness-runcode-watchdog".to_owned()).spawn(move || {
             let reached = |at: Instant| {
                 let left = at.saturating_duration_since(Instant::now());
                 stopped.recv_timeout(left) == Err(mpsc::RecvTimeoutError::Timeout)
             };
             if reached(time_up) {
-                if !caller.is_cancelled() {
-                    timed_out.store(true, Ordering::Release);
-                }
+                timed_out.store(true, Ordering::Release);
                 token.cancel();
                 if reached(kill_at) {
                     kill.kill_tree();

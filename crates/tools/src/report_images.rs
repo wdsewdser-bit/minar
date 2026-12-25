@@ -34,14 +34,8 @@ pub fn parse_report_image_paths(value: Option<&Value>) -> Result<Vec<String>, St
         .collect()
 }
 
-/// Validate each path and copy its bytes into the blob store.
+/// Validate each path of a report, see [`parse_report_image_paths`], and copy its bytes into the blob store.
 pub fn load_report_images(workspace_root: &Path, store: &Store, paths: &[String]) -> Result<Vec<ToolImage>, String> {
-    if paths.len() > MAX_REPORT_IMAGES {
-        return Err(format!(
-            "REPORT_IMAGES_TOO_MANY: {} images given; a single report accepts at most {MAX_REPORT_IMAGES}",
-            paths.len()
-        ));
-    }
     let mut out = Vec::with_capacity(paths.len());
     for path in paths {
         let ext = Path::new(path).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
@@ -102,34 +96,41 @@ mod tests {
     }
 
     #[test]
-    fn rejects_outside_workspace_non_image_too_many_and_too_large() {
-        let (d, ws, store) = setup();
-        std::fs::write(d.path().join("outside.png"), PNG).unwrap();
-        let outside = d.path().join("outside.png").to_string_lossy().into_owned();
-        for p in ["../outside.png".to_owned(), outside] {
-            let e = load_report_images(&ws, &store, &[p]).unwrap_err();
-            assert!(e.starts_with("REPORT_IMAGE_OUTSIDE_WORKSPACE"), "{e}");
-        }
-        std::fs::write(ws.join("notes.txt"), "x").unwrap();
-        assert!(load_report_images(&ws, &store, &["notes.txt".into()])
-            .unwrap_err()
-            .starts_with("REPORT_IMAGE_NOT_IMAGE"));
+    fn a_file_that_cannot_be_shown_is_refused_with_its_reason() {
+        let (dir, ws, store) = setup();
+        let outside = dir.path().join("outside.png");
+        std::fs::write(&outside, PNG).unwrap();
+        std::fs::write(ws.join("notes.txt"), PNG).unwrap();
         std::fs::write(ws.join("fake.png"), "not a png").unwrap();
-        assert!(load_report_images(&ws, &store, &["fake.png".into()])
-            .unwrap_err()
-            .starts_with("REPORT_IMAGE_NOT_IMAGE"));
-        let big = std::fs::File::create(ws.join("big.png")).unwrap();
-        big.set_len(MAX_REPORT_IMAGE_BYTES + 1).unwrap();
-        drop(big);
-        assert!(load_report_images(&ws, &store, &["big.png".into()])
-            .unwrap_err()
-            .starts_with("REPORT_IMAGE_TOO_LARGE"));
-        let many: Vec<Value> = (0..=MAX_REPORT_IMAGES).map(|i| serde_json::json!(format!("{i}.png"))).collect();
-        let e = parse_report_image_paths(Some(&Value::Array(many))).unwrap_err();
-        assert!(e.starts_with("REPORT_IMAGES_TOO_MANY") && e.contains("33"), "{e}");
-        assert!(parse_report_image_paths(Some(&serde_json::json!("a.png")))
-            .unwrap_err()
-            .starts_with("REPORT_IMAGES_INVALID"));
+        std::fs::create_dir(ws.join("folder.png")).unwrap();
+        std::fs::File::create(ws.join("big.png")).unwrap().set_len(MAX_REPORT_IMAGE_BYTES + 1).unwrap();
+        for (path, reason) in [
+            ("../outside.png", "REPORT_IMAGE_OUTSIDE_WORKSPACE"),
+            (outside.to_str().unwrap(), "REPORT_IMAGE_OUTSIDE_WORKSPACE"),
+            ("notes.txt", "REPORT_IMAGE_NOT_IMAGE: 'notes.txt' is not a png/jpg/webp/gif file"),
+            ("fake.png", "REPORT_IMAGE_NOT_IMAGE: 'fake.png' does not contain"),
+            ("gone.png", "REPORT_IMAGE_UNREADABLE: 'gone.png': "),
+            ("folder.png", "REPORT_IMAGE_UNREADABLE: 'folder.png' is not a file"),
+            ("big.png", "REPORT_IMAGE_TOO_LARGE: 'big.png' is 20971521 bytes"),
+        ] {
+            let error = load_report_images(&ws, &store, &[path.to_owned()]).unwrap_err();
+            assert!(error.starts_with(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_images_of_a_report_are_a_short_list_of_paths() {
+        use serde_json::json;
+        for (images, reason) in [
+            (json!("a.png"), "REPORT_IMAGES_INVALID: images must be an array"),
+            (json!(["a.png", " "]), "REPORT_IMAGES_INVALID: each image must be a non-empty path"),
+            (json!(["a.png", 1]), "REPORT_IMAGES_INVALID: each image must be a non-empty path"),
+            (json!(vec!["a.png"; MAX_REPORT_IMAGES + 1]), "REPORT_IMAGES_TOO_MANY: 33 images given"),
+        ] {
+            let error = parse_report_image_paths(Some(&images)).unwrap_err();
+            assert!(error.starts_with(reason), "{error}");
+        }
+        assert_eq!(parse_report_image_paths(Some(&json!([" a.png ", "b c.png"]))).unwrap(), ["a.png", "b c.png"]);
         assert!(parse_report_image_paths(None).unwrap().is_empty());
         assert!(parse_report_image_paths(Some(&Value::Null)).unwrap().is_empty());
     }

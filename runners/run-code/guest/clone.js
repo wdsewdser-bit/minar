@@ -1,178 +1,122 @@
 // structuredClone, with the errors of the standard for what cannot be cloned.
-function makeDataCloneError(message) {
-  const err = new _Error(message || "Value could not be cloned");
-  err.name = "DataCloneError";
-  err.code = 25;
-  return err;
-}
+const cloneError = (message = "Value could not be cloned") => errorNamed("DataCloneError", message, 25);
 
-function guestStructuredClone(value, options) {
-  if (options !== undefined && options !== null && typeof options !== "object") {
+const NOT_CLONED = [
+  _Symbol,
+  _Promise,
+  WeakMap,
+  WeakSet,
+  WeakRef,
+  FinalizationRegistry,
+  GuestURL,
+  GuestURLSearchParams,
+  GuestHash,
+  GuestTextEncoder,
+  GuestTextDecoder,
+  GuestAbortController,
+  GuestAbortSignal,
+];
+
+const VIEW_CLASSES = new _Map(
+  [
+    _DataView,
+    _Uint8Array,
+    Int8Array,
+    Uint8ClampedArray,
+    Int16Array,
+    Uint16Array,
+    Int32Array,
+    Uint32Array,
+    globalThis.Float16Array ?? Float32Array,
+    Float32Array,
+    Float64Array,
+    BigInt64Array,
+    BigUint64Array,
+  ].map((Class) => [Class.name, Class]),
+);
+
+function guestStructuredClone(...args) {
+  if (args.length === 0) {
+    throw new _TypeError('The "value" argument must be specified');
+  }
+  const [value, options] = args;
+  if (typeof options !== "object" && options !== undefined) {
     throw new _TypeError('The "options" argument must be of type object');
   }
-  const transferSet = new _Set();
-  if (options && options.transfer !== undefined) {
-    const tr = options.transfer;
-    if (!tr || typeof tr[_Symbol.iterator] !== "function") {
-      throw new _TypeError("transfer option must be iterable");
-    }
-    for (const item of tr) {
+  const transferred = new _Set();
+  if (options?.transfer !== undefined) {
+    for (const item of options.transfer) {
       if (!(item instanceof _ArrayBuffer)) {
-        throw makeDataCloneError("Found invalid value in transferList.");
+        throw cloneError("Found invalid value in transferList.");
       }
       if (item.detached) {
-        throw makeDataCloneError("An ArrayBuffer is detached and could not be cloned.");
+        throw cloneError("An ArrayBuffer is detached and could not be cloned.");
       }
-      if (transferSet.has(item)) {
-        throw makeDataCloneError("Transfer list contains duplicate ArrayBuffer");
+      if (transferred.has(item)) {
+        throw cloneError("Transfer list contains duplicate ArrayBuffer");
       }
-      if (typeof item.transfer !== "function") {
-        throw makeDataCloneError("ArrayBuffer transfer is not supported");
-      }
-      transferSet.add(item);
+      transferred.add(item);
     }
   }
 
-  const seen = new _Map();
-  function clone(val) {
-    if (val === null || val === undefined) return val;
-    const t = typeof val;
-    if (t === "boolean" || t === "number" || t === "string" || t === "bigint") {
-      return val;
+  const copies = new _Map();
+  function keep(original, copy) {
+    copies.set(original, copy);
+    return copy;
+  }
+  function clone(item) {
+    if (typeof item === "function" || typeof item === "symbol") throw cloneError();
+    if (typeof item !== "object" || item === null) return item;
+    if (copies.has(item)) return copies.get(item);
+    if (NOT_CLONED.some((Class) => item instanceof Class)) throw cloneError();
+    if (item instanceof _Date) return keep(item, new _Date(item.getTime()));
+    if (item instanceof _RegExp) return keep(item, new _RegExp(item.source, item.flags));
+    if ([_Boolean, _Number, _String, _BigInt].some((Class) => item instanceof Class)) {
+      return keep(item, _Object(item.valueOf()));
     }
-    if (t === "function" || t === "symbol") {
-      throw makeDataCloneError("Value could not be cloned");
-    }
-    if (seen.has(val)) return seen.get(val);
-    if (
-      val instanceof _Promise ||
-      val instanceof _WeakMap ||
-      val instanceof _WeakSet ||
-      (_WeakRef && val instanceof _WeakRef) ||
-      (_FinalizationRegistry && val instanceof _FinalizationRegistry) ||
-      val instanceof GuestURL ||
-      val instanceof GuestURLSearchParams ||
-      val instanceof GuestHash ||
-      val instanceof GuestHmac ||
-      val instanceof GuestTextEncoder ||
-      val instanceof GuestTextDecoder ||
-      val instanceof GuestAbortController ||
-      val instanceof GuestAbortSignal
-    ) {
-      throw makeDataCloneError("Value could not be cloned");
-    }
-    if (val instanceof _Date) {
-      const d = new _Date(val.getTime());
-      seen.set(val, d);
-      return d;
-    }
-    if (val instanceof _RegExp) {
-      const r = new _RegExp(val.source, val.flags);
-      seen.set(val, r);
-      return r;
-    }
-    if (val instanceof _Error) {
-      let e;
-      if (val instanceof _TypeError) e = new _TypeError(val.message);
-      else if (val instanceof _RangeError) e = new _RangeError(val.message);
-      else if (val instanceof _SyntaxError) e = new _SyntaxError(val.message);
-      else if (val instanceof _ReferenceError) e = new _ReferenceError(val.message);
-      else if (val instanceof _URIError) e = new _URIError(val.message);
-      else if (val instanceof _EvalError) e = new _EvalError(val.message);
-      else e = new _Error(val.message);
-      e.name = val.name;
-      seen.set(val, e);
-      return e;
-    }
-    if (val instanceof _ArrayBuffer) {
-      if (val.detached) {
-        throw makeDataCloneError("An ArrayBuffer is detached and could not be cloned.");
+    if (item instanceof _Error) {
+      const message = _Object_hasOwn(item, "message") ? `${item.message}` : undefined;
+      const copy = keep(item, new (ERROR_CLASSES.get(`${item.name}`) ?? _Error)(message));
+      copy.stack = item.stack;
+      if (_Object_hasOwn(item, "cause")) {
+        _Object.defineProperty(copy, "cause", { value: clone(item.cause), writable: true, configurable: true });
       }
-      const ab = val.slice(0);
-      seen.set(val, ab);
-      return ab;
+      return copy;
     }
-    if (_SharedArrayBuffer && val instanceof _SharedArrayBuffer) {
-      seen.set(val, val);
-      return val;
-    }
-    if (_ArrayBuffer.isView(val)) {
-      if (val.buffer?.detached) {
-        throw makeDataCloneError("An ArrayBuffer is detached and could not be cloned.");
+    if (item instanceof _SharedArrayBuffer) return item;
+    if (item instanceof _ArrayBuffer) {
+      if (item.detached) {
+        throw cloneError("An ArrayBuffer is detached and could not be cloned.");
       }
-      const clonedBuf = clone(val.buffer);
-      let view;
-      if (val instanceof GuestBuffer) {
-        view = new GuestBuffer(clonedBuf, val.byteOffset, val.byteLength);
-      } else if (val instanceof _DataView) {
-        view = new _DataView(clonedBuf, val.byteOffset, val.byteLength);
-      } else if (val instanceof _Uint8Array) {
-        view = new _Uint8Array(clonedBuf, val.byteOffset, val.length);
-      } else if (val instanceof _Int8Array) {
-        view = new _Int8Array(clonedBuf, val.byteOffset, val.length);
-      } else if (val instanceof _Uint8ClampedArray) {
-        view = new _Uint8ClampedArray(clonedBuf, val.byteOffset, val.length);
-      } else if (val instanceof _Int16Array) {
-        view = new _Int16Array(clonedBuf, val.byteOffset, val.length);
-      } else if (val instanceof _Uint16Array) {
-        view = new _Uint16Array(clonedBuf, val.byteOffset, val.length);
-      } else if (val instanceof _Int32Array) {
-        view = new _Int32Array(clonedBuf, val.byteOffset, val.length);
-      } else if (val instanceof _Uint32Array) {
-        view = new _Uint32Array(clonedBuf, val.byteOffset, val.length);
-      } else if (val instanceof _Float32Array) {
-        view = new _Float32Array(clonedBuf, val.byteOffset, val.length);
-      } else if (val instanceof _Float64Array) {
-        view = new _Float64Array(clonedBuf, val.byteOffset, val.length);
-      } else if (_BigInt64Array && val instanceof _BigInt64Array) {
-        view = new _BigInt64Array(clonedBuf, val.byteOffset, val.length);
-      } else if (_BigUint64Array && val instanceof _BigUint64Array) {
-        view = new _BigUint64Array(clonedBuf, val.byteOffset, val.length);
-      } else {
-        view = new _Uint8Array(clonedBuf, val.byteOffset, val.byteLength);
-      }
-      seen.set(val, view);
-      return view;
+      return keep(item, item.slice(0));
     }
-    if (val instanceof _Map) {
-      const m = new _Map();
-      seen.set(val, m);
-      val.forEach((v, k) => {
-        m.set(clone(k), clone(v));
-      });
-      return m;
+    if (_ArrayBuffer.isView(item)) {
+      const buffer = clone(item.buffer);
+      // Node gives a Uint8Array for a Buffer; here it stays one.
+      const Class = GuestBuffer.isBuffer(item) ? FastBuffer : VIEW_CLASSES.get(item[_Symbol.toStringTag]);
+      return keep(item, new Class(buffer, item.byteOffset, item.length ?? item.byteLength));
     }
-    if (val instanceof _Set) {
-      const s = new _Set();
-      seen.set(val, s);
-      val.forEach((v) => {
-        s.add(clone(v));
-      });
-      return s;
+    if (item instanceof _Map) {
+      const copy = keep(item, new _Map());
+      for (const [key, inner] of [...item]) copy.set(clone(key), clone(inner));
+      return copy;
     }
-    if (_Array_isArray(val)) {
-      const arr = new _Array(val.length);
-      seen.set(val, arr);
-      for (let i = 0; i < val.length; i++) {
-        if (i in val) arr[i] = clone(val[i]);
-      }
-      return arr;
+    if (item instanceof _Set) {
+      const copy = keep(item, new _Set());
+      for (const inner of [...item]) copy.add(clone(inner));
+      return copy;
     }
-    const proto = _Object_getPrototypeOf(val);
-    const out = proto === null ? _Object.create(null) : {};
-    seen.set(val, out);
-    const keys = _Object_keys(val);
-    for (let i = 0; i < keys.length; i++) {
-      out[keys[i]] = clone(val[keys[i]]);
+    const copy = keep(item, _Array_isArray(item) ? new _Array(item.length) : {});
+    for (const key of _Object_keys(item)) {
+      const inner = clone(item[key]);
+      if (key in copy)
+        _Object.defineProperty(copy, key, { value: inner, writable: true, enumerable: true, configurable: true });
+      else copy[key] = inner;
     }
-    return out;
+    return copy;
   }
 
   const result = clone(value);
-  for (const ab of transferSet) {
-    if (!ab.detached) {
-      ab.transfer();
-    }
-  }
+  for (const buffer of transferred) buffer.transfer();
   return result;
 }

@@ -175,3 +175,18 @@ pub(crate) fn match_eol(original: &str, new: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn new_text_gets_the_line_ends_of_the_old_one() {
+        for (old, new, expected) in [
+            ("a", "x\r\ny\n", "x\r\ny\n"),
+            ("a\nb\n", "a\r\nc\r\n", "a\nc\n"),
+            ("a\r\nb", "a\nb\nc", "a\r\nb\r\nc"),
+            ("a\r\nb\nc\r\n", "a\nnew\nb\nc\n", "a\r\nnew\r\nb\nc\r\n"),
+        ] {
+            assert_eq!(super::match_eol(old, new), expected, "{old:?} -> {new:?}");
+        }
+    }
+}

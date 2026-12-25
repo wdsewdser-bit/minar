@@ -1,6 +1,6 @@
 //! The browser tool with the real browser of the system, on pages of a local server. Windows always has one. Elsewhere
 //! these tests are run by name, on a system with a browser and a display:
-//! `cargo test -p harness-tools --test browser -- --ignored`.
+//! `cargo test -p harness-tools --test it -- --ignored browser::`.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};

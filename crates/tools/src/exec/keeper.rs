@@ -449,6 +449,7 @@ mod tests {
     use super::*;
     use harness_process::keeper::{OutputChunk, ProcessStatus};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
 
     struct Keeper {
         turn: AtomicUsize,
@@ -562,9 +563,12 @@ mod tests {
     #[test]
     fn a_lost_answer_to_the_release_keeps_the_command_result() {
         let host = LostRelease::default();
-        let (outcome, _) = collect(&host, &running_bash().slot(), &CancelToken::new()).unwrap();
+        // What the command leaves behind may write for as long as it likes. The result does not wait for that.
+        let (command, started) = (KeeperBash { cleanup_ms: 120_000, ..running_bash() }, Instant::now());
+        let (outcome, _) = collect(&host, &command.slot(), &CancelToken::new()).unwrap();
         assert_eq!((outcome.exit_code, outcome.stdout.text.as_str()), (Some(0), "kept\n"));
         assert!(outcome.cleanup_incomplete);
+        assert!(started.elapsed() < Duration::from_secs(60), "{:?}", started.elapsed());
     }
 
     fn running_bash() -> KeeperBash {
