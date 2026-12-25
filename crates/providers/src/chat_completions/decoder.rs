@@ -20,7 +20,7 @@ pub struct ChatCompletionsStreamDecoder {
     quota_bucket_id: QuotaBucketId,
     tool_calls: Vec<ActiveChatToolCall>,
     finish_reason: Option<String>,
-    refusal: BTreeMap<usize, String>,
+    refusal: BTreeMap<u64, String>,
     latest_usage: Option<TokenUsage>,
     finished: bool,
 }
@@ -88,6 +88,41 @@ impl ChatCompletionsStreamDecoder {
         out
     }
 
+    fn on_choice(&mut self, choice: &Value, out: &mut Vec<ModelEvent>) {
+        let delta = &choice["delta"];
+        let piece = |field: &str| delta[field].as_str().filter(|text| !text.is_empty());
+        self.on_refusal(choice, out);
+        // The same text under both names, or under the one the server knows.
+        if let Some(text) = piece("reasoning_content").or_else(|| piece("reasoning")) {
+            out.push(ModelEvent::ReasoningDelta { text: text.to_owned() });
+        }
+        if let Some(text) = piece("content") {
+            out.push(ModelEvent::TextDelta { text: text.to_owned() });
+        }
+        for fragment in delta["tool_calls"].as_array().into_iter().flatten() {
+            self.add_tool_call_fragment(fragment);
+        }
+        if let Some(reason) = choice["finish_reason"].as_str() {
+            self.finish_reason = Some(reason.to_owned());
+        }
+    }
+
+    /// A refusal is shown as text. Some servers repeat all of it at the end.
+    fn on_refusal(&mut self, choice: &Value, out: &mut Vec<ModelEvent>) {
+        let (piece, full) = (choice["delta"]["refusal"].as_str(), choice["message"]["refusal"].as_str());
+        if piece.or(full).is_none() {
+            return;
+        }
+        let seen = self.refusal.entry(choice["index"].as_u64().unwrap_or(0)).or_default();
+        let shown = seen.len();
+        seen.push_str(piece.unwrap_or_default());
+        let rest = full.and_then(|full| full.strip_prefix(seen.as_str())).unwrap_or_default().to_owned();
+        seen.push_str(&rest);
+        if seen.len() > shown {
+            out.push(ModelEvent::TextDelta { text: seen[shown..].to_owned() });
+        }
+    }
+
     /// Adds one fragment to the call it belongs to.
     ///
     /// The protocol numbers the calls and sends id and name once. Compatible servers deviate: they leave the number
@@ -140,46 +175,14 @@ impl SseEventDecoder for ChatCompletionsStreamDecoder {
             return Err(classify_inband_error(error, labelled_error_message(text, label)));
         }
 
-        if let Some(usage) = val.get("usage") {
-            if usage.is_object() {
-                self.latest_usage = Some(self.parse_usage(usage));
-            }
+        if val["usage"].is_object() {
+            self.latest_usage = Some(self.parse_usage(&val["usage"]));
         }
 
         let mut out = Vec::new();
-        if let Some(choices) = val.get("choices").and_then(Value::as_array) {
-            for choice in choices {
-                let index = choice["index"].as_u64().unwrap_or(0) as usize;
-                if let Some(text) = choice.pointer("/delta/refusal").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                    self.refusal.entry(index).or_default().push_str(text);
-                    out.push(ModelEvent::TextDelta { text: text.to_owned() });
-                }
-                if let Some(full) = choice.pointer("/message/refusal").and_then(Value::as_str) {
-                    let seen = self.refusal.entry(index).or_default();
-                    if let Some(tail) = full.strip_prefix(seen.as_str()).filter(|s| !s.is_empty()) {
-                        seen.push_str(tail);
-                        out.push(ModelEvent::TextDelta { text: tail.to_owned() });
-                    }
-                }
-                if let Some(delta) = choice.get("delta") {
-                    let text = |field: &str| delta[field].as_str().filter(|text| !text.is_empty()).map(str::to_owned);
-                    // The same text under both names, or under the one the server knows.
-                    if let Some(text) = text("reasoning_content").or_else(|| text("reasoning")) {
-                        out.push(ModelEvent::ReasoningDelta { text });
-                    }
-                    if let Some(text) = text("content") {
-                        out.push(ModelEvent::TextDelta { text });
-                    }
-                    for fragment in delta["tool_calls"].as_array().into_iter().flatten() {
-                        self.add_tool_call_fragment(fragment);
-                    }
-                }
-                if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-                    self.finish_reason = Some(reason.to_owned());
-                }
-            }
+        for choice in val["choices"].as_array().into_iter().flatten() {
+            self.on_choice(choice, &mut out);
         }
-
         Ok(out)
     }
 

@@ -6,7 +6,8 @@ use serde_json::{json, Map, Value};
 use super::messages::convert_chat_messages;
 use super::{ChatCompletionsConfig, ChatCompletionsDialect};
 use crate::capabilities::{
-    resolve_openai_reasoning_effort, CapabilityTable, DeepSeekThinkingMode, OpenAiReasoningMode, ProviderThinkingMode,
+    is_gpt_model, resolve_openai_reasoning_effort, CapabilityTable, DeepSeekThinkingMode, ModelCapabilityEntry,
+    OpenAiReasoningMode, ProviderThinkingMode,
 };
 use crate::{extract_tool_definitions, prompt_cache_key, ImageResolver};
 
@@ -65,94 +66,81 @@ pub fn build_chat_completions_payload_with_options(
     Ok(payload)
 }
 
+/// How much the model thinks, in the words of the dialect.
 fn apply_chat_thinking_config(
     payload: &mut Map<String, Value>,
     req: &PreparedRequest,
     config: &ChatCompletionsConfig,
     table: &CapabilityTable,
 ) -> Result<(), ProviderError> {
-    if table
-        .get(req.provider_id.as_str(), &req.model_id)
-        .is_some_and(|entry| entry.effort_variants.values().any(|wire| wire == &req.model_id))
-    {
+    let (provider, model) = (req.provider_id.as_str(), req.model_id.as_str());
+    let named_by_effort = |entry: &ModelCapabilityEntry| entry.effort_variants.values().any(|wire| wire == model);
+    if table.get(provider, model).is_some_and(named_by_effort) {
         return Ok(());
     }
     match config.dialect {
         ChatCompletionsDialect::OpenAi => {
-            let mut level = req.thinking;
-            let mode = match table.resolve(req.provider_id.as_str(), "openai", &req.model_id) {
-                Some(entry) => match entry.thinking_mode {
-                    ProviderThinkingMode::OpenAi(m) => {
-                        let mode = entry.openai_reasoning_mode(m);
-                        level = entry.openai_reasoning_level(mode, level);
-                        mode
-                    }
-                    // Generic OpenAI-compatible gateways historically pass effort through.
-                    ProviderThinkingMode::Fixed => OpenAiReasoningMode::Efforts {
-                        allow_none: true,
-                        allow_xhigh: true,
-                        allow_max: crate::capabilities::is_gpt_model(&req.model_id),
-                    },
-                    ProviderThinkingMode::DeepSeek(_) if entry.provider_id.as_str() != "deepseek" => {
-                        OpenAiReasoningMode::Efforts {
-                            allow_none: true,
-                            allow_xhigh: true,
-                            allow_max: crate::capabilities::is_gpt_model(&req.model_id),
-                        }
-                    }
-                    _ => {
-                        return Err(ProviderError::CapabilityUnsupported {
-                            capability: format!("non-OpenAI model {} on OpenAI Chat adapter", req.model_id),
-                        });
-                    }
-                },
-                None => OpenAiReasoningMode::Efforts {
-                    allow_none: true,
-                    allow_xhigh: true,
-                    allow_max: crate::capabilities::is_gpt_model(&req.model_id),
-                },
-            };
-            if let Some(effort) = resolve_openai_reasoning_effort(&req.model_id, mode, level)? {
+            if let Some(effort) = openai_effort(req, table.resolve(provider, "openai", model))? {
                 payload.insert("reasoning_effort".to_owned(), json!(effort));
             }
+            Ok(())
         }
         ChatCompletionsDialect::DeepSeek => {
-            let ds_mode = match table.resolve(req.provider_id.as_str(), "deepseek", &req.model_id) {
-                Some(entry) => match entry.thinking_mode {
-                    ProviderThinkingMode::DeepSeek(m) => m,
-                    _ => {
-                        return Err(ProviderError::CapabilityUnsupported {
-                            capability: format!("non-DeepSeek model {} on DeepSeek Chat adapter", req.model_id),
-                        });
-                    }
-                },
-                None => DeepSeekThinkingMode::Toggleable,
-            };
-            match (ds_mode, req.thinking) {
-                (_, ThinkingLevel::Persistent) => {
-                    return Err(ProviderError::CapabilityUnsupported {
-                        capability: "native ChatGPT 6.3 Persistent".into(),
-                    });
-                }
-                (DeepSeekThinkingMode::AlwaysOn, ThinkingLevel::Off) => {
-                    return Err(ProviderError::CapabilityUnsupported {
-                        capability: format!(
-                            "thinking=off is not supported by always-on DeepSeek model {}",
-                            req.model_id
-                        ),
-                    });
-                }
-                (_, ThinkingLevel::Off) => {
-                    payload.insert("thinking".to_owned(), json!({ "type": "disabled" }));
-                }
-                (_, level) => {
-                    payload.insert("thinking".to_owned(), json!({ "type": "enabled" }));
-                    if ds_mode == DeepSeekThinkingMode::Toggleable {
-                        payload.insert("reasoning_effort".to_owned(), json!(level));
-                    }
-                }
+            insert_deepseek_thinking(payload, req, table.resolve(provider, "deepseek", model))
+        }
+    }
+}
+
+fn openai_effort(
+    req: &PreparedRequest,
+    entry: Option<&ModelCapabilityEntry>,
+) -> Result<Option<&'static str>, ProviderError> {
+    let any_effort =
+        OpenAiReasoningMode::Efforts { allow_none: true, allow_xhigh: true, allow_max: is_gpt_model(&req.model_id) };
+    let (mode, level) = match entry.map(|entry| (entry, entry.thinking_mode)) {
+        Some((entry, ProviderThinkingMode::OpenAi(mode))) => {
+            let mode = entry.openai_reasoning_mode(mode);
+            (mode, entry.openai_reasoning_level(mode, req.thinking))
+        }
+        // Other servers that speak the protocol get the effort as it was asked for.
+        None | Some((_, ProviderThinkingMode::Fixed)) => (any_effort, req.thinking),
+        Some((entry, ProviderThinkingMode::DeepSeek(_))) if entry.provider_id.as_str() != "deepseek" => {
+            (any_effort, req.thinking)
+        }
+        Some(_) => return Err(unsupported(format!("non-OpenAI model {} on OpenAI Chat adapter", req.model_id))),
+    };
+    resolve_openai_reasoning_effort(&req.model_id, mode, level)
+}
+
+fn insert_deepseek_thinking(
+    payload: &mut Map<String, Value>,
+    req: &PreparedRequest,
+    entry: Option<&ModelCapabilityEntry>,
+) -> Result<(), ProviderError> {
+    let mode = match entry.map(|entry| entry.thinking_mode) {
+        Some(ProviderThinkingMode::DeepSeek(mode)) => mode,
+        None => DeepSeekThinkingMode::Toggleable,
+        Some(_) => return Err(unsupported(format!("non-DeepSeek model {} on DeepSeek Chat adapter", req.model_id))),
+    };
+    match (mode, req.thinking) {
+        (_, ThinkingLevel::Persistent) => return Err(unsupported("native ChatGPT 6.3 Persistent".to_owned())),
+        (DeepSeekThinkingMode::AlwaysOn, ThinkingLevel::Off) => {
+            let message = format!("thinking=off is not supported by always-on DeepSeek model {}", req.model_id);
+            return Err(unsupported(message));
+        }
+        (_, ThinkingLevel::Off) => {
+            payload.insert("thinking".to_owned(), json!({ "type": "disabled" }));
+        }
+        (_, level) => {
+            payload.insert("thinking".to_owned(), json!({ "type": "enabled" }));
+            if mode == DeepSeekThinkingMode::Toggleable {
+                payload.insert("reasoning_effort".to_owned(), json!(level));
             }
         }
     }
     Ok(())
+}
+
+fn unsupported(capability: String) -> ProviderError {
+    ProviderError::CapabilityUnsupported { capability }
 }
