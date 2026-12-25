@@ -232,12 +232,6 @@ export interface RunReceipt {
   excluded_purposes: string[];
   coverage: { total: number } & Record<ReceiptAttemptStatus, number>;
   totals: Record<TokenField, { tokens: number | null; reported_attempts: number }>;
-  charges: {
-    basis: "not_reconciled";
-    billed_usd: null;
-    estimated_usd: null;
-    subscription_units: null;
-  };
   diagnostics?: Diagnostics;
   attempts: ReceiptAttempt[];
   attempts_truncated: boolean;
