@@ -573,7 +573,7 @@ try {
             };
             SyntaxToolOutcome::Failed {
                 line: line.parse::<usize>().ok().filter(|n| *n > 0),
-                message: message.chars().take(512).collect(),
+                message: crate::output_limit::first_chars(message, 512).to_owned(),
             }
         }
         _ => SyntaxToolOutcome::Skipped,

@@ -6,9 +6,14 @@ pub const MARK: &str = "\n[output truncated: middle omitted]\n";
 pub const READ_MARK: &str = "\n[h.read omitted the middle of this file]\n";
 pub const MODEL_CHARS: usize = 16_000;
 
+/// The first `n` characters of a text.
+pub(crate) fn first_chars(text: &str, n: usize) -> &str {
+    &text[..text.char_indices().nth(n).map_or(text.len(), |(i, _)| i)]
+}
+
 pub fn bounds(text: &str, cap: usize) -> (usize, usize) {
     let head = cap * 7 / 10;
-    let left = text.char_indices().nth(head).map_or(text.len(), |(i, _)| i);
+    let left = first_chars(text, head).len();
     let right = text.char_indices().rev().nth(cap - head).map_or(0, |(i, c)| i + c.len_utf8());
     (left, right)
 }

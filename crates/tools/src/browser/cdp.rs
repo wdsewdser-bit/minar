@@ -39,7 +39,7 @@ pub struct Cdp {
 fn push(q: &mut VecDeque<Value>, v: Value) {
     let encoded = v.to_string();
     let v = if encoded.len() > 8192 {
-        json!({"truncated":true,"preview":encoded.chars().take(2048).collect::<String>()})
+        json!({"truncated":true,"preview":crate::output_limit::first_chars(&encoded, 2048)})
     } else {
         v
     };
