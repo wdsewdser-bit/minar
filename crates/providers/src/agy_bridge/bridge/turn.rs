@@ -1,9 +1,11 @@
 //! One turn from its start to its last event.
 
 mod print;
+mod resident;
 mod setup;
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,17 +14,23 @@ use harness_types::{BackendEvent, ProviderError};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use super::super::resident_stream::{kill_and_remove_resident, run_resident_turn_attempt, Residents};
-use super::super::{bucket_for_model, build_turn_argv, AgySessionState, ResidentTurnOutcome};
+use super::super::resident::Residents;
+use super::super::{bucket_for_model, build_turn_argv, AgySessionState};
 use super::{ActiveAgyTurn, AgyBridge};
 use crate::agy_usage::UsageProbe;
 use crate::bridge_turn::{TurnEvents, TurnSignals};
-use crate::{
-    AgyBridgeConfig, AgyCommandRunner, AgyMcpSessionEnv, AgyQuotaSnapshot, AgyTurnOptions, BackendStream, BoxFuture,
-};
+use crate::{AgyBridgeConfig, AgyCommandRunner, AgyMcpSessionEnv, AgyQuotaSnapshot, BackendStream, BoxFuture};
 
 use print::REAP_LIMIT;
 pub(super) use setup::KnownVersion;
+
+/// Options of a single turn.
+#[derive(Clone, Default)]
+pub struct AgyTurnOptions {
+    pub mcp_env: Option<AgyMcpSessionEnv>,
+    /// Keeps one NDJSON process for all turns instead of one `--print=` call per turn. Off by default.
+    pub resident: bool,
+}
 
 /// A turn and what it needs from the bridge until its last event.
 struct Turn {
@@ -100,7 +108,7 @@ impl RunningTurn {
         let print = match self.retire.clone() {
             Some(retire) => self.run_resident(&retire).await,
             None => {
-                kill_and_remove_resident(&self.turn.residents, &self.turn.session_id);
+                self.turn.residents.end(&self.turn.session_id);
                 true
             }
         };
@@ -110,51 +118,21 @@ impl RunningTurn {
         self.release();
     }
 
-    /// Runs the turn in the resident process. True when that was not possible and nothing has been sent yet.
-    async fn run_resident(&mut self, retire: &AtomicBool) -> bool {
-        let (turn, launch) = (&self.turn, &self.launch);
-        let conversation = turn.conversation();
-        let outcome = run_resident_turn_attempt(
-            &turn.config,
-            &turn.runner,
-            &turn.residents,
-            &turn.session,
-            &turn.session_id,
-            &turn.model_id,
-            &launch.agent_name,
-            &launch.version,
-            &launch.cwd,
-            &launch.settings,
-            &launch.env,
-            &turn.mcp,
-            &self.prompt,
-            conversation,
-            &turn.tool_cancel,
-            &turn.cancel,
-            &mut self.signals,
-            retire,
-            &self.events,
-        )
-        .await;
-        match outcome {
-            ResidentTurnOutcome::Completed | ResidentTurnOutcome::Cancelled => {}
-            ResidentTurnOutcome::RateLimited { message, had_side_effects, last_tool } => {
-                let quota = self.turn.usage_probe.query().await.ok();
-                let limited = RateLimited { message, had_side_effects, last_tool, usage: None, killed: false };
-                self.fail_rate_limited(limited, quota.as_ref());
-            }
-            ResidentTurnOutcome::FallbackToPrint(reason) => {
-                eprintln!("warning: [agy_resident] session={} falling back to -p mode: {reason}", self.turn.session_id);
-                self.events
-                    .warn(format!("AGY_RESIDENT_FALLBACK: 常驻交互模式尚未投递消息（{reason}），回退至 -p 单次模式"));
-                return true;
-            }
-            ResidentTurnOutcome::FailedAfterDispatch(reason) => self.events.fail(ProviderError::Transport {
-                message: format!("AGY_RESIDENT_NOT_REPLAYED: 常驻回合投递后失败或投递状态不明，未重发（{reason}）"),
-                retryable: false,
-            }),
+    /// Waits for `work`, but not longer than until the turn is to stop.
+    async fn stopped_within<T>(&mut self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = self.turn.cancel.cancelled() => {}
+            _ = self.signals.stop_requested() => {}
+            done = work => return Some(done),
         }
-        false
+        self.signals.mark_stopping();
+        None
+    }
+
+    /// Changes with every tool that runs on the host.
+    fn tool_generation(&self) -> Option<u64> {
+        self.turn.mcp.as_ref().map(|mcp| mcp.tool_activity.generation())
     }
 
     fn args(&self, conversation: Option<&str>) -> Result<Vec<String>, ProviderError> {
@@ -190,7 +168,7 @@ impl RunningTurn {
         let mut turns = active_turns.lock().expect("active_turns");
         if turns.get(session_id).is_some_and(|active| active.control.run_id() == run_id) {
             if self.retire.is_some_and(|retire| retire.load(Ordering::Acquire)) {
-                kill_and_remove_resident(residents, session_id);
+                residents.end(session_id);
             }
             turns.remove(session_id);
         }
@@ -298,7 +276,7 @@ impl AgyBridge {
             usage_probe: Arc::clone(&self.usage_probe),
             session,
             active_turns: Arc::clone(&self.active_turns),
-            residents: Arc::clone(&self.resident_sessions),
+            residents: self.residents.clone(),
             live_pids: Arc::clone(&self.live_pids),
         };
         let start = setup::TurnStart {

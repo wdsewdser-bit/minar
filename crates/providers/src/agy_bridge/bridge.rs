@@ -11,13 +11,14 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use super::resident_stream::{kill_and_remove_resident, Residents};
+use super::resident::Residents;
 use super::{
     cleanup_owned_harness_agents, conversation_data_bytes, kill_off_worker, model_context_window, remove_session_agent,
-    resident_stream, resolve_agy_bin, KillTree, SystemAgyCommandRunner,
+    resolve_agy_bin, KillTree, SystemAgyCommandRunner,
 };
 use crate::bridge_turn::TurnControl;
 use crate::{AgyBridgeConfig, AgyCommandRunner};
+pub use turn::AgyTurnOptions;
 use turn::KnownVersion;
 
 #[derive(Clone, Debug)]
@@ -64,7 +65,7 @@ pub struct AgyBridge {
     concurrency: Arc<Semaphore>,
     sessions: Arc<Mutex<HashMap<String, Arc<Mutex<AgySessionState>>>>>,
     active_turns: Arc<Mutex<HashMap<String, ActiveAgyTurn>>>,
-    resident_sessions: Residents,
+    residents: Residents,
     disabled_residents: Arc<Mutex<HashSet<String>>>,
     /// The children still running, for the cleanup at shutdown.
     live_pids: Arc<Mutex<HashSet<u32>>>,
@@ -84,6 +85,7 @@ impl AgyBridge {
             config.usage_cache_ttl,
         );
         Self {
+            residents: Residents::new(Arc::clone(&runner), config.startup_timeout),
             config,
             runner,
             usage_probe,
@@ -92,7 +94,6 @@ impl AgyBridge {
             concurrency: Arc::new(Semaphore::new(permits)),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
-            resident_sessions: Arc::new(Mutex::new(HashMap::new())),
             disabled_residents: Arc::new(Mutex::new(HashSet::new())),
             live_pids: Arc::new(Mutex::new(HashSet::new())),
         }
@@ -230,14 +231,7 @@ impl AgyBridge {
             }
         })
         .await;
-        let resident_sids: Vec<String> =
-            self.resident_sessions.lock().expect("resident_sessions").keys().cloned().collect();
-        let mut killed_residents = 0usize;
-        for sid in &resident_sids {
-            if self.close_resident_session(sid) {
-                killed_residents += 1;
-            }
-        }
+        let killed_residents = self.residents.sessions().iter().filter(|sid| self.residents.end(sid)).count();
         let remaining = self.live_child_pids();
         let kill: KillTree = Arc::new(harness_process::kill_process_tree);
         for pid in &remaining {
@@ -252,12 +246,12 @@ impl AgyBridge {
 
     /// Whether this session has a live resident process.
     pub fn has_resident_process(&self, session_id: &str) -> bool {
-        self.resident_sessions.lock().expect("resident_sessions").contains_key(session_id)
+        self.residents.has(session_id)
     }
 
     /// Closes only the resident process. The session keeps its `conversation_id` for a return to `-p`.
     pub fn close_resident_session(&self, session_id: &str) -> bool {
-        kill_and_remove_resident(&self.resident_sessions, session_id)
+        self.residents.end(session_id)
     }
 
     /// Replace an idle resident with a shared prewarm slot after model commit.
@@ -266,7 +260,7 @@ impl AgyBridge {
         if turns.contains_key(session_id) {
             return;
         }
-        resident_stream::prewarm_model(&self.config, &self.runner, &self.resident_sessions, session_id, model);
+        self.residents.prewarm_model(session_id, model);
     }
 
     /// Apply the committed setting and retire the current resident without cancelling its turn.

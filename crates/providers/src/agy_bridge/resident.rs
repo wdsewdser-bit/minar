@@ -1,179 +1,216 @@
-//! AGY resident options and incremental transcript reasoning.
+//! The resident `agy` of each session. A turn takes it, talks to it and puts it back, so that the next turn neither
+//! starts a program nor reads the conversation again.
 
-use std::io::Read;
-use std::path::{Path, PathBuf};
+mod process;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde_json::Value;
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
-use super::AgyMcpSessionEnv;
+use super::{build_turn_argv, AgyCommandRunner};
 
-/// How long to wait for the structured `user_input` confirmation; a turn that was accepted has no such limit.
-pub const DEFAULT_TRANSCRIPT_STALL_TIMEOUT: Duration = Duration::from_secs(45);
-pub const DEFAULT_TRANSCRIPT_POLL_INTERVAL: Duration = Duration::from_millis(80);
+pub(super) use process::spawn_system_resident;
+pub use process::{ResidentStdin, SpawnedAgyResident};
 
-/// Options of a single turn.
-#[derive(Clone, Default)]
-pub struct AgyTurnOptions {
-    pub mcp_env: Option<AgyMcpSessionEnv>,
-    /// Keeps one NDJSON process for all turns instead of one `--print=` call per turn. Off by default.
-    pub resident: bool,
+/// How a resident was started. A turn that needs anything else gets a new one.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ResidentLaunch {
+    pub(super) bin: PathBuf,
+    pub(super) cwd: PathBuf,
+    pub(super) model: String,
+    pub(super) agent: String,
+    pub(super) conversation: Option<String>,
+    pub(super) settings: String,
+    pub(super) env: Vec<(String, String)>,
 }
 
-pub fn transcript_file_path(brain_dir: &Path, conv_id: &str) -> PathBuf {
-    brain_dir.join(conv_id).join(".system_generated").join("logs").join("transcript_full.jsonl")
+/// A resident that waits for a prompt.
+pub(super) struct Ready {
+    pub(super) process: SpawnedAgyResident,
+    /// The conversation, as the process itself named it.
+    pub(super) conversation: String,
 }
 
-#[cfg(windows)]
-fn transcript_identity(file: &std::fs::File) -> Option<(u64, u128)> {
-    use std::os::windows::io::{AsRawHandle, RawHandle};
-    #[repr(C)]
-    struct FileIdInfo {
-        volume: u64,
-        id: [u8; 16],
+pub(super) enum Resident {
+    Starting(oneshot::Receiver<Result<Ready, String>>),
+    Ready(Ready),
+}
+
+struct Entry {
+    id: Arc<()>,
+    launch: ResidentLaunch,
+    /// Cancelled together with the entry: ends the start, or the turn that has the process.
+    gone: CancellationToken,
+    /// None while a turn has it.
+    process: Option<Resident>,
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        self.gone.cancel();
     }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFileInformationByHandleEx(handle: RawHandle, class: i32, info: *mut FileIdInfo, size: u32) -> i32;
-    }
-    let mut info = FileIdInfo { volume: 0, id: [0; 16] };
-    // SAFETY: the file handle remains open and info has the FILE_ID_INFO layout.
-    let ok =
-        unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), 18, &mut info, size_of::<FileIdInfo>() as u32) };
-    (ok != 0).then(|| (info.volume, u128::from_ne_bytes(info.id)))
 }
 
-#[cfg(unix)]
-fn transcript_identity(file: &std::fs::File) -> Option<(u64, u128)> {
-    use std::os::unix::fs::MetadataExt;
-    let m = file.metadata().ok()?;
-    Some((m.dev(), m.ino().into()))
+type Entries = HashMap<String, Entry>;
+
+/// The residents of all sessions.
+#[derive(Clone)]
+pub(super) struct Residents {
+    runner: Arc<dyn AgyCommandRunner>,
+    start_limit: Duration,
+    entries: Arc<Mutex<Entries>>,
 }
 
-#[cfg(not(any(unix, windows)))]
-fn transcript_identity(_: &std::fs::File) -> Option<(u64, u128)> {
-    None
-}
-
-/// Reads only the new lines of `transcript_full.jsonl`, from the last file offset on.
-#[derive(Default)]
-pub struct IncrementalTranscriptReader {
-    offset: u64,
-    pub(super) steps: Vec<Value>,
-    snapshot: Option<((u64, u128), u64)>,
-    pub(super) generation: u64,
-}
-
-impl IncrementalTranscriptReader {
-    pub fn new() -> Self {
-        Self::default()
+impl Residents {
+    pub(super) fn new(runner: Arc<dyn AgyCommandRunner>, start_limit: Duration) -> Self {
+        Self { runner, start_limit, entries: Arc::default() }
     }
 
-    // Resumed turns must start after a readable, complete baseline. Starting
-    // from zero if the existing transcript is temporarily inaccessible could
-    // emit an old response for an identical prompt when it reappears.
-    pub(super) fn turn_start(&mut self, brain_dir: &Path, cid: &str) -> Option<usize> {
-        self.refresh(brain_dir, cid);
-        self.snapshot.filter(|(_, len)| self.offset >= *len).map(|_| self.steps.len())
+    fn entries(&self) -> MutexGuard<'_, Entries> {
+        self.entries.lock().expect("residents")
     }
 
-    fn invalidate(&mut self) {
-        self.offset = 0;
-        self.steps.clear();
-        self.generation += 1;
+    pub(super) fn sessions(&self) -> Vec<String> {
+        self.entries().keys().cloned().collect()
     }
 
-    pub fn refresh(&mut self, brain_dir: &Path, conv_id: &str) -> &[Value] {
-        use std::io::{Seek, SeekFrom};
-        if conv_id.trim().is_empty() {
-            return &self.steps;
+    pub(super) fn has(&self, session: &str) -> bool {
+        self.entries().contains_key(session)
+    }
+
+    /// Ends the resident of a session. False when there was none.
+    pub(super) fn end(&self, session: &str) -> bool {
+        self.entries().remove(session).is_some()
+    }
+
+    /// Starts an unused resident again with another model, so that the next turn does not have to wait for it.
+    pub(super) fn prewarm_model(&self, session: &str, model: &str) {
+        let mut entries = self.entries();
+        let Some(entry) = entries.get(session) else { return };
+        if entry.process.is_some() && entry.launch.model != model && entry.launch.conversation.is_some() {
+            let launch = ResidentLaunch { model: model.to_owned(), ..entry.launch.clone() };
+            self.replace(&mut entries, session, launch);
         }
-        let path = transcript_file_path(brain_dir, conv_id);
-        let Ok(mut file) = std::fs::File::open(&path) else {
-            if self.snapshot.take().is_some() {
-                self.invalidate();
-            }
-            return &self.steps;
-        };
-        let Some(identity) = transcript_identity(&file) else {
-            self.invalidate();
-            return &self.steps;
-        };
-        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        if self.snapshot.is_some_and(|(id, len)| id != identity || file_len < len) {
-            self.invalidate();
+    }
+
+    /// Takes the resident of a session. It is a new one when there is none or when it was started differently.
+    pub(super) fn take(&self, session: &str, launch: ResidentLaunch) -> (Slot, Resident) {
+        let mut entries = self.entries();
+        if entries.get(session).is_none_or(|entry| entry.launch != launch || entry.process.is_none()) {
+            self.replace(&mut entries, session, launch);
         }
-        self.snapshot = Some((identity, file_len));
-        if file_len == self.offset {
-            return &self.steps;
-        }
-        if file.seek(SeekFrom::Start(self.offset)).is_err() {
-            return &self.steps;
-        }
-        let mut chunk = Vec::new();
-        if file.read_to_end(&mut chunk).is_err() || chunk.is_empty() {
-            return &self.steps;
-        }
-        let mut consumed = 0usize;
-        for part in chunk.split_inclusive(|&b| b == b'\n') {
-            if part.ends_with(b"\n") {
-                consumed += part.len();
-                if let Ok(text) = std::str::from_utf8(part) {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                            self.steps.push(v);
-                        }
-                    }
-                }
-            } else if let Ok(text) = std::str::from_utf8(part) {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                        consumed += part.len();
-                        self.steps.push(v);
-                    }
+        let entry = entries.get_mut(session).expect("started above if there was none");
+        let process = entry.process.take().expect("started above if it was taken");
+        let (session, id, gone) = (session.to_owned(), Arc::clone(&entry.id), entry.gone.clone());
+        (Slot { residents: self.clone(), session, id, gone }, process)
+    }
+
+    /// The old process ends before the new one starts: both would write the same conversation.
+    fn replace(&self, entries: &mut Entries, session: &str, launch: ResidentLaunch) {
+        drop(entries.remove(session));
+        entries.insert(session.to_owned(), self.start(launch));
+    }
+
+    fn start(&self, launch: ResidentLaunch) -> Entry {
+        let gone = CancellationToken::new();
+        let (tx, ready) = oneshot::channel();
+        let (runner, limit, cancelled) = (Arc::clone(&self.runner), self.start_limit, gone.clone());
+        let start = launch.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = cancelled.cancelled() => {}
+                started = tokio::time::timeout(limit, start_resident(runner, start)) => {
+                    let _ = tx.send(started.unwrap_or_else(|_| Err("AGY resident startup timed out".to_owned())));
                 }
             }
+        });
+        Entry { id: Arc::new(()), launch, gone, process: Some(Resident::Starting(ready)) }
+    }
+}
+
+/// Starts the program and waits for its first line, which names the conversation.
+async fn start_resident(runner: Arc<dyn AgyCommandRunner>, launch: ResidentLaunch) -> Result<Ready, String> {
+    let expected = launch.conversation.clone();
+    let (tx, spawned) = oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let process = build_turn_argv(&launch.model, &launch.agent, launch.conversation.as_deref(), &launch.settings)
+            .and_then(|args| runner.spawn_resident(&launch.bin, &args, &launch.cwd, &launch.env));
+        // The message owns the process: when nobody waits any more, dropping it ends the process.
+        let _ = tx.send(process);
+    });
+    let mut process = spawned.await.map_err(|error| error.to_string())?.map_err(|error| error.to_string())?;
+    let line = process.stdout.recv().await.ok_or("AGY exited before init")?;
+    let init: Value = serde_json::from_str(&line).map_err(|error| error.to_string())?;
+    if init["event"] != "init" {
+        return Err("AGY did not send init".to_owned());
+    }
+    let id =
+        init["conversation_id"].as_str().filter(|id| is_conversation_id(id)).ok_or("invalid init conversation ID")?;
+    if expected.is_some_and(|expected| expected != id) {
+        return Err("AGY did not resume expected conversation".to_owned());
+    }
+    Ok(Ready { process, conversation: id.to_owned() })
+}
+
+/// The id becomes a part of a path.
+fn is_conversation_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The place of a resident as the turn that took it sees it. It is lost when the session ends or gets another resident.
+pub(super) struct Slot {
+    residents: Residents,
+    session: String,
+    id: Arc<()>,
+    pub(super) gone: CancellationToken,
+}
+
+impl Slot {
+    /// All entries, if the place still belongs to this turn.
+    fn entries(&self) -> Option<MutexGuard<'_, Entries>> {
+        let entries = self.residents.entries();
+        entries.get(&self.session).is_some_and(|entry| Arc::ptr_eq(&entry.id, &self.id)).then_some(entries)
+    }
+
+    /// Gives up the place. The next turn starts a new resident.
+    pub(super) fn clear(&self) {
+        if let Some(mut entries) = self.entries() {
+            entries.remove(&self.session);
         }
-        self.offset += consumed as u64;
-        &self.steps
     }
-}
 
-fn is_user_input(step: &Value) -> bool {
-    step.get("type").and_then(Value::as_str) == Some("USER_INPUT")
-}
-
-fn is_submitted_prompt(content: &str, prompt: &str) -> bool {
-    if content == prompt {
-        return true;
+    /// Notes which conversation the resident has. False when another session has the same one.
+    pub(super) fn claim(&self, conversation: &str) -> bool {
+        let Some(mut entries) = self.entries() else { return true };
+        let taken = |(session, entry): (&String, &Entry)| {
+            *session != self.session && entry.launch.conversation.as_deref() == Some(conversation)
+        };
+        if entries.iter().any(taken) {
+            return false;
+        }
+        if let Some(entry) = entries.get_mut(&self.session) {
+            entry.launch.conversation = Some(conversation.to_owned());
+        }
+        true
     }
-    // The CLI wraps the full user request and appends its own metadata; do
-    // not use substring matching (including inside another prompt or metadata).
-    content
-        .strip_prefix("<USER_REQUEST>\n")
-        .and_then(|rest| rest.strip_prefix(prompt))
-        .and_then(|rest| rest.strip_prefix("\n</USER_REQUEST>"))
-        .is_some_and(|tail| tail.is_empty() || tail.starts_with("\n<ADDITIONAL_METADATA>\n"))
-}
 
-pub(super) fn submitted_steps<'a>(steps: &'a [Value], prompt: &str) -> &'a [Value] {
-    let Some(start) = steps.iter().position(|step| {
-        is_user_input(step)
-            && step.get("content").and_then(Value::as_str).is_some_and(|content| is_submitted_prompt(content, prompt))
-    }) else {
-        return &[];
-    };
-    let rest = &steps[start..];
-    let end = rest.iter().skip(1).position(is_user_input).map_or(rest.len(), |i| i + 1);
-    &rest[..end]
-}
+    /// Puts the resident back for the next turn.
+    pub(super) fn put_back(&self, ready: Ready) {
+        if let Some(entry) = self.entries().as_mut().and_then(|entries| entries.get_mut(&self.session)) {
+            entry.process = Some(Resident::Ready(ready));
+        }
+    }
 
-pub(super) enum ResidentTurnOutcome {
-    Completed,
-    Cancelled,
-    RateLimited { message: String, had_side_effects: bool, last_tool: Option<String> },
-    FallbackToPrint(String), // Only before delivery is possible.
-    FailedAfterDispatch(String),
+    /// Starts a new resident for the next turn. The process of this one must have ended.
+    pub(super) fn restart(&self) {
+        if let Some(mut entries) = self.entries() {
+            let launch = entries[&self.session].launch.clone();
+            self.residents.replace(&mut entries, &self.session, launch);
+        }
+    }
 }

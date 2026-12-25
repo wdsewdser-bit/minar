@@ -6,7 +6,7 @@ use harness_types::{BackendEvent, CallId, ModelEvent, ProviderError, TokenUsage}
 use serde_json::{json, Value};
 
 use super::config::{bucket_for_model, HARNESS_MCP_SERVER_NAME, SCHEMA_DRIFT_SAMPLE_MAX_BYTES};
-use super::resident::IncrementalTranscriptReader;
+use super::transcript::IncrementalTranscriptReader;
 use crate::quota_reset::is_rate_limit_text;
 
 fn collect_thinking(
