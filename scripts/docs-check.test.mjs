@@ -41,7 +41,8 @@ const CHINESE_GUIDE = [
 /** A repository in a temporary folder with two pages in two languages. Every change replaces or adds a file. */
 function pages(t, changes = {}) {
   const english = (twin, lines) => "[简体中文](" + twin + ")\n\n" + lines.join("\n");
-  const chinese = (page, lines) => "<!-- source: " + page + " 000000000000 -->\n\n[English](../" + page.slice(5) + ")\n\n" + lines.join("\n");
+  const chinese = (page, lines) =>
+    "<!-- source: " + page + " 000000000000 -->\n\n[English](../" + page.slice(5) + ")\n\n" + lines.join("\n");
   const files = {
     "Cargo.toml": 'version = "1.0.0"\n',
     "crates/cli/Cargo.toml": 'name = "harness-cli"\n',
@@ -52,8 +53,22 @@ function pages(t, changes = {}) {
     "web/src/Save.tsx": "<button>保存</button>",
     "docs/guide.md": english("zh-CN/guide.md", ENGLISH_GUIDE),
     "docs/zh-CN/guide.md": chinese("docs/guide.md", CHINESE_GUIDE),
-    "docs/configuration.md": english("zh-CN/configuration.md", ["# Settings", "", "## Variables", "", "~HARNESS_PORT~", ""]),
-    "docs/zh-CN/configuration.md": chinese("docs/configuration.md", ["# 设置", "", "## 变量", "", "~HARNESS_PORT~", ""]),
+    "docs/configuration.md": english("zh-CN/configuration.md", [
+      "# Settings",
+      "",
+      "## Variables",
+      "",
+      "~HARNESS_PORT~",
+      "",
+    ]),
+    "docs/zh-CN/configuration.md": chinese("docs/configuration.md", [
+      "# 设置",
+      "",
+      "## 变量",
+      "",
+      "~HARNESS_PORT~",
+      "",
+    ]),
     ...changes,
   };
   const root = mkdtempSync(join(tmpdir(), "minar-docs-"));
@@ -63,7 +78,8 @@ function pages(t, changes = {}) {
     mkdirSync(dirname(join(root, path)), { recursive: true });
     writeFileSync(join(root, path), text.replaceAll("~", "`"));
   }
-  for (const page of ["docs/guide.md", "docs/configuration.md"]) if (files[page] && files[page.replace("docs/", "docs/zh-CN/")]) stamp(root, page);
+  for (const page of ["docs/guide.md", "docs/configuration.md"])
+    if (files[page] && files[page.replace("docs/", "docs/zh-CN/")]) stamp(root, page);
   const list = Object.keys(files);
   return { root, files: list, findings: () => check(root, list) };
 }
@@ -74,7 +90,10 @@ function changed(t, english, chinese) {
   const change = (file, [from, to]) => {
     const text = readFileSync(join(guide.root, file), "utf8");
     assert.ok(text.includes(from), file + " has no " + from);
-    writeFileSync(join(guide.root, file), text.replace(from, () => to));
+    writeFileSync(
+      join(guide.root, file),
+      text.replace(from, () => to),
+    );
   };
   if (chinese) change("docs/zh-CN/guide.md", chinese);
   if (english) change("docs/guide.md", english);
@@ -91,14 +110,21 @@ test("a page in one language only is a finding", (t) => {
     "docs/guide.md:1: the Chinese page docs/zh-CN/guide.md is missing",
     "docs/guide.md:1: the link zh-CN/guide.md leads to nothing",
   ]);
-  assert.ok(pages(t, { "docs/guide.md": undefined }).findings().includes("docs/zh-CN/guide.md:1: the English page docs/guide.md is missing"));
+  assert.ok(
+    pages(t, { "docs/guide.md": undefined })
+      .findings()
+      .includes("docs/zh-CN/guide.md:1: the English page docs/guide.md is missing"),
+  );
 });
 
 test("both pages start with a link to the other language", (t) => {
   const [english] = changed(t, ["[简体中文](zh-CN/guide.md)\n\n", ""]);
   assert.equal(english, "docs/guide.md:1: the page has to start with: [简体中文](zh-CN/guide.md)\\n\\n# ");
   const [chinese] = changed(t, undefined, ["[English](../guide.md)", "[English](guide.md)"]);
-  assert.match(chinese, /^docs\/zh-CN\/guide\.md:1: the page has to start with: <!-- source: docs\/guide\.md \(hash\) -->/);
+  assert.match(
+    chinese,
+    /^docs\/zh-CN\/guide\.md:1: the page has to start with: <!-- source: docs\/guide\.md \(hash\) -->/,
+  );
 });
 
 test("a change of the English page is a finding until the Chinese page has a new stamp", (t) => {
@@ -107,7 +133,10 @@ test("a change of the English page is a finding until the Chinese page has a new
   writeFileSync(page, readFileSync(page, "utf8").replaceAll("\n", "\r\n"));
   assert.deepEqual(guide.findings(), [], "the line ends of a checkout are no change");
   writeFileSync(page, readFileSync(page, "utf8") + "One more sentence.\n");
-  assert.match(guide.findings().join(), /^docs\/zh-CN\/guide\.md:1: docs\/guide\.md has changed\. .* --stamp docs\/guide\.md$/);
+  assert.match(
+    guide.findings().join(),
+    /^docs\/zh-CN\/guide\.md:1: docs\/guide\.md has changed\. .* --stamp docs\/guide\.md$/,
+  );
   stamp(guide.root, "docs\\zh-CN\\guide.md");
   assert.deepEqual(guide.findings(), []);
 });
@@ -115,9 +144,15 @@ test("a change of the English page is a finding until the Chinese page has a new
 test("headings, code, tables and code spans are the same in both languages", (t) => {
   const finding = (chinese) => changed(t, undefined, chinese);
   assert.deepEqual(finding(["## 启动", "### 启动"]), ["docs/zh-CN/guide.md:9: heading 2 does not fit docs/guide.md:7"]);
-  assert.deepEqual(finding(["--port 8790", "--port 8791"]), ["docs/zh-CN/guide.md:11: code block 1 does not fit docs/guide.md:9"]);
-  assert.deepEqual(finding(["| 10 秒", "| 20 秒"]), ["docs/zh-CN/guide.md:17: table row 2 does not fit docs/guide.md:15"]);
-  assert.deepEqual(finding(["| 10 秒", "| 10 秒 | 慢"]), ["docs/zh-CN/guide.md:17: table row 2 does not fit docs/guide.md:15"]);
+  assert.deepEqual(finding(["--port 8790", "--port 8791"]), [
+    "docs/zh-CN/guide.md:11: code block 1 does not fit docs/guide.md:9",
+  ]);
+  assert.deepEqual(finding(["| 10 秒", "| 20 秒"]), [
+    "docs/zh-CN/guide.md:17: table row 2 does not fit docs/guide.md:15",
+  ]);
+  assert.deepEqual(finding(["| 10 秒", "| 10 秒 | 慢"]), [
+    "docs/zh-CN/guide.md:17: table row 2 does not fit docs/guide.md:15",
+  ]);
   assert.deepEqual(finding(["`保存`", "保存"]), ["docs/zh-CN/guide.md:1: `保存` of docs/guide.md:5 is missing"]);
   assert.deepEqual(finding(["# 指南", "# 指南 `main`"]), ["docs/zh-CN/guide.md:5: `main` is not in docs/guide.md"]);
 });
@@ -129,11 +164,23 @@ test("a page has one language", (t) => {
   ]);
 });
 
+test("bold text that would show its stars is a finding", (t) => {
+  const finding = (text) => changed(t, undefined, ["先读", text + "先读"]);
+  assert.deepEqual(finding("**注意。**"), ["docs/zh-CN/guide.md:7: bold does not work here: 。**先"]);
+  assert.deepEqual(finding("再**“注意”** "), ["docs/zh-CN/guide.md:7: bold does not work here: 再**“"]);
+  assert.deepEqual(finding("**注意**：**“注意”**，"), []);
+  assert.deepEqual(finding("**注意\n再读**。"), [], "bold text may go over the end of a line");
+});
+
 test("a link leads to a page and a heading that exist, in the same language", (t) => {
   const finding = (target) => changed(t, ["configuration.md#variables", target]);
   assert.deepEqual(finding("gone.md"), ["docs/guide.md:5: the link gone.md leads to nothing"]);
-  assert.deepEqual(finding("configuration.md#gone"), ["docs/guide.md:5: no heading in docs/configuration.md has the anchor #gone"]);
-  assert.deepEqual(finding("zh-CN/configuration.md"), ["docs/guide.md:5: link to docs/configuration.md instead of the Chinese page"]);
+  assert.deepEqual(finding("configuration.md#gone"), [
+    "docs/guide.md:5: no heading in docs/configuration.md has the anchor #gone",
+  ]);
+  assert.deepEqual(finding("zh-CN/configuration.md"), [
+    "docs/guide.md:5: link to docs/configuration.md instead of the Chinese page",
+  ]);
   assert.deepEqual(changed(t, undefined, ["(configuration.md#变量)", "(../configuration.md)"]), [
     "docs/zh-CN/guide.md:7: link to docs/zh-CN/configuration.md instead of the English page",
   ]);
@@ -149,9 +196,10 @@ test("headings with the same name have numbered anchors, as on GitHub", () => {
 });
 
 test("the program names only pages that exist", (t) => {
-  assert.deepEqual(pages(t, { "scripts/run.mjs": '// docs/guide.md#start\nconsole.log("see docs/gone.md");\n' }).findings(), [
-    "scripts/run.mjs:2: docs/gone.md does not exist",
-  ]);
+  assert.deepEqual(
+    pages(t, { "scripts/run.mjs": '// docs/guide.md#start\nconsole.log("see docs/gone.md");\n' }).findings(),
+    ["scripts/run.mjs:2: docs/gone.md does not exist"],
+  );
   assert.deepEqual(pages(t, { "scripts/run.mjs": "// docs/guide.md#end\n" }).findings(), [
     "scripts/run.mjs:1: no heading in docs/guide.md has the anchor #end",
   ]);
@@ -162,7 +210,8 @@ test("variables on the pages exist, and the page about settings has all of them"
   const sources = {
     "bridge/main.mjs": "process.env.HARNESS_HIDDEN;\nprocess.env.HARNESS_MCP_SERVER;\n",
     "bridge/test/main.test.mjs": "process.env.HARNESS_IN_A_TEST;\n",
-    "crates/cli/src/lib.rs": 'env::var_os("HARNESS_DEEP")\n#[cfg(test)]\nmod tests {\n env::var("HARNESS_IN_A_TEST")\n}\n',
+    "crates/cli/src/lib.rs":
+      'env::var_os("HARNESS_DEEP")\n#[cfg(test)]\nmod tests {\n env::var("HARNESS_IN_A_TEST")\n}\n',
     "scripts/run.ps1": "$env:MINAR_FOLDER\n",
   };
   assert.deepEqual(pages(t, sources).findings(), [
@@ -182,12 +231,16 @@ test("files, commands and labels on a page exist", (t) => {
     "docs/guide.md:10: harness does not know --gate",
   ]);
   assert.deepEqual(both("harness serve --port 8790", "npm test --prefix web"), []);
-  assert.deepEqual(both("harness serve --port 8790", "npm run gone"), ["docs/guide.md:10: no package.json has the script gone"]);
+  assert.deepEqual(both("harness serve --port 8790", "npm run gone"), [
+    "docs/guide.md:10: no package.json has the script gone",
+  ]);
   assert.deepEqual(both("harness serve --port 8790", "cargo test -p harness-cli --test it"), []);
   assert.deepEqual(both("harness serve --port 8790", "cargo test -p harness-cli --test gone"), [
     "docs/guide.md:10: cargo does not know --test gone",
   ]);
-  assert.deepEqual(both("harness serve --port 8790", "cargo test -p gone"), ["docs/guide.md:10: cargo does not know -p gone"]);
+  assert.deepEqual(both("harness serve --port 8790", "cargo test -p gone"), [
+    "docs/guide.md:10: cargo does not know -p gone",
+  ]);
   assert.deepEqual(both("`保存`", "`删除`"), ["docs/guide.md:5: nothing in the program is called `删除`"]);
 });
 

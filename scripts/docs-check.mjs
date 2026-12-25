@@ -35,7 +35,7 @@ const CODE_FILE = /\.(rs|mjs|cjs|js|tsx?|json|toml|ps1|sh|py|go|ya?ml|md)$/;
 const TEST_FILE = /(^|\/)(tests?|fixtures|support|bench)\/|\.(test|integration)\.|_tests?[./]|\/tests\.rs$|(^|\/)test-/;
 const VARIABLE = /\b(?:HARNESS|MINAR|AGY)_[A-Z0-9_]*[A-Z0-9]/g;
 const VARIABLE_READ =
-  /(?:env::var(?:_os)?\(\s*"|env!\("|\benv\.|\$env:|getenv\(\s*["']|environ(?:\.get)?[[(]\s*["']|\$\{)((?:HARNESS|MINAR|AGY)_[A-Z0-9_]*[A-Z0-9])/gi;
+  /(?:\bvar(?:_os)?\(\s*"|env!\("|\benv\.|\$env:|getenv\(\s*["']|environ(?:\.get)?[[(]\s*["']|\$\{)((?:HARNESS|MINAR|AGY)_[A-Z0-9_]*[A-Z0-9])/gi;
 
 /** The files of a repository, each read once. */
 class Repository {
@@ -64,7 +64,10 @@ class Repository {
   /** The text of all files that fit, with every run of spaces and line ends as one space. */
   text(fits) {
     const files = this.files.filter((file) => CODE_FILE.test(file) && fits(file));
-    return files.map((file) => this.read(file)).join("\n").replace(/\s+/g, " ");
+    return files
+      .map((file) => this.read(file))
+      .join("\n")
+      .replace(/\s+/g, " ");
   }
 }
 
@@ -85,10 +88,15 @@ function original(page) {
 /** The first digits of the hash that git gives to a text. */
 function gitHash(text) {
   const bytes = Buffer.from(text);
-  return createHash("sha1").update("blob " + bytes.length + "\0").update(bytes).digest("hex").slice(0, 12);
+  return createHash("sha1")
+    .update("blob " + bytes.length + "\0")
+    .update(bytes)
+    .digest("hex")
+    .slice(0, 12);
 }
 
-/** What the rules look at: headings, code blocks, table rows, code spans and links, each with its line. */
+/** What the rules look at: headings, code blocks, table rows, code spans and links, each with its line. In `prose` the
+ *  code blocks are empty lines, in `plain` the code spans are spaces too. */
 export function parse(text) {
   const [headings, blocks, rows] = [[], [], []];
   let block;
@@ -116,12 +124,14 @@ export function parse(text) {
     length: match[0].length,
   }));
   let plain = prose;
-  for (const { start, length } of spans) plain = plain.slice(0, start) + " ".repeat(length) + plain.slice(start + length);
+  for (const { start, length } of spans) {
+    plain = plain.slice(0, start) + " ".repeat(length) + plain.slice(start + length);
+  }
   const links = [...plain.matchAll(/\]\(([^)\s]+)\)|\b(?:href|src)="([^"]+)"/g)].map((match) => ({
     line: lineOf(match.index),
     target: match[1] ?? match[2],
   }));
-  return { headings, blocks, rows, spans, links, plain };
+  return { headings, blocks, rows, spans, links, prose, plain };
 }
 
 /** The anchors that GitHub gives to headings. */
@@ -142,7 +152,8 @@ export function anchors(headings) {
 /** Both pages exist, start with a link to each other, and the Chinese one belongs to this English text. */
 function checkPairs(repository, report) {
   for (const page of repository.files) {
-    if (isChinese(page) && !repository.entries.has(original(page))) report(page, 1, "the English page " + original(page) + " is missing");
+    if (isChinese(page) && !repository.entries.has(original(page)))
+      report(page, 1, "the English page " + original(page) + " is missing");
     if (!isEnglish(page)) continue;
     const chinese = twin(page);
     if (!repository.entries.has(chinese)) {
@@ -157,7 +168,11 @@ function checkPairs(repository, report) {
     if (stamp?.[1] !== page || !repository.read(chinese).slice(stamp[0].length).startsWith(next)) {
       report(chinese, 1, "the page has to start with: " + show("<!-- source: " + page + " (hash) -->\n" + next));
     } else if (stamp[2] !== gitHash(repository.read(page))) {
-      report(chinese, 1, page + " has changed. Translate the change, then: node scripts/docs-check.mjs --stamp " + page);
+      report(
+        chinese,
+        1,
+        page + " has changed. Translate the change, then: node scripts/docs-check.mjs --stamp " + page,
+      );
     }
   }
 }
@@ -186,8 +201,10 @@ function checkShape(repository, report) {
     compare("headings", "heading", (heading) => heading.level);
     compare("blocks", "code block", (block) => block.code.map(withoutComment).filter(Boolean).join("\n"));
     compare("rows", "table row", (row) => numbers(row.text) + "|" + row.text.replaceAll("\\|", "").split("|").length);
-    const only = (from, other) => from.spans.filter((span) => !other.spans.some((candidate) => candidate.text === span.text));
-    for (const span of only(left, right)) report(chinese, 1, "`" + span.text + "` of " + page + ":" + span.line + " is missing");
+    const only = (from, other) =>
+      from.spans.filter((span) => !other.spans.some((candidate) => candidate.text === span.text));
+    for (const span of only(left, right))
+      report(chinese, 1, "`" + span.text + "` of " + page + ":" + span.line + " is missing");
     for (const span of only(right, left)) report(chinese, span.line, "`" + span.text + "` is not in " + page);
   }
 }
@@ -198,9 +215,28 @@ function checkLanguage(repository, report) {
     if (!isEnglish(page) && !isChinese(page)) continue;
     const lines = repository.page(page).plain.split("\n");
     for (const [index, line] of lines.entries()) {
-      if (isEnglish(page) && index > 0 && CHINESE.test(line)) report(page, index + 1, "Chinese text in an English page");
+      if (isEnglish(page) && index > 0 && CHINESE.test(line))
+        report(page, index + 1, "Chinese text in an English page");
       if (isChinese(page) && /(?:\b[A-Za-z][A-Za-z'-]*[,;:]? +){7}[A-Za-z]/.test(line.replace(/\]\([^)]*\)/g, "]"))) {
         report(page, index + 1, "a sentence is not translated");
+      }
+    }
+  }
+}
+
+/** Bold text looks bold. Between a letter and a punctuation mark the stars would stay: "**Note.**Text". */
+function checkBold(repository, report) {
+  for (const page of repository.files) {
+    if (!isEnglish(page) && !isChinese(page)) continue;
+    const { prose } = repository.page(page);
+    let open = false;
+    for (const { 0: mark, index } of prose.matchAll(/\*\*|\n\s*\n/g)) {
+      open = mark === "**" && !open;
+      if (mark !== "**") continue;
+      const [before, after] = [prose[index - 1] ?? " ", prose[index + 2] ?? " "];
+      const [outer, inner] = open ? [before, after] : [after, before];
+      if (/[\p{P}\p{S}]/u.test(inner) && /[\p{L}\p{N}]/u.test(outer)) {
+        report(page, prose.slice(0, index).split("\n").length, "bold does not work here: " + before + "**" + after);
       }
     }
   }
@@ -212,7 +248,8 @@ function checkLinks(repository, report) {
   for (const page of pages) {
     const languageLink = isEnglish(page) ? 1 : 3;
     for (const { line, target } of repository.page(page).links) {
-      const own = target.startsWith(REPOSITORY) && target.slice(REPOSITORY.length).match(/^(?:blob|tree)\/[^/]+\/(.+)$/)?.[1];
+      const own =
+        target.startsWith(REPOSITORY) && target.slice(REPOSITORY.length).match(/^(?:blob|tree)\/[^/]+\/(.+)$/)?.[1];
       if (!own && /^[a-z]+:/i.test(target)) continue;
       const [path, anchor] = (own || target).split("#");
       const file = own ? posix.normalize(path) : path ? posix.join(posix.dirname(page), path) : page;
@@ -234,7 +271,9 @@ function checkMentions(repository, report) {
   for (const file of repository.files) {
     if (!CODE_FILE.test(file) || TEST_FILE.test(file) || file.endsWith(".md")) continue;
     for (const [index, line] of repository.read(file).split("\n").entries()) {
-      for (const [, page, anchor] of line.matchAll(/(?<![\w/.-])(?:https:\/\/github\.com\/wdsewdser-bit\/minar\/blob\/\w+\/)?(docs\/[\w/-]+\.md)(?:#([\p{L}\w-]+))?/gu)) {
+      for (const [, page, anchor] of line.matchAll(
+        /(?<![\w/.-])(?:https:\/\/github\.com\/wdsewdser-bit\/minar\/blob\/\w+\/)?(docs\/[\w/-]+\.md)(?:#([\p{L}\w-]+))?/gu,
+      )) {
         if (!repository.entries.has(page)) report(file, index + 1, page + " does not exist");
         else if (anchor && !anchors(repository.page(page).headings).includes(anchor)) {
           report(file, index + 1, "no heading in " + page + " has the anchor #" + anchor);
@@ -249,13 +288,15 @@ function checkVariables(repository, report) {
   const code = repository.text((file) => !file.endsWith(".md"));
   for (const page of repository.files.filter(isEnglish)) {
     for (const [index, line] of repository.read(page).split("\n").entries()) {
-      for (const [name] of line.matchAll(VARIABLE)) if (!code.includes(name)) report(page, index + 1, "nothing reads " + name);
+      for (const [name] of line.matchAll(VARIABLE))
+        if (!code.includes(name)) report(page, index + 1, "nothing reads " + name);
     }
   }
   if (!repository.entries.has(SETTINGS_PAGE)) return;
   const named = new Set(repository.read(SETTINGS_PAGE).match(VARIABLE));
   for (const file of repository.files) {
-    if (!CODE_FILE.test(file) || TEST_FILE.test(file) || !/^(crates|bridge|runners|scripts|sidecars)\//.test(file)) continue;
+    if (!CODE_FILE.test(file) || TEST_FILE.test(file) || !/^(crates|bridge|runners|scripts|sidecars)\//.test(file))
+      continue;
     const shipped = repository.read(file).split(/#\[cfg\(test\)\]\s*mod \w+ \{/)[0];
     for (const [index, line] of shipped.split("\n").entries()) {
       for (const [, name] of line.matchAll(VARIABLE_READ)) {
@@ -267,19 +308,26 @@ function checkVariables(repository, report) {
 
 /** Every piece of code on a page with its line. */
 function codeOf({ blocks, spans }) {
-  const lines = blocks.flatMap((block) => block.code.map((text, index) => ({ line: block.line + 1 + index, text: withoutComment(text) })));
+  const lines = blocks.flatMap((block) =>
+    block.code.map((text, index) => ({ line: block.line + 1 + index, text: withoutComment(text) })),
+  );
   return lines.concat(spans);
 }
 
 /** Files, commands and labels in code exist. The Chinese page has the same code. */
 function checkCode(repository, report) {
   const folders = [...repository.entries].filter((entry) => !entry.includes("/") && !repository.files.includes(entry));
-  const path = new RegExp("(?<![\\w/~.-])(?:\\./)?((?:" + folders.join("|").replaceAll(".", "\\.") + ")/[\\w./*-]*)", "g");
+  const path = new RegExp(
+    "(?<![\\w/~.-])(?:\\./)?((?:" + folders.join("|").replaceAll(".", "\\.") + ")/[\\w./*-]*)",
+    "g",
+  );
   const commandLine = repository.text((file) => file.startsWith("crates/cli/src/"));
   const packages = repository.files.filter((file) => file.endsWith("package.json"));
   const tasks = new Set(packages.flatMap((file) => Object.keys(JSON.parse(repository.read(file)).scripts ?? {})));
   const crates = repository.text((file) => /^crates\/[^/]+\/Cargo\.toml$/.test(file));
-  const labels = repository.text((file) => !TEST_FILE.test(file) && !file.endsWith(".md") && !file.startsWith(".github/"));
+  const labels = repository.text(
+    (file) => !TEST_FILE.test(file) && !file.endsWith(".md") && !file.startsWith(".github/"),
+  );
   for (const page of repository.files.filter(isEnglish)) {
     for (const { line, text } of codeOf(repository.page(page))) {
       for (const [, name] of text.replaceAll("\\", "/").matchAll(path)) {
@@ -304,14 +352,18 @@ function checkCode(repository, report) {
 
 /** Whether a crate has a test program with this name. */
 function testProgram(repository, name) {
-  return exists(repository, "crates/*/tests/" + name + ".rs") || exists(repository, "crates/*/tests/" + name + "/main.rs");
+  return (
+    exists(repository, "crates/*/tests/" + name + ".rs") || exists(repository, "crates/*/tests/" + name + "/main.rs")
+  );
 }
 
 /** Whether a path or a pattern with * fits something in the repository. */
 function exists(repository, name) {
   if (BUILT.some((folder) => name === folder || name.startsWith(folder + "/"))) return true;
   if (!name.includes("*")) return repository.entries.has(name);
-  const pattern = new RegExp("^" + name.replaceAll(".", "\\.").replace(/\*+/g, (stars) => (stars.length > 1 ? ".*" : "[^/]*")) + "$");
+  const pattern = new RegExp(
+    "^" + name.replaceAll(".", "\\.").replace(/\*+/g, (stars) => (stars.length > 1 ? ".*" : "[^/]*")) + "$",
+  );
   return [...repository.entries].some((entry) => pattern.test(entry));
 }
 
@@ -337,7 +389,17 @@ export function check(root, files) {
   const repository = new Repository(root, files);
   const findings = [];
   const report = (file, line, text) => findings.push({ file, line, text });
-  for (const rule of [checkPairs, checkShape, checkLanguage, checkLinks, checkMentions, checkVariables, checkCode, checkChangeLog]) {
+  for (const rule of [
+    checkPairs,
+    checkShape,
+    checkLanguage,
+    checkBold,
+    checkLinks,
+    checkMentions,
+    checkVariables,
+    checkCode,
+    checkChangeLog,
+  ]) {
     rule(repository, report);
   }
   return findings
@@ -357,12 +419,19 @@ export function stamp(root, page) {
 
 /** The files that git knows, and new ones that it does not ignore. */
 export function filesOf(root) {
-  const list = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root, encoding: "utf8", maxBuffer: 2 ** 26 });
+  const list = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 2 ** 26,
+  });
   return list.split("\0").filter(Boolean);
 }
 
 function main(root, [option, ...pages]) {
-  if (option === "--stamp" && pages.length) return pages.forEach((page) => console.log(stamp(root, page)));
+  if (option === "--stamp" && pages.length) {
+    for (const page of pages) console.log(stamp(root, page));
+    return;
+  }
   if (option) {
     console.error("Usage: node scripts/docs-check.mjs [--stamp <page>...]");
     process.exitCode = 2;
@@ -371,7 +440,11 @@ function main(root, [option, ...pages]) {
   const files = filesOf(root);
   const findings = check(root, files);
   for (const finding of findings) console.log(finding);
-  console.log(findings.length ? findings.length + " findings" : files.filter(isEnglish).length + " pages in two languages, no findings");
+  console.log(
+    findings.length
+      ? findings.length + " findings"
+      : files.filter(isEnglish).length + " pages in two languages, no findings",
+  );
   if (findings.length) process.exitCode = 1;
 }
 
