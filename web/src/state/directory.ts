@@ -4,6 +4,14 @@ import type { ActionOf } from "./actions.ts";
 import { applyUltra } from "./projectEvent.ts";
 import { createEmptySession, sortSessions } from "./selectors.ts";
 
+/**
+ * The log of the open session says itself which run is open, once it holds the start or the end of a run. The directory
+ * can be seconds ahead of it, and next to a run that the log does not know yet all work on the page would look dead.
+ */
+const logKnowsRun = (state: AppState, session: SessionView) =>
+  state.activeSessionId === session.session_id &&
+  session.events.some((e) => e.type === "run.started" || e.type === "run.finished");
+
 export function directorySynced(state: AppState, action: ActionOf<"session.directory_synced">): AppState {
   const nextSessions: Record<string, SessionView> = { ...state.sessions };
   for (const item of action.items) {
@@ -21,7 +29,8 @@ export function directorySynced(state: AppState, action: ActionOf<"session.direc
     const stale = compareSeq(item.last_event_gseq, prev.lastEventGseq) < 0;
     nextSessions[sid] = {
       ...prev,
-      activeRunId: !stale && item.active_run_id !== undefined ? item.active_run_id : prev.activeRunId,
+      activeRunId:
+        stale || item.active_run_id === undefined || logKnowsRun(state, prev) ? prev.activeRunId : item.active_run_id,
       origin: item.origin ?? prev.origin,
       workspaceId: item.workspace_id ?? prev.workspaceId,
       workspacePath: item.workspace_path ?? prev.workspacePath,
