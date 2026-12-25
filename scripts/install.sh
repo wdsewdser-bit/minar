@@ -97,7 +97,7 @@ unpack() {
   new=$ROOT/versions/.new
   rm -rf "$new"
   mkdir "$new"
-  tar -xzf "$archive" -C "$new" --strip-components=1
+  tar -xzf "$archive" -C "$new" --strip-components=1 || fail "cannot unpack $archive"
   version=$("$new/harness" --version | cut -d ' ' -f 2)
   [ -n "$version" ] || fail "the program does not run on this system"
   directory=$ROOT/versions/$version
