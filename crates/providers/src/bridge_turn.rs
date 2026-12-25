@@ -79,6 +79,10 @@ impl TurnSignals {
         }
     }
 
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
+    }
+
     /// Notes a stop that did not come through `TurnControl::stop`.
     pub(crate) fn mark_stopping(&self) {
         self.stopping.store(true, Ordering::Release);

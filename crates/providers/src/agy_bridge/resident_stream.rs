@@ -17,6 +17,7 @@ use super::{
     build_turn_argv, encode_stdin_user_message, resolve_agy_bin, AgyBridgeConfig, AgyCommandRunner, AgyMcpSessionEnv,
     AgySessionState, AgyStreamParser,
 };
+use crate::bridge_turn::{TurnEvents, TurnSignals};
 use crate::quota_reset::is_rate_limit_text;
 
 pub trait ResidentStdin: Send + Sync {
@@ -228,10 +229,9 @@ pub(super) async fn run_resident_turn_attempt(
     cid: Option<String>,
     tool_cancel: &CancellationToken,
     cancel: &CancellationToken,
-    cancel_rx: &mut mpsc::UnboundedReceiver<()>,
-    cancel_started: &std::sync::atomic::AtomicBool,
+    signals: &mut TurnSignals,
     retire_on_finish: &std::sync::atomic::AtomicBool,
-    events: &mpsc::UnboundedSender<Result<BackendEvent, ProviderError>>,
+    events: &TurnEvents,
 ) -> ResidentTurnOutcome {
     use ResidentTurnOutcome::*;
     let mut launch = Launch {
@@ -263,9 +263,9 @@ pub(super) async fn run_resident_turn_attempt(
         Process::Ready(ready) => ready,
         Process::Warming(rx) => {
             let r = tokio::select! { biased;
-                _ = lifetime.cancelled() => { let _ = events.send(Err(ProviderError::Cancelled)); return Cancelled; },
-                _ = cancel.cancelled() => { retire(); let _ = events.send(Err(ProviderError::Cancelled)); return Cancelled; },
-                Some(()) = cancel_rx.recv() => { retire(); let _ = events.send(Err(ProviderError::Cancelled)); return Cancelled; },
+                _ = lifetime.cancelled() => { events.fail(ProviderError::Cancelled); return Cancelled; },
+                _ = cancel.cancelled() => { retire(); events.fail(ProviderError::Cancelled); return Cancelled; },
+                _ = signals.stop_requested() => { signals.mark_stopping(); retire(); events.fail(ProviderError::Cancelled); return Cancelled; },
                 result = rx => result.unwrap_or_else(|_| Err("AGY resident startup was dropped".into())),
             };
             match r {
@@ -285,7 +285,7 @@ pub(super) async fn run_resident_turn_attempt(
     {
         let mut all = map.lock().expect("resident sessions");
         if !same_slot(&mut all, sid, &slot) {
-            let _ = events.send(Err(ProviderError::Cancelled));
+            events.fail(ProviderError::Cancelled);
             return Cancelled;
         }
         if all.iter().any(|(key, e)| key != sid && e.launch.conversation.as_deref() == Some(&ready.cid)) {
@@ -316,16 +316,16 @@ pub(super) async fn run_resident_turn_attempt(
     let mut emitted_thought = std::collections::HashSet::new();
     let mut parser = AgyStreamParser::new(model, version, None);
     parser.saw_init = true;
-    if cancel.is_cancelled() || lifetime.is_cancelled() || cancel_rx.try_recv().is_ok() {
+    if cancel.is_cancelled() || lifetime.is_cancelled() || signals.is_stopping() {
         retire();
-        let _ = events.send(Err(ProviderError::Cancelled));
+        events.fail(ProviderError::Cancelled);
         return Cancelled;
     }
     let mut initial_events = Vec::new();
     parser.maybe_capture_conv(Some(&ready.cid), &mut initial_events);
     state.lock().expect("session state").conversation_id = Some(ready.cid.clone());
     for event in initial_events {
-        let _ = events.send(event);
+        events.send(event);
     }
 
     let input = encode_stdin_user_message(prompt);
@@ -344,7 +344,7 @@ pub(super) async fn run_resident_turn_attempt(
         let line = tokio::select! { biased;
             _ = lifetime.cancelled() => None,
             _ = cancel.cancelled() => None,
-            Some(()) = cancel_rx.recv() => None,
+            _ = signals.stop_requested() => None,
             result = &mut write, if !wrote => {
                 match result { Ok(Ok(())) => { wrote = true; continue; }, other => { retire(); return FailedAfterDispatch(format!("AGY resident stdin write: {other:?}")); } }
             },
@@ -389,16 +389,14 @@ pub(super) async fn run_resident_turn_attempt(
             },
         };
         let Some(line) = line else {
-            cancel_started.store(true, std::sync::atomic::Ordering::Release);
+            signals.mark_stopping();
             drop(ready); // kill the entire old tree and drop old stdout before waking the replacement
             tool_cancel.cancel();
             if let Some(token) = mcp.as_ref().and_then(|m| m.tool_cancel.as_ref()) {
                 token.cancel();
             }
             {
-                let mut state = state.lock().expect("session state");
-                state.was_interrupted = true;
-                state.last_active_tool = parser.last_active_tool;
+                state.lock().expect("session state").interrupted(parser.last_active_tool);
             }
             let mut all = map.lock().expect("resident sessions");
             if same_slot(&mut all, sid, &slot) && !lifetime.is_cancelled() {
@@ -408,8 +406,8 @@ pub(super) async fn run_resident_turn_attempt(
                     all.insert(sid.to_owned(), start(config, runner, launch));
                 }
             }
-            let _ = events.send(Ok(BackendEvent::StateChanged { state: "interrupted".into() }));
-            let _ = events.send(Err(ProviderError::Cancelled));
+            events.send(Ok(BackendEvent::StateChanged { state: "interrupted".into() }));
+            events.fail(ProviderError::Cancelled);
             return Cancelled;
         };
         let Some(line) = line else {
@@ -460,7 +458,6 @@ pub(super) async fn run_resident_turn_attempt(
                 if is_rate_limit_text(&detail) {
                     return RateLimited {
                         message: detail,
-                        conv_id: launch.conversation,
                         had_side_effects: parser.had_tool_step
                             || mcp.as_ref().is_some_and(|m| Some(m.tool_activity.generation()) != tool_generation),
                         last_tool: parser.last_active_tool,
@@ -479,12 +476,12 @@ pub(super) async fn run_resident_turn_attempt(
             }
             drop(all);
             for event in parsed {
-                let _ = events.send(event);
+                events.send(event);
             }
             return Completed;
         }
         for event in parser.feed_line(&line) {
-            let _ = events.send(event);
+            events.send(event);
         }
     }
 }
@@ -495,7 +492,7 @@ fn emit_thoughts_from_reader(
     generation: u64,
     prompt: &str,
     seen: &mut std::collections::HashSet<u64>,
-    events: &mpsc::UnboundedSender<Result<BackendEvent, ProviderError>>,
+    events: &TurnEvents,
 ) {
     let Some(start) = *baseline else {
         return;
@@ -510,7 +507,7 @@ fn emit_thoughts_from_reader(
         }
         if let (Some(index), Some(text)) = (step["step_index"].as_u64(), AgyStreamParser::extract_step_thinking(step)) {
             if seen.insert(index) {
-                let _ = events
+                events
                     .send(Ok(BackendEvent::Model(harness_types::ModelEvent::ReasoningDelta { text: text.to_owned() })));
             }
         }

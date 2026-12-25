@@ -369,6 +369,25 @@ struct ScriptedSpawn {
     stderr: String,
 }
 
+impl ScriptedSpawn {
+    /// Prints these lines and exits with this code.
+    fn exits(lines: &[&str], exit_code: i32) -> Self {
+        Self {
+            lines: lines.iter().map(|line| line.to_string()).collect(),
+            delay_between_lines: Duration::ZERO,
+            hold_open_after_lines: false,
+            finish_tool_after: None,
+            exit_code: Some(exit_code),
+            stderr: String::new(),
+        }
+    }
+
+    /// Prints these lines and stays until it is killed.
+    fn hangs(lines: &[&str]) -> Self {
+        Self { hold_open_after_lines: true, ..Self::exits(lines, 0) }
+    }
+}
+
 #[derive(Clone)]
 struct RecordedCall {
     env: Vec<(String, String)>,
@@ -383,6 +402,8 @@ struct MockRunner {
     spawns: Mutex<VecDeque<ScriptedSpawn>>,
     recorded_calls: Mutex<Vec<RecordedCall>>,
     kill_count: Arc<AtomicUsize>,
+    /// The next process only starts when something arrives here.
+    start_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl MockRunner {
@@ -393,6 +414,7 @@ impl MockRunner {
             spawns: Mutex::new(VecDeque::new()),
             recorded_calls: Mutex::new(Vec::new()),
             kill_count: Arc::new(AtomicUsize::new(0)),
+            start_gate: Mutex::new(None),
         }
     }
 }
@@ -424,6 +446,9 @@ impl AgyCommandRunner for MockRunner {
             args: args.to_vec(),
             stdin_payload: stdin_payload.to_owned(),
         });
+        if let Some(gate) = self.start_gate.lock().unwrap().take() {
+            let _ = gate.recv();
+        }
         let script = self.spawns.lock().unwrap().pop_front().expect("scripted spawn");
 
         let (tx, rx) = mpsc::unbounded_channel();
@@ -734,7 +759,7 @@ async fn run_cancel_rejects_replaced_receiver_and_accepts_current_run() {
     assert_eq!(runner.kill_count.load(Ordering::SeqCst), kills);
     assert!(bridge.signal_run_cancel("s", "B"));
     while next_item(&mut b).await.is_some() {}
-    assert!(runner.kill_count.load(Ordering::SeqCst) > kills);
+    until(|| runner.kill_count.load(Ordering::SeqCst) > kills).await;
     assert!(!bridge.signal_run_cancel("s", "B"));
 }
 
@@ -1491,6 +1516,7 @@ async fn silent_agy_deadline_kills_child_and_allows_next_turn() {
         },
         runner.clone(),
     );
+    let (mcp, child_tools, turn_tools) = mcp_with_tool_tokens();
     let mut stream = bridge
         .run_turn(
             "deadline",
@@ -1499,11 +1525,12 @@ async fn silent_agy_deadline_kills_child_and_allows_next_turn() {
             tmp.path.to_string_lossy().as_ref(),
             vec![],
             "hello",
-            None,
+            Some(mcp),
             CancellationToken::new(),
         )
         .await
         .unwrap();
+    assert!(!child_tools.is_cancelled() && !turn_tools.lock().unwrap().is_cancelled());
     let error = tokio::time::timeout(Duration::from_secs(30), std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)))
         .await
         .unwrap()
@@ -1513,6 +1540,150 @@ async fn silent_agy_deadline_kills_child_and_allows_next_turn() {
     while std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await.is_some() {}
     assert!(runner.kill_count.load(Ordering::SeqCst) > 0);
     assert!(!bridge.has_active_turn("deadline"));
+    assert!(child_tools.is_cancelled() && turn_tools.lock().unwrap().is_cancelled(), "nobody waits for their answers");
+}
+
+/// An environment with both ways to stop the tools of a turn: the token of a subagent and the one the bridge hands out.
+fn mcp_with_tool_tokens() -> (AgyMcpSessionEnv, CancellationToken, Arc<Mutex<CancellationToken>>) {
+    let (child_tools, turn_tools) = (CancellationToken::new(), Arc::new(Mutex::new(CancellationToken::new())));
+    let handed_out = Arc::clone(&turn_tools);
+    let mcp = AgyMcpSessionEnv {
+        tool_cancel: Some(child_tools.clone()),
+        on_turn_tool_cancel: Some(Arc::new(move |cancel| *handed_out.lock().unwrap() = cancel)),
+        ..Default::default()
+    };
+    (mcp, child_tools, turn_tools)
+}
+
+/// Waits until the turn is over and returns everything it said.
+async fn rest<S: Stream + Unpin>(stream: &mut S) -> Vec<S::Item> {
+    let mut items = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(item) = next_item(stream).await {
+            items.push(item);
+        }
+    })
+    .await
+    .expect("the turn does not end");
+    items
+}
+
+async fn until(what: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !what() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("nothing happened");
+}
+
+fn bridge_in(tmp: &TempDir, runner: &Arc<MockRunner>, config: AgyBridgeConfig) -> AgyBridge {
+    let config = AgyBridgeConfig { agents_dir: Some(tmp.path.join("agents")), auto_register_mcp: false, ..config };
+    AgyBridge::with_runner(config, runner.clone())
+}
+
+async fn start(
+    bridge: &AgyBridge,
+    tmp: &TempDir,
+    mcp: Option<AgyMcpSessionEnv>,
+    cancel: &CancellationToken,
+) -> harness_providers::BackendStream {
+    let cwd = tmp.path.to_string_lossy().into_owned();
+    bridge.run_turn("s", "run", "gemini-4-hydrogen-low", cwd, vec![], "go", mcp, cancel.clone()).await.unwrap()
+}
+
+/// A tool step that asks for a rate limited page is not a rate limit of the model.
+const TOOL_RUNS: &str = r#"{"event":"step_update","step_update":{"conversation_id":"c","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"bash"}}"#;
+const TOOL_WAS_RATE_LIMITED: &str = r#"{"event":"step_update","step_update":{"conversation_id":"c","step_index":1,"state":"ERROR","step_type":"tool","tool_name":"bash","tool_info":{"error":{"message":"HTTP 429 Too Many Requests"}}}}"#;
+const RATE_LIMITED: &str =
+    r#"{"event":"result","result":{"conversation_id":"c","status":"ERROR","error":"429 RESOURCE_EXHAUSTED"}}"#;
+
+#[tokio::test]
+async fn a_stop_ends_the_wait_before_the_next_try() {
+    let tmp = TempDir::new("stop-backoff");
+    let runner = Arc::new(MockRunner::new());
+    runner.usage_responses.lock().unwrap().push_back(read_fixture("w14p/usage.json"));
+    runner.spawns.lock().unwrap().extend([ScriptedSpawn::exits(&[RATE_LIMITED], 1), ScriptedSpawn::hangs(&[])]);
+    let backoff = Duration::from_secs(600);
+    let config =
+        AgyBridgeConfig { rate_limit_max_retries: 2, rate_limit_initial_backoff: backoff, ..Default::default() };
+    let bridge = bridge_in(&tmp, &runner, config);
+    let mut stream = start(&bridge, &tmp, None, &CancellationToken::new()).await;
+    // The quota is asked right before the wait.
+    until(|| runner.usage_responses.lock().unwrap().is_empty()).await;
+    assert!(bridge.signal_session_cancel("s"));
+    assert!(matches!(rest(&mut stream).await.last(), Some(Err(ProviderError::Cancelled))));
+    assert_eq!(runner.recorded_calls.lock().unwrap().len(), 1, "no second process");
+}
+
+#[tokio::test]
+async fn a_stop_does_not_wait_for_a_slow_start_and_the_late_process_is_killed() {
+    for by_token in [false, true] {
+        let tmp = TempDir::new("stop-start");
+        let runner = Arc::new(MockRunner::new());
+        runner.spawns.lock().unwrap().push_back(ScriptedSpawn::hangs(&[]));
+        let (start_now, gate) = std::sync::mpsc::channel();
+        *runner.start_gate.lock().unwrap() = Some(gate);
+        let bridge = bridge_in(&tmp, &runner, AgyBridgeConfig::default());
+        let cancel = CancellationToken::new();
+        let mut stream = start(&bridge, &tmp, None, &cancel).await;
+        until(|| !runner.recorded_calls.lock().unwrap().is_empty()).await;
+        if by_token {
+            cancel.cancel();
+        } else {
+            assert!(bridge.signal_run_cancel("s", "run"));
+        }
+        assert!(matches!(rest(&mut stream).await[..], [Err(ProviderError::Cancelled)]), "by token: {by_token}");
+        assert_eq!(runner.kill_count.load(Ordering::SeqCst), 0);
+        start_now.send(()).unwrap();
+        until(|| runner.kill_count.load(Ordering::SeqCst) == 1).await;
+    }
+}
+
+#[tokio::test]
+async fn a_stopped_turn_does_not_report_the_rate_limit_of_a_tool() {
+    let tmp = TempDir::new("tool-429");
+    let runner = Arc::new(MockRunner::new());
+    runner.spawns.lock().unwrap().push_back(ScriptedSpawn::hangs(&[TOOL_RUNS, TOOL_WAS_RATE_LIMITED]));
+    let bridge = bridge_in(&tmp, &runner, AgyBridgeConfig::default());
+    let cancel = CancellationToken::new();
+    let mut stream = start(&bridge, &tmp, None, &cancel).await;
+    while !matches!(next_item(&mut stream).await, Some(Ok(BackendEvent::Model(ModelEvent::ToolCall { .. })))) {}
+    // The line that ends the tool brings no event of its own: wait until nothing runs any more.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cancel.cancel();
+    let events = rest(&mut stream).await;
+    assert!(
+        matches!(&events[..], [Ok(BackendEvent::StateChanged { state }), Err(ProviderError::Cancelled)] if state == "interrupted"),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_crash_after_the_model_went_on_is_not_the_rate_limit_of_a_tool() {
+    let tmp = TempDir::new("tool-429-crash");
+    let runner = Arc::new(MockRunner::new());
+    let goes_on = r#"{"event":"step_update","step_update":{"conversation_id":"c","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"I try something else"}}"#;
+    let crash = |lines: &[&str]| ScriptedSpawn { stderr: "panic: boom".into(), ..ScriptedSpawn::exits(lines, 2) };
+    runner.spawns.lock().unwrap().push_back(crash(&[TOOL_RUNS, TOOL_WAS_RATE_LIMITED, goes_on]));
+    let bridge = bridge_in(&tmp, &runner, AgyBridgeConfig::default());
+    let (mcp, _, turn_tools) = mcp_with_tool_tokens();
+    let mut stream = start(&bridge, &tmp, Some(mcp), &CancellationToken::new()).await;
+    let events = rest(&mut stream).await;
+    let error = events.last().unwrap().as_ref().unwrap_err();
+    assert!(matches!(error, ProviderError::Protocol { message } if message.contains("panic: boom")), "{error:?}");
+    assert!(turn_tools.lock().unwrap().is_cancelled(), "a tool that still runs has nobody to answer to");
+
+    // Without a sign of life from the model, the rate limit is the likely reason.
+    runner.spawns.lock().unwrap().push_back(crash(&[TOOL_RUNS, TOOL_WAS_RATE_LIMITED]));
+    let mut stream = start(&bridge, &tmp, None, &CancellationToken::new()).await;
+    let events = rest(&mut stream).await;
+    let error = events.last().unwrap().as_ref().unwrap_err();
+    assert!(
+        matches!(error, ProviderError::RateLimited { message, .. } if message.contains("最后活跃工具 bash")),
+        "{error:?}"
+    );
 }
 
 #[tokio::test]

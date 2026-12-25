@@ -60,6 +60,10 @@ pub(super) fn tail_utf8_bytes(text: &str, max_bytes: usize) -> &str {
     &text[text.ceil_char_boundary(text.len().saturating_sub(max_bytes))..]
 }
 
+/// A read of the transcript in the background. It has the reader until it is finished.
+pub(super) type ThinkingPoll = tokio::task::JoinHandle<FoundThinking>;
+type FoundThinking = (IncrementalTranscriptReader, HashSet<u64>, Vec<Result<BackendEvent, ProviderError>>);
+
 /// Stateful parser for `agy` stream-json output lines.
 pub struct AgyStreamParser {
     model_id: String,
@@ -72,7 +76,6 @@ pub struct AgyStreamParser {
     emitted_conv_checkpoint: bool,
     emitted_text_any: bool,
     /// Whether a tool step of this turn reached ACTIVE, DONE or ERROR, so that side effects may have happened.
-    /// Whether any tool step reached ACTIVE/DONE/ERROR in this turn (side effects exist).
     pub had_tool_step: bool,
     pub active_tool: Option<String>,
     pub last_active_tool: Option<String>,
@@ -126,19 +129,13 @@ impl AgyStreamParser {
             .filter(|s| !s.is_empty())
     }
 
-    /// Spawn a non-blocking transcript thinking read on Tokio's blocking thread pool so
-    /// the 250ms AGY thinking poll never stalls async worker threads.
-    pub(crate) fn spawn_thinking_poll(
-        &mut self,
-    ) -> Option<
-        tokio::task::JoinHandle<(IncrementalTranscriptReader, HashSet<u64>, Vec<Result<BackendEvent, ProviderError>>)>,
-    > {
-        let root = self.brain_dir.clone()?;
-        let cid = self.conversation_id.clone()?;
+    /// Looks for new thinking in the transcript, off the async workers. None while the last look is not finished.
+    pub(super) fn spawn_thinking_poll(&mut self) -> Option<ThinkingPoll> {
+        let (root, conversation) = (self.brain_dir.clone()?, self.conversation_id.clone()?);
         let mut reader = self.thinking_reader.take()?;
         let mut seen = std::mem::take(&mut self.seen_thinking_steps);
         Some(tokio::task::spawn_blocking(move || {
-            let events = collect_thinking(&mut reader, &root, &cid, &mut seen)
+            let events = collect_thinking(&mut reader, &root, &conversation, &mut seen)
                 .into_iter()
                 .map(|text| Ok(BackendEvent::Model(ModelEvent::ReasoningDelta { text })))
                 .collect();
@@ -146,24 +143,22 @@ impl AgyStreamParser {
         }))
     }
 
-    pub(crate) fn restore_thinking_poll(&mut self, reader: IncrementalTranscriptReader, seen: HashSet<u64>) {
+    /// Takes the reader back and returns what it found. A reader that was lost with its task is not replaced: a new one
+    /// would take the thinking of earlier turns for new.
+    pub(super) fn finish_thinking_poll(
+        &mut self,
+        polled: Result<FoundThinking, tokio::task::JoinError>,
+    ) -> Vec<Result<BackendEvent, ProviderError>> {
+        let Ok((reader, seen, events)) = polled else { return Vec::new() };
         self.thinking_reader = Some(reader);
-        self.seen_thinking_steps.extend(seen);
+        self.seen_thinking_steps = seen;
+        events
     }
 
-    pub(crate) async fn poll_thinking_async(&mut self) -> Vec<Result<BackendEvent, ProviderError>> {
-        let Some(handle) = self.spawn_thinking_poll() else {
-            return Vec::new();
-        };
-        match handle.await {
-            Ok((reader, seen, events)) => {
-                self.restore_thinking_poll(reader, seen);
-                events
-            }
-            Err(_) => {
-                self.thinking_reader = Some(IncrementalTranscriptReader::new());
-                Vec::new()
-            }
+    pub(super) async fn poll_thinking_async(&mut self) -> Vec<Result<BackendEvent, ProviderError>> {
+        match self.spawn_thinking_poll() {
+            Some(poll) => self.finish_thinking_poll(poll.await),
+            None => Vec::new(),
         }
     }
 
