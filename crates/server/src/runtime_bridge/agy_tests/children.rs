@@ -328,7 +328,8 @@ async fn a_message_to_a_running_agy_child_is_the_input_of_its_next_turn() {
     }
 }
 
-/// The conversation has the task as soon as the model begins to work on it, also when it has said nothing yet.
+/// The conversation has the task as soon as the model begins to work on it, also when it has said nothing yet. A message
+/// counts as delivered when the turn that it begins has started, however long that turn is.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_to_an_agy_child_that_only_called_tools_comes_without_its_task() {
     let f = Fixture::new();
@@ -338,18 +339,10 @@ async fn a_message_to_an_agy_child_that_only_called_tools_comes_without_its_task
     push_endless_turn(&mock, Begins::WithACall);
     let (sid, _, child) = agy_child_with(&f, &mock, serde_json::from_str(CHECK).unwrap(), Begins::WithACall).await;
     let messages = ["Look at b.rs too", "And at c.rs"];
-    let send = |message: &'static str| {
-        let (f, sid) = (&f, &sid);
-        async move {
-            let sent = f.subagent(sid, json!({"action":"send", "names":["scan"], "task":message})).await;
-            assert!(!sent.is_error && sent.output.contains(r#""state":"delivered""#), "{}", sent.output);
-        }
-    };
-    // That a message is delivered is known at the end of the turn that it begins, so the second one ends that turn.
-    tokio::join!(send(messages[0]), async {
-        f.until("the turn that reads the first message", || (mock.call_count() == 2).then_some(())).await;
-        send(messages[1]).await;
-    });
+    for message in messages {
+        let sent = f.subagent(&sid, json!({"action":"send", "names":["scan"], "task":message})).await;
+        assert!(!sent.is_error && sent.output.contains(r#""state":"delivered""#), "{}", sent.output);
+    }
     let (result, _) = tokio::time::timeout(Duration::from_secs(60), child).await.expect("the child ends").unwrap();
     assert!(!result.is_error && result.output.contains("wrapped up"), "{}", result.output);
 

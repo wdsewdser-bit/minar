@@ -365,11 +365,12 @@ async fn steer_and_queue_work_on_next_turn_native_boundary() {
 /// A command line client reads an input only when it starts, and a delegated turn does not end for one.
 #[tokio::test]
 async fn a_delegated_turn_on_a_command_line_client_takes_an_input_with_a_new_step() {
-    let (started, cut) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let [started, cut, answered] = std::array::from_fn(|_| Arc::new(Notify::new()));
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()).with_channel(ChannelKind::AgyCli));
     let part = ModelEvent::TextDelta { text: "looked at a".into() };
     let first = FakeStepScript::from_events(vec![Ok(part), Err(ProviderError::Cancelled)]);
-    backend.push_scripts([first.with_barriers(started.clone(), cut.clone()), FakeStepScript::text("looked at b")]);
+    let second = FakeStepScript::text("looked at b").open_until(answered.clone());
+    backend.push_scripts([first.with_barriers(started.clone(), cut.clone()), second]);
     let session = SessionId::new("delegated-input");
     let cfg = stored_config(session, HarnessFeatures::default(), agy_claude_router(Tier::Low))
         .with_context_config(ContextAssemblyConfig::new("TASK"))
@@ -385,11 +386,14 @@ async fn a_delegated_turn_on_a_command_line_client_takes_an_input_with_a_new_ste
     assert_eq!(actor.snapshot().await.unwrap().pending_turns, 1);
     tokio::time::timeout(Duration::from_secs(30), control.step_has_to_end()).await.expect("the step has to end");
     cut.notify_one();
+    // Who sent the input hears of it while the step still runs, which can last as long as a turn.
+    let told = tokio::time::timeout(Duration::from_secs(30), disposition).await.expect("the request went out");
+    assert_eq!(told.unwrap(), InputDisposition::Injected);
+    answered.notify_one();
 
     let outcome = turn.await.unwrap().unwrap();
     assert_eq!(outcome.status, RunStatus::Succeeded);
     assert_eq!(outcome.assistant_text, "looked at a\nlooked at b");
-    assert_eq!(disposition.await.unwrap(), InputDisposition::Injected);
     let state = control.state();
     assert!(!state.waiting && !state.user_waiting && !state.step_ends, "nothing waits any more: {state:?}");
     let requests = backend.recorded_requests();
