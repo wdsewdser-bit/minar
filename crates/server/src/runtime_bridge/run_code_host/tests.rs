@@ -367,7 +367,7 @@ async fn h_summary_e2e_ipc_attaches_to_tool_state_without_changing_model_output(
     let logs = failure["logs"].as_array().unwrap();
     assert_eq!(logs.len(), 2);
     assert_eq!(logs[0], "[object Object] [object Object] [object Object]");
-    assert!(logs[1].as_str().unwrap().starts_with("提示：输出里有 3 处 [object Object]"));
+    assert!(logs[1].as_str().unwrap().starts_with("hint: [object Object] is 3 times in the output."));
     assert_eq!(failure["applied_writes_retained"], true);
     let ack = &failure["applied_changes"][0];
     assert_eq!(ack["path"], "before-throw.txt");
@@ -405,7 +405,7 @@ fn object_hint_appends_only_to_model_logs_when_enabled() {
     let projected = model_view_run_code_logs(&raw, &features, None, None, None);
     assert_eq!(&projected[..raw.len()], raw.as_slice());
     assert_eq!(projected.len(), raw.len() + 1);
-    assert!(projected.last().unwrap().starts_with("提示：输出里有 3 处 [object Object]"));
+    assert!(projected.last().unwrap().starts_with("hint: [object Object] is 3 times in the output."));
     let off = HarnessFeatures { object_object_hint: false, ..features };
     assert!(matches!(model_view_run_code_logs(&raw, &off, None, None, None), std::borrow::Cow::Borrowed(_)));
 }

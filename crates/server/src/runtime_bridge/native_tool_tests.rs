@@ -340,9 +340,24 @@ async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_byt
     let new_wire = harness_providers::anthropic::build_anthropic_payload(&new_request, &Default::default()).unwrap();
     let completed = f.events(&sid, "tool.state");
     let mut legacy = Vec::new();
+    // The flags of a command that are off, and the references to its stored output.
+    let bash_omits = [
+        "stdout",
+        "stderr",
+        "output_ref",
+        "output_meta_ref",
+        "compressed",
+        "timed_out",
+        "cancelled",
+        "stdout_truncated",
+        "stderr_truncated",
+        "stdout_lossy",
+        "stderr_lossy",
+        "cleanup_incomplete",
+    ];
     for (id, name, input, omit) in [
-        ("new-read", "read", read_input, &["content"][..]),
-        ("new-bash", "bash", bash_input, &["stdout", "stderr"][..]),
+        ("new-read", "read", read_input, &["content", "blake3"][..]),
+        ("new-bash", "bash", bash_input, &bash_omits[..]),
     ] {
         let event = completed.iter().find(|e| e["call_id"] == id && e["state"] == "completed").unwrap();
         assert_eq!(event["output_truncated"], false);
@@ -363,7 +378,8 @@ async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_byt
                 .starts_with("compiled model-view fixture\nlint notice from model-view fixture"));
         }
         for key in omit {
-            assert!(expected.as_object_mut().unwrap().remove(*key).unwrap().is_string());
+            let omitted = expected.as_object_mut().unwrap().remove(*key);
+            assert!(omitted.is_some_and(|value| value != true), "{key} must be off, or said elsewhere");
         }
         let block = model_view_wire_block(&new_wire, id);
         let sent_text = block["content"].as_str().unwrap();
