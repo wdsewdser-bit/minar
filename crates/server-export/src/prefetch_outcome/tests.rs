@@ -45,7 +45,7 @@ fn hot_prefetch_fence_keeps_pre_and_post_swap_observations_once() {
 
 #[test]
 fn covered_used_when_final_answer_cites_a_line_inside_the_slice() {
-    // 8787 实测案例：切片 440..520，回答引用 scheduler.rs:478，本回合没有再读。
+    // Seen in use: slice 440..520, the answer cites scheduler.rs:478, and the file was not read again.
     // Field case: slice 440..520, answer cites scheduler.rs:478, no re-read.
     let report = classify(
         &[scheduler()],
@@ -96,6 +96,23 @@ fn covered_used_when_a_slice_identifier_appears_in_tool_arguments() {
     assert_eq!(report.files[0].identifier_hits, vec!["RateLimiterBudget".to_owned()]);
     assert!(!report.files[0].line_reference);
     assert_eq!(report.counts.covered_used, 1);
+}
+
+/// The arguments are JSON text: an escape in front of a name does not hide it, and a longer name is another name.
+#[test]
+fn identifiers_in_tool_arguments_are_whole_words() {
+    let hits = |args: Value| {
+        let observed = TurnObservations::default();
+        observed.begin("run");
+        observed.record_tool_input(&args);
+        let (_, tool_inputs) = observed.take("run");
+        let report = classify(&[scheduler()], &[], TurnSignals { final_text: "", tool_inputs: &tool_inputs });
+        report.files[0].identifier_hits.clone()
+    };
+    assert_eq!(hits(json!({"code": "a();\nschedule_wave();"})), ["schedule_wave"]);
+    assert_eq!(hits(json!({"code": r"write('a();\nschedule_wave();')"})), ["schedule_wave"]);
+    assert_eq!(hits(json!({"path": r"src\schedule_wave.rs"})), ["schedule_wave"]);
+    assert_eq!(hits(json!({"pattern": "reschedule_waves|preconfigured|budgets"})), Vec::<String>::new());
 }
 
 #[test]
@@ -238,11 +255,11 @@ fn read_tool_call_accepts_read_and_h_read_variants() {
 #[test]
 fn identifiers_skip_short_tokens_digits_and_keywords() {
     let found = identifiers("fn run() { let x = 1234; parse_config_value(&RateLimiterBudget); }");
-    assert!(found.contains(&"parse_config_value".to_owned()));
-    assert!(found.contains(&"RateLimiterBudget".to_owned()));
-    assert!(!found.contains(&"1234".to_owned()), "all-digit tokens are not identifiers");
-    assert!(!found.contains(&"run".to_owned()), "tokens shorter than 4 chars are skipped");
-    assert!(!found.contains(&"let".to_owned()));
+    assert!(found.contains(&"parse_config_value"));
+    assert!(found.contains(&"RateLimiterBudget"));
+    assert!(!found.contains(&"1234"), "all-digit tokens are not identifiers");
+    assert!(!found.contains(&"run"), "tokens shorter than 4 chars are skipped");
+    assert!(!found.contains(&"let"));
 }
 
 #[test]

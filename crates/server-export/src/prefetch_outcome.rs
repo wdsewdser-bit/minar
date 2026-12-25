@@ -1,52 +1,37 @@
-//! 预取效果闭环：把本轮注入的切片与主模型的行为对照，产出可离线回放的判定。
-//! Prefetch outcome loop: compare this turn's injected slices with the main model's behaviour.
+//! Prefetch outcome loop: compares the slices injected into a turn with what the main model did.
 //!
-//! 判定规则（schema_version = 2，按文件判定）/ Verdict rules (schema_version = 2, per file):
-//! 1. 本回合没有再读该预取文件 / The file was not read again this turn:
-//!    - covered_used：最终回答文本引用了该文件切片范围内的行号（如 `scheduler.rs:478`），
-//!      或本回合工具调用入参里出现切片正文中的标识符（长度 >= 4、非关键字）；
-//!      covered_used: the final answer cites a line number inside the slice, or any identifier
-//!      (>= 4 chars, non-keyword) from the slice body appears in this turn's tool inputs.
-//!    - unused：两者都没有 / neither signal is present.
-//!      只有实际使用才算命中 / Only covered_used counts as coverage.
-//! 2. 读了该文件且读取行段全部落在切片内 → redundant_read（重复读取已注入的内容）。
-//!    Read again, and every read span lies inside the slices → redundant_read: the injected
-//!    content was not trusted and had to be re-read.
-//! 3. 读了切片以外的位置（含无行号整文件读取）→ miss，规则沿用 v1。
-//!    Any read outside the slices (including whole-file reads) → miss, unchanged from v1.
-//! 4. 读了不在预取集合里的文件按文件记 miss_file，规则沿用 v1。
-//!    Reading a file outside the prefetch set → miss_file per file, unchanged from v1.
-//! 5. 行段判定是保守的：只有 start 与 end 都给全、且 1 <= start <= end 的读取才算位于切片内；
-//!    只给一端视为开放区间，按越界处理。
-//!    Containment is conservative: only reads with both bounds and 1 <= start <= end can be
-//!    inside; a one-sided range is open-ended and counts as out-of-slice.
-//! 6. outline_only 读取不读正文行，因此不参与统计；失败或被拒绝的读取不记录。
-//!    outline_only reads never load body lines and are ignored; failed reads are not recorded.
-//! 7. 路径按 / 归一（Windows 反斜杠转正斜杠、去掉 ./ 前缀）后比对，不做工作区解析。
-//!    Paths are normalized (\ -> /, strip ./) before matching; no workspace resolution is done.
+//! Verdict rules (schema_version = 2, per file):
+//! 1. The file was not read again this turn:
+//!    - covered_used: the final answer cites a line inside the slice (such as `scheduler.rs:478`), or an identifier
+//!      (>= 4 chars, no keyword) of the slice body appears as a word in this turn's tool inputs.
+//!    - unused: neither signal is present. Only covered_used counts as coverage.
+//! 2. Read again, and every read span lies inside the slices -> redundant_read: the injected content was not
+//!    trusted and had to be read again.
+//! 3. Any read outside the slices (including whole-file reads) -> miss.
+//! 4. Reading a file outside the prefetch set -> miss_file per file.
+//! 5. Containment is conservative: only reads with both bounds and 1 <= start <= end can be inside; a one-sided
+//!    range is open-ended and counts as out-of-slice.
+//! 6. outline_only reads never load body lines and are ignored; failed reads are not recorded.
+//! 7. Paths are normalized (\ -> /, strip ./) before matching; no workspace resolution is done.
 //!
-//! 本模块只做纯计算；观察数据的采集在 runtime_bridge 的工具执行路径上完成。
 //! This module is pure computation; observation collection happens in runtime_bridge.
 
 use harness_types::PrefetchedSlice;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-/// 事件载荷版本；v1 没有该字段，v2 起始终写入。
 /// Payload version; v1 events carry no field, v2 onwards always do.
 pub const SCHEMA_VERSION: u32 = 2;
-/// 标识符最短长度 / Minimum identifier length used for coverage evidence.
-pub const MIN_IDENTIFIER_CHARS: usize = 4;
-/// 工具入参日志上限：条数与单条字符数，避免整轮写文件参数撑爆内存。
+/// Minimum identifier length used for coverage evidence.
+const MIN_IDENTIFIER_CHARS: usize = 4;
 /// Bounds for the tool-input log: entry count and per-entry characters.
 const MAX_TOOL_INPUTS: usize = 128;
 const MAX_TOOL_INPUT_CHARS: usize = 16_384;
-/// 每个文件最多保留的证据标识符数量 / Evidence identifiers kept per file.
+/// Evidence identifiers kept per file.
 const MAX_EVIDENCE_IDENTIFIERS: usize = 5;
 
-/// 常见关键字与噪声词：即使出现在切片正文里也不作为命中证据。
 /// Keywords and noise words: never used as coverage evidence even when present in a slice.
 const IGNORED_IDENTIFIERS: &[&str] = &[
     "self",
@@ -160,7 +145,6 @@ const IGNORED_IDENTIFIERS: &[&str] = &[
     "iter",
 ];
 
-/// 一次 read 工具调用观察到的目标；行号为 None 表示整文件读取。
 /// One observed read-tool call; None line bounds mean a whole-file read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservedRead {
@@ -172,13 +156,12 @@ pub struct ObservedRead {
 }
 
 impl ObservedRead {
-    /// 整文件读取（未给行号）/ Whole-file read without line bounds.
+    /// Whole-file read without line bounds.
     pub fn is_whole_file(&self) -> bool {
         self.start_line.is_none() || self.end_line.is_none()
     }
 }
 
-/// 从工具名与参数提取读文件请求；只认 read / h.read，忽略 outline_only 与缺 path 的调用。
 /// Extract a read request from a tool name and its arguments; only read / h.read count.
 pub fn read_tool_call(name: &str, args: &Value) -> Option<ObservedRead> {
     if !matches!(name, "read" | "h.read") {
@@ -269,17 +252,16 @@ impl TurnObservations {
     }
 }
 
-/// 本回合可用于“覆盖已够用”判定的文本信号。
 /// Text signals available for the "coverage was sufficient" verdict.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TurnSignals<'a> {
-    /// 本回合最终回答文本 / Final assistant text of this turn.
+    /// Final assistant text of this turn.
     pub final_text: &'a str,
-    /// 本回合全部工具调用入参拼接 / Concatenated tool call arguments of this turn.
+    /// Concatenated tool call arguments of this turn.
     pub tool_inputs: &'a str,
 }
 
-/// 单文件判定 / Verdict for one prefetched file.
+/// Verdict for one prefetched file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
@@ -289,7 +271,7 @@ pub enum Verdict {
     Miss,
 }
 
-/// 一个被预取文件的切片、实际读取、判定与证据 / Slices, reads, verdict and evidence.
+/// Slices, reads, verdict and evidence.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct FileOutcome {
     pub path: String,
@@ -297,11 +279,11 @@ pub struct FileOutcome {
     pub reads: Vec<ReadSpan>,
     pub whole_file_reads: usize,
     pub verdict: Verdict,
-    /// 最终回答是否引用了切片内的行号 / Final answer cited a line inside a slice.
+    /// Final answer cited a line inside a slice.
     pub line_reference: bool,
     /// Final answer quotes a meaningful source line (ignoring whitespace).
     pub code_quote: bool,
-    /// 工具入参命中的切片标识符（最多 5 个）/ Slice identifiers found in tool inputs (max 5).
+    /// Slice identifiers found in tool inputs (max 5).
     pub identifier_hits: Vec<String>,
 }
 
@@ -317,11 +299,11 @@ pub struct ReadSpan {
     pub start_line: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_line: Option<u32>,
-    /// 无行号的整文件读取 / Whole-file read without line bounds.
+    /// Whole-file read without line bounds.
     pub whole_file: bool,
 }
 
-/// 读了预取集合之外的文件 / A file read outside the prefetch set.
+/// A file read outside the prefetch set.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct MissFile {
     pub path: String,
@@ -329,7 +311,6 @@ pub struct MissFile {
     pub whole_file_reads: usize,
 }
 
-/// 计数：covered 只计实际使用的切片。
 /// Counts: covered excludes unused slices.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Counts {
@@ -341,7 +322,7 @@ pub struct Counts {
     pub miss_file: usize,
 }
 
-/// agent 模式预取统计元数据（耗时、token、是否超时）。
+/// What a prefetch by an agent cost: time, tokens, and whether it ran out of time.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct PrefetchOutcomeMeta {
     pub prefetch_mode: String,
@@ -349,13 +330,13 @@ pub struct PrefetchOutcomeMeta {
     pub subagent: Option<harness_runtime::prefetch::PrefetchAgentMeta>,
 }
 
-/// 一回合的完整判定报告 / Full outcome report for one turn.
+/// Full outcome report for one turn.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct OutcomeReport {
     pub files: Vec<FileOutcome>,
     pub miss_files: Vec<MissFile>,
     pub counts: Counts,
-    /// 本回合无行号整文件读取的次数 / Whole-file reads this turn.
+    /// Whole-file reads this turn.
     pub whole_file_reads: usize,
 }
 
@@ -395,7 +376,6 @@ impl OutcomeReport {
     }
 }
 
-/// 从子代理结论文本中提取引用的 path:line / path:start-end 坐标。
 /// Extract cited path:line or path:start-end coordinates from subagent findings.
 pub fn extract_cited_slices_from_conclusion(
     conclusion: &str,
@@ -473,7 +453,7 @@ pub fn extract_cited_slices_from_conclusion(
     coords
 }
 
-/// 归一化路径以便比较 / Normalize a path for comparison.
+/// Normalize a path for comparison.
 fn path_key(path: &str) -> String {
     let mut key = path.trim().replace('\\', "/");
     while let Some(rest) = key.strip_prefix("./") {
@@ -482,7 +462,7 @@ fn path_key(path: &str) -> String {
     key
 }
 
-/// 读取行段是否落在某个切片内 / Whether a read span lies inside one slice.
+/// Whether a read span lies inside one slice.
 fn contained(read: &ObservedRead, slices: &[SliceSpan]) -> bool {
     let (Some(start), Some(end)) = (read.start_line, read.end_line) else {
         return false;
@@ -493,38 +473,36 @@ fn contained(read: &ObservedRead, slices: &[SliceSpan]) -> bool {
     slices.iter().any(|s| s.start_line <= start && end <= s.end_line)
 }
 
-/// 从切片正文抽出的候选标识符（长度 >= 4、含字母、非关键字、去重排序）。
-/// Candidate identifiers from a slice body (>= 4 chars, has a letter, not a keyword, deduped).
-pub fn identifiers(text: &str) -> Vec<String> {
-    let mut found = BTreeSet::new();
-    let mut current = String::new();
-    for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            current.push(ch);
-            continue;
+/// Candidate identifiers from a slice body (>= 4 chars, has a letter, not a keyword).
+fn identifiers(text: &str) -> BTreeSet<&str> {
+    let is_evidence = |word: &&str| {
+        word.len() >= MIN_IDENTIFIER_CHARS
+            && word.bytes().any(|b| b.is_ascii_alphabetic())
+            && !IGNORED_IDENTIFIERS.contains(&word.to_ascii_lowercase().as_str())
+    };
+    text.split(outside_identifier).filter(is_evidence).collect()
+}
+
+fn outside_identifier(c: char) -> bool {
+    !c.is_ascii_alphanumeric() && c != '_'
+}
+
+/// The words of tool arguments. They are JSON text, where a letter behind a backslash belongs to an escape
+/// (`\nlet`) or to the word (`\\new_module`): the word counts with it and without it.
+fn words(json: &str) -> HashSet<&str> {
+    let mut words = HashSet::new();
+    let mut escaped = false;
+    for piece in json.split_inclusive(outside_identifier) {
+        let word = piece.trim_end_matches(outside_identifier);
+        words.insert(word);
+        if escaped && !word.is_empty() {
+            words.insert(&word[1..]);
         }
-        flush_identifier(&mut current, &mut found);
+        escaped = piece.ends_with('\\');
     }
-    flush_identifier(&mut current, &mut found);
-    found.into_iter().collect()
+    words
 }
 
-fn flush_identifier(current: &mut String, found: &mut BTreeSet<String>) {
-    if current.is_empty() {
-        return;
-    }
-    let keyword = current.to_ascii_lowercase();
-    let keep = current.chars().count() >= MIN_IDENTIFIER_CHARS
-        && current.chars().any(|c| c.is_ascii_alphabetic())
-        && !IGNORED_IDENTIFIERS.contains(&keyword.as_str());
-    if keep {
-        found.insert(std::mem::take(current));
-    } else {
-        current.clear();
-    }
-}
-
-/// 解析 “:478” / “: 478-484” 这类行号引用，返回第一个行号。
 /// Parse a leading line reference such as ":478" or ": 478-484"; returns the first line.
 fn parse_line_reference(rest: &str) -> Option<u32> {
     let rest = rest.trim_start().strip_prefix(':')?;
@@ -536,7 +514,6 @@ fn parse_line_reference(rest: &str) -> Option<u32> {
     digits.parse::<u32>().ok().filter(|line| *line >= 1)
 }
 
-/// 最终回答是否引用了该文件切片范围内的行号（如 `scheduler.rs:478`）。
 /// Whether the final answer cites a line inside this file's slices (e.g. `scheduler.rs:478`).
 fn cites_line_in_slices(text: &str, path: &str, slices: &[SliceSpan]) -> bool {
     if text.is_empty() {
@@ -599,40 +576,29 @@ fn quotes_code_line(text: &str, lines: &[String]) -> bool {
     lines.iter().any(|line| answer.contains(line))
 }
 
-/// 切片标识符里在工具入参中出现过的那些（最多保留 5 个）。
-/// Slice identifiers that appear in this turn's tool arguments (at most 5 kept).
-fn identifier_hits(candidates: &[String], tool_inputs: &str) -> Vec<String> {
-    if tool_inputs.is_empty() {
-        return Vec::new();
-    }
-    candidates
-        .iter()
-        .filter(|ident| tool_inputs.contains(ident.as_str()))
-        .take(MAX_EVIDENCE_IDENTIFIERS)
-        .cloned()
-        .collect()
-}
-
-struct FileGroup {
+struct FileGroup<'a> {
     path: String,
     slices: Vec<SliceSpan>,
-    identifiers: Vec<String>,
+    identifiers: BTreeSet<&'a str>,
     code_lines: Vec<String>,
 }
 
-/// 对照注入切片与本回合行为，产出判定报告；纯函数，不读写磁盘。
 /// Classify injected slices against this turn's behaviour; pure function, no I/O.
 pub fn classify(prefetched: &[PrefetchedSlice], reads: &[ObservedRead], signals: TurnSignals<'_>) -> OutcomeReport {
     let mut order: Vec<String> = Vec::new();
-    let mut groups: std::collections::BTreeMap<String, FileGroup> = std::collections::BTreeMap::new();
+    let mut groups: std::collections::BTreeMap<String, FileGroup<'_>> = std::collections::BTreeMap::new();
     for slice in prefetched {
         let key = path_key(&slice.path);
         let group = groups.entry(key.clone()).or_insert_with(|| {
             order.push(key);
-            FileGroup { path: slice.path.clone(), slices: Vec::new(), identifiers: Vec::new(), code_lines: Vec::new() }
+            FileGroup {
+                path: slice.path.clone(),
+                slices: Vec::new(),
+                identifiers: BTreeSet::new(),
+                code_lines: Vec::new(),
+            }
         });
         group.slices.push(SliceSpan { start_line: slice.start_line, end_line: slice.end_line });
-        // 切片正文在注入时留存，这里抽标识符；同一文件多个切片取并集。
         // Slice bodies are kept at injection time; identifiers are unioned per file.
         group.identifiers.extend(identifiers(&slice.verbatim_lines));
         group.code_lines.extend(slice.verbatim_lines.lines().filter_map(|line| {
@@ -646,11 +612,10 @@ pub fn classify(prefetched: &[PrefetchedSlice], reads: &[ObservedRead], signals:
             .then_some(code)
         }));
     }
+    let used_words = words(signals.tool_inputs);
     let mut report = OutcomeReport::default();
     for key in &order {
         let group = groups.get_mut(key).expect("prefetch group");
-        group.identifiers.sort();
-        group.identifiers.dedup();
         let file_reads: Vec<&ObservedRead> = reads.iter().filter(|r| path_key(&r.path) == *key).collect();
         let mut outcome = FileOutcome {
             path: group.path.clone(),
@@ -663,10 +628,10 @@ pub fn classify(prefetched: &[PrefetchedSlice], reads: &[ObservedRead], signals:
             identifier_hits: Vec::new(),
         };
         outcome.verdict = if file_reads.is_empty() {
-            // 没再读：区分“预取已够用”和“预取没用上”。
             // Not read again: tell "coverage was enough" from "coverage was not used".
             outcome.line_reference = cites_line_in_slices(signals.final_text, &group.path, &group.slices);
-            outcome.identifier_hits = identifier_hits(&group.identifiers, signals.tool_inputs);
+            let used = group.identifiers.iter().filter(|name| used_words.contains(*name));
+            outcome.identifier_hits = used.take(MAX_EVIDENCE_IDENTIFIERS).map(ToString::to_string).collect();
             outcome.code_quote = quotes_code_line(signals.final_text, &group.code_lines);
             if outcome.line_reference || outcome.code_quote || !outcome.identifier_hits.is_empty() {
                 Verdict::CoveredUsed
@@ -687,7 +652,6 @@ pub fn classify(prefetched: &[PrefetchedSlice], reads: &[ObservedRead], signals:
         report.files.push(outcome);
     }
     report.counts.covered = report.counts.covered_used;
-    // 预取集合之外的文件：按文件聚合，保持首次出现的顺序。
     // Files outside the prefetch set: one entry per file, first-seen order.
     let mut miss_order: Vec<String> = Vec::new();
     let mut miss_groups: std::collections::BTreeMap<String, Vec<ObservedRead>> = std::collections::BTreeMap::new();
@@ -721,7 +685,7 @@ fn read_span(read: &ObservedRead) -> ReadSpan {
     ReadSpan { start_line: read.start_line, end_line: read.end_line, whole_file: read.is_whole_file() }
 }
 
-/// 近 N 轮 prefetch.outcome 净收益汇总。
+/// Net value of the latest prefetch.outcome events.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NetOutcomeSummary {
     pub samples: usize,
@@ -731,7 +695,7 @@ pub struct NetOutcomeSummary {
     pub net: i64,
 }
 
-/// 基于 prefetch.outcome 事件载荷统计净收益（covered - redundant - miss），兼容 v1/v2。
+/// Net value (covered - redundant - miss) of prefetch.outcome payloads, v1 and v2.
 pub fn summarize_recent_outcomes(payloads: &[Value]) -> NetOutcomeSummary {
     let mut out = NetOutcomeSummary::default();
     for p in payloads {
