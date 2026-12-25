@@ -1,6 +1,7 @@
 //! The brain's side: every request goes to the keeper over a connection of its own.
 
 use super::{CommandMessage, TextChunk};
+use crate::hot;
 use base64::{prelude::BASE64_STANDARD, Engine as _};
 use harness_process::keeper::{KeeperProcesses, OutputChunk, OutputStream, ProcessStatus, SpawnProcess};
 use serde_json::Value;
@@ -32,12 +33,9 @@ impl ProcessClient {
         let endpoint = self.endpoint.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         rt.spawn(async move {
-            let response = async {
-                let msg = serde_json::to_value(request)?;
-                crate::hot::request(&endpoint, &msg).await
-            }
-            .await;
-            let _ = tx.send(response);
+            let creates = matches!(request, CommandMessage::Spawn { .. });
+            let limit = if creates { hot::SPAWN_LIMIT } else { hot::ANSWER_LIMIT };
+            let _ = tx.send(hot::request_within(limit, &endpoint, &request).await);
         });
         let mut response = rx.recv().map_err(io::Error::other)??;
         Ok(serde_json::from_value(response["value"].take())?)

@@ -11,6 +11,8 @@ const MAX_LOG_LINES = 500;
 const MAX_LOG_CHARS = 256 * 1024;
 const MAX_RETURN_BYTES = 256 * 1024;
 const DEFAULT_TIMEOUT_MS = 30_000;
+// The name of the script in stack traces.
+const SCRIPT_NAME = "run_code.mjs";
 
 const workerGen = Number(workerData?.workerGen) || 1;
 let activeCall = null;
@@ -27,6 +29,20 @@ function safeJsonClone(val) {
   } catch {
     return String(val);
   }
+}
+
+/**
+ * Split a stack trace into the text of the error and the frames of the script. The other frames belong to Node and to
+ * this runner: they say nothing to the model and hold local paths.
+ */
+function readStack(stack, message) {
+  const at = message ? stack.indexOf(message) : -1;
+  const end = at < 0 ? 0 : at + message.length;
+  const firstFrame = stack.slice(end).search(/\n\s+at /);
+  if (firstFrame < 0) return { text: stack, frames: [] };
+  const lines = stack.slice(end + firstFrame + 1).split("\n");
+  const isOfScript = (line) => line.includes(`${SCRIPT_NAME}:`) && !line.includes(activeCall?.wrapperEnd);
+  return { text: stack.slice(0, end + firstFrame), frames: lines.map((line) => line.trim()).filter(isOfScript) };
 }
 
 const AWAIT_HINT = "Add `await`; for loops use Promise.all or for...of instead of forEach(async ...).";
@@ -613,6 +629,11 @@ function buildSandbox(state) {
         return false;
       }
 
+      case "errorText": {
+        const { text, frames } = readStack(String(a), String(b));
+        return [text, ...frames.map((frame) => `    ${frame}`)].join("\n");
+      }
+
       case "omitToolKeys": {
         if (a !== null && typeof a === "object") {
           const tool = state.toolResultViews.get(a);
@@ -666,7 +687,7 @@ function serializeError(err) {
     }
     try {
       if (typeof err.stack === "string") {
-        stack = err.stack;
+        stack = readStack(err.stack, message).frames.join("\n") || undefined;
       }
     } catch {}
     try {
@@ -735,6 +756,8 @@ function handleExec(msg) {
   const startNs = process.hrtime.bigint();
   const state = {
     callId,
+    // The line after the script, on which the wrapper calls it.
+    wrapperEnd: `${SCRIPT_NAME}:${code.split("\n").length + 1}:`,
     liveLogs: msg.live_logs === true,
     active: true,
     draining: false,
@@ -879,8 +902,16 @@ function handleExec(msg) {
     // Drain all already-issued in-flight RPCs (bounded by overallTimer / cancel)
     // while blocking any new timers, logs, host mutations, or new h.* RPCs.
     state.draining = true;
+    const waitingTimers = state.timers.size;
+    state.revokedLateTimers += waitingTimers;
     clearTimers(state);
     const scriptSnapshot = scriptOk ? serializeReturnValue(state, scriptPayload) : null;
+    // A Promise.race with a timeout leaves a timer behind as well, so only a script without any output gets the note.
+    if (waitingTimers > 0 && state.logs.length === 0 && scriptSnapshot?.ok && scriptSnapshot.value === null) {
+      state.warnings.push(
+        `${waitingTimers} timer(s) were still waiting when the script returned, so their code never ran. Await them, e.g. await new Promise((resolve) => setTimeout(resolve, ms)).`,
+      );
+    }
     state.drainTarget = {
       scriptOk,
       scriptSnapshot,
@@ -909,12 +940,15 @@ function handleExec(msg) {
   try {
     context = buildSandbox(state);
     const wrapped = `(async () => {\n${code}\n})()`;
-    script = new vm.Script(wrapped, { filename: `run_code_${callId}.mjs` });
+    // The first line is the wrapper, so the script starts at line 1 only with this offset.
+    script = new vm.Script(wrapped, { filename: SCRIPT_NAME, lineOffset: -1 });
   } catch (err) {
+    // Node puts the place and the source line before the message.
+    const place = String(err?.stack ?? "").startsWith(SCRIPT_NAME) ? err.stack.split("\n\n")[0].slice(0, 500) : "";
     emitResult(false, {
       code: err?.name === "SyntaxError" ? "SYNTAX_ERROR" : "COMPILE_ERROR",
       message: err?.message || String(err),
-      ...(err?.stack ? { stack: err.stack } : {}),
+      ...(place ? { stack: place } : {}),
     });
     return;
   }
@@ -1061,3 +1095,5 @@ parentPort?.on("message", (msg) => {
       break;
   }
 });
+
+sendToParent({ type: "ready" });

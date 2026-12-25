@@ -1,4 +1,4 @@
-//! 未知模型默认输出上限写进请求体 / The unknown-model default output cap lands in the request body.
+//! The unknown-model default output cap lands in the request body.
 use harness_providers::{
     AnthropicConfig, AnthropicProvider, CapabilityTable, ChatCompletionsConfig, ChatCompletionsProvider,
     ModelCapabilityOverride, ResponsesConfig, ResponsesProvider,

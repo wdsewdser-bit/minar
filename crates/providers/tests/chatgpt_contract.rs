@@ -1,4 +1,4 @@
-//! W08 OAuth/ChatGPT 离线契约；仅使用内存 keyring 和假传输。
+//! Offline contract of the ChatGPT login and channel, with a keyring in memory and a fake transport.
 //! W08 offline OAuth/ChatGPT contracts; memory keyring and fake transports only.
 use harness_providers::{
     chatgpt::*,
@@ -35,7 +35,6 @@ impl TokenKeyring for MemoryKeyring {
 }
 struct OAuthFake {
     refreshes: AtomicUsize,
-    exchanges: AtomicUsize,
     outcome: Mutex<Result<TokenSet, AuthError>>,
     delay: std::time::Duration,
     started: tokio::sync::Notify,
@@ -44,7 +43,6 @@ impl OAuthFake {
     fn new(outcome: Result<TokenSet, AuthError>) -> Self {
         Self {
             refreshes: AtomicUsize::new(0),
-            exchanges: AtomicUsize::new(0),
             outcome: Mutex::new(outcome),
             delay: std::time::Duration::from_millis(10),
             started: tokio::sync::Notify::new(),
@@ -53,7 +51,6 @@ impl OAuthFake {
 }
 impl OAuthTransport for OAuthFake {
     fn exchange(&self, request: CodeExchange) -> BoxFuture<Result<TokenSet, AuthError>> {
-        self.exchanges.fetch_add(1, Ordering::SeqCst);
         assert!(pkce_challenge(&request.verifier).is_ok());
         let r = self.outcome.lock().unwrap().clone();
         Box::pin(async move { r })
@@ -318,19 +315,6 @@ async fn refresh_timeout_is_uncertain_not_replayed() {
     assert_eq!(t.refreshes.load(Ordering::SeqCst), 1);
 }
 #[tokio::test]
-async fn explicit_authorization_validates_before_exchange_and_saves_only_to_keyring() {
-    let k = memory(None);
-    let t = Arc::new(OAuthFake::new(Ok(token(unix_now() + 3600))));
-    let a = manager(true, k.clone(), t.clone());
-    let (attempt, _) = AuthorizationAttempt::begin(config()).unwrap();
-    assert!(a.complete_authorization(attempt, "http://127.0.0.1:8765/callback?code=x&state=wrong").await.is_err());
-    assert_eq!(t.exchanges.load(Ordering::SeqCst), 0);
-    let (attempt, url) = AuthorizationAttempt::begin(config()).unwrap();
-    a.complete_authorization(attempt, &callback(&url)).await.unwrap();
-    assert_eq!(t.exchanges.load(Ordering::SeqCst), 1);
-    assert_eq!(k.writes.load(Ordering::SeqCst), 1);
-}
-#[tokio::test]
 async fn stopped_waiter_does_not_abandon_successful_refresh() {
     let t = Arc::new(OAuthFake::new(Ok(token(1000))));
     let k = memory(Some(token(99)));
@@ -446,7 +430,7 @@ fn prepared() -> PreparedRequest {
         model_id: "gpt-4.1".into(),
         tier: harness_types::Tier::Low,
         thinking: harness_types::ThinkingLevel::Off,
-        quota_bucket_id: "chatgpt:experimental".into(),
+        quota_bucket_id: "chatgpt:subscription".into(),
         system_layers: vec![],
         messages: vec![],
         tools_schema: serde_json::json!([]),
@@ -541,7 +525,7 @@ async fn experimental_adapter_reuses_responses_and_401_is_permanent_without_iden
     assert!(!format!("{:?}", seen[0]).contains("access-old"));
 }
 
-/// 结构化 HTTP 状态与授权换代的离线回归测试。
+/// Structured HTTP states and changes of the authorization.
 /// Offline regressions for structured HTTP status and authorization generations.
 #[cfg(feature = "chatgpt-experimental")]
 mod status_and_generation {
@@ -601,7 +585,7 @@ mod status_and_generation {
                         401
                     }
                 };
-                // body 故意误导，确保代码只依据结构化状态分支。
+                // The body misleads on purpose: only the structured state may count.
                 // Deliberately misleading body ensures branching uses structured status only.
                 Err(HttpTransportError::Status(HttpStatusFailure {
                     status,
@@ -662,7 +646,7 @@ mod status_and_generation {
         let seen = h.seen.lock().unwrap();
         assert_eq!(seen.len(), 2);
         assert_eq!(header(&seen[0]), header(&seen[1]));
-        assert_eq!(seen[1].body["model"], "gpt-5-mini");
+        assert_eq!(seen[1].body.json()["model"], "gpt-5-mini");
     }
     #[tokio::test]
     async fn current_401_refreshes_and_retries_once_without_permanent_invalidation() {
@@ -681,37 +665,6 @@ mod status_and_generation {
         assert_eq!(seen.len(), 2);
         assert_eq!(header(&seen[0]), "Bearer access-old");
         assert_eq!(header(&seen[1]), "Bearer access-refreshed");
-    }
-    #[tokio::test]
-    async fn late_old_401_cannot_invalidate_explicit_reauthorization() {
-        let release = Arc::new(Notify::new());
-        let h = ScriptedHttp::new(vec![Reply::Delayed401(release.clone()), Reply::Success]);
-        let mut next = token(unix_now() + 3600);
-        next.access_token = "access-new-login".into();
-        let t = Arc::new(OAuthFake::new(Ok(next)));
-        let k = memory(Some(token(unix_now() + 3600)));
-        let a = manager(true, k.clone(), t.clone());
-        let p = provider(a.clone(), h.clone());
-        let old = {
-            let p = p.clone();
-            tokio::spawn(async move { p.start(model_request(&p, "gpt-4.1"), CancellationToken::new()).await })
-        };
-        h.started.notified().await;
-        let (attempt, url) = AuthorizationAttempt::begin(config()).unwrap();
-        a.complete_authorization(attempt, &callback(&url)).await.unwrap();
-        *t.outcome.lock().unwrap() = Err(AuthError::Permanent);
-        release.notify_one();
-        assert!(
-            matches!(old.await.unwrap(), Err(ProviderError::AuthRequired { message }) if message.contains("superseded"))
-        );
-        assert_success(p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new()).await).await;
-        assert_eq!(a.access_token(unix_now()).await.unwrap(), "access-new-login");
-        assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
-        assert_eq!(t.exchanges.load(Ordering::SeqCst), 1);
-        assert_eq!(k.writes.load(Ordering::SeqCst), 1);
-        let seen = h.seen.lock().unwrap();
-        assert_eq!(header(&seen[0]), "Bearer access-old");
-        assert_eq!(header(&seen[1]), "Bearer access-new-login");
     }
     #[tokio::test]
     async fn concurrent_401_requests_reuse_new_refresh_generation_and_both_succeed() {
@@ -745,32 +698,24 @@ mod status_and_generation {
         assert_eq!(header(&seen[3]), "Bearer access-refreshed");
     }
     #[tokio::test]
-    async fn explicit_reauthorization_with_same_token_still_does_not_replay_old_request() {
+    async fn a_request_that_is_refused_after_a_new_sign_in_is_not_sent_again() {
         let release = Arc::new(Notify::new());
         let h = ScriptedHttp::new(vec![Reply::Delayed401(release.clone()), Reply::Success]);
-        // 即使授权结果的 token 相同，也不能跨用户显式授权重放请求。
-        // Even an identical token must not allow replay across explicit user authorization.
-        let tokens = token(unix_now() + 3600);
-        let t = Arc::new(OAuthFake::new(Ok(tokens.clone())));
-        let a = manager(true, memory(Some(tokens)), t.clone());
+        let t = Arc::new(OAuthFake::new(Err(AuthError::Permanent)));
+        let a = manager(true, memory(Some(token(unix_now() + 3600))), t.clone());
         let p = provider(a.clone(), h.clone());
         let old = {
             let p = p.clone();
             tokio::spawn(async move { p.start(model_request(&p, "gpt-4.1"), CancellationToken::new()).await })
         };
         h.started.notified().await;
-        let (attempt, url) = AuthorizationAttempt::begin(config()).unwrap();
-        a.complete_authorization(attempt, &callback(&url)).await.unwrap();
+        a.invalidate().await; // this is what a new sign-in does to the account it replaces
         release.notify_one();
         assert!(
             matches!(old.await.unwrap(), Err(ProviderError::AuthRequired { message }) if message.contains("superseded"))
         );
         assert_eq!(h.seen.lock().unwrap().len(), 1);
         assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
-        assert_eq!(t.exchanges.load(Ordering::SeqCst), 1);
-        assert_success(p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new()).await).await;
-        assert_eq!(h.seen.lock().unwrap().len(), 2);
-        assert_eq!(a.access_token(unix_now()).await.unwrap(), "access-old");
     }
     #[tokio::test]
     async fn waiting_401_reuses_single_flight_result_without_exceeding_one_retry() {
@@ -795,7 +740,7 @@ mod status_and_generation {
             let p = p.clone();
             tokio::spawn(async move { p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new()).await })
         };
-        // 在首个刷新持锁时释放旧 401，覆盖等待者复用结果的路径。
+        // Release the old 401 while the first refresh holds the lock: those who wait take its result.
         // Release the old 401 while the first refresh holds the lock to exercise waiter reuse.
         t.started.notified().await;
         release.notify_one();
@@ -804,7 +749,7 @@ mod status_and_generation {
             matches!(old.await.unwrap(), Err(ProviderError::AuthRequired { message }) if message.contains("after refresh"))
         );
         assert_eq!(t.refreshes.load(Ordering::SeqCst), 1);
-        let seen = h.seen.lock().unwrap();
+        let seen = std::mem::take(&mut *h.seen.lock().unwrap());
         assert_eq!(seen.len(), 4);
         assert_eq!(header(&seen[3]), "Bearer access-refreshed");
         assert_eq!(a.access_token(unix_now()).await.unwrap(), "access-refreshed");

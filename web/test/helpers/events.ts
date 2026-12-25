@@ -1,3 +1,4 @@
+import type { ActionOf } from "../../src/state/actions.ts";
 import type { DurableEvent } from "../../src/types.ts";
 
 /** One stored event. Its ids and its time follow from the sequence number; `fields` says what else a test needs. */
@@ -62,14 +63,12 @@ export const restartEvents = () => {
 };
 
 /** The baseline of the session "s1", as the socket hands it to the state. */
-export const baselineCommit = (timeline: DurableEvent[]) => ({
+export const baselineCommit = (timeline: DurableEvent[]): ActionOf<"baseline.commit"> => ({
   type: "baseline.commit",
   logEpoch: "epoch",
   baseline: {
     subscriptionKey: "k",
-    mode: "baseline",
     cutGseq: "99",
-    sessions: [],
     timeline,
     liveBlocks: [],
     sessionIds: ["s1"],

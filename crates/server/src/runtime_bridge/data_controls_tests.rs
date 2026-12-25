@@ -634,7 +634,7 @@ async fn hiding_a_chosen_model_does_not_stop_its_session() {
         .model_set_enabled(&f.admin, json!({"provider_id":"test","model_id":"two","enabled":false}))
         .await
         .unwrap();
-    let selector = f.service.session_selector(&sid, Tier::Med, None).unwrap();
+    let selector = f.service.session_selector(&sid, Tier::Med).unwrap();
     assert_eq!(selector.explicit_model.as_deref(), Some("test/two"));
     handle.update_baseline(selector).await.expect("the catalog refresh keeps the chosen model");
     f.service.tier_set(&f.admin, command("rebind-low", json!({

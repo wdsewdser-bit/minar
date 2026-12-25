@@ -187,7 +187,10 @@ async fn crosses_once_per_period_and_ignores_inactive_sessions() {
     assert_eq!(notices(&f, &sid, "quota.handoff").len(), 1);
     assert!(notices(&f, &sid, "quota.handoff")[0]["notification"]["summary"].as_str().unwrap().contains("HANDOFF.md"));
     assert!(notices(&f, &sid, "quota.wrap")[0]["notification"]["summary"].as_str().unwrap().contains("台账"));
-    let warnings = || f.events(&sid, "provider.warning").into_iter().filter(|e| e["code"] == "QUOTA_HIGH").count();
+    let warnings = || {
+        let events = f.events(&sid, "provider.warning");
+        events.iter().filter(|e| e["code"] == "QUOTA_HIGH" && e["quota_bucket_id"] == "claude:weekly").count()
+    };
     assert_eq!(warnings(), 2);
     assert!(f.events(&inactive, "provider.warning").is_empty());
     assert_eq!(wait_reset(&rt.store, &sid), Some(first_reset));
@@ -204,6 +207,16 @@ async fn crosses_once_per_period_and_ignores_inactive_sessions() {
     assert_eq!(notices(&f, &sid, "quota.handoff").len(), 1);
     assert_eq!(warnings(), 3);
     assert_eq!(wait_reset(&rt.store, &sid), Some(next_reset));
+}
+
+#[harness_fixture_test::test]
+async fn a_warning_names_a_bucket_of_the_usage_report() {
+    let f = Fixture::new();
+    let report = f.service.usage_get(json!({})).unwrap();
+    let ids: Vec<_> = report["quota_buckets"].as_array().unwrap().iter().map(|b| &b["quota_bucket_id"]).collect();
+    for account in ["claude:sdk", "claude:cli", "gpt:key", "agy:gemini"] {
+        assert!(ids.contains(&&json!(usage_bucket(account))), "{account}: {ids:?}");
+    }
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -711,7 +724,9 @@ async fn available_alternate_at_quota_threshold_warns_without_telling_the_model_
         .unwrap();
     rt.quota_tick(now).unwrap();
     rt.quota_tick(now + 1).unwrap();
-    assert_eq!(f.events(&sid, "provider.warning").len(), 1);
+    let warnings = f.events(&sid, "provider.warning");
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["quota_bucket_id"], "gpt:subscription");
     assert_eq!(wait_reset(&rt.store, &sid), None);
     assert!(rt.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
     assert!(f.model.requests.lock().unwrap().is_empty());
@@ -1204,6 +1219,7 @@ async fn quota_team_warning_keeps_model_details_out_of_the_banner() {
         let warnings = f.events(sid, "provider.warning");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert_eq!(warnings[0]["code"], "QUOTA_HIGH");
+        assert_eq!(warnings[0]["quota_bucket_id"], "claude:weekly");
         assert_eq!(warnings[0]["message"], banner);
         assert_eq!(warnings[0]["reset_at_ms"], reset);
         let inbox = rt.store.read_with(|db| harness_store::team::offer_window(db, sid)).unwrap().unwrap().text;

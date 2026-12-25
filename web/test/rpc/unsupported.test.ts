@@ -60,7 +60,6 @@ test("a method that the server refuses is marked unavailable and nothing else ch
   const p = client.mutate("session.revert", {
     session_id: "sess-1",
     expected_seq: "1",
-    target_checkpoint_id: "cp-1",
     mode: "both",
   });
   const req = JSON.parse(ws.sent[1]);
@@ -109,7 +108,11 @@ test("only a missing method is marked, a refused request keeps the feature and t
   await connected;
 
   const reason = "当前模型不支持看图，请更换模型 / MODEL_VISION_UNSUPPORTED";
-  const send = client.mutate("turn.send", { text: "看图" });
+  const send = client.mutate("turn.send", {
+    session_id: "s1",
+    content: [{ type: "text", text: "看图" }],
+    delivery: "queue",
+  });
   ws.fail(1, -32007, reason);
   await assert.rejects(
     send,
@@ -122,7 +125,7 @@ test("only a missing method is marked, a refused request keeps the feature and t
     [2, "session.revert", -32007, "CAPABILITY_UNSUPPORTED"],
     [3, "session.subagents", -32601, "METHOD_NOT_FOUND"],
   ] as const) {
-    const call = client.call(method, {});
+    const call = client.call(method, {} as never);
     ws.fail(index, code, message);
     await assert.rejects(call);
     assert.equal(isMethodUnsupported(METHODS, state.connection.unsupportedMethods, method), true, method);
@@ -167,7 +170,7 @@ test("a reconnect forgets what was unsupported", async () => {
     url: "ws://test/rpc",
     WebSocketImpl: Socket,
     reconnectDelayMs: 1,
-    onReconnect: () => {},
+    onReconnect: async () => {},
     onInitialized: (init) =>
       dispatch({
         type: "connection.initialized",
@@ -181,7 +184,7 @@ test("a reconnect forgets what was unsupported", async () => {
   const connected = client.connect();
   sockets[0].initialize({ capabilities: { methods: METHODS } });
   await connected;
-  const revert = client.call("session.revert", {});
+  const revert = client.call("session.revert", {} as never);
   sockets[0].fail(1, -32007, "CAPABILITY_UNSUPPORTED");
   await assert.rejects(revert);
   const unsupported = () =>

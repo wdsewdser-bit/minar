@@ -46,6 +46,8 @@ pub(super) struct SessionRunCodeHost {
     pub(super) gateway: Arc<Mutex<ToolGateway>>,
     pub(super) browser: harness_tools::browser::BrowserSession,
     pub(super) store: Store,
+    /// Knows the actor of this session, which holds the notes while the session runs.
+    pub(super) window_server: std::sync::Weak<crate::agy_mcp::AgyMcpServer>,
     pub(super) tokio_handle: tokio::runtime::Handle,
     pub(super) async_cancel: CancellationToken,
     pub(super) tracked_op_succeeded: bool,
@@ -178,10 +180,7 @@ impl SessionRunCodeHost {
         let read_only = self.readonly_tool_access;
         match name {
             "history" => return workbench::history_tool_from_store(&self.store, &self.session_id, args),
-            "ledger" => {
-                let (dispatcher, session) = (self.permissions.dispatcher(), &self.session_id);
-                return workbench::ledger_tool_from_store(&self.store, dispatcher, session, args, read_only.is_some());
-            }
+            "ledger" => return self.ledger(args),
             _ => (),
         }
         // Exists for scripts only, and is nothing but a number of ordinary checked reads.
@@ -252,6 +251,21 @@ impl SessionRunCodeHost {
         };
         drop(fence);
         self.observe_callback(tool, args, result)
+    }
+
+    fn ledger(&self, args: &Value) -> Served {
+        let actor = self.window_server.upgrade().and_then(|server| server.session_actor(&self.session_id));
+        let (dispatcher, readonly) = (self.permissions.dispatcher(), self.readonly_tool_access.is_some());
+        let answer = workbench::ledger_tool(&self.store, dispatcher, &self.session_id, actor, args, readonly);
+        self.tokio_handle.block_on(async {
+            tokio::select! { biased;
+                answer = answer => answer,
+                // An actor that ends waits for its tools, so no tool waits for it without an end.
+                () = self.async_cancel.cancelled() => {
+                    Err(ToolsError::Cancelled("CANCELLED: run_code call cancelled during h.ledger".to_owned()))
+                }
+            }
+        })
     }
 
     /// Refuses a call that cannot run, before anybody is asked about it.

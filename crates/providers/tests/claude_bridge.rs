@@ -12,8 +12,8 @@ use futures_core::Stream;
 use harness_providers::claude_bridge::{
     compute_claude_project_slug, default_claude_bridge_script, normalize_claude_model, resolve_claude_transcript_path,
     resolve_node_bin, restore_mcp_tool_name, thinking_level_to_bridge_params, ClaudeBridge, ClaudeBridgeConfig,
-    ClaudeBridgeRunner, ClaudeMcpSessionEnv, ClaudeStreamParser, ClaudeTurnOptions, SpawnedClaudeBridge,
-    SystemClaudeBridgeRunner,
+    ClaudeBridgeRunner, ClaudeContextHandoff, ClaudeMcpSessionEnv, ClaudeStreamParser, ClaudeTurnOptions,
+    SpawnedClaudeBridge, SystemClaudeBridgeRunner,
 };
 use harness_types::{BackendEvent, ModelEvent, ProviderError, SquashStrategy, ThinkingLevel};
 use serde_json::{json, Value};
@@ -307,7 +307,7 @@ async fn interactive_channel_does_not_resume_an_sdk_native_reference() {
 
 #[tokio::test]
 async fn usage_refresh_runs_in_background_and_is_single_flight() {
-    // 桥接的 usage 一直不回包：请求方不能被它拖住，重复触发也只发一次。
+    // The bridge never answers the usage request: nobody may wait for it, and repeated calls send one request.
     // The bridge never answers `usage`: callers must not wait on it, and repeated kicks share one RPC.
     let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(|req, emit| {
         let id = &req["id"];
@@ -358,7 +358,7 @@ async fn usage_refresh_runs_in_background_and_is_single_flight() {
     let started = std::time::Instant::now();
     bridge.request_usage_refresh();
     bridge.request_usage_refresh();
-    // 缓存立即可读，不等 2 秒的桥接超时 / The cache is readable at once, not after the 2s bridge timeout.
+    // The cache is readable at once, not after the 2s bridge timeout.
     assert_eq!(bridge.cached_usage()["stale"], false);
     assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
@@ -372,7 +372,7 @@ async fn usage_refresh_runs_in_background_and_is_single_flight() {
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(usage_calls(), 1, "an in-flight refresh must absorb later requests");
 
-    // 超时后标记过期并保留旧读数，下一次触发才会再问桥接 / After the timeout the reading is kept but stale, and the next kick asks again.
+    // After the timeout the reading is kept but stale, and the next kick asks again.
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while bridge.cached_usage()["stale"] != true {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1104,7 +1104,7 @@ async fn idle_without_result_is_an_explicit_error() {
     );
 }
 
-// ── W14 r1 回归：重启后按持久化 claude_session_id 续接 ──
+// Resume after a restart with the stored claude_session_id
 
 #[tokio::test]
 async fn restored_claude_session_id_is_used_on_first_turn_after_restart() {
@@ -1166,7 +1166,7 @@ async fn restored_claude_session_id_is_used_on_first_turn_after_restart() {
     cfg.bridge_script = Some(PathBuf::from("fake_main.mjs"));
     let bridge = ClaudeBridge::with_runner(cfg, Arc::clone(&runner) as Arc<dyn ClaudeBridgeRunner>);
 
-    // 模拟进程重启：全新 bridge（内存无会话），只靠持久化读回的 claude_session_id 续接。
+    // A restarted process: the new bridge has no session in memory and only the stored claude_session_id.
     assert_eq!(bridge.claude_session_id("sess-restart"), None);
     let mut opts = ClaudeTurnOptions::with_thinking(ThinkingLevel::Medium);
     opts.restore_session_id = Some("cs-restored-1".to_owned());
@@ -1462,6 +1462,137 @@ fn window_metering_replaces_snapshots_and_preserves_rejected_candidate() {
             [(rejected, 25 + extra_in, 50 + extra_read, 20 + extra_out)]
         );
     }
+}
+
+/// Like the keeper, which can hand a running process to another server.
+struct HotRunner(MockClaudeBridgeRunner);
+
+impl ClaudeBridgeRunner for HotRunner {
+    fn supports_hot_attach(&self) -> bool {
+        true
+    }
+    fn spawn(
+        &self,
+        node: &Path,
+        script: &Path,
+        cwd: &Path,
+        env: &[(String, String)],
+    ) -> Result<SpawnedClaudeBridge, ProviderError> {
+        self.0.spawn(node, script, cwd, env)
+    }
+}
+
+#[tokio::test]
+async fn every_option_of_a_turn_reaches_the_bridge() {
+    let runner =
+        Arc::new(HotRunner(MockClaudeBridgeRunner::new(Arc::new(|req, emit| match req["op"].as_str().unwrap() {
+            "initialize" => regression_init(req, emit),
+            "send_turn" | "rewind" => {
+                regression_ack(req, emit);
+                emit(json!({"type":"event","event":"warning","data":{"code":"TAIL_STRIP_RESTORED","message":""}}));
+                regression_complete(emit, "anchor-1");
+            }
+            _ => regression_ack(req, emit),
+        }))));
+    let home = TempDir::new("params");
+    let config = ClaudeBridgeConfig {
+        cli_executable: Some("claude-cli".into()),
+        claude_config_dir: Some(home.path.clone()),
+        ..regression_config()
+    };
+    let bridge = ClaudeBridge::with_runner(config, runner.clone());
+    let image = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}});
+    let everything = ClaudeTurnOptions {
+        image_content: vec![image.clone()],
+        effort_levels: Some(vec![ThinkingLevel::Low, ThinkingLevel::High]),
+        restore_session_id: Some("cs-regression".to_owned()),
+        system_squash: Some("the old turns".to_owned()),
+        streaming_input: false,
+        poll_quota: true,
+        cache_ttl_secs: Some(3600),
+        context_handoff: Some(ClaudeContextHandoff(json!({"at":0.8}))),
+        input_boundary_endpoint: Some("http://127.0.0.1:1/boundary".to_owned()),
+        team_updates_endpoint: Some("http://127.0.0.1:1/team".to_owned()),
+        team_resume: true,
+        team_root: true,
+        ..ClaudeTurnOptions::with_thinking(ThinkingLevel::High)
+    };
+    let everything = ClaudeTurnOptions { mcp_env: regression_tool_options(Arc::default()).mcp_env, ..everything };
+    let rewind = ClaudeTurnOptions {
+        resume_session_at: Some("anchor-1".to_owned()),
+        ..ClaudeTurnOptions::with_thinking(ThinkingLevel::Low)
+    };
+    for (run, options) in [("first", everything), ("second", rewind)] {
+        let layers = vec!["layer one".to_owned(), "layer two".to_owned()];
+        let turn = bridge.run_turn_with_options(
+            "all",
+            run,
+            "claude-opus-5-5",
+            ".",
+            layers,
+            "go",
+            options,
+            CancellationToken::new(),
+        );
+        let events = regression_drain(turn.await.unwrap()).await;
+        assert!(events.iter().all(Result::is_ok), "{events:?}");
+    }
+    let sent = runner.0.recorded_rpcs.lock().unwrap().clone();
+    let params = |op: &str| sent.iter().find(|rpc| rpc["op"] == op).unwrap()["params"].clone();
+    let (mut start, mut first) = (params("initialize"), params("send_turn"));
+    for key in ["mcp_servers", "mcp_config_path"] {
+        let (at_start, in_turn) = (start[key].take(), first[key].take());
+        assert!(!at_start.is_null(), "{key}");
+        assert_eq!(at_start, in_turn, "{key}");
+    }
+    let expected_start = json!({
+        "cwd": ".",
+        "cli_executable": "claude-cli",
+        "enable_thinking_tail_strip": true,
+        "model": "claude-opus-5-5",
+        "session_id": "cs-regression",
+        "system_prompt": "layer one\n\nlayer two",
+        "mcp_servers": null,
+        "mcp_config_path": null,
+    });
+    assert_eq!(start, expected_start);
+    let expected_first = json!({
+        "prompt": [{"type":"text","text":"[Rewind-Squash Summary]\nthe old turns\n\ngo"}, image],
+        "model": "claude-opus-5-5",
+        "session_id": "cs-regression",
+        "system_prompt": "layer one\n\nlayer two",
+        "streaming_input": true,
+        "turn_id": "first",
+        "poll_quota": true,
+        "quota_run_id": "first",
+        "effort": "high",
+        "max_thinking_tokens": 8192,
+        "env": {"CLAUDE_CODE_PROMPT_CACHE_TTL": "1h"},
+        "context_handoff": {"at": 0.8},
+        "input_boundary_endpoint": "http://127.0.0.1:1/boundary",
+        "team_updates_endpoint": "http://127.0.0.1:1/team",
+        "team_resume": true,
+        "team_root": true,
+        "mcp_servers": null,
+        "mcp_config_path": null,
+    });
+    assert_eq!(first, expected_first);
+    let transcript = resolve_claude_transcript_path("cs-regression", Path::new("."), Some(&home.path)).unwrap();
+    let expected_second = json!({
+        "prompt": "go",
+        "model": "claude-opus-5-5",
+        "session_id": "cs-regression",
+        "system_prompt": "layer one\n\nlayer two",
+        "streaming_input": true,
+        "turn_id": "second",
+        "poll_quota": false,
+        "effort": "low",
+        "max_thinking_tokens": 1024,
+        "resume_session_at": "anchor-1",
+        "transcript_path": transcript,
+        "tail_strip_guard": {"strikes": 1, "cooldown_turns_remaining": 0},
+    });
+    assert_eq!(params("rewind"), expected_second);
 }
 
 #[tokio::test]
@@ -2019,7 +2150,7 @@ async fn a_rewind_passed_with_a_turn_survives_the_loss_of_the_bridge_process() {
         assert!(resumed["params"]["prompt"].as_str().unwrap().contains("accepted summary"));
         assert!(!init["params"]["system_prompt"].as_str().unwrap_or("").contains("accepted summary"));
         assert!(!calls.iter().any(|r| r["op"] == "send_turn"));
-        // 恢复之后下一回合仍可继续 / The next turn continues after recovery.
+        // The next turn continues after recovery.
         regression_drain(
             bridge
                 .run_turn(
@@ -2064,7 +2195,7 @@ fn split_thinking_entries_are_not_public_rewind_anchors() {
     }
 }
 
-/// 回合超时按空闲计：桥持续出帧时，总时长超过 turn_timeout 也不能被杀。
+/// The time limit of a turn is for silence: with frames coming in, a turn may take longer than turn_timeout.
 #[tokio::test]
 async fn claude_idle_pauses_for_silent_host_tool_and_restarts_after_it() {
     let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(move |req, emit| match req["op"].as_str() {
@@ -2252,7 +2383,11 @@ fn hot_parser_checkpoint_does_not_repeat_the_previous_assistant_snapshot() {
             .collect()
     };
     assert_eq!(texts(old.feed_value(&assistant("prefix"))), "prefix");
-    let mut new: ClaudeStreamParser = serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
+    // Builds before 1.0 also wrote two lists that nothing read.
+    let mut batch = serde_json::to_value(&old).unwrap();
+    batch["partial_text_blocks"] = json!([0]);
+    batch["partial_thinking_blocks"] = json!([]);
+    let mut new: ClaudeStreamParser = serde_json::from_value(batch).unwrap();
     assert_eq!(new.claude_session_id(), old.claude_session_id());
     assert_eq!(texts(new.feed_value(&assistant("prefix"))), "");
     assert_eq!(texts(new.feed_value(&assistant("prefix suffix"))), " suffix");

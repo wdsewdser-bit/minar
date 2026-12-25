@@ -10,9 +10,10 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 
 struct Fx {
-    _tmp: TempDir,
     ws: PathBuf,
     gw: ToolGateway,
+    /// Last, so that the database is closed before the directory is deleted.
+    _tmp: TempDir,
 }
 
 fn fx() -> Fx {
@@ -23,7 +24,7 @@ fn fx() -> Fx {
     fs::create_dir_all(&ws).unwrap();
     let store = Store::open(StoreConfig::new(&store_root)).unwrap();
     let gw = ToolGateway::new(&ws, store, HarnessFeatures::default());
-    Fx { _tmp: tmp, ws, gw }
+    Fx { ws, gw, _tmp: tmp }
 }
 
 fn run(f: &mut Fx, patch: &str) -> Result<Value, harness_tools::ToolsError> {
@@ -34,7 +35,8 @@ fn run(f: &mut Fx, patch: &str) -> Result<Value, harness_tools::ToolsError> {
 fn patch_lease_precedes_planning_and_move_preserves_utf16() {
     let mut f = fx();
     let keeper = f.gw.fork_for_keeper(Default::default());
-    let lease = keeper.try_acquire_write_lease().unwrap();
+    let lock = keeper.write_lock();
+    let lease = lock.lock().unwrap();
     let patch = "*** Begin Patch\n*** Update File: x\n*** Move to: y\n@@\n-a\n+b\n*** End Patch";
     let err = f.gw.apply_patch(patch).unwrap_err();
     assert!(err.to_string().contains("workspace write lease"), "{err}");
@@ -126,6 +128,30 @@ fn update_with_multiple_hunks_and_context() {
     .unwrap();
     assert_eq!(fs::read_to_string(f.ws.join("a.ts")).unwrap(), "one\nTWO\nthree\nfour\nfive\nSIX\nseven\n");
     assert_eq!(out[0]["operation"], "replace");
+}
+
+#[test]
+fn blank_lines_between_sections_are_no_part_of_a_hunk() {
+    let mut f = fx();
+    fs::write(f.ws.join("a.txt"), "a\nb\n\nc\n").unwrap();
+    fs::write(f.ws.join("b.txt"), "x\ny\n").unwrap();
+    let first = "*** Update File: a.txt\n\n@@\n a\n-b\n+B\n\n-c\n+C\n\n";
+    let second = "*** Update File: b.txt\n@@\n-x\n+X\n\n@@\n-y\n+Y\n\n";
+    run(&mut f, &format!("*** Begin Patch\n{first}{second}*** End Patch")).unwrap();
+    // The one inside the hunk stands for a blank line of the file.
+    assert_eq!(fs::read_to_string(f.ws.join("a.txt")).unwrap(), "a\nB\n\nC\n");
+    assert_eq!(fs::read_to_string(f.ws.join("b.txt")).unwrap(), "X\nY\n");
+}
+
+#[test]
+fn the_note_of_git_about_a_missing_last_newline_is_accepted() {
+    let mut f = fx();
+    fs::write(f.ws.join("a.txt"), "a\nb").unwrap();
+    let note = "\\ No newline at end of file\n";
+    let update = format!("*** Update File: a.txt\n@@ -1,2 +1,2 @@\n a\n-b\n{note}+c\n{note}");
+    run(&mut f, &format!("*** Begin Patch\n{update}*** Add File: new.txt\n+one\n+two\n{note}*** End Patch")).unwrap();
+    assert_eq!(fs::read_to_string(f.ws.join("a.txt")).unwrap(), "a\nc");
+    assert_eq!(fs::read_to_string(f.ws.join("new.txt")).unwrap(), "one\ntwo");
 }
 
 #[test]

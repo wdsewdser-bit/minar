@@ -8,12 +8,6 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-fn temp_root(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("minar-agy-acc-test-{tag}-{}-{}", std::process::id(), random_hex(4)));
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
 fn seed_staging(root: &Path, email: &str, token: &str) -> PathBuf {
     let staging = root.join(format!("_staging-{}", random_hex(4)));
     let cli = staging.join("antigravity-cli");
@@ -51,28 +45,20 @@ fn an_instance_with_its_own_home_has_its_own_accounts() {
 
 #[test]
 fn empty_session_returns_none_for_legacy_passthrough() {
-    let root = temp_root("empty");
-    let session = AgyAccountSession::with_root(root.clone(), None);
+    let root = TempDir::new();
+    let session = AgyAccountSession::with_root(root.to_path_buf(), None);
     assert!(session.select_account_at(1_000).unwrap().is_none());
     let st = session.status_at(1_000);
     assert_eq!(st["logged_in"], false);
     assert_eq!(st["auto_rotate"], true);
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn three_account_rotation_cooldown_backoff_and_switch() {
-    let root = temp_root("rotate3");
-    let session = AgyAccountSession::with_root(root.clone(), None);
-    for (em, tok) in [("a@team.com", "tok-a"), ("b@team.com", "tok-b"), ("c@team.com", "tok-c")] {
-        let stg = seed_staging(&root, em, tok);
-        session.commit_staging_dir(None, &stg, Some(em.into()), 10_000).unwrap();
-    }
-    // Switch explicitly to A first
-    let key_a = account_key_for_email("a@team.com");
-    let key_b = account_key_for_email("b@team.com");
-    let key_c = account_key_for_email("c@team.com");
-    session.switch_account(&key_a).unwrap();
+    let root = TempDir::new();
+    let emails = ["a@team.com", "b@team.com", "c@team.com"];
+    let session = session_with_accounts(&root, &emails);
+    let [key_a, key_b, key_c] = emails.map(account_key_for_email);
 
     let sel1 = session.select_account_at(20_000).unwrap().unwrap();
     assert_eq!(sel1.key, key_a);
@@ -114,7 +100,7 @@ fn three_account_rotation_cooldown_backoff_and_switch() {
     assert_eq!(c_entry["active"], true);
 
     // Reloading from disk preserves all 3 accounts
-    let reloaded = AgyAccountSession::with_root(root.clone(), None);
+    let reloaded = AgyAccountSession::with_root(root.to_path_buf(), None);
     assert_eq!(reloaded.status_at(130_000)["accounts"].as_array().unwrap().len(), 3);
 
     // Deleting C removes its slot directory and moves active to another account
@@ -123,21 +109,25 @@ fn three_account_rotation_cooldown_backoff_and_switch() {
     reloaded.delete_account(&key_c).unwrap();
     assert!(!root.join(&c_slot).exists());
     assert_eq!(reloaded.status_at(130_000)["accounts"].as_array().unwrap().len(), 2);
+}
 
-    let _ = fs::remove_dir_all(&root);
+/// Logged-in accounts, the first one active.
+pub(crate) fn session_with_accounts(root: &Path, emails: &[&str]) -> AgyAccountSession {
+    let session = AgyAccountSession::with_root(root.to_owned(), None);
+    for email in emails {
+        let staging = seed_staging(root, email, &format!("tok-{}", &email[..1]));
+        session.commit_staging_dir(None, &staging, Some((*email).to_owned()), 10_000).unwrap();
+    }
+    session.switch_account(&account_key_for_email(emails[0])).unwrap();
+    session
 }
 
 /// Two logged-in accounts with A active: (root, session, key of A, key of B).
-fn two_accounts(tag: &str) -> (PathBuf, AgyAccountSession, String, String) {
-    let root = temp_root(tag);
-    let session = AgyAccountSession::with_root(root.clone(), None);
-    for (em, tok) in [("a@team.com", "tok-a"), ("b@team.com", "tok-b")] {
-        let stg = seed_staging(&root, em, tok);
-        session.commit_staging_dir(None, &stg, Some(em.into()), 10_000).unwrap();
-    }
-    let key_a = account_key_for_email("a@team.com");
-    session.switch_account(&key_a).unwrap();
-    (root, session, key_a, account_key_for_email("b@team.com"))
+fn two_accounts() -> (TempDir, AgyAccountSession, String, String) {
+    let root = TempDir::new();
+    let emails = ["a@team.com", "b@team.com"];
+    let session = session_with_accounts(&root, &emails);
+    (root, session, account_key_for_email(emails[0]), account_key_for_email(emails[1]))
 }
 
 fn account(status: &Value, key: &str) -> Value {
@@ -147,7 +137,7 @@ fn account(status: &Value, key: &str) -> Value {
 
 #[test]
 fn the_current_account_is_the_one_the_next_request_uses() {
-    let (root, session, key_a, key_b) = two_accounts("current");
+    let (_root, session, key_a, key_b) = two_accounts();
     let current = || session.current_account().unwrap().unwrap();
     let limit = |key: &str| {
         session.handle_rate_limit(key, Some(now_ms() + 3_600_000), "HTTP 429");
@@ -172,12 +162,11 @@ fn the_current_account_is_the_one_the_next_request_uses() {
     // Nobody left: the quota of the active account is the one that explains the failure.
     limit(&key_b);
     assert_eq!(current().key, key_b);
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn an_unusable_index_is_an_error_and_is_never_replaced_by_an_empty_one() {
-    let (root, _, key_a, _) = two_accounts("unusable");
+    let (root, _, key_a, _) = two_accounts();
     let index = root.join("index.json");
     let intact = fs::read(&index).unwrap();
     let assert_refused = |session: &AgyAccountSession| {
@@ -195,7 +184,7 @@ fn an_unusable_index_is_an_error_and_is_never_replaced_by_an_empty_one() {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        let locked = AgyAccountSession::with_root(root.clone(), None);
+        let locked = AgyAccountSession::with_root(root.to_path_buf(), None);
         let mut exclusive = fs::OpenOptions::new();
         let held = exclusive.read(true).share_mode(0).open(&index).unwrap();
         assert_refused(&locked);
@@ -208,7 +197,7 @@ fn an_unusable_index_is_an_error_and_is_never_replaced_by_an_empty_one() {
 
     let damaged = &intact[..intact.len() / 2];
     fs::write(&index, damaged).unwrap();
-    let session = AgyAccountSession::with_root(root.clone(), None);
+    let session = AgyAccountSession::with_root(root.to_path_buf(), None);
     assert_refused(&session);
     assert_eq!(fs::read(&index).unwrap(), damaged);
 
@@ -216,18 +205,17 @@ fn an_unusable_index_is_an_error_and_is_never_replaced_by_an_empty_one() {
     let stg = seed_staging(&root, "c@team.com", "tok-c");
     session.commit_staging_dir(None, &stg, Some("c@team.com".into()), 30_000).unwrap();
     assert_eq!(session.status_at(30_000)["accounts"].as_array().unwrap().len(), 1);
-    let kept = fs::read_dir(&root)
+    let kept = fs::read_dir(&*root)
         .unwrap()
         .flatten()
         .find(|f| f.file_name().to_string_lossy().starts_with("index.json.damaged-"))
         .expect("the damaged index is kept");
     assert_eq!(fs::read(kept.path()).unwrap(), damaged);
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn concurrent_rate_limits_of_one_account_count_as_one_round() {
-    let (root, session, key_a, _) = two_accounts("concurrent");
+    let (_root, session, key_a, _) = two_accounts();
     let until = |now| account(&session.status_at(now), &key_a)["cooldown_until"].clone();
     // Three requests were already running when the account hit its limit.
     for now in [20_000, 20_100, 21_000] {
@@ -241,12 +229,11 @@ fn concurrent_rate_limits_of_one_account_count_as_one_round() {
     session.handle_rate_limit_at(&key_a, Some(9_000_000), "HTTP 429", 400_500);
     session.handle_rate_limit_at(&key_a, None, "HTTP 429", 401_000);
     assert_eq!(until(401_000), 9_000_000);
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn a_login_that_cannot_be_stored_leaves_the_old_one_usable() {
-    let (root, session, _, key_b) = two_accounts("failed-copy");
+    let (root, session, _, key_b) = two_accounts();
     let cli_dir = |status: &Value| root.join(account(status, &key_b)["slot"].as_str().unwrap()).join("antigravity-cli");
     let slot = cli_dir(&session.status());
     let old = fs::read(slot.join("antigravity-oauth-token-unified")).unwrap();
@@ -268,12 +255,11 @@ fn a_login_that_cannot_be_stored_leaves_the_old_one_usable() {
     session.commit_staging_dir(None, &staging, Some("b@team.com".into()), 30_000).unwrap();
     assert!(fs::read_to_string(slot.join("antigravity-oauth-token-unified")).unwrap().contains("tok-new"));
     assert!(slot.join("state").is_file() && !slot.join("antigravity-oauth-token").exists());
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn requests_that_end_together_leave_the_newest_state_on_disk() {
-    let (root, session, key_a, key_b) = two_accounts("save-order");
+    let (root, session, key_a, key_b) = two_accounts();
     for round in 0..50 {
         std::thread::scope(|scope| {
             for key in [&key_a, &key_b] {
@@ -286,7 +272,6 @@ fn requests_that_end_together_leave_the_newest_state_on_disk() {
         let saved: Value = serde_json::from_slice(&fs::read(root.join("index.json")).unwrap()).unwrap();
         assert_eq!(saved, json!(session.state.lock().unwrap().index), "round {round}");
     }
-    let _ = fs::remove_dir_all(&root);
 }
 
 /// What the provider hands over after an upstream rejection with this status and reason.
@@ -302,7 +287,7 @@ fn rejection(status: u16, google_status: &str, reason: &str) -> String {
 
 #[test]
 fn a_forbidden_account_comes_back_and_a_manual_switch_is_immediate() {
-    let (root, session, key_a, key_b) = two_accounts("forbidden");
+    let (_root, session, key_a, key_b) = two_accounts();
     let forbidden = rejection(403, "PERMISSION_DENIED", "MODEL_NOT_ALLOWED");
     match session.handle_auth_failure_at(&key_a, &forbidden, 20_000) {
         AgyRotateOutcome::Rotated(next) => assert_eq!(next.key, key_b),
@@ -338,12 +323,11 @@ fn a_forbidden_account_comes_back_and_a_manual_switch_is_immediate() {
         session.switch_account(&key_a).unwrap();
         assert_eq!(session.select_account_at(340_000).unwrap().unwrap().key, key_a);
     }
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn accounts_an_earlier_version_locked_out_after_a_forbidden_reply_are_usable_again() {
-    let (root, _, key_a, key_b) = two_accounts("lockout");
+    let (root, _, key_a, key_b) = two_accounts();
     let index = root.join("index.json");
     let mut saved: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
     for (account, status, name) in [(0, 403, "PERMISSION_DENIED"), (1, 401, "UNAUTHENTICATED")] {
@@ -351,10 +335,9 @@ fn accounts_an_earlier_version_locked_out_after_a_forbidden_reply_are_usable_aga
         saved["accounts"][account]["last_error"] = json!(rejection(status, name, "X"));
     }
     fs::write(&index, saved.to_string()).unwrap();
-    let status = AgyAccountSession::with_root(root.clone(), None).status_at(20_000);
+    let status = AgyAccountSession::with_root(root.to_path_buf(), None).status_at(20_000);
     assert_eq!(account(&status, &key_a)["needs_login"], false);
     assert_eq!(account(&status, &key_b)["needs_login"], true);
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -621,4 +604,16 @@ process.stdout.write('Signed in as ' + data.id_token_email + ' (Google OAuth).\\
         let rights = fs::metadata(root.join(path)).unwrap().permissions().mode();
         assert_eq!(rights & 0o077, 0, "{path} is open to others: {rights:o}");
     }
+}
+
+#[test]
+fn a_request_asks_every_account_only_once() {
+    let (_root, session, _, _) = two_accounts();
+    let mut rotation = AgyRotation::start(Some(&Arc::new(session))).unwrap().unwrap();
+    let no_quota = || ProviderError::RateLimited { message: "HTTP 429".into(), retry_after_ms: Some(1) };
+    assert!(matches!(rotation.refused(no_quota()), AfterRefusal::NextAccount));
+    // The first account is available again by now.
+    std::thread::sleep(Duration::from_millis(20));
+    let AfterRefusal::GiveUp(err) = rotation.refused(no_quota()) else { panic!("asked an account twice") };
+    assert_eq!(err.to_string(), no_quota().to_string());
 }

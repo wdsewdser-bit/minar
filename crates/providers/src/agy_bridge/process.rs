@@ -11,14 +11,12 @@ use tokio_util::sync::CancellationToken;
 use super::config::HARNESS_MCP_SERVER_NAME;
 use super::protocol::{is_signed_out, tail_utf8_bytes};
 use super::resident_stream::{spawn_system_resident, SpawnedAgyResident};
-/// 进程树终止 / Kill process tree（共享实现在 harness-process）。
-pub use harness_process::kill_process_tree;
 
-/// 抽象进程执行接口，便于单元测试注入假 `agy` 进程与 `/usage` 输出。
+/// Starts `agy`. Tests use a fake one.
 pub trait AgyCommandRunner: Send + Sync + 'static {
     fn version(&self, agy_bin: &Path) -> Result<String, ProviderError>;
     fn usage(&self, agy_bin: &Path) -> Result<String, ProviderError>;
-    /// 测试 runner 可复用即时结果；真实进程必须尊重取消与截止时间 / Test runners may return immediately; real processes enforce cancellation/deadline.
+    /// Test runners may return immediately; real processes enforce cancellation/deadline.
     fn usage_controlled(
         &self,
         agy_bin: &Path,
@@ -30,7 +28,7 @@ pub trait AgyCommandRunner: Send + Sync + 'static {
         }
         self.usage(agy_bin)
     }
-    /// 查询一个账号的额度：`account_dir` 是它独立的登录目录，`None` 为本机默认登录。
+    /// Quota of one account. `account_dir` is its own login directory, `None` the default login of this machine.
     /// Quota of one account: `account_dir` is its isolated login, `None` the default login of the machine.
     fn usage_for_account(
         &self,
@@ -122,7 +120,8 @@ const BROWSER_OPENERS: &[&str] = if cfg!(windows) {
     &["xdg-open", "x-www-browser", "www-browser", "wslview"]
 };
 
-/// 没登录的 AGY 会自己打开浏览器。回合里没人要它登录：让它在 PATH 里先找到什么都不做的程序。
+/// A signed-out AGY opens the browser by itself, which nobody wants during a turn: PATH starts with a program that does
+/// nothing.
 /// Signed out, AGY opens a browser by itself. No one asked for a sign-in during a turn: on PATH it first finds
 /// programs that do nothing.
 pub(super) fn without_browser() -> Option<(String, String)> {
@@ -162,7 +161,7 @@ fn browser_shims() -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// 拥有 Child 直到 wait 回收；取消后先杀树再回收输出 / Own Child until reaped; kill tree before joining pipe readers.
+/// Own Child until reaped; kill tree before joining pipe readers.
 pub fn run_usage_command(
     build: impl Fn() -> Command,
     cancel: &CancellationToken,
@@ -171,7 +170,7 @@ pub fn run_usage_command(
     run_command(build, cancel, timeout, false)
 }
 
-/// `alone`：系统不许它再起别的进程 / `alone`: the system refuses any other process it tries to start.
+/// `alone`: the system refuses any other process it tries to start.
 #[cfg_attr(not(windows), allow(unused_variables))]
 fn run_command(
     build: impl Fn() -> Command,
@@ -187,7 +186,7 @@ fn run_command(
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         cmd
     };
-    // 独立 Job 保证父进程先退出时也能回收持有管道的后代 / A dedicated job also kills descendants after the root exits.
+    // A dedicated job also kills descendants after the root exits.
     #[cfg(windows)]
     let job = if alone { harness_tools::JobObject::single_process() } else { harness_tools::JobObject::new() }
         .map_err(|e| ProviderError::Transport { message: format!("usage job unavailable: {e}"), retryable: true })?;
@@ -222,7 +221,7 @@ fn run_command(
         if job.terminate(1).is_ok() {
             return;
         }
-        kill_process_tree(pid);
+        harness_process::kill_process_tree(pid);
     };
     let status = loop {
         if cancel.is_cancelled() || std::time::Instant::now() >= deadline {
@@ -249,7 +248,7 @@ fn run_command(
     };
     let stdout = out.join().unwrap_or_default();
     let stderr = err.join().unwrap_or_default();
-    // 正常退出也清理后台后代，并等待 Job 清空 / Successful roots must also leave no background descendants.
+    // Successful roots must also leave no background descendants.
     #[cfg(windows)]
     {
         let _ = job.terminate(1);
@@ -305,12 +304,12 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
         cancel: &CancellationToken,
         timeout: Duration,
     ) -> Result<String, ProviderError> {
-        // 不能用 `--print=/usage`：没登录时它会打开浏览器等人登录，`usage` 只报错；再起进程也一律不许。
+        // Not `--print=/usage`: signed out, that opens a browser and waits, while `usage` just fails. No child processes either.
         // Not `--print=/usage`: signed out, that opens a browser and waits for a sign-in, while `usage` only reports it; nor may it start any other process.
         run_command(
             || {
                 let mut cmd = harness_process::command(agy_bin);
-                // 与网关为该账号起回合时的隔离方式一致 / Isolated the way the gateway runs a turn of that account.
+                // Isolated the way the gateway runs a turn of that account.
                 if let Some(dir) = account_dir {
                     cmd.arg(format!("--gemini_dir={}", dir.display())).env("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "1");
                 }
@@ -350,7 +349,7 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
         stdin_payload: &str,
         env_vars: &[(String, String)],
     ) -> Result<SpawnedAgyTurn, ProviderError> {
-        // 子进程统一在 kill-on-close Job Object 内启动：即使服务被强杀也由 OS 清理整棵进程树。
+        // In a kill-on-close job object the system ends the whole tree even if this server is killed.
         let build_cmd = || {
             let mut cmd = harness_process::command(agy_bin);
             cmd.args(args).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -381,7 +380,7 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
             }
         });
 
-        let stderr_handle = watch_stderr(stderr, move || kill_process_tree(pid));
+        let stderr_handle = watch_stderr(stderr, move || harness_process::kill_process_tree(pid));
 
         if let Some(mut stdin) = stdin {
             let payload = stdin_payload.as_bytes().to_vec();
@@ -394,7 +393,13 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
 
         let wait_handle = std::thread::spawn(move || child.wait().ok().and_then(|st| st.code()));
 
-        Ok(SpawnedAgyTurn { pid, stdout_lines: rx, stderr_handle, wait_handle, kill_fn: Box::new(kill_process_tree) })
+        Ok(SpawnedAgyTurn {
+            pid,
+            stdout_lines: rx,
+            stderr_handle,
+            wait_handle,
+            kill_fn: Box::new(harness_process::kill_process_tree),
+        })
     }
 
     fn spawn_resident(

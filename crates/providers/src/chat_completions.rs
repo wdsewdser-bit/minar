@@ -1,14 +1,15 @@
 //! OpenAI Chat Completions & DeepSeek compatible native adapter (SPEC 3.2, W07).
 //!
-//! 支持特性 / Supported features:
-//! - OpenAI 与 DeepSeek 双 Dialect：DeepSeek thinking 工具续轮回传 `reasoning_content`，OpenAI 绝不发送（B1）
-//! - 按模型能力校验 `ThinkingLevel`：OpenAI `Off` 发 `"none"`（拒绝 `o3` `Off`/`gpt-5` `XHigh`），DeepSeek `deepseek-reasoner` 拒绝 `Off`（B3）
-//! - DeepSeek 默认通道桶 `deepseek:api`，免费池显式白名单匹配（U2）；端到端 `quota_bucket_id` 与未知缓存写语义（U1/U3）
-//! - `[DONE]` + `finish_reason` 完整性校验与提前 EOF 丢弃未确认工具调用（S2）、O1 图像解析与 SEC1/SEC2
+//! Supported features:
+//! - Two dialects: DeepSeek gets its `reasoning_content` back while a tool loop runs, OpenAI never does.
+//! - Thinking levels by model: OpenAI sends `Off` as `"none"` where the model has it; `deepseek-reasoner` has no `Off`.
+//! - DeepSeek uses the quota bucket `deepseek:api`, only the listed free models the free one. Unknown cache writes stay
+//!   unknown.
+//! - A stream without a `finish_reason` was cut off: tool calls that were not confirmed are dropped with an error.
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::future::ready;
 
 use harness_types::{
     Block, CallId, Message, ModelEvent, PreparedRequest, ProviderError, QuotaBucketId, RequestCapabilities, Role,
@@ -19,23 +20,22 @@ use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::capabilities::{
-    resolve_openai_reasoning_effort, CapabilityTable, ChannelTtlConfig, DeepSeekThinkingMode, OpenAiReasoningMode,
-    ProviderThinkingMode, DEFAULT_NATIVE_CACHE_TTL_SECS,
+    resolve_openai_reasoning_effort, CapabilityTable, DeepSeekThinkingMode, OpenAiReasoningMode, ProviderThinkingMode,
+    DEFAULT_NATIVE_CACHE_TTL_SECS,
 };
-use crate::keeper_http::{
-    current_native_stream_context, open_keeper_model_stream, KeeperModelRequest, NativeDecoderSpec,
-};
+use crate::keeper_http::NativeDecoderSpec;
+use crate::native::{bearer_headers, required_key, NativeProtocol, NativeProvider, NativeRequest, PayloadContext};
 use crate::optional_part::OptionalPart;
 use crate::stream::{
-    classify_inband_error, labelled_error_message, open_model_stream, HttpRequestSpec, HttpTimeoutConfig,
-    HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
+    classify_inband_error, labelled_error_message, ClientOptions, HttpRequestSpec, HttpTimeoutConfig, RetryPolicy,
+    SseEvent, SseEventDecoder,
 };
 use crate::{
-    build_request_key, compute_wire_hash, extract_tool_definitions, resolve_quota_bucket, resolve_v1_endpoint,
-    tool_images, BoxFuture, ImageResolver, ModelStream, PreparedBucketStore, RequestProvider,
+    extract_tool_definitions, prefetched_text, prompt_cache_key, resolve_v1_endpoint, tool_images, BoxFuture,
+    ImageResolver,
 };
 
-/// Chat Completions 适配器方言 / Dialect for OpenAI-compatible Chat Completions adapters.
+/// Dialect for OpenAI-compatible Chat Completions adapters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatCompletionsDialect {
@@ -43,7 +43,7 @@ pub enum ChatCompletionsDialect {
     DeepSeek,
 }
 
-/// Chat Completions 适配器配置（自定义 `Debug` 脱敏 `api_key`，SEC1）。
+/// Configuration of the adapter. `Debug` hides `api_key`.
 /// Configuration for `ChatCompletionsProvider` (custom `Debug` redacts `api_key`, SEC1).
 #[derive(Clone)]
 pub struct ChatCompletionsConfig {
@@ -101,7 +101,7 @@ impl ChatCompletionsConfig {
             cache_ttl_secs: DEFAULT_NATIVE_CACHE_TTL_SECS,
             strip_historical_thinking: true,
             stream_include_usage: true,
-            // U2: DeepSeek 通道默认桶必须为 deepseek:api（免费池仅走显式模型白名单）。
+            // The free pool is only for the models in its list, everything else uses deepseek:api.
             default_quota_bucket_id: QuotaBucketId::new("deepseek:api"),
             retry_policy: RetryPolicy::default(),
             http_timeouts: HttpTimeoutConfig::default(),
@@ -116,163 +116,79 @@ impl Default for ChatCompletionsConfig {
     }
 }
 
-/// OpenAI Chat Completions & DeepSeek 适配器 / Chat Completions provider adapter.
-pub struct ChatCompletionsProvider {
+/// The Chat Completions API of OpenAI, DeepSeek and endpoints that speak it.
+pub struct ChatCompletions {
     config: ChatCompletionsConfig,
-    transport: Arc<dyn HttpTransport>,
-    image_resolver: Option<Arc<dyn ImageResolver>>,
-    capabilities_table: CapabilityTable,
-    buckets: PreparedBucketStore,
     /// The pictures of tool results. Whether a model takes them is a guess until it was asked.
     tool_images: OptionalPart,
 }
 
-impl ChatCompletionsProvider {
-    pub fn new(config: ChatCompletionsConfig) -> Self {
-        let transport = Arc::new(ReqwestTransport::with_timeouts(config.http_timeouts));
-        Self::with_transport(config, transport)
+pub type ChatCompletionsProvider = NativeProvider<ChatCompletions>;
+
+impl NativeProtocol for ChatCompletions {
+    type Config = ChatCompletionsConfig;
+
+    fn new(config: ChatCompletionsConfig) -> Self {
+        let tool_images = OptionalPart::new(tool_images::remove_chat_messages, tool_images::may_refuse_images);
+        Self { config, tool_images }
     }
 
-    pub fn with_transport(config: ChatCompletionsConfig, transport: Arc<dyn HttpTransport>) -> Self {
-        let mut ttl = ChannelTtlConfig::default();
-        match config.dialect {
-            ChatCompletionsDialect::OpenAi => ttl.openai_cache_ttl_secs = config.cache_ttl_secs,
-            ChatCompletionsDialect::DeepSeek => ttl.deepseek_cache_ttl_secs = config.cache_ttl_secs,
-        }
-        Self {
-            config,
-            transport,
-            image_resolver: None,
-            capabilities_table: CapabilityTable::new(ttl),
-            buckets: PreparedBucketStore::default(),
-            tool_images: OptionalPart::new(tool_images::remove_chat_messages, tool_images::may_refuse_images),
-        }
-    }
-
-    pub fn with_image_resolver(mut self, resolver: Arc<dyn ImageResolver>) -> Self {
-        self.image_resolver = Some(resolver);
-        self
-    }
-
-    pub fn with_capability_table(mut self, table: CapabilityTable) -> Self {
-        self.capabilities_table = table;
-        self
-    }
-
-    pub fn config(&self) -> &ChatCompletionsConfig {
+    fn config(&self) -> &ChatCompletionsConfig {
         &self.config
     }
 
-    pub fn build_payload(&self, req: &PreparedRequest) -> Result<Value, ProviderError> {
-        build_chat_completions_payload_with_options(
-            req,
-            &self.config,
-            &self.capabilities_table,
-            self.image_resolver.as_deref(),
-        )
+    fn client_options(config: &ChatCompletionsConfig) -> ClientOptions {
+        ClientOptions::new(config.http_timeouts.connect_timeout)
     }
-}
 
-impl RequestProvider for ChatCompletionsProvider {
     fn capabilities(&self) -> RequestCapabilities {
+        let deepseek = self.config.dialect == ChatCompletionsDialect::DeepSeek;
         let mut caps = RequestCapabilities::native_api(self.config.cache_ttl_secs);
         caps.can_strip_thinking_in_window = self.config.strip_historical_thinking;
-        caps.can_strip_thinking_mid_tool_loop =
-            self.config.strip_historical_thinking && self.config.dialect != ChatCompletionsDialect::DeepSeek;
+        caps.can_strip_thinking_mid_tool_loop = self.config.strip_historical_thinking && !deepseek;
         caps.supports_explicit_cache_breakpoints = false;
         caps.reports_cache_write = false;
         caps.lossless_thinking_switch = false;
-        if self.config.dialect == ChatCompletionsDialect::DeepSeek {
+        if deepseek {
             caps.thinking_text_available = ThinkingTextAvailability::Always;
         }
         caps
     }
 
-    fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError> {
-        self.prepare_with_capability_table(request, &self.capabilities_table)
+    fn default_bucket(&self) -> &QuotaBucketId {
+        &self.config.default_quota_bucket_id
     }
 
-    fn prepare_with_capability_table(
-        &self,
-        request: PreparedRequest,
-        table: &CapabilityTable,
-    ) -> Result<WireRequest, ProviderError> {
+    fn payload(&self, request: &PreparedRequest, context: PayloadContext<'_>) -> Result<Value, ProviderError> {
         let mut payload =
-            build_chat_completions_payload_with_options(&request, &self.config, table, self.image_resolver.as_deref())?;
+            build_chat_completions_payload_with_options(request, &self.config, context.table, context.images)?;
         self.tool_images.leave_out_if_refused(&mut payload);
-        let request_key = build_request_key(&request);
-        let wire_hash = compute_wire_hash(&payload)?;
-        let bucket = resolve_quota_bucket(
-            &request.provider_id,
-            &request.model_id,
-            Some(&request.quota_bucket_id),
-            Some(&self.config.default_quota_bucket_id),
-        );
-        self.buckets.insert(&request_key, &wire_hash, bucket);
-        Ok(WireRequest {
-            request_key,
-            provider_id: request.provider_id,
-            model_id: request.model_id,
-            wire_hash,
-            payload,
-        })
+        Ok(payload)
     }
 
-    fn start(&self, request: WireRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
-        let transport = Arc::clone(&self.transport);
-        let tool_images = self.tool_images.clone();
-        let retry_policy = self.config.retry_policy.clone();
-        let http_timeouts = self.config.http_timeouts;
-        let idle_timeout = http_timeouts.stream_idle_timeout;
-        let url = resolve_v1_endpoint(&self.config.base_url, "chat/completions");
-        let api_key = self.config.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-        let dialect_label = match self.config.dialect {
-            ChatCompletionsDialect::OpenAi => "OpenAI",
-            ChatCompletionsDialect::DeepSeek => "DeepSeek",
+    fn request(
+        &self,
+        wire: WireRequest,
+        bucket: QuotaBucketId,
+        _: &CancellationToken,
+    ) -> BoxFuture<Result<NativeRequest, ProviderError>> {
+        let config = &self.config;
+        let channel = match config.dialect {
+            ChatCompletionsDialect::OpenAi => "OpenAI Chat Completions",
+            ChatCompletionsDialect::DeepSeek => "DeepSeek Chat Completions",
         };
-        let bucket = self.buckets.lookup(&request.request_key, &request.wire_hash).unwrap_or_else(|| {
-            resolve_quota_bucket(
-                &request.provider_id,
-                &request.model_id,
-                None,
-                Some(&self.config.default_quota_bucket_id),
-            )
+        let request = required_key(&config.api_key, channel).map(|key| {
+            let url = resolve_v1_endpoint(&config.base_url, "chat/completions");
+            let (body, without_part) = self.tool_images.write(wire.payload);
+            let spec = HttpRequestSpec { url, headers: bearer_headers(key), body };
+            NativeRequest {
+                timeouts: config.http_timeouts,
+                retry_policy: config.retry_policy.clone(),
+                without_part,
+                ..NativeRequest::new(spec, NativeDecoderSpec::ChatCompletions { quota_bucket_id: bucket.0 })
+            }
         });
-        let body = request.payload;
-
-        Box::pin(async move {
-            let key = api_key.ok_or_else(|| ProviderError::AuthRequired {
-                message: format!("{dialect_label} Chat Completions api_key is not configured"),
-            })?;
-            let keeper = current_native_stream_context();
-            let retry_observer = crate::stream::current_retry_observer();
-            let send = move |body: Value| -> BoxFuture<Result<ModelStream, ProviderError>> {
-                let spec = HttpRequestSpec {
-                    url: url.clone(),
-                    headers: vec![
-                        ("content-type".to_owned(), "application/json".to_owned()),
-                        ("authorization".to_owned(), format!("Bearer {key}")),
-                    ],
-                    body,
-                };
-                let (retry_policy, cancel, bucket) = (retry_policy.clone(), cancel.clone(), bucket.clone());
-                if let Some(ctx) = keeper.clone() {
-                    let decoder = NativeDecoderSpec::ChatCompletions { quota_bucket_id: bucket.0 };
-                    let request = KeeperModelRequest {
-                        timeouts: http_timeouts,
-                        retry_policy,
-                        retry_observer: retry_observer.clone(),
-                        ..KeeperModelRequest::new(spec, decoder)
-                    };
-                    return Box::pin(open_keeper_model_stream(ctx, request, cancel));
-                }
-                let transport = Arc::clone(&transport);
-                Box::pin(open_model_stream(transport, spec, retry_policy, cancel, idle_timeout, move || {
-                    ChatCompletionsStreamDecoder::new(bucket.clone())
-                }))
-            };
-            tool_images.open(body, send).await
-        })
+        Box::pin(ready(request))
     }
 }
 
@@ -280,13 +196,7 @@ pub fn build_chat_completions_payload(
     req: &PreparedRequest,
     config: &ChatCompletionsConfig,
 ) -> Result<Value, ProviderError> {
-    let mut ttl = ChannelTtlConfig::default();
-    match config.dialect {
-        ChatCompletionsDialect::OpenAi => ttl.openai_cache_ttl_secs = config.cache_ttl_secs,
-        ChatCompletionsDialect::DeepSeek => ttl.deepseek_cache_ttl_secs = config.cache_ttl_secs,
-    }
-    let table = CapabilityTable::new(ttl);
-    build_chat_completions_payload_with_options(req, config, &table, None)
+    build_chat_completions_payload_with_options(req, config, CapabilityTable::shared(), None)
 }
 
 pub fn build_chat_completions_payload_with_options(
@@ -307,7 +217,6 @@ pub fn build_chat_completions_payload_with_options(
         payload.insert("stream_options".to_owned(), json!({ "include_usage": true }));
     }
 
-    // B3: 按 Dialect 与模型能力校验并设置思考参数。
     apply_chat_thinking_config(&mut payload, req, config, table)?;
 
     let tools_arr: Vec<Value> = extract_tool_definitions(&req.tools_schema)
@@ -332,14 +241,7 @@ pub fn build_chat_completions_payload_with_options(
             .resolve(req.provider_id.as_str(), "openai", &req.model_id)
             .is_some_and(|entry| matches!(entry.thinking_mode, ProviderThinkingMode::OpenAi(_)))
     {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(crate::cache_cohort(req.session_id.as_str()).as_bytes());
-        hasher.update(b":");
-        hasher.update(req.provider_id.as_str().as_bytes());
-        hasher.update(b":");
-        hasher.update(req.model_id.as_bytes());
-        let digest = hasher.finalize();
-        payload.insert("prompt_cache_key".to_owned(), Value::String(format!("minar-{}", &digest.to_hex()[..32])));
+        payload.insert("prompt_cache_key".to_owned(), json!(prompt_cache_key(req.session_id.as_str())));
     }
 
     let shows_tool_images = config.dialect == ChatCompletionsDialect::OpenAi
@@ -556,12 +458,8 @@ fn chat_user_content(
                 parts.push(tool_images::chat_image(image_resolver, blob)?);
             }
             Block::PrefetchedContext { slices } => {
-                for slice in slices {
-                    parts.push(json!({
-                        "type": "text",
-                        "text": format!("[prefetch {}:{}..{} @ {}]\n{}", slice.path, slice.start_line, slice.end_line, slice.rev_short, slice.verbatim_lines),
-                    }));
-                }
+                let texts = slices.iter().map(prefetched_text);
+                parts.extend(texts.map(|text| json!({ "type": "text", "text": text })));
             }
             Block::SystemSquash { summary, .. } => parts.push(json!({ "type": "text", "text": summary })),
             Block::HarnessNote { source, text } => {
@@ -626,7 +524,7 @@ struct ActiveChatToolCall {
     arguments: String,
 }
 
-/// Chat Completions SSE 流解码器 / Stateful decoder for OpenAI/DeepSeek Chat Completions SSE streams.
+/// Stateful decoder for OpenAI/DeepSeek Chat Completions SSE streams.
 pub struct ChatCompletionsStreamDecoder {
     quota_bucket_id: QuotaBucketId,
     tool_calls: Vec<ActiveChatToolCall>,
@@ -662,7 +560,7 @@ impl ChatCompletionsStreamDecoder {
             input_tokens: uncached_input,
             output_tokens,
             cache_read_tokens,
-            // U3: Chat Completions 不报告显式缓存写入，保留 unknown 状态。
+            // Chat Completions does not report cache writes: leave them unknown.
             cache_write_tokens: 0,
             reasoning_tokens,
             cache_write_known: false,
@@ -796,7 +694,7 @@ impl SseEventDecoder for ChatCompletionsStreamDecoder {
 
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
         if !self.is_answered() {
-            // S2: 提前 EOF 不得刷新未确认的 tool_calls，必须显式报协议错误。
+            // The stream ended early: a tool call that was not confirmed must not come out, this is an error.
             return Err(ProviderError::Protocol {
                 message: "Chat Completions SSE stream ended prematurely without a finish_reason".to_owned(),
             });
@@ -828,6 +726,6 @@ mod deepseek_thinking_tests {
             tools_schema: json!([]),
             max_output_tokens: 4096,
         };
-        assert!(matches!(provider.prepare(req), Err(ProviderError::CapabilityUnsupported { .. })));
+        assert!(matches!(provider.build_payload(&req), Err(ProviderError::CapabilityUnsupported { .. })));
     }
 }

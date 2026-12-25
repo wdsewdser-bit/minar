@@ -4,7 +4,10 @@ use super::*;
 use harness_process::keeper::{OutputStream, ProcessOutput, SpawnProcess};
 use harness_tools::{
     exec::keeper::Silence,
-    run_code::{decode_exec_result, encode_tools_error_info, resolve_runner_script, RunCodeConfig, RunCodeExecOutcome},
+    run_code::{
+        decode_exec_result, encode_tools_error_info, resolve_runner_script, runner_not_started, RunCodeConfig,
+        RunCodeExecOutcome,
+    },
 };
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Serialize, Deserialize)]
@@ -73,7 +76,7 @@ impl Guest {
             idle: Pause::default(),
         };
         let started = (|| {
-            guest.wait_ready(processes, cancel)?;
+            guest.wait_ready(processes, cancel, settings.startup_timeout)?;
             send(
                 processes,
                 &guest.id,
@@ -91,15 +94,20 @@ impl Guest {
         Ok(guest)
     }
 
+    /// `limit` is the one behind `deadline_ms`; the program gets its own time after this.
     pub(super) fn wait_ready(
         &mut self,
         processes: &dyn KeeperProcesses,
         cancel: &CancellationToken,
+        limit: Duration,
     ) -> std::result::Result<(), ToolsError> {
         loop {
             cancelled(cancel)?;
-            if self.look(processes)?.0.is_some_and(|msg| msg["type"] == "ready") {
-                return Ok(());
+            match self.look(processes) {
+                Ok((Some(msg), _)) if msg["type"] == "ready" => return Ok(()),
+                Ok(_) => (),
+                Err(_) if self.remaining().is_zero() => return Err(runner_not_started(limit)),
+                Err(error) => return Err(error),
             }
         }
     }

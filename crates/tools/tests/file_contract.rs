@@ -964,7 +964,82 @@ fn repeated_tool_sessions_and_preflights_reuse_one_internal_device() {
 }
 
 #[test]
-fn two_phase_journal_persists_prepared_uncertain_preflight_event_and_rolls_back_on_store_failure() {
+fn a_byte_order_mark_is_kept_in_the_file_but_is_no_part_of_the_first_line() {
+    let fx = TestFixture::new();
+    fx.seed_file("Program.cs", b"\xEF\xBB\xBFusing System;\r\nclass A {}\r\n");
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+
+    let read = gw.read("Program.cs", ReadOptions::default()).unwrap();
+    assert_eq!(read.content, "using System;\r\nclass A {}\r\n");
+    assert_eq!(read.numbered_content, "1: using System;\n2: class A {}");
+    assert_eq!(read.blake3, compute_blake3(&fx.read_disk("Program.cs")).0);
+    let hits = gw.grep("^using", GrepOptions::default()).unwrap().matches;
+    assert_eq!((hits.len(), hits[0].text.as_str()), (1, "using System;"));
+
+    // The anchor is what the read has shown.
+    let hunk = EditHunk { start: 1, end: 1, old_anchor: "using System;".into(), new_text: "using System.IO;".into() };
+    let edited = gw.edit("Program.cs", vec![hunk], &read.rev_short).unwrap();
+    assert_eq!(fx.read_disk("Program.cs"), b"\xEF\xBB\xBFusing System.IO;\r\nclass A {}\r\n");
+    let opts = WriteOptions { expected_rev: Some(edited.after_rev_short), force: false };
+    gw.write("Program.cs", &read.content, opts).unwrap();
+    assert_eq!(fx.read_disk("Program.cs"), b"\xEF\xBB\xBFusing System;\r\nclass A {}\r\n");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_that_another_program_holds_open_is_written_once_it_is_free_and_left_alone_until_then() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    let fx = TestFixture::new();
+    fx.seed_file("held.txt", b"old");
+    let path = fx.workspace_root.join("held.txt");
+    let hold = || fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path).unwrap();
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let (_, session) = gw.bootstrap_session().unwrap();
+    let force = || WriteOptions { force: true, ..WriteOptions::default() };
+    let old = compute_blake3(b"old").1;
+    let files = || fs::read_dir(&fx.workspace_root).unwrap().count();
+    let files_before = files();
+
+    let holder = hold();
+    let edit = vec![EditHunk { start: 1, end: 1, old_anchor: "old".into(), new_text: "new".into() }];
+    let refused = [
+        gw.write("held.txt", "new", force()).unwrap_err(),
+        gw.edit("held.txt", edit, &old).unwrap_err(),
+        gw.apply_patch("*** Begin Patch\n*** Delete File: held.txt\n*** End Patch").unwrap_err(),
+    ];
+    for error in refused {
+        assert!(matches!(error, ToolsError::Io(_)), "{error:?}");
+        let text = error.to_string();
+        assert!(
+            text.contains("held.txt was not changed: ") && text.contains("another program may have it open"),
+            "{text}"
+        );
+    }
+    assert_eq!(fx.read_disk("held.txt"), b"old");
+    assert_eq!(files(), files_before, "a temporary file is left");
+    assert!(gw.journal().entries().is_empty());
+    let events = gw.journal().store().list_events(session.as_str(), 0, 100).unwrap();
+    assert!(!events.iter().any(|e| e.event_id.as_str().starts_with("ev-fc-uncertain-")));
+
+    // On a machine under load the program can hold the file for longer than the write waits.
+    drop(holder);
+    let written = (0..20).any(|_| {
+        let holder = hold();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(holder);
+        });
+        let result = gw.write("held.txt", "new", force());
+        release.join().unwrap();
+        result.is_ok()
+    });
+    assert!(written);
+    assert_eq!(fx.read_disk("held.txt"), b"new");
+}
+
+#[test]
+fn two_phase_journal_persists_prepared_preflight_event_and_rolls_back_on_store_failure() {
     // Part A + C: prepared phase persisted before disk write; post-write store failure triggers rollback.
     let fx = TestFixture::new();
     fx.seed_file("src/small.rs", b"orig");
@@ -995,25 +1070,20 @@ fn two_phase_journal_persists_prepared_uncertain_preflight_event_and_rolls_back_
         "expected persisted file.change event from prepared phase"
     );
 
-    // Part B: 第二阶段写盘 I/O 失败（父路径为普通文件导致 create_dir_all/落盘失败）必须标 uncertain 并返回 OPERATION_UNCERTAIN。
+    // Part B: a write that cannot happen (its parent is a file) is a plain error and leaves no trace.
     let fx2 = TestFixture::new();
     fx2.seed_file("src/blocking_file", b"regular file blocking child");
     let mut gw2 = ToolGateway::new(&fx2.workspace_root, fx2.open_store(), HarnessFeatures::default());
     let (_ws2, sess2) = gw2.bootstrap_session().expect("bootstrap session 2");
 
-    let unc_err = gw2
+    let impossible = gw2
         .write("src/blocking_file/child.rs", "cannot write beneath a regular file", WriteOptions::default())
-        .expect_err("phase-2 disk write failure must return OPERATION_UNCERTAIN");
-    assert_eq!(unc_err.rejection_code(), Some(RejectionCode::OperationUncertain));
-    assert!(
-        gw2.journal()
-            .entries()
-            .iter()
-            .any(|e| e.phase == ChangePhase::Uncertain && e.path_display == "src/blocking_file/child.rs"),
-        "journal must mark failed disk write as Uncertain"
-    );
+        .expect_err("a file has no children");
+    assert!(matches!(impossible, ToolsError::Io(_)), "{impossible:?}");
+    assert!(impossible.to_string().contains("src/blocking_file/child.rs was not changed: "), "{impossible}");
+    assert!(gw2.journal().entries().is_empty());
     let events2 = gw2.journal().store().list_events(sess2.as_str(), 0, 100).expect("list events 2");
-    assert!(events2.iter().any(|e| e.event_id.as_str().starts_with("ev-fc-uncertain-")));
+    assert!(!events2.iter().any(|e| e.event_id.as_str().starts_with("ev-fc-uncertain-")));
 
     // Part D: 批次提交后 store event 流中包含 file.preflight 持久化记录。
     fx2.seed_file("src/ok.rs", b"pub fn a() {}\n");
@@ -2448,7 +2518,8 @@ fn keeper_run_code_restores_beside_live_batch_and_shares_write_lease() {
         )
         .unwrap();
     assert_eq!(keeper.hot_empty_batch(), Some(restored));
-    let lease = front.try_acquire_write_lease().unwrap();
+    let lock = front.write_lock();
+    let lease = lock.lock().unwrap();
     let err = keeper.write("keeper.txt", "background", WriteOptions::default()).unwrap_err();
     assert_eq!(err.rejection_code(), Some(RejectionCode::WorkspaceLocked));
     drop(lease);

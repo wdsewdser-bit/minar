@@ -61,12 +61,7 @@ export function Banners() {
           </span>
         </div>
       </Show>
-      <QuotaBanners
-        warnings={quotaWarnings(activeEvents())}
-        buckets={state().quotaBuckets}
-        current={usage.currentProvider()}
-        nowMs={usage.nowMs()}
-      />
+      <QuotaBanners warnings={quotaWarnings(activeEvents())} buckets={state().quotaBuckets} nowMs={usage.nowMs()} />
       <Show when={!authSession() && !showLogin()}>
         <div class="banner info" role="status">
           <Icon name="info" size={15} />

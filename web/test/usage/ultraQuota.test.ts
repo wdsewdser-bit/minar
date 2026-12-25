@@ -88,6 +88,7 @@ test("selectExpiringQuotaWindow picks short-period bucket and hides when data is
       provider_class: "claude-bridge",
       quota_bucket_ids: ["claude:weekly"],
       cache_only: false,
+      selection_status: "valid",
     },
     buckets,
     nowMs,
@@ -110,6 +111,7 @@ test("selectExpiringQuotaWindow picks short-period bucket and hides when data is
       provider_class: "gpt",
       quota_bucket_ids: ["gpt:subscription"],
       cache_only: false,
+      selection_status: "valid",
     },
     buckets,
     nowMs,
@@ -121,7 +123,13 @@ test("selectExpiringQuotaWindow picks short-period bucket and hides when data is
   // Missing reset_at_ms or custom_api returns null (note hidden)
   assert.equal(
     selectExpiringQuotaWindow({
-      current: { provider_id: "agy", provider_class: "agy", quota_bucket_ids: ["agy:gemini"], cache_only: false },
+      current: {
+        provider_id: "agy",
+        provider_class: "agy",
+        quota_bucket_ids: ["agy:gemini"],
+        cache_only: false,
+        selection_status: "valid",
+      },
       buckets,
       nowMs,
     }),
@@ -129,7 +137,13 @@ test("selectExpiringQuotaWindow picks short-period bucket and hides when data is
   );
   assert.equal(
     selectExpiringQuotaWindow({
-      current: { provider_id: "custom", provider_class: "custom_api", quota_bucket_ids: [], cache_only: true },
+      current: {
+        provider_id: "custom",
+        provider_class: "custom_api",
+        quota_bucket_ids: [],
+        cache_only: true,
+        selection_status: "valid",
+      },
       buckets,
       nowMs,
     }),

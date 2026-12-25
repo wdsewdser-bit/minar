@@ -1,6 +1,7 @@
 //! The ChatGPT logins in the key store.
 use super::auth::{AuthError, TokenSet};
 use crate::key_store::{KeyStoreError, Slot};
+use crate::quota_reset::Cooldown;
 
 pub trait TokenKeyring: Send + Sync + 'static {
     fn load(&self) -> Result<Option<TokenSet>, AuthError>;
@@ -28,14 +29,6 @@ pub(super) struct AccountRecord {
     pub workspace_id: Option<String>,
     #[serde(default)]
     pub workspace_name: Option<String>,
-}
-
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub(super) struct Cooldown {
-    pub until: i64,
-    pub estimated: bool,
-    #[serde(default)]
-    pub attempts: u8,
 }
 
 pub(super) fn rotation_default() -> bool {

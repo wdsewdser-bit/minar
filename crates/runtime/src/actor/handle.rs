@@ -236,9 +236,15 @@ impl SessionActorHandle {
         self.request(|reply| ActorCommand::BridgeHandoff { run_id, preview_epoch, migration, reply }).await
     }
 
-    /// Adds a note to the tower or replaces the one with the same id.
-    pub async fn record_note(&self, note: LedgerNoteEntry) -> Result<(), RuntimeError> {
+    /// Adds a note to the tower or replaces the one with the same id. Returns the position of its event.
+    pub async fn record_note(&self, note: LedgerNoteEntry) -> Result<u64, RuntimeError> {
         self.request(|reply| ActorCommand::RecordNote { note, reply }).await
+    }
+
+    /// Deletes a note. Returns whether the session had it, and the newest position of the session.
+    pub async fn delete_note(&self, note_id: impl Into<String>) -> Result<(bool, u64), RuntimeError> {
+        let note_id = note_id.into();
+        self.request(|reply| ActorCommand::DeleteNote { note_id, reply }).await
     }
 
     pub async fn context_snapshot(&self) -> Result<ContextStateSnapshot, RuntimeError> {

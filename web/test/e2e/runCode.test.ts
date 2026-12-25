@@ -197,12 +197,13 @@ test("a real server runs code that reads files and stays isolated", async (t) =>
   });
   await client.connect();
 
-  const created = await client.mutate<{ session_id: string }>("session.create", {
+  const created = await client.mutate("session.create", {
     workspace_id: wsDir,
     title: "W12 run_code E2E",
     baseline_tier: "med",
     policy_id: "default",
   });
+  assert.ok(created.session_id);
   targetSessionId = created.session_id;
   await client.subscribe([targetSessionId], false);
 

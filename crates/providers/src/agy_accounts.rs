@@ -8,6 +8,7 @@ mod credentials;
 mod index;
 mod login;
 mod login_output;
+mod rotation;
 
 use std::ffi::OsString;
 use std::fs;
@@ -16,15 +17,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use harness_types::text::clip_chars;
 use harness_types::ProviderError;
 use serde_json::{json, Value};
 
 use crate::private_file;
+use crate::quota_reset::Cooldown;
 use credentials::{cleanup_stale_staging_dirs, copy_credentials_into_slot, move_dir_with_fallback};
 use index::{all_accounts_unavailable_error, find_next_eligible_index, is_temporary_denial};
 use login::{LoginKind, PendingLogin};
 
-pub use index::{account_key_for_email, AgyAccountIndex, AgyAccountRecord, AgyCooldown, SelectedAgyAccount};
+pub use index::{account_key_for_email, AgyAccountIndex, AgyAccountRecord, SelectedAgyAccount};
+pub(crate) use rotation::{account_is_out_of_quota, AfterRefusal, AgyRotation};
 
 const LAST_USED_PERSIST_INTERVAL_MS: i64 = 60_000;
 
@@ -70,7 +74,7 @@ pub enum AgyAccountError {
 }
 
 #[derive(Debug)]
-pub enum AgyRotateOutcome {
+enum AgyRotateOutcome {
     Rotated(SelectedAgyAccount),
     NoAlternate(ProviderError),
 }
@@ -361,11 +365,11 @@ impl AgyAccountSession {
         }
     }
 
-    pub fn handle_rate_limit(&self, failed_key: &str, reset_at_ms: Option<i64>, message: &str) -> AgyRotateOutcome {
+    fn handle_rate_limit(&self, failed_key: &str, reset_at_ms: Option<i64>, message: &str) -> AgyRotateOutcome {
         self.handle_rate_limit_at(failed_key, reset_at_ms, message, now_ms())
     }
 
-    pub fn handle_rate_limit_at(
+    fn handle_rate_limit_at(
         &self,
         failed_key: &str,
         reset_at_ms: Option<i64>,
@@ -383,7 +387,7 @@ impl AgyAccountSession {
             };
             let account = &mut index.accounts[failed];
             let valid_reset = reset_at_ms.filter(|at| *at > now);
-            account.cooldown = Some(AgyCooldown::from_reset(now, valid_reset, account.cooldown.as_ref()));
+            account.cooldown = Some(Cooldown::from_reset(now, valid_reset, account.cooldown));
             account.last_error = Some(truncate_error(message));
             match index.rotate_from(failed, now) {
                 Some(next) => AgyRotateOutcome::Rotated(next),
@@ -394,11 +398,11 @@ impl AgyAccountSession {
         outcome
     }
 
-    pub fn handle_auth_failure(&self, failed_key: &str, message: &str) -> AgyRotateOutcome {
+    fn handle_auth_failure(&self, failed_key: &str, message: &str) -> AgyRotateOutcome {
         self.handle_auth_failure_at(failed_key, message, now_ms())
     }
 
-    pub fn handle_auth_failure_at(&self, failed_key: &str, message: &str, now: i64) -> AgyRotateOutcome {
+    fn handle_auth_failure_at(&self, failed_key: &str, message: &str, now: i64) -> AgyRotateOutcome {
         let _ = self.ensure_loaded();
         let outcome = {
             let index = &mut self.state.lock().unwrap().index;
@@ -414,7 +418,7 @@ impl AgyAccountSession {
                         // Only while another account takes over: with none left, this one still
                         // serves the requests it does have access to.
                         let account = &mut index.accounts[failed];
-                        account.cooldown = Some(AgyCooldown::from_reset(now, None, account.cooldown.as_ref()));
+                        account.cooldown = Some(Cooldown::from_reset(now, None, account.cooldown));
                     }
                     AgyRotateOutcome::Rotated(next)
                 }
@@ -550,15 +554,9 @@ impl AgyAccountSession {
     }
 }
 
-fn truncate_error(msg: &str) -> String {
-    let trimmed = msg.trim();
-    if trimmed.chars().count() <= 240 {
-        trimmed.to_owned()
-    } else {
-        let head: String = trimmed.chars().take(240).collect();
-        format!("{head}…")
-    }
+fn truncate_error(message: &str) -> String {
+    clip_chars(message.trim(), 240, "…")
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

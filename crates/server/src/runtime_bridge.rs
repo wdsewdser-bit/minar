@@ -117,6 +117,7 @@ mod sessions;
 use sessions::derive_session_title;
 use sessions::is_placeholder_session_title;
 mod session_constraint;
+mod session_runtime;
 mod session_settings;
 mod stored_settings;
 use session_settings::parse_session_selector;
@@ -342,9 +343,6 @@ struct ActiveSessionState {
     workspace_root: PathBuf,
     features: Arc<Mutex<HarnessFeatures>>,
     policy_id: Arc<Mutex<String>>,
-    /// 保留工具执行器，取消归档时可原样重新注册 MCP 凭证。
-    /// Kept so un-archiving can re-register the MCP credentials for this session.
-    tool_runner: Arc<dyn ToolRunner>,
     session_tool_runner: Arc<SessionToolRunner>,
     /// 与执行器共享的观察缓冲，回合结束时被取走统计。
     /// Observation buffers shared with the runner; drained at turn end for the outcome event.
@@ -677,5 +675,3 @@ mod turn_input_tests;
 mod turn_stop_tests;
 #[cfg(test)]
 mod ultra_rules_tests;
-#[cfg(test)]
-mod workbuddy_migration_tests;

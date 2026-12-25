@@ -10,6 +10,7 @@ const WORKER_URL = new URL("./sandbox_worker.mjs", import.meta.url);
 let warmWorker = null;
 let workerGen = 0;
 let activeCall = null;
+let ready = false;
 let shuttingDown = false;
 
 // JSON.stringify writes half an emoji as a \udXXX escape. serde_json rejects that, and the
@@ -68,7 +69,20 @@ function spawnWorker() {
   return worker;
 }
 
+// The host gives the start its own time, longer than that of a program: nothing of it may be left for the first call.
+function announceReady() {
+  if (ready) return;
+  ready = true;
+  writeMsg({ type: "ready", pid: process.pid, node_version: process.version });
+}
+
 function onWorkerFatal(worker, message) {
+  if (!ready) {
+    // Another worker would fail as well. The host reports what stands on stderr.
+    shuttingDown = true;
+    process.stderr.write(`sandbox worker did not start: ${message}\n`, () => process.exit(1));
+    return;
+  }
   if (warmWorker === worker) {
     warmWorker = null;
   }
@@ -144,6 +158,10 @@ async function forceTerminateCall(call, code, message) {
 
 function onWorkerMessage(worker, msg) {
   if (!msg || typeof msg !== "object") return;
+  if (msg.type === "ready") {
+    announceReady();
+    return;
+  }
   if (!activeCall || activeCall.worker !== worker || activeCall.settled) return;
   if (msg.call_id !== activeCall.callId) return;
 
@@ -306,7 +324,6 @@ process.on("unhandledRejection", () => {
   // Prevent unhandled rejections from crashing the warm runner supervisor.
 });
 
-// Pre-warm the worker thread so the first exec is fast.
 spawnWorker();
 
 const rl = readline.createInterface({
@@ -354,10 +371,4 @@ rl.on("line", (line) => {
 
 rl.on("close", () => {
   shutdownRunner(0, "stdin closed");
-});
-
-writeMsg({
-  type: "ready",
-  pid: process.pid,
-  node_version: process.version,
 });

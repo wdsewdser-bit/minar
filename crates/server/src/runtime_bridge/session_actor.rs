@@ -223,7 +223,6 @@ impl RuntimeService {
                 workspace_root: stored.workspace_root,
                 features,
                 policy_id,
-                tool_runner: Arc::clone(&runner) as Arc<dyn ToolRunner>,
                 session_tool_runner: runner,
                 observations,
                 _job_notifications: job_notifications,
@@ -282,7 +281,7 @@ impl RuntimeService {
 
     fn actor_config(&self, session_id: &str, stored: &StoredSession) -> Result<SessionActorConfig> {
         let mut router_config = self.load_tier_config(session_id, stored.baseline_tier, Some(&stored.workspace_id))?;
-        let selector = self.session_selector(session_id, stored.baseline_tier, None)?;
+        let selector = self.session_selector(session_id, stored.baseline_tier)?;
         self.keep_selected_model(&selector, &mut router_config.enabled_pool);
         let id = SessionId::new(session_id);
         let mut cfg = SessionActorConfig::new(id.clone(), stored.features.clone(), router_config)

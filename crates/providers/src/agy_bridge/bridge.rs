@@ -11,13 +11,19 @@ use serde_json::Value;
 use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-use crate::{BackendControl, BackendStream, BoxFuture};
-
-use super::config::*;
-use super::process::*;
-use super::protocol::*;
-use super::resident::*;
 use super::resident_stream::{self, kill_and_remove_resident, run_resident_turn_attempt, Residents};
+use super::{
+    agent_name_for_session, bucket_for_model, build_agent_markdown, build_turn_argv, build_turn_settings,
+    cleanup_owned_harness_agents, conversation_data_bytes, default_harness_tools, emit_resident_rate_limited,
+    encode_stdin_user_message, ensure_harness_mcp_registered_with, format_interrupted_resume_prefix, kill_off_worker,
+    model_context_window, remove_session_agent, resolve_agy_bin, warn_resident_fallback, without_browser,
+    write_owned_session_agent, IncrementalTranscriptReader, KillTree, ResidentTurnOutcome, SystemAgyCommandRunner,
+};
+use crate::{
+    AgyBridgeConfig, AgyCommandRunner, AgyMcpSessionEnv, AgyQuotaSnapshot, AgyStreamParser, AgyTurnOptions,
+    BackendControl, BackendStream, BoxFuture, SpawnedAgyTurn,
+};
+
 #[derive(Clone, Debug)]
 pub(super) struct AgySessionState {
     pub(super) model_id: String,
@@ -98,7 +104,7 @@ pub struct AgyBridge {
     config: AgyBridgeConfig,
     runner: Arc<dyn AgyCommandRunner>,
     usage_probe: Arc<crate::agy_usage::UsageProbe>,
-    /// 按账号登录目录各有一个额度探针；`usage_probe` 是本机默认登录。
+    /// One quota probe per account login directory; `usage_probe` is the default login of this machine.
     /// One quota probe per account login directory; `usage_probe` is the default login.
     account_usage: Mutex<HashMap<PathBuf, Arc<crate::agy_usage::UsageProbe>>>,
     version: Arc<KnownVersion>,
@@ -107,7 +113,7 @@ pub struct AgyBridge {
     active_turns: Arc<Mutex<HashMap<String, ActiveTurnControl>>>,
     resident_sessions: Residents,
     disabled_residents: Arc<Mutex<HashSet<String>>>,
-    /// 仍在运行的子进程 PID（服务退出清理与 Job Object 兜底共用）。
+    /// PIDs of the children still running, for the cleanup at shutdown and for the job object.
     /// Live child process PIDs for shutdown cleanup and the Job Object fallback.
     live_pids: Arc<Mutex<HashSet<u32>>>,
 }
@@ -145,12 +151,7 @@ impl AgyBridge {
         &self.config
     }
 
-    /// 兼容旧调用：未知会话存活状态时不清理。/ Legacy call: never clean without session-liveness evidence.
-    pub fn cleanup_stale_agents(&self) -> std::io::Result<usize> {
-        Ok(0)
-    }
-
-    /// 仅回收已证明属于本数据库且会话已不存在的 agent。/ Reclaim only agents owned by this database whose session is gone.
+    /// Reclaims only agents that this database owns and whose session is gone.
     pub fn cleanup_stale_agents_for_sessions(
         &self,
         sessions: &std::collections::BTreeSet<String>,
@@ -161,12 +162,12 @@ impl AgyBridge {
         }
     }
 
-    /// 查询 `agy usage --json` 并解析双桶配额。
+    /// Runs `agy usage --json` and reads both quota buckets.
     pub fn query_usage(&self) -> BoxFuture<Result<AgyQuotaSnapshot, ProviderError>> {
         self.query_usage_for(None)
     }
 
-    /// 同上，但查指定账号（其登录目录）；`None` 为本机默认登录 / Same for the account logged in under `account_dir`; `None` is the default login.
+    /// Same for the account logged in under `account_dir`; `None` is the default login.
     pub fn query_usage_for(&self, account_dir: Option<&Path>) -> BoxFuture<Result<AgyQuotaSnapshot, ProviderError>> {
         self.usage_probe_for(account_dir).query()
     }
@@ -179,7 +180,7 @@ impl AgyBridge {
         Arc::clone(probes.entry(dir.to_owned()).or_insert_with(|| self.usage_probe.for_account(dir)))
     }
 
-    /// 只读缓存并触发单个后台刷新，不等待 CLI / Read cache and trigger one background refresh without awaiting CLI.
+    /// Read cache and trigger one background refresh without awaiting CLI.
     pub fn cached_usage(&self) -> crate::agy_usage::UsageSnapshot {
         self.cached_usage_for(None)
     }
@@ -188,12 +189,12 @@ impl AgyBridge {
         self.usage_probe_for(account_dir).snapshot()
     }
 
-    /// 手动刷新：不等缓存到期就重新探测，同样立即返回 / Manual refresh: probe again without waiting for the cache to expire; returns at once as well.
+    /// Manual refresh: probe again without waiting for the cache to expire; returns at once as well.
     pub fn refresh_usage_for(&self, account_dir: Option<&Path>) -> crate::agy_usage::UsageSnapshot {
         self.usage_probe_for(account_dir).refresh()
     }
 
-    /// 模型容量不能从 usage 猜测 / Do not infer model capacity from token usage.
+    /// Do not infer model capacity from token usage.
     pub fn context_window(&self, model: &str) -> u64 {
         self.config
             .context_windows
@@ -203,7 +204,7 @@ impl AgyBridge {
             .unwrap_or_else(|| model_context_window(model))
     }
 
-    /// 只读累计本地会话文件大小，不跟随链接 / Sum local conversation files read-only, without following links.
+    /// Sum local conversation files read-only, without following links.
     pub fn session_data_bytes(&self, session_id: &str) -> u64 {
         let Some(id) = self.session_conversation_id(session_id) else {
             return 0;
@@ -216,7 +217,7 @@ impl AgyBridge {
             .as_ref()
             .map(|root| {
                 let mut bytes = conversation_data_bytes(&root.join(&id));
-                // AGY 1.5.9 的原生会话在 conversations/*.db，日志在 brain / Native sessions live in conversations/*.db; logs live in brain.
+                // Native sessions live in conversations/*.db; logs live in brain.
                 if let Some(base) = root.parent() {
                     for suffix in [".db", ".db-wal", ".db-shm"] {
                         bytes = bytes.saturating_add(
@@ -265,7 +266,8 @@ impl AgyBridge {
             .is_some_and(|c| !c.finished.load(std::sync::atomic::Ordering::Acquire))
     }
 
-    /// 向活跃回合发送 Steer/Cancel 信号（首次尊重工具宽限期，二次立即强杀）。
+    /// Sends a steer or cancel to the active turn. The first cancel lets a tool finish within its grace period, the second
+    /// kills at once.
     pub fn signal_session_cancel(&self, session_id: &str) -> bool {
         let ctrl = self.active_turns.lock().expect("active_turns").get(session_id).cloned();
         if let Some(c) = ctrl {
@@ -315,7 +317,7 @@ impl AgyBridge {
         }
     }
 
-    /// 当前活跃回合的 run_id（无活跃回合时返回 None）。
+    /// Run id of the active turn, if any.
     /// Run id of the currently active turn for this session, if any.
     pub fn active_turn_run_id(&self, session_id: &str) -> Option<String> {
         self.active_turns
@@ -326,13 +328,13 @@ impl AgyBridge {
             .map(|c| c.run_id.clone())
     }
 
-    /// 仍在运行的 AGY 子进程 PID 快照 / Snapshot of live child PIDs.
+    /// Snapshot of live child PIDs.
     pub fn live_child_pids(&self) -> Vec<u32> {
         self.live_pids.lock().expect("live_pids").iter().copied().collect()
     }
 
-    /// 重启后按会话恢复后端 conversation 引用（服务端从持久化存储读回）。
-    /// 返回 true 表示恢复值已生效；false 表示内存中已有另一个存活 conversation（内存优先）。
+    /// After a restart: takes the conversation that the server stored for this session.
+    /// False if a live conversation is already in memory, which wins.
     /// Restore a persisted conversation ref after a restart; false means a different live ref won.
     pub fn restore_conversation(&self, session_id: &str, conversation_id: &str) -> bool {
         let conv = conversation_id.trim();
@@ -366,7 +368,7 @@ impl AgyBridge {
         }
     }
 
-    /// 服务退出时关闭全部 AGY 回合与子进程：先取消，等待（有超时），再强杀残留进程树。
+    /// On shutdown: cancels all turns, waits a bounded time, then kills what is left of the process trees.
     /// Close every AGY turn and child process on service exit, bounded by `timeout`.
     pub async fn shutdown(&self, timeout: Duration) -> usize {
         self.usage_probe.shutdown().await;
@@ -378,7 +380,7 @@ impl AgyBridge {
             let turns = self.active_turns.lock().expect("active_turns");
             turns.values().cloned().collect()
         };
-        // 连发两次取消：第二次绕过工具宽限期立即强杀。
+        // The second cancel skips the grace period of a running tool.
         for c in &ctrls {
             c.cancel_started.store(true, std::sync::atomic::Ordering::Release);
             let _ = c.cancel_tx.send(());
@@ -399,7 +401,7 @@ impl AgyBridge {
             }
         }
         let remaining = self.live_child_pids();
-        let kill: KillTree = Arc::new(kill_process_tree);
+        let kill: KillTree = Arc::new(harness_process::kill_process_tree);
         for pid in &remaining {
             kill_off_worker(&kill, *pid).await;
         }
@@ -410,12 +412,12 @@ impl AgyBridge {
         remaining.len() + killed_residents
     }
 
-    /// 该会话当前是否持有存活的后台常驻交互进程。
+    /// Whether this session has a live resident process.
     pub fn has_resident_process(&self, session_id: &str) -> bool {
         self.resident_sessions.lock().expect("resident_sessions").contains_key(session_id)
     }
 
-    /// 仅关闭指定会话的常驻交互进程（保留会话记忆与 `conversation_id`，供切回 `-p` 模式使用）。
+    /// Closes only the resident process. The session keeps its `conversation_id` for a return to `-p`.
     pub fn close_resident_session(&self, session_id: &str) -> bool {
         kill_and_remove_resident(&self.resident_sessions, session_id)
     }
@@ -445,7 +447,7 @@ impl AgyBridge {
         }
     }
 
-    /// 关闭或换窗时删除专用 `agent.md` 目录并清理内存状态与常驻进程。
+    /// On close or for a new window: removes the session's `agent.md` directory, its state and its resident process.
     pub fn close_session(&self, session_id: &str) {
         self.signal_session_cancel(session_id);
         self.close_resident_session(session_id);
@@ -593,7 +595,7 @@ impl AgyBridge {
         })
     }
 
-    /// 启动单个 AGY 回合（默认关闭常驻模式，走单次 `-p` 路径）。
+    /// Starts one turn as a single `-p` call.
     pub fn run_turn(
         &self,
         session_id: impl Into<String>,
@@ -617,7 +619,7 @@ impl AgyBridge {
         )
     }
 
-    /// 启动单个 AGY 回合（支持 `AgyTurnOptions::resident` 后台常驻交互模式及异常自动回退 `-p` 模式）。
+    /// Starts one turn. With `AgyTurnOptions::resident` in the resident process, which falls back to `-p` when it fails.
     pub fn run_turn_with_options(
         &self,
         session_id: impl Into<String>,
@@ -757,7 +759,7 @@ impl AgyBridge {
                 &default_tools
             };
             if let Some(agents_dir) = config.agents_dir.as_deref() {
-                let md = build_agent_markdown_with_tools(&agent_name, &system_layers, &workspace_root, tools);
+                let md = build_agent_markdown(&agent_name, &system_layers, &workspace_root, tools);
                 write_owned_session_agent(agents_dir, &session_id, &md, config.agent_owner.as_deref())?;
             }
 
@@ -778,7 +780,7 @@ impl AgyBridge {
                 }
                 (g.conversation_id.clone(), prompt, rules)
             };
-            let settings_json = build_turn_settings_with_tools(tools, &allow_rules);
+            let settings_json = build_turn_settings(tools, &allow_rules);
             let stdin_payload = encode_stdin_user_message(&effective_prompt);
 
             let mut env_vars = Vec::from_iter(without_browser());
@@ -927,7 +929,6 @@ impl AgyBridge {
                         AgyStreamParser::new(model_id.clone(), agy_version.clone(), config.brain_dir.clone());
                     parser.conversation_id = current_conv.clone();
                     parser.scoped_usage = scoped_usage;
-                    parser.defer_sync_thinking_poll = true;
                     // Resumed transcripts contain earlier turns: never replay their thinking as new output.
                     let _ = parser.poll_thinking_async().await;
                     let host_generation = activity.generation();
@@ -1212,9 +1213,9 @@ impl AgyBridge {
                             None => (false, None),
                         };
 
-                        // 本回合已有工具步骤进入 ACTIVE/DONE，说明副作用已经发生：
-                        // 原样重放 stdin_payload 会再次提交原始任务并重复执行非幂等命令。
-                        // 此时不自动重试，改为标记 Interrupted，由下一回合的续接前缀恢复。
+                        // A tool step of this turn is ACTIVE or DONE, so side effects have happened:
+                        // sending stdin_payload again would submit the task a second time and repeat them.
+                        // Mark the turn interrupted instead; the prefix of the next one picks it up.
                         // Side effects already happened, so never replay the same payload;
                         // mark the turn interrupted and let the resume prefix continue it.
                         let had_side_effects = parser.had_tool_step || activity.generation() != host_generation;

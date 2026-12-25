@@ -261,13 +261,23 @@ impl McpRpcError {
     }
 }
 
+/// Why a request got no result.
+enum CallFailure {
+    /// The server answered with an error.
+    Rpc(McpRpcError),
+    /// The connection ended first, for this reason.
+    Disconnected(String),
+}
+
+type Reply = Result<Value, CallFailure>;
+
 enum PendingReply {
-    Async(oneshot::Sender<Result<Value, McpRpcError>>),
-    Sync(mpsc::SyncSender<Result<Value, McpRpcError>>),
+    Async(oneshot::Sender<Reply>),
+    Sync(mpsc::SyncSender<Reply>),
 }
 
 impl PendingReply {
-    fn send(self, value: Result<Value, McpRpcError>) {
+    fn send(self, value: Reply) {
         match self {
             Self::Async(tx) => {
                 let _ = tx.send(value);
@@ -314,12 +324,25 @@ impl LiveStdioConnection {
         self.alive.load(Ordering::Acquire)
     }
 
-    fn recent_stderr(&self) -> String {
+    /// `reason` and the last lines the server wrote to stderr, about 2 KB of them: a crash is explained there.
+    fn explain(&self, reason: &str) -> String {
+        const LIMIT: usize = 2048;
         let lines = self.stderr_lines.lock().expect("stderr_lines");
-        if lines.is_empty() {
-            String::new()
+        let mut size = 0;
+        let mut tail: Vec<&str> = lines
+            .iter()
+            .rev()
+            .map(|line| &line[..line.floor_char_boundary(LIMIT)])
+            .take_while(|line| {
+                size += line.len();
+                size <= LIMIT
+            })
+            .collect();
+        tail.reverse();
+        if tail.is_empty() {
+            reason.to_owned()
         } else {
-            lines.iter().cloned().collect::<Vec<_>>().join(" | ")
+            format!("{reason}; stderr: {}", tail.join("\n"))
         }
     }
 
@@ -377,7 +400,7 @@ impl LiveStdioConnection {
         params: Value,
         timeout: Duration,
         cancel: &CancelToken,
-    ) -> Result<(u64, oneshot::Receiver<Result<Value, McpRpcError>>), String> {
+    ) -> Result<(u64, oneshot::Receiver<Reply>), String> {
         if !self.is_alive() {
             let reason = self
                 .disconnect_reason
@@ -415,7 +438,7 @@ impl LiveStdioConnection {
         params: Value,
         timeout: Duration,
         cancelled: &impl Fn() -> bool,
-    ) -> Result<(u64, mpsc::Receiver<Result<Value, McpRpcError>>), String> {
+    ) -> Result<(u64, mpsc::Receiver<Reply>), String> {
         if !self.is_alive() {
             let reason = self
                 .disconnect_reason
@@ -468,15 +491,12 @@ impl LiveStdioConnection {
             }
             match rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
                 Ok(Ok(val)) => return Ok(val),
-                Ok(Err(rpc_err)) => return Err(rpc_err.format()),
+                Ok(Err(CallFailure::Rpc(err))) => return Err(err.format()),
+                Ok(Err(CallFailure::Disconnected(reason))) => {
+                    return Err(format!("MCP request '{method}' failed: {}", self.explain(&reason)));
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    let stderr = self.recent_stderr();
-                    let detail = if stderr.is_empty() {
-                        "channel closed".to_owned()
-                    } else {
-                        format!("channel closed; stderr: {stderr}")
-                    };
-                    return Err(format!("MCP request '{method}' failed: {detail}"));
+                    return Err(format!("MCP request '{method}' failed: {}", self.explain("channel closed")));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -569,7 +589,7 @@ impl LiveStdioConnection {
         {
             let mut pending = self.pending.lock().expect("pending");
             for (_, tx) in pending.drain() {
-                tx.send(Err(McpRpcError { code: -32000, message: "MCP server shut down".to_owned(), data: None }));
+                tx.send(Err(CallFailure::Disconnected("MCP server shut down".to_owned())));
             }
         }
         let deadline = Instant::now() + DEFAULT_CLEANUP_TIMEOUT;
@@ -1087,12 +1107,14 @@ impl McpHost {
             res = rx => {
                 match res {
                     Ok(Ok(v)) => v,
-                    Ok(Err(rpc_err)) => return Err(rpc_err.format()),
-                    Err(_) => {
+                    Ok(Err(CallFailure::Rpc(err))) => return Err(err.format()),
+                    lost => {
                         let _ = self.rebuild_snapshot();
-                        let stderr = conn.recent_stderr();
-                        let suffix = if stderr.is_empty() { String::new() } else { format!(" (stderr: {stderr})") };
-                        return Err(format!("MCP server '{server}' disconnected during tool call{suffix}"));
+                        let reason = match lost {
+                            Ok(Err(CallFailure::Disconnected(reason))) => reason,
+                            _ => "channel closed".to_owned(),
+                        };
+                        return Err(format!("MCP server '{server}' disconnected during tool call: {}", conn.explain(&reason)));
                     }
                 }
             }
@@ -1413,6 +1435,8 @@ fn connect_stdio_server(
 
     let (stderr_done_tx, stderr_done_rx) = mpsc::sync_channel::<()>(0);
     let stderr_buf = Arc::clone(&stderr_lines);
+    let stderr_open = Arc::new(AtomicBool::new(true));
+    let stderr_ends = Arc::clone(&stderr_open);
     let stderr_thread = std::thread::Builder::new()
         .name(format!("mcp-stderr-{server_name}"))
         .spawn(move || {
@@ -1434,6 +1458,7 @@ fn connect_stdio_server(
                     }
                 }
             }
+            stderr_ends.store(false, Ordering::Release);
         })
         .map_err(|e| format!("failed to spawn stderr reader thread: {e}"))?;
 
@@ -1517,7 +1542,7 @@ fn connect_stdio_server(
                                             .to_owned(),
                                         data: err_obj.get("data").cloned(),
                                     };
-                                    tx.send(Err(err));
+                                    tx.send(Err(CallFailure::Rpc(err)));
                                 } else {
                                     let result = msg.get("result").cloned().unwrap_or(Value::Null);
                                     tx.send(Ok(result));
@@ -1528,6 +1553,11 @@ fn connect_stdio_server(
                 }
             }
             stdout_alive.store(false, Ordering::Release);
+            // Let the other thread read the last words first. A grandchild may keep stderr open, hence the limit.
+            let patience = Instant::now() + Duration::from_millis(500);
+            while stderr_open.load(Ordering::Acquire) && Instant::now() < patience {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let mut p = stdout_pending.lock().expect("pending");
             let reason = stdout_reason
                 .lock()
@@ -1535,7 +1565,7 @@ fn connect_stdio_server(
                 .clone()
                 .unwrap_or_else(|| "MCP server disconnected".to_owned());
             for (_, tx) in p.drain() {
-                tx.send(Err(McpRpcError { code: -32000, message: reason.clone(), data: None }));
+                tx.send(Err(CallFailure::Disconnected(reason.clone())));
             }
         })
         .map_err(|e| format!("failed to spawn stdout reader thread: {e}"))?;

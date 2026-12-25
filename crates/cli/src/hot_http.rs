@@ -11,6 +11,7 @@ use harness_providers::{
     BoxFuture,
 };
 use harness_types::ProviderError;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
@@ -46,11 +47,11 @@ impl HttpBroker {
         self.hub.cancel_all();
     }
 
-    pub(crate) async fn serve(&self, msg: Value, mut link: BufReader<hot_ipc::Stream>) -> io::Result<()> {
+    pub(crate) async fn serve(&self, mut msg: Value, mut link: BufReader<hot_ipc::Stream>) -> io::Result<()> {
         let op = msg["op"].as_str().unwrap_or("");
         match op {
             "http_open" => {
-                let req: KeeperHttpOpen = match serde_json::from_value(msg["req"].clone()) {
+                let req: KeeperHttpOpen = match serde_json::from_value(msg["req"].take()) {
                     Ok(r) => r,
                     Err(e) => {
                         return write_json(&mut link, json!({"ok":false,"error":format!("invalid http_open: {e}")}))
@@ -146,11 +147,18 @@ fn ipc_err(context: &str, err: io::Error) -> ProviderError {
 #[derive(Clone)]
 pub(crate) struct HttpClient(pub(crate) String);
 
+/// A struct, not a JSON value: the body goes out as it was written, without being read first.
+#[derive(Serialize)]
+struct OpenCommand {
+    op: &'static str,
+    req: KeeperHttpOpen,
+}
+
 impl KeeperHttpClient for HttpClient {
     fn open(&self, req: KeeperHttpOpen) -> BoxFuture<Result<String, ProviderError>> {
         let endpoint = self.0.clone();
         Box::pin(async move {
-            let reply = hot::request(&endpoint, &json!({"op":"http_open","req":req}))
+            let reply = hot::request(&endpoint, &OpenCommand { op: "http_open", req })
                 .await
                 .map_err(|e| ipc_err("http_open", e))?;
             reply["stream_id"].as_str().map(str::to_owned).ok_or_else(|| ProviderError::Protocol {
@@ -179,7 +187,8 @@ impl KeeperHttpClient for HttpClient {
         let endpoint = self.0.clone();
         Box::pin(async move {
             let cmd = json!({"op":"http_attach","stream_id":stream_id,"from_offset":from_offset});
-            let (mut link, _) = hot::open_link(&endpoint, &cmd).await.map_err(|e| ipc_err("http_attach", e))?;
+            let (mut link, _) =
+                hot::open_link(hot::ANSWER_LIMIT, &endpoint, &cmd).await.map_err(|e| ipc_err("http_attach", e))?;
 
             let (tx, rx) = mpsc::channel::<KeeperHttpFrame>(256);
             tokio::spawn(async move {
@@ -251,7 +260,9 @@ impl KeeperAgyGatewayClient for AgyGatewayClient {
                 "gateway_dir": gateway_dir.to_string_lossy(),
                 "preferred_port": preferred_port,
             });
-            let reply = hot::request(&endpoint, &cmd).await.map_err(|e| ipc_err("agy_gateway_ensure", e))?;
+            let reply = hot::request_within(hot::SPAWN_LIMIT, &endpoint, &cmd)
+                .await
+                .map_err(|e| ipc_err("agy_gateway_ensure", e))?;
             serde_json::from_value::<KeeperAgyGatewayInfo>(reply["info"].clone()).map_err(|e| ProviderError::Protocol {
                 message: format!("invalid keeper agy_gateway_ensure info: {e}"),
             })
@@ -264,10 +275,11 @@ mod tests {
     use super::*;
     use futures_util::StreamExt;
     use harness_providers::keeper_http::{
-        open_keeper_model_stream, resume_keeper_model_stream, KeeperModelRequest, NativeDecoderSpec,
-        NativeStreamContext, NativeStreamHandoff, NativeStreamTracker,
+        open_keeper_model_stream, resume_keeper_model_stream, NativeDecoderSpec, NativeStreamContext,
+        NativeStreamHandoff, NativeStreamTracker,
     };
     use harness_providers::stream::HttpRequestSpec;
+    use harness_providers::NativeRequest;
     use harness_types::ModelEvent;
     use tokio::io::AsyncReadExt;
     use tokio_util::sync::CancellationToken;
@@ -343,11 +355,11 @@ mod tests {
                 tracker: Arc::clone(&old_tracker),
                 agy_gen_id: None,
             },
-            KeeperModelRequest::new(
+            NativeRequest::new(
                 HttpRequestSpec {
                     url: format!("http://{addr}/v1beta/models/gemini:streamGenerateContent?alt=sse"),
                     headers: vec![],
-                    body: b"{}".as_slice().into(),
+                    body: harness_providers::RequestBody::new(&json!({})),
                 },
                 NativeDecoderSpec::GeminiNative { quota_bucket_id: "gemini".into() },
             ),

@@ -134,11 +134,11 @@ test("the models of the SDK and the known ones are offered under their own names
 });
 
 test("five levels of thinking are offered when a model names only some", () => {
-  const p = {
+  const p = provider({
     kind: "anthropic",
     provider_id: "ds",
     thinking_capabilities: { "deepseek-flash": { effort_levels: ["low", "high", "max"] } },
-  } as ProviderStatus;
+  });
   assert.deepEqual(thinkingChoices(p, "deepseek-flash"), ["off", "low", "medium", "high", "max"]);
 });
 

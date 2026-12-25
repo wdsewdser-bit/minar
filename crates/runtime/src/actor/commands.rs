@@ -80,7 +80,11 @@ pub(super) enum ActorCommand {
     },
     RecordNote {
         note: LedgerNoteEntry,
-        reply: Reply<()>,
+        reply: Reply<u64>,
+    },
+    DeleteNote {
+        note_id: String,
+        reply: Reply<(bool, u64)>,
     },
     ContextSnapshot {
         reply: Reply<ContextStateSnapshot>,
@@ -149,6 +153,7 @@ where
                 answer(reply, self.bridge_handoff(&run_id, preview_epoch.as_deref(), migration));
             }
             ActorCommand::RecordNote { note, reply } => answer(reply, self.record_note(note).await),
+            ActorCommand::DeleteNote { note_id, reply } => answer(reply, self.delete_note(note_id).await),
             ActorCommand::ContextSnapshot { reply } => answer(reply, Ok(self.build_context_snapshot())),
             ActorCommand::Snapshot { reply } => answer(reply, Ok(self.snapshot())),
             ActorCommand::DropReadReports { reply } => {

@@ -3,7 +3,7 @@ import { Icon } from "../../components/Icon.tsx";
 import { KeyedFor } from "../../components/KeyedFor.tsx";
 import { formatTime } from "../../lib/format/time.ts";
 import { readStored, writeStored } from "../../lib/stored.ts";
-import type { CurrentProvider, QuotaBucketStatus } from "../../types.ts";
+import type { QuotaBucketStatus } from "../../types.ts";
 import { quotaWindowName } from "./quota.ts";
 import { type ChildNoticeState, currentQuotaWarning, type QuotaWarning, quotaWarningPlan } from "./quotaWarning.ts";
 
@@ -36,7 +36,6 @@ function close(id: string) {
 export function QuotaBanners(props: {
   warnings: QuotaWarning[];
   buckets: Record<string, QuotaBucketStatus>;
-  current: CurrentProvider | null;
   nowMs: number;
 }) {
   return (

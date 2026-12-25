@@ -6,8 +6,10 @@ use harness_types::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::config::*;
-/// Claude stdio 桥接与 `stream-json` 逐行解析器（可离线注入夹具测试）。
+use super::{is_auth_error_text, parse_claude_usage, restore_mcp_tool_name, TailStripGuard};
+use crate::quota_reset::is_rate_limit_text;
+
+/// Reads the lines of the stdio bridge (`stream-json`).
 /// Line-by-line parser for both Node bridge event envelopes and raw Claude `stream-json` fixtures.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ClaudeStreamParser {
@@ -16,11 +18,9 @@ pub struct ClaudeStreamParser {
     pub(super) claude_session_id: Option<String>,
     pub(super) open_tool_ids: HashSet<String>,
     pub(super) last_assistant_uuid: Option<String>,
-    partial_text_blocks: HashSet<u64>,
     stream_message_id: String,
     streamed_text: HashMap<String, HashMap<u64, String>>,
     snapshot_text: HashMap<String, HashMap<usize, String>>,
-    partial_thinking_blocks: HashSet<u64>,
     #[serde(default)]
     streamed_thinking: HashMap<String, HashMap<u64, String>>,
     #[serde(default)]
@@ -67,11 +67,9 @@ impl ClaudeStreamParser {
             claude_session_id: None,
             open_tool_ids: HashSet::new(),
             last_assistant_uuid: None,
-            partial_text_blocks: Default::default(),
             stream_message_id: String::new(),
             streamed_text: Default::default(),
             snapshot_text: Default::default(),
-            partial_thinking_blocks: Default::default(),
             streamed_thinking: Default::default(),
             snapshot_thinking: Default::default(),
             thinking_tokens_estimated: 0,
@@ -121,7 +119,7 @@ impl ClaudeStreamParser {
         self.tail_strip_guard.is_some_and(TailStripGuard::is_degraded)
     }
 
-    /// 是否已产出终态（Finished 或错误）/ Whether a terminal event was already emitted.
+    /// Whether the last event (finished or an error) is out.
     pub fn has_finished(&self) -> bool {
         self.emitted_finished
     }
@@ -411,8 +409,6 @@ impl ClaudeStreamParser {
             "stream_event" => {
                 let event = &v["event"];
                 if event["type"] == "message_start" {
-                    self.partial_text_blocks.clear();
-                    self.partial_thinking_blocks.clear();
                     if v["parent_tool_use_id"].is_null() {
                         self.thinking_tokens_estimated = 0;
                         self.saw_system_thinking_tokens = false;
@@ -484,7 +480,6 @@ impl ClaudeStreamParser {
                 if event["type"] == "content_block_delta" {
                     let index = event["index"].as_u64().unwrap_or(0);
                     if let Some(text) = event["delta"]["text"].as_str() {
-                        self.partial_text_blocks.insert(index);
                         self.streamed_text
                             .entry(self.stream_message_id.clone())
                             .or_default()
@@ -496,7 +491,6 @@ impl ClaudeStreamParser {
                     }
                     if let Some(text) = event["delta"]["thinking"].as_str() {
                         if !text.is_empty() {
-                            self.partial_thinking_blocks.insert(index);
                             self.streamed_thinking
                                 .entry(self.stream_message_id.clone())
                                 .or_default()
@@ -539,7 +533,7 @@ impl ClaudeStreamParser {
                         match btype {
                             "text" => {
                                 if let Some(text) = block.get("text").and_then(Value::as_str) {
-                                    // SDK 快照可能压缩 thinking/tool 块后的索引；按原生消息身份和已发文本对齐。
+                                    // A snapshot of the SDK can renumber the blocks after thinking or tool blocks: go by the message id and the text sent.
                                     // SDK snapshots can compact thinking/tool indices; reconcile by native message identity and emitted text.
                                     let native_id = message["id"]
                                         .as_str()
@@ -554,7 +548,7 @@ impl ClaudeStreamParser {
                                     if previous.as_deref().is_some_and(|prior| prior.starts_with(text)) {
                                         continue;
                                     }
-                                    // CLI 代写的接口报错不是模型的回答，只当提示发出 / An API error the CLI writes in the model's place is a notice, not part of the answer.
+                                    // An API error the CLI writes in the model's place is a notice, not part of the answer.
                                     if message["model"] == "<synthetic>" && v["error"].is_string() {
                                         out.push(Ok(BackendEvent::Warning {
                                             message: format!("[CLAUDE_API_ERROR] {text}"),
@@ -843,7 +837,7 @@ impl ClaudeStreamParser {
         Some(total)
     }
 
-    /// 当桥接状态机回到 `Idle` 时刷新缓冲的 `Finished`。
+    /// Sends the `Finished` that was held back once the bridge is `Idle` again.
     pub fn flush_on_idle(&mut self) -> Option<Result<BackendEvent, ProviderError>> {
         if self.emitted_finished {
             return None;
@@ -860,7 +854,7 @@ impl ClaudeStreamParser {
         None
     }
 
-    /// 进程意外提前 EOF 时收尾 / Finalize on unexpected bridge EOF.
+    /// Finalize on unexpected bridge EOF.
     pub fn finish_on_eof(&mut self, detail: Option<&str>) -> Vec<Result<BackendEvent, ProviderError>> {
         let mut out = Vec::new();
         if self.emitted_finished {

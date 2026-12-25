@@ -939,7 +939,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
 
 #[harness_fixture_test::test]
 async fn background_subagent_permission_survives_parent_stop_and_rewind_withdraws_result() {
-    let (f, provider, sid) = setup_tiered_fixture("ask").await;
+    let (f, provider, sid) = setup_tiered_fixture("default").await;
     provider.push_low(vec![ModelEvent::TextDelta { text: "rewind anchor".into() }]);
     send(&f, &sid, "bg-rewind-anchor").await;
     assert_eq!(f.finalized(&sid).await["text"], "rewind anchor");

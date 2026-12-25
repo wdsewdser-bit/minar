@@ -6,6 +6,7 @@ use crate::{
 use harness_cli::config::AppConfig;
 use harness_providers::{ClaudeBridgeRunner, SpawnedClaudeBridge};
 use harness_types::ProviderError;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     error::Error,
@@ -226,25 +227,30 @@ pub(crate) async fn queue_deploy(endpoint: &str, release: &Path, session: Option
     request(endpoint, &json!({"op":"keeper_deploy","release":release,"session":session})).await
 }
 
-/// How long the keeper has for its answer. Creating a process takes long on a busy machine, and only the answer tells
-/// whether there is one.
-fn response_deadline(msg: &Value) -> Duration {
-    Duration::from_secs(match msg["op"].as_str() {
-        Some("bridge_spawn" | "process_spawn") => 120,
-        Some("agy_gateway_ensure") => 45,
-        _ => 20,
-    })
+/// How long the keeper has for its answer.
+pub(crate) const ANSWER_LIMIT: Duration = Duration::from_secs(20);
+/// The same when it starts a process: that takes long on a busy machine, and only the answer tells whether there is one.
+pub(crate) const SPAWN_LIMIT: Duration = Duration::from_secs(120);
+
+pub(crate) async fn request(endpoint: &str, msg: &impl Serialize) -> io::Result<Value> {
+    request_within(ANSWER_LIMIT, endpoint, msg).await
 }
 
-pub(crate) async fn request(endpoint: &str, msg: &Value) -> io::Result<Value> {
-    open_link(endpoint, msg).await.map(|(_, answer)| answer)
+pub(crate) async fn request_within(limit: Duration, endpoint: &str, msg: &impl Serialize) -> io::Result<Value> {
+    open_link(limit, endpoint, msg).await.map(|(_, answer)| answer)
 }
 
 /// Sends a request. The connection comes back with the answer: after some requests it goes on carrying data.
-pub(crate) async fn open_link(endpoint: &str, msg: &Value) -> io::Result<(BufReader<hot_ipc::Stream>, Value)> {
-    tokio::time::timeout(response_deadline(msg), async {
+pub(crate) async fn open_link(
+    limit: Duration,
+    endpoint: &str,
+    msg: &impl Serialize,
+) -> io::Result<(BufReader<hot_ipc::Stream>, Value)> {
+    let mut command = serde_json::to_vec(msg)?;
+    command.push(b'\n');
+    tokio::time::timeout(limit, async {
         let mut link = BufReader::new(hot_ipc::connect(endpoint).await?);
-        link.get_mut().write_all(format!("{msg}\n").as_bytes()).await?;
+        link.get_mut().write_all(&command).await?;
         let mut line = String::new();
         if link.read_line(&mut line).await? == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the keeper gave no answer"));
@@ -272,7 +278,7 @@ impl KeeperClaudeRunner {
 }
 
 pub(crate) async fn register_cold_brain(endpoint: &str) -> io::Result<BufReader<hot_ipc::Stream>> {
-    open_link(endpoint, &json!({"op":"brain_register_cold"})).await.map(|(link, _)| link)
+    open_link(ANSWER_LIMIT, endpoint, &json!({"op":"brain_register_cold"})).await.map(|(link, _)| link)
 }
 
 struct BridgeInput(mpsc::UnboundedSender<Vec<u8>>);
@@ -380,16 +386,16 @@ impl KeeperClaudeRunner {
                 rt.block_on(async {
                     let just_spawned = spawn.is_some();
                     if let Some(spawn) = spawn {
-                        if let Err(e) = open_link(&endpoint, &spawn).await {
+                        if let Err(e) = request_within(SPAWN_LIMIT, &endpoint, &spawn).await {
                             let _ = started.send(Err(e));
                             return;
                         }
                     }
-                    let link = match open_link(&endpoint, &attach).await {
+                    let link = match open_link(ANSWER_LIMIT, &endpoint, &attach).await {
                         Ok((link, _)) => link,
                         Err(e) => {
                             if just_spawned {
-                                let _ = open_link(&endpoint, &stop).await;
+                                let _ = request(&endpoint, &stop).await;
                             }
                             let _ = started.send(Err(e));
                             return;
@@ -398,7 +404,7 @@ impl KeeperClaudeRunner {
                     if started.send(Ok(())).is_err() {
                         drop(link);
                         if just_spawned {
-                            let _ = open_link(&endpoint, &stop).await;
+                            let _ = request(&endpoint, &stop).await;
                         }
                         return;
                     }
@@ -434,7 +440,7 @@ impl KeeperClaudeRunner {
                 let stop = stop_command.clone();
                 let _ = std::thread::spawn(move || {
                     if let Ok(rt) = ipc_runtime() {
-                        let _ = rt.block_on(open_link(&endpoint, &stop));
+                        let _ = rt.block_on(request(&endpoint, &stop));
                     }
                 })
                 .join();

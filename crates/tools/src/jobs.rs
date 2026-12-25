@@ -83,6 +83,11 @@ impl JobExecution {
         JobExecutionGuard(self.clone())
     }
 
+    /// Whether the program or command itself has begun; until then the job is queued or starts its process.
+    pub fn has_begun(&self) -> bool {
+        !matches!(self.0.lock().unwrap().phase, ExecutionPhase::Waiting)
+    }
+
     pub fn resumed_steer() -> Self {
         let state = Execution { promoted: true, steered: true, ..Default::default() };
         Self(Arc::new(Mutex::new(state)))

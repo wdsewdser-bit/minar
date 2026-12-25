@@ -885,7 +885,7 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
 async fn native_write_sets_checkpoint_applied_writes() {
     let f = Fixture::new();
     let sid = f.create();
-    let runner = f.service.sessions.lock().unwrap()[&sid].tool_runner.clone();
+    let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
     f.service.registry.agy_mcp.register_session(&sid, f._dir.path().to_owned(), runner);
     let result = ToolExecResult {
         applied_file_changes: 1,
