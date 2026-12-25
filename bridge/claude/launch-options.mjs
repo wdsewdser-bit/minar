@@ -20,6 +20,9 @@ export const LEAN_SDK_BASELINE = Object.freeze({
   tools: Object.freeze([]),
   skills: Object.freeze([]),
   settingSources: Object.freeze(["project"]),
+  // After a reply that the safeguards stopped, the CLI would go on with another model and stay with it. The host tries
+  // again with the model that the user has chosen (crates/runtime/src/actor/safety.rs).
+  settings: Object.freeze({ switchModelsOnFlag: false }),
   strictMcpConfig: true,
   permissionMode: "dontAsk",
   allowedTools: Object.freeze(["mcp__harness__*"]),
@@ -121,6 +124,7 @@ export function buildSdkOptions(overrides = {}) {
     tools: [...LEAN_SDK_BASELINE.tools],
     skills: [...LEAN_SDK_BASELINE.skills],
     settingSources: [...LEAN_SDK_BASELINE.settingSources],
+    settings: { ...LEAN_SDK_BASELINE.settings },
     strictMcpConfig: LEAN_SDK_BASELINE.strictMcpConfig,
     permissionMode: LEAN_SDK_BASELINE.permissionMode,
     allowedTools: mergedAllowedTools,
@@ -235,6 +239,8 @@ export function buildCliArgs(overrides = {}) {
     args.push(token);
   }
 
+  // The interactive channel writes a settings file of its own.
+  if (!interactive) args.push("--settings", JSON.stringify(LEAN_SDK_BASELINE.settings));
   if (mcpConfigPath) args.push("--mcp-config", mcpConfigPath);
   if (model) args.push("--model", model);
   if (systemPrompt) args.push("--system-prompt", systemPrompt);
