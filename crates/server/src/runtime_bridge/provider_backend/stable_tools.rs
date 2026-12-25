@@ -98,7 +98,7 @@ impl Step {
     /// Whether the agent file of AGY, which is the start of every request as well, may describe the tools. Ask this after
     /// `keep_catalog`, which puts a new window on record.
     pub(super) fn describes_tools(&self) -> bool {
-        let Some(store) = self.store().filter(|_| self.child.is_none()) else { return true };
+        let Some(store) = self.store() else { return true };
         let key = record_key(&self.ids.session);
         let record: Option<Record> = store.read_with(|db| Ok(meta::get(db, &key).ok().flatten())).ok().flatten();
         record.is_none_or(|record| record.described)
@@ -114,6 +114,10 @@ impl Step {
             let window = window_of(db, sid)?;
             Ok((old, window, has_an_answer(db, sid, window)?, features.optional()?.unwrap_or_default()))
         })?;
+        // A window is on record before its first answer, unless an older version began it that made no record. Its children
+        // of AGY left nothing about their requests but the conversation that they go on with.
+        let began_before = || answered || self.load_resume_ref().is_ok_and(|conversation| conversation.is_some());
+        let without_record = old.is_none() && began_before();
         let record = Record {
             process: PROCESS.clone(),
             channel: self.plan.channel,
@@ -126,10 +130,8 @@ impl Step {
             },
             list: blake3::hash(&serde_json::to_vec(made)?).to_hex().to_string(),
             line: None,
-            described: true,
+            described: !without_record,
         };
-        // A window is on record before its first answer, unless an older version began it that made no record.
-        let without_record = old.is_none() && answered;
         // The record of the window, its tools where they are not those made now, and whether they are the ones on record.
         let known = match old.filter(|old| old.has_the_cache_of(&record)) {
             Some(old) if old.list == record.list => Some((old, None, true)),
