@@ -149,6 +149,11 @@
   line-height: 13px;
 }
 
+/* Only 10 px are free behind the last label: a wider count moves over it. */
+.insp-tab:last-child .tab-cnt {
+  transform: translateX(min(0px, 18px - 100%));
+}
+
 .insp-tab.active .tab-cnt {
   background: var(--ac-soft);
   color: var(--ac-text);

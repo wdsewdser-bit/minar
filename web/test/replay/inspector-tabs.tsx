@@ -12,7 +12,7 @@ Object.assign(window, {
         <aside class="wb-inspector docked" style={{ width: `${width}px` }}>
           <InspectorTabs
             active="agents"
-            counts={{ diff: 1234, context: 0, jobs: 88, agents: 120, ledger: 77, auto: 12 }}
+            counts={{ diff: 1234, context: 0, jobs: 88, agents: 120, ledger: 77, auto: 100 }}
             onTab={(tab) => picked.push(tab)}
             onClose={() => picked.push("close")}
           />
@@ -35,7 +35,7 @@ Object.assign(window, {
           hit.dispatchEvent(new MouseEvent("click", { bubbles: true }));
         }
       }
-      return { missed, picked: [...new Set(picked)], scrolls: strip.scrollWidth > strip.clientWidth };
+      return { missed, picked: [...new Set(picked)], tooWide: strip.scrollWidth - strip.clientWidth };
     } finally {
       dispose();
     }
