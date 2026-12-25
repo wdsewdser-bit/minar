@@ -195,18 +195,9 @@ fn check_exact_evidence(
     use ExactIncompleteReason::*;
     let evidence = detailed.and_then(|parsed| parsed.exact.as_ref());
     let mut seen = HashMap::<String, bool>::new();
-    if let Some(evidence) = evidence {
-        let report_base = match evidence.rootdir.as_deref() {
-            Some(path) if Path::new(path).is_absolute() => resolve_workspace_cwd(root, Some(path)).ok(),
-            Some(_) => None,
-            None => Some(cwd.to_path_buf()),
-        };
-        if let Some(base) = report_base {
-            for (node, passed) in &evidence.observed_cases {
-                if let Ok(key) = exact_node_key(root, &base, node) {
-                    *seen.entry(key).or_insert(true) &= passed;
-                }
-            }
+    for (node, passed) in evidence.iter().flat_map(|evidence| &evidence.observed_cases) {
+        if let Ok(key) = exact_node_key(root, cwd, node) {
+            *seen.entry(key).or_insert(true) &= passed;
         }
     }
     let mut missing_targets = Vec::new();

@@ -7,10 +7,15 @@ use super::*;
 const ONE: &str = "tests/test_a.py::test_one";
 const TWO: &str = "tests/test_a.py::TestCases::test_two[p1]";
 
-/// The report of `pytest -v` about these tests.
+/// The report of `pytest -v` about these tests, as it writes it to a pipe. Its configuration is in a directory above.
 fn report(cases: &[(&str, &str)], counts: &str) -> String {
     let lines: String = cases.iter().map(|(id, state)| format!("{id} {state} [ 50%]\n")).collect();
-    format!("=== test session starts ===\ncollected {} items\n\n{lines}\n=== {counts} in 0.01s ===\n", cases.len())
+    let rootdir = if cfg!(windows) { r"C:\above" } else { "/above" };
+    format!(
+        "=== test session starts ===\nrootdir: {rootdir}\nconfigfile: pytest.ini\ncollecting ... collected {} items\n\n\
+         {lines}\n=== {counts} in 0.01s ===\n",
+        cases.len()
+    )
 }
 
 /// The result of a check in `root` whose process ended as `process` says; without a word it succeeded in silence.
@@ -53,6 +58,8 @@ fn an_exact_check_passes_only_if_the_report_shows_every_test_passing() {
     let good = two_is("PASSED", "2 passed");
     let without = |text: &str| good.lines().filter(|line| !line.contains(text)).collect::<Vec<_>>().join("\n");
     let out = |text: &str| json!({ "stdout": text });
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("pkg")).unwrap();
     for (name, process, status, reason) in [
         ("both passed", out(&good), "passed", None),
         ("skipped", out(&two_is("SKIPPED", "1 passed, 1 skipped")), "incomplete", Some(NotAllPassed)),
@@ -89,9 +96,13 @@ fn an_exact_check_passes_only_if_the_report_shows_every_test_passing() {
             Some(OutputIncomplete),
         ),
     ] {
-        let result = checked(json!({"targets": [ONE, TWO], "require_exact": true}), process);
-        assert_eq!(result.status, status, "{name}: {result:?}");
-        assert_eq!(result.exact.unwrap().incomplete_reason, reason, "{name}");
+        // The names in a report start at the directory that pytest was started in, wherever that is.
+        for cwd in [".", "pkg"] {
+            let args = json!({"targets": [ONE, TWO], "require_exact": true, "cwd": cwd});
+            let result = checked_in(root.path(), &HarnessFeatures::default(), args, process.clone());
+            assert_eq!(result.status, status, "{name} in {cwd}: {result:?}");
+            assert_eq!(result.exact.unwrap().incomplete_reason, reason, "{name} in {cwd}");
+        }
     }
 }
 
@@ -165,7 +176,7 @@ fn the_place_of_a_failure_is_below_the_directory_that_pytest_ran_in() {
         let args = json!({"cwd": "pkg", "targets": ["tests/test_calc.py::test_x"]});
         let result = checked_in(root.path(), &features, args, json!({"stdout": out, "exit_code": 1}));
         assert_eq!(result.status, "failed", "{out}");
-        let failure = &result.failure_snippets[0];
+        let [failure] = &result.failure_snippets[..] else { panic!("{result:?}") };
         assert_eq!((failure.path.as_deref(), failure.line), (Some("pkg/tests/test_calc.py"), Some(1)), "{out}");
     }
 }

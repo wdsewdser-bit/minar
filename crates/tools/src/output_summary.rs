@@ -147,10 +147,10 @@ pub(crate) struct PytestDetailedParse {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PytestExactEvidence {
-    pub rootdir: Option<String>,
     pub has_clean_footer: bool,
     /// Keep real `PASSED` separate from XPASS and report every observation,
-    /// including conflicting outcomes for the same node.
+    /// including conflicting outcomes for the same node. The names are relative
+    /// to the directory pytest was started in, not to its rootdir.
     pub observed_cases: Vec<(String, bool)>,
 }
 
@@ -253,8 +253,10 @@ impl Scan {
     }
 
     fn progress_line(&mut self, line: &str) {
-        static COLLECTED: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"^collected\s+(\d+)\s+items?(?:\s*/\s*(\d+)\s+errors?)?").unwrap());
+        // Without a terminal, `pytest -v` writes both parts on one line: "collecting ... collected 2 items".
+        static COLLECTED: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^(?:collecting \.\.\. )?collected\s+(\d+)\s+items?(?:\s*/\s*(\d+)\s+errors?)?").unwrap()
+        });
         static VERBOSE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(&format!(r"^{ID}\s+{STATUS}(?:\s+\(.*\))?(?:\s+\[\s*\d+%\])?\s*$")).unwrap());
 
@@ -464,11 +466,7 @@ pub(crate) fn parse_pytest_with_exact_evidence(
         skipped_tests: scan.skipped,
         collected_items: scan.collected_items,
         no_tests_ran: exit_code == NOTHING_COLLECTED || (scan.collected_items == Some(0) && nothing_counted),
-        exact: collect_exact.then_some(PytestExactEvidence {
-            rootdir: scan.rootdir,
-            has_clean_footer,
-            observed_cases: scan.observed_cases,
-        }),
+        exact: collect_exact.then_some(PytestExactEvidence { has_clean_footer, observed_cases: scan.observed_cases }),
     })
 }
 
@@ -566,8 +564,7 @@ ERROR tests/test_broken.py - ImportError: no module named nowhere
         assert_eq!(broken.snippet, "ImportError: no module named nowhere");
         // The log ends before its last line, so the counts are what the parts show.
         assert_eq!(parsed.counts, SummaryCounts { failed: 1, errors: 1, ..Default::default() });
-        let exact = parsed.exact.unwrap();
-        assert_eq!((exact.rootdir.as_deref(), exact.has_clean_footer), (Some("D:\\work\\app"), false));
+        assert!(!parsed.exact.unwrap().has_clean_footer);
     }
 
     #[test]

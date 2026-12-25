@@ -19,7 +19,8 @@ fn patched() -> Scripts {
 }
 
 fn passes() -> Value {
-    json!({ "out": "collected 1 item\ntests/test_mod.py::test_add PASSED [100%]\n=== 1 passed in 0.01s ===\n" })
+    json!({ "out": "rootdir: /above\ncollecting ... collected 1 item\n\n\
+        tests/test_mod.py::test_add PASSED [100%]\n\n=== 1 passed in 0.01s ===\n" })
 }
 
 fn check(scripts: &mut Scripts) -> Value {

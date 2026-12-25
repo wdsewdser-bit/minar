@@ -344,16 +344,8 @@ fn strip_unreachable_evidence_hint<'a>(
     features: &HarnessFeatures,
     current: Cow<'a, Value>,
 ) -> Cow<'a, Value> {
-    if tool_name != "bash" {
-        return current;
-    }
-    if features.tool_surface_mode != harness_types::ToolSurfaceMode::ClassicTools {
-        return current;
-    }
-    let Some(obj) = current.as_object() else {
-        return current;
-    };
-    if !obj.contains_key("evidence_hint") {
+    let classic = features.tool_surface_mode == harness_types::ToolSurfaceMode::ClassicTools;
+    if tool_name != "bash" || !classic || current.get("evidence_hint").is_none() {
         return current;
     }
     let mut owned = current.into_owned();
