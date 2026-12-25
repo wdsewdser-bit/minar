@@ -308,12 +308,10 @@ impl Browser {
                     return Err("Previous browser process tree did not exit; refusing to reuse its profile".into());
                 }
                 // Process RAII must release the old job/profile before spawning the replacement.
-                *self = Self::start(self.profile.clone(), headed, self.process.keeper()).await?;
+                *self = Self::start(self.profile.clone(), headed, self.process.keeper(), self.limits).await?;
                 for url in urls {
                     let id = self.new_tab().await?;
-                    tokio::time::timeout(Duration::from_secs(2), self.attach(owner, id.clone(), allowed, root))
-                        .await
-                        .map_err(|_| "show_window attach phase timed out")??;
+                    self.attach(owner, id.clone(), allowed, root).await?;
                     self.active.insert(owner, id.clone());
                     self.cdp.call(Some(&self.pages[&id].sid), "Page.navigate", json!({"url":url})).await?;
                 }

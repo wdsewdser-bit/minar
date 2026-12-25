@@ -43,6 +43,12 @@ const LIMITS: Limits = Limits {
     step: Duration::from_secs(8),
     window: Duration::from_secs(12),
 };
+impl Limits {
+    /// For one answer of the browser: less than a step, so that the error names the call that got none.
+    fn answer(&self) -> Duration {
+        self.step - Duration::from_secs(1)
+    }
+}
 
 /// Each instance owns its profile: HARNESS_BROWSER_PROFILE, else `<HARNESS_HOME or ~/.harness>/browser-profile`.
 pub fn default_profile() -> Option<PathBuf> {
@@ -215,7 +221,7 @@ impl BrowserService {
                         active.store(keeper.is_none(), Ordering::Release);
                         let start_fut = tokio::time::timeout(
                             limits.start,
-                            Browser::start(profile.clone(), false, keeper.clone()),
+                            Browser::start(profile.clone(), false, keeper.clone(), limits),
                         );
                         let wait_cancel = async {
                             let notified = cancel_notify.notified();
@@ -519,9 +525,15 @@ struct Browser {
     pages: HashMap<String, page::Page>,
     active: HashMap<u64, String>,
     headed: bool,
+    limits: Limits,
 }
 impl Browser {
-    async fn start(profile: PathBuf, headed: bool, keeper: Option<Arc<dyn KeeperProcesses>>) -> Result<Self> {
+    async fn start(
+        profile: PathBuf,
+        headed: bool,
+        keeper: Option<Arc<dyn KeeperProcesses>>,
+        limits: Limits,
+    ) -> Result<Self> {
         page::prune_screenshots_dir(
             &profile.join("screenshots"),
             page::MAX_SCREENSHOT_FILES,
@@ -532,7 +544,7 @@ impl Browser {
         let mut guard = process::Starting(Some(process));
         let process = guard.0.as_mut().unwrap();
         let endpoint = process.endpoint(&profile).await?;
-        let cdp = Cdp::connect(&endpoint, Default::default(), Default::default()).await?;
+        let cdp = Cdp::connect(&endpoint, limits.answer(), Default::default(), Default::default()).await?;
         Self::configure(&cdp).await?;
         Ok(Self {
             cdp,
@@ -541,6 +553,7 @@ impl Browser {
             pages: Default::default(),
             active: Default::default(),
             headed,
+            limits,
         })
     }
     async fn configure(cdp: &Cdp) -> Result<()> {

@@ -35,6 +35,8 @@ pub(crate) struct Cdp {
     task: tokio::task::JoinHandle<()>,
     pub events: Arc<Mutex<Events>>,
     pub notify: Arc<Notify>,
+    /// The longest that an answer may take.
+    limit: Duration,
 }
 fn push(q: &mut VecDeque<Value>, v: Value) {
     let encoded = v.to_string();
@@ -86,14 +88,16 @@ async fn lookup(name: &str) -> std::io::Result<Vec<IpAddr>> {
 impl Cdp {
     pub(crate) async fn connect(
         endpoint: &str,
+        limit: Duration,
         known_domains: HashMap<String, HashSet<String>>,
         known_roots: HashMap<String, PathBuf>,
     ) -> Result<Self> {
         let (socket, _) = tokio_tungstenite::connect_async(endpoint).await.map_err(|e| e.to_string())?;
-        Ok(Self::with_socket(socket, known_domains, known_roots))
+        Ok(Self::with_socket(socket, limit, known_domains, known_roots))
     }
     pub(super) fn with_socket<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
         socket: tokio_tungstenite::WebSocketStream<S>,
+        limit: Duration,
         mut known_domains: HashMap<String, HashSet<String>>,
         mut known_roots: HashMap<String, PathBuf>,
     ) -> Self {
@@ -169,7 +173,7 @@ impl Cdp {
                                     }
                                     Ok::<(),String>(())
                                 };
-                                let attach_state = match tokio::time::timeout(Duration::from_secs(5),init).await {
+                                let attach_state = match tokio::time::timeout(limit,init).await {
                                     Ok(Ok(())) => AttachState::Ready,
                                     Ok(Err(err)) => AttachState::Failed(err),
                                     Err(_) => AttachState::Failed("CDP target initialization timed out".into()),
@@ -250,14 +254,14 @@ impl Cdp {
                 let _ = reply.send(Err("CDP connection closed".into()));
             }
         });
-        Self { tx, task, events, notify }
+        Self { tx, task, events, notify, limit }
     }
     pub(crate) async fn call(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send((method.into(), params, session.map(str::to_owned), tx))
             .map_err(|_| "CDP worker closed".to_owned())?;
-        tokio::time::timeout(Duration::from_secs(7), rx)
+        tokio::time::timeout(self.limit, rx)
             .await
             .map_err(|_| format!("CDP timeout: {method}; execution may have happened, do not replay automatically"))?
             .map_err(|_| "CDP connection closed".to_owned())?
@@ -317,6 +321,7 @@ mod tests {
 
         let cdp = Cdp::with_socket(
             WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            Duration::from_secs(30),
             Default::default(),
             Default::default(),
         );
@@ -392,6 +397,7 @@ mod tests {
 
         let cdp = Cdp::with_socket(
             WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            Duration::from_secs(30),
             Default::default(),
             Default::default(),
         );
@@ -443,6 +449,7 @@ mod tests {
 
         let cdp = Cdp::with_socket(
             WebSocketStream::from_raw_socket(client, Role::Client, None).await,
+            Duration::from_secs(30),
             Default::default(),
             Default::default(),
         );
