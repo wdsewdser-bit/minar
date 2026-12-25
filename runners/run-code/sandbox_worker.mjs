@@ -1095,3 +1095,5 @@ parentPort?.on("message", (msg) => {
       break;
   }
 });
+
+sendToParent({ type: "ready" });

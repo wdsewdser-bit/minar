@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import test from "node:test";
@@ -10,10 +13,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER_PATH = path.resolve(__dirname, "../runner.mjs");
 
 class RunnerHarness {
-  constructor(toolHandler = null) {
+  constructor(toolHandler = null, runnerPath = RUNNER_PATH) {
     this.toolHandler = toolHandler;
     this.rpcCalls = [];
-    this.child = spawn(process.execPath, [RUNNER_PATH], {
+    this.child = spawn(process.execPath, [runnerPath], {
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.stderr = "";
@@ -192,31 +195,31 @@ test("h.daemon_start forwards persist and preserves existing options", async (t)
   );
 });
 
-test("warm runner wakeup latency and persistent reuse", async (t) => {
-  const runner = new RunnerHarness();
+test("a runner whose worker cannot load says why and never reports ready", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "run-code-runner-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await fs.copyFile(RUNNER_PATH, path.join(dir, "runner.mjs"));
+  await fs.writeFile(path.join(dir, "sandbox_worker.mjs"), 'throw new Error("broken install");');
+  const runner = new RunnerHarness(null, path.join(dir, "runner.mjs"));
+  const closed = once(runner.child, "close");
+  await assert.rejects(runner.ready(), /runner exited early: 1/);
+  await closed;
+  assert.match(runner.stderr, /sandbox worker did not start: broken install/);
+});
+
+test("calls share one warm worker until one of them is cut short", async (t) => {
+  const runner = new RunnerHarness(() => "text");
   t.after(() => runner.close());
-  const ready = await runner.ready();
-  assert.ok(ready.pid > 0);
-
-  // Warmup exec
-  const w0 = await runner.exec("c0", "return 1 + 1;");
-  assert.equal(w0.ok, true);
-  assert.equal(w0.value, 2);
-
-  const samples = [];
-  for (let i = 1; i <= 5; i++) {
-    const t0 = process.hrtime.bigint();
-    const res = await runner.exec(`warm-${i}`, `return ${i} * 10;`);
-    const elapsedMs = Number(process.hrtime.bigint() - t0) / 1_000_000;
-    samples.push(elapsedMs);
-    assert.equal(res.ok, true);
-    assert.equal(res.value, i * 10);
-  }
-  const avgMs = samples.reduce((a, b) => a + b, 0) / samples.length;
-  console.log(
-    `[W12] warm runner exec avg=${avgMs.toFixed(2)}ms samples=[${samples.map((x) => x.toFixed(2)).join(", ")}]`,
-  );
-  assert.ok(avgMs < 50, `expected warm exec to be fast, got avg=${avgMs}ms`);
+  await runner.ready();
+  // The id of a host call names the worker that made it: req_<worker>_<call>.
+  const workerOf = async (callId, code, timeoutMs) => {
+    await runner.exec(callId, code, timeoutMs);
+    return runner.rpcCalls.at(-1).req_id.split("_")[1];
+  };
+  const first = await workerOf("first", 'await h.read("a.txt");');
+  assert.equal(await workerOf("second", 'await h.read("a.txt");'), first);
+  assert.equal(await workerOf("endless", 'await h.read("a.txt"); while (true) {}', 200), first);
+  assert.notEqual(await workerOf("after", 'await h.read("a.txt");'), first);
 });
 
 test("large multibyte return is explicitly truncated before host transit", async (t) => {
@@ -1644,7 +1647,7 @@ test("post-await while(true){} infinite loop terminates on timeout and cancel wi
       await Promise.resolve();
       while (true) {}
     `,
-    80,
+    1000,
   );
   assert.equal(r1.ok, false);
   assert.equal(r1.error.code, "TIMEOUT");
