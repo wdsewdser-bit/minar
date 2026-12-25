@@ -253,7 +253,7 @@ impl ProviderRegistry {
         }
         // A new run owns the bridge that it has registered: it must not be closed here.
         if !state.active_subagents.lock().expect("active subagents").contains(id) {
-            self.agy_mcp().unregister_session(id);
+            self.bridge_mcp().unregister_session(id);
             if let Some(bridge) = self.claude_bridge() {
                 bridge.close_session(id);
             }

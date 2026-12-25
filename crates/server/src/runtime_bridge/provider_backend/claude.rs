@@ -1,7 +1,7 @@
 //! A step over the Claude bridge: the Agent SDK, or the interactive CLI on the subscription of the user.
 
 use super::*;
-use crate::agy_mcp::{window::WindowTurn, PinnedBridgeCatalog};
+use crate::bridge_mcp::{window::WindowTurn, PinnedBridgeCatalog};
 use harness_providers::{claude_bridge::ClaudeContextHandoff, ClaudeChannel};
 use harness_runtime::{ContextSpecPayload, TurnInputControl};
 use harness_types::{events::ContextActivationReason, UsageBillingProfile};
@@ -95,24 +95,24 @@ struct TurnTools {
 impl TurnTools {
     fn pin(step: &Step, request: &mut PreparedRequest, interactive: bool, agent_turn: bool) -> StepResult<Self> {
         let protocol_error = |message| ProviderError::Protocol { message };
-        let (plan, sid, agy_mcp) = (&step.plan, &step.ids.session, &step.plan.agy_mcp);
-        let (endpoint, token, workspace) = agy_mcp.session_env(sid).map_err(protocol_error)?;
+        let (plan, sid, bridge_mcp) = (&step.plan, &step.ids.session, &step.plan.bridge_mcp);
+        let (endpoint, token, workspace) = bridge_mcp.session_env(sid).map_err(protocol_error)?;
         let child = step.child.as_ref().and_then(|child| child.claude.as_ref());
         let team_member = !interactive && child.is_some_and(|child| child.team);
         let team_lead = !interactive && step.child.as_ref().is_some_and(|child| child.team_lead);
         let team_root = !interactive && step.ultra_root;
-        agy_mcp.set_team_access(sid, team_root, team_member, team_lead);
+        bridge_mcp.set_team_access(sid, team_root, team_member, team_lead);
         if team_root || team_member {
-            agy_mcp.set_team_dispatcher(sid, &plan.dispatcher);
+            bridge_mcp.set_team_dispatcher(sid, &plan.dispatcher);
         }
 
         let fork = child.and_then(|child| child.fork_catalog.as_ref());
         let schema = &request.tools_schema;
         let catalog = match (fork, child) {
-            (Some(parent), _) => agy_mcp.adopt_catalog(sid, parent).map(|()| parent.clone()),
-            (None, Some(_)) => agy_mcp.pin_tools(sid, schema),
-            (None, None) if interactive => agy_mcp.pin_turn_tools(sid, schema, plan.claude_supports_effort),
-            (None, None) => agy_mcp.pin_claude_turn_tools(sid, schema, plan.claude_supports_effort),
+            (Some(parent), _) => bridge_mcp.adopt_catalog(sid, parent).map(|()| parent.clone()),
+            (None, Some(_)) => bridge_mcp.pin_tools(sid, schema),
+            (None, None) if interactive => bridge_mcp.pin_turn_tools(sid, schema, plan.claude_supports_effort),
+            (None, None) => bridge_mcp.pin_claude_turn_tools(sid, schema, plan.claude_supports_effort),
         }
         .map_err(protocol_error)?;
 
@@ -128,12 +128,12 @@ impl TurnTools {
                 && (agent_turn || plan.auto_handoff.is_some())
         });
         let pinned = hands_over.and_then(|features| {
-            agy_mcp.pin_claude_window(sid, &catalog, mistake_notes).map(|(id, trial)| (features, id, trial))
+            bridge_mcp.pin_claude_window(sid, &catalog, mistake_notes).map(|(id, trial)| (features, id, trial))
         });
         let mut window_catalog = None;
         let window = match pinned {
             Some((features, id, mistake_trial)) => {
-                window_catalog = agy_mcp.pinned_catalog(sid, &id);
+                window_catalog = bridge_mcp.pinned_catalog(sid, &id);
                 let turn = WindowTurn::new(
                     id,
                     sid.clone(),
@@ -182,12 +182,12 @@ impl TurnTools {
         input_control: Arc<TurnInputControl>,
         cancel: &CancellationToken,
     ) -> StepResult<(ClaudeMcpSessionEnv, Option<String>)> {
-        let agy_mcp = Arc::clone(&step.plan.agy_mcp);
+        let bridge_mcp = Arc::clone(&step.plan.bridge_mcp);
         let child = step.child.as_ref().and_then(|child| child.claude.as_ref());
         let interactive = claude.channel() == ClaudeChannel::InteractiveCli;
         // A managed child needs the same short-lived call identity as its parent, so that an Ultra lead that waits for
         // a member can attach again after a hot switch. It still has no input boundary of its own.
-        let managed_child = child.is_some() && claude.supports_hot_attach() && agy_mcp.hot_managed_callbacks();
+        let managed_child = child.is_some() && claude.supports_hot_attach() && bridge_mcp.hot_managed_callbacks();
         let scope = if interactive || (step.child.is_some() && !managed_child) {
             None
         } else {
@@ -216,10 +216,10 @@ impl TurnTools {
                 .collect(),
             endpoint: self.endpoint.clone(),
             token: scope.as_ref().map_or_else(|| self.token.clone(), |(secret, _)| secret.clone()),
-            tool_activity: agy_mcp.tool_activity(&sid),
+            tool_activity: bridge_mcp.tool_activity(&sid),
             on_turn_tool_cancel: Some(Arc::new(move |tool_cancel| {
-                agy_mcp.bind_bridge_turn(&sid, run.clone(), &cancel, tool_cancel, scope.clone());
-                agy_mcp.set_bridge_window(&sid, window.clone());
+                bridge_mcp.bind_bridge_turn(&sid, run.clone(), &cancel, tool_cancel, scope.clone());
+                bridge_mcp.set_bridge_window(&sid, window.clone());
             })),
         };
         Ok((env, input_boundary))

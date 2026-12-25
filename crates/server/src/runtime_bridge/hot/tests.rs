@@ -61,7 +61,7 @@ fn old_brain() -> Fixture {
     let f = Fixture::new();
     f.service.registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
     let weak = Arc::downgrade(&f.service);
-    f.service.registry.agy_mcp().set_hot_deployer(move |sid, _| {
+    f.service.registry.bridge_mcp().set_hot_deployer(move |sid, _| {
         let weak = weak.clone();
         Box::pin(async move {
             weak.upgrade().unwrap().hot_arm_session(&sid, DEPLOY).await?;

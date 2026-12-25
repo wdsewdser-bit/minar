@@ -81,7 +81,7 @@ pub(in crate::runtime_bridge) struct ClaudeChild {
     pub team: bool,
     pub team_resume: bool,
     pub max_rollovers: u64,
-    pub fork_catalog: Option<crate::agy_mcp::PinnedBridgeCatalog>,
+    pub fork_catalog: Option<crate::bridge_mcp::PinnedBridgeCatalog>,
     pub readonly: bool,
     pub parent_browser_enabled: bool,
 }
@@ -91,7 +91,7 @@ impl Execution {
     pub(super) fn new(
         recipe: &ActorRecipe,
         resident: bool,
-        fork_catalog: Option<crate::agy_mcp::PinnedBridgeCatalog>,
+        fork_catalog: Option<crate::bridge_mcp::PinnedBridgeCatalog>,
         meter: Option<ChildUsageMeter>,
         partial: SubagentPartialState,
     ) -> Self {

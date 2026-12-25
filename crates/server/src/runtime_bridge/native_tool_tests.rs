@@ -541,7 +541,7 @@ async fn native_bash_auto_background_job_wakes_model_with_full_output() {
     .expect("native bash should start a child");
     assert!(!jobs.is_bridge_background(&job.job_id));
     tokio::time::pause();
-    tokio::time::advance(crate::agy_mcp::jobs::auto_background_after()).await;
+    tokio::time::advance(crate::bridge_mcp::jobs::auto_background_after()).await;
     tokio::time::resume();
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(30), turn).await.unwrap().unwrap().unwrap().status,
@@ -903,13 +903,13 @@ async fn native_write_sets_checkpoint_applied_writes() {
     let f = Fixture::new();
     let sid = f.create();
     let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
-    f.service.registry.agy_mcp.register_session(&sid, f._dir.path().to_owned(), runner).unwrap();
+    f.service.registry.bridge_mcp.register_session(&sid, f._dir.path().to_owned(), runner).unwrap();
     let result = ToolExecResult {
         applied_file_changes: 1,
         preflight_status: Some(PreflightCompileStatus::Skipped),
         ..ToolExecResult::ok_readonly("written")
     };
-    f.service.registry.agy_mcp.record_completed_for_test(&sid, CallId::new("write"), "write".into(), result);
+    f.service.registry.bridge_mcp.record_completed_for_test(&sid, CallId::new("write"), "write".into(), result);
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "written".into() }]);
     f.service
         .turn_send(

@@ -41,7 +41,7 @@ pub enum HotDetachError {
 #[derive(Serialize, Deserialize)]
 struct Parked {
     actor: ActorHandoff,
-    mcp: crate::agy_mcp::HotMcpSession,
+    mcp: crate::bridge_mcp::HotMcpSession,
     supervisor: Supervisor,
 }
 

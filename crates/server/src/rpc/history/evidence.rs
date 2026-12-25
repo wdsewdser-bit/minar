@@ -2,7 +2,7 @@
 //! Read the note, its immutable provenance, and its source in one snapshot.
 //! No path/anchor reads, actor calls, model, tool execution or transcript replay.
 use super::{Projection, Source, ITEM_BYTES};
-use crate::{agy_mcp::window::ledger_evidence, Error};
+use crate::{bridge_mcp::window::ledger_evidence, Error};
 use harness_store::{Store, StoreError};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};

@@ -100,7 +100,7 @@ async fn warn(dispatcher: &Dispatcher, session_id: &str, run_id: &str, payload: 
 
 /// Puts the Ultra rules last in the system layers if the session runs in Ultra mode, and says whether it does.
 pub(super) fn append_ultra_rules(request: &mut PreparedRequest, store: Option<&Store>) -> bool {
-    let enabled = store.is_some_and(|store| crate::agy_mcp::team::ultra_enabled(store, request.session_id.as_str()));
+    let enabled = store.is_some_and(|store| crate::bridge_mcp::team::ultra_enabled(store, request.session_id.as_str()));
     place_ultra_rules(request, enabled);
     enabled
 }
@@ -461,7 +461,7 @@ impl RuntimeBackend for SessionBackend {
         self.registry.capability_table().resolve(provider.as_str(), &entry.kind, model).map(|cap| cap.max_output_tokens)
     }
     fn take_completed_tools(&self, session: &SessionId) -> Vec<(CallId, String, ToolExecResult)> {
-        self.registry.agy_mcp.take_completed(session.as_str())
+        self.registry.bridge_mcp.take_completed(session.as_str())
     }
     fn session_data_bytes(&self, session: &SessionId) -> u64 {
         self.registry.agy_bridge().map(|b| b.session_data_bytes(session.as_str())).unwrap_or(0)

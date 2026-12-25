@@ -93,7 +93,7 @@ fn ledger_schema_advertises_the_validator_utf8_byte_boundaries() {
 #[tokio::test]
 async fn native_window_standalone_agy_child_persists_and_rebuilds_ledger() {
     let (dir, fixture) = fixture();
-    let server = AgyMcpServer::new();
+    let server = BridgeMcpServer::new();
     let token = server
         .register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()))
         .unwrap();

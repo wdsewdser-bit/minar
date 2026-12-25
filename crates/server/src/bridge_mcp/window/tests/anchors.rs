@@ -1,7 +1,7 @@
 //! The excerpts of files that an entry of the ledger points to.
 
 use super::*;
-use crate::agy_mcp::window::anchors::ANCHOR_BYTES;
+use crate::bridge_mcp::window::anchors::ANCHOR_BYTES;
 
 fn anchor_entry(task: &str, path: &str, text: &str, rev: Option<&str>) -> Value {
     let mut anchor = json!({"path": path, "text": text});

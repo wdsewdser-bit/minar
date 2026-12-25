@@ -21,7 +21,7 @@ impl RuntimeService {
             }
         }
         self.resume_frozen_commands();
-        self.registry.agy_mcp().hot_set_admission(true);
+        self.registry.bridge_mcp().hot_set_admission(true);
         self.registry.hot_release_children();
 
         // Release is the same actor command for native arms and Claude fences.

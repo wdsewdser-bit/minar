@@ -5,7 +5,7 @@ use crate::runtime_bridge::test_support::Fixture;
 async fn hot_epilogue_reports_active_api_actor_before_finalization() {
     let f = Fixture::new();
     let sid = f.create();
-    f.service.registry.agy_mcp().set_hot_deployer(|_, _| Box::pin(async { Err("not invoked".into()) }));
+    f.service.registry.bridge_mcp().set_hot_deployer(|_, _| Box::pin(async { Err("not invoked".into()) }));
     let gate = Arc::new(tokio::sync::Notify::new());
     *f.model.pause_after_first.lock().unwrap() = Some(gate.clone());
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "running".into() }]);

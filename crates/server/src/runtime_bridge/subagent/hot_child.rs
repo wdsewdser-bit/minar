@@ -110,7 +110,7 @@ impl ProviderRegistry {
     pub(super) fn manages_child_handoffs(&self) -> bool {
         self.claude_bridge().is_some_and(|bridge| {
             bridge.supports_hot_attach() && bridge.channel() != harness_providers::ClaudeChannel::InteractiveCli
-        }) && self.agy_mcp().hot_managed_callbacks()
+        }) && self.bridge_mcp().hot_managed_callbacks()
     }
 
     pub(super) fn hot_foreground_id(&self, parent: &str, call: &CallId) -> Option<String> {
@@ -230,7 +230,7 @@ impl RuntimeService {
         let fork_catalog = recipe
             .fork_catalog
             .as_ref()
-            .map(|(id, tools)| crate::agy_mcp::PinnedBridgeCatalog { id: id.clone(), tools: tools.clone().into() });
+            .map(|(id, tools)| crate::bridge_mcp::PinnedBridgeCatalog { id: id.clone(), tools: tools.clone().into() });
         let execution = Arc::new(Execution::new(recipe, saved.resident, fork_catalog, meter, saved.partial.clone()));
         let context =
             reconstruct_session_context_from_events(&self.store, &SessionId::new(&id)).map_err(|e| e.to_string())?;

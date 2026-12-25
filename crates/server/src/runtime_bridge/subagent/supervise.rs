@@ -326,7 +326,7 @@ impl Watch<'_> {
         if !self.saved.recipe.settings.native_claude {
             return 0;
         }
-        let late = self.registry.agy_mcp().take_completed(&self.saved.child_id);
+        let late = self.registry.bridge_mcp().take_completed(&self.saved.child_id);
         late.into_iter().map(|(_, _, result)| result.applied_file_changes).sum()
     }
 

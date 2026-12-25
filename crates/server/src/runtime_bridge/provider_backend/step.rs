@@ -47,7 +47,7 @@ impl Step {
             if step.plan.auto_handoff.is_some() || step.plan.safety_switch {
                 return Err(ProviderError::Protocol { message: "Automatic handoff requires Claude SDK".into() });
             }
-            step.plan.agy_mcp.set_team_access(&step.ids.session, false, false, false);
+            step.plan.bridge_mcp.set_team_access(&step.ids.session, false, false, false);
         }
         Ok(step)
     }
@@ -71,7 +71,7 @@ impl Step {
         &self,
         request: &PreparedRequest,
         no_fork: Option<&str>,
-        catalog: Option<crate::agy_mcp::PinnedBridgeCatalog>,
+        catalog: Option<crate::bridge_mcp::PinnedBridgeCatalog>,
     ) {
         let snapshot = crate::cache_keepalive::ParentTurnSnapshot {
             provider_id: request.provider_id.0.clone(),
@@ -113,7 +113,7 @@ impl Step {
         if !visible {
             tool_images::downgrade(request);
         }
-        plan.agy_mcp.set_image_delivery(&self.ids.session, plan.store.clone(), visible);
+        plan.bridge_mcp.set_image_delivery(&self.ids.session, plan.store.clone(), visible);
     }
 
     /// If this write fails, the request must not go out: a restart would send it a second time.

@@ -152,7 +152,7 @@ async fn history_mcp_missing_seq_only_suggests_readable_ids_in_this_session() {
             SELECT 'other-message','other','user',?1,?2,'',1,event_id FROM event WHERE stream_id='s' AND seq=?1", (gap, blob.blake3))?;
         Ok(())
     }).unwrap();
-    let server = AgyMcpServer::new();
+    let server = BridgeMcpServer::new();
     let token = server
         .register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()))
         .unwrap();

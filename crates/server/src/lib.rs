@@ -1,6 +1,6 @@
 //! The HTTP service: RPC with authentication on loopback, and on the addresses of the local network when it is switched on.
-pub mod agy_mcp;
 pub mod attachments;
+pub mod bridge_mcp;
 pub mod image_resolver;
 pub use harness_server_core::{
     auth, backend_build_commit, blocking, draining_response, lan, message_projection, prefetch_contract,

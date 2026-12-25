@@ -274,8 +274,8 @@ fn work_through_keeper(registry: &ProviderRegistry, endpoint: String, replaceabl
     if replaceable {
         registry.allow_background_breakaway();
         let address = endpoint.clone();
-        registry.agy_mcp().set_hot_keeper_endpoint(endpoint.clone());
-        registry.agy_mcp().set_hot_deployer(move |sid, release| {
+        registry.bridge_mcp().set_hot_keeper_endpoint(endpoint.clone());
+        registry.bridge_mcp().set_hot_deployer(move |sid, release| {
             let address = address.clone();
             Box::pin(async move { hot::queue_deploy(&address, &release, Some(&sid)).await.map_err(|e| e.to_string()) })
         });

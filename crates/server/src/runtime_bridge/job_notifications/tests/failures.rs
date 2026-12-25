@@ -165,7 +165,7 @@ async fn failed_wake_keeps_late_writes_revertible_without_acknowledging_receipt(
 
     let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
     *runner.policy_id.lock().unwrap() = "auto_approve".into();
-    let scope = crate::agy_mcp::jobs::RunningJob {
+    let scope = crate::bridge_mcp::jobs::RunningJob {
         queue: Default::default(),
         id: job.clone(),
         origin: RunId::new("before-B"),
@@ -174,7 +174,7 @@ async fn failed_wake_keeps_late_writes_revertible_without_acknowledging_receipt(
         full_output: Default::default(),
         exec_status: Default::default(),
     };
-    let result = crate::agy_mcp::jobs::RUNNING_JOB.scope(scope, runner.execute(CallId::new("late-write"),"run_code".into(),json!({"code":"return await h.write('late.txt', 'before B');","rationale":"Verify restoration of a journalled file written before the checkpoint"}), CancellationToken::new())).await;
+    let result = crate::bridge_mcp::jobs::RUNNING_JOB.scope(scope, runner.execute(CallId::new("late-write"),"run_code".into(),json!({"code":"return await h.write('late.txt', 'before B');","rationale":"Verify restoration of a journalled file written before the checkpoint"}), CancellationToken::new())).await;
 
     assert_eq!(result.applied_file_changes, 1, "{}", result.output);
 
@@ -256,7 +256,7 @@ async fn queued_user_checkpoint_follows_failed_wake_and_keeps_its_write() {
     assert!(jobs.promote(&job).unwrap());
     let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
     *runner.policy_id.lock().unwrap() = "auto_approve".into();
-    let scope = crate::agy_mcp::jobs::RunningJob {
+    let scope = crate::bridge_mcp::jobs::RunningJob {
         queue: Default::default(),
         id: job.clone(),
         origin: RunId::new("before-wake"),
@@ -265,7 +265,7 @@ async fn queued_user_checkpoint_follows_failed_wake_and_keeps_its_write() {
         full_output: Default::default(),
         exec_status: Default::default(),
     };
-    let result = crate::agy_mcp::jobs::RUNNING_JOB.scope(scope, runner.execute(CallId::new("wake-write"), "run_code".into(),
+    let result = crate::bridge_mcp::jobs::RUNNING_JOB.scope(scope, runner.execute(CallId::new("wake-write"), "run_code".into(),
         json!({"code":"return await h.write('wake.txt', 'keep this');","rationale":"Journal a background write before the wake starts"}), CancellationToken::new())).await;
     assert_eq!(result.applied_file_changes, 1, "{}", result.output);
     let release = Arc::new(tokio::sync::Notify::new());

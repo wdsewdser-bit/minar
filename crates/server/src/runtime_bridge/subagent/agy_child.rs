@@ -19,7 +19,7 @@ impl SessionToolRunner {
             }
             Err(error) => return api::Report::error(error),
         }
-        let mcp = registry.agy_mcp();
+        let mcp = registry.bridge_mcp();
         if let Err(error) = mcp.register_session(child_id, self.workspace_root.clone(), Arc::new(runner)) {
             return api::Report::error(error.to_string());
         }
@@ -286,15 +286,15 @@ impl SessionToolRunner {
             tools_schema: schema.clone(),
             max_output_tokens: 2048,
         });
-        let activity = registry.agy_mcp().tool_activity(child_id);
+        let activity = registry.bridge_mcp().tool_activity(child_id);
         let agy = registry.agy_bridge().ok_or("AGY bridge unavailable")?;
-        let (endpoint, token, _) = registry.agy_mcp().session_env(child_id)?;
+        let (endpoint, token, _) = registry.bridge_mcp().session_env(child_id)?;
         let agy_model = registry.expand_wire_model(provider_id, &entry.kind, model_id, thinking);
         let catalog = match &route.fork {
-            Some(fork) => registry.agy_mcp().pin_turn_tools(child_id, schema, fork.supports_effort)?,
-            None => registry.agy_mcp().pin_tools(child_id, schema)?,
+            Some(fork) => registry.bridge_mcp().pin_turn_tools(child_id, schema, fork.supports_effort)?,
+            None => registry.bridge_mcp().pin_tools(child_id, schema)?,
         };
-        let (catalog, window) = registry.agy_mcp().pin_agy_window(
+        let (catalog, window) = registry.bridge_mcp().pin_agy_window(
             child_id,
             catalog,
             run_id.to_owned(),
@@ -303,10 +303,10 @@ impl SessionToolRunner {
             registry.model_window(provider_id, model_id),
             false,
         );
-        registry.agy_mcp().set_bridge_window(child_id, window.clone());
+        registry.bridge_mcp().set_bridge_window(child_id, window.clone());
         // Interrupting a turn cancels its token, so every turn gets its own.
         let turn_env = |tool_cancel: CancellationToken| {
-            registry.agy_mcp().set_turn_cancel(child_id, tool_cancel.clone());
+            registry.bridge_mcp().set_turn_cancel(child_id, tool_cancel.clone());
             AgyMcpSessionEnv {
                 catalog_id: Some(catalog.id.clone()),
                 tool_definitions: catalog.tools.clone(),
@@ -314,7 +314,7 @@ impl SessionToolRunner {
                 token: token.clone(),
                 tool_cancel: Some(tool_cancel),
                 on_turn_tool_cancel: None,
-                tool_activity: registry.agy_mcp().tool_activity(child_id),
+                tool_activity: registry.bridge_mcp().tool_activity(child_id),
             }
         };
 
@@ -465,7 +465,7 @@ impl SessionToolRunner {
             checkpoints::persist_backend_resume(&self.store, &entry.kind, child_id, &conv_id, run_id);
         }
         let mut blocker = None;
-        for (_, _, result) in registry.agy_mcp().take_completed(child_id) {
+        for (_, _, result) in registry.bridge_mcp().take_completed(child_id) {
             *total_changes += result.applied_file_changes;
             if blocker.is_none() {
                 blocker = result.reported_stop().map(|(_, _, reason)| reason);

@@ -146,7 +146,7 @@ impl<'a> Fence<'a> {
         serde_json::to_vec(&Manifest {
             version: if held { WITH_HELD_CALLS } else { HOT_HANDOFF_VERSION },
             deploy: self.deploy,
-            mcp_port: service.registry.agy_mcp().hot_port(),
+            mcp_port: service.registry.bridge_mcp().hot_port(),
             turns,
             native_turns,
             keeper_tools,
@@ -199,7 +199,7 @@ impl<'a> Fence<'a> {
         while !self.hold.arm_all().await {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let mcp = self.service.registry.agy_mcp();
+        let mcp = self.service.registry.bridge_mcp();
         mcp.hot_begin_handoff(self.deploy);
         let kept = self.hold.park_all().await;
         mcp.hot_set_admission(false);
@@ -264,7 +264,7 @@ impl<'a> Fence<'a> {
     async fn describe_claude(&self, sid: &str, handle: &SessionActorHandle) -> Hot<Parked> {
         let service = self.service;
         let actor = self.actor_state(handle).await?.ok_or("parked actor ended before snapshot")?;
-        let mcp = service.registry.agy_mcp().snapshot_hot_session(sid).await?;
+        let mcp = service.registry.bridge_mcp().snapshot_hot_session(sid).await?;
         let supervisor = match service.registry.hot_child_snapshot(sid) {
             Some(child) => Supervisor::Child { child },
             None => {

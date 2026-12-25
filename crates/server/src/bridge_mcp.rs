@@ -187,7 +187,7 @@ fn mcp_definition(tool: &Value) -> Value {
     })
 }
 
-struct AgyMcpInner {
+struct BridgeMcpInner {
     sessions: Mutex<HashMap<String, SessionMcpRegistration>>,
     token_index: Mutex<HashMap<String, String>>,
     endpoint: Mutex<Option<String>>,
@@ -201,8 +201,8 @@ struct AgyMcpInner {
 
 /// 进程内 loopback HTTP 服务端：把 MCP 工具调用转发给对应会话的 `ToolRunner`。
 #[derive(Clone)]
-pub struct AgyMcpServer {
-    inner: Arc<AgyMcpInner>,
+pub struct BridgeMcpServer {
+    inner: Arc<BridgeMcpInner>,
 }
 
 // Fetch's bad-port table (https://fetch.spec.whatwg.org/#port-blocking).
@@ -228,20 +228,20 @@ fn bind_fetch_listener<L>(
     }
 }
 
-impl Default for AgyMcpServer {
+impl Default for BridgeMcpServer {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl AgyMcpServer {
+impl BridgeMcpServer {
     pub fn new() -> Self {
         Self::with_auto_background(jobs::auto_background_after())
     }
 
     fn with_auto_background(auto_after: std::time::Duration) -> Self {
         Self {
-            inner: Arc::new(AgyMcpInner {
+            inner: Arc::new(BridgeMcpInner {
                 sessions: Mutex::new(HashMap::new()),
                 token_index: Mutex::new(HashMap::new()),
                 endpoint: Mutex::new(None),
@@ -273,7 +273,7 @@ impl AgyMcpServer {
             return Err("invalid fixed MCP port".into());
         }
         let rt = tokio::runtime::Handle::try_current()
-            .map_err(|_| "tokio runtime not active for AgyMcpServer".to_owned())?;
+            .map_err(|_| "tokio runtime not active for BridgeMcpServer".to_owned())?;
         let (std_listener, addr) = bind_fetch_listener(|| {
             let listener = std::net::TcpListener::bind(("127.0.0.1", pinned_port.unwrap_or(0)))?;
             let addr = listener.local_addr()?;
@@ -945,7 +945,7 @@ struct McpToolRequest {
 
 type McpHttpReply = (StatusCode, Json<Value>);
 
-fn authorized_session(inner: &AgyMcpInner, headers: &HeaderMap) -> Result<SessionMcpRegistration, McpHttpReply> {
+fn authorized_session(inner: &BridgeMcpInner, headers: &HeaderMap) -> Result<SessionMcpRegistration, McpHttpReply> {
     let unauthorized =
         |output| (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "is_error": true, "output": output})));
     let token = headers
@@ -970,7 +970,7 @@ fn authorized_session(inner: &AgyMcpInner, headers: &HeaderMap) -> Result<Sessio
 }
 
 async fn handle_input_boundary(
-    State(inner): State<Arc<AgyMcpInner>>,
+    State(inner): State<Arc<BridgeMcpInner>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, McpHttpReply> {
     let reg = authorized_session(&inner, &headers)?;
@@ -989,7 +989,7 @@ async fn handle_input_boundary(
 }
 
 async fn handle_mcp_catalog(
-    State(inner): State<Arc<AgyMcpInner>>,
+    State(inner): State<Arc<BridgeMcpInner>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, McpHttpReply> {
     let reg = authorized_session(&inner, &headers)?;
@@ -1008,7 +1008,7 @@ async fn handle_mcp_catalog(
 }
 
 async fn handle_mcp_tool(
-    State(inner): State<Arc<AgyMcpInner>>,
+    State(inner): State<Arc<BridgeMcpInner>>,
     headers: HeaderMap,
     Json(req): Json<McpToolRequest>,
 ) -> McpHttpReply {
@@ -1026,7 +1026,7 @@ async fn handle_mcp_tool(
 }
 
 async fn execute_mcp_tool(
-    inner: &AgyMcpInner,
+    inner: &BridgeMcpInner,
     reg: &SessionMcpRegistration,
     headers: &HeaderMap,
     req: McpToolRequest,
@@ -1373,7 +1373,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
         let dispatcher = crate::Dispatcher::new(store.clone()).unwrap();
-        let first = AgyMcpServer::new();
+        let first = BridgeMcpServer::new();
         first.register_session("fixture", dir.path().into(), Arc::new(EchoToolRunner::default())).unwrap();
         let scope = "fixture-hot-token";
         let cancel = CancellationToken::new();
@@ -1425,7 +1425,7 @@ mod tests {
         let saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
         first.release_hot_listener().await.unwrap();
 
-        let next = AgyMcpServer::new();
+        let next = BridgeMcpServer::new();
         let throwaway =
             next.register_session("fixture", dir.path().into(), Arc::new(EchoToolRunner::default())).unwrap();
         assert_ne!(base, throwaway);
@@ -1459,7 +1459,7 @@ mod tests {
     #[tokio::test]
     async fn hot_mcp_deploy_uses_authenticated_claude_scope_even_with_fork_catalog() {
         let dir = tempfile::tempdir().unwrap();
-        let server = AgyMcpServer::new();
+        let server = BridgeMcpServer::new();
         let enqueues = Arc::new(Mutex::new(Vec::new()));
         let observed = enqueues.clone();
         server.set_hot_deployer(move |sid, path| {
@@ -1562,7 +1562,7 @@ mod tests {
                 })
             }
         }
-        let srv = AgyMcpServer::with_auto_background(std::time::Duration::from_millis(120));
+        let srv = BridgeMcpServer::with_auto_background(std::time::Duration::from_millis(120));
         let temp = tempfile::tempdir().unwrap();
         let store = harness_store::Store::open(harness_store::StoreConfig::new(temp.path())).unwrap();
         store.write_with(|tx, _| {
@@ -1862,7 +1862,7 @@ mod tests {
         let registry = harness_tools::JobRegistry::new(Some(store.clone()));
         registry.attach_session(harness_types::SessionId::new("jobs"), None);
         let runner = Arc::new(HangingTool { jobs: registry, honor_cancel: true });
-        let srv = AgyMcpServer::new();
+        let srv = BridgeMcpServer::new();
         srv.register_session("jobs", PathBuf::from("."), runner.clone()).unwrap();
         let parent = CancellationToken::new();
         let mut ids = Vec::new();
@@ -1894,7 +1894,7 @@ mod tests {
 
     #[tokio::test]
     async fn pinned_catalog_includes_session_run_code_feature_notes() {
-        let srv = AgyMcpServer::new();
+        let srv = BridgeMcpServer::new();
         srv.register_session("extras", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
         let desc = |features: &harness_types::HarnessFeatures| {
             let pinned =
@@ -1914,7 +1914,7 @@ mod tests {
 
     #[tokio::test]
     async fn ultra_team_fork_keeps_sealed_catalog_and_rejects_team_actions() {
-        let srv = AgyMcpServer::new();
+        let srv = BridgeMcpServer::new();
         srv.register_session("root", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
         let token = srv.register_session("fork", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
         srv.set_disable_subagent("fork", true);
@@ -1956,7 +1956,7 @@ mod tests {
 
     #[tokio::test]
     async fn report_blocker_stops_native_step_after_recording_the_ok_result() {
-        let srv = AgyMcpServer::new();
+        let srv = BridgeMcpServer::new();
         let base_token =
             srv.register_session("blocked", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
         for sdk in [false, true] {
@@ -2001,7 +2001,7 @@ mod tests {
     async fn subagents_feature_off_hides_and_rejects_subagent_tool() {
         let mut classic = harness_types::HarnessFeatures::ultra_saver();
         classic.tool_surface_mode = harness_types::features::ToolSurfaceMode::ClassicTools;
-        let srv = AgyMcpServer::new();
+        let srv = BridgeMcpServer::new();
         let token = srv.register_session("s", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
         let names = |pinned: &PinnedBridgeCatalog| {
             pinned.tools.iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
@@ -2045,7 +2045,7 @@ mod tests {
 
     #[tokio::test]
     async fn catalog_matches_shared_schema_and_applies_session_capabilities() {
-        let srv = AgyMcpServer::new();
+        let srv = BridgeMcpServer::new();
         let token = srv.register_session("writable", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
         let auth = |token: &str| {
             let mut headers = HeaderMap::new();
@@ -2125,7 +2125,7 @@ mod tests {
 
     #[tokio::test]
     async fn retiring_subagent_revokes_tools_but_preserves_the_pinned_keeper_catalog() {
-        let srv = AgyMcpServer::new();
+        let srv = BridgeMcpServer::new();
         let sid = "keep-child";
         let token = srv.register_session(sid, PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
         srv.set_is_subagent(sid, true);
@@ -2154,7 +2154,7 @@ mod tests {
 
     #[tokio::test]
     async fn loopback_rejects_bad_token_and_forwards_allowed_tool() {
-        let srv = AgyMcpServer::new();
+        let srv = BridgeMcpServer::new();
         let tok = srv.register_session("s1", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
         let (ep, tok2, _) = srv.session_env("s1").unwrap();
         assert_eq!(tok, tok2);

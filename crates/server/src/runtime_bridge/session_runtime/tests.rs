@@ -137,7 +137,7 @@ async fn archiving_ends_the_runtime_of_all_descendants() {
     for sid in &family {
         assert_eq!(state_of(&f, sid).as_deref(), Some("archived"));
         assert!(f.service.live_handle(sid).is_none(), "{sid} still has its actor");
-        assert!(f.service.registry.agy_mcp().session_env(sid).is_err(), "{sid} can still call tools");
+        assert!(f.service.registry.bridge_mcp().session_env(sid).is_err(), "{sid} can still call tools");
     }
     f.shutdown().await;
 }

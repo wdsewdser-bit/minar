@@ -245,7 +245,7 @@ async fn subagent_claude_sdk_fork_rollovers_keep_private_ledger_and_resume_lates
     assert_eq!(budget_events[0]["request"], "force-after-budget");
     assert_eq!(budget_events[0]["native"], "child-native-5");
     assert_eq!(budget_events[0]["rollovers"], 4);
-    assert!(f.service.registry.agy_mcp().session_env(&child).is_err());
+    assert!(f.service.registry.bridge_mcp().session_env(&child).is_err());
     assert_eq!(
         load_backend_resume(&f.service.store, "claude-bridge", &child).unwrap().as_deref(),
         Some("child-native-5")

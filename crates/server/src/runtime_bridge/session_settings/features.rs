@@ -232,7 +232,7 @@ impl RuntimeService {
         if let Some(agy) = self.registry.agy_bridge() {
             agy.set_resident_enabled(session_id, features.agy_resident);
         }
-        let mcp = self.registry.agy_mcp();
+        let mcp = self.registry.bridge_mcp();
         mcp.set_subagents_enabled(session_id, features.enable_subagents);
         mcp.set_skeletal_handoff_enabled(session_id, features.enable_skeletal_handoff);
         let actor = self.sessions.lock().expect("sessions").get(session_id).map(|st| {

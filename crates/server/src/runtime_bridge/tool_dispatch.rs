@@ -38,14 +38,14 @@ pub(super) async fn off_worker<T: Send + 'static>(work: impl FnOnce() -> T + Sen
 #[derive(Clone, Default)]
 pub(super) struct ToolLane {
     gate: Arc<tokio::sync::Mutex<()>>,
-    owner: crate::agy_mcp::jobs::LaneOwner,
+    owner: crate::bridge_mcp::jobs::LaneOwner,
 }
 
 impl ToolLane {
     pub(super) async fn lock(
         &self,
         owner: &str,
-        queue: Option<&crate::agy_mcp::jobs::QueueWait>,
+        queue: Option<&crate::bridge_mcp::jobs::QueueWait>,
     ) -> tokio::sync::OwnedMutexGuard<()> {
         let guard = match self.gate.clone().try_lock_owned() {
             Ok(guard) => guard,
@@ -319,7 +319,7 @@ impl ToolRunner for SessionToolRunner {
         let Some(server) = self.window_server.upgrade() else {
             return self.execute_owned_turn(run, call_id, name, input, cancel, Some(control));
         };
-        let ordinary = (!crate::agy_mcp::window::tool(&name))
+        let ordinary = (!crate::bridge_mcp::window::tool(&name))
             .then(|| self.execute_owned_turn(run, call_id, name.clone(), input.clone(), cancel.clone(), Some(control)));
         server.api_tool(&self.session_id, run.as_str(), name, input, cancel, ordinary)
     }
@@ -357,11 +357,11 @@ impl ToolRunner for SessionToolRunner {
 }
 
 impl SessionToolRunner {
-    fn hot_native_deployer(&self) -> Option<crate::agy_mcp::hot::Deployer> {
+    fn hot_native_deployer(&self) -> Option<crate::bridge_mcp::hot::Deployer> {
         if self.is_subagent || self.api_child.is_some() || self.readonly_tool_access.is_some() {
             return None;
         }
-        self.subagent_registry.as_ref()?.upgrade()?.agy_mcp().hot_native_deployer()
+        self.subagent_registry.as_ref()?.upgrade()?.bridge_mcp().hot_native_deployer()
     }
 
     fn execute_owned_turn(
@@ -373,7 +373,7 @@ impl SessionToolRunner {
         cancel: CancellationToken,
         control: Option<Arc<harness_runtime::TurnInputControl>>,
     ) -> BoxFuture<ToolExecResult> {
-        use crate::agy_mcp::jobs;
+        use crate::bridge_mcp::jobs;
         if matches!(name.as_str(), "report_blocker" | "report_safety_block") {
             return self.execute(call_id, name, input, cancel);
         }
@@ -386,7 +386,7 @@ impl SessionToolRunner {
             let sid = self.session_id.clone();
             return Box::pin(async move {
                 match deploy {
-                    Some(deploy) => crate::agy_mcp::hot::enqueue_deploy(deploy, &sid, &input).await,
+                    Some(deploy) => crate::bridge_mcp::hot::enqueue_deploy(deploy, &sid, &input).await,
                     None => jobs::failure("deploy_hot is only available in a managed root session"),
                 }
             });
@@ -395,10 +395,10 @@ impl SessionToolRunner {
             let allowed = if self.is_subagent {
                 self.team_job.is_some()
             } else {
-                crate::agy_mcp::team::ultra_enabled(&self.store, &self.session_id)
+                crate::bridge_mcp::team::ultra_enabled(&self.store, &self.session_id)
             };
             let result = if allowed {
-                crate::agy_mcp::team::execute_for_actor(
+                crate::bridge_mcp::team::execute_for_actor(
                     &self.store,
                     &self.dispatcher,
                     &self.session_id,
@@ -446,7 +446,7 @@ impl SessionToolRunner {
                 let _active = child.activity.start();
                 let mut result = future.await;
                 if let Some(job) = artifact.filter(|_| !result.is_error) {
-                    if let Some(handle) = crate::agy_mcp::team::evidence_for_actor(
+                    if let Some(handle) = crate::bridge_mcp::team::evidence_for_actor(
                         &job.store,
                         &job.child,
                         &job.job,
@@ -515,18 +515,18 @@ impl SessionToolRunner {
             && (input.get("foreground_wait_ms").is_some() || input.get("background").is_some_and(|v| v != false))
         {
             return Box::pin(async {
-                crate::agy_mcp::jobs::failure("Background jobs are unavailable on this execution path")
+                crate::bridge_mcp::jobs::failure("Background jobs are unavailable on this execution path")
             });
         }
         if name == "job" {
             if self.bridge_job_registry().is_none() {
                 return Box::pin(async {
-                    crate::agy_mcp::jobs::failure("Background jobs are unavailable on this execution path")
+                    crate::bridge_mcp::jobs::failure("Background jobs are unavailable on this execution path")
                 });
             }
             let (store, sid, jobs) = (self.store.clone(), self.session_id.clone(), self.jobs.clone());
             return Box::pin(async move {
-                crate::agy_mcp::jobs::control_keyed_in_turn(
+                crate::bridge_mcp::jobs::control_keyed_in_turn(
                     Some(&store),
                     &sid,
                     &jobs,

@@ -55,7 +55,7 @@ impl Drop for UserSupervisorGuard<'_> {
 
 impl RuntimeService {
     fn tracks_hot_user_turns(&self) -> bool {
-        self.registry.agy_mcp().hot_native_deployer().is_some()
+        self.registry.bridge_mcp().hot_native_deployer().is_some()
             || self.registry.claude_bridge().is_some_and(|b| b.supports_hot_attach())
     }
 

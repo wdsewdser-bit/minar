@@ -647,7 +647,7 @@ impl RuntimeService {
         drop(gate);
         // A shell started before the checkpoint can still overwrite a restored file.
         let rewinds_files = plan.is_some_and(|req| req.mode != harness_types::rpc::RevertMode::ContextOnly);
-        self.registry.agy_mcp.cancel_background(sid, (!rewinds_files).then_some(&runs)).await?;
+        self.registry.bridge_mcp.cancel_background(sid, (!rewinds_files).then_some(&runs)).await?;
         if let Some(plan) = plan {
             let (store, plan) = (self.store.clone(), plan.clone());
             crate::blocking(move || {

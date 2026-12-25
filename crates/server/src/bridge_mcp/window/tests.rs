@@ -98,7 +98,7 @@ async fn active_window_fixture(
 }
 
 fn review_registration() -> SessionMcpRegistration {
-    let server = AgyMcpServer::new();
+    let server = BridgeMcpServer::new();
     server.register_session("s", std::env::temp_dir(), Arc::new(harness_runtime::fake::FakeToolRunner::new())).unwrap();
     let reg = server.inner.sessions.lock().unwrap().get("s").unwrap().clone();
     reg

@@ -69,7 +69,7 @@ fn needs_images(entries: &[Value]) -> bool {
 
 impl WindowTurn {
     /// The end of one complete tool batch on a native API window.
-    pub(in crate::agy_mcp) async fn boundary(
+    pub(in crate::bridge_mcp) async fn boundary(
         &self,
         reg: &SessionMcpRegistration,
         boundary: &WindowBoundary,
@@ -118,7 +118,7 @@ impl WindowTurn {
     }
 
     /// Open the next window's state and build its first message from the same sources as Claude's.
-    pub(in crate::agy_mcp) async fn switched(
+    pub(in crate::bridge_mcp) async fn switched(
         &self,
         reg: &SessionMcpRegistration,
         retained: &[(String, Value)],
@@ -584,7 +584,7 @@ impl WindowTurn {
 }
 
 pub(crate) async fn handle(
-    State(inner): axum::extract::State<Arc<AgyMcpInner>>,
+    State(inner): axum::extract::State<Arc<BridgeMcpInner>>,
     headers: HeaderMap,
     Json(args): Json<Value>,
 ) -> McpHttpReply {

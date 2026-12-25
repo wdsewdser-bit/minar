@@ -105,7 +105,7 @@ async fn deliver(registry: &ProviderRegistry, child: &RunningChild, text: String
             Err(error) => Outcome::Failed(error.to_string()),
         };
     }
-    let Some(actor) = registry.agy_mcp().session_actor(&child.id) else {
+    let Some(actor) = registry.bridge_mcp().session_actor(&child.id) else {
         return Outcome::Failed("它当前没有可以插话的回合".into());
     };
     let admitted = actor.admit_turn(TurnRequest::new(text), InputPolicy::Queue).await;

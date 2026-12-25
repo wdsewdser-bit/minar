@@ -62,11 +62,11 @@ fn pin_tools(
     cancel: CancellationToken,
 ) -> StepResult<(AgyMcpSessionEnv, PathBuf)> {
     let protocol_error = |message| ProviderError::Protocol { message };
-    let (sid, run, agy_mcp) = (step.ids.session.clone(), step.ids.run.clone(), Arc::clone(&step.plan.agy_mcp));
-    let (endpoint, token, workspace) = agy_mcp.session_env(&sid).map_err(protocol_error)?;
-    let catalog = agy_mcp.pin_turn_tools(&sid, &request.tools_schema, true).map_err(protocol_error)?;
+    let (sid, run, bridge_mcp) = (step.ids.session.clone(), step.ids.run.clone(), Arc::clone(&step.plan.bridge_mcp));
+    let (endpoint, token, workspace) = bridge_mcp.session_env(&sid).map_err(protocol_error)?;
+    let catalog = bridge_mcp.pin_turn_tools(&sid, &request.tools_schema, true).map_err(protocol_error)?;
     let (catalog, window) = match step.store() {
-        Some(store) => agy_mcp.pin_agy_window(
+        Some(store) => bridge_mcp.pin_agy_window(
             &sid,
             catalog,
             run.clone(),
@@ -84,11 +84,11 @@ fn pin_tools(
         endpoint,
         token,
         tool_cancel: None,
-        tool_activity: agy_mcp.tool_activity(&sid),
+        tool_activity: bridge_mcp.tool_activity(&sid),
         on_turn_tool_cancel: Some(Arc::new(move |tool_cancel| {
             let control = Some(input_control.clone());
-            agy_mcp.set_bridge_turn(&sid, run.clone(), &cancel, tool_cancel, control);
-            agy_mcp.set_bridge_window(&sid, window.clone());
+            bridge_mcp.set_bridge_turn(&sid, run.clone(), &cancel, tool_cancel, control);
+            bridge_mcp.set_bridge_window(&sid, window.clone());
         })),
     };
     Ok((env, workspace))

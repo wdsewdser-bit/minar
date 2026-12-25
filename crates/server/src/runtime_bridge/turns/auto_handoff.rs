@@ -35,8 +35,8 @@ pub(in crate::runtime_bridge) async fn consider_auto_handoff(
     input: &str,
     outcome: &harness_runtime::TurnOutcome,
 ) {
-    use crate::agy_mcp::window::AUTO_WAKE_DELAY;
-    let Some(window) = registry.agy_mcp.idle_claude_window(sid) else { return };
+    use crate::bridge_mcp::window::AUTO_WAKE_DELAY;
+    let Some(window) = registry.bridge_mcp.idle_claude_window(sid) else { return };
     let wake = match window.plan_auto_handoff(run, input, outcome.status, &outcome.assistant_text).await {
         Ok(Some(wake)) => wake,
         Ok(None) => {
@@ -58,13 +58,13 @@ pub(in crate::runtime_bridge) async fn consider_auto_handoff(
     // Serialize against user input acceptance and rewinds. Check again at delivery.
     let _gate = update_gate.lock().await;
     let queued = !rewinding.lock().expect("rewinding").contains(sid)
-        && registry.agy_mcp.idle_claude_window(sid).is_some_and(|w| Arc::ptr_eq(&w, &window))
+        && registry.bridge_mcp.idle_claude_window(sid).is_some_and(|w| Arc::ptr_eq(&w, &window))
         && wake.enqueue(store, sid).unwrap_or_else(|error| {
             eprintln!("automatic handoff enqueue for {sid}: {error}");
             false
         });
     if queued {
-        registry.agy_mcp.wake_jobs(sid);
+        registry.bridge_mcp.wake_jobs(sid);
     } else {
         observe_event(
             dispatcher,

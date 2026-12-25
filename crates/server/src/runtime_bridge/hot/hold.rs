@@ -5,7 +5,7 @@
 //! Once nothing runs any more, every turn is parked where it stands and its output is fenced.
 
 use super::*;
-use crate::agy_mcp::AgyMcpServer;
+use crate::bridge_mcp::BridgeMcpServer;
 use futures_util::future::join_all;
 use tokio::time::Instant;
 
@@ -19,7 +19,7 @@ pub(super) struct ClaudeHold {
     /// The session that asked for the switch. Its turn was armed when it did.
     deployer: Option<String>,
     bridge: Arc<ClaudeBridge>,
-    mcp: Arc<AgyMcpServer>,
+    mcp: Arc<BridgeMcpServer>,
     turns: Vec<HeldTurn>,
     /// What each turn waits for, for the message when the time is up.
     waiting: Mutex<BTreeMap<String, String>>,
@@ -38,7 +38,7 @@ impl ClaudeHold {
             deploy,
             deployer: deployer.filter(|(id, _)| *id == deploy).map(|(_, sid)| sid),
             bridge,
-            mcp: service.registry.agy_mcp(),
+            mcp: service.registry.bridge_mcp(),
             turns: Vec::new(),
             waiting: Mutex::default(),
         }

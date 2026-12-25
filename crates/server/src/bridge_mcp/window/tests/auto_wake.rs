@@ -1,7 +1,7 @@
 //! The turn that goes on by itself after a window with a high context.
 
 use super::*;
-use crate::agy_mcp::window::auto_wake::{allows_automatic_handoff, AUTO_WAKE_MAX_DEPTH};
+use crate::bridge_mcp::window::auto_wake::{allows_automatic_handoff, AUTO_WAKE_MAX_DEPTH};
 
 #[tokio::test]
 async fn automatic_handoff_requires_an_unambiguous_normal_end_and_latest_actionable_ledger() {

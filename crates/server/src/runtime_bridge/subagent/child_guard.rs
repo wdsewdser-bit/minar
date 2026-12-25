@@ -54,7 +54,7 @@ impl LiveChild {
         };
         if !keep || !self.registry.finish_child_cache(&self.id) {
             self.registry.clear_child_cache(&self.id);
-            self.registry.agy_mcp().unregister_session(&self.id);
+            self.registry.bridge_mcp().unregister_session(&self.id);
             if let Some(b) = self.registry.claude_bridge() {
                 b.close_session(&self.id);
             }

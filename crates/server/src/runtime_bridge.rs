@@ -179,7 +179,7 @@ pub struct ProviderRegistry {
     native_stream_tracker: Arc<harness_providers::keeper_http::NativeStreamTracker>,
     claude_bridge: Mutex<Option<Arc<ClaudeBridge>>>,
     claude_channel_write: Mutex<()>,
-    agy_mcp: Arc<crate::agy_mcp::AgyMcpServer>,
+    bridge_mcp: Arc<crate::bridge_mcp::BridgeMcpServer>,
     pub(crate) mcp_host: Arc<harness_tools::mcp::McpHost>,
     keeper_tools: Mutex<Option<keeper_tools::KeeperToolServices>>,
     background_on_session_end: Mutex<harness_tools::BackgroundOnSessionEnd>,
@@ -313,7 +313,7 @@ pub struct SessionToolRunner {
     team_job: Option<String>,
     api_child: Option<Arc<subagent::api::Execution>>,
     child_event_session_id: Option<String>,
-    window_server: std::sync::Weak<crate::agy_mcp::AgyMcpServer>,
+    window_server: std::sync::Weak<crate::bridge_mcp::BridgeMcpServer>,
     subagent_registry: Option<std::sync::Weak<ProviderRegistry>>,
     child_slots: Option<Arc<tokio::sync::Semaphore>>,
     child_override: Option<automation::ChildRouteOverride>,
@@ -546,7 +546,7 @@ impl RuntimeService {
         if let Err(error) = job_notifications::recover_bridge_jobs(&self.store, &self.dispatcher) {
             eprintln!("bridge job shutdown recovery failed: {error}");
         }
-        self.registry.agy_mcp.shutdown();
+        self.registry.bridge_mcp.shutdown();
         self.registry.mcp_host.shutdown();
     }
 

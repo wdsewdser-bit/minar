@@ -1,4 +1,4 @@
-use super::{authorized_session, AgyMcpInner, McpHttpReply, SessionMcpRegistration};
+use super::{authorized_session, BridgeMcpInner, McpHttpReply, SessionMcpRegistration};
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -365,7 +365,7 @@ pub(crate) fn evidence_for_actor(store: &Store, sid: &str, job: &str, call_id: &
 }
 
 pub(super) async fn delivery(
-    State(inner): State<Arc<AgyMcpInner>>,
+    State(inner): State<Arc<BridgeMcpInner>>,
     headers: HeaderMap,
     Json(args): Json<Value>,
 ) -> McpHttpReply {

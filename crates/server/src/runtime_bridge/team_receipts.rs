@@ -262,7 +262,7 @@ mod tests {
         let original_test = "def test_value(): assert True\n";
         std::fs::write(root.join("test_owner.py"), original_test).unwrap();
         std::fs::write(root.join("pytest.ini"), "[pytest]\n").unwrap();
-        let profile = crate::agy_mcp::team::card_spec(
+        let profile = crate::bridge_mcp::team::card_spec(
             "fixture",
             &json!({"acceptance":{
                 "kind":"named_test","cwd":".","exact_pytest":{

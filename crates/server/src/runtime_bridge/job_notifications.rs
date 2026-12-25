@@ -1,7 +1,7 @@
 //! Deliver the durable job-notification queue through the owning session actor.
 
 use super::*;
-use crate::agy_mcp::window::{AutoHandoff, AUTO_WAKE_KIND, AUTO_WAKE_PROMPT, AUTO_WAKE_VALID};
+use crate::bridge_mcp::window::{AutoHandoff, AUTO_WAKE_KIND, AUTO_WAKE_PROMPT, AUTO_WAKE_VALID};
 use harness_store::event_log::{append_in_tx, NewEvent};
 use harness_store::{meta, JobNotificationRecord};
 use harness_types::{

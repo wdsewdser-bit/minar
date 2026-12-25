@@ -162,7 +162,7 @@ async fn native_batch_boundary_forgets_a_child_report_already_read() {
     .await
     .expect("child report was not queued behind the running turn");
 
-    let mcp = f.service.registry.agy_mcp();
+    let mcp = f.service.registry.bridge_mcp();
     let control = Arc::new(harness_runtime::TurnInputControl::default());
     control.enqueue(false);
     mcp.bind_bridge_turn(

@@ -600,7 +600,7 @@ async fn a_running_native_subagent_reads_the_quota_notice_as_a_user_message() {
         events.iter().filter(|e| e["code"] == "QUOTA_CHILD_NOTICE").map(|e| e["state"].clone()).collect()
     };
     rt.quota_tick(now).unwrap();
-    let actor = rt.registry.agy_mcp().session_actor(&child).unwrap();
+    let actor = rt.registry.bridge_mcp().session_actor(&child).unwrap();
     tokio::time::timeout(Duration::from_secs(60), async {
         while actor.snapshot().await.unwrap().pending_turns == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1176,7 +1176,7 @@ async fn queued_dispatch_uses_invocation_origin_even_before_its_run_row_exists()
         .await;
     assert!(!result.is_error, "{}", result.output);
     let bridge = "actual-bridge-run";
-    let mcp = registry.agy_mcp();
+    let mcp = registry.bridge_mcp();
     mcp.set_bridge_turn(&sid, bridge.into(), &CancellationToken::new(), CancellationToken::new(), None);
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (endpoint, token, _) = mcp.session_env(&sid).unwrap();

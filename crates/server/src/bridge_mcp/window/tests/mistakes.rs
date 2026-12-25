@@ -130,7 +130,7 @@ async fn mistake_trial_enabled_tool_round_trips_through_real_native_handoff() {
 #[tokio::test]
 async fn automatic_window_mistake_note_persists_ledger_and_exposes_on_agy() {
     let (dir, _fixture) = fixture();
-    let server = AgyMcpServer::new();
+    let server = BridgeMcpServer::new();
     let _token = server
         .register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()))
         .unwrap();

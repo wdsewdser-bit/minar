@@ -25,7 +25,7 @@ async fn a_result_read_by_job_wait_is_not_delivered_mid_run() {
     let id = jobs.register_bridge_job(JobKind::Exec, "read mid-run".into(), CancelToken::new(), "detached-origin");
     assert!(jobs.promote(&id).unwrap());
     jobs.finish_job_with_result(&id, JobState::Succeeded, Some(0), vec![], None, Some("READ_COMMAND_OUTPUT".into()), 0);
-    let read = crate::agy_mcp::jobs::control(
+    let read = crate::bridge_mcp::jobs::control(
         Some(&f.service.store),
         &sid,
         &jobs,
@@ -73,7 +73,7 @@ async fn job_wait_returns_early_on_hot_drain_and_keeps_the_job_running() {
     assert!(jobs.promote(&id).unwrap());
     let wait = |jobs: JobRegistry, store: Store, sid: String, id: harness_types::JobId| {
         tokio::spawn(async move {
-            crate::agy_mcp::jobs::control(
+            crate::bridge_mcp::jobs::control(
                 Some(&store),
                 &sid,
                 &jobs,
@@ -158,7 +158,7 @@ async fn hot_keeper_daemon_terminal_wait_settles_notice_without_waking_owner() {
     let id = status.job_id.unwrap();
     let call = CallId::new("keeper-retry");
     let mut args = json!({"job_id":id,"action":"wait","wait_ms":1});
-    let timed = crate::agy_mcp::jobs::control_keyed_in_turn(
+    let timed = crate::bridge_mcp::jobs::control_keyed_in_turn(
         Some(&f.service.store),
         &sid,
         &jobs,
@@ -195,7 +195,7 @@ async fn hot_keeper_daemon_terminal_wait_settles_notice_without_waking_owner() {
     assert!(drain.pending(Scope::All).unwrap().is_empty());
 
     args["wait_ms"] = json!(1000);
-    let done = crate::agy_mcp::jobs::control_keyed_in_turn(
+    let done = crate::bridge_mcp::jobs::control_keyed_in_turn(
         Some(&f.service.store),
         &sid,
         &jobs,
@@ -239,7 +239,7 @@ async fn a_job_wait_ends_when_the_user_sends_a_message_and_marks_a_result_it_ret
     assert!(jobs.promote(&id).unwrap());
     let args = json!({"job_id":id,"action":"wait"});
     let control = harness_runtime::TurnInputControl::default();
-    let wait = crate::agy_mcp::jobs::control_in_turn(
+    let wait = crate::bridge_mcp::jobs::control_in_turn(
         Some(store),
         &sid,
         &jobs,
@@ -268,13 +268,13 @@ async fn a_job_wait_ends_when_the_user_sends_a_message_and_marks_a_result_it_ret
     assert_ne!(serde_json::from_str::<Value>(&pending.payload).unwrap()["result_read"], true);
     // A finished job's status tells the model what the notice would.
     let status = json!({"job_id":id,"action":"status"});
-    crate::agy_mcp::jobs::control(Some(store), &sid, &jobs, &status, CancellationToken::new()).await;
+    crate::bridge_mcp::jobs::control(Some(store), &sid, &jobs, &status, CancellationToken::new()).await;
     assert_eq!(
         serde_json::from_str::<Value>(&store.get_job_notification(&notice).unwrap().unwrap().payload).unwrap()
             ["result_read"],
         true
     );
-    let result = crate::agy_mcp::jobs::control(Some(store), &sid, &jobs, &args, CancellationToken::new()).await;
+    let result = crate::bridge_mcp::jobs::control(Some(store), &sid, &jobs, &args, CancellationToken::new()).await;
     assert_eq!(serde_json::from_str::<Value>(&result.output).unwrap()["output"], "build ok");
     // Still pending for the idle delivery, which checkpoints the job's file changes.
     let read = store.get_job_notification(&notice).unwrap().unwrap();
@@ -299,7 +299,7 @@ async fn a_main_session_waits_a_minute_at_most_and_is_told_to_end_the_turn() {
     assert!(jobs.promote(&id).unwrap());
     tokio::time::pause();
     let started = tokio::time::Instant::now();
-    let result = crate::agy_mcp::jobs::control(
+    let result = crate::bridge_mcp::jobs::control(
         Some(store),
         &sid,
         &jobs,
@@ -315,7 +315,7 @@ async fn a_main_session_waits_a_minute_at_most_and_is_told_to_end_the_turn() {
     assert!(data["next"].as_str().unwrap().contains("end the turn"), "{data}");
     assert!(!jobs.get(&id).unwrap().state.is_terminal(), "the job keeps running");
     assert!(
-        !crate::agy_mcp::jobs::woken_when_done(&format!("{sid}-subagent-1-run-2")),
+        !crate::bridge_mcp::jobs::woken_when_done(&format!("{sid}-subagent-1-run-2")),
         "a child is not woken, so it may wait longer"
     );
     f.shutdown().await;
@@ -345,7 +345,7 @@ async fn bridge_job_cache_evicts_lru_and_wait_reads_persisted_blob() {
     let evicted = register();
     assert!(jobs.promote(&evicted).unwrap());
     let args = json!({"job_id":evicted,"action":"wait"});
-    let wait = crate::agy_mcp::jobs::control(Some(store), &sid, &jobs, &args, CancellationToken::new());
+    let wait = crate::bridge_mcp::jobs::control(Some(store), &sid, &jobs, &args, CancellationToken::new());
     tokio::pin!(wait);
     // Poll wait while the job is still running, then evict it before polling again.
     tokio::select! {
@@ -371,11 +371,11 @@ async fn bridge_job_cache_evicts_lru_and_wait_reads_persisted_blob() {
     assert_eq!(data["job"]["state"], "timed_out");
     assert_eq!(data["output"], output);
     // A new wait also finds the evicted job, but not from another session.
-    let result = crate::agy_mcp::jobs::control(Some(store), &sid, &jobs, &args, CancellationToken::new()).await;
+    let result = crate::bridge_mcp::jobs::control(Some(store), &sid, &jobs, &args, CancellationToken::new()).await;
     assert!(!result.is_error);
     assert_eq!(serde_json::from_str::<Value>(&result.output).unwrap()["output"], output);
     let result =
-        crate::agy_mcp::jobs::control(Some(store), "wrong-session", &jobs, &args, CancellationToken::new()).await;
+        crate::bridge_mcp::jobs::control(Some(store), "wrong-session", &jobs, &args, CancellationToken::new()).await;
     assert!(result.is_error);
     f.shutdown().await;
 }

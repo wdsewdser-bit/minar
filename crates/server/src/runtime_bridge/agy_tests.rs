@@ -186,7 +186,7 @@ fn parent_runner(f: &Fixture, sid: &str) -> SessionToolRunner {
 }
 
 pub(super) fn register_mcp(registry: &ProviderRegistry, sid: &str) {
-    registry.agy_mcp().register_session(sid, PathBuf::from("."), Arc::new(NoopTools)).unwrap();
+    registry.bridge_mcp().register_session(sid, PathBuf::from("."), Arc::new(NoopTools)).unwrap();
 }
 
 pub(super) fn user_message(text: &str) -> Message {

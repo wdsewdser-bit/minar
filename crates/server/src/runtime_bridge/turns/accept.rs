@@ -60,7 +60,7 @@ impl RuntimeService {
             if !replayed {
                 input.schedule(&service, &session_id, handle, device_id, input_id, message_id);
             }
-            service.registry.agy_mcp.wake_jobs(&session_id);
+            service.registry.bridge_mcp.wake_jobs(&session_id);
             Ok(acceptance)
         })
         .await
