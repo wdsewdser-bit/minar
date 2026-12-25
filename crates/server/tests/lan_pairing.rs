@@ -234,7 +234,8 @@ async fn unavailable_lan_keeps_real_loopback_healthy_and_shutdown_cancels_retry(
     let server = f.server.clone();
     let task = tokio::spawn(server.serve_lan_ready(
         port,
-        vec![format!("10.255.255.254:{port}").parse().unwrap()],
+        // Not 10.255.255.254: WSL gives that one to its loopback device.
+        vec![format!("10.254.253.252:{port}").parse().unwrap()],
         move || {
             let _ = ready.send(());
         },

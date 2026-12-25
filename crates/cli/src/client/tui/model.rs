@@ -1,4 +1,5 @@
 //! Terminal-independent event projection; the same baseline/event/live-block contract as chat/web.
+use crate::client::settings::{SettingsSection, SettingsSnapshot, INDIVIDUAL_SECTIONS};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -48,7 +49,7 @@ pub struct State {
     pub scroll: u16,
     pub chooser: Option<Choice>,
     pub help_open: bool,
-    pub settings: Option<SettingsOverlay>,
+    pub(super) settings: Option<SettingsOverlay>,
     pub seen: HashSet<String>,
     pub synced: bool,
     /// The approval card that Tab focused; its keys answer that card only.
@@ -107,34 +108,33 @@ impl PendingStop {
 }
 
 #[derive(Clone)]
-pub struct SettingsOverlay {
-    pub section_idx: usize,
-    pub scroll: u16,
-    pub snapshot: super::super::settings::SettingsSnapshot,
+pub(super) struct SettingsOverlay {
+    pub(super) section_idx: usize,
+    pub(super) scroll: u16,
+    pub(super) snapshot: SettingsSnapshot,
 }
 
 impl SettingsOverlay {
-    pub fn tabs() -> Vec<super::super::settings::SettingsSection> {
-        let mut tabs = vec![super::super::settings::SettingsSection::All];
-        tabs.extend_from_slice(super::super::settings::INDIVIDUAL_SECTIONS);
+    pub(super) fn tabs() -> Vec<SettingsSection> {
+        let mut tabs = vec![SettingsSection::All];
+        tabs.extend_from_slice(INDIVIDUAL_SECTIONS);
         tabs
     }
-    pub fn current_section(&self) -> super::super::settings::SettingsSection {
-        let tabs = Self::tabs();
-        tabs.get(self.section_idx).copied().unwrap_or(super::super::settings::SettingsSection::All)
+    pub(super) fn current_section(&self) -> SettingsSection {
+        Self::tabs().get(self.section_idx).copied().unwrap_or(SettingsSection::All)
     }
-    /// 滚动不超过最后一行 / Never scroll past the last line.
-    pub fn scroll_down(&mut self, lines: u16) {
+    /// Never scrolls past the last line.
+    pub(super) fn scroll_down(&mut self, lines: u16) {
         let count = self.snapshot.to_text(self.current_section()).lines().count();
         let max = u16::try_from(count.saturating_sub(1)).unwrap_or(u16::MAX);
         self.scroll = self.scroll.saturating_add(lines).min(max);
     }
-    pub fn next_section(&mut self) {
+    pub(super) fn next_section(&mut self) {
         let len = Self::tabs().len();
         self.section_idx = (self.section_idx + 1) % len;
         self.scroll = 0;
     }
-    pub fn prev_section(&mut self) {
+    pub(super) fn prev_section(&mut self) {
         let len = Self::tabs().len();
         self.section_idx = if self.section_idx == 0 { len - 1 } else { self.section_idx - 1 };
         self.scroll = 0;

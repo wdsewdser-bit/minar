@@ -191,7 +191,7 @@ impl Drop for BrowserShutdown {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime_bridge::test_support::Fixture;
+    use crate::runtime_bridge::test_support::{no_browser, Fixture};
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn approval_is_once_per_session_domain_not_per_click() {
         let f = Fixture::new();
@@ -313,6 +313,9 @@ mod tests {
         });
         let result = tokio::time::timeout(Duration::from_secs(30), task).await.unwrap().unwrap().unwrap();
         drop(gateway_guard);
+        if no_browser(&result.to_string()) {
+            return;
+        }
         assert_eq!(result["completed"].as_array().unwrap().len(), 2, "{result}");
         assert!(result["error"].as_str().unwrap().contains("timeout"));
         let (asked, status) = (std::time::Instant::now(), service.shutdown());

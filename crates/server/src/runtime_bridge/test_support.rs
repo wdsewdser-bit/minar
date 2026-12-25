@@ -132,8 +132,8 @@ pub(crate) fn run_fixture_test<T>(
     }
     body.unwrap_or_else(|panic| resume_unwind(panic))
 }
-/// Decisions that wait for their answer: the keys come from the environment of the test process, because the real lookup
-/// starts PowerShell, and the limit of a request only finds a hang.
+/// Decisions that wait for their answer: the keys come from the environment of the test process, never from the ones that
+/// the user has stored, and the limit of a request only finds a hang.
 pub(super) fn patient(decisions: &harness_providers::decision::DecisionBackend) {
     decisions.set_key_source(Arc::new(harness_providers::decision::DecisionConfig::process_keys));
     decisions.set_request_limit(Duration::from_secs(60));
@@ -422,6 +422,16 @@ fn fixture_teardown_preserves_the_body_panic_and_deletes_directory() {
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"synthetic fixture test assertion"));
     assert!(!path.unwrap().exists());
 }
+/// Whether an answer says that this computer has no browser. The test ends then, but not in CI, where there is one.
+pub(super) fn no_browser(answer: &str) -> bool {
+    let missing = answer.contains("System Edge/Chrome not found");
+    assert!(!missing || std::env::var_os("CI").is_none(), "{answer}");
+    if missing {
+        eprintln!("skipped: this computer has no browser");
+    }
+    missing
+}
+
 pub(super) fn command(id: &str, mut value: Value) -> Value {
     value["command"] = json!({"id": id, "created_at_ms": auth::now_ms()});
     value

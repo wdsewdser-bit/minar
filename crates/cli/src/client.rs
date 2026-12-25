@@ -13,7 +13,7 @@ mod options;
 mod rpc;
 mod run;
 mod session;
-pub mod settings;
+mod settings;
 pub mod tui;
 mod wake;
 
