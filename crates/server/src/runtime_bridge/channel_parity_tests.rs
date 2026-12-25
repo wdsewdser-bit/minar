@@ -45,14 +45,6 @@ impl Case {
         true
     }
 
-    fn classic(&self) -> bool {
-        self.features.tool_surface_mode == ToolSurfaceMode::ClassicTools
-    }
-
-    fn compact(&self) -> bool {
-        !self.classic()
-    }
-
     fn switches_inside_a_turn(&self) -> bool {
         self.features.changes_window_in_turn()
     }
@@ -92,13 +84,7 @@ const ALLOWED: &[Allowed] = &[
     },
     Allowed {
         channels: API,
-        when: Case::classic,
-        differences: &["deploy_hot is missing", "run_code is missing"],
-        reason: "the classic tools are listed twice, and only the list for the bridges has these",
-    },
-    Allowed {
-        channels: API,
-        when: Case::compact,
+        when: Case::any,
         differences: &["deploy_hot: description differs"],
         reason: "the tool is defined twice",
     },
