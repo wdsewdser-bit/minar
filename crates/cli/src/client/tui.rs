@@ -109,7 +109,7 @@ pub(super) async fn terminal(rpc: Rpc, selected: Option<String>, new: bool, cwd:
                     Err(error) => driver.state.notice = error.to_string(),
                 },
                 Some(Ok(Event::Resize(_, _))) => {}
-                Some(Ok(Event::Paste(text))) => driver.state.insert_input(&text),
+                Some(Ok(Event::Paste(text))) => driver.state.paste(&text),
                 Some(Err(error)) => return Err(error.into()),
                 None => return Ok(0),
                 _ => {}

@@ -8,6 +8,11 @@ impl State {
         self.input_cursor += text.len();
     }
 
+    /// Puts in a text from the clipboard. Terminals on Linux and macOS send its line ends as carriage returns.
+    pub fn paste(&mut self, text: &str) {
+        self.insert_input(&text.replace("\r\n", "\n").replace('\r', "\n"));
+    }
+
     pub fn move_input_left(&mut self) {
         if let Some((i, _)) = self.input[..self.input_cursor].char_indices().next_back() {
             self.input_cursor = i;

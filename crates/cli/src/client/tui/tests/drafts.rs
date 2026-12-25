@@ -1,6 +1,6 @@
 //! The text in the input, and the texts that wait in the other sessions.
 
-use super::{alt, control, press, shown, type_text, MockServer};
+use super::{alt, control, press, shown, type_text, MockServer, State};
 use crossterm::event::KeyCode;
 use serde_json::json;
 
@@ -15,6 +15,13 @@ async fn the_keys_edit_text_with_characters_of_any_size() {
     assert_eq!(driver.state.input, "a中\nabc字X");
     press(&mut driver, [KeyCode::Left, KeyCode::Backspace]).await;
     assert_eq!(driver.state.input, "a中\nabcX");
+}
+
+#[test]
+fn every_kind_of_line_end_in_a_pasted_text_ends_a_line() {
+    let mut state = State::default();
+    state.paste("one\rtwo\r\nthree\nfour");
+    assert_eq!((state.input.as_str(), state.input_cursor), ("one\ntwo\nthree\nfour", 18));
 }
 
 #[tokio::test]
