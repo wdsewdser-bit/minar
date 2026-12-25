@@ -626,7 +626,6 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "crossterm",
- "futures-core",
  "futures-util",
  "harness-context",
  "harness-process",

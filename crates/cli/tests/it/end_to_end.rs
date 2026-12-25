@@ -7,448 +7,15 @@
 //! - tier.set 改绑档位后，下一回合确实走新档位/模型
 //! - 静态 web/dist 托管与缺失降级
 
-use crate::support::free_port;
-use std::{
-    collections::{BTreeSet, VecDeque},
-    future::Future,
-    io::{Read, Write},
-    net::TcpStream,
-    pin::Pin,
-    sync::{Arc, Mutex},
-    task::{Context, Poll},
-    time::Duration,
-};
+use crate::support::{cmd_env, rpc_call, FakeModel, TestServer, WsConn};
+use std::{collections::BTreeSet, time::Duration};
 
-use futures_core::Stream;
 use futures_util::{SinkExt, StreamExt};
-use harness_providers::{BoxFuture, ModelStream, RequestProvider};
-use harness_server::{
-    auth::{load_or_create_key, now_ms, Allowlist},
-    runtime_bridge::{ProviderEntry, ProviderRegistry, RuntimeService},
-    Server,
-};
-use harness_store::{Store, StoreConfig};
-use harness_types::{
-    ids::{CallId, ProviderId},
-    tiers::{ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget},
-    ModelEvent, PreparedRequest, ProviderError, RequestCapabilities, TokenUsage, WireRequest,
-};
+use harness_types::{ids::CallId, tiers::ThinkingLevel, ModelEvent};
 use serde_json::{json, Value};
-use tokio::sync::oneshot;
-use tokio_tungstenite::{
-    tungstenite::{client::IntoClientRequest, Message},
-    MaybeTlsStream, WebSocketStream,
-};
-use tokio_util::sync::CancellationToken;
+use tokio_tungstenite::tungstenite::Message;
 
-type WsConn = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-
-/// 录制好的流式响应脚本 / Recorded stream script for the fake RequestProvider.
-struct RecordedScript {
-    chunks: Vec<ModelEvent>,
-    delay_per_chunk: Duration,
-}
-
-/// 延迟逐块发射 ModelEvent 的假流 / Fake ModelStream emitting recorded chunks with a small yield.
-struct RecordedModelStream {
-    queue: VecDeque<ModelEvent>,
-    delay: Duration,
-    pending_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
-}
-
-impl Stream for RecordedModelStream {
-    type Item = Result<ModelEvent, ProviderError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Some(sleep) = self.pending_sleep.as_mut() {
-            match sleep.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(()) => self.pending_sleep = None,
-            }
-        }
-        match self.queue.pop_front() {
-            Some(ev) => {
-                if !self.queue.is_empty() && !self.delay.is_zero() {
-                    self.pending_sleep = Some(Box::pin(tokio::time::sleep(self.delay)));
-                }
-                Poll::Ready(Some(Ok(ev)))
-            }
-            None => Poll::Ready(None),
-        }
-    }
-}
-
-/// 实现 W07 RequestProvider trait 的离线假供应商 / Offline fake provider implementing W07 RequestProvider.
-struct FakeRecordedProvider {
-    recorded_requests: Arc<Mutex<Vec<PreparedRequest>>>,
-    scripts: Arc<Mutex<VecDeque<RecordedScript>>>,
-    prefetch_scripts: Arc<Mutex<VecDeque<RecordedScript>>>,
-}
-
-impl FakeRecordedProvider {
-    fn new() -> Self {
-        Self {
-            recorded_requests: Arc::new(Mutex::new(Vec::new())),
-            scripts: Arc::new(Mutex::new(VecDeque::new())),
-            prefetch_scripts: Arc::new(Mutex::new(VecDeque::new())),
-        }
-    }
-
-    fn usage_event() -> ModelEvent {
-        ModelEvent::Usage {
-            usage: TokenUsage {
-                input_tokens: 12,
-                output_tokens: 6,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                reasoning_tokens: None,
-                cache_write_known: false,
-                cache_write_5m_tokens: None,
-                cache_write_1h_tokens: None,
-                cache_write_30m_tokens: None,
-                cache_write_12h_tokens: None,
-                quota_bucket_id: None,
-            },
-        }
-    }
-
-    fn push_text_script(&self, chunks: &[&str]) {
-        let mut events: Vec<ModelEvent> =
-            chunks.iter().map(|c| ModelEvent::TextDelta { text: (*c).to_owned() }).collect();
-        events.push(Self::usage_event());
-        events.push(ModelEvent::Finished {
-            finish_reason: "stop".to_owned(),
-            native_finish_reason: Some("end_turn".to_owned()),
-        });
-        self.scripts
-            .lock()
-            .expect("scripts")
-            .push_back(RecordedScript { chunks: events, delay_per_chunk: Duration::from_millis(45) });
-    }
-
-    fn push_events_script(&self, events: Vec<ModelEvent>, delay_per_chunk: Duration) {
-        self.scripts.lock().expect("scripts").push_back(RecordedScript { chunks: events, delay_per_chunk });
-    }
-
-    fn push_prefetch_script(&self, json_reply: &str) {
-        self.prefetch_scripts.lock().expect("prefetch_scripts").push_back(RecordedScript {
-            chunks: vec![
-                ModelEvent::TextDelta { text: json_reply.to_owned() },
-                ModelEvent::Finished { finish_reason: "stop".to_owned(), native_finish_reason: None },
-            ],
-            delay_per_chunk: Duration::from_millis(5),
-        });
-    }
-
-    fn take_requests(&self) -> Vec<PreparedRequest> {
-        std::mem::take(&mut *self.recorded_requests.lock().expect("requests"))
-    }
-}
-
-impl RequestProvider for FakeRecordedProvider {
-    fn capabilities(&self) -> RequestCapabilities {
-        RequestCapabilities {
-            rewind_available: true,
-            squash_strategy: harness_types::SquashStrategy::NativeArrayRewind,
-            ..RequestCapabilities::default()
-        }
-    }
-
-    fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError> {
-        self.recorded_requests.lock().expect("requests").push(request.clone());
-        let mut payload =
-            serde_json::to_value(&request).map_err(|e| ProviderError::Protocol { message: e.to_string() })?;
-        payload["tools"] = request.tools_schema["tools"].clone();
-        Ok(WireRequest {
-            request_key: format!("{}:{}", request.run_id.as_str(), request.step_id.as_str()),
-            provider_id: request.provider_id,
-            model_id: request.model_id,
-            wire_hash: "fake-wire-hash".to_owned(),
-            payload,
-        })
-    }
-
-    fn start(&self, request: WireRequest, _cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
-        let is_prefetch = request.request_key.starts_with("prefetch:");
-        let script = if is_prefetch {
-            Some(self.prefetch_scripts.lock().expect("prefetch_scripts").pop_front().unwrap_or(RecordedScript {
-                chunks: vec![
-                    ModelEvent::TextDelta { text: r#"{"action":"pass"}"#.to_owned() },
-                    ModelEvent::Finished { finish_reason: "stop".to_owned(), native_finish_reason: None },
-                ],
-                delay_per_chunk: Duration::from_millis(5),
-            }))
-        } else {
-            self.scripts.lock().expect("scripts").pop_front()
-        };
-        Box::pin(async move {
-            let mut s = script.unwrap_or(RecordedScript {
-                chunks: vec![
-                    ModelEvent::TextDelta { text: "default-part1 ".to_owned() },
-                    ModelEvent::TextDelta { text: "default-part2".to_owned() },
-                    ModelEvent::Finished { finish_reason: "stop".to_owned(), native_finish_reason: None },
-                ],
-                delay_per_chunk: Duration::from_millis(40),
-            });
-            // The fake model selects names from the tools actually received on the wire.
-            for event in &mut s.chunks {
-                if let ModelEvent::ToolCall { name, .. } = event {
-                    let advertised = request.payload["tools"].as_array().expect("request tools");
-                    let selected = advertised
-                        .iter()
-                        .find(|t| t["name"].as_str() == Some(name.as_str()))
-                        .unwrap_or_else(|| panic!("fake model attempted unadvertised tool {name}"));
-                    *name = selected["name"].as_str().unwrap().to_owned();
-                }
-            }
-            let stream: ModelStream = Box::pin(RecordedModelStream {
-                queue: VecDeque::from(s.chunks),
-                delay: s.delay_per_chunk,
-                pending_sleep: None,
-            });
-            Ok(stream)
-        })
-    }
-}
-
-struct TestHarness {
-    port: u16,
-    master_token: String,
-    provider: Arc<FakeRecordedProvider>,
-    runtime: Option<Arc<RuntimeService>>,
-    shutdown: Option<oneshot::Sender<()>>,
-    done: Option<oneshot::Receiver<()>>,
-    _dir: Option<tempfile::TempDir>,
-}
-
-impl Drop for TestHarness {
-    fn drop(&mut self) {
-        if let Some(tx) = self.shutdown.take() {
-            let _ = tx.send(());
-        }
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(|| {
-                    rt.block_on(async {
-                        if let Some(done) = self.done.take() {
-                            let _ = tokio::time::timeout(Duration::from_secs(5), done).await;
-                        }
-                        if let Some(runtime) = self.runtime.take() {
-                            runtime.shutdown().await;
-                        }
-                        for _ in 0..8 {
-                            tokio::task::yield_now().await;
-                        }
-                    });
-                });
-            }
-        }
-        drop(self.runtime.take());
-        if let Some(dir) = self._dir.take() {
-            let _ = dir.close();
-        }
-    }
-}
-
-impl TestHarness {
-    async fn start(web_dist: Option<std::path::PathBuf>) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let mut h = Self::start_at(dir.path(), web_dist).await;
-        h._dir = Some(dir);
-        h
-    }
-
-    async fn start_at(root: &std::path::Path, web_dist: Option<std::path::PathBuf>) -> Self {
-        let auth_dir = root.join("auth");
-        let data_dir = root.join("data");
-        let port = free_port();
-        let host = format!("127.0.0.1:{port}");
-        let origin = format!("http://127.0.0.1:{port}");
-
-        let store = Store::open(StoreConfig::new(data_dir)).unwrap();
-        let mut server = Server::new(store.clone(), Allowlist::new(vec![host], vec![origin]).unwrap()).unwrap();
-
-        let provider = Arc::new(FakeRecordedProvider::new());
-        let registry = Arc::new(ProviderRegistry::new(server.dispatcher.clone()));
-        registry.register(ProviderEntry {
-            id: "fake".to_owned(),
-            kind: "anthropic".to_owned(),
-            base_url: "http://127.0.0.1:0".to_owned(),
-            models: vec!["model-low".to_owned(), "model-a".to_owned(), "model-b".to_owned(), "model-xhigh".to_owned()],
-            has_key: true,
-            provider: Some(Arc::clone(&provider) as Arc<dyn RequestProvider>),
-        });
-
-        let bindings = vec![
-            TierBindingInfo {
-                tier: Tier::Low,
-                primary: TierBindingTarget {
-                    provider_id: ProviderId::new("fake"),
-                    model_id: "model-low".to_owned(),
-                    default_thinking: ThinkingLevel::Off,
-                },
-                fallback: None,
-            },
-            TierBindingInfo {
-                tier: Tier::Med,
-                primary: TierBindingTarget {
-                    provider_id: ProviderId::new("fake"),
-                    model_id: "model-a".to_owned(),
-                    default_thinking: ThinkingLevel::Medium,
-                },
-                fallback: None,
-            },
-            TierBindingInfo {
-                tier: Tier::High,
-                primary: TierBindingTarget {
-                    provider_id: ProviderId::new("fake"),
-                    model_id: "model-b".to_owned(),
-                    default_thinking: ThinkingLevel::High,
-                },
-                fallback: None,
-            },
-            TierBindingInfo {
-                tier: Tier::XHigh,
-                primary: TierBindingTarget {
-                    provider_id: ProviderId::new("fake"),
-                    model_id: "model-xhigh".to_owned(),
-                    default_thinking: ThinkingLevel::XHigh,
-                },
-                fallback: None,
-            },
-        ];
-
-        let runtime = Arc::new(RuntimeService::new(store, server.dispatcher.clone(), registry, bindings).unwrap());
-        server = server.with_runtime(Arc::clone(&runtime));
-        if let Some(dist) = web_dist {
-            server = server.with_web_dist(dist);
-        }
-
-        let master_token = load_or_create_key(&auth_dir).unwrap();
-        server.auth.bootstrap(&master_token, now_ms()).unwrap();
-
-        let (tx, rx) = oneshot::channel::<()>();
-        let (done_tx, done_rx) = oneshot::channel::<()>();
-        tokio::spawn(async move {
-            let _ = server
-                .serve(port, async move {
-                    let _ = rx.await;
-                })
-                .await;
-            let _ = done_tx.send(());
-        });
-
-        // 等待本地端口就绪 / Wait for loopback listener readiness.
-        for _ in 0..50 {
-            if TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-
-        Self {
-            port,
-            master_token,
-            provider,
-            runtime: Some(runtime),
-            shutdown: Some(tx),
-            done: Some(done_rx),
-            _dir: None,
-        }
-    }
-
-    fn http_raw(&self, method: &str, path: &str, origin: Option<&str>, body: Option<&str>) -> String {
-        let mut stream = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, self.port)).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let origin_hdr = origin.map(|o| format!("Origin: {o}\r\n")).unwrap_or_default();
-        let req = match body {
-            Some(b) => format!(
-                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{origin_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
-                self.port,
-                b.len()
-            ),
-            None => format!(
-                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{origin_hdr}Connection: close\r\n\r\n",
-                self.port
-            ),
-        };
-        stream.write_all(req.as_bytes()).unwrap();
-        let mut resp = String::new();
-        stream.read_to_string(&mut resp).unwrap();
-        resp
-    }
-
-    fn pair_web(&self, label: &str) -> String {
-        let origin = format!("http://127.0.0.1:{}", self.port);
-        let body = json!({
-            "code_or_token": self.master_token,
-            "label": label,
-            "client_kind": "web",
-        })
-        .to_string();
-        let resp = self.http_raw("POST", "/auth/pair/consume", Some(&origin), Some(&body));
-        let headers = resp.split("\r\n\r\n").next().unwrap_or("");
-        headers
-            .lines()
-            .find_map(|line| {
-                let (k, v) = line.split_once(':')?;
-                if k.eq_ignore_ascii_case("set-cookie") {
-                    Some(v.trim().split(';').next()?.to_owned())
-                } else {
-                    None
-                }
-            })
-            .expect("set-cookie header")
-    }
-
-    async fn connect_ws(&self, cookie: &str) -> WsConn {
-        let origin = format!("http://127.0.0.1:{}", self.port);
-        let url = format!("ws://127.0.0.1:{}/rpc", self.port);
-        let mut req = url.into_client_request().unwrap();
-        req.headers_mut().insert("host", format!("127.0.0.1:{}", self.port).parse().unwrap());
-        req.headers_mut().insert("origin", origin.parse().unwrap());
-        req.headers_mut().insert("cookie", cookie.parse().unwrap());
-        req.headers_mut().insert("sec-websocket-protocol", "harness.rpc.v1".parse().unwrap());
-        let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
-        ws
-    }
-}
-
-async fn rpc_call(ws: &mut WsConn, id: &str, method: &str, params: Value) -> (Value, Vec<Value>) {
-    let frame = json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": method,
-        "params": params,
-    })
-    .to_string();
-    ws.send(Message::Text(frame.into())).await.unwrap();
-    let mut notifications = Vec::new();
-    loop {
-        let msg = tokio::time::timeout(Duration::from_secs(30), ws.next())
-            .await
-            .expect("rpc timeout")
-            .expect("ws closed")
-            .expect("ws error");
-        let Message::Text(text) = msg else {
-            continue;
-        };
-        let v: Value = serde_json::from_str(&text).unwrap();
-        if v.get("id").and_then(Value::as_str) == Some(id) {
-            return (v, notifications);
-        }
-        notifications.push(v);
-    }
-}
-
-fn cmd_envelope(id: &str) -> Value {
-    json!({
-        "id": id,
-        "created_at_ms": now_ms(),
-    })
-}
-
-async fn run_full_chain_for_preset(harness: &TestHarness, token: &str, preset: &str, expected_prefetch_action: &str) {
+async fn run_full_chain_for_preset(harness: &TestServer, token: &str, preset: &str, expected_prefetch_action: &str) {
     let mut ws = harness.connect_ws(token).await;
 
     // 1. initialize，核对 capabilities.methods
@@ -490,7 +57,7 @@ async fn run_full_chain_for_preset(harness: &TestHarness, token: &str, preset: &
         json!({
             "scope": "machine",
             "preset": preset,
-            "command": cmd_envelope(&format!("cmd-fset-{preset}")),
+            "command": cmd_env(&format!("cmd-fset-{preset}")),
         }),
     )
     .await;
@@ -509,7 +76,7 @@ async fn run_full_chain_for_preset(harness: &TestHarness, token: &str, preset: &
             "title": format!("Session {preset}"),
             "baseline_tier": "med",
             "policy_id": "default",
-            "command": cmd_envelope(&format!("cmd-sc-{preset}")),
+            "command": cmd_env(&format!("cmd-sc-{preset}")),
         }),
     )
     .await;
@@ -535,7 +102,7 @@ async fn run_full_chain_for_preset(harness: &TestHarness, token: &str, preset: &
     let sub_key = sub_resp["result"]["subscription_key"].as_str().expect("subscription_key").to_owned();
 
     // 5. turn.send，接收流式 live.block 与 message.finalized
-    harness.provider.push_text_script(&["hello ", "streaming ", "world!"]);
+    harness.model.push_text(&["hello ", "streaming ", "world!"]);
     let (turn_resp, mut pre_notifs) = rpc_call(
         &mut ws,
         "turn-1",
@@ -544,7 +111,7 @@ async fn run_full_chain_for_preset(harness: &TestHarness, token: &str, preset: &
             "session_id": session_id,
             "content": [{"type": "text", "text": "Say hello"}],
             "delivery": "queue",
-            "command": cmd_envelope(&format!("cmd-turn1-{preset}")),
+            "command": cmd_env(&format!("cmd-turn1-{preset}")),
         }),
     )
     .await;
@@ -606,7 +173,7 @@ async fn run_full_chain_for_preset(harness: &TestHarness, token: &str, preset: &
     // 6. 断线 -> 离线期间产生新回合 -> resume 补发零丢失零重复
     drop(ws);
 
-    harness.provider.push_text_script(&["missed ", "while ", "offline"]);
+    harness.model.push_text(&["missed ", "while ", "offline"]);
     let mut ws2 = harness.connect_ws(token).await;
     let _ = rpc_call(
         &mut ws2,
@@ -639,7 +206,7 @@ async fn run_full_chain_for_preset(harness: &TestHarness, token: &str, preset: &
             "session_id": session_id,
             "content": [{"type": "text", "text": "Turn while offline"}],
             "delivery": "queue",
-            "command": cmd_envelope(&format!("cmd-turn2-{preset}")),
+            "command": cmd_env(&format!("cmd-turn2-{preset}")),
         }),
     )
     .await;
@@ -748,7 +315,7 @@ async fn run_full_chain_for_preset(harness: &TestHarness, token: &str, preset: &
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p1a_end_to_end_dual_presets_resume_and_tier_rebind() {
     // 1) 未提供 web/dist 时服务不崩溃，根路径返回占位页
-    let harness = TestHarness::start(None).await;
+    let harness = TestServer::start(None).await;
     let health = harness.http_raw("GET", "/healthz", None, None);
     assert!(health.starts_with("HTTP/1.1 200"));
     let root = harness.http_raw("GET", "/", None, None);
@@ -786,7 +353,7 @@ async fn p1a_end_to_end_dual_presets_resume_and_tier_rebind() {
             "title": "Tier Rebind Test",
             "baseline_tier": "med",
             "policy_id": "default",
-            "command": cmd_envelope("cmd-sc-tier"),
+            "command": cmd_env("cmd-sc-tier"),
         }),
     )
     .await;
@@ -800,8 +367,8 @@ async fn p1a_end_to_end_dual_presets_resume_and_tier_rebind() {
     .await;
 
     // 第一回合应走初始绑定的 model-a
-    let _ = harness.provider.take_requests();
-    harness.provider.push_text_script(&["turn-a"]);
+    let _ = harness.model.take_requests();
+    harness.model.push_text(&["turn-a"]);
     let _ = rpc_call(
         &mut ws,
         "t-a",
@@ -810,7 +377,7 @@ async fn p1a_end_to_end_dual_presets_resume_and_tier_rebind() {
             "session_id": sid,
             "content": [{"type": "text", "text": "before rebind"}],
             "delivery": "queue",
-            "command": cmd_envelope("cmd-t-a"),
+            "command": cmd_env("cmd-t-a"),
         }),
     )
     .await;
@@ -825,7 +392,7 @@ async fn p1a_end_to_end_dual_presets_resume_and_tier_rebind() {
             break;
         }
     }
-    let reqs_before = harness.provider.take_requests();
+    let reqs_before = harness.model.take_requests();
     assert_eq!(reqs_before.last().unwrap().model_id, "model-a");
 
     // 调用 tier.set 将 med 档位改绑到 model-b + high thinking
@@ -841,14 +408,14 @@ async fn p1a_end_to_end_dual_presets_resume_and_tier_rebind() {
                 "model_id": "model-b",
                 "default_thinking": "high"
             },
-            "command": cmd_envelope("cmd-tier-set"),
+            "command": cmd_env("cmd-tier-set"),
         }),
     )
     .await;
     assert!(tset["error"].is_null(), "tier.set failed: {tset}");
 
     // 下一回合必须走新档位/模型 model-b
-    harness.provider.push_text_script(&["turn-b"]);
+    harness.model.push_text(&["turn-b"]);
     let _ = rpc_call(
         &mut ws,
         "t-b",
@@ -857,7 +424,7 @@ async fn p1a_end_to_end_dual_presets_resume_and_tier_rebind() {
             "session_id": sid,
             "content": [{"type": "text", "text": "after rebind"}],
             "delivery": "queue",
-            "command": cmd_envelope("cmd-t-b"),
+            "command": cmd_env("cmd-t-b"),
         }),
     )
     .await;
@@ -872,7 +439,7 @@ async fn p1a_end_to_end_dual_presets_resume_and_tier_rebind() {
             break;
         }
     }
-    let reqs_after = harness.provider.take_requests();
+    let reqs_after = harness.model.take_requests();
     let last_req = reqs_after.last().expect("second turn request");
     assert_eq!(last_req.model_id, "model-b");
     assert_eq!(last_req.thinking, ThinkingLevel::High);
@@ -885,7 +452,7 @@ async fn static_web_dist_serves_index_and_assets_when_present() {
     std::fs::create_dir_all(dist.path().join("assets")).unwrap();
     std::fs::write(dist.path().join("assets/app.js"), "console.log('ok');").unwrap();
 
-    let harness = TestHarness::start(Some(dist.path().to_path_buf())).await;
+    let harness = TestServer::start(Some(dist.path().to_path_buf())).await;
     let root = harness.http_raw("GET", "/", None, None);
     assert!(root.starts_with("HTTP/1.1 200"));
     assert!(root.contains("Custom Web UI"));
@@ -895,7 +462,7 @@ async fn static_web_dist_serves_index_and_assets_when_present() {
     assert!(asset.contains("console.log('ok')"));
 }
 async fn init_and_sub(
-    harness: &TestHarness,
+    harness: &TestServer,
     token: &str,
     inst: &str,
     workspace: &str,
@@ -922,7 +489,7 @@ async fn init_and_sub(
         json!({
             "scope": "machine",
             "preset": preset,
-            "command": cmd_envelope(&format!("cmd-fset-{inst}-{preset}")),
+            "command": cmd_env(&format!("cmd-fset-{inst}-{preset}")),
         }),
     )
     .await;
@@ -937,7 +504,7 @@ async fn init_and_sub(
             "title": format!("Session {inst}"),
             "baseline_tier": "med",
             "policy_id": "default",
-            "command": cmd_envelope(&format!("cmd-sc-{inst}")),
+            "command": cmd_env(&format!("cmd-sc-{inst}")),
         }),
     )
     .await;
@@ -987,7 +554,7 @@ async fn collect_until_finalized(ws: &mut WsConn, auto_reply_once: bool) -> (Vec
                         "params": {
                             "permission_id": pid,
                             "decision": "once",
-                            "command": cmd_envelope(&format!("cmd-perm-{pid}-{perm_idx}")),
+                            "command": cmd_env(&format!("cmd-perm-{pid}-{perm_idx}")),
                         }
                     });
                     ws.send(Message::Text(req.to_string().into())).await.unwrap();
@@ -1007,7 +574,7 @@ async fn collect_until_finalized(ws: &mut WsConn, auto_reply_once: bool) -> (Vec
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
-    let harness = TestHarness::start(None).await;
+    let harness = TestServer::start(None).await;
     let token = harness.pair_web("tool-device");
     let ws_dir = tempfile::tempdir().unwrap();
     let sample_file = ws_dir.path().join("hello.txt");
@@ -1018,7 +585,7 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
     let (mut ws, sid) = init_and_sub(&harness, &token, "inst-tools-us", &ws_str, "ultra_saver").await;
 
     // Step 1a: run_code without rationale reads a real file
-    harness.provider.push_events_script(
+    harness.model.push_events(
         vec![
             ModelEvent::ToolCall {
                 call_id: CallId::new("c_no_rat"),
@@ -1030,7 +597,7 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
         Duration::from_millis(10),
     );
     // Step 1b: run_code with optional rationale -> real file read via h.read
-    harness.provider.push_events_script(
+    harness.model.push_events(
         vec![
             ModelEvent::TextDelta { text: "checking file... ".to_owned() },
             ModelEvent::ToolCall {
@@ -1046,7 +613,7 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
         Duration::from_millis(10),
     );
     // Step 1c: run_code calling h.write with valid rationale -> triggers permission + preflight
-    harness.provider.push_events_script(
+    harness.model.push_events(
         vec![
             ModelEvent::ToolCall {
                 call_id: CallId::new("c_write"),
@@ -1061,16 +628,16 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
         Duration::from_millis(10),
     );
     // Step 1e: final response
-    harness.provider.push_events_script(
+    harness.model.push_events(
         vec![
             ModelEvent::TextDelta { text: "all-tools-verified".to_owned() },
-            FakeRecordedProvider::usage_event(),
+            FakeModel::usage_event(),
             ModelEvent::Finished { finish_reason: "stop".to_owned(), native_finish_reason: None },
         ],
         Duration::from_millis(10),
     );
 
-    let _ = harness.provider.take_requests();
+    let _ = harness.model.take_requests();
     let (tsend, _) = rpc_call(
         &mut ws,
         "ts-us",
@@ -1079,7 +646,7 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
             "session_id": sid,
             "content": [{"type": "text", "text": "Run tools"}],
             "delivery": "queue",
-            "command": cmd_envelope("cmd-ts-tools-us"),
+            "command": cmd_env("cmd-ts-tools-us"),
         }),
     )
     .await;
@@ -1111,7 +678,7 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
     }
     let fin_gseq = fin_ev["params"]["gseq"].as_str().unwrap().to_owned();
 
-    let reqs = harness.provider.take_requests();
+    let reqs = harness.model.take_requests();
     let tool_req_str = serde_json::to_string(&reqs).unwrap();
     assert!(!tool_req_str.contains("MISSING_RATIONALE"));
     assert!(tool_req_str.contains("NO_RATIONALE: line1-alpha"), "missing rationale must not block file reads");
@@ -1188,7 +755,7 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
 
     // 2. vanilla_classic：不强制 rationale，真实 write + permission reject 不写盘
     let (mut ws_vc, sid_vc) = init_and_sub(&harness, &token, "inst-tools-vc", &ws_str, "vanilla_classic").await;
-    harness.provider.push_events_script(
+    harness.model.push_events(
         vec![
             ModelEvent::ToolCall {
                 call_id: CallId::new("c_vc_read"),
@@ -1199,7 +766,7 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
         ],
         Duration::from_millis(10),
     );
-    harness.provider.push_events_script(
+    harness.model.push_events(
         vec![
             ModelEvent::ToolCall {
                 call_id: CallId::new("c_vc_write_rej"),
@@ -1210,9 +777,9 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
         ],
         Duration::from_millis(10),
     );
-    harness.provider.push_text_script(&["vc-done"]);
+    harness.model.push_text(&["vc-done"]);
 
-    let _ = harness.provider.take_requests();
+    let _ = harness.model.take_requests();
     let _ = rpc_call(
         &mut ws_vc,
         "ts-vc",
@@ -1221,7 +788,7 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
             "session_id": sid_vc,
             "content": [{"type": "text", "text": "vanilla tools"}],
             "delivery": "queue",
-            "command": cmd_envelope("cmd-ts-vc"),
+            "command": cmd_env("cmd-ts-vc"),
         }),
     )
     .await;
@@ -1239,7 +806,7 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
                 "params": {
                     "permission_id": pid,
                     "decision": "reject",
-                    "command": cmd_envelope("cmd-perm-rej"),
+                    "command": cmd_env("cmd-perm-rej"),
                 }
             });
             ws_vc.send(Message::Text(req.to_string().into())).await.unwrap();
@@ -1251,14 +818,14 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
         }
     }
     assert!(!ws_dir.path().join("should_not_exist.txt").exists(), "rejected write must not create file");
-    let reqs_vc = serde_json::to_string(&harness.provider.take_requests()).unwrap();
+    let reqs_vc = serde_json::to_string(&harness.model.take_requests()).unwrap();
     assert!(reqs_vc.contains("line2-beta"), "vanilla read without rationale should succeed");
     assert!(reqs_vc.contains("PERMISSION_DENIED"), "rejected write should return PERMISSION_DENIED");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w11_interrupt_stale_run_and_command_idempotency() {
-    let harness = TestHarness::start(None).await;
+    let harness = TestServer::start(None).await;
     let token = harness.pair_web("int-device");
     let (mut ws, sid) = init_and_sub(&harness, &token, "inst-int", "ws-int", "vanilla_classic").await;
 
@@ -1271,7 +838,7 @@ async fn w11_interrupt_stale_run_and_command_idempotency() {
             "title": "Idem",
             "baseline_tier": "med",
             "policy_id": "default",
-            "command": cmd_envelope("cmd-idem-sc"),
+            "command": cmd_env("cmd-idem-sc"),
         }),
     )
     .await;
@@ -1284,14 +851,14 @@ async fn w11_interrupt_stale_run_and_command_idempotency() {
             "title": "Idem",
             "baseline_tier": "med",
             "policy_id": "default",
-            "command": cmd_envelope("cmd-idem-sc"),
+            "command": cmd_env("cmd-idem-sc"),
         }),
     )
     .await;
     assert_eq!(sc1["result"], sc2["result"], "session.create retry must replay acceptance");
 
     let slow_chunks: Vec<ModelEvent> = (0..40).map(|i| ModelEvent::TextDelta { text: format!("part-{i} ") }).collect();
-    harness.provider.push_events_script(slow_chunks, Duration::from_millis(60));
+    harness.model.push_events(slow_chunks, Duration::from_millis(60));
     let (ts1, n1) = rpc_call(
         &mut ws,
         "ts-a1",
@@ -1300,7 +867,7 @@ async fn w11_interrupt_stale_run_and_command_idempotency() {
             "session_id": sid,
             "content": [{"type": "text", "text": "Slow turn"}],
             "delivery": "queue",
-            "command": cmd_envelope("cmd-turn-slow"),
+            "command": cmd_env("cmd-turn-slow"),
         }),
     )
     .await;
@@ -1312,7 +879,7 @@ async fn w11_interrupt_stale_run_and_command_idempotency() {
             "session_id": sid,
             "content": [{"type": "text", "text": "Slow turn"}],
             "delivery": "queue",
-            "command": cmd_envelope("cmd-turn-slow"),
+            "command": cmd_env("cmd-turn-slow"),
         }),
     )
     .await;
@@ -1343,7 +910,7 @@ async fn w11_interrupt_stale_run_and_command_idempotency() {
         json!({
             "session_id": sid,
             "run_id": run_a,
-            "command": cmd_envelope("cmd-int-a"),
+            "command": cmd_env("cmd-int-a"),
         }),
     )
     .await;
@@ -1355,7 +922,7 @@ async fn w11_interrupt_stale_run_and_command_idempotency() {
         json!({
             "session_id": sid,
             "run_id": run_a,
-            "command": cmd_envelope("cmd-int-a"),
+            "command": cmd_env("cmd-int-a"),
         }),
     )
     .await;
@@ -1367,7 +934,7 @@ async fn w11_interrupt_stale_run_and_command_idempotency() {
         ModelEvent::TextDelta { text: "ok".to_owned() },
         ModelEvent::Finished { finish_reason: "stop".to_owned(), native_finish_reason: None },
     ];
-    harness.provider.push_events_script(slow_b, Duration::from_millis(80));
+    harness.model.push_events(slow_b, Duration::from_millis(80));
     let _ = rpc_call(
         &mut ws,
         "ts-b",
@@ -1376,7 +943,7 @@ async fn w11_interrupt_stale_run_and_command_idempotency() {
             "session_id": sid,
             "content": [{"type": "text", "text": "Second turn"}],
             "delivery": "queue",
-            "command": cmd_envelope("cmd-turn-b"),
+            "command": cmd_env("cmd-turn-b"),
         }),
     )
     .await;
@@ -1387,7 +954,7 @@ async fn w11_interrupt_stale_run_and_command_idempotency() {
         json!({
             "session_id": sid,
             "run_id": run_a,
-            "command": cmd_envelope("cmd-int-stale"),
+            "command": cmd_env("cmd-int-stale"),
         }),
     )
     .await;
@@ -1404,7 +971,7 @@ async fn w11_interrupt_stale_run_and_command_idempotency() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
-    let harness = TestHarness::start(None).await;
+    let harness = TestServer::start(None).await;
     let token = harness.pair_web("cfg-device");
     let (mut ws, sid_a) = init_and_sub(&harness, &token, "inst-cfg", "ws-proj-a", "vanilla_classic").await;
 
@@ -1417,7 +984,7 @@ async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
             "title": "Bad",
             "baseline_tier": "med",
             "policy_id": "default",
-            "command": cmd_envelope("cmd-sc-bad1"),
+            "command": cmd_env("cmd-sc-bad1"),
         }),
     )
     .await;
@@ -1433,7 +1000,7 @@ async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
             "title": "FileNotDir",
             "baseline_tier": "med",
             "policy_id": "default",
-            "command": cmd_envelope("cmd-sc-bad2"),
+            "command": cmd_env("cmd-sc-bad2"),
         }),
     )
     .await;
@@ -1448,7 +1015,7 @@ async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
             "title": "Project B",
             "baseline_tier": "med",
             "policy_id": "default",
-            "command": cmd_envelope("cmd-sc-projb"),
+            "command": cmd_env("cmd-sc-projb"),
         }),
     )
     .await;
@@ -1457,8 +1024,8 @@ async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
     for (idx, (tier, exp_model)) in
         [("low", "model-low"), ("med", "model-a"), ("high", "model-b"), ("xhigh", "model-xhigh")].iter().enumerate()
     {
-        let _ = harness.provider.take_requests();
-        harness.provider.push_text_script(&[tier]);
+        let _ = harness.model.take_requests();
+        harness.model.push_text(&[tier]);
         let _ = rpc_call(
             &mut ws,
             &format!("t-tier-{idx}"),
@@ -1468,12 +1035,12 @@ async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
                 "content": [{"type": "text", "text": format!("msg-{tier}")}],
                 "delivery": "queue",
                 "tier_override": tier,
-                "command": cmd_envelope(&format!("cmd-t-tier-{idx}")),
+                "command": cmd_env(&format!("cmd-t-tier-{idx}")),
             }),
         )
         .await;
         let _ = collect_until_finalized(&mut ws, false).await;
-        let reqs = harness.provider.take_requests();
+        let reqs = harness.model.take_requests();
         assert_eq!(reqs.last().unwrap().model_id, *exp_model, "tier {tier} routed to wrong model");
     }
 
@@ -1490,14 +1057,14 @@ async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
                 "model_id": "model-xhigh",
                 "default_thinking": "xhigh"
             },
-            "command": cmd_envelope("cmd-tier-proja"),
+            "command": cmd_env("cmd-tier-proja"),
         }),
     )
     .await;
     assert!(tset_p["error"].is_null());
 
-    let _ = harness.provider.take_requests();
-    harness.provider.push_text_script(&["rebound-high"]);
+    let _ = harness.model.take_requests();
+    harness.model.push_text(&["rebound-high"]);
     let _ = rpc_call(
         &mut ws,
         "t-rebound",
@@ -1507,12 +1074,12 @@ async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
             "content": [{"type": "text", "text": "after project high rebind"}],
             "delivery": "queue",
             "tier_override": "high",
-            "command": cmd_envelope("cmd-t-rebound"),
+            "command": cmd_env("cmd-t-rebound"),
         }),
     )
     .await;
     let _ = collect_until_finalized(&mut ws, false).await;
-    assert_eq!(harness.provider.take_requests().last().unwrap().model_id, "model-xhigh");
+    assert_eq!(harness.model.take_requests().last().unwrap().model_id, "model-xhigh");
 
     let mut ws_b = harness.connect_ws(&token).await;
     let _ = rpc_call(
@@ -1534,8 +1101,8 @@ async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
     )
     .await;
     assert!(sub_b["error"].is_null(), "sub-b failed: {sub_b}");
-    let _ = harness.provider.take_requests();
-    harness.provider.push_text_script(&["projb-high"]);
+    let _ = harness.model.take_requests();
+    harness.model.push_text(&["projb-high"]);
     let _ = rpc_call(
         &mut ws_b,
         "t-projb",
@@ -1545,12 +1112,12 @@ async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
             "content": [{"type": "text", "text": "projb high"}],
             "delivery": "queue",
             "tier_override": "high",
-            "command": cmd_envelope("cmd-t-projb"),
+            "command": cmd_env("cmd-t-projb"),
         }),
     )
     .await;
     let _ = collect_until_finalized(&mut ws_b, false).await;
-    assert_eq!(harness.provider.take_requests().last().unwrap().model_id, "model-b");
+    assert_eq!(harness.model.take_requests().last().unwrap().model_id, "model-b");
 
     let (get_sum, _) =
         rpc_call(&mut ws, "sg-sum", "session.get", json!({"session_id": sid_a, "include": "summary"})).await;
@@ -1574,7 +1141,7 @@ async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
             "session_id": sid_a,
             "expected_seq": "1",
             "patch": {"title": "Stale"},
-            "command": cmd_envelope("cmd-su-stale"),
+            "command": cmd_env("cmd-su-stale"),
         }),
     )
     .await;
@@ -1588,7 +1155,7 @@ async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
             "session_id": sid_a,
             "expected_seq": cur_seq,
             "patch": {"unsupported_knob": 42},
-            "command": cmd_envelope("cmd-su-unsup"),
+            "command": cmd_env("cmd-su-unsup"),
         }),
     )
     .await;
@@ -1602,7 +1169,7 @@ async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
             "session_id": sid_a,
             "expected_seq": cur_seq,
             "patch": {"title": "Renamed A"},
-            "command": cmd_envelope("cmd-su-ok"),
+            "command": cmd_env("cmd-su-ok"),
         }),
     )
     .await;
@@ -1615,7 +1182,7 @@ async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
             "session_id": sid_a,
             "expected_seq": cur_seq,
             "patch": {"title": "Renamed A"},
-            "command": cmd_envelope("cmd-su-ok"),
+            "command": cmd_env("cmd-su-ok"),
         }),
     )
     .await;
@@ -1626,20 +1193,20 @@ async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
 // W17: Exercise RPC -> runtime -> backend, including snapshots and reconnect projections.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w17_three_way_revert_squash_prefix_snapshots_and_reconnect() {
-    let harness = TestHarness::start(None).await;
+    let harness = TestServer::start(None).await;
     let dir = tempfile::tempdir().unwrap();
     let token = harness.pair_web("w17");
     let (mut ws, sid) = init_and_sub(&harness, &token, "w17", dir.path().to_str().unwrap(), "ultra_saver").await;
     let mut commands = 0;
-    async fn turn(h: &TestHarness, ws: &mut WsConn, sid: &str, n: usize, write: Option<&str>) {
+    async fn turn(h: &TestServer, ws: &mut WsConn, sid: &str, n: usize, write: Option<&str>) {
         if let Some(value) = write {
-            h.provider.push_events_script(vec![ModelEvent::ToolCall {
+            h.model.push_events(vec![ModelEvent::ToolCall {
                 call_id:CallId::new(format!("w17-{n}")),name:"run_code".into(),
                 input:json!({"code":format!("return await h.write('state.txt', '{}\\n', {{force:true}});",value),"rationale":"Write the requested snapshot for the rewind contract test"}),
             },ModelEvent::Finished{finish_reason:"tool_calls".into(),native_finish_reason:None}],Duration::from_millis(5));
         }
-        h.provider.push_text_script(&[&format!("done-{n}")]);
-        let (resp,_) = rpc_call(ws,"send","turn.send",json!({"session_id":sid,"content":[{"type":"text","text":format!("turn-{n}")}],"skip_prefetch":true,"command":cmd_envelope(&format!("w17-turn-{n}"))})).await;
+        h.model.push_text(&[&format!("done-{n}")]);
+        let (resp,_) = rpc_call(ws,"send","turn.send",json!({"session_id":sid,"content":[{"type":"text","text":format!("turn-{n}")}],"skip_prefetch":true,"command":cmd_env(&format!("w17-turn-{n}"))})).await;
         assert!(resp["error"].is_null(), "{resp}");
         collect_until_finalized(ws, true).await;
     }
@@ -1655,7 +1222,7 @@ async fn w17_three_way_revert_squash_prefix_snapshots_and_reconnect() {
     for mode in ["context_only", "files_only", "both"] {
         commands += 1;
         let before = tower(&mut ws, &sid).await;
-        let params = json!({"session_id":sid,"expected_seq":before["view_revision"],"target_checkpoint_id":cp,"mode":mode,"command":cmd_envelope(&format!("w17-revert-{commands}"))});
+        let params = json!({"session_id":sid,"expected_seq":before["view_revision"],"target_checkpoint_id":cp,"mode":mode,"command":cmd_env(&format!("w17-revert-{commands}"))});
         let (resp, _) = rpc_call(&mut ws, "revert", "session.revert", params.clone()).await;
         assert!(resp["error"].is_null(), "{resp}");
         let (retry, _) = rpc_call(&mut ws, "retry", "session.revert", params).await;
@@ -1663,7 +1230,7 @@ async fn w17_three_way_revert_squash_prefix_snapshots_and_reconnect() {
         let expected = if mode == "context_only" { "v2\n" } else { "v1\n" };
         assert_eq!(std::fs::read_to_string(dir.path().join("state.txt")).unwrap(), expected);
         turn(&harness, &mut ws, &sid, 2 + commands, None).await;
-        let requests = harness.provider.take_requests();
+        let requests = harness.model.take_requests();
         let last = requests.last().unwrap();
         let prefix = serde_json::to_string(&last.messages).unwrap();
         assert!(prefix.contains("turn-1"));
@@ -1673,16 +1240,16 @@ async fn w17_three_way_revert_squash_prefix_snapshots_and_reconnect() {
     }
     turn(&harness, &mut ws, &sid, 6, Some("v4")).await;
     let before = tower(&mut ws, &sid).await;
-    let (bad,_)=rpc_call(&mut ws,"bad","session.revert",json!({"session_id":sid,"expected_seq":before["view_revision"],"target_checkpoint_id":"missing","mode":"both","command":cmd_envelope("w17-missing")})).await;
+    let (bad,_)=rpc_call(&mut ws,"bad","session.revert",json!({"session_id":sid,"expected_seq":before["view_revision"],"target_checkpoint_id":"missing","mode":"both","command":cmd_env("w17-missing")})).await;
     assert_eq!(bad["error"]["code"], -32004);
-    let (stale,_)=rpc_call(&mut ws,"stale","session.compact",json!({"session_id":sid,"expected_seq":"0","mode":"rewind_squash","target_checkpoint_id":cp,"command":cmd_envelope("w17-stale")})).await;
+    let (stale,_)=rpc_call(&mut ws,"stale","session.compact",json!({"session_id":sid,"expected_seq":"0","mode":"rewind_squash","target_checkpoint_id":cp,"command":cmd_env("w17-stale")})).await;
     assert_eq!(stale["error"]["code"], -32005);
-    let (compact,_)=rpc_call(&mut ws,"compact","session.compact",json!({"session_id":sid,"expected_seq":before["view_revision"],"mode":"rewind_squash","target_checkpoint_id":cp,"command":cmd_envelope("w17-compact")})).await;
+    let (compact,_)=rpc_call(&mut ws,"compact","session.compact",json!({"session_id":sid,"expected_seq":before["view_revision"],"mode":"rewind_squash","target_checkpoint_id":cp,"command":cmd_env("w17-compact")})).await;
     assert!(compact["error"].is_null(), "{compact}");
     assert_eq!(compact["result"]["squash_outcome"]["outcome"], "executed");
     assert_eq!(std::fs::read_to_string(dir.path().join("state.txt")).unwrap(), "v4\n");
     turn(&harness, &mut ws, &sid, 7, None).await;
-    let requests = harness.provider.take_requests();
+    let requests = harness.model.take_requests();
     let last = requests.last().unwrap();
     let prefix = serde_json::to_string(&last.messages).unwrap();
     assert!(prefix.contains("system_squash") && prefix.contains("state.txt") && prefix.contains("v4"), "{prefix}");
@@ -1726,7 +1293,7 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
     let ws_str = ws_dir.to_string_lossy().to_string();
 
     let (sid, run1_id) = {
-        let h1 = TestHarness::start_at(persistent_dir.path(), None).await;
+        let h1 = TestServer::start_at(persistent_dir.path(), None).await;
         let token = h1.pair_web("persist-dev");
         let (mut ws, sid) = init_and_sub(&h1, &token, "inst-p1", &ws_str, "ultra_saver").await;
 
@@ -1736,21 +1303,21 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
             "features.set",
             json!({
                 "scope":"session", "id":sid, "patch":{"enable_prefetch":true},
-                "command":cmd_envelope("cmd-prefetch-on"),
+                "command":cmd_env("cmd-prefetch-on"),
             }),
         )
         .await;
         assert!(patched["error"].is_null(), "features.set failed: {patched}");
-        h1.provider.push_prefetch_script(
+        h1.model.push_prefetch(
             r#"{"action":"prefetch","slices":[{"path":"notes.txt","start_line":1,"end_line":2,"reason":"read header"}]}"#,
         );
-        h1.provider.push_text_script(&[
+        h1.model.push_text(&[
             "Final answer ",
             "<note kind=\"decision\" task_key=\"k1\" status=\"active\" evidence_seq=\"1\">Use real notes</note>",
             "<note kind=\"decision\" task_key=\"bad\" status=\"active\" evidence_seq=\"99999\">Invalid seq</note>",
         ]);
 
-        let _ = h1.provider.take_requests();
+        let _ = h1.model.take_requests();
         let _ = rpc_call(
             &mut ws,
             "t-p1",
@@ -1759,7 +1326,7 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
                 "session_id": sid,
                 "content": [{"type": "text", "text": "Inspect notes.txt:1-2"}],
                 "delivery": "queue",
-                "command": cmd_envelope("cmd-p1"),
+                "command": cmd_env("cmd-p1"),
             }),
         )
         .await;
@@ -1786,7 +1353,7 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
         assert_eq!(fin["params"]["data"]["text"], json!("Final answer"));
         let run1 = fin["params"]["run_id"].as_str().unwrap().to_owned();
 
-        let main_req = h1.provider.take_requests().into_iter().find(|r| r.run_id.as_str() != "prefetch").unwrap();
+        let main_req = h1.model.take_requests().into_iter().find(|r| r.run_id.as_str() != "prefetch").unwrap();
         assert!(
             !main_req.system_layers.join("\n").contains("line1-ctx"),
             "prefetch must not mutate cached system layers"
@@ -1804,7 +1371,7 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
         (sid, run1)
     };
 
-    let h2 = TestHarness::start_at(persistent_dir.path(), None).await;
+    let h2 = TestServer::start_at(persistent_dir.path(), None).await;
     let token2 = h2.pair_web("persist-dev-2");
     let mut ws2 = h2.connect_ws(&token2).await;
     let _ = rpc_call(
@@ -1827,7 +1394,7 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
     .await;
     assert!(sub_p2["error"].is_null(), "sub-p2 failed: {sub_p2}");
 
-    h2.provider.push_text_script(&["after-restart"]);
+    h2.model.push_text(&["after-restart"]);
     let _ = rpc_call(
         &mut ws2,
         "t-p2",
@@ -1836,7 +1403,7 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
             "session_id": sid,
             "content": [{"type": "text", "text": "Turn after restart"}],
             "delivery": "queue",
-            "command": cmd_envelope("cmd-p2"),
+            "command": cmd_env("cmd-p2"),
         }),
     )
     .await;
@@ -1854,7 +1421,7 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
     // Item 10: QueueFull terminal state (block turn 0, flood >64 queued turns -> input.cancelled)
     let (mut ws_qf, sid_qf) = init_and_sub(&h2, &token2, "inst-qf", "ws-qf", "vanilla_classic").await;
     let blocker: Vec<ModelEvent> = (0..50).map(|_| ModelEvent::TextDelta { text: "x".to_owned() }).collect();
-    h2.provider.push_events_script(blocker, Duration::from_millis(50));
+    h2.model.push_events(blocker, Duration::from_millis(50));
     let _ = rpc_call(
         &mut ws_qf,
         "qf-head",
@@ -1863,7 +1430,7 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
             "session_id": sid_qf,
             "content": [{"type": "text", "text": "blocker"}],
             "delivery": "queue",
-            "command": cmd_envelope("cmd-qf-head"),
+            "command": cmd_env("cmd-qf-head"),
         }),
     )
     .await;
@@ -1886,7 +1453,7 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
                 "session_id": sid_qf,
                 "content": [{"type": "text", "text": format!("flood-{i}")}],
                 "delivery": "queue",
-                "command": cmd_envelope(&format!("cmd-qf-{i}")),
+                "command": cmd_env(&format!("cmd-qf-{i}")),
             }
         });
         ws_qf.send(Message::Text(req.to_string().into())).await.unwrap();

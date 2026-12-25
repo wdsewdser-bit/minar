@@ -1,9 +1,8 @@
-//! W16a 真实链路：真实 serve + 局域网 IP 配对、续传零重复与撤销 / Real LAN chain: real serve, pair over the LAN IP, resume and revoke.
-//!
-//! 运行 / Run: cargo test -p harness-cli --test lan_link -- --ignored --nocapture
+//! The real binary on the address of this computer in the local network: pairing, resuming, revoking. Ignored, because it
+//! needs such an address: cargo test --locked -p harness-cli --test it -- --ignored --nocapture lan::
 
-use crate::support::free_port;
-use futures_util::{SinkExt, StreamExt};
+use crate::support::{cmd_env, free_port, rpc_result, ChildGuard, WsConn};
+use futures_util::StreamExt;
 use harness_server::lan;
 use serde_json::{json, Value};
 use std::{
@@ -11,30 +10,9 @@ use std::{
     net::{Ipv4Addr, TcpStream},
     path::PathBuf,
     process::{Child, Stdio},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
-use tokio_tungstenite::{
-    tungstenite::{self, client::IntoClientRequest, Message},
-    MaybeTlsStream, WebSocketStream,
-};
-
-type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-
-struct ChildGuard(Child);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64
-}
-
-fn command(id: &str) -> Value {
-    json!({"id": id, "created_at_ms": now_ms()})
-}
+use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest, Message};
 
 fn web_dist() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("web").join("dist")
@@ -96,7 +74,7 @@ async fn http(
     .unwrap()
 }
 
-async fn recv(ws: &mut Ws) -> Value {
+async fn recv(ws: &mut WsConn) -> Value {
     let message = tokio::time::timeout(Duration::from_secs(30), ws.next())
         .await
         .expect("websocket timed out")
@@ -105,31 +83,11 @@ async fn recv(ws: &mut Ws) -> Value {
     serde_json::from_str(message.to_text().unwrap()).unwrap()
 }
 
-async fn call(ws: &mut Ws, id: &str, method: &str, params: Value) -> Value {
-    ws.send(Message::text(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string())).await.unwrap();
-    recv(ws).await
-}
-
-/// 读帧直到拿到指定 id 的响应（订阅期间可能有 watermark 等通知穿插）。
-/// Read frames until the response with this id, skipping interleaved notifications.
-async fn call_expect(ws: &mut Ws, id: &str, method: &str, params: Value) -> Value {
-    ws.send(Message::text(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string())).await.unwrap();
-    loop {
-        let frame = recv(ws).await;
-        if frame["id"] == json!(id) {
-            return frame;
-        }
-    }
-}
-
-async fn initialize(ws: &mut Ws, name: &str) -> Value {
-    call(
-        ws,
-        "init",
-        "initialize",
-        json!({"client":{"name":name,"version":"1"},"protocol":{"major":1,"min_minor":0,"max_minor":0},"features":[],"client_instance_id":name}),
-    )
-    .await
+async fn initialize(ws: &mut WsConn, name: &str) -> Value {
+    let client = json!({"name": name, "version": "1"});
+    let protocol = json!({"major": 1, "min_minor": 0, "max_minor": 0});
+    let params = json!({"client": client, "protocol": protocol, "features": [], "client_instance_id": name});
+    rpc_result(ws, "init", "initialize", params).await
 }
 
 async fn connect(
@@ -138,7 +96,7 @@ async fn connect(
     origin: Option<&str>,
     cookie: Option<&str>,
     bearer: Option<&str>,
-) -> Result<Ws, tungstenite::Error> {
+) -> Result<WsConn, tungstenite::Error> {
     let mut request = format!("ws://{ip}:{port}/rpc").into_client_request().unwrap();
     request.headers_mut().insert("sec-websocket-protocol", "harness.rpc.v1".parse().unwrap());
     if let Some(o) = origin {
@@ -154,7 +112,7 @@ async fn connect(
 }
 
 /// 收集到 subscription.synced 为止的所有帧 / Collect frames until subscription.synced.
-async fn collect_until_synced(ws: &mut Ws) -> Vec<Value> {
+async fn collect_until_synced(ws: &mut WsConn) -> Vec<Value> {
     let mut frames = Vec::new();
     loop {
         let frame = recv(ws).await;
@@ -280,21 +238,15 @@ async fn w16c_cookie_saved_address_browser_and_missing_interface() {
         assert_eq!(status, 200);
     }
     let mut phone = connect(ip, port, Some(&origin), Some(&cookie), None).await.unwrap();
-    assert!(initialize(&mut phone, "w16c-phone").await.get("result").is_some());
+    initialize(&mut phone, "w16c-phone").await;
     phone.close(None).await.unwrap();
     drop(phone);
     let mut fresh_phone = connect(ip, port, Some(&origin), Some(&cookie), None).await.unwrap();
-    assert!(initialize(&mut fresh_phone, "w16c-phone-reopened").await.get("result").is_some());
+    initialize(&mut fresh_phone, "w16c-phone-reopened").await;
     let mut admin = connect(Ipv4Addr::LOCALHOST, port, None, None, Some(&master)).await.unwrap();
-    assert!(initialize(&mut admin, "w16c-desktop").await.get("result").is_some());
-    let result = call_expect(
-        &mut admin,
-        "revoke",
-        "device.revoke",
-        json!({"device_id":device_id,"command":command("w16c-revoke")}),
-    )
-    .await;
-    assert!(result.get("result").is_some());
+    initialize(&mut admin, "w16c-desktop").await;
+    rpc_result(&mut admin, "revoke", "device.revoke", json!({"device_id":device_id,"command":cmd_env("w16c-revoke")}))
+        .await;
     let (status, _, _) = http(
         (ip, port),
         "GET",
@@ -412,16 +364,16 @@ async fn lan_pair_resume_and_revoke_over_the_real_binary() {
     // 2) 电脑端（本机管理员）生成一次性短码
     let mut admin = connect(lan_ip, port, None, None, Some(&master)).await.unwrap();
     let init = initialize(&mut admin, "desktop-admin").await;
-    assert_eq!(init["result"]["device"]["id"], json!("local-admin"));
-    let pair = call(
+    assert_eq!(init["device"]["id"], json!("local-admin"));
+    let pair = rpc_result(
         &mut admin,
         "pair",
         "device.pair.create",
-        json!({"scopes":["read","send","approve"],"ttl_seconds":120,"label":"phone","command":command("pair-1")}),
+        json!({"scopes":["read","send","approve"],"ttl_seconds":120,"label":"phone","command":cmd_env("pair-1")}),
     )
     .await;
-    let code = pair["result"]["code"].as_str().unwrap().to_owned();
-    let pair_url = pair["result"]["pair_url"].as_str().unwrap().to_owned();
+    let code = pair["code"].as_str().unwrap().to_owned();
+    let pair_url = pair["pair_url"].as_str().unwrap().to_owned();
     assert_eq!(pair_url, format!("{origin}/#p={}", code.replace('-', "")));
     eprintln!("[W16a] pair code {code} qr={pair_url}");
 
@@ -447,19 +399,19 @@ async fn lan_pair_resume_and_revoke_over_the_real_binary() {
     eprintln!("[W16a] paired device {phone_device} scopes={}", grant["scopes"]);
 
     // 4) 手机连上并建立基线订阅
-    let session = call(
+    let session = rpc_result(
         &mut admin,
         "create",
         "session.create",
-        json!({"workspace_id":"default","title":"LAN phone session","baseline_tier":"med","policy_id":"default","command":command("ses-1")}),
+        json!({"workspace_id":"default","title":"LAN phone session","baseline_tier":"med","policy_id":"default","command":cmd_env("ses-1")}),
     )
     .await;
-    let session_id = session["result"]["session_id"].as_str().unwrap().to_owned();
+    let session_id = session["session_id"].as_str().unwrap().to_owned();
 
     let mut phone = connect(lan_ip, port, Some(&origin), Some(&phone_token), None).await.unwrap();
     let phone_init = initialize(&mut phone, "phone").await;
-    assert_eq!(phone_init["result"]["device"]["id"], json!(phone_device));
-    let _ = call(
+    assert_eq!(phone_init["device"]["id"], json!(phone_device));
+    rpc_result(
         &mut phone,
         "sub",
         "event.subscribe",
@@ -483,20 +435,23 @@ async fn lan_pair_resume_and_revoke_over_the_real_binary() {
     )
     .await;
     assert!(body.contains(&phone_device));
-    let through =
-        call(&mut admin, "events1", "session.events", json!({"session_id":session_id,"after_seq":"0","limit":50}))
-            .await["result"]["through_seq"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-    let update1 = call(
+    let through = rpc_result(
+        &mut admin,
+        "events1",
+        "session.events",
+        json!({"session_id":session_id,"after_seq":"0","limit":50}),
+    )
+    .await["through_seq"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    rpc_result(
         &mut admin,
         "update1",
         "session.update",
-        json!({"session_id":session_id,"expected_seq":through,"patch":{"title":"phone-online"},"command":command("upd-1")}),
+        json!({"session_id":session_id,"expected_seq":through,"patch":{"title":"phone-online"},"command":cmd_env("upd-1")}),
     )
     .await;
-    assert!(update1.get("error").is_none(), "{update1}");
     let first = recv(&mut phone).await;
     assert_eq!(first["method"], json!("event"));
     assert_eq!(first["params"]["type"], json!("session.changed"));
@@ -507,31 +462,34 @@ async fn lan_pair_resume_and_revoke_over_the_real_binary() {
     // 6) 断线期间电脑端继续改动，重连用 resume 续传
     let _ = phone.close(None).await;
     drop(phone);
-    let through =
-        call(&mut admin, "events2", "session.events", json!({"session_id":session_id,"after_seq":"0","limit":50}))
-            .await["result"]["through_seq"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-    let update2 = call(
+    let through = rpc_result(
+        &mut admin,
+        "events2",
+        "session.events",
+        json!({"session_id":session_id,"after_seq":"0","limit":50}),
+    )
+    .await["through_seq"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    rpc_result(
         &mut admin,
         "update2",
         "session.update",
-        json!({"session_id":session_id,"expected_seq":through,"patch":{"title":"phone-offline"},"command":command("upd-2")}),
+        json!({"session_id":session_id,"expected_seq":through,"patch":{"title":"phone-offline"},"command":cmd_env("upd-2")}),
     )
     .await;
-    assert!(update2.get("error").is_none(), "{update2}");
 
     let mut phone = connect(lan_ip, port, Some(&origin), Some(&phone_token), None).await.unwrap();
     initialize(&mut phone, "phone-resume").await;
-    let resume = call(
+    let resume = rpc_result(
         &mut phone,
         "resume",
         "event.subscribe",
         json!({"session_ids":[session_id],"include_global":true,"mode":"resume","cursor":{"subscription_key":subscription_key,"log_epoch":log_epoch,"gseq":last_seen.to_string()}}),
     )
     .await;
-    assert_eq!(resume["result"]["mode"], json!("resume"), "{resume}");
+    assert_eq!(resume["mode"], json!("resume"), "{resume}");
     let replay = collect_until_synced(&mut phone).await;
     let replayed = events(&replay);
     let gseqs: Vec<u64> = replayed.iter().map(event_gseq).collect();
@@ -552,14 +510,14 @@ async fn lan_pair_resume_and_revoke_over_the_real_binary() {
     eprintln!("[W16a] resume from {last_seen} replayed {gseqs:?} without duplicates");
 
     // 6.5) 手机在线时电脑新建会话：global 的 session.listed 让手机知道并补订阅
-    let second = call(
+    let second = rpc_result(
         &mut admin,
         "create2",
         "session.create",
-        json!({"workspace_id":"default","title":"created while phone online","baseline_tier":"med","policy_id":"default","command":command("ses-2")}),
+        json!({"workspace_id":"default","title":"created while phone online","baseline_tier":"med","policy_id":"default","command":cmd_env("ses-2")}),
     )
     .await;
-    let second_id = second["result"]["session_id"].as_str().unwrap().to_owned();
+    let second_id = second["session_id"].as_str().unwrap().to_owned();
     let mut directory = None;
     for _ in 0..8 {
         let frame = recv(&mut phone).await;
@@ -571,14 +529,14 @@ async fn lan_pair_resume_and_revoke_over_the_real_binary() {
     let directory = directory.expect("phone must receive session.listed on the global stream");
     assert_eq!(directory["stream_id"], json!("global"));
     assert_eq!(directory["data"]["session_id"], json!(second_id));
-    let rejoin = call_expect(
+    let rejoin = rpc_result(
         &mut phone,
         "sub2",
         "event.subscribe",
         json!({"session_ids":[session_id, second_id],"include_global":true,"mode":"baseline"}),
     )
     .await;
-    assert_eq!(rejoin["result"]["mode"], json!("baseline"), "{rejoin}");
+    assert_eq!(rejoin["mode"], json!("baseline"), "{rejoin}");
     let joined = collect_until_synced(&mut phone).await;
     let created = joined
         .iter()
@@ -589,10 +547,8 @@ async fn lan_pair_resume_and_revoke_over_the_real_binary() {
     eprintln!("[W16a] phone learned {second_id} from session.listed and subscribed to it");
 
     // 7) 电脑端撤销设备：连接立即断开，重连被拒
-    let revoke =
-        call(&mut admin, "revoke", "device.revoke", json!({"device_id":phone_device,"command":command("revoke-1")}))
-            .await;
-    assert!(revoke.get("error").is_none(), "{revoke}");
+    rpc_result(&mut admin, "revoke", "device.revoke", json!({"device_id":phone_device,"command":cmd_env("revoke-1")}))
+        .await;
     loop {
         let message =
             tokio::time::timeout(Duration::from_secs(30), phone.next()).await.expect("revocation close timed out");

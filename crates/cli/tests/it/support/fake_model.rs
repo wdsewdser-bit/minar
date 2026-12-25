@@ -1,0 +1,122 @@
+//! A model that plays recorded answers and keeps every request that it gets.
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use futures_util::stream;
+use harness_providers::{BoxFuture, ModelStream, RequestProvider};
+use harness_types::{
+    ModelEvent, PreparedRequest, ProviderError, RequestCapabilities, SquashStrategy, TokenUsage, WireRequest,
+};
+use tokio_util::sync::CancellationToken;
+
+/// The events of one answer, with a pause between any two of them.
+struct Script {
+    events: Vec<ModelEvent>,
+    pause: Duration,
+}
+
+impl Script {
+    fn text(chunks: &[&str], pause: Duration) -> Self {
+        let mut events: Vec<_> = chunks.iter().map(|text| ModelEvent::TextDelta { text: (*text).to_owned() }).collect();
+        events.push(ModelEvent::Finished { finish_reason: "stop".to_owned(), native_finish_reason: None });
+        Self { events, pause }
+    }
+
+    fn play(self) -> ModelStream {
+        let Self { events, pause } = self;
+        let left = VecDeque::from(events);
+        Box::pin(stream::unfold((left, Duration::ZERO), move |(mut left, wait)| async move {
+            let event = left.pop_front()?;
+            tokio::time::sleep(wait).await;
+            Some((Ok(event), (left, pause)))
+        }))
+    }
+}
+
+/// Without a script it answers a turn with "default-part1 default-part2" and lets a prefetch pass.
+#[derive(Default)]
+pub struct FakeModel {
+    requests: Mutex<Vec<PreparedRequest>>,
+    turns: Mutex<VecDeque<Script>>,
+    prefetches: Mutex<VecDeque<Script>>,
+}
+
+impl FakeModel {
+    pub fn usage_event() -> ModelEvent {
+        ModelEvent::Usage { usage: TokenUsage { input_tokens: 12, output_tokens: 6, ..TokenUsage::default() } }
+    }
+
+    /// The next turn answers with this text, slowly enough to see the parts arrive.
+    pub fn push_text(&self, chunks: &[&str]) {
+        let mut script = Script::text(chunks, Duration::from_millis(45));
+        script.events.pop();
+        script.events.push(Self::usage_event());
+        script.events.push(ModelEvent::Finished {
+            finish_reason: "stop".to_owned(),
+            native_finish_reason: Some("end_turn".to_owned()),
+        });
+        self.turns.lock().unwrap().push_back(script);
+    }
+
+    pub fn push_events(&self, events: Vec<ModelEvent>, pause: Duration) {
+        self.turns.lock().unwrap().push_back(Script { events, pause });
+    }
+
+    pub fn push_prefetch(&self, reply: &str) {
+        self.prefetches.lock().unwrap().push_back(Script::text(&[reply], Duration::from_millis(5)));
+    }
+
+    /// The prefetch answers that nobody asked for.
+    pub fn forget_prefetches(&self) {
+        self.prefetches.lock().unwrap().clear();
+    }
+
+    /// The requests since the last call.
+    pub fn take_requests(&self) -> Vec<PreparedRequest> {
+        std::mem::take(&mut *self.requests.lock().unwrap())
+    }
+}
+
+impl RequestProvider for FakeModel {
+    fn capabilities(&self) -> RequestCapabilities {
+        RequestCapabilities {
+            rewind_available: true,
+            squash_strategy: SquashStrategy::NativeArrayRewind,
+            ..RequestCapabilities::default()
+        }
+    }
+
+    fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError> {
+        self.requests.lock().unwrap().push(request.clone());
+        let mut payload =
+            serde_json::to_value(&request).map_err(|e| ProviderError::Protocol { message: e.to_string() })?;
+        payload["tools"] = request.tools_schema["tools"].clone();
+        Ok(WireRequest {
+            request_key: format!("{}:{}", request.run_id.as_str(), request.step_id.as_str()),
+            provider_id: request.provider_id,
+            model_id: request.model_id,
+            wire_hash: "fake-wire-hash".to_owned(),
+            payload,
+        })
+    }
+
+    fn start(&self, request: WireRequest, _cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
+        let script = if request.request_key.starts_with("prefetch:") {
+            let next = self.prefetches.lock().unwrap().pop_front();
+            next.unwrap_or_else(|| Script::text(&[r#"{"action":"pass"}"#], Duration::from_millis(5)))
+        } else {
+            let next = self.turns.lock().unwrap().pop_front();
+            next.unwrap_or_else(|| Script::text(&["default-part1 ", "default-part2"], Duration::from_millis(40)))
+        };
+        // A script may only call what the request offers.
+        let offered = request.payload["tools"].as_array();
+        for event in &script.events {
+            let ModelEvent::ToolCall { name, .. } = event else { continue };
+            let known = offered.expect("request tools").iter().any(|tool| tool["name"] == name.as_str());
+            assert!(known, "the request does not offer the tool {name}");
+        }
+        Box::pin(std::future::ready(Ok(script.play())))
+    }
+}
