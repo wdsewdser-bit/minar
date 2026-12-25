@@ -92,7 +92,7 @@ export function normalizeSystemHealth(raw: SystemHealthResponse | null | undefin
     : "";
   const schemaPart = schemaVersion ? `v${schemaVersion}` : "";
   const hotPart = hotDeployReady ? t("Ready") : hotDraining ? t("Switching") : t("Waiting");
-  const dockSummary = [volPart, schemaPart, hotPart].filter(Boolean).join(" · ") || t("The system is fine");
+  const dockSummary = [hotPart, volPart, schemaPart].filter(Boolean).join(" · ") || t("The system is fine");
 
   return {
     backendCommit: typeof raw.backend_commit === "string" && raw.backend_commit ? raw.backend_commit : null,
