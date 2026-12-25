@@ -312,8 +312,8 @@ impl RuntimeService {
             .collect())
     }
 
-    pub(crate) async fn run_makefun(&self, mut stop: tokio::sync::watch::Receiver<bool>) {
-        let state = &self.registry.makefun;
+    pub(crate) async fn run_automations(&self, mut stop: tokio::sync::watch::Receiver<bool>) {
+        let state = &self.registry.automation;
         let mut target = next_hour(&self.store, auth::now_ms()).unwrap_or_else(|_| auth::now_ms() + 30_000);
         match self.recover_archives() {
             Ok(rows) => state.archives.lock().unwrap().extend(rows),

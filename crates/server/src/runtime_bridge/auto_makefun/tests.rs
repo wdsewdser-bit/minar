@@ -357,7 +357,7 @@ async fn successful_reply_reaches_archive_worker_even_after_disable() {
     let service = f.service.clone();
     let (stop, rx) = tokio::sync::watch::channel(false);
     let worker = tokio::spawn(async move {
-        service.run_makefun(rx).await;
+        service.run_automations(rx).await;
     });
     f.model
         .scripts

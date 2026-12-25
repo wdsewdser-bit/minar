@@ -191,7 +191,7 @@ pub struct ProviderRegistry {
     store: Mutex<Option<Store>>,
     config_model_overrides: Mutex<BTreeMap<String, BTreeMap<String, harness_providers::ModelCapabilityOverride>>>,
     prefetch_controls: Arc<Mutex<HashMap<String, (String, CancellationToken)>>>,
-    makefun: automation::AutomationEngine,
+    automation: automation::AutomationEngine,
     subagent_runs: Mutex<HashMap<String, subagent_background::LiveRun>>,
     subagent_projections: Mutex<HashMap<String, Arc<Mutex<sessions::SubagentEventProjection>>>>,
     pending_submissions: Mutex<std::sync::Weak<Mutex<HashMap<String, usize>>>>,

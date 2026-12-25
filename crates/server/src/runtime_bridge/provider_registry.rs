@@ -57,7 +57,7 @@ impl ProviderRegistry {
             mcp_settings_error: Mutex::new(None),
             config_model_overrides: Mutex::new(BTreeMap::new()),
             prefetch_controls: Default::default(),
-            makefun: Default::default(),
+            automation: Default::default(),
             subagent_runs: Default::default(),
             subagent_projections: Default::default(),
             pending_submissions: Default::default(),
