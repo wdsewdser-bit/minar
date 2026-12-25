@@ -865,7 +865,6 @@ async fn a_pending_submission_blocks_a_forced_delete() {
         "PROVIDER_BUSY"
     );
 }
-#[cfg(windows)]
 #[harness_fixture_test::test]
 async fn one_saved_decision_key_can_be_deleted() {
     let f = Fixture::new();

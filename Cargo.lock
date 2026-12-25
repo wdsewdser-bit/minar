@@ -693,6 +693,7 @@ dependencies = [
  "harness-types",
  "keyring",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -700,6 +701,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

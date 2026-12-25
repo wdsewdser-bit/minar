@@ -20,6 +20,7 @@ pub mod extra_body;
 mod free_port;
 pub mod gemini_native;
 pub mod keeper_http;
+pub mod key_store;
 mod optional_part;
 pub mod prefetch_cost;
 mod private_file;
@@ -32,6 +33,7 @@ pub mod stream;
 mod temp_dir;
 pub mod tool_activity;
 mod tool_images;
+pub mod user_env;
 
 use std::collections::VecDeque;
 use std::future::Future;

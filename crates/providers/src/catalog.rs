@@ -1,6 +1,6 @@
 //! 供应商目录、连通检测与模型能力 / Provider catalog, connectivity and model capabilities.
 use crate::{
-    AnthropicConfig, AnthropicProvider, ChatCompletionsConfig, ChatCompletionsProvider, RequestProvider,
+    user_env, AnthropicConfig, AnthropicProvider, ChatCompletionsConfig, ChatCompletionsProvider, RequestProvider,
     ResponsesConfig, ResponsesProvider,
 };
 use serde::{Deserialize, Serialize};
@@ -53,90 +53,6 @@ impl Default for ProviderConfig {
     }
 }
 
-/// Windows 用户级密钥优先，显式重检能看到重新导入的值；进程变量仅兜底。
-/// Prefer refreshed Windows user credentials; inherited process values are fallback only.
-pub fn user_key(name: &str) -> Option<String> {
-    if name.is_empty() {
-        return None;
-    }
-    #[cfg(windows)]
-    {
-        if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return None;
-        }
-        if let Ok(out) = harness_process::command("powershell.exe")
-            .env_remove("PSModulePath")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!("[Console]::Write([Environment]::GetEnvironmentVariable('{name}','User'))"),
-            ])
-            .output()
-        {
-            if out.status.success() {
-                if let Ok(v) = String::from_utf8(out.stdout) {
-                    if !v.trim().is_empty() {
-                        return Some(v);
-                    }
-                }
-            }
-        }
-    }
-    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
-}
-
-/// List credential references without exposing values or spawning per-key processes.
-pub fn user_key_names(prefix: &str) -> Vec<String> {
-    if prefix.is_empty() || !prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Vec::new();
-    }
-    let mut names = Vec::new();
-    #[cfg(windows)]
-    {
-        let script=format!("$a=@();for($i=1;$i -le 32;$i++){{$n=if($i -eq 1){{'{prefix}'}}else{{'{prefix}_'+$i}};if(-not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($n,'User'))){{$a+=,$n}}}};[Console]::Write((ConvertTo-Json -InputObject @($a) -Compress))");
-        if let Ok(out) = harness_process::command("powershell.exe")
-            .env_remove("PSModulePath")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .output()
-        {
-            if out.status.success() {
-                names = serde_json::from_slice(&out.stdout).unwrap_or_default();
-            }
-        }
-    }
-    for i in 1..=32 {
-        let n = if i == 1 { prefix.into() } else { format!("{prefix}_{i}") };
-        if std::env::var(&n).ok().is_some_and(|v| !v.trim().is_empty()) && !names.contains(&n) {
-            names.push(n);
-        }
-    }
-    names
-}
-/// Delete only the configured local credential reference; never print its value.
-pub fn delete_user_key(name: &str) -> Result<(), String> {
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Err("invalid key reference".into());
-    }
-    #[cfg(windows)]
-    {
-        let status = harness_process::command("powershell.exe")
-            .env_remove("PSModulePath")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!("[Environment]::SetEnvironmentVariable('{name}',$null,'User')"),
-            ])
-            .status()
-            .map_err(|_| "credential deletion failed")?;
-        if !status.success() {
-            return Err("credential deletion failed".into());
-        }
-    }
-    std::env::remove_var(name);
-    Ok(())
-}
 impl ProviderConfig {
     pub fn extra_body_set(&self) -> crate::extra_body::ExtraBody {
         crate::extra_body::ExtraBody::new(self.extra_body.clone(), self.model_extra_body.clone())
@@ -190,7 +106,7 @@ impl ProviderConfig {
 }
 
 pub fn assemble(p: &ProviderConfig) -> Option<Arc<dyn RequestProvider>> {
-    assemble_with_key(p, user_key(&p.api_key_env)?)
+    assemble_with_key(p, user_env::key(&p.api_key_env)?)
 }
 
 pub fn assemble_with_key(p: &ProviderConfig, key: String) -> Option<Arc<dyn RequestProvider>> {
@@ -511,7 +427,7 @@ pub async fn inspect_with_clock_options(
     discover_agy: bool,
     channel: crate::ClaudeChannel,
 ) -> Value {
-    inspect_with_key(p, clock, discover_agy, channel, user_key(&p.api_key_env)).await
+    inspect_with_key(p, clock, discover_agy, channel, user_env::key(&p.api_key_env)).await
 }
 
 pub async fn inspect_with_key(
@@ -1184,40 +1100,6 @@ mod tests {
         let (ids, marked) = merge_claude_models(vec!["claude-fable-5-2".into(), "claude-fable-5-2".into()]);
         assert_eq!(ids, vec!["claude-fable-5-2"]);
         assert!(marked.is_empty());
-    }
-    #[cfg(windows)]
-    #[test]
-    fn e_reimported_user_key_wins_over_inherited_process_key() {
-        let name = format!("HARNESS_E_KEY_RELOAD_TEST_{}", std::process::id());
-        struct Reset(String);
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                let _ = harness_process::command("powershell.exe")
-                    .args([
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        &format!("[Environment]::SetEnvironmentVariable('{}',$null,'User')", self.0),
-                    ])
-                    .output();
-                std::env::remove_var(&self.0);
-            }
-        }
-        let _reset = Reset(name.clone());
-        std::env::set_var(&name, "inherited-old-test-key");
-        for value in ["imported-first-test-key", "imported-second-test-key"] {
-            let output = harness_process::command("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    &format!("[Environment]::SetEnvironmentVariable('{name}','{value}','User')"),
-                ])
-                .output()
-                .unwrap();
-            assert!(output.status.success());
-            assert_eq!(user_key(&name).as_deref(), Some(value));
-        }
     }
     #[test]
     fn discovery_paths_and_agy_single_source() {
