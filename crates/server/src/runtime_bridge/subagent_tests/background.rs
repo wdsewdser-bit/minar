@@ -630,7 +630,10 @@ async fn a_running_native_subagent_reads_the_quota_notice_as_a_user_message() {
     assert_eq!(kept, before.messages);
     let last = added.last().unwrap();
     assert_eq!(last.role, Role::User);
-    assert!(matches!(&last.blocks[..], [Block::Text { text }] if text.starts_with("[Harness] Quota notice")), "{last:?}");
+    assert!(
+        matches!(&last.blocks[..], [Block::Text { text }] if text.starts_with("[Harness] Quota notice")),
+        "{last:?}"
+    );
     let results: Vec<_> =
         added.iter().flat_map(|m| &m.blocks).filter(|b| matches!(b, Block::ToolResult { .. })).collect();
     assert_eq!(results.len(), 1);
