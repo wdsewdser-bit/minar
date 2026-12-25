@@ -11,7 +11,7 @@ import { runCliTurn, spawnCli } from "./cli-turn.mjs";
 import { BridgeError } from "./errors.mjs";
 import { windowClient } from "./handoff.mjs";
 import { HotGate } from "./hot-gate.mjs";
-import { createInteractiveQuery, preparePtyPrompt } from "./interactive-query.mjs";
+import { createInteractiveQuery } from "./interactive-query.mjs";
 import {
   buildCliArgs,
   buildDefaultCapabilities,
@@ -28,8 +28,7 @@ import { runSelfCheck, safeResolveClaudeExecutable } from "./selfcheck.mjs";
 import { ALLOWED_TRANSITIONS, InvalidStateTransitionError, SessionState } from "./states.mjs";
 import { StreamEvents } from "./stream-events.mjs";
 import { TailStrip } from "./tail-strip.mjs";
-import { hasRewindAnchor } from "./transcript.mjs";
-import { validPrompt } from "./user-content.mjs";
+import { turnRequest } from "./turn-request.mjs";
 import { WindowedTurn } from "./window-switch.mjs";
 
 async function defaultSdkQueryLoader() {
@@ -306,133 +305,24 @@ export class ClaudeBridgeSession {
 
   async sendTurn(params = {}) {
     await this.cache.settled();
-    if (this.#run.reading) {
-      throw new BridgeError("READER_ALREADY_ACTIVE", "Single stream reader already active");
-    }
-    if (this.state !== SessionState.IDLE) {
-      const err = new InvalidStateTransitionError(
-        this.state,
-        SessionState.REQUESTING,
-        "send_turn is only permitted from Idle",
-      );
-      this.emit("error", {
-        code: err.code,
-        message: err.message,
-        fatal: false,
-        details: { from: this.state, to: SessionState.REQUESTING, reason: "send_turn" },
-      });
-      throw err;
-    }
+    this.#assertIdle();
+    const request = turnRequest(this, params);
+    const { transport, resumeSessionAt, quotaRunId } = request;
 
-    let prompt = params.prompt;
-    if (this.channel === INTERACTIVE) {
-      if (params.transport && params.transport !== "cli")
-        throw new BridgeError(
-          "PTY_NO_SDK_FALLBACK",
-          "The interactive Claude channel does not allow SDK or print-mode fallback",
-        );
-      if (params.resume_session_at)
-        throw new BridgeError("PTY_REWIND_UNAVAILABLE", "Interactive CLI has no verified rewind support");
-      if (params.context_handoff)
-        throw new BridgeError("PTY_HANDOFF_UNAVAILABLE", "Interactive CLI does not support in-turn context handoff");
-      if (this.preferredTransport !== "cli")
-        throw new BridgeError(
-          this.selfcheck?.cli?.code ?? "PTY_CLI_MISSING",
-          this.selfcheck?.cli?.error ?? "Interactive CLI unavailable",
-        );
-      prompt = preparePtyPrompt(prompt);
-    }
-    if (!validPrompt(prompt)) {
-      throw new BridgeError("INVALID_ARGUMENT", "sendTurn requires non-empty text or image content blocks");
-    }
-
-    const resumeSessionAt = params.resume_session_at ?? null;
-    const targetSessionId = params.session_id || this.sessionId;
-
-    if (resumeSessionAt) {
-      if (!targetSessionId) {
-        throw new BridgeError("INVALID_ARGUMENT", "resume_session_at requires a non-empty session_id");
-      }
-      if (!this.capabilities.rewind_available) {
-        this.emitWarning(
-          "REWIND_UNAVAILABLE_DEGRADED",
-          "Requested resume_session_at while rewind_available=false; degrading to window-handoff compaction only.",
-          { resume_session_at: resumeSessionAt },
-        );
-        throw new BridgeError(
-          "REWIND_UNAVAILABLE",
-          "Rewind requested but rewind_available is false; use window handoff instead",
-          { resume_session_at: resumeSessionAt, rewind_available: false },
-        );
-      }
-      // The Rust host supplies a sealed anchor and the current native transcript.
-      // Recheck membership here so a rebuilt bridge or a removed anchor fails safely.
-      const transcript =
-        params.transcript_path ??
-        this.transcriptResolver?.(targetSessionId, this.cwd) ??
-        (targetSessionId === this.sessionId ? this.transcriptPath : null);
-      if (
-        (this.sessionId && this.sessionId !== targetSessionId) ||
-        !hasRewindAnchor(transcript, targetSessionId, resumeSessionAt)
-      ) {
-        throw new BridgeError(
-          "UNSAFE_REWIND_ANCHOR",
-          "Rewind checkpoint UUID is not in the current native transcript",
-          { resume_session_at: resumeSessionAt, session_id: targetSessionId },
-        );
-      }
-    }
-
-    if (this.preferredTransport === "none") {
-      throw new BridgeError("NO_TRANSPORT_AVAILABLE", "Neither Agent SDK nor Claude CLI is available");
-    }
-
-    const transport = params.transport || this.preferredTransport;
-    if (process.env.HARNESS_CLAUDE_API_KEY_MODE === "1" && (transport !== "sdk" || this.channel === INTERACTIVE)) {
-      throw new BridgeError("NO_TRANSPORT_AVAILABLE", "Claude API key mode requires the non-interactive Agent SDK");
-    }
     this.cache.forget();
-    if (params.context_handoff?.after_turn && transport !== "sdk") {
-      throw new BridgeError(
-        "AUTO_HANDOFF_UNAVAILABLE",
-        "Automatic context handoff requires Claude SDK; the old window was not resumed.",
-      );
-    }
-    if (params.context_handoff?.safety_switch && transport !== "sdk") {
-      throw new BridgeError(
-        "SAFETY_HANDOFF_UNAVAILABLE",
-        "Safety context handoff requires Claude SDK; the old window was not resumed.",
-      );
-    }
-    if (resumeSessionAt && this.selfcheck) {
-      const sdkSupports = Boolean(this.selfcheck.sdk?.available && this.selfcheck.sdk?.resume_session_at_supported);
-      const cliSupports = Boolean(this.selfcheck.cli?.available && this.selfcheck.cli?.resume_session_at_supported);
-      if ((transport === "sdk" && !sdkSupports) || (transport === "cli" && !cliSupports)) {
-        throw new BridgeError(
-          "REWIND_UNAVAILABLE",
-          `Explicit transport "${transport}" does not support rewind per self-check`,
-          { transport, resume_session_at: resumeSessionAt },
-        );
-      }
-    }
-
     this.tailStrip.adopt(params.tail_strip_guard);
-
-    const turnId = params.turn_id || crypto.randomUUID();
-    const quotaRunId =
-      params.poll_quota === true && typeof params.quota_run_id === "string" ? params.quota_run_id : null;
     if (quotaRunId) this.#quota.forget(quotaRunId);
     this.pendingTools.clear();
+    const turnId = params.turn_id || crypto.randomUUID();
     this.activeTurn = new TurnTracker({
       turnId,
       transport,
       resumeUsed: Boolean(resumeSessionAt),
       resumeSessionAt,
     });
-
-    this.activeTurn.requestedModel = params.model ?? this.model;
+    this.activeTurn.requestedModel = request.model;
     this.activeTurn.startedAt = Date.now();
-    this.activeTurn.systemFingerprint = JSON.stringify(params.system_prompt ?? this.systemPrompt);
+    this.activeTurn.systemFingerprint = JSON.stringify(request.systemPrompt);
     this.transition(SessionState.REQUESTING, `send_turn:${turnId}`);
     this.emit("turn_started", {
       turn_id: turnId,
@@ -441,45 +331,24 @@ export class ClaudeBridgeSession {
       rewind_used: Boolean(resumeSessionAt),
       resume_session_at: resumeSessionAt,
     });
-
-    const mcpServers = params.mcp_servers ?? this.mcpServers;
-    const scoped = Object.entries(mcpServers)
-      .filter(([name, config]) => config?.env?.HARNESS_MCP_SERVER === name)
-      .map(([name]) => `mcp__${name}__*`);
-    const completionPromise = this.#runTurnLoop({
-      turnId,
-      transport,
-      prompt,
-      sessionId: targetSessionId,
-      resumeSessionAt,
-      model: params.model ?? this.model,
-      effort: params.effort,
-      maxThinkingTokens: params.max_thinking_tokens,
-      systemPrompt: params.system_prompt ?? this.systemPrompt,
-      mcpServers,
-      mcpConfigPath: params.mcp_config_path ?? this.mcpConfigPath,
-      allowedTools:
-        params.allowed_tools ??
-        this.allowedTools ??
-        (scoped.length ? [...LEAN_SDK_BASELINE.allowedTools, ...scoped] : undefined),
-      streamingInput: Array.isArray(prompt) || (params.streaming_input ?? true),
-      contextHandoff: params.context_handoff,
-      inputBoundaryEndpoint: params.input_boundary_endpoint,
-      teamUpdatesEndpoint: params.team_updates_endpoint,
-      teamResume: params.team_resume === true,
-      teamRoot: params.team_root === true,
-      pollQuota: params.poll_quota !== false,
-      quotaRunId,
-      env: params.env,
-    });
-
     return {
       accepted: true,
       turn_id: turnId,
       transport,
       rewind_used: Boolean(resumeSessionAt),
-      completion: completionPromise,
+      completion: this.#runTurnLoop({ turnId, ...request }),
     };
+  }
+
+  #assertIdle() {
+    if (this.#run.reading) {
+      throw new BridgeError("READER_ALREADY_ACTIVE", "Single stream reader already active");
+    }
+    if (this.state === SessionState.IDLE) return;
+    const details = { from: this.state, to: SessionState.REQUESTING, reason: "send_turn" };
+    const err = new InvalidStateTransitionError(details.from, details.to, "send_turn is only permitted from Idle");
+    this.emit("error", { code: err.code, message: err.message, fatal: false, details });
+    throw err;
   }
 
   async #runTurnLoop(turnParams) {
