@@ -1,4 +1,5 @@
 import { createSignal, onCleanup } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { randomUuid } from "../../lib/uuid.ts";
 import type { UploadedAttachment } from "../../types.ts";
 import { type AttachmentDraft, fileError, uploadFile } from "./attachments.ts";
@@ -46,7 +47,7 @@ export function createAttachmentDrafts(
         continue;
       }
       if (items().length >= 20) {
-        notice("每条消息最多 20 个附件");
+        notice(t("A message can have at most 20 attachments"));
         break;
       }
       const a: AttachmentDraft = {

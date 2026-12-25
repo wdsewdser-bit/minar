@@ -1,7 +1,7 @@
 import { LogoutButton } from "../features/auth/LogoutButton.tsx";
 import { Settings } from "../features/settings/Settings.tsx";
 import { t } from "../i18n/translate.ts";
-import { zhReason } from "../lib/text.ts";
+import { providerReason } from "../lib/text.ts";
 import { buildTierSetParams } from "../state/features.ts";
 import { useApp } from "./context.ts";
 
@@ -57,7 +57,7 @@ export function SettingsView() {
           return p
             ? t("Saved. Check: {state} ({reason}), {models} models", {
                 state: p.available ? t("reachable") : t("not available"),
-                reason: zhReason(p.reason, p.available),
+                reason: providerReason(p.reason, p.available),
                 models: p.models.length,
               })
             : t("Saved. There is no result of a check yet");

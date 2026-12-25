@@ -1,15 +1,15 @@
 import { createSignal } from "solid-js";
-import { LANGUAGES, type Language } from "../i18n/translate.ts";
+import { LANGUAGES, type Language, t } from "../i18n/translate.ts";
 import { storedSignal } from "./stored.ts";
 
 const THEMES = ["dark", "light", "charcoal", "system"] as const;
 export type ThemePref = (typeof THEMES)[number];
 
 export const ACCENTS = [
-  ["teal", "青"],
-  ["indigo", "靛蓝"],
-  ["terra", "陶土"],
-  ["graphite", "石墨"],
+  ["teal", t("Teal")],
+  ["indigo", t("Indigo")],
+  ["terra", t("Terracotta")],
+  ["graphite", t("Graphite")],
 ] as const;
 export type AccentPref = (typeof ACCENTS)[number][0];
 

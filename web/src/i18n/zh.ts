@@ -1,6 +1,9 @@
 import { app } from "./zh/app.ts";
 import { appearance } from "./zh/appearance.ts";
+import { approvals } from "./zh/approvals.ts";
+import { attachments } from "./zh/attachments.ts";
 import { auth } from "./zh/auth.ts";
+import { automations } from "./zh/automations.ts";
 import { common } from "./zh/common.ts";
 import { companion } from "./zh/companion.ts";
 import { composer } from "./zh/composer.ts";
@@ -8,6 +11,7 @@ import { history } from "./zh/history.ts";
 import { inspector } from "./zh/inspector.ts";
 import { models } from "./zh/models.ts";
 import { providers } from "./zh/providers.ts";
+import { revert } from "./zh/revert.ts";
 import { runs } from "./zh/runs.ts";
 import { sessions } from "./zh/sessions.ts";
 import { subagents } from "./zh/subagents.ts";
@@ -17,7 +21,10 @@ import { timeline } from "./zh/timeline.ts";
 export const zh = {
   ...app,
   ...appearance,
+  ...approvals,
+  ...attachments,
   ...auth,
+  ...automations,
   ...common,
   ...companion,
   ...composer,
@@ -25,6 +32,7 @@ export const zh = {
   ...inspector,
   ...models,
   ...providers,
+  ...revert,
   ...runs,
   ...sessions,
   ...subagents,

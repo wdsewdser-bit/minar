@@ -1,6 +1,7 @@
 import { createEffect, createMemo, onCleanup, Show } from "solid-js";
 import { render } from "solid-js/web";
 import { Backdrop } from "../../components/Backdrop.tsx";
+import { t } from "../../i18n/translate.ts";
 import { registerModal } from "../../lib/modalStack.ts";
 import { closeLightbox, galleryPos, opened, openedItem, sessionImages, setOpened, stepLightbox } from "./gallery.ts";
 
@@ -22,7 +23,11 @@ function ChatLightbox() {
   const visible = createMemo(() => !!openedItem());
   createEffect(() => {
     if (!visible()) return;
-    const modal = registerModal({ root: () => root, close: closeLightbox, initial: 'button[aria-label="关闭"]' });
+    const modal = registerModal({
+      root: () => root,
+      close: closeLightbox,
+      initial: ".chat-lightbox-bar button:last-child",
+    });
     onCleanup(modal.dispose);
   });
   const onKey = (e: KeyboardEvent) => {
@@ -44,24 +49,30 @@ function ChatLightbox() {
           tabindex={-1}
           role="dialog"
           aria-modal="true"
-          aria-label="会话图片预览"
+          aria-label={t("Pictures of the session")}
           onKeyDown={onKey}
         >
           <Backdrop onClose={closeLightbox} />
           <div class="chat-lightbox-body">
             <img src={it().preview.url} alt="" />
             <div class="chat-lightbox-bar">
-              <button type="button" aria-label="上一张" onClick={() => stepLightbox(-1)}>
+              <button type="button" aria-label={t("Previous picture")} onClick={() => stepLightbox(-1)}>
                 &lsaquo;
               </button>
-              <span>{it().name + " · 第 " + galleryPos(it().key) + " 项，共 " + sessionImages().length + " 项"}</span>
-              <button type="button" aria-label="下一张" onClick={() => stepLightbox(1)}>
+              <span>
+                {t("{name} · {place} of {total}", {
+                  name: it().name,
+                  place: galleryPos(it().key),
+                  total: sessionImages().length,
+                })}
+              </span>
+              <button type="button" aria-label={t("Next picture")} onClick={() => stepLightbox(1)}>
                 &rsaquo;
               </button>
               <a href={it().preview.url} target="_blank" rel="noopener noreferrer">
-                原图
+                {t("Original")}
               </a>
-              <button type="button" aria-label="关闭" onClick={closeLightbox}>
+              <button type="button" aria-label={t("Close")} onClick={closeLightbox}>
                 &times;
               </button>
             </div>

@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 import { HotDrainingError, isDrainingStatus, retryWhileDraining } from "../../rpc/hotRetry.ts";
 import type { UploadedAttachment } from "../../types.ts";
 
@@ -14,16 +15,19 @@ export interface AttachmentDraft {
 }
 
 export function fileError(file: Pick<File, "size" | "type" | "name">): string | undefined {
-  if (file.size === 0) return "不能上传空文件";
+  if (file.size === 0) return t("An empty file cannot be uploaded");
   const image = file.type.startsWith("image/");
   if (image && !["image/png", "image/jpeg", "image/gif", "image/webp"].includes(file.type))
-    return "图片仅支持 PNG、JPEG、GIF、WebP";
-  if (file.size > (image ? 5 : 20) * 1024 * 1024) return image ? "图片不能超过 5 MiB" : "文件不能超过 20 MiB";
+    return t("Pictures must be PNG, JPEG, GIF or WebP");
+  if (file.size > (image ? 5 : 20) * 1024 * 1024)
+    return image ? t("A picture can have at most 5 MiB") : t("A file can have at most 20 MiB");
   return undefined;
 }
 
 /** A message with pictures can still be sent then. */
-export const PICTURES_LEFT_OUT = "图片未送达：AGY 未开网关时会跳过图片（文字和文件仍可发送）";
+export const PICTURES_LEFT_OUT = t(
+  "Picture not delivered: without its gateway AGY leaves pictures out. Text and files can still be sent",
+);
 
 export function visionNotice(
   kind: string,
@@ -32,7 +36,7 @@ export function visionNotice(
   agyGateway?: boolean,
 ): string | undefined {
   if (kind === "agy" && !agyGateway) return PICTURES_LEFT_OUT;
-  if (supports === false) return "当前模型不支持看图，请更换支持视觉的模型后再发送";
+  if (supports === false) return t("This model cannot see pictures. Choose one that can, then send again");
   return undefined;
 }
 
@@ -48,11 +52,20 @@ export function uploadError(status: number, body: string): string {
   } catch {
     /* non-JSON body */
   }
-  if (code === "STORAGE_FULL") return "服务端磁盘空间不足（数据盘需保留至少 1 GB），请清理后重试";
-  if (code === "ATTACHMENT_QUOTA_EXCEEDED") return "当前会话用户附件已达配额上限（200 个 / 200 MiB），请新开会话后再试";
-  if (code === "IMAGE_TOO_LARGE") return "图片超过 5 MiB 限制，请压缩后重试";
-  if (code === "UNSUPPORTED_IMAGE_FORMAT") return "图片格式不受支持或内容与类型不匹配（仅支持 PNG/JPEG/GIF/WebP）";
-  return "上传失败（" + status + "），请检查登录、文件类型与配额后重试";
+  if (code === "STORAGE_FULL")
+    return t(
+      "The disk of the server is nearly full: at least 1 GB must stay free on the data drive. Free some space, then try again",
+    );
+  if (code === "ATTACHMENT_QUOTA_EXCEEDED")
+    return t(
+      "This session has reached its limit for attachments (200 files or 200 MiB). Start a new session to send more",
+    );
+  if (code === "IMAGE_TOO_LARGE") return t("The picture has more than 5 MiB. Make it smaller, then try again");
+  if (code === "UNSUPPORTED_IMAGE_FORMAT")
+    return t(
+      "This picture cannot be used: its format is not supported, or its content does not match its type (PNG, JPEG, GIF and WebP work)",
+    );
+  return t("Not uploaded ({status}). Check the login, the type of the file and the limits, then try again", { status });
 }
 
 /** One attempt; a draining server rejects with HotDrainingError. */
@@ -76,14 +89,14 @@ function uploadOnce(
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
     };
-    xhr.onerror = () => reject(new Error("网络错误，点击重试"));
-    xhr.onabort = () => reject(new Error("上传已取消"));
+    xhr.onerror = () => reject(new Error(t("Network error. Click to try again")));
+    xhr.onabort = () => reject(new Error(t("The upload was cancelled")));
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           resolve(JSON.parse(xhr.responseText));
         } catch {
-          reject(new Error("上传响应无效"));
+          reject(new Error(t("The answer to the upload is not valid")));
         }
       } else if (isDrainingStatus(xhr.status, xhr.responseText)) reject(new HotDrainingError());
       else reject(new Error(uploadError(xhr.status, xhr.responseText)));

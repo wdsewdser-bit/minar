@@ -3,6 +3,7 @@ import { confirmDialog } from "../../components/ConfirmDialog.tsx";
 import { KeyedFor } from "../../components/KeyedFor.tsx";
 import { LoadError } from "../../components/LoadError.tsx";
 import { Toggle } from "../../components/Toggle.tsx";
+import { count, rich, t } from "../../i18n/translate.ts";
 import { formatTime } from "../../lib/format/time.ts";
 import type { AutomationRecord } from "../../rpc/wire.ts";
 import { AutomationEditor, type ModelSource } from "./AutomationEditor.tsx";
@@ -36,11 +37,11 @@ export function AutomationList(
   return (
     <>
       <Show when={!props.tasks.can("save")}>
-        <p class="inline-alert">当前连接暂不支持在线保存定时自动化任务。</p>
+        <p class="inline-alert">{t("This connection cannot save scheduled tasks.")}</p>
       </Show>
       <Show when={props.tasks.error()}>
         <LoadError
-          message={"自动化任务读取失败：" + props.tasks.error()}
+          message={t("The scheduled tasks could not be read: {error}", { error: props.tasks.error() })}
           busy={props.tasks.loading()}
           onRetry={() => void props.tasks.refresh()}
         />
@@ -50,7 +51,7 @@ export function AutomationList(
       </Show>
       <Show when={props.editing !== NEW && !props.tasks.items().length && !props.tasks.error()}>
         <div class="auto-empty">
-          {props.tasks.loading() ? "正在读取自动化任务列表…" : "暂无定时自动化任务，点「新建」即可创建。"}
+          {props.tasks.loading() ? t("Reading the scheduled tasks…") : t("No scheduled tasks yet. “New” makes one.")}
         </div>
       </Show>
       <KeyedFor each={props.tasks.items()} by={(task) => task.id}>
@@ -68,10 +69,10 @@ export function AutomationList(
 }
 
 function scheduleText({ kind, minutes, expr }: AutomationRecord["schedule"]): string {
-  if (kind === "hourly") return "每小时整点";
-  if (kind === "interval") return `每 ${minutes ?? 60} 分钟`;
+  if (kind === "hourly") return t("Every full hour");
+  if (kind === "interval") return count(minutes ?? 60, "Every {n} minute", "Every {n} minutes");
   if (kind === "cron") return `Cron · ${expr ?? "0 * * * *"}`;
-  return "仅手动运行";
+  return t("Only by hand");
 }
 
 function AutomationRow(props: { task: AutomationRecord; tasks: Automations; onEdit: () => void }) {
@@ -81,9 +82,9 @@ function AutomationRow(props: { task: AutomationRecord; tasks: Automations; onEd
   const remove = async () => {
     const { id } = props.task;
     const yes = await confirmDialog({
-      title: `删除定时任务「${title()}」？`,
-      text: "已创建的会话不会被删除。",
-      confirm: "删除",
+      title: t("Delete the scheduled task “{name}”?", { name: title() }),
+      text: t("The sessions that it created stay."),
+      confirm: t("Delete"),
     });
     if (yes) await props.tasks.remove(id);
   };
@@ -93,12 +94,12 @@ function AutomationRow(props: { task: AutomationRecord; tasks: Automations; onEd
         <div class="auto-title">
           <strong>{title()}</strong>
           <span class={`micro-badge${running() > 0 ? " accent" : props.task.enabled ? " ok" : ""}`}>
-            {running() > 0 ? `运行中 ${running()}` : props.task.enabled ? "已启用" : "已暂停"}
+            {running() > 0 ? t("Running: {n}", { n: running() }) : props.task.enabled ? t("On") : t("Paused")}
           </span>
           <span class="micro-badge">{scheduleText(props.task.schedule)}</span>
         </div>
         <Toggle
-          label={`启用 ${title()}`}
+          label={t("Turn on {name}", { name: title() })}
           checked={props.task.enabled}
           disabled={busy() || !props.tasks.can("save")}
           onChange={(enabled) => props.tasks.save({ ...props.task, enabled })}
@@ -106,22 +107,22 @@ function AutomationRow(props: { task: AutomationRecord; tasks: Automations; onEd
       </div>
 
       <div class="auto-meta mono">
-        <span>并发上限 {props.task.concurrency_limit}</span>
+        <span>{t("at most {n} at the same time", { n: props.task.concurrency_limit })}</span>
         <Show when={props.task.subagent_slots}>
-          <span>子代理槽位 {props.task.subagent_slots}</span>
+          <span>{rich("subagents per session: {n}", { n: props.task.subagent_slots })}</span>
         </Show>
         <Show when={props.task.main_model}>
-          <span>主模型 {props.task.main_model}</span>
+          <span>{rich("model {model}", { model: props.task.main_model })}</span>
         </Show>
         <Show when={props.task.effective_root ?? props.task.workspace_root}>
           {(root) => (
             <span class="truncate" title={root()}>
-              目录 {root()}
+              {t("in {path}", { path: root() })}
             </span>
           )}
         </Show>
         <Show when={props.task.enabled && props.task.status?.next_run_at_ms}>
-          {(next) => <span>下次 {formatTime(next())}</span>}
+          {(next) => <span>{t("next: {time}", { time: formatTime(next()) })}</span>}
         </Show>
       </div>
 
@@ -135,17 +136,17 @@ function AutomationRow(props: { task: AutomationRecord; tasks: Automations; onEd
             disabled={busy()}
             onClick={() => void props.tasks.run(props.task.id)}
           >
-            {props.tasks.busy() === `run:${props.task.id}` ? "触发中…" : "立即运行"}
+            {props.tasks.busy() === `run:${props.task.id}` ? t("Starting…") : t("Run now")}
           </button>
         </Show>
         <Show when={props.tasks.can("save")}>
           <button type="button" class="btn-ghost btn-sm" onClick={() => props.onEdit()}>
-            编辑配置
+            {t("Edit the task")}
           </button>
         </Show>
         <Show when={props.tasks.can("delete")}>
           <button type="button" class="btn-ghost btn-sm danger-text" disabled={busy()} onClick={() => void remove()}>
-            删除
+            {t("Delete")}
           </button>
         </Show>
       </div>

@@ -1,3 +1,4 @@
+import { t } from "../i18n/translate.ts";
 import type { AppState } from "../types.ts";
 import type { ActionOf, StateAction } from "./actions.ts";
 import { applyEventToSession } from "./applyEvent.ts";
@@ -137,7 +138,8 @@ export function reduceState(state: AppState, action: StateAction): AppState {
 
     case "capability.unsupported": {
       const notice =
-        action.message ?? `${action.method}: CAPABILITY_UNSUPPORTED (服务端暂不支持 / Unavailable on server)`;
+        action.message ??
+        t("{method}: CAPABILITY_UNSUPPORTED (not available on this server)", { method: action.method });
       return {
         ...state,
         connection: {
@@ -180,7 +182,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
             { ...s, pendingPermissions: s.pendingPermissions.filter((p) => p.permission_id !== action.permissionId) },
           ]),
         ),
-        notices: pushNotice(state.notices, "这个审批已失效"),
+        notices: pushNotice(state.notices, t("This request is no longer waiting")),
       };
     }
     case "notice.push": {

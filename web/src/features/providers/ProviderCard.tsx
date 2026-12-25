@@ -2,7 +2,7 @@ import { type JSX, Show } from "solid-js";
 import { RawText } from "../../components/Fold.tsx";
 import { Icon } from "../../components/Icon.tsx";
 import { t } from "../../i18n/translate.ts";
-import { zhReason } from "../../lib/text.ts";
+import { providerReason } from "../../lib/text.ts";
 import type { ProviderStatus } from "../../rpc/wire.ts";
 import { ProviderFacts } from "./ProviderFacts.tsx";
 import { providerAvailability, unavailableProviderLabel } from "./providerStatus.ts";
@@ -68,7 +68,7 @@ export function ProviderCard(props: {
         </div>
       </div>
       <p class="provider-reason" title={props.provider.reason}>
-        {zhReason(props.provider.reason, props.provider.available)}
+        {providerReason(props.provider.reason, props.provider.available)}
       </p>
       <Show when={props.editing}>{props.children}</Show>
       <ProviderFacts provider={props.provider} />

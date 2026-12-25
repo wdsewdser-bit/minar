@@ -51,7 +51,6 @@ export const subagents = {
   "Subagents that have ended": "已结束的子代理",
   "To be checked": "待验收",
   "Needs work": "需修改",
-  "Waits for an answer": "等待回复",
   Accepted: "已验收",
   "not reported": "未报告",
   "Not cached {input} · cache read {read} · cache write {write} · output {output}":

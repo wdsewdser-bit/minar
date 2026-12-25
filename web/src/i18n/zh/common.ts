@@ -1,4 +1,7 @@
 export const common = {
+  Settings: "设置",
+  "Waiting for approval in all sessions": "跨会话待审批",
+  "Scheduled tasks": "定时自动化任务",
   "Pair this device first, or wait for the connection": "先配对或等待重新连接",
   "Pairing code": "配对码",
   reachable: "可连通",
@@ -95,4 +98,133 @@ export const common = {
   Models: "模型",
   custom: "自定义",
   "fallback list": "回退列表",
+  You: "你",
+  Assistant: "助手",
+  Search: "搜索",
+  "Refreshing…": "刷新中…",
+  Delete: "删除",
+  Failed: "失败",
+  "Quota used up": "额度耗尽",
+  Read: "读取",
+  "Saving…": "保存中…",
+  "Waits for an answer": "等待回复",
+  Cancelled: "已取消",
+  "Timed out": "已超时",
+  Tool: "工具",
+  Skipped: "已跳过",
+  "A new window starts. A message within 5 seconds stops it.": "将自动换窗；5 秒内发送消息可取消。",
+  "This request is no longer waiting": "这个审批已失效",
+  "This session is archived. Take it out of the archive before you send": "会话已归档，请先取消归档再发送",
+  'The interactive CLI does not trust this directory yet{dir}. Open PowerShell there, run $env:CLAUDE_CONFIG_DIR = Join-Path $env:USERPROFILE ".harness/claude-cli"; claude, confirm yourself that you trust it, then try again':
+    '交互式 CLI 尚未信任此目录{dir}。请在该目录打开 PowerShell，运行 $env:CLAUDE_CONFIG_DIR = Join-Path $env:USERPROFILE ".harness/claude-cli"; claude，亲自确认信任后重试',
+  " ({dir})": "（{dir}）",
+  "Interactive Claude CLI: {error}": "交互式 Claude CLI：{error}",
+  "The server gave no reason. Look at the tool calls of this turn first, then check the provider.":
+    "服务端未提供具体原因，请检查供应商状态并先核对工具执行记录。",
+  "This turn was not saved in the database. The model forgets it when the server restarts":
+    "这一轮没存进数据库，只留在当前进程里；服务重启后模型会忘记这一轮",
+  "This model cannot be reached right now. Check the provider again or choose another model":
+    "此模型通道当前不可用，请重新检测供应商或选择其他模型",
+  "There is nothing to go back to": "没有可回退的内容",
+  "There is nothing to undo (after a new message it is no longer possible)":
+    "没有可撤销的回退（发出新消息后不能再撤销）",
+  "The model refused to go on (safety rules). This is no network error. You can ask in other words in a new session":
+    "所选模型拒绝了后续请求（安全策略），不是发送或网络超时；可在新会话重述请求",
+  "AGY did not answer in time and the turn failed. You can try again": "AGY 响应超时，回合已失败，可以重试",
+  "This device may not restore files (right “exec”). Sign in on the computer itself, with the administrator link or the master key, then go back. A normal pairing code does not give this right":
+    "当前设备没有文件恢复（exec）权限。请在电脑本机通过管理员登录链接或主密钥登录后再回退文件；普通配对码不授予此权限",
+  "This device has no right to do this. Sign in as administrator on the computer itself":
+    "当前设备没有执行此操作所需的权限，请使用有相应权限的电脑本机管理员登录",
+  "The working directory does not exist or is not a folder. Check the path, then try again":
+    "工作目录不存在或不是有效文件夹，请检查路径后重试",
+  "The session is still running. Stop it, wait until it has ended, then try again":
+    "会话仍在运行或收尾，请先停止并等待完成后重试",
+  "The session has just changed. Wait a moment, then try again. Do not send the message twice":
+    "会话刚有更新，请等待同步后重试；不要重复发送",
+  "The earlier context is restored in a new session of the backend. You can go on":
+    "回退上下文已恢复，已新开后端会话，可以继续对话",
+  "The backend is not logged in or has no key. Open “Providers and accounts”, check it again and follow the steps":
+    "后端尚未登录或缺少密钥，请到供应商 / 账户重新检测并按指引配置",
+  "This point cannot be used to go back. Choose another one or start a new session":
+    "无法使用这个回退点，请选择其他检查点或新建会话",
+  "This is not available right now. Check the provider again and look at the settings":
+    "此操作暂不可用，请重新检测供应商并检查设置",
+  "The provider is overloaded. Try again in a moment": "供应商暂时过载，请稍后重试",
+  "The balance at the provider is used up, or its billing limit is reached. Check the account there, then try again":
+    "供应商余额不足或达到计费上限，请检查供应商账户的余额和计费设置后重试",
+  "The quota of the provider is used up, or it limits the requests. Try again when the quota is back{reset}":
+    "供应商额度已用尽或达到请求限流，请等待额度恢复后重试{reset}",
+  "The connection was lost or took too long. Check the network and the provider, then try again":
+    "连接中断或超时，请检查网络和供应商状态后重试",
+  "The backend gave no details. Check the provider, then try again if needed": "后端提示：请检查供应商状态；必要时重试",
+  "{sec} s": "{sec} 秒",
+  "{min} min {sec} s": "{min} 分 {sec} 秒",
+  "{hours} h {min} min": "{hours} 小时 {min} 分",
+  "just now": "刚刚",
+  "{n} min ago": "{n} 分钟前",
+  "{n} h ago": "{n} 小时前",
+  "for {time}": "已 {time}",
+  "Enter a whole number, or one with k for thousands (for example {example})":
+    "请输入正整数或带 k 后缀的数值（如 {example}）",
+  "The number of tokens must be a whole number": "换算后的 token 数必须是整数",
+  "It must be between {min} and {max} tokens": "范围需在 {min} ~ {max} token 之间",
+  Waiting: "等待中",
+  Queued: "排队中",
+  Finished: "完成",
+  "Result not confirmed": "结果未确认",
+  "Interrupted (not finished)": "被中断（未完成）",
+  "Result not delivered yet": "结果待送达",
+  "Not running": "没有在运行",
+  Delivered: "已送达",
+  "Not read": "未读到",
+  "Did not arrive": "未送达",
+  "Light (low)": "轻量 (low)",
+  "Standard (med)": "主力 (med)",
+  "Strong (high)": "旗舰 (high)",
+  "Strongest (xhigh)": "极限 (xhigh)",
+  System: "系统",
+  Connected: "已连接",
+  Connecting: "正在连接",
+  Disconnected: "已断开",
+  Reconnecting: "正在重连",
+  "Connection error": "连接出错",
+  "Not connected": "未连接",
+  Teal: "青",
+  Indigo: "靛蓝",
+  Terracotta: "陶土",
+  Graphite: "石墨",
+  "Log in first, then check again": "需要先登录，登录后重新检测",
+  "The key is missing or not valid. Check the environment variable, then check again":
+    "缺少或无效的密钥，请检查环境变量后重新检测",
+  "The check took too long. Check again in a moment": "检测超时，请稍后重新检测",
+  "It cannot be reached. Check the address and the network, then check again": "无法连通，请检查地址和网络后重新检测",
+  Available: "可用",
+  "Not available. Check again": "不可用，请重新检测",
+  Write: "写入",
+  Web: "联网",
+  Shell: "运行",
+  "The reminder must be a whole percentage from 10 to 95 (empty: chosen automatically)":
+    "软提醒阈值需为 10–95 的整数百分比（留空使用自动默认）",
+  "The automatic new window must be a whole percentage from 15 to 99 (empty: chosen automatically)":
+    "自动换窗阈值需为 15–99 的整数百分比（留空使用自动默认）",
+  "The reminder ({remind}%) must come before the automatic new window ({force}%)":
+    "软提醒阈值（{remind}%）必须小于自动换窗阈值（{force}%）",
+  "This cannot be saved for the project: its working directory is not known. Open a session of the project first.":
+    "无法保存到当前项目：没有工作区 ID，请先打开一个项目会话。",
+  "{method}: CAPABILITY_UNSUPPORTED (not available on this server)":
+    "{method}: CAPABILITY_UNSUPPORTED (服务端暂不支持 / Unavailable on server)",
+  "The new window failed: {error}": "换窗失败：{error}",
+  "unknown error": "未知错误",
+  "New windows inside a Claude turn are off": "Claude 回合内换窗未启用",
+  "AGY is starting": "AGY 启动中 / AGY starting",
+  "The session was rebuilt with the earlier context": "已用回退上下文重建会话 / Rebuilt session with rewind context",
+  "The model was changed and the session rebuilt": "已切换模型并重建会话 / Switched model and rebuilt session",
+  "A new session started with the context so far": "已新建会话并带上下文前缀 / Started new session with context prefix",
+  "The context of the AGY session was rebuilt": "已重建 AGY 会话上下文 / Rebuilt AGY session context",
+  "The AGY route was changed and the context rebuilt": "已切换 AGY 路由并重建上下文 / Switched AGY route",
+  "default (the default directory)": "default（默认工作区）",
+  "{path} (does not exist)": "{path}（目录不存在）",
+  "Enter the path of the working directory": "请输入工作目录路径",
+  "The provider is tried again ({attempt} of {max})":
+    "上游重试中（第 {attempt}/{max} 次） / Retrying ({attempt}/{max})",
 };

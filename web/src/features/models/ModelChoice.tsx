@@ -2,7 +2,7 @@ import { Show } from "solid-js";
 import { Icon } from "../../components/Icon.tsx";
 import { Select, type SelectOption } from "../../components/Select.tsx";
 import { rich, t } from "../../i18n/translate.ts";
-import { zhReason } from "../../lib/text.ts";
+import { providerReason } from "../../lib/text.ts";
 import type { ProviderStatus } from "../../rpc/wire.ts";
 import type { ModelPoolItem, TierBindingTarget } from "../../types.ts";
 import {
@@ -79,7 +79,7 @@ export function ModelChoice(props: {
           label: modelOptionLabel(m, p, props.pool),
           disabled: !p.available,
           group,
-          hint: p.available ? undefined : zhReason(p.reason),
+          hint: p.available ? undefined : providerReason(p.reason),
         });
       return list;
     });
@@ -139,7 +139,7 @@ export function ModelChoice(props: {
               : selected()
                 ? t("{provider}: {state}", {
                     provider: selected()!.provider_id,
-                    state: zhReason(selected()!.reason, selected()!.available),
+                    state: providerReason(selected()!.reason, selected()!.available),
                   })
                 : t("The provider is not set up")
           }
@@ -169,7 +169,7 @@ export function ModelChoice(props: {
               aria-label={t("Check {provider} again", { provider: p().provider_id })}
               title={t("Check {provider} again (now: {state})", {
                 provider: p().provider_id,
-                state: zhReason(p().reason, p().available),
+                state: providerReason(p().reason, p().available),
               })}
               onClick={() => void props.onRecheck(p().provider_id)}
             >
@@ -190,7 +190,7 @@ export function ModelChoice(props: {
       >
         <span class="mc-warn">
           <Show when={!selected()?.available}>
-            <span class="warn-text">{zhReason(selected()?.reason ?? t("The provider is not set up"))}</span>
+            <span class="warn-text">{providerReason(selected()?.reason ?? t("The provider is not set up"))}</span>
             <button type="button" class="btn-link" onClick={props.onConfigure}>
               {t("Providers and accounts")}
             </button>

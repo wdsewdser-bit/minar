@@ -2,7 +2,6 @@ export const providers = {
   "The address for the login is not valid": "授权地址无效",
   "Automatic rotation of {name}": "{name} 自动轮换",
   "Delete the {provider} account {name}?": "删除 {provider} 账号 {name}？",
-  Delete: "删除",
   "This device needs the right to manage before it can log in or manage accounts.": "需要管理权限才能登录或管理账号。",
   "Reading the accounts…": "正在读取账号…",
   "The {provider} accounts could not be read: {error}": "{provider} 账号读取失败：{error}",

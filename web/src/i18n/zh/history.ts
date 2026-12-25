@@ -1,6 +1,4 @@
 export const history = {
-  You: "你",
-  Assistant: "助手",
   "Back to the results": "返回搜索结果",
   " · folded or undone, the model does not see it any more": " · 曾折叠或回退，不会恢复到模型上下文",
   "Reading the message…": "正在读取历史消息…",
@@ -10,7 +8,6 @@ export const history = {
   "Search this session": "搜索当前会话",
   "Search the text of the sessions": "搜索会话正文",
   "Words to look for": "关键词，支持中文",
-  Search: "搜索",
   "All sessions ({n} in the loaded list, with the archived ones)": "跨会话（已加载目录中的 {n} 个会话，含归档）",
   "2 to 128 characters. Upper and lower case matter. ": "输入 2–128 个字符，区分大小写。",
   "The list is searched in parts. Results of other sessions are read only.": "按目录分批查找，其他会话的结果只读。",

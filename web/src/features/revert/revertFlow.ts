@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 import type { RevertReply } from "../../rpc/wire.ts";
 import type { DurableEvent, RevertMode } from "../../types.ts";
 
@@ -26,7 +27,11 @@ export function revertOutcome(
   mode: RevertMode,
   reply: RevertReply | null | undefined,
 ): { complete: boolean; contextReverted: boolean; message: string } {
-  const label = { context_only: "仅上下文", files_only: "仅文件", both: "上下文和文件" }[mode],
+  const label = {
+      context_only: t("Conversation only"),
+      files_only: t("Files only"),
+      both: t("Conversation and files"),
+    }[mode],
     touchesContext = mode !== "files_only";
   const report = reply?.file_report ?? undefined,
     conflicts = report?.conflicts ?? [],
@@ -37,61 +42,61 @@ export function revertOutcome(
     return {
       complete: false,
       contextReverted: false,
-      message:
-        "回退没有完成：恢复文件时出错后停止（" +
-        ioError +
-        "）。已恢复 " +
-        restored +
-        " 个文件，" +
-        unrestored.length +
-        " 个未处理" +
-        (touchesContext ? "；对话上下文未回退" : "") +
-        "。",
+      message: t(
+        "Going back stopped at an error while files were restored ({error}). Files restored: {restored}, not handled: {left}{context}.",
+        {
+          error: ioError,
+          restored,
+          left: unrestored.length,
+          context: touchesContext ? t("; the conversation did not go back") : "",
+        },
+      ),
     };
   if (conflicts.length) {
     const names =
       conflicts
         .slice(0, 3)
-        .map((c) => c.path_display || "未知路径")
-        .join("、") + (conflicts.length > 3 ? " 等" : "");
+        .map((c) => c.path_display || t("unknown path"))
+        .join(t(", ")) + (conflicts.length > 3 ? t(" and others") : "");
     return {
       complete: false,
       contextReverted: touchesContext,
-      message:
-        "回退只完成了一部分：" +
-        conflicts.length +
-        " 个文件在那之后被别处改过，没有覆盖（" +
-        names +
-        "）；已恢复 " +
-        restored +
-        " 个文件" +
-        (unrestored.length ? "，另有 " + unrestored.length + " 个未处理" : "") +
-        (touchesContext ? "；对话上下文已回退" : "") +
-        "。",
+      message: t(
+        "Went back only in part. Files that were changed elsewhere since then and are not overwritten: {changed} ({names}); files restored: {restored}{left}{context}.",
+        {
+          changed: conflicts.length,
+          names,
+          restored,
+          left: unrestored.length ? t(", not handled: {left}", { left: unrestored.length }) : "",
+          context: touchesContext ? t("; the conversation went back") : "",
+        },
+      ),
     };
   }
   if (report && (unrestored.length || report.all_restored === false))
     return {
       complete: false,
       contextReverted: touchesContext,
-      message:
-        "回退只完成了一部分：已恢复 " +
-        restored +
-        " 个文件，" +
-        unrestored.length +
-        " 个未处理" +
-        (touchesContext ? "；对话上下文已回退" : "") +
-        "。",
+      message: t("Went back only in part. Files restored: {restored}, not handled: {left}{context}.", {
+        restored,
+        left: unrestored.length,
+        context: touchesContext ? t("; the conversation went back") : "",
+      }),
     };
   if (reply?.rejection)
     return {
       complete: false,
       contextReverted: false,
-      message: "回退被拒绝：" + (reply.rejection.reason ?? reply.rejection.message ?? "服务端没有说明原因"),
+      message: t("Going back was refused: {reason}", {
+        reason: reply.rejection.reason ?? reply.rejection.message ?? t("the server gave no reason"),
+      }),
     };
   return {
     complete: true,
     contextReverted: touchesContext,
-    message: "回退已完成：" + label + (report ? "，已恢复 " + restored + " 个文件" : ""),
+    message: t("Went back: {what}{files}", {
+      what: label,
+      files: report ? t(", files restored: {restored}", { restored }) : "",
+    }),
   };
 }

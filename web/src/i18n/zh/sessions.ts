@@ -19,7 +19,6 @@ export const sessions = {
   "All of it is removed for good: events, messages, checkpoints, ledger, working set and the file contents that nothing else uses. If you only want it out of the way, archive it instead.":
     "删除后将彻底清除该会话的事件、消息、检查点、账本、工作集及不再被引用的文件快照，且无法恢复。只想收起它可以改用“归档”。",
   "Rename the session": "重命名会话",
-  "Saving…": "保存中…",
   Save: "保存",
   "Title of the session": "会话标题",
   "This server cannot create sessions (session.create is missing)": "当前服务不支持新建会话（session.create 不可用）",

@@ -3,7 +3,7 @@ import { Icon } from "../../components/Icon.tsx";
 import { KeyedFor } from "../../components/KeyedFor.tsx";
 import { listHighlight } from "../../components/listHighlight.ts";
 import { t } from "../../i18n/translate.ts";
-import { zhReason } from "../../lib/text.ts";
+import { providerReason } from "../../lib/text.ts";
 import type { ProviderStatus } from "../../rpc/wire.ts";
 import type { ModelPoolItem, TierBindingTarget } from "../../types.ts";
 import { displayTarget, modelLabel, normalizeTarget, unavailableProviderLabel } from "../providers/providerStatus.ts";
@@ -164,7 +164,7 @@ function ProviderHead(props: { provider: ProviderStatus; onRecheck: (id: string)
     <div class="select-group">
       <span>{props.provider.provider_id}</span>
       <Show when={!props.provider.available}>
-        <span class="warn-text" title={zhReason(props.provider.reason)}>
+        <span class="warn-text" title={providerReason(props.provider.reason)}>
           {unavailableProviderLabel(props.provider)}
         </span>
       </Show>
@@ -172,7 +172,9 @@ function ProviderHead(props: { provider: ProviderStatus; onRecheck: (id: string)
         type="button"
         class="icon-btn mt-recheck"
         aria-label={t("Check {provider} again", { provider: props.provider.provider_id })}
-        title={t("Check again (now: {state})", { state: zhReason(props.provider.reason, props.provider.available) })}
+        title={t("Check again (now: {state})", {
+          state: providerReason(props.provider.reason, props.provider.available),
+        })}
         onClick={() => void props.onRecheck(props.provider.provider_id)}
       >
         <Icon name="refresh" size={12} />

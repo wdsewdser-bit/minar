@@ -46,7 +46,6 @@ export const inspector = {
   "Inspector tabs": "检查器标签",
   "Close the inspector": "收起检查器",
   "Close the inspector ({key})": "收起检查器 ({key})",
-  "Refreshing…": "刷新中…",
   "The list of jobs could not be read: {error}": "作业列表读取失败：{error}",
   "No background job or service is running.": "当前没有运行中或托管的后台作业与守护进程。",
   Log: "日志",

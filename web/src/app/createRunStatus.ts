@@ -6,7 +6,7 @@ import { providerAvailability } from "../features/providers/providerStatus.ts";
 import { liveThinkingProgress, runActivity, THINKING, waitingSinceMs } from "../features/runs/runStatus.ts";
 import { t } from "../i18n/translate.ts";
 import { formatElapsed } from "../lib/format/time.ts";
-import { zhOnly } from "../lib/text.ts";
+import { oneLanguage } from "../lib/text.ts";
 import { latestLiveBlockSeq, runPhaseLabel } from "../state/selectors.ts";
 import type { AppState, DurableEvent, LiveBlock, SessionView, TierBindingTarget } from "../types.ts";
 import type { createRpcBootstrap } from "./createRpcBootstrap.ts";
@@ -89,7 +89,7 @@ export function createRunStatus(deps: {
   });
 
   const statusLine = (elapsed = true) => {
-    if (actionFeedback()) return zhOnly(actionFeedback());
+    if (actionFeedback()) return oneLanguage(actionFeedback());
     if (composer.sending()) return t("Sending the message, waiting for the server…");
     if (composer.currentUnconfirmedSend()) return UNCONFIRMED_SEND_HINT;
     if (!ready()) {

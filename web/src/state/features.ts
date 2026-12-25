@@ -1,3 +1,4 @@
+import { t } from "../i18n/translate.ts";
 import type { RpcArgs } from "../rpc/methods.ts";
 import type {
   FeaturePreset,
@@ -190,14 +191,17 @@ export function effectiveHandoffPercent(softRemind: number | null, forcePercent:
 
 export function validateHandoffThresholds(softRemind: number | null, forcePercent: number | null): string | null {
   if (softRemind !== null && (!Number.isInteger(softRemind) || softRemind < 10 || softRemind > 95)) {
-    return "软提醒阈值需为 10–95 的整数百分比（留空使用自动默认）";
+    return t("The reminder must be a whole percentage from 10 to 95 (empty: chosen automatically)");
   }
   if (forcePercent !== null && (!Number.isInteger(forcePercent) || forcePercent < 15 || forcePercent > 99)) {
-    return "自动换窗阈值需为 15–99 的整数百分比（留空使用自动默认）";
+    return t("The automatic new window must be a whole percentage from 15 to 99 (empty: chosen automatically)");
   }
   // Only an explicit inverted pair is an error.
   if (softRemind !== null && forcePercent !== null && softRemind >= forcePercent) {
-    return `软提醒阈值（${softRemind}%）必须小于自动换窗阈值（${forcePercent}%）`;
+    return t("The reminder ({remind}%) must come before the automatic new window ({force}%)", {
+      remind: softRemind,
+      force: forcePercent,
+    });
   }
   return null;
 }
@@ -229,7 +233,12 @@ export function buildTierSetParams(
     primary: binding.primary,
   };
   if (scope === "project") {
-    if (!id) throw new Error("无法保存到当前项目：没有工作区 ID，请先打开一个项目会话。");
+    if (!id)
+      throw new Error(
+        t(
+          "This cannot be saved for the project: its working directory is not known. Open a session of the project first.",
+        ),
+      );
     out.id = id;
   }
   if (binding.fallback) out.fallback = binding.fallback;

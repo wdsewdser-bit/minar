@@ -3,7 +3,7 @@ import { Choices } from "../../components/Choices.tsx";
 import { Dialog } from "../../components/Dialog.tsx";
 import { Select } from "../../components/Select.tsx";
 import { count, t } from "../../i18n/translate.ts";
-import { zhOnly } from "../../lib/text.ts";
+import { oneLanguage } from "../../lib/text.ts";
 import { workspaceOptionLabel } from "../../state/selectors.ts";
 import type { WorkspaceInfo } from "../../types.ts";
 import type { createNewSession } from "./createNewSession.ts";
@@ -91,7 +91,7 @@ export function CreateSessionDialog(props: {
         </label>
         <Show when={form.error()}>
           <p class="inline-alert" role="alert">
-            {zhOnly(form.error())}
+            {oneLanguage(form.error())}
           </p>
         </Show>
       </Dialog>
