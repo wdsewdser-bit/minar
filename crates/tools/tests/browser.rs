@@ -1,5 +1,6 @@
-//! The browser tool with the real browser of the system, on pages of a local server.
-#![cfg(windows)]
+//! The browser tool with the real browser of the system, on pages of a local server. Windows always has one. Elsewhere
+//! these tests are run by name, on a system with a browser and a display:
+//! `cargo test -p harness-tools --test browser -- --ignored`.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -141,6 +142,7 @@ fn element(snapshot: &Value, text: &str) -> String {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "needs an installed browser")]
 fn a_form_is_filled_in_and_sent() {
     let session = Browser::shared().session();
     let form = session.open("/");
@@ -164,6 +166,7 @@ fn a_form_is_filled_in_and_sent() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "needs an installed browser")]
 fn a_key_reaches_the_element() {
     let session = Browser::shared().session();
     let name = element(&session.open("/"), "textbox Name");
@@ -172,6 +175,7 @@ fn a_key_reaches_the_element() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "needs an installed browser")]
 fn a_dialog_is_answered_with_no_and_reported() {
     let session = Browser::shared().session();
     let alert = element(&session.open("/"), "button Alert");
@@ -183,6 +187,7 @@ fn a_dialog_is_answered_with_no_and_reported() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "needs an installed browser")]
 fn a_page_that_another_one_opens_is_a_tab_of_the_session() {
     let session = Browser::shared().session();
     let popup = element(&session.open("/"), "button Popup");
@@ -193,6 +198,7 @@ fn a_page_that_another_one_opens_is_a_tab_of_the_session() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "needs an installed browser")]
 fn screenshots_are_stored_and_a_script_cannot_pass_something_off_as_one() {
     let session = Browser::shared().session();
     let name = element(&session.open("/"), "textbox Name");
@@ -228,6 +234,7 @@ fn screenshots_are_stored_and_a_script_cannot_pass_something_off_as_one() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "needs an installed browser")]
 fn a_long_page_is_read_in_parts() {
     let session = Browser::shared().session();
     session.open("/docs");
@@ -248,6 +255,7 @@ fn a_long_page_is_read_in_parts() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "needs an installed browser")]
 fn text_is_waited_for_in_a_page_that_has_no_body_yet() {
     let session = Browser::shared().session();
     session.open("/docs");
@@ -258,6 +266,7 @@ fn text_is_waited_for_in_a_page_that_has_no_body_yet() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "needs an installed browser")]
 fn the_console_and_the_requests_of_a_page_are_recorded_on_request() {
     let session = Browser::shared().session();
     session.open("/docs");
@@ -272,6 +281,7 @@ fn the_console_and_the_requests_of_a_page_are_recorded_on_request() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "needs an installed browser")]
 fn a_session_reaches_nothing_of_another_one() {
     let browser = Browser::shared();
     let (session, other) = (browser.session(), browser.session());
@@ -289,6 +299,7 @@ fn a_session_reaches_nothing_of_another_one() {
 
 /// A page behind another one gets no frames and only slow timers, and no picture can be taken of it.
 #[test]
+#[cfg_attr(not(windows), ignore = "needs an installed browser")]
 fn a_page_goes_on_while_others_are_opened() {
     let browser = Browser::shared();
     let (session, other) = (browser.session(), browser.session());
@@ -311,6 +322,7 @@ fn a_page_goes_on_while_others_are_opened() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "needs an installed browser")]
 fn a_redirect_leads_to_no_domain_that_was_not_allowed() {
     let session = Browser::shared().session();
     let result = session.run(json!([{"action": "open", "url": page("/redirect")}]));
@@ -319,6 +331,7 @@ fn a_redirect_leads_to_no_domain_that_was_not_allowed() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "needs an installed browser")]
 fn a_step_that_fails_ends_its_batch() {
     let session = Browser::shared().session();
     session.open("/docs");
@@ -337,6 +350,7 @@ fn a_step_that_fails_ends_its_batch() {
 const LOG_IN: &str = "document.cookie='login=kept; Max-Age=3600; Path=/'";
 
 #[test]
+#[cfg_attr(not(windows), ignore = "needs an installed browser")]
 fn a_login_in_the_visible_window_outlives_the_window_and_the_browser() {
     let profile = Arc::new(TempDir::new().unwrap());
     let browser = Browser::new(&profile, LONG);
@@ -363,6 +377,7 @@ fn a_login_in_the_visible_window_outlives_the_window_and_the_browser() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "needs an installed browser")]
 fn an_idle_browser_ends_and_the_next_call_starts_it_again() {
     let browser = Browser::new(&Arc::new(TempDir::new().unwrap()), Duration::from_millis(100));
     let session = browser.session();

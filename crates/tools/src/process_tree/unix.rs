@@ -68,6 +68,12 @@ impl JobObject {
         Ok(())
     }
 
+    /// How many processes of the group still run.
+    pub fn active_process_count(&self) -> io::Result<u32> {
+        let pgid = self.0.lock().unwrap_or_else(|e| e.into_inner()).pgid;
+        pgid.map_or(Ok(0), |pgid| Ok(crate::background::group_members(pgid as u32, false)?.len() as u32))
+    }
+
     pub fn wait_until_empty(&self, timeout: Duration) -> bool {
         self.wait_until_empty_deadline(Instant::now() + timeout)
     }
