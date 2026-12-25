@@ -4,6 +4,8 @@
 mod encoding;
 mod images;
 mod journal;
+#[cfg(unix)]
+mod modes;
 mod patch;
 mod paths;
 mod preflight;

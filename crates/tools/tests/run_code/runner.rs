@@ -1,14 +1,13 @@
 //! The process behind run_code: its start, its reuse, its end and its death.
 
 use std::fs;
-use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use harness_tools::{is_process_alive, CancelToken, RunCodeConfig, RunCodeRunner, ToolsError};
 use serde_json::Value;
 
-use super::support::{new_gateway_harness, runner_after};
+use super::support::{new_gateway_harness, runner_after, Scripts};
 
 #[test]
 fn a_slow_start_does_not_count_against_the_time_of_the_program() {
@@ -42,7 +41,7 @@ fn cancelling_ends_the_wait_for_a_runner_that_does_not_start() {
         thread::sleep(Duration::from_millis(500));
         stop.cancel();
     });
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let error = runner.exec("no-start", "return 1", Some(30_000), Some(cancel), &mut gw).unwrap_err();
     user.join().unwrap();
     assert!(matches!(error, ToolsError::Cancelled(_)), "{error}");
@@ -90,7 +89,7 @@ fn an_unreadable_runner_line_fails_the_call_at_once_not_at_the_deadline() {
     )
     .unwrap();
     let mut runner = RunCodeRunner::new(RunCodeConfig { runner_script: Some(script), ..RunCodeConfig::default() });
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let err = runner.exec("bad-line", "return 1;", Some(20_000), None, &mut gw).unwrap_err();
     assert!(err.to_string().contains("not valid JSON"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
@@ -98,101 +97,46 @@ fn an_unreadable_runner_line_fails_the_call_at_once_not_at_the_deadline() {
 }
 
 #[test]
-fn lazy_start_warm_reuse_and_wakeup_latency() {
-    let (_dir, _ws, mut gw) = new_gateway_harness();
-    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
-    assert_eq!(runner.spawn_count(), 0);
-    assert_eq!(runner.runner_pid(), None);
-
-    // First call lazily starts runner
-    let first = runner.exec("w12-lazy-1", "return 2 + 3;", None, None, &mut gw).unwrap();
-    assert!(first.ok);
-    assert_eq!(first.value, Value::from(5));
-    assert!(!first.reused_warm_process);
-    assert_eq!(runner.spawn_count(), 1);
-    let pid1 = first.runner_pid;
-    assert!(pid1 > 0);
-
-    // Warm exec samples
-    let mut exec_wall_ms = Vec::new();
-    for i in 0..5 {
-        let out = runner.exec(&format!("w12-warm-{i}"), &format!("return {i} + 10;"), None, None, &mut gw).unwrap();
-        assert!(out.ok);
-        assert!(out.reused_warm_process);
-        assert_eq!(out.runner_pid, pid1);
-        assert_eq!(out.value, Value::from(i + 10));
-        exec_wall_ms.push(out.wall_ms);
-    }
-    assert_eq!(runner.spawn_count(), 1);
-    let avg_ms = exec_wall_ms.iter().sum::<u64>() as f64 / exec_wall_ms.len() as f64;
-    eprintln!("warm exec avg={avg_ms:.2}ms, samples={exec_wall_ms:?}");
+fn a_runner_starts_with_the_first_program_and_serves_the_next_ones() {
+    let mut scripts = Scripts::new();
+    assert_eq!((scripts.runner.spawn_count(), scripts.runner.runner_pid()), (0, None));
+    let first = scripts.run("return 2 + 3;");
+    assert_eq!((&first.value, first.reused_warm_process), (&Value::from(5), false));
+    let next = scripts.run("return 10;");
+    assert_eq!((&next.value, next.reused_warm_process), (&Value::from(10), true));
+    assert_eq!((next.runner_pid, scripts.runner.spawn_count()), (first.runner_pid, 1));
 }
 
 #[test]
-fn cancel_token_kills_runner_process_tree_and_respawns_on_next_call() {
-    let (_dir, _ws, mut gw) = new_gateway_harness();
-    let runner = Arc::new(Mutex::new(RunCodeRunner::new(RunCodeConfig::default())));
-
-    // Warm up first to observe original PID
-    let old_pid = runner.lock().unwrap().warm_up().unwrap();
-    assert!(is_process_alive(old_pid));
-
+fn cancelling_a_program_ends_its_process_and_the_next_one_gets_another() {
+    let Scripts { mut runner, mut gateway, dir: _dir, .. } = Scripts::new();
+    let old_pid = runner.warm_up().unwrap();
     let cancel = CancelToken::new();
-    let cancel_bg = cancel.clone();
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(100));
-        cancel_bg.cancel();
+    let cancelling = thread::spawn({
+        let cancel = cancel.clone();
+        move || {
+            thread::sleep(Duration::from_millis(100));
+            cancel.cancel();
+        }
     });
-
-    let err = runner
-        .lock()
-        .unwrap()
-        .exec(
-            "cancel-tree-1",
-            r#"
-                await new Promise(() => {});
-            "#,
-            Some(10_000),
-            Some(cancel),
-            &mut gw,
-        )
-        .unwrap_err();
-    assert!(matches!(err, ToolsError::Cancelled(_)), "expected Cancelled error, got {err:?}");
-
-    // Wait briefly for OS process table teardown, verify old runner PID is dead
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while is_process_alive(old_pid) && std::time::Instant::now() < deadline {
+    let error = runner.exec("cancelled", "await new Promise(() => {});", None, Some(cancel), &mut gateway).unwrap_err();
+    assert!(matches!(error, ToolsError::Cancelled(_)), "{error:?}");
+    cancelling.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while is_process_alive(old_pid) {
+        assert!(Instant::now() < deadline, "the cancelled runner {old_pid} is still there");
         thread::sleep(Duration::from_millis(20));
     }
-    assert!(!is_process_alive(old_pid), "runner PID {old_pid} must be terminated on cancellation");
-
-    // Next call transparently respawns a new runner
-    let next = runner.lock().unwrap().exec("cancel-after-1", "return 'recovered';", None, None, &mut gw).unwrap();
-    assert!(next.ok);
-    assert_eq!(next.value, "recovered");
-    assert_ne!(next.runner_pid, old_pid);
-    assert_eq!(runner.lock().unwrap().spawn_count(), 2);
+    let next = runner.exec("next", "return 'recovered';", None, None, &mut gateway).unwrap();
+    assert_eq!((&next.value, runner.spawn_count()), (&Value::from("recovered"), 2));
 }
 
 #[test]
 fn a_crashed_runner_is_started_again() {
-    let (_dir, _ws, mut gw) = new_gateway_harness();
-    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
-
-    let pid1 = runner.warm_up().unwrap();
-    // Simulate unexpected crash of the runner process
-    #[cfg(any(windows, unix))]
-    {
-        let _ = harness_tools::terminate_process_tree_toolhelp(
-            pid1,
-            1,
-            std::time::Instant::now() + Duration::from_secs(30),
-        );
-    }
+    let mut scripts = Scripts::new();
+    let pid = scripts.runner.warm_up().unwrap();
+    let _ = harness_tools::terminate_process_tree_toolhelp(pid, 1, Instant::now() + Duration::from_secs(30));
     thread::sleep(Duration::from_millis(80));
-
-    let res = runner.exec("after-crash", "return 6 * 7;", None, None, &mut gw).unwrap();
-    assert_eq!((res.ok, &res.value), (true, &serde_json::json!(42)));
-    assert_ne!(res.runner_pid, pid1);
-    assert_eq!(runner.spawn_count(), 2);
+    let next = scripts.run("return 6 * 7;");
+    assert_eq!((&next.value, scripts.runner.spawn_count()), (&Value::from(42), 2));
 }

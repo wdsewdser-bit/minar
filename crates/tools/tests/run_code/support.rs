@@ -1,13 +1,10 @@
-//! A gateway on a temporary workspace, and hosts and runners with a twist.
+//! A gateway on a temporary workspace with a runner, and a runner and a pytest with a twist.
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 
 use harness_store::{Store, StoreConfig};
-use harness_tools::{
-    CancelToken, RunCodeConfig, RunCodeExecOutcome, RunCodeHost, RunCodeRunner, ToolGateway, ToolsError,
-};
+use harness_tools::{RunCodeConfig, RunCodeExecOutcome, RunCodeRunner, ToolGateway};
 use harness_types::HarnessFeatures;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -23,22 +20,6 @@ pub(super) fn new_gateway_harness() -> (TempDir, PathBuf, ToolGateway) {
     let mut gateway = ToolGateway::new(&ws_path, store, HarnessFeatures::ultra_saver());
     gateway.bootstrap_session().unwrap();
     (dir, ws_path, gateway)
-}
-
-pub(super) struct RecordingHost<'a> {
-    pub(super) inner: &'a mut dyn RunCodeHost,
-    pub(super) calls: Arc<Mutex<Vec<String>>>,
-    pub(super) deny_mutations: bool,
-}
-
-impl<'a> RunCodeHost for RecordingHost<'a> {
-    fn call_tool(&mut self, tool: &str, args: Value, cancel: Option<CancelToken>) -> Result<Value, ToolsError> {
-        self.calls.lock().unwrap().push(tool.to_owned());
-        if self.deny_mutations && matches!(tool, "h.write" | "write" | "h.edit" | "edit" | "h.bash" | "bash") {
-            return Err(ToolsError::PermissionDenied(format!("PERMISSION_DENIED: policy forbids unapproved '{tool}'")));
-        }
-        self.inner.call_tool(tool, args, cancel)
-    }
 }
 
 /// A runner that runs `first` before it becomes the real one.
