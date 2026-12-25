@@ -1,12 +1,12 @@
-//! Host system health telemetry RPC (`system.health`).
+//! The state of the server and of the machine it runs on.
 
-use harness_types::DeviceScope::Read;
+use harness_types::{DeviceScope::*, RpcMethod::*};
 
-use super::registry::ExtRoute;
+use super::registry::Route;
 use crate::system_health::{collect_system_health, read_frontend_commit_sync, RuntimeHealthSnapshot};
 
-pub(super) const EXT_ROUTES: &[ExtRoute] = &[ExtRoute::always(
-    "system.health",
+pub(super) const ROUTES: &[Route] = &[Route::core(
+    SystemHealth,
     Read,
     handler!(|server, _, _, _| {
         let runtime = match &server.runtime {
@@ -36,13 +36,5 @@ pub(super) const EXT_ROUTES: &[ExtRoute] = &[ExtRoute::always(
             runtime,
         )
     }),
-)];
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn system_health_is_advertised_with_and_without_runtime() {
-        assert!(crate::rpc::registry::advertised_methods(true).contains(&"system.health"));
-        assert!(crate::rpc::registry::advertised_methods(false).contains(&"system.health"));
-    }
-}
+)
+.parallel()];

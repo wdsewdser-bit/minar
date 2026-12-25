@@ -11,11 +11,11 @@ use harness_types::rpc::{MAX_WS_FRAME_BYTES, RPC_SUBPROTOCOL};
 use serde_json::{json, Value};
 
 macro_rules! handler {
-    (|$server:pat_param, $device:pat_param, $method:pat_param, $params:pat_param| $body:expr) => {
-        crate::rpc::registry::Handler::Blocking(|$server, $device, $method, $params| $body)
+    (|$target:pat_param, $device:pat_param, $method:pat_param, $params:pat_param| $body:expr) => {
+        crate::rpc::registry::Handler::Blocking(|$target, $device, $method, $params| $body)
     };
-    (async |$server:pat_param, $device:pat_param, $method:pat_param, $params:pat_param| $body:expr) => {
-        crate::rpc::registry::Handler::Async(|$server, $device, $method, $params| Box::pin(async move { $body }))
+    (async |$target:pat_param, $device:pat_param, $method:pat_param, $params:pat_param| $body:expr) => {
+        crate::rpc::registry::Handler::Async(|$target, $device, $method, $params| Box::pin(async move { $body }))
     };
 }
 
@@ -25,17 +25,15 @@ mod connection;
 mod decision;
 mod devices;
 pub(crate) mod history;
-mod keepalive;
-mod mcp;
 mod metering;
 mod registry;
 mod replay;
 mod sessions;
 mod settings;
 mod system;
-mod transport;
+#[cfg(test)]
+mod test_support;
 mod turns;
-mod unwired;
 mod workbench;
 mod writer;
 

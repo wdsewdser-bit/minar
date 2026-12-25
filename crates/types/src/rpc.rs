@@ -49,9 +49,9 @@ pub struct InitializeParams {
 macro_rules! rpc_methods {
     ($( $(#[$meta:meta])* $variant:ident => $method:literal, )*) => {
         /// Every RPC method.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum RpcMethod {
-            $( $(#[$meta])* #[serde(rename = $method)] $variant, )*
+            $( $(#[$meta])* $variant, )*
         }
 
         impl RpcMethod {
@@ -71,6 +71,7 @@ rpc_methods! {
     EventSubscribe => "event.subscribe",
     SessionList => "session.list",
     SessionCreate => "session.create",
+    SessionFork => "session.fork",
     SessionGet => "session.get",
     SessionSubagents => "session.subagents",
     SessionStopSubagent => "session.subagent_stop",
@@ -82,7 +83,6 @@ rpc_methods! {
     SessionRevert => "session.revert",
     SessionRevertPreview => "session.revert.preview",
     SessionCompact => "session.compact",
-    SessionArchive => "session.archive",
     SessionDelete => "session.delete",
     TurnSend => "turn.send",
     TurnInterrupt => "turn.interrupt",
@@ -130,31 +130,27 @@ rpc_methods! {
     ClaudeChannelSet => "claude.channel.set",
     CacheKeepaliveGet => "cache.keepalive.get",
     CacheKeepaliveSet => "cache.keepalive.set",
+    AutomationList => "automation.list",
+    AutomationSave => "automation.save",
+    AutomationDelete => "automation.delete",
+    AutomationRun => "automation.run",
     QuotaAutomationGet => "quota.automation.get",
     QuotaAutomationSet => "quota.automation.set",
-    AuthLoginStart => "auth.login.start",
-    AuthLoginSubmit => "auth.login.submit",
-    AuthLoginCancel => "auth.login.cancel",
-    AuthStatus => "auth.status",
-    ConfigGet => "config.get",
-    ConfigSet => "config.set",
     DevicePairCreate => "device.pair.create",
     DeviceList => "device.list",
     DeviceRevoke => "device.revoke",
     JobList => "job.list",
     JobCancel => "job.cancel",
-    ArtifactGet => "artifact.get",
     HistorySearch => "history.search",
     LedgerEvidence => "ledger.evidence",
     LedgerGet => "ledger.get",
     LedgerUpdate => "ledger.update",
-    WorkspaceRestorePlan => "workspace.restore.plan",
-    WorkspaceRestoreApply => "workspace.restore.apply",
     UsageGet => "usage.get",
     UsageReceipt => "usage.receipt",
     McpGet => "mcp.get",
     McpSet => "mcp.set",
     McpReconnect => "mcp.reconnect",
+    SystemHealth => "system.health",
 }
 
 /// Three-way revert mode for session.revert.

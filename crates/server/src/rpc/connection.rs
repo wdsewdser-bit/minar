@@ -1,7 +1,9 @@
 //! One WebSocket connection: the handshake, its requests in wire order, and the events it subscribed to.
 
 use super::{
-    dispatch, parse, registry, response,
+    dispatch, parse,
+    registry::{self, Route},
+    response,
     writer::{CloseReason, Connection},
 };
 use crate::{
@@ -11,7 +13,7 @@ use crate::{
 };
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, Stream, StreamExt};
-use harness_types::{events::LIVE_BLOCK_DELTA_V1, rpc::MAX_WS_FRAME_BYTES, InitializeParams};
+use harness_types::{events::LIVE_BLOCK_DELTA_V1, rpc::MAX_WS_FRAME_BYTES, DeviceScope, InitializeParams, RpcMethod};
 use serde_json::{json, Value};
 use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -21,6 +23,11 @@ use tokio::sync::mpsc;
 
 #[cfg(test)]
 mod tests;
+
+pub(super) const ROUTES: &[Route] = &[
+    Route::connection(RpcMethod::Initialize, DeviceScope::Read),
+    Route::connection(RpcMethod::EventSubscribe, DeviceScope::Read),
+];
 
 const SLOW_REQUEST_THRESHOLD: Duration = Duration::from_millis(500);
 // Reads under way, those that wait for a slot included. Later requests wait once it is reached.
@@ -40,31 +47,6 @@ fn log_slow_request(method: &str, id: &str, device: &Device, received_at: Instan
             device.id,
         );
     }
-}
-
-// Read scope alone does not rule out connection state or side effects.
-// In particular session.get can enqueue a decision warm-up audit write.
-pub(super) fn is_parallel_read(method: &str) -> bool {
-    matches!(
-        method,
-        "session.list"
-            | "session.subagents"
-            | "usage.get"
-            | "usage.receipt"
-            | "session.events"
-            | "history.search"
-            | "ledger.evidence"
-            | "ledger.get"
-            | "job.list"
-            | "daemon.list"
-            | "automation.list"
-            | "system.health"
-            | "tool.content"
-            | "message.content"
-            | "provider.list"
-            | "tier.list"
-            | "permission.inbox"
-    )
 }
 
 /// Only a definite "not authenticated" may log the page out: 4401 also stops it from reconnecting.
@@ -107,7 +89,7 @@ async fn dispatch_parallel_read(
         let _permit = permit;
         server.auth.current(&device, auth::now_ms()).map_err(auth_close)?;
         let started_at = Instant::now();
-        let result = registry::dispatch_blocking(&server, &device, &method, params);
+        let result = registry::dispatch_parallel(&server, &device, &method, params);
         log_slow_request(&method, &request_id, &device, received_at, started_at);
         Ok(response(json!(request_id), result))
     })
@@ -306,7 +288,7 @@ async fn serve(
                         continue;
                     }
                 };
-                if initialized && is_parallel_read(&method) {
+                if initialized && registry::is_parallel(&method) {
                     reads.push(dispatch_parallel_read(server.clone(), device.clone(), id, method, params, received_at));
                     continue;
                 }
@@ -343,7 +325,7 @@ async fn serve(
                         compact_baseline = p.features.iter().any(|f| f == crate::replay::BASELINE_COMPACT_V1);
                         baseline_resumable = p.features.iter().any(|f| f == crate::replay::BASELINE_RESUME_V1);
                         let gzip_frames = p.features.iter().any(|f| f == BASELINE_GZIP_V1);
-                        let methods = registry::advertised_methods(server.runtime.is_some());
+                        let methods = registry::offered(server);
                         conn.gzip = gzip_frames;
                         Ok(
                             json!({"server_instance_id":server.rpc.instance_id,"protocol":{"major":1,"minor":0},"device":{"id":device.id,"scopes":device.scopes},"limits":{"max_frame_bytes":MAX_WS_FRAME_BYTES},"capabilities":{"methods":methods,"ephemeral_blocks_v1":true,"live_block_delta_v1":true,"timeline_window_v1":true,"baseline_resume_v1":true,"baseline_compact_v1":true,"baseline_gzip_v1":true},"log_epoch":server.dispatcher.log_epoch}),
