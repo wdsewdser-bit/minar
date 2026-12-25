@@ -6,7 +6,7 @@ mod setup;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use harness_types::{BackendEvent, ProviderError};
 use tokio::sync::OwnedSemaphorePermit;
@@ -109,7 +109,6 @@ impl RunningTurn {
         if print {
             self.run_print().await;
         }
-        self.release();
     }
 
     /// Runs the turn in the resident process. True when that was not possible and nothing has been sent yet.
@@ -196,13 +195,16 @@ impl RunningTurn {
             retry_after_ms: None,
         });
     }
+}
 
-    /// Makes room for the next turn, unless that has already taken the place of this one.
-    fn release(self) {
+/// Makes room for the next turn, unless that has already taken the place of this one.
+impl Drop for RunningTurn {
+    fn drop(&mut self) {
         let Turn { session_id, run_id, active_turns, residents, .. } = &self.turn;
-        let mut turns = active_turns.lock().expect("active_turns");
+        // After a panic in the turn a second one would end the whole program.
+        let mut turns = active_turns.lock().unwrap_or_else(PoisonError::into_inner);
         if turns.get(session_id).is_some_and(|active| active.control.run_id() == run_id) {
-            if self.retire.is_some_and(|retire| retire.load(Ordering::Acquire)) {
+            if self.retire.as_ref().is_some_and(|retire| retire.load(Ordering::Acquire)) {
                 kill_and_remove_resident(residents, session_id);
             }
             turns.remove(session_id);
