@@ -102,12 +102,14 @@ async fn interrupted_agy_child(automatic: bool) -> ToolExecResult {
     let mock = Arc::new(AgyMock::new());
     install_agy(&f.service.registry, mock.clone());
     f.service.registry.set_test_availability("agy", true);
-    mock.push(vec![agy_init_line("interrupted-child")], Duration::from_secs(60));
+    let deadline = Duration::from_secs(120);
+    mock.push(vec![agy_init_line("interrupted-child")], 10 * deadline);
     let sid = f.create();
     let runner = parent_runner(&f, &sid);
     let input = json!({
         "model": "agy/gemini-4-hydrogen-low", "context": "fresh", "allow_write": !automatic, "brief": "Change the fixture",
-        "automatic": automatic, "trigger": if automatic { "prefetch" } else { "manual" }, "timeout_ms": 1_000,
+        "automatic": automatic, "trigger": if automatic { "prefetch" } else { "manual" },
+        "timeout_ms": deadline.as_millis() as u64,
     });
     let cancel = CancellationToken::new();
     let stop = cancel.clone();
@@ -130,7 +132,11 @@ async fn interrupted_agy_child(automatic: bool) -> ToolExecResult {
     .expect("the child starts");
     let mcp = f.service.registry.agy_mcp();
     let writing = mcp.tool_activity(&child_id).start();
-    if !automatic {
+    if automatic {
+        tokio::time::pause();
+        tokio::time::advance(deadline).await;
+        tokio::time::resume();
+    } else {
         stop.cancel();
     }
     f.until("the child process is stopped", || mock.killed_count() != 0).await;
@@ -141,14 +147,14 @@ async fn interrupted_agy_child(automatic: bool) -> ToolExecResult {
     tokio::time::timeout(Duration::from_secs(30), child).await.expect("the parent gets a result").unwrap()
 }
 
-#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test]
 async fn a_cancelled_agy_child_reports_the_files_it_changed() {
     let result = interrupted_agy_child(false).await;
     assert!(result.is_error, "{}", result.output);
     assert_eq!(result.applied_file_changes, 1, "{}", result.output);
 }
 
-#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test]
 async fn a_timed_out_agy_child_reports_a_write_that_ended_after_the_deadline() {
     let result = interrupted_agy_child(true).await;
     assert_eq!(result.applied_file_changes, 1, "{}", result.output);

@@ -600,9 +600,20 @@ async fn a_running_native_subagent_reads_the_quota_notice_as_a_user_message() {
         events.iter().filter(|e| e["code"] == "QUOTA_CHILD_NOTICE").map(|e| e["state"].clone()).collect()
     };
     rt.quota_tick(now).unwrap();
+    let actor = rt.registry.agy_mcp().session_actor(&child).unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while actor.snapshot().await.unwrap().pending_turns == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the notice waits behind the running step");
+    assert!(states(&sid).is_empty(), "a short wait is not reported");
+    tokio::time::pause();
+    tokio::time::advance(quota_automation::child::WAITING_REPORT_AFTER).await;
+    tokio::time::resume();
     f.until("the states of the children", || states(&sid) == ["not_reached"]).await;
     rt.quota_tick(now + 5_000).unwrap();
-    let actor = rt.registry.agy_mcp().session_actor(&child).unwrap();
     assert_eq!(actor.snapshot().await.unwrap().pending_turns, 1, "a waiting notice is not sent twice");
     drop(actor);
     release.notify_one();
