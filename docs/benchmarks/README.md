@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/benchmarks/README.md)
+
 # Benchmark results
 
 What do long coding tasks cost with Minar, and are they solved as well as with Claude Code? This page lists every run, how it was measured and where the

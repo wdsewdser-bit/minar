@@ -1,3 +1,5 @@
+[简体中文](zh-CN/channels.md)
+
 # Channels
 
 A channel is the way Minar reaches a model. You can use several at the same time: each tier has a main model and a fallback, and every session can choose

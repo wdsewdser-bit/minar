@@ -1,3 +1,5 @@
+[简体中文](zh-CN/cli.md)
+
 # Command line
 
 One program, `harness` (`harness.exe` on Windows), is the server, the terminal interface and the command-line client. Everything you do here shows up in

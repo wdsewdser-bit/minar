@@ -1,18 +1,51 @@
-# 安全假设与部署
+[简体中文](SECURITY.zh-CN.md)
 
-Minar 是单人自托管工具。默认假设运行它的人、宿主账户、配对设备、工作区，以及主动安装的模型接入和工具都由同一位操作者控制。它不适合作为不同信任级别用户共用的托管服务。
+# Security
 
-## 应用会守住什么
+## Supported versions
 
-- **网络入口与设备鉴权**：网络入口、设备鉴权、常时（constant-time）密钥/CSRF 校验和设备作用域（`Read` / `Send` / `Approve` / `Manage` / `Exec`）是实际执行的服务端检查。回环入口（`127.0.0.1`）属于本机信任范围；非本机访问须经显式绑定的 RFC1918 LAN 入口并通过一次性 8 位短配对码换取设备令牌，本机主密钥在 LAN 入口永不生效。
-- **工具审批与目录作用域**：工具审批、路径规范化检查和写入回执用于控制常见操作、减少误操作并便于审查。`always` 审批规则支持按目录作用域或命令前缀限定范围（持久化于 `permission_always_rule`，相对路径按工作区解析并对符号链接做规范化校验，拒绝悬空符号链接，热切换时完整迁移）；文件删除持有写入锁、校验删前内容哈希（CAS）并拒绝符号链接与重解析点。
-- **浏览器 CDP 域名与 SSRF 拦截**：内置浏览器工具通过 CDP `Fetch.enable` 对**全部资源类型**（`Document`、`Script`、`Image`、`XHR`、`Fetch`、`Stylesheet` 等）强制执行每会话域名白名单，拦截未批准的子资源请求（`Fetch.failRequest`）。服务端默认阻止回环地址、RFC1918 私网、链路本地、IPv4 映射 IPv6 及云元数据主机（如 `metadata.google.internal`）等 SSRF 目标，域名解析到这些地址时同样阻止；本机页面要按主机和端口（如 `localhost:5173`）单独批准后才放行。每个会话的 `file://` 根目录相互隔离。不会因上述检查放松网络认证或有意披露凭据。
+Security problems are fixed in the newest release. Please [update](docs/getting-started.md#update) first and see whether the problem is still there.
 
-## 应用不承诺什么
+## Report a problem
 
-- Minar 不是恶意模型或工具的系统级沙箱。一个已经得到宿主执行能力的组件受其运行账户的实际权限约束；多加几道应用层提示或规则，并不能把它变成系统级隔离。
-- 项目优先修复破坏已承诺边界的问题，不为可信单人环境堆叠无法兑现额外保证的防御逻辑。不要把提示词、审批设置或工作区选项当成对抗恶意代码的唯一防线。
+Do not describe a security problem in a public issue. On GitHub open the tab *Security* of this repository and choose *Report a vulnerability*: only the
+maintainers can read this report. If you do not see the button, open an issue that only says that you have found a security problem, without any details,
+and wait for an answer.
 
-## 怎么部署
+Write which version you use (`harness --version`), on which system, what an attacker can do, and how to repeat it. Remove keys, tokens and private text
+first.
 
-默认仅本机使用。需要远程连接时，只从可信私网连接带设备认证的入口；不把回环入口直接对外转发。必须处理不受信任的代码、扩展、MCP 工具或模型时，让 Minar 运行在独立、最小权限的系统账户或虚拟机中，并限制可读文件、凭据和网络。需要更强隔离时，以操作系统提供的隔离为准。
+## What Minar assumes
+
+Minar is made for one person. It trusts you, your user account, the devices you have paired, your projects, and the tools and providers you have added. It
+is not a service for several people who do not trust each other.
+
+## What Minar protects
+
+- **Access.** The server listens only on your own computer (`127.0.0.1`) until you allow your network. Then it also listens on private addresses such as
+  192.168.x.x, never on a public one.
+- **Devices.** Whoever comes in through the network needs the token of a paired device. A pairing code works once and only for two minutes. The key for
+  this computer is not accepted through the network. You can remove a device at any time.
+- **Rights.** A device that was paired with a code can read, write, approve and restore files. It cannot change settings, sign-ins or devices, and it
+  cannot delete sessions.
+- **Other websites.** The server checks the address and the origin of each request, so that a page of someone else in your browser cannot use Minar.
+- **Actions.** By default Minar asks before it changes a file or runs a command. [Approvals](docs/features.md#approvals) describes the rules.
+- **Built-in browser.** It opens only sites you have allowed and refuses addresses in your private network. [Tools](docs/tools.md#browser) has the details.
+- **Keys.** Saved keys are in the credential manager on Windows, and in files that only your user can read on Linux and macOS. The settings page never
+  shows them again.
+
+## What Minar does not protect
+
+- **Minar is not a sandbox.** Commands run with the rights of your user. A hostile model, tool, package or project that can run a command can do everything
+  you can do. Approvals and checks of paths prevent mistakes. They do not stop an attacker.
+- **Text can give orders.** A website, a file or the output of a tool can contain instructions for the model. Read what an approval card shows before you
+  allow it.
+
+## Run it safely
+
+- Never forward a port from the internet to Minar. To reach it from outside, use a VPN. If you must use a tunnel, let it end at the network address that
+  asks for a pairing code, never at `127.0.0.1`: there every request counts as yours.
+- Use `全部允许` (allow everything) only with projects and models you trust.
+- Run Minar in a virtual machine or under a user account of its own if you work with code, tools or MCP servers you do not trust. Give it only the files,
+  keys and network access it needs there.
+- Keep [backups](docs/operations/backup.md) as safe as the originals: they contain your conversations and your sign-ins.

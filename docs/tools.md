@@ -1,3 +1,5 @@
+[简体中文](zh-CN/tools.md)
+
 # Tools
 
 The assistant works with tools: it reads and changes files, runs commands, starts programs and opens websites. All of this happens on the computer on which

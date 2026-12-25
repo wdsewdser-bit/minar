@@ -1,3 +1,5 @@
+[简体中文](zh-CN/context.md)
+
 # Context
 
 A model can hold only a limited amount of text. This page explains how Minar keeps a long conversation going, what survives, and what you can do so that

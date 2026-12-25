@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/operations/deploy-windows.md)
+
 # Deploying on Windows
 
 `scripts/deploy.ps1` builds one commit of this repository and runs it as a background service. It keeps the previous version, so you can go back, and it

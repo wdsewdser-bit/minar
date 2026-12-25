@@ -1,3 +1,5 @@
+[简体中文](zh-CN/features.md)
+
 # Features
 
 What Minar can do beyond a plain chat, and when it is worth using. Most of it is switched on and off on the settings page;
@@ -89,7 +91,6 @@ Open the menu of one of your messages and choose `回退到此轮之前…` (go 
 - Minar shows a preview of every file first. If a file was changed by someone else in the meantime, it reports a conflict and does not overwrite it.
 - Only changes made with the file tools can be taken back. Files that a command has written or deleted are not recorded: use Git for those.
 - `撤销回退` takes back a conversation-only step until you send the next message.
-- Restoring files needs the right to run programs. A phone paired with a code does not have it.
 
 ## Branches
 

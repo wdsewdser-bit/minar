@@ -1,3 +1,5 @@
+[简体中文](zh-CN/configuration.md)
+
 # Configuration
 
 You change almost everything on the settings page. Three places hold settings:

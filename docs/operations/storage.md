@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/operations/storage.md)
+
 # Storage
 
 What Minar keeps on disk, what it deletes by itself, and how to free space.

@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/development/releasing.md)
+
 # Releasing
 
 This page is for maintainers. It describes how a version of Minar is made and published.
@@ -26,7 +28,8 @@ follow.
 1. If a file in `crates/store/migrations` is new, say so in the changelog. The first start then changes the database, older versions can no longer open it,
    and a hot update is not possible. Never edit a migration that was part of a release.
 2. Write what changed into `CHANGELOG.md` and `CHANGELOG.zh-CN.md`, under a heading with the version number: `## 1.0.0`. These two sections become the text
-   of the release. Without them the workflow stops.
+   of the release. Without them the workflow stops. Keep every paragraph and every point on one line, because GitHub shows line breaks in the text of a
+   release, and write links with the full address.
 3. Change the version number and open a pull request.
 4. To try the archives before you tag, start the workflow `Release` by hand on GitHub. It builds them for every system, installs and starts each one on a
    fresh computer, and stops before it publishes anything.

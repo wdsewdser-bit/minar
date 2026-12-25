@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/development/window-design.md)
+
 # Window design
 
 This page explains the rules by which Minar starts a new context window, what the new window begins with, and why. It is for people who change this code.

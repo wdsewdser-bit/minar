@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/operations/recovery.md)
+
 # Recovery
 
 What to do when an update fails or the server does not start.

@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/development/claude-bridge-protocol.md)
+
 # Claude bridge protocol
 
 The server does not talk to Claude directly. It starts a small Node.js program, `bridge/claude/main.mjs`, which drives the official Claude Agent SDK. This

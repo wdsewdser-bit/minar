@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/development/testing.md)
+
 # Testing
 
 This page lists the commands that check a change, and what each one needs. Unless a section says otherwise, the tests need no account, send nothing to a

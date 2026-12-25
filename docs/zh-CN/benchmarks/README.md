@@ -1,3 +1,7 @@
+<!-- source: docs/benchmarks/README.md 000000000000 -->
+
+[English](../../benchmarks/README.md)
+
 # 评测结果
 
 长时间的编码任务用 Minar 做要花多少钱，做得和 Claude Code 一样好吗？这一页列出每一轮的结果、测试方法，以及差别从哪里来。

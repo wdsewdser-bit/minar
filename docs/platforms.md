@@ -1,3 +1,5 @@
+[简体中文](zh-CN/platforms.md)
+
 # Platforms
 
 Minar runs on Windows, Linux and macOS. It is developed on Windows. The tests also run on Linux and macOS, but fewer people use it there: please

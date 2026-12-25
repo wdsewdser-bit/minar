@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/development/architecture.md)
+
 # Architecture
 
 This page is a map of the code for people who want to change Minar. It shows which programs run, what each part of the code does, and what happens between

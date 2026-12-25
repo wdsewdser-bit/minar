@@ -1,3 +1,5 @@
+[简体中文](zh-CN/getting-started.md)
+
 # Getting started
 
 Minar is a coding assistant that runs on your own computer. You install one program, start it, connect a model and work with it in the browser, in the
@@ -139,8 +141,8 @@ preview first.
 
 If your router gives the computer another address later, name it once: `harness serve --lan-address 192.168.1.20 --save-lan`.
 
-A code works once and only for two minutes. You can remove a paired device on the same page. Never forward a port from the internet to Minar: read
-[Security](../SECURITY.md) first.
+A code works once and only for two minutes. The phone can then read, write and approve; settings, accounts and the deletion of sessions stay with the
+computer. You can remove a paired device on the same page. Never forward a port from the internet to Minar: read [Security](../SECURITY.md) first.
 
 ## Update
 

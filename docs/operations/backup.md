@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/operations/backup.md)
+
 # Backups
 
 Everything Minar stores is in its home directory: `~/.harness`, on Windows `%USERPROFILE%\.harness`. A backup is a copy of a few things in it.

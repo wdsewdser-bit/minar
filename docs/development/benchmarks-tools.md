@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/development/benchmarks-tools.md)
+
 # Benchmark tools
 
 This page describes the scripts in `scripts/bench`. They help to find out whether a change makes Minar better or cheaper, and not only luckier. The results
