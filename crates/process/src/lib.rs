@@ -187,7 +187,10 @@ mod tests {
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
-    use windows_sys::Win32::System::{Console::GetConsoleWindow, Threading::CREATE_SUSPENDED};
+    use windows_sys::Win32::System::{
+        Console::{GetConsoleProcessList, GetConsoleWindow},
+        Threading::CREATE_SUSPENDED,
+    };
 
     const CHILD: &str = "HARNESS_TEST_WINDOWLESS_CHILD";
 
@@ -247,6 +250,8 @@ mod windows_tests {
     fn child_has_no_console_window() {
         if std::env::var_os(CHILD).is_some() {
             assert!(unsafe { GetConsoleWindow() }.is_null());
+            // It does not share a console either: that one may have no window by chance.
+            assert_eq!(unsafe { GetConsoleProcessList([0; 2].as_mut_ptr(), 2) }, 1);
             return;
         }
         let output = command(std::env::current_exe().unwrap())

@@ -22,6 +22,15 @@ pub fn restrict_to_user(path: &Path, access: Access) -> io::Result<()> {
 /// Give `path` to the current user alone. Do it before anything secret is in it.
 #[cfg(windows)]
 pub fn restrict_to_user(path: &Path, access: Access) -> io::Result<()> {
+    // The rights of a folder also apply to what is created in it later.
+    let inherit = if std::fs::metadata(path)?.is_dir() { "OICI" } else { "" };
+    let rights = if access == Access::Full { "FA" } else { "FR" };
+    // "P" drops what the folder above would grant.
+    set_access_list(path, &format!("D:P(A;{inherit};{rights};;;{})", user_sid()?))
+}
+
+#[cfg(windows)]
+fn set_access_list(path: &Path, descriptor: &str) -> io::Result<()> {
     use std::{os::windows::ffi::OsStrExt, ptr::null_mut};
     use windows_sys::Win32::{
         Foundation::LocalFree,
@@ -30,11 +39,6 @@ pub fn restrict_to_user(path: &Path, access: Access) -> io::Result<()> {
             DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
         },
     };
-    // The rights of a folder also apply to what is created in it later.
-    let inherit = if std::fs::metadata(path)?.is_dir() { "OICI" } else { "" };
-    let rights = if access == Access::Full { "FA" } else { "FR" };
-    // "P" drops what the folder above would grant.
-    let descriptor = format!("D:P(A;{inherit};{rights};;;{})", user_sid()?);
     let descriptor: Vec<u16> = descriptor.encode_utf16().chain([0]).collect();
     let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut security = null_mut();
@@ -170,6 +174,18 @@ mod tests {
         fs::write(&later, "").unwrap();
         let list = access_list(&later);
         assert!(list.contains(";FA;;;") && list.matches('(').count() == 1, "{list}");
+    }
+
+    /// Otherwise the caller would write its secret into a file that others can read.
+    #[cfg(windows)]
+    #[test]
+    fn rights_that_cannot_be_changed_are_an_error() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("secret");
+        fs::write(&file, "").unwrap();
+        // "OW": even the owner may only read.
+        set_access_list(&file, "D:P(A;;FR;;;OW)").unwrap();
+        assert_eq!(restrict_to_user(&file, Access::Full).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[cfg(unix)]

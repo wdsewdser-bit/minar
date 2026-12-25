@@ -19,7 +19,7 @@ pub fn resource(relative: &str) -> Option<PathBuf> {
     // Resolved once: moving a `current` link to a new version must not hand its scripts to the old server.
     static DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
     let dirs = DIRS.get_or_init(|| {
-        let given = std::env::var_os("HARNESS_RESOURCE_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from);
+        let given = std::env::var_os("HARNESS_RESOURCE_DIR").map(PathBuf::from);
         #[allow(unused_mut)]
         let mut dirs = resource_dirs(given, std::env::current_exe().ok());
         #[cfg(debug_assertions)]
@@ -38,6 +38,8 @@ fn resource_dirs(given: Option<PathBuf>, exe: Option<PathBuf>) -> Vec<PathBuf> {
         .and_then(|dir| dir.ancestors().take(3).find(|dir| dir.file_name().is_some_and(|name| name == "target")))
         .and_then(Path::parent)
         .filter(|dir| dir.join("Cargo.toml").is_file());
+    // An empty path would be the current directory.
+    let given = given.filter(|dir| !dir.as_os_str().is_empty());
     given.into_iter().chain(beside.map(Into::into)).chain(repository.map(Into::into)).collect()
 }
 
@@ -74,7 +76,8 @@ mod tests {
         let own = put(root.path(), "app/bridge/claude/main.mjs");
         assert_eq!(find(&resource_dirs(None, Some(exe.clone())), SCRIPT), Some(own));
         let given = put(root.path(), "given/bridge/claude/main.mjs");
-        assert_eq!(find(&resource_dirs(Some(root.path().join("given")), Some(exe)), SCRIPT), Some(given));
+        assert_eq!(find(&resource_dirs(Some(root.path().join("given")), Some(exe.clone())), SCRIPT), Some(given));
+        assert_eq!(resource_dirs(Some(PathBuf::new()), Some(exe.clone())), resource_dirs(None, Some(exe)));
     }
 
     #[test]

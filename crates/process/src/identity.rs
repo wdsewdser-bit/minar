@@ -73,7 +73,15 @@ mod tests {
     #[test]
     fn a_process_has_one_start_until_it_ends() {
         let own = process_start(std::process::id()).unwrap().expect("this process runs");
-        assert_eq!(process_start(std::process::id()).unwrap(), Some(own));
+        assert_eq!(process_start(std::process::id()).unwrap(), Some(own.clone()));
+        // The deploy script works this number out by itself, and the two are compared.
+        #[cfg(windows)]
+        {
+            use std::time::{Duration, UNIX_EPOCH};
+            let from_1601 = UNIX_EPOCH.elapsed().unwrap() + Duration::from_secs(11_644_473_600);
+            let age = (from_1601.as_nanos() / 100).checked_sub(own.parse().unwrap()).expect("a time that has passed");
+            assert!(age < 24 * 3600 * 10_000_000, "{own}");
+        }
 
         let mut child = crate::command(std::env::current_exe().unwrap())
             .arg("--list")
@@ -82,6 +90,14 @@ mod tests {
             .unwrap();
         child.wait().unwrap();
         assert_eq!(process_start(child.id()).unwrap(), None);
+    }
+
+    #[test]
+    fn only_a_process_that_does_not_exist_has_no_start() {
+        assert_eq!(process_start(u32::MAX).unwrap(), None);
+        // It always runs, but not every user may ask about it.
+        let first = if cfg!(windows) { 4 } else { 1 };
+        assert_ne!(process_start(first).ok(), Some(None));
     }
 
     #[cfg(target_os = "linux")]
