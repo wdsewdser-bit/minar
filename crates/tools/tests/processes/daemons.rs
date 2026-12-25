@@ -1,5 +1,6 @@
 //! Daemons on every system.
 
+use std::sync::Barrier;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -51,6 +52,21 @@ fn a_daemon_runs_until_it_is_stopped_with_everything_it_has_started() {
     assert_eq!(states(&commands, &session, "web"), ["running", "stopped"]);
     let next = commands.gateway.call_tool("h.daemon_start", json!({"id": "web", "cmd": "echo next"})).unwrap();
     assert_eq!(next["cmd"], "echo next", "the name is free again");
+}
+
+/// The name is taken before there is a process.
+#[test]
+fn of_several_starts_at_once_with_one_name_only_one_is_carried_out() {
+    let commands = Commands::new();
+    let (daemons, together) = (commands.gateway.daemons(), Barrier::new(4));
+    let start = || {
+        together.wait();
+        daemons.start("web", "node tree.cjs", DaemonStartOptions::default())
+    };
+    let results = thread::scope(|scope| [(); 4].map(|()| scope.spawn(start)).map(|start| start.join().unwrap()));
+    let refused = |result: &&Result<_, _>| matches!(result, Err(ToolsError::DaemonAlreadyRunning { .. }));
+    assert_eq!(results.iter().filter(refused).count(), 3, "{results:?}");
+    assert!(results.iter().any(Result::is_ok), "{results:?}");
 }
 
 #[test]
