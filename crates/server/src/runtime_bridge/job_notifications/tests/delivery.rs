@@ -225,6 +225,7 @@ async fn a_command_ends_during(calls: Vec<ModelEvent>) -> (Fixture, String, Turn
     seed_origin(&f, &sid, "detached-origin");
     let release = Arc::new(tokio::sync::Notify::new());
     *f.model.pause_after_first.lock().unwrap() = Some(release.clone());
+    let pauses = calls.len(); // the model waits after each of its events
     f.model.scripts.lock().unwrap().extend([
         calls,
         vec![ModelEvent::TextDelta { text: "notice handled".into() }],
@@ -237,7 +238,10 @@ async fn a_command_ends_during(calls: Vec<ModelEvent>) -> (Fixture, String, Turn
     let output = Some("MID_RUN_COMMAND_OUTPUT".into());
     jobs.finish_job_with_result(&id, JobState::Succeeded, Some(0), vec![], None, output, 0);
     queued_behind_the_run(&f, &sid, &handle).await;
-    release.notify_one();
+    for pause in 1..=pauses {
+        f.until("the model to wait", || f.model.paused_streams.load(Ordering::SeqCst) == pause).await;
+        release.notify_one();
+    }
     let first = first.await.unwrap().unwrap();
     assert_eq!(first.status, RunStatus::Succeeded);
     assert!(

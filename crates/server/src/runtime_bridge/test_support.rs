@@ -49,10 +49,12 @@ impl RequestProvider for Model {
         let gate = self.pause_after_first.lock().unwrap().take().map(|gate| (gate, self.paused_streams.clone()));
         Box::pin(async move {
             let stream =
-                futures_util::stream::unfold((events, gate, false), |(mut events, mut gate, yielded)| async move {
-                    if let Some((gate, paused)) = gate.take_if(|_| yielded) {
-                        paused.fetch_add(1, Ordering::SeqCst);
-                        gate.notified().await;
+                futures_util::stream::unfold((events, gate, false), |(mut events, gate, yielded)| async move {
+                    if yielded {
+                        if let Some((gate, paused)) = &gate {
+                            paused.fetch_add(1, Ordering::SeqCst);
+                            gate.notified().await;
+                        }
                     }
                     events.next().map(|event| (event, (events, gate, true)))
                 });
