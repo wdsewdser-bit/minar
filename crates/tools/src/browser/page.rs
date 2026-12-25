@@ -109,7 +109,7 @@ impl Browser {
             .call(Some(sid), "Runtime.evaluate", json!({"expression":js,"returnByValue":true,"awaitPromise":true}))
             .await?;
         if let Some(e) = result.get("exceptionDetails") {
-            return Err(format!("JavaScript exception: {}", trim(&e.to_string(), 2000)));
+            return Err(format!("JavaScript exception: {}", thrown_text(e)));
         }
         let value = result["result"].get("value").cloned().unwrap_or(Value::Null);
         if value.to_string().len() > 128 * 1024 {
@@ -133,8 +133,8 @@ impl Browser {
         let result=self.cdp.call(Some(sid),"Runtime.callFunctionOn",json!({"objectId":object,"functionDeclaration":function,"arguments":args,"returnByValue":true,"awaitPromise":true,"userGesture":true})).await;
         let _ = self.cdp.call(Some(sid), "Runtime.releaseObject", json!({"objectId":object})).await;
         let result = result?;
-        if result.get("exceptionDetails").is_some() {
-            return Err(format!("Element action failed: {}", trim(&result["exceptionDetails"].to_string(), 1000)));
+        if let Some(e) = result.get("exceptionDetails") {
+            return Err(format!("Element action failed: {}", thrown_text(e)));
         }
         Ok(result["result"]["value"].clone())
     }
@@ -401,7 +401,7 @@ impl Browser {
                         self.object_call(&id,r,"function(v){this.focus(); if(this.isContentEditable){this.textContent=v}else{let proto=this.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(proto,'value').set.call(this,v)}this.dispatchEvent(new Event('input',{bubbles:true}));this.dispatchEvent(new Event('change',{bubbles:true}))}",json!([{"value":str_arg(s,"text")?}])).await?;
                     }
                     "select" => {
-                        self.object_call(&id,r,"function(v){this.value=v;this.dispatchEvent(new Event('input',{bubbles:true}));this.dispatchEvent(new Event('change',{bubbles:true}))}",json!([{"value":str_arg(s,"value")?}])).await?;
+                        self.object_call(&id, r, SELECT_OPTION, json!([{ "value": str_arg(s, "value")? }])).await?;
                     }
                     "press" => {
                         self.object_call(&id, r, "function(){this.focus()}", json!([])).await?;
@@ -546,6 +546,24 @@ impl Browser {
         )
     }
 }
+
+/// An unknown value would clear the field without an error, so it is refused before anything changes.
+const SELECT_OPTION: &str = "function(v){
+if(this.tagName!=='SELECT')throw 'this is not a <select>; use click or type';
+const all=[...this.options];
+if(!all.some(o=>o.value===v))throw 'no option has the value '+JSON.stringify(v)+'; values (labels): '+all.slice(0,50).map(o=>JSON.stringify(o.value)+' ('+o.text+')').join(', ');
+this.value=v;
+for(const type of ['input','change'])this.dispatchEvent(new Event(type,{bubbles:true}))}";
+
+/// What the page threw, without the identifiers and positions that the protocol puts around it.
+fn thrown_text(details: &Value) -> String {
+    let thrown = &details["exception"];
+    match thrown["description"].as_str().or_else(|| thrown["value"].as_str()) {
+        Some(text) => trim(text, 2000),
+        None => trim(&details.to_string(), 2000),
+    }
+}
+
 pub(crate) fn prune_screenshots_dir(directory: &Path, max_files: usize, max_bytes: u64, protect: Option<&Path>) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
