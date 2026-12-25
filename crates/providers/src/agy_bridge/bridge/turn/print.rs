@@ -1,6 +1,5 @@
 //! A turn as a single `-p` call: one process, or several when a rate limit comes before anything has happened.
 
-use std::future::Future;
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,7 +15,7 @@ use crate::AgyStreamParser;
 
 const THINKING_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// How long a killed process may take to go.
-pub(in crate::agy_bridge) const REAP_LIMIT: Duration = Duration::from_secs(2);
+pub(super) const REAP_LIMIT: Duration = Duration::from_secs(2);
 
 impl RunningTurn {
     pub(super) async fn run_print(&mut self) {
@@ -40,18 +39,6 @@ impl RunningTurn {
         }
     }
 
-    /// Waits for `work`, but not longer than until the turn is to stop.
-    async fn stopped_within<T>(&mut self, work: impl Future<Output = T>) -> Option<T> {
-        tokio::select! {
-            biased;
-            _ = self.turn.cancel.cancelled() => {}
-            _ = self.signals.stop_requested() => {}
-            done = work => return Some(done),
-        }
-        self.signals.mark_stopping();
-        None
-    }
-
     /// Runs the program once. Returns the rate limit if one ended it; otherwise the turn has got its last event.
     async fn run_process(&mut self) -> Option<RateLimited> {
         let conversation = self.turn.conversation();
@@ -62,14 +49,13 @@ impl RunningTurn {
                 return None;
             }
         };
-        self.remember_launch(args.clone());
         let turn = &self.turn;
         let mut parser = AgyStreamParser::new(&turn.model_id, &self.launch.version, turn.config.brain_dir.clone());
         parser.conversation_id = conversation;
         parser.scoped_usage = turn.scoped_usage;
         // The transcript of a resumed conversation holds earlier turns: their thinking is not new.
         let _ = parser.poll_thinking_async().await;
-        let tools_before = turn.mcp.as_ref().map(|mcp| mcp.tool_activity.generation());
+        let tools_before = self.tool_generation();
         let process = match self.start_process(args).await {
             Ok(process) => process,
             Err(error) => {
@@ -136,10 +122,9 @@ impl Attempt<'_> {
         let last_events = self.parser.finish_on_exit(code, killed, &stderr);
         let message = self.parser.rate_limited_message.take().or(self.rate_limit.take());
         if let Some(message) = message.filter(|_| !self.parser.emitted_finished && !interrupted) {
-            let tools = self.run.turn.mcp.as_ref().map(|mcp| mcp.tool_activity.generation());
             return Some(RateLimited {
                 message,
-                had_side_effects: self.parser.had_tool_step || tools != tools_before,
+                had_side_effects: self.parser.had_tool_step || self.run.tool_generation() != tools_before,
                 last_tool: self.parser.last_active_tool.clone(),
                 usage: self.parser.rate_limited_summary.take().map(|usage| self.parser.usage_event(usage, true)),
                 killed,

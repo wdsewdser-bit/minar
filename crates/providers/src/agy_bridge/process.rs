@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::config::HARNESS_MCP_SERVER_NAME;
 use super::protocol::{is_signed_out, tail_utf8_bytes};
-use super::resident_stream::{spawn_system_resident, SpawnedAgyResident};
+use super::resident::{spawn_system_resident, SpawnedAgyResident};
 
 /// Starts `agy`. Tests use a fake one.
 pub trait AgyCommandRunner: Send + Sync + 'static {
