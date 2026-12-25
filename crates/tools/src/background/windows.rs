@@ -1,6 +1,6 @@
 //! Windows: a group is a named Job Object. The random name alone is no proof, a registered member has to vouch for it.
 use super::*;
-use crate::windows_process::{process_creation_time, spawn_in_job_with_breakaway};
+use crate::process_tree::{process_creation_time, spawn_in_job_with_breakaway};
 use std::{os::windows::io::AsRawHandle, process::Stdio, time::Instant};
 
 pub(super) const REGISTRY: &str = "jobs.json";

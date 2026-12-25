@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::jobs::CancelToken;
 use crate::journal::ChangeOperation;
-use crate::windows_process::{run_command_in_job, ProcessTreeRunConfig, ProcessTreeStatus, DEFAULT_MAX_CAPTURE_BYTES};
+use crate::process_tree::{run_command_in_job, ProcessTreeRunConfig, ProcessTreeStatus, DEFAULT_MAX_CAPTURE_BYTES};
 
 pub const DEFAULT_SYNTAX_TOOL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -194,7 +194,7 @@ pub fn run_command_with_timeout_clock(
         return run_command_with_deadline(cmd, stdin_bytes, Instant::now() + timeout);
     }
     let cancel = CancelToken::new();
-    let mut hooks = crate::windows_process::ProcessControlHooks::default();
+    let mut hooks = crate::process_tree::ProcessControlHooks::default();
     hooks.clock = clock;
     let config = ProcessTreeRunConfig {
         timeout,

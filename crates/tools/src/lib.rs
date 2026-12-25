@@ -25,13 +25,13 @@ mod read_many;
 pub use read_many::read_many;
 pub mod output_summary;
 pub mod preflight;
+pub mod process_tree;
 pub mod proof_carrying_patch;
 pub mod receipt_facts;
 pub mod report_images;
 pub mod run_code;
 pub mod targeted_verify;
 pub mod trace_bundling;
-pub mod windows_process;
 
 use harness_store::StoreError;
 use harness_types::{RejectionCode, RejectionError};
@@ -76,6 +76,12 @@ pub use preflight::{
     PreflightOutcome, PreflightStatus, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner,
     SystemSyntaxToolRunner, TierCheckResult, TouchedFile, UnavailableSyntaxToolRunner, DEFAULT_SYNTAX_TOOL_TIMEOUT,
 };
+pub use process_tree::{
+    decode_raw_output, is_process_alive, run_command_in_job, spawn_in_job, spawn_tree_with_hooks,
+    terminate_process_tree_toolhelp, DecodedOutput, JobAssigner, JobObject, ProcessControlHooks, ProcessTreeOutcome,
+    ProcessTreeRunConfig, ProcessTreeStatus, SpawnTreeOutcome, SystemJobAssigner, SystemThreadResumer, ThreadResumer,
+    DEFAULT_CLEANUP_TIMEOUT, DEFAULT_MAX_CAPTURE_BYTES,
+};
 pub use proof_carrying_patch::{
     create_patch_proof, exact_pytest_fixtures, verification_receipt_is_current, verify_patch_proof,
     CreatePatchProofOptions, FileVersionStamp, PatchProof, PatchProofCheckResult, PatchVerifyBinding, StaleFileInfo,
@@ -90,12 +96,6 @@ pub use targeted_verify::{
     DEFAULT_VERIFY_MAX_CAPTURE_BYTES, DEFAULT_VERIFY_TARGETS_TIMEOUT_MS, MAX_VERIFY_TARGETS_TIMEOUT_MS,
 };
 pub use trace_bundling::{extract_trace_frames, project_trace_bundle, TraceBundle, TraceFrameSnippet};
-pub use windows_process::{
-    decode_raw_output, is_process_alive, run_command_in_job, spawn_in_job, spawn_tree_with_hooks,
-    terminate_process_tree_toolhelp, DecodedOutput, JobAssigner, JobObject, ProcessControlHooks, ProcessTreeOutcome,
-    ProcessTreeRunConfig, ProcessTreeStatus, SpawnTreeOutcome, SystemJobAssigner, SystemThreadResumer, ThreadResumer,
-    DEFAULT_CLEANUP_TIMEOUT, DEFAULT_MAX_CAPTURE_BYTES,
-};
 
 /// PATH_ESCAPE 提示后缀（含工作区根与建议）/ Hint suffix for PATH_ESCAPE messages.
 fn path_escape_hint(root: &Option<String>) -> String {

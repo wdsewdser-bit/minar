@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use harness_tools::windows_process::is_process_alive;
+use harness_tools::process_tree::is_process_alive;
 
 use super::test_support::{command, Fixture};
 use super::*;

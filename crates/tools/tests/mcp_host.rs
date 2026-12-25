@@ -6,7 +6,7 @@ use harness_tools::jobs::CancelToken;
 use harness_tools::mcp::{
     qualify_mcp_tool_name, validate_mcp_config, McpConfig, McpConnectionState, McpHost, McpServerConfig,
 };
-use harness_tools::windows_process::is_process_alive;
+use harness_tools::process_tree::is_process_alive;
 use serde_json::json;
 
 fn fake_server_script() -> PathBuf {

@@ -3,6 +3,8 @@ use super::*;
 use crate::exec::keeper::unanswered;
 use harness_process::keeper::{KeeperProcesses, OutputStream, ProcessOutput};
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 
 #[cfg(test)]
 mod tests;

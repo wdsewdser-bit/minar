@@ -55,7 +55,7 @@ impl Tree {
             #[cfg(any(windows, target_os = "linux"))]
             if background.is_some() {
                 return super::tail::drain_background(move |buf| {
-                    harness_tools::windows_process::read_available(&mut p, buf)
+                    harness_tools::process_tree::read_available(&mut p, buf)
                 });
             }
             drain(p, reliable_stdout)
@@ -65,7 +65,7 @@ impl Tree {
             #[cfg(any(windows, target_os = "linux"))]
             if background.is_some() {
                 return super::tail::drain_background(move |buf| {
-                    harness_tools::windows_process::read_available(&mut p, buf)
+                    harness_tools::process_tree::read_available(&mut p, buf)
                 });
             }
             drain(p, false)

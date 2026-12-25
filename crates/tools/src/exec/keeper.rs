@@ -1,6 +1,6 @@
 //! Bash state stays with the brain; the keeper owns the process tree and byte tails.
 use super::*;
-use crate::windows_process::{decode_raw_output, ProcessTreeOutcome};
+use crate::process_tree::{decode_raw_output, ProcessTreeOutcome};
 use harness_process::keeper::{KeeperProcesses, OutputStream, ProcessOutput, SpawnProcess};
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -101,7 +101,7 @@ struct Capture {
 }
 
 impl Capture {
-    fn decoded(&self) -> crate::windows_process::DecodedOutput {
+    fn decoded(&self) -> crate::process_tree::DecodedOutput {
         if !self.truncated {
             return decode_raw_output(&self.data);
         }

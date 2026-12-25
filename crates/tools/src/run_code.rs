@@ -15,14 +15,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::jobs::CancelToken;
-use crate::windows_process::{
-    bounded_wait_child, spawn_reaper_thread, spawn_tree_with_hooks, terminate_process_tree_toolhelp, JobObject,
-    ProcessControlHooks, SpawnTreeOutcome, DEFAULT_CLEANUP_TIMEOUT,
+use crate::process_tree::{
+    bounded_wait_child, join_until, spawn_reaper_thread, spawn_tree_with_hooks, terminate_process_tree_toolhelp,
+    JobObject, ProcessControlHooks, SpawnTreeOutcome, DEFAULT_CLEANUP_TIMEOUT,
 };
 use crate::{ToolGateway, ToolsError};
-
-#[cfg(not(windows))]
-use crate::windows_process::join_until;
 
 const MAX_STDERR_TAIL: usize = 32;
 
@@ -258,18 +255,15 @@ impl ActiveRunnerProcess {
             }
         }
         if child.is_some() {
-            spawn_reaper_thread(child, self.job.take(), None, None, self.root_pid);
+            spawn_reaper_thread(child, self.job.take(), self.root_pid);
         }
 
         self.join_output(deadline);
     }
 
-    fn join_output(&mut self, _deadline: Instant) {
+    fn join_output(&mut self, deadline: Instant) {
         for thread in [self.stdout_thread.take(), self.stderr_thread.take()].into_iter().flatten() {
-            #[cfg(windows)]
-            let _ = thread.join();
-            #[cfg(not(windows))]
-            let _ = join_until(thread, _deadline);
+            let _ = join_until(thread, deadline);
         }
     }
 
