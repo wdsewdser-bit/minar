@@ -21,7 +21,7 @@ impl BridgeMcpServer {
         let mistake_trial = reg.mistake_trial_allowed(turn.mistake_trial());
         let turn = turn.with_mistake_trial(mistake_trial).with_in_turn(features, reg.access.is_subagent);
         if let Some(tools) = schema["tools"].as_array_mut() {
-            extend(tools, "parameters", WindowMode::Actor, mistake_trial);
+            extend(tools, "parameters", WindowMode::Actor, mistake_trial, turn.numbered_experience);
             reg.api_window = Some(match previous {
                 Some(w) if w.same_api_turn(&turn) => w,
                 Some(w) if w.api_run(turn.run()) => Arc::new(turn.inherit(&w)),
@@ -111,25 +111,20 @@ impl BridgeMcpServer {
     }
 
     /// Adds the tools of the window to those of a turn whose model calls the tools itself. Returns the new list, and
-    /// whether it offers `mistake_note`. The list of a fork has the window of its parent already and keeps its order.
+    /// whether it offers `mistake_note`.
     pub(crate) fn pin_window_tools(
         &self,
         sid: &str,
         base: &PinnedBridgeCatalog,
         mode: WindowMode,
         mistake_notes: bool,
+        numbered_experience: bool,
     ) -> Option<(PinnedBridgeCatalog, bool)> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
         // The actor of the session opens the window.
         let reg = sessions.get(sid).filter(|reg| reg.automatic_window_access() && reg.actor.is_some())?;
         let mistake_notes = reg.mistake_trial_allowed(mistake_notes);
-        let mut tools = base.tools.to_vec();
-        if tools.iter().any(|tool| tool["name"] == "ledger_append") {
-            tools.retain(|tool| tool["name"] != MISTAKE_TOOL);
-            tools.extend(mistake_notes.then(mistake_definition));
-        } else {
-            extend(&mut tools, "inputSchema", mode, mistake_notes);
-        }
+        let tools = window_catalog(base.tools.to_vec(), mode, mistake_notes, numbered_experience);
         Some((reg.pin(tools), mistake_notes))
     }
 

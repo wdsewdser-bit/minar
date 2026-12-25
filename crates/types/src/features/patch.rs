@@ -85,6 +85,9 @@ impl HarnessFeatures {
         if let Some(v) = patch.edit_by_string {
             self.edit_by_string = v;
         }
+        if let Some(v) = patch.numbered_experience {
+            self.numbered_experience = v;
+        }
         if let Some(v) = patch.enable_tier2_preflight {
             self.enable_tier2_preflight = v;
         }
@@ -158,6 +161,8 @@ pub struct HarnessFeaturesPatch {
     pub object_object_hint: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_edit_by_string")]
     pub edit_by_string: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_numbered_experience")]
+    pub numbered_experience: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_tier2_preflight: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

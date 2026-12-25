@@ -1,6 +1,7 @@
 //! session.fork: a new session that starts from a point of another one.
 
 use super::*;
+use crate::bridge_mcp::window::experience;
 use crate::replay::list_session_in_tx;
 use harness_runtime::rewind::reconstruct_session_context_up_to;
 use harness_store::event_log::{append_in_tx, append_projected_in_tx, AppendedEvent, NewEvent};
@@ -184,6 +185,7 @@ impl Branch {
         for (index, (message, body)) in self.messages.iter().enumerate() {
             self.copy_message(tx, index, message, body)?;
         }
+        self.copy_experience(tx)?;
         let seq = self.activate_context(tx)?.seq;
         self.copy_notes(tx)?;
         self.copy_files(tx)?;
@@ -333,6 +335,15 @@ impl Branch {
             "previous_epoch_id": null,
         });
         append_projected_in_tx(tx, &self.event(&self.event_id("context"), "context.activated", &payload))
+    }
+
+    /// The numbered notes of the model live in the events of the source: the branch starts with those it had at the cut.
+    fn copy_experience(&self, tx: &Transaction<'_>) -> std::result::Result<(), StoreError> {
+        let cut = i64::try_from(self.source.seq).unwrap_or(i64::MAX);
+        if let Some(notes) = experience::Pool::load(tx, &self.source.session, cut)?.snapshot() {
+            append_in_tx(tx, &self.event(&self.event_id("experience"), experience::EVENT, &notes))?;
+        }
+        Ok(())
     }
 
     /// Entries of the model are revisions that are only added: the branch gets the latest one of each task at its start.

@@ -4,6 +4,7 @@ use harness_types::{features::HarnessFeatures, SessionId};
 
 mod anchors;
 mod auto_wake;
+mod experience;
 mod handoff;
 mod history;
 mod ledger;

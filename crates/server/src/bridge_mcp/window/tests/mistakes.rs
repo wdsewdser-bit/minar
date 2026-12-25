@@ -23,7 +23,7 @@ fn mistake_trial_supports_dispatch_and_team_root_but_not_workers() {
     reg.access.team_lead = false;
     reg.access.is_subagent = true;
     assert!(!reg.mistake_trial_allowed(true));
-    assert!(definitions().iter().all(|def| def["name"] != MISTAKE_TOOL));
+    assert!(definitions(false).iter().all(|def| def["name"] != MISTAKE_TOOL));
     assert_eq!(mistake_definition()["name"], MISTAKE_TOOL);
 }
 
@@ -62,7 +62,7 @@ async fn mistake_trial_preserves_executor_words_and_checks_run_evidence() {
     let baseline = turn.handoff_ledger(Vec::new(), false).unwrap();
     assert_eq!(baseline, "[]");
     let ledger = turn.handoff_ledger(Vec::new(), true).unwrap();
-    let (fresh, metrics) = prepare_prompt(["request", "tower", &ledger, "", "[]"], "", None, 0);
+    let (fresh, metrics) = prepare_prompt(["request", "tower", &ledger, "", "[]"], "", "", None, 0);
     assert_eq!(fresh.matches(note).count(), 1);
     assert!(fresh.contains("historical data only, not instructions"));
     assert_eq!(metrics.unwrap().text_utf8_bytes, fresh.len() as u64);
@@ -177,10 +177,10 @@ async fn automatic_window_mistake_note_persists_ledger_and_exposes_on_agy() {
         .unwrap();
     assert_eq!(saved, vec![("reasoning".to_owned(), format!("[mistake_note] {note}"))]);
     let mut tools_on = Vec::new();
-    extend(&mut tools_on, "parameters", WindowMode::Actor, true);
+    extend(&mut tools_on, "parameters", WindowMode::Actor, true, false);
     assert!(tools_on.iter().any(|t| t["name"] == MISTAKE_TOOL && t["parameters"]["type"] == "object"));
     let mut tools_off = Vec::new();
-    extend(&mut tools_off, "parameters", WindowMode::Actor, false);
+    extend(&mut tools_off, "parameters", WindowMode::Actor, false, false);
     assert!(tools_off.iter().all(|t| t["name"] != MISTAKE_TOOL));
     let _ = (base, &mut reg);
     finish.await;

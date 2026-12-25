@@ -1,4 +1,4 @@
-<!-- source: docs/configuration.md c12f1894fe45 -->
+<!-- source: docs/configuration.md ca77b77657fb -->
 
 [English](../configuration.md)
 
@@ -59,6 +59,7 @@
 | `compact_edit_ack`<br>`精简文件写入回执` | 缩短写文件的回执。在我们的评测里多用了几轮，得分没有提高 |
 | `object_object_hint`<br>`脚本对象序列化提示` | 脚本输出里反复出现 `[object Object]` 时给出提示。在我们的评测里没有好处 |
 | `edit_by_string`<br>`按唯一原文匹配编辑` | 让 `h.edit` 凭唯一的原文找到位置，不需要行号和版本号 |
+| `numbered_experience`<br>`经验逐条编号保存` | 带进新窗口的工作经验逐条编号、原样保存，不再由模型每次整段重写 |
 
 ## `config.json`
 

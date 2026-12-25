@@ -16,6 +16,7 @@ const DEFAULT_GROWTH_TOKENS: u64 = 60_000;
 mod anchors;
 mod auto_wake;
 mod bind;
+pub(crate) mod experience;
 mod handoff;
 mod history;
 mod ledger;
@@ -107,6 +108,8 @@ pub(crate) struct WindowTurn {
     route: Option<(String, String)>,
     after_turn: Option<AutoHandoff>,
     mistake_trial: bool,
+    /// Numbered notes take the place of the `work_style` paragraph.
+    numbered_experience: bool,
     store: Store,
     dispatcher: Dispatcher,
     limit: u64,
@@ -135,6 +138,8 @@ pub(super) struct HotWindowTurn {
     after_turn: Option<AutoHandoff>,
     #[serde(default)]
     mistake_trial: bool,
+    #[serde(default)]
+    numbered_experience: bool,
     limit: u64,
     thresholds: ContextThresholds,
     cooldown: u64,
@@ -168,6 +173,7 @@ impl WindowTurn {
             route: self.route.clone(),
             after_turn: self.after_turn.clone(),
             mistake_trial: self.mistake_trial,
+            numbered_experience: self.numbered_experience,
             limit: self.limit,
             thresholds: self.thresholds.clone(),
             cooldown: self.cooldown,
@@ -192,6 +198,7 @@ impl WindowTurn {
             route: saved.route,
             after_turn: saved.after_turn,
             mistake_trial: saved.mistake_trial,
+            numbered_experience: saved.numbered_experience,
             store,
             dispatcher,
             limit: saved.limit,
@@ -252,6 +259,7 @@ impl WindowTurn {
             route: None,
             after_turn: None,
             mistake_trial: false,
+            numbered_experience: false,
             store,
             dispatcher,
             limit: limit.unwrap_or(FALLBACK_LIMIT).max(1),
@@ -285,7 +293,10 @@ impl WindowTurn {
     }
 
     pub(super) fn same_api_turn(&self, next: &Self) -> bool {
-        self.run == next.run && self.limit == next.limit && self.mistake_trial == next.mistake_trial
+        self.run == next.run
+            && self.limit == next.limit
+            && self.mistake_trial == next.mistake_trial
+            && self.numbered_experience == next.numbered_experience
     }
 
     pub(crate) fn new(
@@ -321,6 +332,7 @@ impl WindowTurn {
             route: None,
             after_turn: None,
             mistake_trial: false,
+            numbered_experience: false,
             store,
             dispatcher,
             limit,
@@ -344,7 +356,7 @@ impl WindowTurn {
         self.child = child;
         self.thresholds = configured_thresholds();
         if let Some(features) = features {
-            self.thresholds = features.apply_handoff_thresholds(self.thresholds);
+            self = self.with_features(features);
         }
         self.cooldown = number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_REQUESTS", 30);
         self.cooldown_tokens = number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_TOKENS", DEFAULT_GROWTH_TOKENS);
@@ -372,6 +384,7 @@ impl WindowTurn {
     /// 设置里配了换窗阈值就以它为准，没配才用默认值或环境变量 / Configured thresholds win over the default and the env override.
     pub(crate) fn with_features(mut self, features: &harness_types::HarnessFeatures) -> Self {
         self.thresholds = features.apply_handoff_thresholds(self.thresholds);
+        self.numbered_experience = features.numbered_experience;
         self
     }
 
@@ -537,13 +550,12 @@ impl WindowTurn {
             // Both only read the store. A long search must not hold up what the other tools of the turn record here.
             drop(state);
             let history = self.history();
-            let search = name == "history";
+            let (search, numbered) = (name == "history", self.numbered_experience);
             return tokio::task::spawn_blocking(move || {
                 if search {
                     return history.answer(&input);
                 }
-                let entries = ledger_entries(&history.store, &history.session, input["task_id"].as_str())?;
-                Ok(json!({"entries":entries}))
+                read_ledger(&history.store, &history.session, &input, numbered)
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -554,9 +566,14 @@ impl WindowTurn {
         match name {
             "context" => self.context_tool(&mut state, &input),
             "ledger_append" => {
+                let task = input["task_id"].as_str().map(|id| id.chars().take(TASK_ID_MAX_BYTES).collect::<String>());
                 let result = self.append_entry(reg, &mut state, input).await;
-                if result.is_err() {
+                if let Err(error) = &result {
                     state.batch_ledger_failed = true;
+                    // Limits that are too tight show only here: the model shortens its notes and says nothing.
+                    if let Err(e) = self.event("context.bridge_ledger_refused", json!({"task_id":task,"error":error})) {
+                        eprintln!("a refused ledger entry is not in the event log: {e}");
+                    }
                 }
                 result
             }

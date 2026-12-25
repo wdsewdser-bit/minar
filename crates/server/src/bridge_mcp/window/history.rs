@@ -7,7 +7,8 @@ pub(super) const HISTORY_SCAN_LIMIT: usize = 1000;
 const HISTORY_CHUNK: usize = 50;
 pub(super) const HISTORY_MATCH_LIMIT: usize = 20;
 pub(super) const HISTORY_QUERY_BYTES: usize = 200;
-pub(super) const HISTORY_PAGE_BYTES: usize = 4096;
+/// Holds a long request of the user in one page. With 4 KB, models needed several calls for it.
+pub(super) const HISTORY_PAGE_BYTES: usize = 16 * 1024;
 // Exact reads, search and nearby IDs must agree on both session and readable event kinds.
 pub(super) const HISTORY_ROWS: &str = "FROM event e LEFT JOIN message m
     ON m.source_event_id=e.event_id AND m.session_id=e.stream_id

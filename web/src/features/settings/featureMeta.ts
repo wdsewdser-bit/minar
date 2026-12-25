@@ -328,6 +328,15 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
     group: "experimental",
     category: "experimental",
   },
+  {
+    key: "numbered_experience",
+    name: t("Numbered notes of experience"),
+    about: t(
+      "What the assistant learned is kept note by note and word for word for the next window. It adds and removes notes instead of writing one paragraph again each time.",
+    ),
+    group: "experimental",
+    category: "experimental",
+  },
 ];
 
 export const TIER_ORDER: Tier[] = ["low", "med", "high", "xhigh"];

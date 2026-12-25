@@ -198,7 +198,7 @@ impl SessionToolRunner {
         let features = self.child_features(&dispatch, settings);
         let team_job = self.open_child_session(&mut dispatch, settings, &features)?;
         self.announce_child(&mut dispatch);
-        let opening = self.opening(&dispatch, settings, continues)?;
+        let opening = self.opening(&dispatch, settings, &features, continues)?;
         let (recipe, fork_catalog) = self.actor_recipe(&mut dispatch, settings, features, team_job);
         let request = self.first_request(&dispatch, &recipe, opening.brief);
 
@@ -351,6 +351,7 @@ impl SessionToolRunner {
         &self,
         dispatch: &Dispatch<'_>,
         settings: ChildSettings,
+        features: &HarnessFeatures,
         continues: bool,
     ) -> std::result::Result<Opening, String> {
         let (plan, brief) = (dispatch.plan, dispatch.route.brief.clone());
@@ -383,7 +384,8 @@ impl SessionToolRunner {
         }
         // The messages of a client are without its calls, and so without what it wrote into its ledger.
         if conversation_lost {
-            let ledger = crate::bridge_mcp::window::ledger_text(&self.store, &plan.child_id)?;
+            let numbered = features.numbered_experience;
+            let ledger = crate::bridge_mcp::window::ledger_text(&self.store, &plan.child_id, numbered)?;
             parts.extend(ledger.map(|ledger| format!("[Task ledger (latest per task)]\n{ledger}")));
         }
         if parts.is_empty() {

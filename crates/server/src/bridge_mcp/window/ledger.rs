@@ -57,7 +57,7 @@ impl Entry {
                 return Err(format!("Invalid {name}"));
             }
         }
-        check_bytes("work_style", &self.work_style, NEXT_STEP_MAX_BYTES)?;
+        check_bytes("work_style", &self.work_style, WORK_STYLE_MAX_BYTES)?;
         check_bytes("standing", &self.standing, STANDING_MAX_BYTES)
             .map_err(|e| format!("{e}. Nothing was saved. Rewrite it: {STANDING_FULL_HINT}"))?;
         if !matches!(self.status.as_str(), "in_progress" | "done" | "blocked" | "superseded") {
@@ -121,10 +121,40 @@ pub(super) fn ledger_entries(store: &Store, session: &str, task: Option<&str>) -
     }).map_err(|e| e.to_string())
 }
 
-/// The ledger of a session for a model that has lost its conversation, as long as in a handoff. `None`: it is empty.
-pub(crate) fn ledger_text(store: &Store, session: &str) -> Result<Option<String>, String> {
+/// The ledger of a session for a model that has lost its conversation, as long as in a handoff and with the same notes.
+/// `None`: it is empty.
+pub(crate) fn ledger_text(store: &Store, session: &str, numbered_experience: bool) -> Result<Option<String>, String> {
     let entries = ledger_entries(store, session, None)?;
-    Ok((!entries.is_empty()).then(|| budgeted_ledger(entries)))
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let notes = experience::Pool::of(store, session, numbered_experience)?.section();
+    let ledger = budgeted_ledger(entries);
+    Ok(Some(if notes.is_empty() { ledger } else { format!("{ledger}\n\n{notes}") }))
+}
+
+/// ledger_read: the entries of one task, or the latest of every task with the numbered notes, or a search in those notes.
+pub(super) fn read_ledger(
+    store: &Store,
+    session: &str,
+    input: &Value,
+    numbered_experience: bool,
+) -> Result<Value, String> {
+    // A model with a strict schema fills the fields it does not use with "".
+    let given = |field: &str| input[field].as_str().filter(|text| !text.trim().is_empty());
+    let notes = || experience::Pool::of(store, session, numbered_experience);
+    if let Some(words) = given("experience").filter(|_| numbered_experience) {
+        return Ok(notes()?.search(words));
+    }
+    let task = given("task_id");
+    let mut result = json!({"entries":ledger_entries(store, session, task)?});
+    if task.is_none() {
+        let section = notes()?.section();
+        if !section.is_empty() {
+            result["experience"] = json!(section);
+        }
+    }
+    Ok(result)
 }
 
 /// Takes a switch of the call out of the entry: it says how to store, it is not stored.
@@ -138,6 +168,11 @@ impl WindowTurn {
         ledger_entries(&self.store, &self.session, task)
     }
 
+    /// The numbered notes of this session. There are none while the setting is off.
+    pub(super) fn experience(&self) -> Result<experience::Pool, String> {
+        experience::Pool::of(&self.store, &self.session, self.numbered_experience)
+    }
+
     /// ledger_append: completes the entry from the one before, checks what it claims, stores it and says what follows from it.
     pub(super) async fn append_entry(
         &self,
@@ -149,14 +184,28 @@ impl WindowTurn {
         // durable instruction to every reader of this task ledger.
         let asked = take_flag(&mut input, "continue_after_turn")?;
         let add = take_flag(&mut input, "add")?;
+        let notes =
+            match input.as_object_mut().filter(|_| self.numbered_experience).and_then(|m| m.remove("experience")) {
+                Some(notes) => experience::Request::parse(notes)?,
+                None => experience::Request::default(),
+            };
         let mut entry: Entry = serde_json::from_value(input).map_err(|e| e.to_string())?;
         // Checked before adding, so that a missing new text is not hidden by the stored one.
         entry.validate()?;
+        let paragraphs = if self.numbered_experience { self.take_paragraphs(&mut entry)? } else { Vec::new() };
         let standing_removed = self.complete_entry(&mut entry, add)?;
         self.check_claims(&entry, asked)?;
         let may_retry = !state.voluntary_retry_used
             && state.failed_requested_native.as_deref() == Some(state.window.native.as_str());
         let advances = (self.rollover_budget.is_some() || may_retry) && self.advances_ledger(&entry)?;
+        // The notes come first: if the entry cannot be stored, the next try finds the same words already kept.
+        let mut noted = None;
+        if self.numbered_experience {
+            if let Some((change, receipt)) = self.experience()?.plan(&entry.task_id, notes, paragraphs) {
+                self.event(experience::EVENT, change)?;
+                noted = Some(receipt);
+            }
+        }
         let id = self.store_entry(reg, &entry).await?;
         let seq = self.event(
             "context.bridge_ledger",
@@ -180,9 +229,15 @@ impl WindowTurn {
         if add {
             result["stored_bytes"] = json!({
                 "text": format!("{}/{TEXT_MAX_BYTES}", entry.text.len()),
-                "work_style": format!("{}/{NEXT_STEP_MAX_BYTES}", entry.work_style.len()),
                 "standing": format!("{}/{STANDING_MAX_BYTES}", entry.standing.len()),
             });
+            if !self.numbered_experience {
+                result["stored_bytes"]["work_style"] =
+                    json!(format!("{}/{WORK_STYLE_MAX_BYTES}", entry.work_style.len()));
+            }
+        }
+        if let Some(receipt) = noted {
+            result["experience"] = receipt;
         }
         if !standing_removed.is_empty() {
             result["standing_removed"] = json!(standing_removed);
@@ -201,6 +256,14 @@ impl WindowTurn {
         Ok(result)
     }
 
+    /// Numbered notes have no paragraph beside them: one that was stored before the setting was on, or is sent anyway,
+    /// becomes one note. Only the latest entry counts, so a note that the model has dropped does not come back.
+    fn take_paragraphs(&self, entry: &mut Entry) -> Result<Vec<String>, String> {
+        let previous = self.entries(Some(&entry.task_id))?;
+        let stored = previous.first().and_then(|e| e["work_style"].as_str()).unwrap_or_default().to_owned();
+        Ok(vec![stored, std::mem::take(&mut entry.work_style)])
+    }
+
     /// Only the model writes these fields: one that is left out keeps the stored value, add appends the new lines, anything else
     /// replaces it. Returns the items that a new standing drops.
     fn complete_entry(&self, entry: &mut Entry, add: bool) -> Result<Vec<String>, String> {
@@ -208,6 +271,7 @@ impl WindowTurn {
         let prior = |field: &str| {
             previous.iter().find_map(|e| e[field].as_str().filter(|s| !s.trim().is_empty())).unwrap_or_default()
         };
+        let paragraph = if self.numbered_experience { "" } else { prior("work_style") };
         if add {
             let old = previous.first().and_then(|e| e["text"].as_str()).unwrap_or_default();
             // A decision is classified by its prefix, so it stays an entry of its own.
@@ -215,13 +279,13 @@ impl WindowTurn {
                 entry.text = add_lines(old, &entry.text);
             }
             entry.standing = add_lines(prior("standing"), &entry.standing);
-            entry.work_style = add_lines(prior("work_style"), &entry.work_style);
+            entry.work_style = add_lines(paragraph, &entry.work_style);
             entry.validate().map_err(|e| {
                 format!("With the stored lines, {e}. Nothing was saved. Send that field condensed in full, without add")
             })?;
         }
         if entry.work_style.trim().is_empty() {
-            entry.work_style = prior("work_style").to_owned();
+            entry.work_style = paragraph.to_owned();
         }
         if entry.standing.trim().is_empty() {
             entry.standing = prior("standing").to_owned();

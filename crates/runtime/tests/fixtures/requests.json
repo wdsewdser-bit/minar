@@ -11,7 +11,7 @@
       ],
       [
         2,
-        "416696ef203bcb7a1867e21719380df33d35b04d7cda13efa401645ec3461776"
+        "2c8bf370692041cac9a3de7f7387a551dcc1a21cd31a15e7507705ab702c9969"
       ]
     ],
     "requests": [
@@ -401,7 +401,7 @@
         "system_layers": [
           "1571 bytes, blake3 a4c00de75721c49ee39cda5cf07bea8bc44c0af0e8450b376d38c428d871b4b4",
           "269 bytes, blake3 ff107100ef77a104ad61bb9a588016ce98906b3d5511fa4abdef6fa048797ab3",
-          "422 bytes, blake3 27e4ae587ba1340ef428043ad25c33dabb0a184d48443e949ffa516cc62b21eb"
+          "308 bytes, blake3 57df47a6d92240fdf251f79266a6e2b4f7f45bab5a593d4091289c5155f46060"
         ],
         "target": [
           "test-provider",
@@ -425,7 +425,7 @@
       ],
       [
         2,
-        "416696ef203bcb7a1867e21719380df33d35b04d7cda13efa401645ec3461776"
+        "2c8bf370692041cac9a3de7f7387a551dcc1a21cd31a15e7507705ab702c9969"
       ]
     ],
     "requests": [
@@ -819,7 +819,7 @@
         "system_layers": [
           "1571 bytes, blake3 a4c00de75721c49ee39cda5cf07bea8bc44c0af0e8450b376d38c428d871b4b4",
           "269 bytes, blake3 ff107100ef77a104ad61bb9a588016ce98906b3d5511fa4abdef6fa048797ab3",
-          "422 bytes, blake3 27e4ae587ba1340ef428043ad25c33dabb0a184d48443e949ffa516cc62b21eb"
+          "308 bytes, blake3 57df47a6d92240fdf251f79266a6e2b4f7f45bab5a593d4091289c5155f46060"
         ],
         "target": [
           "test-provider",

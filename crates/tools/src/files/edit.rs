@@ -1,6 +1,7 @@
 //! Edits: a range of lines and a text in it that must occur once.
 
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 
 use harness_types::RejectionCode;
@@ -126,7 +127,6 @@ pub fn prepare_edit(
         ));
     }
 
-    // Validate all hunk bounds and ensure non-overlapping ranges.
     // Relocate a hunk whose anchor misses its range but occurs exactly once in the file.
     let relocated: Vec<EditHunk> = edits
         .iter()
@@ -135,21 +135,16 @@ pub fn prepare_edit(
             None => h.clone(),
         })
         .collect();
-    let mut indexed_edits: Vec<(usize, &EditHunk)> = relocated.iter().enumerate().collect();
-    indexed_edits.sort_by_key(|(_, h)| (h.start, h.end));
-    for w in indexed_edits.windows(2) {
-        let a = w[0].1;
-        let b = w[1].1;
-        if b.start <= a.end {
-            return Err(ToolsError::InvalidArgument(format!(
-                "overlapping edit ranges [{}, {}] and [{}, {}]",
-                a.start, a.end, b.start, b.end
-            )));
-        }
+    let mut sorted_edits: Vec<&EditHunk> = relocated.iter().collect();
+    sorted_edits.sort_by_key(|h| (h.start, h.end));
+    let mut line_offsets = vec![0usize];
+    for line in &lines {
+        line_offsets.push(line_offsets[line_offsets.len() - 1] + line.len());
     }
 
-    let mut replacements: Vec<(usize, usize, String)> = Vec::with_capacity(indexed_edits.len());
-    for (_, hunk) in &indexed_edits {
+    // Each hunk replaces the byte span of its anchor in the whole text.
+    let mut replacements: Vec<(Range<usize>, String, &EditHunk)> = Vec::with_capacity(sorted_edits.len());
+    for hunk in sorted_edits {
         if hunk.start == 0 || hunk.end < hunk.start || hunk.end > total_lines {
             let numbered = if total_lines == 0 {
                 String::new()
@@ -185,29 +180,31 @@ pub fn prepare_edit(
             ));
         }
 
-        let range_text = lines[(hunk.start - 1)..hunk.end].concat();
-        let (match_count, _) = anchor_matches(&range_text, &hunk.old_anchor);
-
-        let updated_slice = if match_count == 1 {
-            let new_text =
-                if crlf { hunk.new_text.replace("\r\n", "\n").replace('\n', "\r\n") } else { hunk.new_text.clone() };
-            range_text.replacen(&hunk.old_anchor, &new_text, 1)
-        } else if match_count == 0 {
-            if let Some(fallback_slice) =
-                replace_anchor_with_eol_fallback(&range_text, &hunk.old_anchor, &hunk.new_text)
-            {
-                fallback_slice
-            } else {
-                return Err(build_anchor_mismatch_error(
-                    &wp.display,
-                    hunk,
-                    match_count,
-                    &lines,
-                    total_lines,
-                    &before_rev_short,
-                ));
+        let range_start = line_offsets[hunk.start - 1];
+        let range_text = &before_text[range_start..line_offsets[hunk.end]];
+        let (match_count, positions) = anchor_matches(range_text, &hunk.old_anchor);
+        let located = match match_count {
+            1 => {
+                let (mut start, mut new_text) = (positions[0], hunk.new_text.as_str());
+                let end = start + hunk.old_anchor.len();
+                // An anchor starting with \n on a \r\n break: keep the break untouched, or drop its \r as well.
+                if hunk.old_anchor.starts_with('\n') && range_text[..start].ends_with('\r') {
+                    match new_text.strip_prefix("\r\n").or_else(|| new_text.strip_prefix('\n')) {
+                        Some(rest) => {
+                            start += 1;
+                            new_text = rest;
+                        }
+                        None => start -= 1,
+                    }
+                }
+                let new_text =
+                    if crlf { new_text.replace("\r\n", "\n").replace('\n', "\r\n") } else { new_text.to_owned() };
+                Some((start..end, new_text))
             }
-        } else {
+            0 => locate_anchor_with_eol_fallback(range_text, &hunk.old_anchor, &hunk.new_text),
+            _ => None,
+        };
+        let Some((span, new_text)) = located else {
             return Err(build_anchor_mismatch_error(
                 &wp.display,
                 hunk,
@@ -217,22 +214,30 @@ pub fn prepare_edit(
                 &before_rev_short,
             ));
         };
-        replacements.push((hunk.start - 1, hunk.end, updated_slice));
+        replacements.push((range_start + span.start..range_start + span.end, new_text, hunk));
     }
 
-    // Reassemble updated text from non-overlapping line slices.
-    let mut out_text = String::new();
-    let mut cursor = 0usize;
-    for (s_idx, e_idx, replacement) in replacements {
-        for line in &lines[cursor..s_idx] {
-            out_text.push_str(line);
+    // Only edits of the same text overlap; two separate places on one line are fine.
+    replacements.sort_by_key(|(span, ..)| span.start);
+    for w in replacements.windows(2) {
+        let ((a, _, a_hunk), (b, _, b_hunk)) = (&w[0], &w[1]);
+        if b.start < a.end {
+            return Err(ToolsError::InvalidArgument(format!(
+                "overlapping edits: lines [{}, {}] and [{}, {}] change the same text; merge them into one edit",
+                a_hunk.start, a_hunk.end, b_hunk.start, b_hunk.end
+            )));
         }
-        out_text.push_str(&replacement);
-        cursor = e_idx;
     }
-    for line in &lines[cursor..] {
-        out_text.push_str(line);
+
+    // Reassemble updated text from non-overlapping spans.
+    let mut out_text = String::with_capacity(before_text.len());
+    let mut cursor = 0usize;
+    for (span, new_text, _) in &replacements {
+        out_text.push_str(&before_text[cursor..span.start]);
+        out_text.push_str(new_text);
+        cursor = span.end;
     }
+    out_text.push_str(&before_text[cursor..]);
 
     let after_bytes = encoding.encode(&out_text)?;
     let (after_blake3, after_rev_short) = compute_blake3(&after_bytes);
@@ -320,7 +325,12 @@ pub(super) fn anchor_matches(hay: &str, needle: &str) -> (usize, Vec<usize>) {
     (count, offsets)
 }
 
-fn replace_anchor_with_eol_fallback(range_text: &str, old_anchor: &str, new_text: &str) -> Option<String> {
+/// Locate an anchor after EOL normalisation: its byte span in the original text and the new text in that place's EOL style.
+fn locate_anchor_with_eol_fallback(
+    range_text: &str,
+    old_anchor: &str,
+    new_text: &str,
+) -> Option<(Range<usize>, String)> {
     if old_anchor.is_empty() {
         return None;
     }
@@ -343,11 +353,7 @@ fn replace_anchor_with_eol_fallback(range_text: &str, old_anchor: &str, new_text
         new_text.replace("\r\n", "\n")
     };
 
-    let mut out = String::with_capacity(range_text.len() - (orig_end - orig_start) + normalized_new.len());
-    out.push_str(&range_text[..orig_start]);
-    out.push_str(&normalized_new);
-    out.push_str(&range_text[orig_end..]);
-    Some(out)
+    Some((orig_start..orig_end, normalized_new))
 }
 
 /// Returns the line span of the anchor's single whole-file occurrence when it misses the given range.

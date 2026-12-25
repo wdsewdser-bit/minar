@@ -1,4 +1,5 @@
 use super::*;
+use crate::bridge_mcp::window::experience::{Pool, EVENT};
 use crate::runtime_bridge::test_support::{command, Fixture};
 use harness_context::LedgerNoteEntry;
 
@@ -133,6 +134,12 @@ async fn forked_session_gives_the_model_the_parent_window_images_and_ledger() {
         .unwrap();
     }
 
+    for change in
+        [json!({ "add": [{ "n": 1, "text": "kept" }, { "n": 2, "text": "dropped" }] }), json!({ "drop": [2] })]
+    {
+        commit_event(&f.service.dispatcher, &sid, EVENT, None, change, None, auth::now_ms()).unwrap();
+    }
+
     let window =
         |id: &str| reconstruct_session_context_from_events(store, &SessionId::new(id)).unwrap().window_messages;
     let parent: Vec<_> = window(&sid).into_iter().map(|m| (m.role, m.blocks)).collect();
@@ -142,6 +149,9 @@ async fn forked_session_gives_the_model_the_parent_window_images_and_ledger() {
     assert_eq!(window(&forked).into_iter().map(|m| (m.role, m.blocks)).collect::<Vec<_>>(), parent);
     let ledger = store.read_with(|c| harness_store::queries::latest_bridge_ledger(c, &forked, None)).unwrap();
     assert_eq!(ledger.iter().map(|e| e["text"].as_str().unwrap()).collect::<Vec<_>>(), ["new"]);
+    let notes = store.read_with(|c| Pool::load(c, &forked, i64::MAX)).unwrap().snapshot();
+    let kept = json!({ "add": [{ "n": 1, "text": "kept" }], "last": 2 });
+    assert_eq!(notes, Some(kept), "a number that was given out before the fork stays taken");
 
     // The branch still owns the image after its parent is gone.
     f.service

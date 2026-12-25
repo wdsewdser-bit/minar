@@ -1,4 +1,6 @@
-//! Tier 2: one short card per old chapter.
+//! Tier 2: what the user said in older rounds, kept in one short card per chapter.
+
+use std::collections::{HashSet, VecDeque};
 
 use harness_types::message::{Block, Message, Role};
 
@@ -20,37 +22,49 @@ pub(super) fn build_tier2(cards: &[ChapterCard], budget_tokens: u64) -> (String,
             .then_with(|| a.outcome_summary.cmp(&b.outcome_summary))
     });
 
-    let header = "[L3.2 远古历史章节卡]".to_string();
+    let header = "[L3.2 更早的用户原话]".to_string();
     let (h_ascii, h_non_ascii) = count_token_chars(&header);
     let mut ascii_acc = h_ascii;
     let mut non_ascii_acc = h_non_ascii;
     let mut selected_rev = Vec::new();
 
-    // Reverse window breaks on first card exceeding budget to preserve contiguous suffix.
-    for card in sorted.iter().rev() {
-        let quotes = if card.user_quotes.is_empty() {
-            String::new()
-        } else {
-            let norm_quotes: Vec<String> = card.user_quotes.iter().map(|q| normalize_newlines(q)).collect();
-            format!(" | 用户原话: {}", norm_quotes.join(" / "))
-        };
-        let line = format!(
-            "- [#{}-#{}] {}: {}{}",
-            card.start_seq,
-            card.end_seq,
-            normalize_newlines(&card.title),
-            normalize_newlines(&card.outcome_summary),
-            quotes
-        );
-        let (la, lna) = count_token_chars(&line);
-        let next_tokens = (ascii_acc + 1 + la).div_ceil(4) + (non_ascii_acc + lna);
-        let declared_tokens = (ascii_acc.div_ceil(4) + non_ascii_acc).saturating_add(card.token_count);
-        if next_tokens.max(declared_tokens) <= budget_tokens {
+    // Old rounds keep only the user's words, one per line; clipped step summaries were almost never used again.
+    // Newest first, stopping at the first that does not fit, so there is no gap in time.
+    let mut seqs = HashSet::new();
+    let mut openings = HashSet::new();
+    'cards: for card in sorted.iter().rev() {
+        for quote in card.user_quotes.iter().rev() {
+            let quote = quote.split_whitespace().collect::<Vec<_>>().join(" ");
+            // Cards written before quotes carried their number only have a range.
+            let numbered = quote
+                .strip_prefix('#')
+                .and_then(|rest| rest.split_once(' '))
+                .and_then(|(n, text)| Some((n.parse::<u64>().ok()?, text)));
+            let text = numbered.map_or(quote.as_str(), |(_, text)| text);
+            if text.is_empty() {
+                continue;
+            }
+            // Repeated compaction can list one message in several cards.
+            let opening: String = text.chars().take(24).collect();
+            let repeated = match numbered {
+                Some((seq, _)) => !seqs.insert(seq),
+                None => openings.contains(&opening),
+            };
+            openings.insert(opening);
+            if repeated {
+                continue;
+            }
+            let line = match numbered {
+                Some((seq, _)) => format!("- #{seq} {text}"),
+                None => format!("- [#{}-#{}] {text}", card.start_seq, card.end_seq),
+            };
+            let (la, lna) = count_token_chars(&line);
+            if (ascii_acc + 1 + la).div_ceil(4) + (non_ascii_acc + lna) > budget_tokens {
+                break 'cards;
+            }
             ascii_acc += 1 + la;
             non_ascii_acc += lna;
             selected_rev.push(line);
-        } else {
-            break;
         }
     }
 
@@ -64,6 +78,11 @@ pub(super) fn build_tier2(cards: &[ChapterCard], budget_tokens: u64) -> (String,
     let tokens = estimate_tokens(&text);
     (text, tokens)
 }
+
+/// Limit for one user quote of a card.
+const CARD_QUOTE_TOKENS: u64 = 120;
+/// Limit for all quotes of a card.
+const CARD_QUOTES_TOKENS: u64 = 330;
 
 /// Deterministically compress evicted Tier 3 messages into a ~350-token ChapterCard preserving `user_quotes`.
 pub fn compress_messages_to_chapter_card(
@@ -87,7 +106,7 @@ pub fn compress_messages_to_chapter_card(
     let start_seq = selected.iter().map(|m| m.seq).min().unwrap_or(0);
     let end_seq = selected.iter().map(|m| m.seq).max().unwrap_or(start_seq);
 
-    let mut user_quotes: Vec<String> = Vec::new();
+    let mut user_quotes: VecDeque<(String, u64)> = VecDeque::new();
     let mut summary_parts: Vec<String> = Vec::new();
     // Keep the opening pair and a rolling closing pair, including late conclusions.
     let mut remember = |part: String| {
@@ -107,12 +126,15 @@ pub fn compress_messages_to_chapter_card(
                         continue;
                     }
                     if msg.is_real_user_input() {
-                        let quote = truncate_to_token_budget(&norm, 48);
                         if first_user_title.is_none() {
                             first_user_title = Some(truncate_to_token_budget(&norm, 16));
                         }
-                        if user_quotes.len() < 3 && !quote.is_empty() {
-                            user_quotes.push(quote);
+                        let quote = format!("#{} {}", msg.seq, truncate_to_token_budget(&norm, CARD_QUOTE_TOKENS));
+                        let tokens = estimate_tokens(&quote);
+                        user_quotes.push_back((quote, tokens));
+                        // Over budget the oldest words go first; their originals stay in history.
+                        while user_quotes.iter().map(|(_, n)| n).sum::<u64>() > CARD_QUOTES_TOKENS {
+                            user_quotes.pop_front();
                         }
                     } else if msg.role == Role::Assistant {
                         let snippet = truncate_to_token_budget(&dehydrate_long_code_blocks(&norm, msg.seq), 64);
@@ -155,6 +177,7 @@ pub fn compress_messages_to_chapter_card(
         summary_parts.iter().map(|s| truncate_to_token_budget(s, per_part)).collect::<Vec<_>>().join("; ")
     };
     let outcome_summary = truncate_to_token_budget(&raw_summary, 200);
+    let user_quotes: Vec<String> = user_quotes.into_iter().map(|(quote, _)| quote).collect();
     let token_count = estimate_tokens(&title)
         + estimate_tokens(&outcome_summary)
         + user_quotes.iter().map(|q| estimate_tokens(q)).sum::<u64>();

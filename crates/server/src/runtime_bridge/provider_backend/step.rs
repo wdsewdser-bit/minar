@@ -102,7 +102,10 @@ impl Step {
         let Some(store) = self.store() else { return (catalog, None) };
         let (plan, sid) = (&self.plan, &self.ids.session);
         let mode = if in_turn.is_some() { WindowMode::Actor } else { WindowMode::BetweenTurns };
-        let pinned = plan.bridge_mcp.pin_window_tools(sid, &catalog, mode, machine_mistake_notes_enabled(store));
+        // A window between two turns has no packet of its own that could carry numbered notes.
+        let numbered = in_turn.is_some_and(|features| features.numbered_experience);
+        let mistake_notes = machine_mistake_notes_enabled(store);
+        let pinned = plan.bridge_mcp.pin_window_tools(sid, &catalog, mode, mistake_notes, numbered);
         let Some((catalog, mistake_notes)) = pinned else { return (self.keep_catalog(catalog).await, None) };
         let catalog = self.keep_catalog(catalog).await;
         let mut window = WindowTurn::automatic(

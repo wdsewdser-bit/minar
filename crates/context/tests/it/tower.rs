@@ -512,7 +512,102 @@ fn chapter_card_compression_is_deterministic_capped_and_preserves_quotes() {
     let card = compress_messages_to_chapter_card("mixed", &messages, &[4, 5, 6, 7, 8]).unwrap();
     assert_eq!((card.start_seq, card.end_seq), (4, 8));
     assert_eq!(card.title, "Render on GPU");
-    assert_eq!(card.user_quotes, ["Render on GPU", "Quota reset confirmed"]);
+    assert_eq!(card.user_quotes, ["#7 Render on GPU", "#8 Quota reset confirmed"]);
+
+    // Over the card's limit the oldest words go first, and the newest always stay.
+    let long: Vec<_> =
+        (20..30).map(|seq| make_msg(seq, Role::User, &format!("要求{seq}：{}", "细节".repeat(80)), false)).collect();
+    let card = compress_messages_to_chapter_card("long", &long, &(20..30).collect::<Vec<_>>()).unwrap();
+    assert!(card.user_quotes.last().unwrap().starts_with("#29 要求29"));
+    assert!(!card.user_quotes.iter().any(|q| q.starts_with("#20 ")));
+    assert!(card.user_quotes.iter().map(|q| harness_context::estimate_tokens(q)).sum::<u64>() <= 350);
+}
+
+#[test]
+fn a_new_window_keeps_words_not_placeholders() {
+    let tool = |seq, rationale: Option<&str>| {
+        make_assistant_msg(
+            seq,
+            vec![Block::ToolUse {
+                call_id: CallId::new(format!("call-{seq}")),
+                name: "run_code".into(),
+                input: json!({}),
+                rationale: rationale.map(str::to_owned),
+            }],
+            true,
+        )
+    };
+    let notice = |seq, payload: serde_json::Value| {
+        let mut msg =
+            make_user_msg(seq, vec![Block::Text { text: format!("<task-notification>\n{}", "x".repeat(4_000)) }]);
+        msg.source = Provenance::CoreSynthetic;
+        msg.native_items.push(harness_types::NativeItem {
+            backend: "harness".into(),
+            kind: "job_notification".into(),
+            payload,
+        });
+        msg
+    };
+    let card = |id: &str, seq, quotes: &[&str]| ChapterCard {
+        id: id.into(),
+        start_seq: seq,
+        end_seq: seq + 5,
+        title: "旧标题".into(),
+        user_quotes: quotes.iter().map(|q| q.to_string()).collect(),
+        outcome_summary: "旧步骤摘要".into(),
+        token_count: 350,
+    };
+    let input = SkeletalTowerInput {
+        budget: TowerBudget::default(),
+        core_ledger_summary: String::new(),
+        pinned_items: vec![],
+        notes: vec![],
+        hot_files: (0..30)
+            .map(|i| HotFileEntry {
+                path_display: format!("f{i}"),
+                rev_short: "r".into(),
+                last_touched_seq: i,
+                is_pinned: false,
+            })
+            .collect(),
+        chapter_cards: vec![
+            card("a", 1, &["#2 先别合并"]),
+            card("c", 1, &["#2 先别合并，\n等我说"]),
+            card("b", 10, &[]),
+            card("d", 20, &["继续"]),
+            card("e", 30, &["继续"]),
+        ],
+        messages: vec![
+            make_user_msg(20, vec![Block::Text { text: "按方案做".into() }]),
+            tool(21, None),
+            tool(22, Some("  ")),
+            tool(23, Some("改重叠判断")),
+            notice(
+                24,
+                json!({"job_kind":"run_code","status":"failed","command":"cargo test\n-p a","summary":"{\"ok\":false}","error":"exit 1"}),
+            ),
+            notice(25, json!({"jobs":[{"summary":"子代理 a 成功：第一行\n第二行"},{"summary":"子代理 b 失败：超时"}]})),
+            notice(26, json!({})),
+            make_assistant_msg(27, vec![Block::Text { text: "已完成".into() }], true),
+        ],
+        image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+    };
+    let tower = build_skeletal_tower(&input, &HarnessFeatures::ultra_saver());
+    assert_eq!(tower.tier2_text, "[L3.2 更早的用户原话]\n- #2 先别合并， 等我说\n- [#30-#35] 继续");
+    assert_eq!(tower.tier1_text.matches("[HOT]").count(), 20);
+    assert!(tower.tier1_text.contains("f29 ") && !tower.tier1_text.contains("f9 "));
+    let lines: Vec<_> = tower.tier3_text.lines().skip(1).collect();
+    assert_eq!(
+        lines,
+        [
+            "[#20 USER] 按方案做",
+            "[#23 ASSISTANT] [已执行 #23: run_code (改重叠判断) -> 查详情调 h.history({seq:23})]",
+            "[#24 NOTICE] run_code failed: cargo test (exit 1)",
+            "[#25 NOTICE] 子代理 a 成功：第一行 · 子代理 b 失败：超时",
+            "[#26 NOTICE] <task-notification>",
+            "[#27 ASSISTANT] 已完成",
+        ]
+    );
 }
 
 #[test]

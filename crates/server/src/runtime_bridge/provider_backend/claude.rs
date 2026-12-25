@@ -145,8 +145,8 @@ impl TurnTools {
         // The bridge of the SDK opens the new window itself. The step of the command line ends for one.
         let (by_bridge, by_actor) = if interactive { (None, in_turn) } else { (in_turn, None) };
         let pinned = by_bridge.and_then(|features| {
-            let (tools, mistake_trial) =
-                bridge_mcp.pin_window_tools(sid, &catalog, plan.channel.window_mode(true), mistake_notes)?;
+            let (mode, numbered) = (plan.channel.window_mode(true), features.numbered_experience);
+            let (tools, mistake_trial) = bridge_mcp.pin_window_tools(sid, &catalog, mode, mistake_notes, numbered)?;
             Some((features, tools, mistake_trial))
         });
         let mut window_catalog = None;
