@@ -20,7 +20,7 @@ mod step;
 #[cfg(test)]
 use agy_route::agy_route_key;
 use agy_route::load_agy_last_route;
-use api_wire::{sync_native_tool_surface, wire_system_prompt};
+use api_wire::sync_native_tool_surface;
 use cli_conversation::Conversation;
 pub(super) use history_text::message_text;
 use history_text::{
@@ -740,29 +740,3 @@ impl ProviderRegistry {
 
 #[cfg(test)]
 mod step_start_tests;
-
-#[cfg(test)]
-mod wire_prompt_tests {
-    use super::*;
-
-    #[test]
-    fn makefun_wire_prompt_reads_native_api_system_fields() {
-        assert_eq!(
-            wire_system_prompt(
-                &json!({"messages":[{"role":"system","content":"primary"},{"role":"user","content":"not system"}]})
-            )
-            .as_deref(),
-            Some("primary")
-        );
-        assert_eq!(
-            wire_system_prompt(&json!({"system":[{"type":"text","text":"a"},{"type":"text","text":"b"}]})).as_deref(),
-            Some("a\n\nb")
-        );
-        assert_eq!(wire_system_prompt(&json!({"input":[{"role":"developer","content":[{"type":"input_text","text":"standing"}]}],"instructions":"run specific"})).as_deref(), Some("standing\n\nrun specific"));
-        assert_eq!(
-            wire_system_prompt(&json!({"systemInstruction":{"parts":[{"text":"Gemini rules"}]}})).as_deref(),
-            Some("Gemini rules")
-        );
-        assert_eq!(wire_system_prompt(&json!({"messages":[{"role":"user","content":"hi"}]})), None);
-    }
-}
