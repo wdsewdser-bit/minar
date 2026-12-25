@@ -363,8 +363,24 @@ export async function checkInteractiveCli({
   };
 }
 
+// The bridge uses what came with Node.js 22. An older one would start it and fail in the first turn.
+const nodeTooOld = (version) => Number(version.split(".")[0]) < 22;
+
 // Cache only successful, static probes. Interactive login and injected probes must run live.
 export async function runSelfCheck(options = {}) {
+  const { nodeVersion = process.versions.node } = options;
+  if (nodeTooOld(nodeVersion)) {
+    const error = `the Claude bridge needs Node.js 22.18 or later, this is ${nodeVersion}`;
+    return {
+      checked_at: Date.now(),
+      sdk: { available: false, version: null, resume_session_at_supported: false, error },
+      cli: { available: false, version: null, resume_session_at_supported: false, error: "not checked" },
+      rewind_available: false,
+      preferred_transport: "none",
+      can_tail_strip_thinking: false,
+      warnings: [{ code: "NODE_TOO_OLD", message: error }],
+    };
+  }
   if (
     options.sdkModuleLoader ||
     options.sdkInspector ||

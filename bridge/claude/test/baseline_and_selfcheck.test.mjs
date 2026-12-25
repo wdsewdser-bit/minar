@@ -144,6 +144,18 @@ test("selfcheck_sdk_missing_falls_back_to_cli_with_warning", async () => {
   assert.ok(res.warnings.some((w) => w.code === "SDK_UNAVAILABLE_OR_NO_REWIND"));
 });
 
+test("a Node.js that is too old is named instead of failing in the first turn", async () => {
+  const report = await runSelfCheck({
+    nodeVersion: "20.19.5",
+    sdkModuleLoader: () => assert.fail("the SDK is not loaded"),
+    cliRunner: () => assert.fail("no CLI is started"),
+  });
+
+  assert.equal(report.preferred_transport, "none");
+  assert.deepEqual([report.sdk.available, report.cli.available, report.rewind_available], [false, false, false]);
+  assert.match(report.sdk.error, /needs Node\.js 22\.18 or later, this is 20\.19\.5/);
+});
+
 test("selfcheck_both_fail_sets_rewind_unavailable_and_warns", async () => {
   const res = await runSelfCheck({
     sdkModuleLoader: async () => ({ query: () => {} }),
