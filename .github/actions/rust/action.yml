@@ -24,6 +24,12 @@ runs:
         COMPONENTS: ${{ inputs.components }}
         TARGET: ${{ inputs.target }}
       run: |
+        # Containers have none.
+        if ! command -v rustup >/dev/null; then
+          curl -fsSL --retry 3 https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          PATH="$HOME/.cargo/bin:$PATH"
+        fi
         rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update \
           ${COMPONENTS:+--component "$COMPONENTS"} ${TARGET:+--target "$TARGET"}
         rustup default "$TOOLCHAIN"

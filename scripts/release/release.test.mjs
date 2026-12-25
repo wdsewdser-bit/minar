@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { isAllowed, render, shippedCrates } from "./licenses.mjs";
+import { cargoVersion, notes, section } from "./notes.mjs";
 import { withImports } from "./pack.mjs";
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -97,5 +98,31 @@ test("only crates that are part of the program count", () => {
   assert.deepEqual(
     shippedCrates(metadata).map((crate) => crate.name),
     ["used", "deep"],
+  );
+});
+
+test("the program and all packages have the same version", () => {
+  const version = cargoVersion(repository);
+  for (const file of ["package.json", "web/package.json", "bridge/claude/package.json"]) {
+    for (const path of [file, file.replace("package.json", "package-lock.json")]) {
+      assert.equal(JSON.parse(readFileSync(join(repository, path), "utf8")).version, version, path);
+    }
+  }
+});
+
+test("the text of a release is the part of its version in both change logs", (t) => {
+  const log = (text) =>
+    `# Changes\n\n## Unreleased\n\n- later\n\n## [1.2.0] - 2027-01-01\n\n### Added\n\n- ${text}\n\n## 1.1.0\n\n- old\n`;
+  const files = {
+    "Cargo.toml": '[workspace.package]\nversion = "1.2.0"\n',
+    "CHANGELOG.md": log("new"),
+    "CHANGELOG.zh-CN.md": log("新"),
+  };
+  assert.equal(notes(directory(t, files), "v1.2.0"), "### Added\n\n- new\n\n---\n\n### Added\n\n- 新");
+  assert.equal(section(log("new"), "1.1.0"), "- old");
+  assert.throws(() => notes(directory(t, files), "v1.1.0"), /the tag is v1\.1\.0/);
+  assert.throws(
+    () => notes(directory(t, { ...files, "CHANGELOG.zh-CN.md": "## 1.2.0\n\n## 1.1.0\n\n- 旧\n" }), "v1.2.0"),
+    /CHANGELOG\.zh-CN\.md says nothing/,
   );
 });
