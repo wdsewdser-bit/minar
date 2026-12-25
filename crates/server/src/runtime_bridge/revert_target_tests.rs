@@ -231,16 +231,27 @@ fn admit_rewind_team_child(f: &Fixture, parent: &str, child: &str, kind: harness
 
     // Use the real team/session admission, but leave workers idle. The rewind
     // must use their durable ancestry even without a live agent to enumerate.
-    sessions::insert_api_child_session(
+    let run = sessions::ChildRun {
+        provider: "test",
+        model: "one",
+        tier: Tier::Med,
+        thinking: ThinkingLevel::Off,
+        features: &HarnessFeatures::default(),
+        api: Some(subagent::api::ChildSettings { readonly: false, max_rollovers: 0, native_claude: false }),
+        job: Some(BackgroundSubagentJob {
+            id: format!("job-{child}"),
+            parent: parent.into(),
+            origin_run: format!("run-{parent}"),
+            child: child.into(),
+            call: child.into(),
+            team: Some(TeamCardSpec { task: "write fixture files".into(), needs: None, acceptance: None }),
+        }),
+    };
+    sessions::insert_child_session(
         &f.service.dispatcher,
         parent,
         child,
-        "test",
-        "one",
-        Tier::Med,
-        ThinkingLevel::Off,
-        &HarnessFeatures::default(),
-        subagent::api::ChildSettings { readonly: false, max_rollovers: 0, native_claude: false },
+        run,
         sessions::ChildSessionMeta {
             name_base: child,
             task_summary: "write fixture files",
@@ -251,14 +262,6 @@ fn admit_rewind_team_child(f: &Fixture, parent: &str, child: &str, kind: harness
             readonly: false,
             automatic: false,
         },
-        Some(BackgroundSubagentJob {
-            id: format!("job-{child}"),
-            parent: parent.into(),
-            origin_run: format!("run-{parent}"),
-            child: child.into(),
-            call: child.into(),
-            team: Some(TeamCardSpec { task: "write fixture files".into(), needs: None, acceptance: None }),
-        }),
         Some(kind),
     )
     .unwrap();

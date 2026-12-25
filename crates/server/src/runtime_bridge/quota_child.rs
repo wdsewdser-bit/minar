@@ -13,7 +13,7 @@ use rusqlite::OptionalExtension;
 mod tests;
 
 /// The parent hears about a notice that has been waiting this long behind a running step.
-const WAITING_REPORT_AFTER: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
+pub(in crate::runtime_bridge) const WAITING_REPORT_AFTER: Duration = Duration::from_secs(60);
 /// The parent hears about a child that still works this long after it was told.
 const OVERDUE_MS: i64 = 300_000;
 /// `quota_notice.window` of a child that could not be told yet: the failure is reported once per
