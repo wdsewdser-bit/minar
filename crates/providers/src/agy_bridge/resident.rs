@@ -1,6 +1,6 @@
 //! AGY resident options and incremental transcript reasoning.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,73 +11,20 @@ use tokio::sync::mpsc;
 
 use super::{bucket_for_model, AgyMcpSessionEnv, AgySessionState};
 
-/// 默认交互回合静默收尾窗口（1.5 秒内无新步判定回合结束）。
-pub const DEFAULT_INTERACTIVE_QUIET_PERIOD: Duration = Duration::from_millis(1500);
-/// 默认交互错误停滞超时（ERROR_MESSAGE 后 15 秒无恢复步则判败）。
-pub const DEFAULT_INTERACTIVE_ERROR_STALL_TIMEOUT: Duration = Duration::from_secs(15);
-/// 等待结构化 user_input 确认的上限；已接单的回合不受此时限影响。
+/// How long to wait for the structured `user_input` confirmation; a turn that was accepted has no such limit.
 pub const DEFAULT_TRANSCRIPT_STALL_TIMEOUT: Duration = Duration::from_secs(45);
-/// 默认 /model 切换日志确认等待窗口。
-pub const DEFAULT_MODEL_SWITCH_TIMEOUT: Duration = Duration::from_millis(2000);
-/// 默认续跑加载就绪等待上限（防 --conversation 启动竞态）。
-pub const DEFAULT_RESUME_READY_TIMEOUT: Duration = Duration::from_secs(5);
-/// 默认 Esc 中断确认等待窗口。
-pub const DEFAULT_ESC_INTERRUPT_TIMEOUT: Duration = Duration::from_millis(1500);
-/// 默认转录轮询间隔。
 pub const DEFAULT_TRANSCRIPT_POLL_INTERVAL: Duration = Duration::from_millis(80);
 
-/// 单回合可选参数（保持旧 `run_turn` 签名兼容）。
+/// Options of a single turn.
 #[derive(Clone, Default)]
 pub struct AgyTurnOptions {
     pub mcp_env: Option<AgyMcpSessionEnv>,
-    /// 是否启用持续 NDJSON（默认关闭，走单次 `--print=` 模式）。
+    /// Keeps one NDJSON process for all turns instead of one `--print=` call per turn. Off by default.
     pub resident: bool,
-}
-
-/// 查找仓库内置的 `bridge/agy/agy-pty.py` 脚本路径。
-pub fn default_pty_script() -> Option<PathBuf> {
-    let candidates = [
-        PathBuf::from("bridge/agy/agy-pty.py"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bridge/agy/agy-pty.py"),
-    ];
-    for c in candidates {
-        if c.is_file() {
-            return Some(std::fs::canonicalize(&c).unwrap_or(c));
-        }
-    }
-    None
-}
-
-/// 默认 `~/.gemini/antigravity-cli/settings.json` 路径。
-pub fn default_agy_settings_path() -> Option<PathBuf> {
-    harness_process::user_home().map(|h| h.join(".gemini").join("antigravity-cli").join("settings.json"))
 }
 
 pub fn transcript_file_path(brain_dir: &Path, conv_id: &str) -> PathBuf {
     brain_dir.join(conv_id).join(".system_generated").join("logs").join("transcript_full.jsonl")
-}
-
-/// 只读解析会话 `transcript_full.jsonl` 的全部完整步骤行。
-pub fn read_transcript_steps(brain_dir: &Path, conv_id: &str) -> Vec<Value> {
-    if conv_id.trim().is_empty() {
-        return Vec::new();
-    }
-    let path = transcript_file_path(brain_dir, conv_id);
-    let Ok(file) = std::fs::OpenOptions::new().read(true).open(&path) else {
-        return Vec::new();
-    };
-    let reader = BufReader::new(file);
-    let mut out = Vec::new();
-    for line in reader.lines().map_while(Result::ok) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-            out.push(v);
-        }
-    }
-    out
 }
 
 #[cfg(windows)]
@@ -111,7 +58,7 @@ fn transcript_identity(_: &std::fs::File) -> Option<(u64, u128)> {
     None
 }
 
-/// 增量读取 `transcript_full.jsonl`（按文件偏移只解析新增行，避免长会话重复全量解析）。
+/// Reads only the new lines of `transcript_full.jsonl`, from the last file offset on.
 #[derive(Default)]
 pub struct IncrementalTranscriptReader {
     offset: u64,
@@ -195,10 +142,6 @@ impl IncrementalTranscriptReader {
         self.offset += consumed as u64;
         &self.steps
     }
-}
-
-pub fn is_transcript_error_step(step: &Value) -> bool {
-    step.get("type").and_then(Value::as_str).is_some_and(|t| t.contains("ERROR"))
 }
 
 fn is_user_input(step: &Value) -> bool {

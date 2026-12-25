@@ -243,7 +243,6 @@ async fn agy_live_mcp_permission_sandbox_steer_and_usage() {
     let mut server = Server::new(store.clone(), Allowlist::new(vec![host], vec![origin]).unwrap()).unwrap();
     let registry = cfg.build_registry(server.dispatcher.clone());
     let agy = registry.agy_bridge().expect("agy_bridge attached");
-    let _ = agy.cleanup_stale_agents();
     let mut cleanup = GeminiCleanupGuard::capture(Arc::clone(&agy), outside_file.clone());
 
     let usage_before = agy.query_usage().await.expect("usage before");

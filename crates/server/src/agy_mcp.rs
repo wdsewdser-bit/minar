@@ -1826,6 +1826,7 @@ mod tests {
                     cancel.cancelled().await;
                     jobs::failure("cancelled")
                 } else {
+                    let _program = jobs::RUNNING_JOB.with(|job| job.execution.start_until(std::time::Instant::now()));
                     std::future::pending().await
                 }
             })

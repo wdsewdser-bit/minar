@@ -16,7 +16,6 @@ async fn assert_direct_agy_subagent_usage(
             agy_bin: Some(f._dir.path().join("fake-agy")),
             agents_dir: None,
             brain_dir: None,
-            settings_path: None,
             auto_register_mcp: false,
             rate_limit_max_retries: 0,
             ..Default::default()

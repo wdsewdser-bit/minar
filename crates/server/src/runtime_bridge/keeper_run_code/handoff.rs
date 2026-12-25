@@ -21,8 +21,10 @@ pub(super) struct Config {
 
 impl Config {
     pub(super) fn lifetime_deadline(&self) -> i64 {
-        let lifetime =
-            self.lifetime_ms.unwrap_or(crate::agy_mcp::jobs::run_code_lifetime(self.timeout_ms).as_millis() as u64);
+        use crate::agy_mcp::jobs::{run_code_lifetime, run_code_start_limit};
+        let lifetime = self
+            .lifetime_ms
+            .unwrap_or((run_code_start_limit() + run_code_lifetime(self.timeout_ms)).as_millis() as u64);
         self.job.record.created_at_ms.saturating_add(lifetime as i64)
     }
 }

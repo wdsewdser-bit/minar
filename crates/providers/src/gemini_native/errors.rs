@@ -1,11 +1,13 @@
 //! What a refusal means: retry, another account, or the end of the turn.
 
+use harness_types::text::clip_chars;
 use harness_types::ProviderError;
 use serde_json::Value;
 
+use crate::agy_accounts::account_is_out_of_quota;
 use crate::stream::{HttpStatusFailure, HttpTransportError};
 
-/// 解析 Google / AGY-Gateway JSON 错误对象，保留 HTTP 状态码、Google status、details[].reason 与 message。
+/// Reads the JSON error of Google or the AGY gateway: HTTP status, Google status, details[].reason and message.
 /// Parse Google / AGY-gateway JSON error envelopes preserving HTTP status, status code, details[].reason, and message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeminiErrorInfo {
@@ -65,7 +67,7 @@ impl GeminiErrorInfo {
     }
 }
 
-/// 将流开始前的 HTTP 非 2xx 失败分类为 `ProviderError`，完整保留 HTTP 状态与 Google JSON 错误原因。
+/// Maps an HTTP failure before the stream starts to a `ProviderError` that keeps the status and the reason Google gave.
 /// Classify pre-stream HTTP failures while retaining HTTP status and Google `error.details[].reason`.
 pub fn classify_gemini_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool, Option<u64>) {
     let inferred_retry_after = failure.retry_after_ms.or_else(|| {
@@ -83,14 +85,7 @@ pub fn classify_gemini_http_failure(failure: HttpStatusFailure) -> (ProviderErro
         }
     }
 
-    let trimmed = failure.body.trim();
-    let snippet: String = if trimmed.chars().count() <= 400 {
-        trimmed.to_owned()
-    } else {
-        let head: String = trimmed.chars().take(400).collect();
-        format!("{head}...")
-    };
-    let msg = format!("Gemini gateway HTTP {}: {snippet}", failure.status);
+    let msg = format!("Gemini gateway HTTP {}: {}", failure.status, clip_chars(failure.body.trim(), 400, "..."));
     match failure.status {
         401 | 403 => (ProviderError::AuthRequired { message: msg }, false, None),
         429 => (
@@ -143,10 +138,9 @@ pub(super) fn classify_gemini_refusal(refusal: HttpTransportError) -> (ProviderE
     }
 }
 
-/// An account without quota is not asked again, the next one takes over. The gateway being busy says nothing about the
-/// account.
+/// An account without quota is not asked again, the next one takes over.
 pub(super) fn classify_account_refusal(refusal: HttpTransportError) -> (ProviderError, bool, Option<u64>) {
     let (err, retryable, retry_after_ms) = classify_gemini_refusal(refusal);
-    let no_quota = matches!(&err, ProviderError::RateLimited { message, .. } if !message.contains("[BUSY]"));
-    (err, retryable && !no_quota, retry_after_ms)
+    let retryable = retryable && !account_is_out_of_quota(&err);
+    (err, retryable, retry_after_ms)
 }

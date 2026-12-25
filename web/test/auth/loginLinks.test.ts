@@ -50,7 +50,7 @@ test("an expired link opened in the page keeps exactly one connection", async ()
     };
     let recoveries = 0;
     const watcher = watchLoginFragments(
-      target,
+      target as unknown as Window,
       async () => false,
       async () => {
         recoveries++;

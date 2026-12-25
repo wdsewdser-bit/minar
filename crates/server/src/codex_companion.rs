@@ -160,7 +160,7 @@ impl Companion {
     }
 
     fn command(&self, config: &Config, mode: &str) -> Command {
-        let mut native = harness_process::command("node");
+        let mut native = harness_process::command(harness_process::node_bin());
         native
             .arg(harness_process::path_for_node(&self.script).as_ref())
             .arg("--codex-bin")

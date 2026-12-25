@@ -139,7 +139,7 @@ test("a real server streams a turn, and a client that comes back resumes it", as
   const cookie = setCookie.split(";")[0].trim();
 
   // 2. Connect via real WebSocket + HarnessRpcClient
-  let activeRawWs: WebSocket | null = null;
+  let activeRawWs = null as WebSocket | null;
   const notifications: RpcNotification[] = [];
   const liveBlocks: LiveBlock[] = [];
   const sessionEvents: DurableEvent[] = [];
@@ -204,12 +204,13 @@ test("a real server streams a turn, and a client that comes back resumes it", as
   assert.ok(init.capabilities.methods.includes("turn.send"));
 
   // 3. Create session & subscribe
-  const created = await client.mutate<{ session_id: string }>("session.create", {
+  const created = await client.mutate("session.create", {
     workspace_id: "ws-e2e",
     title: "W11 E2E Session",
     baseline_tier: "med",
     policy_id: "default",
   });
+  assert.ok(created.session_id);
   targetSessionId = created.session_id;
   assert.ok(targetSessionId, "expected session_id");
 

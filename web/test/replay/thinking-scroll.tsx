@@ -37,13 +37,13 @@ Object.assign(window, {
     const clocks = new Set<number>();
     const start = window.setInterval,
       stop = window.clearInterval;
-    window.setInterval = (fn, ms, ...args) => {
+    window.setInterval = ((fn: TimerHandler, ms?: number, ...args: unknown[]) => {
       const id = start(fn, ms, ...args);
       if (ms === 500) clocks.add(id);
       return id;
-    };
+    }) as typeof window.setInterval;
     window.clearInterval = (id) => {
-      if (id !== undefined) clocks.delete(id);
+      if (id !== undefined) clocks.delete(Number(id));
       stop(id);
     };
     try {

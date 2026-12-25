@@ -10,7 +10,7 @@ use super::history::push_coalesced_part;
 use super::{GEMINI_CONTENT_PART_KIND, GEMINI_NATIVE_BACKEND};
 use crate::stream::{SseEvent, SseEventDecoder};
 
-/// 将 Gemini `usageMetadata` 换算为 Harness `TokenUsage`。
+/// Token usage from Gemini `usageMetadata`.
 /// Convert Gemini `usageMetadata` into `TokenUsage`:
 /// - `input_tokens = promptTokenCount - cachedContentTokenCount` (saturating)
 /// - `cache_read_tokens = cachedContentTokenCount`
@@ -46,7 +46,8 @@ struct PendingGeminiToolCall {
     input: Value,
 }
 
-/// Gemini 原生 SSE 流解码器（无 `[DONE]`，以 `finishReason` + 正常 EOF 收尾；流中错误事件立即判败）。
+/// Decoder of the native Gemini stream. There is no `[DONE]`: `finishReason` and a normal end complete it, an error event
+/// fails it at once.
 /// Stateful decoder for Gemini `:streamGenerateContent?alt=sse` streams.
 fn next_stream_call_nonce() -> String {
     static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -153,8 +154,8 @@ impl SseEventDecoder for GeminiNativeStreamDecoder {
 
                 if let Some(parts) = cand.pointer("/content/parts").and_then(Value::as_array) {
                     for part in parts {
-                        // 原样保存完整 Part（含 thoughtSignature、thought、functionCall、inlineData 等未知字段），
-                        // 同时合并相邻同类无签名文本/思考块以减少历史与存储膨胀。
+                        // Keep the whole part with the fields we do not know (thoughtSignature, thought, functionCall, inlineData). Neighbouring
+                        // text or thought parts without a signature are merged to keep the history small.
                         push_coalesced_part(&mut self.captured_parts, part.clone());
 
                         let is_thought = part.get("thought").and_then(Value::as_bool).unwrap_or(false);
@@ -199,8 +200,8 @@ impl SseEventDecoder for GeminiNativeStreamDecoder {
 
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
         let Some(native_finish) = self.finish_reason.clone() else {
-            // S2: 未收到 finishReason 即断流视为提前截断，严禁刷新未确认工具调用。
-            // 若存在未确认工具调用则按协议错误拒绝；纯文本/思考半途断流归类为可重试传输中断。
+            // Without a finishReason the stream was cut off, and tool calls that were not confirmed must not come out: with such a
+            // call it is a protocol error, with text or thinking only a transport error that can be retried.
             self.captured_parts.clear();
             let had_pending_calls = !self.pending_tool_calls.is_empty();
             self.pending_tool_calls.clear();

@@ -10,7 +10,7 @@ async fn sse_multi_chunk_decode_and_signature_roundtrip_replay() {
         );
     let chunk_b = "data: {\"candidates\":[{\"index\":0,\"finishReason\":\"STOP\",\"content\":{\"role\":\"model\",\"parts\":[]}}],\"usageMetadata\":{\"promptTokenCount\":1500,\"cachedContentTokenCount\":1200,\"candidatesTokenCount\":30,\"thoughtsTokenCount\":45,\"totalTokenCount\":1575}}\n\n";
 
-    // 切分在任意字节边界测试流式重组
+    // Cut the stream at every byte
     let full = format!("{chunk_a}{chunk_b}");
     let split_at = 93;
     let stream: crate::stream::ByteChunkStream = Box::pin(VecChunkStream(VecDeque::from(vec![
@@ -63,7 +63,7 @@ async fn sse_multi_chunk_decode_and_signature_roundtrip_replay() {
     assert_eq!(usage.cache_write_tokens, 0);
     assert_eq!(usage.quota_bucket_id, Some(QuotaBucketId::new("agy:gemini")));
 
-    // 构造下一轮对话（持久化并重放 assistant native_items + ToolResult + 新用户轮）
+    // The next round: the native_items are stored and replayed, then a tool result and a new user message
     let assistant_msg = sample_message(
         "m2",
         2,
@@ -80,7 +80,7 @@ async fn sse_multi_chunk_decode_and_signature_roundtrip_replay() {
         ],
         native_items,
     );
-    // 测试 JSON 序列化往返以验证持久化兼容性
+    // Through JSON and back, as the store does it
     let persisted_assistant: Message = serde_json::from_str(&serde_json::to_string(&assistant_msg).unwrap()).unwrap();
 
     let tool_msg = sample_message(
@@ -117,8 +117,8 @@ async fn sse_multi_chunk_decode_and_signature_roundtrip_replay() {
     );
     let payload2 = build_gemini_native_payload(&req2, &GeminiNativeConfig::agy_gateway()).unwrap();
     let contents = payload2["contents"].as_array().unwrap();
-    // user -> model -> user(纯 functionResponse) -> user(HarnessNote)
-    // Gemini 4 拒绝在同一个 user Content 中将 functionResponse 与后续 text 合并，必须保持独立 turn。
+    // user -> model -> user (functionResponse only) -> user (HarnessNote)
+    // Gemini 4 refuses a functionResponse and later text in one user content: they stay separate.
     assert_eq!(contents.len(), 4);
     assert_eq!(contents[0]["role"], "user");
     assert_eq!(contents[1]["role"], "model");
@@ -160,7 +160,7 @@ async fn sse_multi_chunk_decode_and_signature_roundtrip_replay() {
 
 #[tokio::test]
 async fn sse_error_event_and_premature_eof_fail_cleanly() {
-    // 1. 流已开始后收到错误 SSE 事件再 EOF 必须判败并保留 Google 错误原因
+    // 1. An error event after the stream has started, then the end: a failure with Google's reason
     let err_sse = "data: {\"error\":{\"code\":504,\"message\":\"No completed Gemini response before deadline\",\"status\":\"UNAVAILABLE\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"AGY_TIMEOUT\",\"domain\":\"harness.agy-gateway\"}]}}\n\n";
     let stream: crate::stream::ByteChunkStream =
         Box::pin(VecChunkStream(VecDeque::from(vec![Ok(Bytes::from(err_sse))])));
@@ -177,7 +177,7 @@ async fn sse_error_event_and_premature_eof_fail_cleanly() {
     assert!(msg.contains("UNAVAILABLE"), "{msg}");
     assert!(msg.contains("AGY_TIMEOUT"), "{msg}");
 
-    // 2. 提前断流（未收到 finishReason）不得刷新未确认工具调用
+    // 2. A cut-off stream (no finishReason) must not give out a tool call that was not confirmed
     let truncated_sse = "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"functionCall\":{\"id\":\"c1\",\"name\":\"probe\",\"args\":{}}}]}}]}\n\n";
     let stream2: crate::stream::ByteChunkStream =
         Box::pin(VecChunkStream(VecDeque::from(vec![Ok(Bytes::from(truncated_sse))])));
@@ -227,7 +227,7 @@ async fn cancellation_drops_http_stream_immediately() {
     cancel.cancel();
     let res = next_event(&mut stream).await;
     assert_eq!(res, Some(Err(ProviderError::Cancelled)));
-    // 即使尚未 drop ModelStream，底层 HTTP 字节流也已在取消瞬间释放断开连接
+    // The HTTP stream is gone at the moment of the cancel, although the ModelStream still exists
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
     drop(stream);
 }

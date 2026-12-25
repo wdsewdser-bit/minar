@@ -21,19 +21,9 @@ pub(in crate::runtime_bridge) fn model_view_applied_changes(
                     }
                     return ack;
                 }
-                let (mut added, mut removed) = (0usize, 0usize);
-                let mut hunks: Vec<String> = Vec::new();
-                for line in c.unified_diff.lines() {
-                    if let Some(rest) = line.strip_prefix("@@") {
-                        if let Some(end) = rest.find("@@") {
-                            hunks.push(rest[..end].trim().to_owned());
-                        }
-                    } else if line.starts_with('+') && !line.starts_with("+++") {
-                        added += 1;
-                    } else if line.starts_with('-') && !line.starts_with("---") {
-                        removed += 1;
-                    }
-                }
+                let (added, removed) = harness_types::text::diff_line_counts(&c.unified_diff);
+                let headers = c.unified_diff.lines().filter_map(|line| line.strip_prefix("@@")?.split_once("@@"));
+                let hunks: Vec<&str> = headers.map(|(ranges, _)| ranges.trim()).collect();
                 let mut o = serde_json::Map::new();
                 o.insert("change_id".to_owned(), json!(c.change_id));
                 o.insert("path".to_owned(), json!(c.path));

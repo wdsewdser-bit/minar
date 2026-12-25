@@ -121,7 +121,7 @@ test("a call that waits for the user under a closed group keeps its card while o
 
 test("output that a replay left out is read when its card opens, and again on request", async (t) => {
   const deferred = { ...call("late", { replay_content_deferred: true }), stream_id: "s1", seq: "7" };
-  const [events, setEvents] = createSignal<object[]>([deferred]);
+  const [events, setEvents] = createSignal([deferred]);
   const reads: { of: string; done: () => void; fail: (error: Error) => void }[] = [];
   const read = (sessionId: string, seq: string) =>
     new Promise<void>((done, fail) => reads.push({ of: `${sessionId}/${seq}`, done, fail }));
@@ -156,7 +156,7 @@ test("a prefetch offers to be skipped while it runs, and says when that failed",
     type: "prefetch.progress",
     data: { call_id: "p1", input_id: "i1", state: "running", skippable: true },
   };
-  const [events, setEvents] = createSignal<object[]>([running]);
+  const [events, setEvents] = createSignal([running]);
   const skipped: string[] = [];
   const root = mounted(t, ToolActivity, {
     get events() {
@@ -177,7 +177,7 @@ test("a prefetch offers to be skipped while it runs, and says when that failed",
 });
 
 test("the row of a subagent shows its name, its last report and its time", (t) => {
-  const [events, setEvents] = createSignal<object[]>([dispatch("d1")]);
+  const [events, setEvents] = createSignal([dispatch("d1")]);
   const item = {
     child_id: "c1",
     call_id: "d1",

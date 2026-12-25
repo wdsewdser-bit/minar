@@ -1,4 +1,4 @@
-//! Gemini 官方原生协议适配器（面向本地 sidecars/agy-gateway 及 Gemini v1beta generateContent/streamGenerateContent）。
+//! Native Gemini protocol, for sidecars/agy-gateway and the v1beta API (generateContent, streamGenerateContent).
 //! Native Google Gemini v1beta adapter for the local AGY gateway sidecar (`:streamGenerateContent?alt=sse`).
 
 mod decoder;
@@ -16,39 +16,37 @@ use harness_types::{
 use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::capabilities::{CapabilityTable, DEFAULT_NATIVE_CACHE_TTL_SECS};
-use crate::keeper_http::{
-    current_native_stream_context, is_loopback_url, open_keeper_model_stream, KeeperModelRequest, NativeDecoderSpec,
-};
+use crate::agy_accounts::{AfterRefusal, AgyAccountSession, AgyRotation};
+use crate::agy_gateway_sidecar::AgyGatewaySidecar;
+use crate::capabilities::DEFAULT_NATIVE_CACHE_TTL_SECS;
+use crate::keeper_http::{is_loopback_url, NativeDecoderSpec};
+use crate::native::{NativeProtocol, NativeProvider, NativeRequest, PayloadContext};
 use crate::stream::{
-    post_within_budget, ClientOptions, HttpRequestSpec, HttpTimeoutConfig, HttpTransport, ReqwestTransport,
-    RetryBudget, RetryPolicy, SharedRetryBudget, DEFAULT_CONNECT_TIMEOUT,
+    open_model_stream_with_opener, post_within_budget, ClientOptions, HttpRequestSpec, HttpSseResponse,
+    HttpTimeoutConfig, HttpTransport, RetryBudget, RetryPolicy, SharedRetryBudget, DEFAULT_CONNECT_TIMEOUT,
 };
-use crate::{
-    build_request_key, compute_wire_hash, extract_tool_definitions, resolve_quota_bucket, BoxFuture, ImageResolver,
-    ModelStream, PreparedBucketStore, RequestProvider,
-};
+use crate::{extract_tool_definitions, BoxFuture, ImageResolver, ModelStream, RequestBody};
 use errors::{classify_account_refusal, classify_gemini_refusal};
 use history::{convert_gemini_messages, maybe_log_route_switch_once, ForeignItemLimits};
 
 pub use decoder::{parse_gemini_usage, GeminiNativeStreamDecoder};
 pub use errors::{classify_gemini_http_failure, extract_gemini_error_info, GeminiErrorInfo};
 
-/// 本地 AGY Gemini 网关默认基础地址 / Default loopback base URL for `sidecars/agy-gateway`.
+/// Default loopback base URL for `sidecars/agy-gateway`.
 pub const DEFAULT_AGY_GATEWAY_BASE_URL: &str = "http://127.0.0.1:8790";
 
-/// 默认流空闲读超时（两次收到字节之间的最大等待；网关本身不再有整回合硬截止）。
+/// Default idle limit of a stream: the longest wait between two reads. The gateway has no limit for a whole turn.
 /// Default SSE idle timeout between chunks; the gateway itself no longer enforces a total deadline.
 pub const DEFAULT_AGY_GATEWAY_IDLE_TIMEOUT: Duration = Duration::from_secs(330);
 
-/// `Message.native_items` 中标记 Gemini 原生项的 backend 名称 / Backend tag for Gemini native items.
+/// Backend tag for Gemini native items.
 pub const GEMINI_NATIVE_BACKEND: &str = "gemini_native";
 
-/// `Message.native_items` 中保存单个候选 `Part`（含 `thoughtSignature` / `thought` / `functionCall`）的 kind。
+/// Kind of a single candidate `Part` in `Message.native_items` (with `thoughtSignature`, `thought` or `functionCall`).
 /// NativeItem kind storing an opaque Gemini candidate `Part` verbatim for history replay.
 pub const GEMINI_CONTENT_PART_KIND: &str = "content_part";
 
-/// 从环境变量解析默认 AGY 网关地址：`HARNESS_AGY_GATEWAY_URL` > `AGY_GW_PORT` > `http://127.0.0.1:8790`。
+/// Address of the AGY gateway: `HARNESS_AGY_GATEWAY_URL`, then `AGY_GW_PORT`, then `http://127.0.0.1:8790`.
 /// Resolve the AGY gateway base URL from `HARNESS_AGY_GATEWAY_URL`, `AGY_GW_PORT`, or default `127.0.0.1:8790`.
 pub fn resolve_agy_gateway_base_url_from_env() -> String {
     if let Ok(url) = std::env::var("HARNESS_AGY_GATEWAY_URL") {
@@ -67,7 +65,7 @@ pub fn resolve_agy_gateway_base_url_from_env() -> String {
     DEFAULT_AGY_GATEWAY_BASE_URL.to_owned()
 }
 
-/// Gemini 原生适配器配置（自定义 `Debug` 脱敏 `api_key`）。
+/// Configuration of the adapter. `Debug` hides `api_key`.
 /// Configuration for `GeminiNativeProvider` (custom `Debug` redacts `api_key`).
 #[derive(Clone)]
 pub struct GeminiNativeConfig {
@@ -96,7 +94,8 @@ impl fmt::Debug for GeminiNativeConfig {
 }
 
 impl GeminiNativeConfig {
-    /// 本地 AGY 网关默认配置（默认 `127.0.0.1:8790`，无需 API Key）。上游偶发 502/EOF 在发出任何输出前最多重试 5 次，300s 响应头超时仍受累计预算约束。
+    /// Defaults for the local AGY gateway (`127.0.0.1:8790`, no API key). An occasional 502 or EOF from upstream is retried up
+    /// to 5 times before any output; waits for response headers (300 s) still count against their total.
     /// Deterministic configuration for the local AGY gateway sidecar.
     pub fn agy_gateway() -> Self {
         Self {
@@ -121,7 +120,7 @@ impl GeminiNativeConfig {
         }
     }
 
-    /// 读取环境变量（`HARNESS_AGY_GATEWAY_URL` / `AGY_GW_PORT`）构造本地网关配置。
+    /// The same, with the address from `HARNESS_AGY_GATEWAY_URL` or `AGY_GW_PORT`.
     /// Construct AGY gateway configuration honoring environment overrides.
     pub fn agy_gateway_from_env() -> Self {
         let mut cfg = Self::agy_gateway();
@@ -136,80 +135,53 @@ impl Default for GeminiNativeConfig {
     }
 }
 
-/// Gemini 官方原生协议适配器 / Native Gemini v1beta provider adapter.
-pub struct GeminiNativeProvider {
+/// Gemini's own API, as the AGY gateway on this machine speaks it.
+pub struct GeminiNative {
     config: GeminiNativeConfig,
-    transport: Arc<dyn HttpTransport>,
-    image_resolver: Option<Arc<dyn ImageResolver>>,
-    capabilities_table: CapabilityTable,
-    buckets: PreparedBucketStore,
-    gateway_sidecar: Option<Arc<crate::agy_gateway_sidecar::AgyGatewaySidecar>>,
-    agy_accounts: Option<Arc<crate::agy_accounts::AgyAccountSession>>,
+    gateway: Option<Arc<AgyGatewaySidecar>>,
+    accounts: Option<Arc<AgyAccountSession>>,
 }
 
+pub type GeminiNativeProvider = NativeProvider<GeminiNative>;
+
 impl GeminiNativeProvider {
-    pub fn new(config: GeminiNativeConfig) -> Self {
-        let transport = ReqwestTransport::with_options(ClientOptions {
-            loopback: is_loopback_url(&config.base_url),
-            ..ClientOptions::new(config.http_timeouts.connect_timeout)
-        });
-        Self::with_transport(config, Arc::new(transport))
-    }
-
-    pub fn with_transport(config: GeminiNativeConfig, transport: Arc<dyn HttpTransport>) -> Self {
-        Self {
-            config,
-            transport,
-            image_resolver: None,
-            capabilities_table: CapabilityTable::default(),
-            buckets: PreparedBucketStore::default(),
-            gateway_sidecar: None,
-            agy_accounts: None,
-        }
-    }
-
-    pub fn with_image_resolver(mut self, resolver: Arc<dyn ImageResolver>) -> Self {
-        self.image_resolver = Some(resolver);
+    pub fn with_agy_gateway_sidecar(mut self, sidecar: Arc<AgyGatewaySidecar>) -> Self {
+        self.protocol.gateway = Some(sidecar);
         self
     }
 
-    pub fn with_capability_table(mut self, table: CapabilityTable) -> Self {
-        self.capabilities_table = table;
+    pub fn with_agy_accounts(mut self, accounts: Arc<AgyAccountSession>) -> Self {
+        self.protocol.accounts = Some(accounts);
         self
     }
+}
 
-    pub fn with_agy_gateway_sidecar(mut self, sidecar: Arc<crate::agy_gateway_sidecar::AgyGatewaySidecar>) -> Self {
-        self.gateway_sidecar = Some(sidecar);
-        self
+impl NativeProtocol for GeminiNative {
+    type Config = GeminiNativeConfig;
+
+    fn new(config: GeminiNativeConfig) -> Self {
+        Self { config, gateway: None, accounts: None }
     }
 
-    pub fn with_agy_accounts(mut self, accounts: Arc<crate::agy_accounts::AgyAccountSession>) -> Self {
-        self.agy_accounts = Some(accounts);
-        self
-    }
-
-    pub fn config(&self) -> &GeminiNativeConfig {
+    fn config(&self) -> &GeminiNativeConfig {
         &self.config
     }
 
-    pub fn build_payload(&self, req: &PreparedRequest) -> Result<Value, ProviderError> {
-        self.payload_for(req, &self.capabilities_table)
+    fn client_options(config: &GeminiNativeConfig) -> ClientOptions {
+        ClientOptions {
+            loopback: is_loopback_url(&config.base_url),
+            ..ClientOptions::new(config.http_timeouts.connect_timeout)
+        }
     }
 
-    fn payload_for(&self, req: &PreparedRequest, table: &CapabilityTable) -> Result<Value, ProviderError> {
-        let context_window = table.context_window_for(req.provider_id.as_str(), "agy", &req.model_id);
-        build_payload(req, &self.config, self.image_resolver.as_deref(), context_window)
-    }
-}
-
-impl RequestProvider for GeminiNativeProvider {
     fn capabilities(&self) -> RequestCapabilities {
         RequestCapabilities {
             supports_vision: true,
             supports_explicit_cache_breakpoints: false,
             lossless_thinking_switch: false,
             squash_strategy: SquashStrategy::NativeArrayRewind,
-            // 关键：必须保留历史 model content（含 thought 与 thoughtSignature），严禁窗口内剥离思考破坏签名与前缀缓存。
+            // Earlier answers go back with their thoughts and signatures: without them the prefix cache is lost and
+            // the model refuses its own tool calls.
             can_strip_thinking_in_window: false,
             can_strip_thinking_mid_tool_loop: false,
             can_tail_strip_thinking: false,
@@ -222,87 +194,51 @@ impl RequestProvider for GeminiNativeProvider {
         }
     }
 
-    fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError> {
-        self.prepare_with_capability_table(request, &self.capabilities_table)
+    fn default_bucket(&self) -> &QuotaBucketId {
+        &self.config.default_quota_bucket_id
     }
 
-    fn prepare_with_capability_table(
+    fn wire_model(&self, model_id: &str) -> String {
+        normalize_gemini_model_id(model_id)
+    }
+
+    fn payload(&self, request: &PreparedRequest, context: PayloadContext<'_>) -> Result<Value, ProviderError> {
+        let context_window = context.table.context_window_for(request.provider_id.as_str(), "agy", &request.model_id);
+        build_payload(request, &self.config, context.images, context_window)
+    }
+
+    fn request(
         &self,
-        request: PreparedRequest,
-        table: &CapabilityTable,
-    ) -> Result<WireRequest, ProviderError> {
-        let payload = self.payload_for(&request, table)?;
-        let url_model = normalize_gemini_model_id(&request.model_id);
-        let request_key = build_request_key(&request);
-        let wire_hash = compute_wire_hash(&payload)?;
-        let bucket = resolve_quota_bucket(
-            &request.provider_id,
-            &url_model,
-            Some(&request.quota_bucket_id),
-            Some(&self.config.default_quota_bucket_id),
-        );
-        self.buckets.insert(&request_key, &wire_hash, bucket);
-        Ok(WireRequest { request_key, provider_id: request.provider_id, model_id: url_model, wire_hash, payload })
-    }
-
-    fn start(&self, request: WireRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
-        let transport = Arc::clone(&self.transport);
-        let retry_policy = self.config.retry_policy.clone();
-        let http_timeouts = self.config.http_timeouts;
-        let idle_timeout = http_timeouts.stream_idle_timeout;
-        let model_id = normalize_gemini_model_id(&request.model_id);
-        let api_key = self.config.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-        let bucket = self.buckets.lookup(&request.request_key, &request.wire_hash).unwrap_or_else(|| {
-            resolve_quota_bucket(&request.provider_id, &model_id, None, Some(&self.config.default_quota_bucket_id))
-        });
-        let body = request.payload;
-        let sidecar = self.gateway_sidecar.clone();
-        let base_url = self.config.base_url.clone();
-        let agy_accounts = self.agy_accounts.clone();
-
+        wire: WireRequest,
+        bucket: QuotaBucketId,
+        cancel: &CancellationToken,
+    ) -> BoxFuture<Result<NativeRequest, ProviderError>> {
+        let (config, cancel) = (self.config.clone(), cancel.clone());
+        let (gateway, agy_accounts) = (self.gateway.clone(), self.accounts.clone());
         Box::pin(async move {
-            let (resolved_base_url, agy_gen_id) = if let Some(sidecar) = sidecar {
-                sidecar.ensure_ready_resolved(&base_url, &cancel).await?
-            } else {
-                (base_url, None)
+            let (base_url, agy_gen_id) = match gateway {
+                Some(gateway) => gateway.ensure_ready_resolved(&config.base_url, &cancel).await?,
+                None => (config.base_url, None),
             };
-            let url = resolve_gemini_stream_endpoint(&resolved_base_url, &model_id);
             let mut headers = vec![("content-type".to_owned(), "application/json".to_owned())];
-            if let Some(key) = api_key {
-                headers.push(("x-goog-api-key".to_owned(), key));
+            if let Some(key) = config.api_key.as_deref().map(str::trim).filter(|key| !key.is_empty()) {
+                headers.push(("x-goog-api-key".to_owned(), key.to_owned()));
             }
-            let base_spec = HttpRequestSpec { url, headers, body };
-            if let Some(mut ctx) = current_native_stream_context() {
-                ctx.agy_gen_id = agy_gen_id;
-                let decoder = NativeDecoderSpec::GeminiNative { quota_bucket_id: bucket.0 };
-                let request = KeeperModelRequest {
-                    timeouts: http_timeouts,
-                    retry_policy,
-                    max_header_wait: MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL,
-                    agy_accounts,
-                    retry_observer: crate::stream::current_retry_observer(),
-                    ..KeeperModelRequest::new(base_spec, decoder)
-                };
-                return open_keeper_model_stream(ctx, request, cancel).await;
-            }
-            let opener = Arc::new(move |budget: SharedRetryBudget, cancel: CancellationToken| -> BoxFuture<Result<(crate::stream::HttpSseResponse, HttpRequestSpec), ProviderError>> {
-                let (transport, spec, accounts) = (Arc::clone(&transport), base_spec.clone(), agy_accounts.clone());
-                Box::pin(async move { post_gemini_sse(&transport, spec, &budget, accounts.as_ref(), cancel).await })
-            });
-            crate::stream::open_model_stream_with_opener(
-                opener,
-                gemini_retry_budget(retry_policy),
-                cancel,
-                idle_timeout,
-                move || GeminiNativeStreamDecoder::new(bucket.clone()),
-            )
-            .await
+            let url = resolve_gemini_stream_endpoint(&base_url, &wire.model_id);
+            let spec = HttpRequestSpec { url, headers, body: RequestBody::new(&wire.payload) };
+            Ok(NativeRequest {
+                timeouts: config.http_timeouts,
+                retry_policy: config.retry_policy,
+                max_header_wait: MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL,
+                agy_accounts,
+                agy_gen_id,
+                ..NativeRequest::new(spec, NativeDecoderSpec::GeminiNative { quota_bucket_id: bucket.0 })
+            })
         })
     }
 }
 
-/// 折叠 AGY 档位后缀，得到 Gemini URL 基础模型名（如 `gemini-4-hydrogen` / `gemini-4-carbon` / `gemini-4-neon`）。
-/// Normalize AGY model IDs by stripping CLI effort suffixes so the base model name is placed in the URL.
+/// The name in the URL: AGY names without the level at their end, `gemini-4-neon` for `gemini-4-neon-high`.
 pub fn normalize_gemini_model_id(model_id: &str) -> String {
     let trimmed = model_id.trim();
     let without_prefix = trimmed.strip_prefix("agy/").unwrap_or(trimmed);
@@ -314,7 +250,7 @@ pub fn normalize_gemini_model_id(model_id: &str) -> String {
     without_prefix.to_owned()
 }
 
-/// 将 Harness `ThinkingLevel` 映射为 Gemini 官方 `generationConfig.thinkingConfig.thinkingLevel`。
+/// `generationConfig.thinkingConfig.thinkingLevel` of a `ThinkingLevel`.
 /// Map Harness `ThinkingLevel` to official Gemini `thinkingConfig.thinkingLevel`.
 pub fn map_gemini_thinking_level(thinking: ThinkingLevel) -> &'static str {
     match thinking {
@@ -326,19 +262,13 @@ pub fn map_gemini_thinking_level(thinking: ThinkingLevel) -> &'static str {
     }
 }
 
-/// 构造 `:streamGenerateContent?alt=sse` 完整端点 URL / Resolve Gemini streaming endpoint URL.
+/// Resolve Gemini streaming endpoint URL.
 pub fn resolve_gemini_stream_endpoint(base_url: &str, model_id: &str) -> String {
     let root = base_url.trim().trim_end_matches('/').trim_end_matches("/v1beta");
     format!("{root}/v1beta/models/{model_id}:streamGenerateContent?alt=sse")
 }
 
-/// 构造 `:generateContent` 非流式端点 URL / Resolve Gemini non-streaming endpoint URL.
-pub fn resolve_gemini_generate_endpoint(base_url: &str, model_id: &str) -> String {
-    let root = base_url.trim().trim_end_matches('/').trim_end_matches("/v1beta");
-    format!("{root}/v1beta/models/{model_id}:generateContent")
-}
-
-/// 构造 Gemini `GenerateContentRequest` JSON 负载（严禁注入 `maxOutputTokens` 等输出上限）。
+/// The request body. It has no output limit (`maxOutputTokens`) on purpose.
 /// Build Gemini `GenerateContentRequest` payload without any output token cap.
 pub fn build_gemini_native_payload(req: &PreparedRequest, config: &GeminiNativeConfig) -> Result<Value, ProviderError> {
     build_payload(req, config, None, None)
@@ -396,83 +326,56 @@ fn build_payload(
     Ok(Value::Object(payload))
 }
 
-/// 本地 AGY 网关上游响应头超时跨重试累计时间预算：单次网关超时为 300s，允许至多重试 1 次（总计至多 2 次尝试），避免连续 3 次 300s 空等 15 分钟。
+/// How long all waits for response headers of the local gateway may take together. One wait is 300 s: this allows one
+/// retry, not 15 minutes of silence.
 /// Cumulative retry budget for upstream response-header timeouts via local AGY gateway (300s per attempt => at most 1 retry / 2 attempts).
 pub(crate) const MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL: Duration = Duration::from_secs(420);
 
-fn gemini_retry_budget(policy: RetryPolicy) -> RetryBudget {
-    RetryBudget::new(policy, MAX_AGY_HEADER_TIMEOUT_RETRY_TOTAL)
+pub(crate) async fn open_gemini_stream(
+    transport: Arc<dyn HttpTransport>,
+    request: NativeRequest,
+    cancel: CancellationToken,
+) -> Result<ModelStream, ProviderError> {
+    let NativeRequest { spec, decoder, agy_accounts, .. } = request;
+    let opener = Arc::new(
+        move |budget: SharedRetryBudget,
+              cancel: CancellationToken|
+              -> BoxFuture<Result<(HttpSseResponse, HttpRequestSpec), ProviderError>> {
+            let (transport, spec, accounts) = (Arc::clone(&transport), spec.clone(), agy_accounts.clone());
+            Box::pin(async move { post_gemini_sse(&transport, spec, &budget, accounts.as_ref(), cancel).await })
+        },
+    );
+    let budget = RetryBudget::new(request.retry_policy, request.max_header_wait);
+    let idle_timeout = request.timeouts.stream_idle_timeout;
+    open_model_stream_with_opener(opener, budget, cancel, idle_timeout, move || decoder.build()).await
 }
 
-/// Sends the request, with one account of the pool after the other where there is a pool.
+/// Sends the request, with one account after the other where there are several.
 async fn post_gemini_sse(
     transport: &Arc<dyn HttpTransport>,
-    base_spec: HttpRequestSpec,
+    mut spec: HttpRequestSpec,
     budget: &Mutex<RetryBudget>,
-    accounts: Option<&Arc<crate::agy_accounts::AgyAccountSession>>,
+    accounts: Option<&Arc<AgyAccountSession>>,
     cancel: CancellationToken,
-) -> Result<(crate::stream::HttpSseResponse, HttpRequestSpec), ProviderError> {
-    let first = match accounts {
-        Some(accounts) => accounts.select_account()?.map(|account| (accounts, account)),
-        None => None,
+) -> Result<(HttpSseResponse, HttpRequestSpec), ProviderError> {
+    let Some(mut rotation) = AgyRotation::start(accounts)? else {
+        let resp = post_within_budget(transport, &spec, budget, &cancel, classify_gemini_refusal).await?;
+        return Ok((resp, spec));
     };
-    let Some((accounts, mut account)) = first else {
-        let resp = post_within_budget(transport, &base_spec, budget, &cancel, classify_gemini_refusal).await?;
-        return Ok((resp, base_spec));
-    };
-
-    let mut attempted = std::collections::HashSet::new();
     loop {
-        if cancel.is_cancelled() {
-            return Err(ProviderError::Cancelled);
-        }
-        attempted.insert(account.key.clone());
-        let mut spec = base_spec.clone();
-        spec.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-harness-agy-account"));
-        spec.headers.push(("x-harness-agy-account".to_owned(), account.slot.clone()));
-
-        match post_within_budget(transport, &spec, budget, &cancel, classify_account_refusal).await {
+        rotation.set_account_header(&mut spec.headers);
+        let err = match post_within_budget(transport, &spec, budget, &cancel, classify_account_refusal).await {
             Ok(resp) => {
-                accounts.record_success(&account.key);
+                rotation.served();
                 return Ok((resp, spec));
             }
-            Err(ProviderError::RateLimited { message, retry_after_ms }) if message.contains("[BUSY]") => {
-                // Local gateway BUSY is not an upstream account quota error; never poison account cooldowns.
-                return Err(ProviderError::RateLimited { message, retry_after_ms });
-            }
-            Err(ProviderError::RateLimited { message, retry_after_ms }) => {
-                let now = chrono::Utc::now().timestamp_millis();
-                let reset_at_ms = crate::quota_reset::quota_reset_from_message(&message, now)
-                    .or_else(|| retry_after_ms.map(|ms| now.saturating_add(ms.min(i64::MAX as u64) as i64)));
-                match accounts.handle_rate_limit(&account.key, reset_at_ms, &message) {
-                    crate::agy_accounts::AgyRotateOutcome::Rotated(next) if !attempted.contains(&next.key) => {
-                        account = next;
-                    }
-                    crate::agy_accounts::AgyRotateOutcome::Rotated(_) => {
-                        return Err(ProviderError::RateLimited { message, retry_after_ms });
-                    }
-                    crate::agy_accounts::AgyRotateOutcome::NoAlternate(err) => {
-                        return Err(err);
-                    }
-                }
-            }
-            Err(ProviderError::AuthRequired { message }) => {
-                match accounts.handle_auth_failure(&account.key, &message) {
-                    crate::agy_accounts::AgyRotateOutcome::Rotated(next) if !attempted.contains(&next.key) => {
-                        account = next;
-                    }
-                    crate::agy_accounts::AgyRotateOutcome::Rotated(_) => {
-                        return Err(ProviderError::AuthRequired { message });
-                    }
-                    crate::agy_accounts::AgyRotateOutcome::NoAlternate(err) => {
-                        return Err(err);
-                    }
-                }
-            }
-            Err(other) => return Err(other),
+            Err(err) => err,
+        };
+        match rotation.refused(err) {
+            // It has retries of its own.
+            AfterRefusal::NextAccount => budget.lock().unwrap().reset(),
+            AfterRefusal::GiveUp(err) | AfterRefusal::SameAccount(err) => return Err(err),
         }
-        // The next account takes over with retries of its own.
-        budget.lock().unwrap().reset();
     }
 }
 

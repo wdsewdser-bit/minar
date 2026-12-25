@@ -1,8 +1,9 @@
-//! 供应商目录、连通检测与模型能力 / Provider catalog, connectivity and model capabilities.
+//! Provider catalog, connectivity and model capabilities.
 use crate::{
     AnthropicConfig, AnthropicProvider, ChatCompletionsConfig, ChatCompletionsProvider, RequestProvider,
     ResponsesConfig, ResponsesProvider,
 };
+use harness_types::text::clip_chars;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
@@ -16,16 +17,16 @@ pub struct ProviderConfig {
     pub api_key_env: String,
     #[serde(default)]
     pub models: Vec<String>,
-    /// 手动添加的模型 ID，与自动拉取的 models 分开保存，刷新不会被覆盖 / Manually added model ids, kept apart from discovered `models`.
+    /// Manually added model ids, kept apart from discovered `models`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_models: Vec<String>,
-    /// 渠道级自定义请求 JSON（对象） / Channel-level custom request body (JSON object).
+    /// Channel-level custom request body (JSON object).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_body: Option<Value>,
-    /// 模型级自定义请求 JSON，优先于渠道级 / Per-model custom request body; wins over channel.
+    /// Per-model custom request body; wins over channel.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub model_extra_body: std::collections::BTreeMap<String, Value>,
-    /// false 时不调用 /models，运行时模型仅取 custom_models 与配置里的 models / When false, /models is never called; runtime models are custom_models + configured models only.
+    /// When false, /models is never called; runtime models are custom_models + configured models only.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub discover_models: bool,
 }
@@ -53,7 +54,7 @@ impl Default for ProviderConfig {
     }
 }
 
-/// Windows 用户级密钥优先，显式重检能看到重新导入的值；进程变量仅兜底。
+/// The user environment of Windows first, so that a key imported again is seen. The process environment is the fallback.
 /// Prefer refreshed Windows user credentials; inherited process values are fallback only.
 pub fn user_key(name: &str) -> Option<String> {
     if name.is_empty() {
@@ -182,15 +183,11 @@ impl ProviderConfig {
             stable_developer_prefix: enabled
                 && self.kind == "responses"
                 && self.id != "chatgpt"
-                && crate::responses::is_official_responses_endpoint(&self.base_url),
+                && crate::endpoint::is_openai_api(&self.base_url),
             extra_body: self.extra_body_set(),
             ..ResponsesConfig::default()
         }
     }
-}
-
-pub fn assemble(p: &ProviderConfig) -> Option<Arc<dyn RequestProvider>> {
-    assemble_with_key(p, user_key(&p.api_key_env)?)
 }
 
 pub fn assemble_with_key(p: &ProviderConfig, key: String) -> Option<Arc<dyn RequestProvider>> {
@@ -238,16 +235,13 @@ pub fn assemble_with_images(
     }
 }
 
+/// Where a provider lists its models.
 pub fn models_url(p: &ProviderConfig) -> String {
-    if p.kind == "anthropic" {
-        return crate::anthropic::endpoint(&p.base_url, "models");
+    if p.kind == "deepseek" {
+        let base = p.base_url.trim_end_matches('/');
+        return format!("{}/models", base.strip_suffix("/chat/completions").unwrap_or(base));
     }
-    let base = p.base_url.trim_end_matches('/');
-    if p.kind == "deepseek" || base.ends_with("/v1") {
-        format!("{base}/models")
-    } else {
-        format!("{base}/v1/models")
-    }
+    crate::resolve_v1_endpoint(&p.base_url, "models")
 }
 
 const CLI_PROBE_TIMEOUT: &str = "CLI 检测超时，请检查安装和登录 / CLI check timed out; check installation and login";
@@ -351,12 +345,16 @@ pub fn discovered_claude_models(raw: &Value) -> Vec<String> {
     }
     models
 }
-async fn claude_models(channel: crate::ClaudeChannel) -> Result<(Vec<String>, Value), String> {
-    let script = crate::claude_bridge::default_claude_bridge_script()
-        .unwrap_or_else(|| "bridge/claude/main.mjs".into())
-        .with_file_name("models.mjs");
-    let mut command = harness_process::command("node");
+/// The script of the Claude bridge that answers questions about models and login.
+fn claude_models_command(channel: crate::ClaudeChannel) -> Result<std::process::Command, String> {
+    let script =
+        harness_process::resource("bridge/claude/models.mjs").ok_or("安装目录里没有 bridge/claude/models.mjs")?;
+    let mut command = harness_process::command(harness_process::node_bin());
     command.arg(script).env("HARNESS_CLAUDE_CHANNEL", channel.as_str());
+    Ok(command)
+}
+async fn claude_models(channel: crate::ClaudeChannel) -> Result<(Vec<String>, Value), String> {
+    let mut command = claude_models_command(channel)?;
     // Subscription discovery must not inherit the caller's unrelated native API overrides.
     for key in [
         "ANTHROPIC_AUTH_TOKEN",
@@ -414,8 +412,8 @@ fn agy_credentials_exist() -> bool {
     }
     paths.into_iter().any(|p| p.is_file())
 }
-/// AGY 聊天模型家族：`gemini-4-<family>-<effort>` 或新命名的 `gemini-<family>-<effort>`（如 `gemini-helium-high`）。
-/// 排除 Argon、编排器（`gemini-pro-orchestrator*`）和带版本号的其他 Gemini（如 `gemini-3.8-flash-*`）。
+/// AGY chat models: `gemini-4-<family>-<effort>` or the newer `gemini-<family>-<effort>` (`gemini-helium-high`).
+/// Not Argon, not the orchestrators (`gemini-pro-orchestrator*`) and no other versions (`gemini-3.8-flash-*`).
 /// AGY chat model families: `gemini-4-<family>-<effort>` or the newer `gemini-<family>-<effort>`.
 pub fn is_agy_family_model(id: &str) -> bool {
     let Some(rest) = id.strip_prefix("gemini-") else { return false };
@@ -427,7 +425,7 @@ pub fn is_agy_family_model(id: &str) -> bool {
         && matches!(effort, "low" | "medium" | "high" | "xhigh")
 }
 
-/// 解析 `agy models` 输出，仅保留 AGY 聊天模型家族（见 [`is_agy_family_model`]）并去重保序。
+/// The AGY chat models in the output of `agy models` (see [`is_agy_family_model`]), in its order and without duplicates.
 /// Parse `agy models` output (`<id>\t<display_name>`), keeping only AGY chat model families.
 pub fn parse_agy_models_output(raw: &str) -> Vec<String> {
     let mut seen = std::collections::BTreeSet::new();
@@ -445,7 +443,7 @@ pub fn parse_agy_models_output(raw: &str) -> Vec<String> {
     ids
 }
 
-/// 将新发现的 AGY 模型合并进现有配置列表，去重保序、不丢失已有项。
+/// Adds newly found AGY models to the configured list. Nothing is removed or moved.
 pub fn merge_agy_models(existing: &[String], discovered: &[String]) -> Vec<String> {
     let mut seen = std::collections::BTreeSet::new();
     let mut merged = Vec::new();
@@ -457,34 +455,16 @@ pub fn merge_agy_models(existing: &[String], discovered: &[String]) -> Vec<Strin
     merged
 }
 
-#[cfg(test)]
-fn parse_agy_models_command_result(
-    output: Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed>,
-) -> Result<Vec<String>, String> {
-    match output {
-        Err(_) => Err("AGY 模型列表拉取超时，请检查 AGY 服务或网络 / AGY model discovery timed out".into()),
-        Ok(Err(e)) => Err(format!("AGY 不可用，无法执行 agy models：{e} / AGY unavailable")),
-        Ok(Ok(out)) if !out.status.success() => {
-            let code = out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "unknown".into());
-            Err(format!("AGY 不可用，agy models 执行失败（退出码 {code}）/ AGY models command failed"))
-        }
-        Ok(Ok(out)) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let models = parse_agy_models_output(&stdout);
-            if models.is_empty() {
-                Err("AGY 模型列表为空，未发现 gemini-4 模型，已保留现有列表 / Empty AGY model list".into())
-            } else {
-                Ok(models)
-            }
-        }
-    }
-}
-
-/// 执行 `agy models` 拉取 AGY 聊天模型 ID（仅在手动重新检测时调用）。
+/// Asks `agy models` for the chat models. Only for a manual refresh.
 pub async fn discover_agy_models() -> Result<Vec<String>, String> {
     let mut command = harness_process::command(crate::agy_bridge::resolve_agy_bin(None));
     command.arg("models");
-    match probe_cli(command, Duration::from_secs(20)).await {
+    agy_models_from(probe_cli(command, Duration::from_secs(20)).await)
+}
+
+/// The models that `agy models` printed, or why there are none in words for the user.
+fn agy_models_from(answer: Result<CliProbeOutput, String>) -> Result<Vec<String>, String> {
+    match answer {
         Err(reason) if reason.contains("超时") => {
             Err("AGY 模型列表拉取超时，请检查 AGY 服务或网络 / AGY model discovery timed out".into())
         }
@@ -505,19 +485,6 @@ pub async fn discover_agy_models() -> Result<Vec<String>, String> {
     }
 }
 
-pub async fn inspect(p: &ProviderConfig) -> Value {
-    inspect_with_clock(p, &harness_types::SystemClock).await
-}
-
-pub async fn inspect_with_clock(p: &ProviderConfig, clock: &dyn harness_types::Clock) -> Value {
-    inspect_with_clock_options(p, clock, false, crate::ClaudeChannel::default()).await
-}
-
-/// 重新检测入口：对 AGY 额外执行 `agy models` 拉取最新模型列表。
-pub async fn inspect_recheck_with_clock(p: &ProviderConfig, clock: &dyn harness_types::Clock) -> Value {
-    inspect_with_clock_options(p, clock, true, crate::ClaudeChannel::default()).await
-}
-
 // Resolve from the same origin, never a redirected host or a user-supplied URL.
 fn anthropic_fallbacks(p: &ProviderConfig) -> Vec<String> {
     let Ok(base) = reqwest::Url::parse(&p.base_url) else { return vec![] };
@@ -528,15 +495,6 @@ fn anthropic_fallbacks(p: &ProviderConfig) -> Vec<String> {
         .filter(|url| Some(url) != primary.as_ref())
         .map(String::from)
         .collect()
-}
-
-pub async fn inspect_with_clock_options(
-    p: &ProviderConfig,
-    clock: &dyn harness_types::Clock,
-    discover_agy: bool,
-    channel: crate::ClaudeChannel,
-) -> Value {
-    inspect_with_key(p, clock, discover_agy, channel, user_key(&p.api_key_env)).await
 }
 
 pub async fn inspect_with_key(
@@ -600,7 +558,7 @@ pub async fn inspect_with_key(
                         result["models_error"] = Value::Null;
                     }
                     Err(err) => {
-                        // 失败时保留现有模型列表，不清空，并上报中文错误 / Keep existing models on failure.
+                        // Keep existing models on failure.
                         result["models_error"] = json!(err);
                         result["reason"] = json!(format!("AGY 模型列表刷新失败：{err}"));
                     }
@@ -610,13 +568,14 @@ pub async fn inspect_with_key(
         return result;
     }
     if p.kind.starts_with("claude") && channel == crate::ClaudeChannel::InteractiveCli {
-        let script = crate::claude_bridge::default_claude_bridge_script()
-            .unwrap_or_else(|| "bridge/claude/main.mjs".into())
-            .with_file_name("models.mjs");
-        let mut command = harness_process::command("node");
-        command.arg(script).arg("--interactive-status").env("HARNESS_CLAUDE_CHANNEL", channel.as_str());
-        let status = probe_cli(command, Duration::from_secs(12))
-            .await
+        let answer = match claude_models_command(channel) {
+            Ok(mut command) => {
+                command.arg("--interactive-status");
+                probe_cli(command, Duration::from_secs(12)).await
+            }
+            Err(reason) => Err(reason),
+        };
+        let status = answer
             .ok()
             .filter(|o| o.status.success())
             .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
@@ -812,7 +771,7 @@ pub async fn inspect_with_key(
                 result["models_error"] = json!("模型列表接口未找到（404），已尝试同一站点根路径的兼容接口");
                 result["reason"] = json!("模型列表接口未找到，无法自动选模；对话权限待首次真实请求验证");
             } else {
-                let summary: String = body.replace(&key, "[REDACTED]").chars().take(400).collect();
+                let summary = clip_chars(body.replace(&key, "[REDACTED]").trim(), 400, "...");
                 result["reason"] = json!(format!(
                     "连通检测失败（{}），请检查地址、密钥或上游状态 / Check URL, key and upstream",
                     status.as_u16()
@@ -835,7 +794,7 @@ pub async fn inspect_with_key(
     result
 }
 
-/// 从动态 /v1/models 响应提取可选能力元数据 / Extract optional dynamic capabilities from /v1/models.
+/// Extract optional dynamic capabilities from /v1/models.
 pub fn extract_api_model_capabilities(
     data: &Value,
 ) -> std::collections::BTreeMap<String, crate::capabilities::DynamicModelCapabilities> {
@@ -938,13 +897,18 @@ pub fn extract_api_model_capabilities(
     out
 }
 
-/// AGY 从统一能力表推导实际传输模型 ID / Expand AGY wire model ID via unified CapabilityTable.
+/// Expand AGY wire model ID via unified CapabilityTable.
 pub fn agy_model(model: &str, thinking: harness_types::ThinkingLevel) -> String {
     crate::capabilities::CapabilityTable::shared().expand_model("agy", "agy", model, thinking)
 }
 
 #[cfg(test)]
 mod tests {
+    async fn inspect(p: &ProviderConfig) -> Value {
+        let key = user_key(&p.api_key_env);
+        inspect_with_key(p, &harness_types::SystemClock, false, crate::ClaudeChannel::default(), key).await
+    }
+
     #[test]
     fn discover_models_defaults_on_and_round_trips() {
         let old: ProviderConfig =
@@ -1260,19 +1224,22 @@ mod tests {
         }
     }
     #[test]
-    fn discovery_paths_and_agy_single_source() {
-        let mut p = ProviderConfig {
-            id: "x".into(),
-            kind: "responses".into(),
-            base_url: "https://example.test/provider/v1/".into(),
-            api_key_env: "X".into(),
-            models: vec![],
-            ..Default::default()
-        };
-        assert_eq!(models_url(&p), "https://example.test/provider/v1/models");
-        p.kind = "deepseek".into();
-        p.base_url = "https://api.deepseek.com".into();
-        assert_eq!(models_url(&p), "https://api.deepseek.com/models");
+    fn models_are_listed_beside_the_endpoint_of_a_provider() {
+        for (kind, base_url, expected) in [
+            ("responses", "https://example.test/provider/v1/", "https://example.test/provider/v1/models"),
+            ("responses", "https://example.test/provider/v1/responses", "https://example.test/provider/v1/models"),
+            ("chat", "https://example.test/v1/chat/completions", "https://example.test/v1/models"),
+            ("anthropic", "https://example.test/v1/messages", "https://example.test/v1/models"),
+            ("deepseek", "https://api.deepseek.com", "https://api.deepseek.com/models"),
+            ("deepseek", "https://api.deepseek.com/v1/", "https://api.deepseek.com/v1/models"),
+            ("deepseek", "https://api.deepseek.com/chat/completions", "https://api.deepseek.com/models"),
+        ] {
+            let provider = ProviderConfig { kind: kind.into(), base_url: base_url.into(), ..Default::default() };
+            assert_eq!(models_url(&provider), expected, "{kind} at {base_url}");
+        }
+    }
+    #[test]
+    fn a_level_suffix_of_an_agy_model_follows_the_thinking_level() {
         assert_eq!(agy_model("gemini-4-hydrogen-medium", harness_types::ThinkingLevel::High), "gemini-4-hydrogen-high");
     }
     #[test]
@@ -1333,18 +1300,14 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)
     }
     #[test]
     fn agy_models_command_failure_returns_chinese_error() {
-        let spawn_err = parse_agy_models_command_result(Ok(Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "agy not found",
-        ))));
+        let spawn_err = agy_models_from(Err("agy not found".to_owned()));
         let err_msg = spawn_err.unwrap_err();
         assert!(err_msg.contains("不可用"), "expected Chinese error, got: {err_msg}");
 
-        let empty_err = parse_agy_models_command_result(Ok(Ok(std::process::Output {
+        let empty_err = agy_models_from(Ok(CliProbeOutput {
             status: std::process::ExitStatus::default(),
             stdout: b"claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n".to_vec(),
-            stderr: Vec::new(),
-        })));
+        }));
         assert!(empty_err.unwrap_err().contains("未发现 gemini-4"));
     }
 

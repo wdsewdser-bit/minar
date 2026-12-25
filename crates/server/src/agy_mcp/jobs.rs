@@ -24,6 +24,12 @@ pub(super) const HOT_UPDATE_REASON: &str = "The wait ended early because the ser
 pub(crate) const BACKGROUND_DEFAULT_MS: u64 = 2 * 60 * 60 * 1000;
 const BACKGROUND_MAX_MS: u64 = 24 * 60 * 60 * 1000;
 
+/// How long a script may take to begin.
+pub(crate) fn run_code_start_limit() -> Duration {
+    harness_tools::run_code::RunCodeConfig::default().startup_timeout
+}
+
+/// The time of a script that has begun. The runner's own limit acts first.
 pub(crate) fn run_code_lifetime(timeout_ms: u64) -> Duration {
     Duration::from_millis(timeout_ms) + 2 * harness_tools::run_code::RunCodeConfig::default().extra_grace_timeout
 }
@@ -358,18 +364,27 @@ pub(crate) fn spawn_worker(
 ) -> tokio::task::JoinHandle<ToolExecResult> {
     let id = context.id.clone();
     let (full_output, exec_status) = (context.full_output.clone(), context.exec_status.clone());
+    let program = context.execution.clone();
+    let queued = std::time::Instant::now();
     tokio::spawn(async move {
         let mut execution = tokio::spawn(RUNNING_JOB.scope(context, execution));
         let expired = async {
             let Some(limit) = watchdog else { return std::future::pending::<()>().await };
+            while !program.has_begun() && queued.elapsed() < run_code_start_limit() {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
             wait_run_code_watchdog(&jobs, &id, limit).await;
         };
         let joined = tokio::select! {
             biased;
             result = &mut execution => result,
             _ = expired => {
-                let message = format!("TIMEOUT: background {} exceeded its {}ms lifetime limit and was terminated",
-                    "run_code", watchdog.map_or(0, |limit| limit.as_millis()));
+                let message = if program.has_begun() {
+                    format!("TIMEOUT: background run_code exceeded its {}ms lifetime limit and was terminated",
+                        watchdog.map_or(0, |limit| limit.as_millis()))
+                } else {
+                    harness_tools::run_code::runner_not_started(queued.elapsed()).to_string()
+                };
                 token.cancel();
                 if tokio::time::timeout(Duration::from_secs(5), &mut execution).await.is_err() { execution.abort(); }
                 let result = failure(&message);
@@ -533,8 +548,8 @@ pub(crate) async fn dispatch(
     let name = name.to_owned();
     let mut args = args.clone();
     args["timeout_ms"] = json!(timeout.unwrap_or(BACKGROUND_DEFAULT_MS));
-    // Total-lifetime watchdog for a detached run_code: its own timeout plus twice the runner's
-    // outer grace. It covers time spent queued or stuck where the runner's deadline never starts.
+    // The watchdog of a detached run_code: its own timeout plus twice the runner's outer grace, counted from the
+    // moment the program begins. A program that never begins has the start limit on top.
     let watchdog =
         (name == "run_code").then(|| run_code_lifetime(args["timeout_ms"].as_u64().unwrap_or(BACKGROUND_DEFAULT_MS)));
     let worker_token = token.clone();

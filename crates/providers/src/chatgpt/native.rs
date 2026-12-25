@@ -1,5 +1,5 @@
 //! Direct Codex/OpenCode-compatible OAuth. Pinned endpoints, client id and catalog version follow.
-use super::{auth::unix_now, AuthError, CodeExchange, OAuthConfig, OAuthTransport, TokenSet};
+use super::{auth::unix_now, AuthError, AuthManager, CodeExchange, OAuthConfig, OAuthTransport, TokenSet};
 use crate::BoxFuture;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
@@ -13,6 +13,25 @@ pub const QUOTA_BUCKET: &str = "chatgpt:subscription";
 /// Catalog compatibility version, not our User-Agent. Audited release rust-v0.177.1.
 pub const CATALOG_VERSION: &str = "0.177.1";
 pub const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+
+/// Reads a JSON document of the backend as the account of `auth`.
+pub(super) async fn get_json(auth: &AuthManager, url: &str) -> Result<Value, AuthError> {
+    let client = client();
+    let send = |token: String| {
+        let request = client.get(url).bearer_auth(token);
+        request.header("chatgpt-account-id", auth.account_id()).header("originator", "harness").send()
+    };
+    let refused = |answer: &Result<reqwest::Response, _>| {
+        answer.as_ref().is_ok_and(|response| response.status() == reqwest::StatusCode::UNAUTHORIZED)
+    };
+    let response = auth.with_token(send, refused).await?.map_err(|_| AuthError::Temporary)?;
+    match response.status().as_u16() {
+        200..=299 => response.json().await.map_err(|_| AuthError::Temporary),
+        401 | 403 => Err(AuthError::LoginRequired),
+        _ => Err(AuthError::Temporary),
+    }
+}
+
 #[derive(Clone)]
 pub struct NativeOAuth {
     client: reqwest::Client,

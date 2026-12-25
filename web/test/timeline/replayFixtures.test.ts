@@ -252,7 +252,7 @@ test("job.bridge: render a typed, collapsed result, without changing delivery or
       if (e.data.role !== "system_notification") continue;
       e.data.text = raw;
       // A replay can have metadata only on enqueue, not on finalization.
-      if (e.type === "input.enqueued") Object.assign(e.data.notification, { kind, job_kind, status });
+      if (e.type === "input.enqueued") Object.assign(e.data.notification as object, { kind, job_kind, status });
       else delete e.data.notification;
     }
     const session = replaySession(copy);

@@ -6,6 +6,7 @@ use super::history::HistoryConversionStats;
 use super::*;
 use crate::stream::sse_bytes_to_model_stream_with_idle_timeout;
 use crate::stream::{HttpStatusFailure, HttpTransportError};
+use crate::RequestProvider;
 use bytes::Bytes;
 use harness_types::{Block, CallId, Message, ModelEvent, NativeItem, Role};
 use harness_types::{DeviceId, MessageId, Provenance, ProviderId, RunId, SessionId, StepId, Tier};
@@ -122,7 +123,7 @@ fn model_and_thinking_mapping_and_no_output_cap() {
         let wire = provider.prepare(req).unwrap();
         assert_eq!(wire.model_id, "gemini-4-carbon");
         assert_eq!(wire.payload.pointer("/generationConfig/thinkingConfig/thinkingLevel"), Some(&json!(expected)));
-        // 严禁附加任何输出 token 上限字段
+        // No output token limit of any kind
         assert!(wire.payload.get("maxOutputTokens").is_none());
         assert!(wire.payload.get("max_output_tokens").is_none());
         assert!(wire.payload.pointer("/generationConfig/maxOutputTokens").is_none());

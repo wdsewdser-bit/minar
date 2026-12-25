@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { renderToString } from "solid-js/web";
 import { getSessionTimelineProjection } from "../../src/features/timeline/projection.ts";
 import type { DurableEvent } from "../../src/types.ts";
-import { runEvent } from "../helpers/events.ts";
+import { event, runEvent } from "../helpers/events.ts";
 import { visibleText } from "../helpers/html.ts";
 import { sessionWith } from "../helpers/timeline.ts";
 import { ssrServer } from "../helpers/viteServer.ts";
@@ -307,19 +307,15 @@ test("no-tool pass turn survives message filtering and renders on live and rever
 });
 
 test("automatic tier renders without tools and explicit choice stays quiet", () => {
-  const event = {
-    seq: "2",
-    type: "tier.decision",
-    data: {
-      input_id: "i",
-      message_id: "u",
-      selected: "med",
-      adopted: true,
-      reason: "upgrade",
-      advice: { reason: "实现、调试或分析" },
-    },
-  } as DurableEvent;
-  const turns = getSessionTimelineProjection([event]).byAnchor;
+  const decision = event(2, "tier.decision", {
+    input_id: "i",
+    message_id: "u",
+    selected: "med",
+    adopted: true,
+    reason: "upgrade",
+    advice: { reason: "实现、调试或分析" },
+  });
+  const turns = getSessionTimelineProjection([decision]).byAnchor;
   assert.deepEqual([...turns.keys()], ["u"]);
   assert.match(
     renderToString(() => ToolActivity({ events: turns.get("u") })),
@@ -327,7 +323,7 @@ test("automatic tier renders without tools and explicit choice stays quiet", () 
   );
   assert(
     !renderToString(() =>
-      ToolActivity({ events: [{ ...event, data: { ...event.data, reason: "explicit_selection" } }] }),
+      ToolActivity({ events: [{ ...decision, data: { ...decision.data, reason: "explicit_selection" } }] }),
     ).includes("自动 ·"),
   );
 });

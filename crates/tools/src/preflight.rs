@@ -574,12 +574,12 @@ try {
     }
     let command = if python {
         if cfg!(windows) {
-            "python"
+            "python".into()
         } else {
-            "python3"
+            "python3".into()
         }
     } else {
-        "node"
+        harness_process::node_bin()
     };
     let mut cmd = harness_process::command(command);
     if python {
@@ -636,7 +636,7 @@ try {
     if cancel.is_cancelled() || Instant::now() >= deadline {
         return SyntaxToolOutcome::Skipped;
     }
-    let mut cmd = harness_process::command("node");
+    let mut cmd = harness_process::command(harness_process::node_bin());
     let mut source = None;
     if file_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("js")) && !declares_module_type(file_path) {
         let Ok(bytes) = std::fs::read(file_path) else {

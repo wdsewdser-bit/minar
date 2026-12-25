@@ -1,14 +1,15 @@
 //! OpenAI Responses API native adapter (SPEC 3.2, W07).
 //!
-//! 支持特性 / Supported features:
-//! - 按模型能力校验 `ThinkingLevel`：`Off` 明确发送 `"none"`，拒绝不支持的 `Off`/`XHigh`（B3）
-//! - 请求 summary 与 encrypted_content，捕获原生 `reasoning` item；默认只回传当前回合的（见 `optional_part`），显式关闭摘除则全部原样重放（B2）
+//! Supported features:
+//! - Thinking levels by model: `Off` goes out as `"none"`, a level the model lacks is refused.
+//! - Asks for the summary and encrypted_content and keeps the native `reasoning` items. Only those of the active turn go
+//!   back (see `optional_part`), or all of them if stripping is turned off.
 //! - Quota buckets survive normalization; optional OpenAI write counts are not inferred.
-//! - 提前 EOF 报错并丢弃未确认工具调用（S2）、真实 `input_image` 解析（O1）、配置密钥脱敏与超时（SEC1/SEC2）
+//! - An early end of the stream is an error, and open tool calls are dropped.
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::future::ready;
 
 use harness_types::backend::StableDeveloperPrefix;
 use harness_types::{
@@ -19,23 +20,22 @@ use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::capabilities::{
-    resolve_openai_reasoning_effort, CapabilityTable, ChannelTtlConfig, OpenAiReasoningMode, ProviderThinkingMode,
+    resolve_openai_reasoning_effort, CapabilityTable, OpenAiReasoningMode, ProviderThinkingMode,
     DEFAULT_NATIVE_CACHE_TTL_SECS,
 };
-use crate::keeper_http::{
-    current_native_stream_context, open_keeper_model_stream, KeeperModelRequest, NativeDecoderSpec,
-};
+use crate::endpoint::is_openai_api;
+use crate::keeper_http::NativeDecoderSpec;
+use crate::native::{bearer_headers, required_key, NativeProtocol, NativeProvider, NativeRequest, PayloadContext};
 use crate::optional_part::OptionalPart;
 use crate::stream::{
-    classify_inband_error, labelled_error_message, open_model_stream, ClientOptions, HttpRequestSpec,
-    HttpTimeoutConfig, HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
+    classify_inband_error, labelled_error_message, ClientOptions, HttpRequestSpec, HttpTimeoutConfig, RetryPolicy,
+    SseEvent, SseEventDecoder,
 };
 use crate::{
-    active_turn_start_index, build_request_key, compute_wire_hash, extract_tool_definitions, resolve_quota_bucket,
-    resolve_v1_endpoint, BoxFuture, ImageResolver, ModelStream, PreparedBucketStore, RequestProvider,
+    extract_tool_definitions, prefetched_text, prompt_cache_key, resolve_v1_endpoint, BoxFuture, ImageResolver,
 };
 
-/// OpenAI Responses API 适配器配置（自定义 `Debug` 脱敏 `api_key`，SEC1）。
+/// Configuration of the adapter. `Debug` hides `api_key`.
 /// Configuration for `ResponsesProvider` (custom `Debug` redacts `api_key`, SEC1).
 #[derive(Clone)]
 pub struct ResponsesConfig {
@@ -86,11 +86,6 @@ impl Default for ResponsesConfig {
     }
 }
 
-pub(crate) fn is_official_responses_endpoint(base_url: &str) -> bool {
-    reqwest::Url::parse(&resolve_v1_endpoint(base_url, "responses"))
-        .is_ok_and(|url| url.as_str() == "https://api.openai.com/v1/responses")
-}
-
 impl ResponsesConfig {
     pub(crate) fn capabilities(&self) -> RequestCapabilities {
         let mut caps = RequestCapabilities::native_api(self.cache_ttl_secs);
@@ -104,7 +99,7 @@ impl ResponsesConfig {
     }
 
     fn stable_prefix_enabled(&self) -> bool {
-        self.stable_developer_prefix && is_official_responses_endpoint(&self.base_url)
+        self.stable_developer_prefix && is_openai_api(&self.base_url)
     }
 
     /// An opted-in first-party payload must not leave this endpoint via a redirect.
@@ -113,192 +108,77 @@ impl ResponsesConfig {
     }
 }
 
-/// OpenAI Responses API 适配器 / OpenAI Responses API provider.
-pub struct ResponsesProvider {
+/// The Responses API of OpenAI and of endpoints that speak it.
+pub struct OpenAiResponses {
     config: ResponsesConfig,
-    transport: Arc<dyn HttpTransport>,
-    image_resolver: Option<Arc<dyn ImageResolver>>,
-    capabilities_table: CapabilityTable,
-    buckets: PreparedBucketStore,
     /// The encrypted reasoning of the running turn. An endpoint cannot read what another account issued.
     reasoning: OptionalPart,
 }
 
-impl ResponsesProvider {
-    pub fn new(config: ResponsesConfig) -> Self {
-        let transport = ReqwestTransport::with_options(ClientOptions {
-            follow_redirects: config.follow_redirects(),
-            ..ClientOptions::new(config.http_timeouts.connect_timeout)
-        });
-        Self::with_transport(config, Arc::new(transport))
+pub type ResponsesProvider = NativeProvider<OpenAiResponses>;
+
+impl NativeProtocol for OpenAiResponses {
+    type Config = ResponsesConfig;
+
+    fn new(config: ResponsesConfig) -> Self {
+        Self { config, reasoning: OptionalPart::new(remove_reasoning, refuses_reasoning) }
     }
 
-    pub fn with_transport(config: ResponsesConfig, transport: Arc<dyn HttpTransport>) -> Self {
-        let mut ttl = ChannelTtlConfig::default();
-        ttl.openai_cache_ttl_secs = config.cache_ttl_secs;
-        Self {
-            config,
-            transport,
-            image_resolver: None,
-            capabilities_table: CapabilityTable::new(ttl),
-            buckets: PreparedBucketStore::default(),
-            reasoning: OptionalPart::new(remove_reasoning, refuses_reasoning),
-        }
-    }
-
-    pub fn with_image_resolver(mut self, resolver: Arc<dyn ImageResolver>) -> Self {
-        self.image_resolver = Some(resolver);
-        self
-    }
-
-    pub fn with_capability_table(mut self, table: CapabilityTable) -> Self {
-        self.capabilities_table = table;
-        self
-    }
-
-    pub fn config(&self) -> &ResponsesConfig {
+    fn config(&self) -> &ResponsesConfig {
         &self.config
     }
 
-    pub fn build_payload(&self, req: &PreparedRequest) -> Result<Value, ProviderError> {
-        build_responses_payload_with_options(
-            req,
-            &self.config,
-            &self.capabilities_table,
-            self.image_resolver.as_deref(),
-        )
+    fn client_options(config: &ResponsesConfig) -> ClientOptions {
+        ClientOptions {
+            follow_redirects: config.follow_redirects(),
+            ..ClientOptions::new(config.http_timeouts.connect_timeout)
+        }
     }
 
-    fn prepare_with_layout(
-        &self,
-        request: PreparedRequest,
-        table: &CapabilityTable,
-        stable_prefix: Option<&StableDeveloperPrefix>,
-    ) -> Result<WireRequest, ProviderError> {
-        let mut payload = build_responses_payload_inner(
-            &request,
-            &self.config,
-            table,
-            self.image_resolver.as_deref(),
-            stable_prefix,
-        )?;
-        self.reasoning.leave_out_if_refused(&mut payload);
-        let request_key = build_request_key(&request);
-        let wire_hash = compute_wire_hash(&payload)?;
-        let bucket = resolve_quota_bucket(
-            &request.provider_id,
-            &request.model_id,
-            Some(&request.quota_bucket_id),
-            Some(&self.config.default_quota_bucket_id),
-        );
-        self.buckets.insert(&request_key, &wire_hash, bucket);
-        Ok(WireRequest {
-            request_key,
-            provider_id: request.provider_id,
-            model_id: request.model_id,
-            wire_hash,
-            payload,
-        })
-    }
-}
-
-impl RequestProvider for ResponsesProvider {
     fn capabilities(&self) -> RequestCapabilities {
         self.config.capabilities()
     }
 
-    fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError> {
-        self.prepare_with_capability_table(request, &self.capabilities_table)
+    fn default_bucket(&self) -> &QuotaBucketId {
+        &self.config.default_quota_bucket_id
     }
 
-    fn prepare_with_capability_table(
+    fn payload(&self, request: &PreparedRequest, context: PayloadContext<'_>) -> Result<Value, ProviderError> {
+        let PayloadContext { table, images, stable_prefix } = context;
+        let mut payload = build_responses_payload_inner(request, &self.config, table, images, stable_prefix)?;
+        self.reasoning.leave_out_if_refused(&mut payload);
+        Ok(payload)
+    }
+
+    fn request(
         &self,
-        request: PreparedRequest,
-        table: &CapabilityTable,
-    ) -> Result<WireRequest, ProviderError> {
-        self.prepare_with_layout(request, table, None)
-    }
-
-    fn prepare_with_stable_developer_prefix(
-        &self,
-        request: PreparedRequest,
-        table: &CapabilityTable,
-        prefix: &StableDeveloperPrefix,
-    ) -> Result<WireRequest, ProviderError> {
-        self.prepare_with_layout(request, table, Some(prefix))
-    }
-
-    fn start(&self, request: WireRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
-        let transport = Arc::clone(&self.transport);
-        let reasoning = self.reasoning.clone();
-        let retry_policy = self.config.retry_policy.clone();
-        let http_timeouts = self.config.http_timeouts;
-        let idle_timeout = http_timeouts.stream_idle_timeout;
-        let url = resolve_v1_endpoint(&self.config.base_url, "responses");
-        let read_openai_cache_writes = crate::direct_usage_billing_profile("responses", &self.config.base_url)
-            == harness_types::UsageBillingProfile::OpenAiApi;
-        let api_key = self.config.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-        let bucket = self.buckets.lookup(&request.request_key, &request.wire_hash).unwrap_or_else(|| {
-            resolve_quota_bucket(
-                &request.provider_id,
-                &request.model_id,
-                None,
-                Some(&self.config.default_quota_bucket_id),
-            )
-        });
-        let body = request.payload;
-        let follow_redirects = self.config.follow_redirects();
-
-        Box::pin(async move {
-            let key = api_key.ok_or_else(|| ProviderError::AuthRequired {
-                message: "OpenAI Responses api_key is not configured".to_owned(),
-            })?;
-            let keeper = current_native_stream_context();
-            let retry_observer = crate::stream::current_retry_observer();
-            let send = move |body: Value| -> BoxFuture<Result<ModelStream, ProviderError>> {
-                let spec = HttpRequestSpec {
-                    url: url.clone(),
-                    headers: vec![
-                        ("content-type".to_owned(), "application/json".to_owned()),
-                        ("authorization".to_owned(), format!("Bearer {key}")),
-                    ],
-                    body,
-                };
-                let (retry_policy, cancel, bucket) = (retry_policy.clone(), cancel.clone(), bucket.clone());
-                if let Some(ctx) = keeper.clone() {
-                    let decoder = NativeDecoderSpec::Responses { quota_bucket_id: bucket.0, read_openai_cache_writes };
-                    let request = KeeperModelRequest {
-                        timeouts: http_timeouts,
-                        retry_policy,
-                        follow_redirects,
-                        retry_observer: retry_observer.clone(),
-                        ..KeeperModelRequest::new(spec, decoder)
-                    };
-                    return Box::pin(open_keeper_model_stream(ctx, request, cancel));
-                }
-                Box::pin(open_model_stream(
-                    Arc::clone(&transport),
-                    spec,
-                    retry_policy,
-                    cancel,
-                    idle_timeout,
-                    move || {
-                        let mut decoder = ResponsesStreamDecoder::new(bucket.clone());
-                        decoder.read_openai_cache_writes = read_openai_cache_writes;
-                        decoder
-                    },
-                ))
+        wire: WireRequest,
+        bucket: QuotaBucketId,
+        _: &CancellationToken,
+    ) -> BoxFuture<Result<NativeRequest, ProviderError>> {
+        let config = &self.config;
+        let request = required_key(&config.api_key, "OpenAI Responses").map(|key| {
+            let url = resolve_v1_endpoint(&config.base_url, "responses");
+            let (body, without_part) = self.reasoning.write(wire.payload);
+            let spec = HttpRequestSpec { url, headers: bearer_headers(key), body };
+            let decoder = NativeDecoderSpec::Responses {
+                quota_bucket_id: bucket.0,
+                read_openai_cache_writes: is_openai_api(&config.base_url),
             };
-            reasoning.open(body, send).await
-        })
+            NativeRequest {
+                timeouts: config.http_timeouts,
+                retry_policy: config.retry_policy.clone(),
+                follow_redirects: config.follow_redirects(),
+                without_part,
+                ..NativeRequest::new(spec, decoder)
+            }
+        });
+        Box::pin(ready(request))
     }
 }
 
 pub fn build_responses_payload(req: &PreparedRequest, config: &ResponsesConfig) -> Result<Value, ProviderError> {
-    let mut ttl = ChannelTtlConfig::default();
-    ttl.openai_cache_ttl_secs = config.cache_ttl_secs;
-    let table = CapabilityTable::new(ttl);
-    build_responses_payload_with_options(req, config, &table, None)
+    build_responses_payload_with_options(req, config, CapabilityTable::shared(), None)
 }
 
 pub fn build_responses_payload_with_options(
@@ -343,7 +223,7 @@ fn build_responses_payload_inner(
         payload.insert("instructions".to_owned(), json!(instructions.join("\n\n")));
     }
 
-    // B2 + B3: 按模型能力校验推理档位；Off 显式发 "none"；启用推理时请求 encrypted_content 与 summary。
+    // Off goes out as "none". With reasoning on, ask for encrypted_content and the summary.
     // Folded models express thinking in the advertised wire ID, never a second time in the payload.
     if !table
         .get(req.provider_id.as_str(), &req.model_id)
@@ -430,10 +310,9 @@ fn build_responses_payload_inner(
     }
     payload.insert("input".to_owned(), Value::Array(input));
 
-    // OpenAI (and relays forwarding it) route cache lookups by prompt_cache_key; without it
-    // multi-node relays never hit. Session-scoped, hashed so the raw id is not exposed.
-    // chatgpt adds its own key in its adapter; endpoints resolved to a non-OpenAI thinking
-    // mode (same signal as openai_extensions above) are compatible-only and may reject it.
+    // Behind several machines there is no cache hit without this key. ChatGPT gets its own key in its adapter;
+    // endpoints resolved to a non-OpenAI thinking mode (same signal as openai_extensions above) are compatible-only
+    // and may reject it.
     let openai_semantics = req.provider_id.as_str() != "chatgpt"
         && !matches!(
             table.resolve(req.provider_id.as_str(), "responses", &req.model_id)
@@ -441,9 +320,7 @@ fn build_responses_payload_inner(
             Some(t) if !matches!(t, ProviderThinkingMode::OpenAi(_))
         );
     if openai_semantics {
-        let digest =
-            blake3::hash(format!("minar-prompt-cache:{}", crate::cache_cohort(req.session_id.as_str())).as_bytes());
-        payload.insert("prompt_cache_key".to_owned(), json!(format!("minar-{}", &digest.to_hex()[..32])));
+        payload.insert("prompt_cache_key".to_owned(), json!(prompt_cache_key(req.session_id.as_str())));
     }
 
     let mut payload = Value::Object(payload);
@@ -502,7 +379,7 @@ fn convert_responses_messages(
     image_resolver: Option<&dyn ImageResolver>,
 ) -> Result<Vec<Value>, ProviderError> {
     let mut items = Vec::new();
-    let running_turn = active_turn_start_index(&req.messages);
+    let running_turn = Message::active_user_turn_start(&req.messages);
 
     for (index, msg) in req.messages.iter().enumerate() {
         match msg.role {
@@ -518,12 +395,8 @@ fn convert_responses_messages(
                             content.push(crate::tool_images::responses_image(image_resolver, blob)?);
                         }
                         Block::PrefetchedContext { slices } => {
-                            for slice in slices {
-                                content.push(json!({
-                                    "type": "input_text",
-                                    "text": format!("[prefetch {}:{}..{} @ {}]\n{}", slice.path, slice.start_line, slice.end_line, slice.rev_short, slice.verbatim_lines),
-                                }));
-                            }
+                            let texts = slices.iter().map(prefetched_text);
+                            content.extend(texts.map(|text| json!({ "type": "input_text", "text": text })));
                         }
                         Block::SystemSquash { summary, .. } => {
                             content.push(json!({ "type": "input_text", "text": summary }));
@@ -636,7 +509,7 @@ struct ActiveFunctionCall {
     arguments: String,
 }
 
-/// OpenAI Responses SSE 流解码器 / Stateful decoder for OpenAI `/v1/responses` SSE streams.
+/// Stateful decoder for OpenAI `/v1/responses` SSE streams.
 pub struct ResponsesStreamDecoder {
     observed_id: Option<String>,
     quota_bucket_id: QuotaBucketId,
@@ -784,7 +657,11 @@ impl ResponsesStreamDecoder {
 
 #[tokio::test]
 async fn native_responses_meters_reported_openai_writes_without_applying_them_to_relays() {
+    use std::sync::Arc;
     use std::task::{Context, Poll};
+
+    use crate::{HttpTransport, RequestProvider};
+
     struct BytesOnce(Option<bytes::Bytes>);
     impl futures_core::Stream for BytesOnce {
         type Item = Result<bytes::Bytes, ProviderError>;
@@ -963,7 +840,7 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                 }
             }
             "response.reasoning_summary_part.added" => {
-                // 多段摘要之间补段落分隔，否则各段标题首尾相连。
+                // Separate the parts of a summary: otherwise their headings run together.
                 if val["summary_index"].as_u64().unwrap_or(0) > 0 {
                     out.push(ModelEvent::ReasoningDelta {
                         text: "
@@ -1043,7 +920,7 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                         }
                         Some("message") => self.finish_refusal_item(output_index, item, &mut out),
                         Some("reasoning") => {
-                            // B2: 完整捕获原生 reasoning item（含 id / summary / encrypted_content）。
+                            // The whole item: id, summary and encrypted_content.
                             out.push(ModelEvent::NativeItemCaptured {
                                 item: NativeItem {
                                     backend: "responses".to_owned(),
@@ -1096,7 +973,7 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                 out.push(ModelEvent::Finished { finish_reason, native_finish_reason: native_status });
             }
             "response.failed" | "error" => {
-                // response.failed 把错误放在 response.error；顶层 error 事件的 message、code 直接在事件上。
+                // response.failed has the error in response.error, the error event has message and code itself.
                 // response.failed nests the error under response.error; a top-level error event carries message and code itself.
                 let field = |name: &str| {
                     [val.pointer("/response/error"), val.get("error"), Some(&val)]
@@ -1120,7 +997,7 @@ impl SseEventDecoder for ResponsesStreamDecoder {
 
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
         if !self.saw_terminal_event {
-            // S2: 提前 EOF 不得刷新未闭合的 function_call，必须显式报协议错误。
+            // The stream ended early: an open function_call must not come out, this is an error.
             self.active_calls.clear();
             return Err(ProviderError::Protocol {
                 message: "OpenAI Responses SSE stream ended prematurely before response.completed".to_owned(),

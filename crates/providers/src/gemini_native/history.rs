@@ -4,11 +4,12 @@ use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 
+use harness_types::text::clip_chars;
 use harness_types::{BlobRef, Block, CallId, Message, NativeItem, Provenance, ProviderError, Role, ToolImage};
 use serde_json::{json, Map, Value};
 
 use super::{GEMINI_CONTENT_PART_KIND, GEMINI_NATIVE_BACKEND};
-use crate::{resolve_image_base64, ImageResolver};
+use crate::{prefetched_text, resolve_image_base64, ImageResolver};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct HistoryConversionStats {
@@ -40,16 +41,6 @@ pub(super) fn maybe_log_route_switch_once(session_id: &str, stats: &HistoryConve
         stats.converted_legacy_tool_calls,
         stats.unmatched_tool_results
     );
-}
-
-fn truncate_preview(raw: &str, max_chars: usize) -> String {
-    let trimmed = raw.trim();
-    if trimmed.chars().count() <= max_chars {
-        trimmed.to_owned()
-    } else {
-        let head: String = trimmed.chars().take(max_chars).collect();
-        format!("{head}...")
-    }
 }
 
 fn try_coalesce_gemini_part(prev: &mut Value, next: &Value) -> bool {
@@ -234,14 +225,9 @@ impl HistoryBuilder<'_> {
             match block {
                 Block::Text { text } => parts.push(json!({ "text": text })),
                 Block::Image { blob, .. } => parts.push(self.inline_image(blob)?),
-                Block::PrefetchedContext { slices } => parts.extend(slices.iter().map(|slice| {
-                    json!({
-                        "text": format!(
-                            "[prefetch {}:{}..{} @ {}]\n{}",
-                            slice.path, slice.start_line, slice.end_line, slice.rev_short, slice.verbatim_lines
-                        ),
-                    })
-                })),
+                Block::PrefetchedContext { slices } => {
+                    parts.extend(slices.iter().map(|slice| json!({ "text": prefetched_text(slice) })));
+                }
                 Block::SystemSquash { summary, .. } => parts.push(json!({ "text": summary })),
                 Block::HarnessNote { source, text } => {
                     parts.push(json!({ "text": harness_types::format_harness_note(source, text) }));
@@ -298,7 +284,7 @@ impl HistoryBuilder<'_> {
             }
         };
         let status = if is_error { "error" } else { "ok" };
-        let preview = truncate_preview(&text, self.limits.tool_result);
+        let preview = clip_chars(text.trim(), self.limits.tool_result, "...");
         let mut parts = vec![json!({ "text": format!("[earlier tool result {label} ({status}): {preview}]") })];
         parts.extend(pictures);
         Ok(parts)
@@ -310,7 +296,7 @@ impl HistoryBuilder<'_> {
         for block in &msg.blocks {
             match block {
                 Block::Reasoning { text, .. } if !text.trim().is_empty() => {
-                    let preview = truncate_preview(text, self.limits.detail);
+                    let preview = clip_chars(text.trim(), self.limits.detail, "...");
                     parts.push(json!({ "text": format!("[earlier reasoning: {preview}]") }));
                 }
                 Block::Text { text } if !text.is_empty() => parts.push(json!({ "text": text })),
@@ -318,7 +304,7 @@ impl HistoryBuilder<'_> {
                     self.stats.converted_legacy_tool_calls += 1;
                     self.foreign_calls.insert(call_id.as_str().to_owned(), name.clone());
                     let args = serde_json::to_string(input).unwrap_or_else(|_| "{}".to_owned());
-                    let preview = truncate_preview(&args, self.limits.detail);
+                    let preview = clip_chars(args.trim(), self.limits.detail, "...");
                     parts.push(json!({ "text": format!("[earlier tool call {name}({preview})]") }));
                 }
                 _ => {}

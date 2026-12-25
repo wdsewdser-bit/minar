@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn route_switch_off_to_on_converts_pre_switch_history_to_text_while_preserving_gateway_turns() {
-    // 切换前（非 Gemini 原生，带异源 signature 与旧 ToolUse/ToolResult）
+    // Before the switch: not native Gemini, with a foreign signature and old tool calls
     let pre_user =
         sample_message("u_pre", 1, Role::User, vec![Block::Text { text: "Read config first".to_owned() }], Vec::new());
     let pre_assistant = sample_message(
@@ -23,7 +23,7 @@ fn route_switch_off_to_on_converts_pre_switch_history_to_text_while_preserving_g
                 rationale: None,
             },
         ],
-        // 带有非 gemini_native 的 native_items
+        // native_items of another backend
         vec![NativeItem {
             backend: "anthropic".to_owned(),
             kind: "thinking".to_owned(),
@@ -44,7 +44,7 @@ fn route_switch_off_to_on_converts_pre_switch_history_to_text_while_preserving_g
         Vec::new(),
     );
 
-    // 切换到 agy_gateway 之后产生的原生 Gemini 轮次（必须原样重放 functionCall + thoughtSignature + functionResponse）
+    // Turns made through agy_gateway: functionCall, thoughtSignature and functionResponse are replayed unchanged
     let gw_user =
         sample_message("u_gw", 4, Role::User, vec![Block::Text { text: "Now run probe".to_owned() }], Vec::new());
     let gw_part_thought = json!({
@@ -110,7 +110,7 @@ fn route_switch_off_to_on_converts_pre_switch_history_to_text_while_preserving_g
     let contents = payload["contents"].as_array().unwrap();
 
     // contents[0]: u_pre ("user")
-    // contents[1]: a_pre ("model") -> 仅普通文本 part，无 functionCall、无 thought:true、无异源 signature
+    // contents[1]: a_pre ("model") has only a text part: no functionCall, no thought, no foreign signature
     let pre_model_parts = contents[1]["parts"].as_array().unwrap();
     let serialized_pre_model = serde_json::to_string(pre_model_parts).unwrap();
     assert!(!serialized_pre_model.contains("functionCall"));
@@ -119,7 +119,7 @@ fn route_switch_off_to_on_converts_pre_switch_history_to_text_while_preserving_g
     assert!(pre_model_parts.iter().all(|p| p.get("thought").is_none()));
     assert!(serialized_pre_model.contains("[earlier tool call read_file("));
 
-    // contents[2]: t_pre + u_gw 合并为同一 "user" Content，t_pre 为普通文本而非 functionResponse
+    // contents[2]: t_pre and u_gw are one "user" content, t_pre as text instead of a functionResponse
     let merged_user_parts = contents[2]["parts"].as_array().unwrap();
     assert!(merged_user_parts[0].get("functionResponse").is_none());
     assert!(merged_user_parts[0]["text"]
@@ -128,7 +128,7 @@ fn route_switch_off_to_on_converts_pre_switch_history_to_text_while_preserving_g
         .contains("[earlier tool result read_file (ok): [workspace]]"));
     assert_eq!(merged_user_parts[1]["text"], "Now run probe");
 
-    // contents[3] & contents[4]: 网关期间产生的历史 100% 原样重放
+    // contents[3] and contents[4]: what the gateway made is replayed unchanged
     assert_eq!(contents[3]["role"], "model");
     assert_eq!(contents[3]["parts"], json!([gw_part_thought, gw_part_fc]));
     assert_eq!(contents[4]["role"], "user");
@@ -208,7 +208,7 @@ async fn idless_function_calls_get_unique_local_ids_without_wire_id_and_orphan_r
     assert!(cid2.as_str().starts_with("gemini_call_"));
     assert_ne!(cid1, cid2, "synthetic call IDs across separate streams must never collide");
 
-    // 重放无 id 的原 Part + 配对结果 + 一个找不到对应 functionCall 的孤儿 ToolResult
+    // Replay a part without an id, its result, and a tool result without a functionCall
     let orphan_tool = sample_message(
         "t_orphan",
         1,
@@ -258,14 +258,14 @@ async fn idless_function_calls_get_unique_local_ids_without_wire_id_and_orphan_r
     let payload = build_gemini_native_payload(&req, &GeminiNativeConfig::agy_gateway()).unwrap();
     let contents = payload["contents"].as_array().unwrap();
 
-    // 1) 孤儿 ToolResult 被安全编码成文本 part，绝不发成无配对 functionResponse
+    // 1) The result without a call becomes text, never a functionResponse without a partner
     assert!(contents[0]["parts"][0].get("functionResponse").is_none());
     assert!(contents[0]["parts"][0]["text"]
         .as_str()
         .unwrap()
         .contains("[earlier tool result missing_call_999 (ok): stale result]"));
 
-    // 2) 原 Part 没有 id：线上重放的 functionCall 与配对 functionResponse 均不带 id
+    // 2) The part has no id: neither the replayed functionCall nor its functionResponse gets one
     let replayed_fc = &contents[1]["parts"][0]["functionCall"];
     assert!(replayed_fc.get("id").is_none(), "{replayed_fc:?}");
     assert_eq!(replayed_fc["name"], "probe");
@@ -316,10 +316,10 @@ async fn coalesces_adjacent_same_kind_parts_and_protects_echoed_api_key() {
             &self,
             _req: HttpRequestSpec,
             _cancel: CancellationToken,
-        ) -> BoxFuture<Result<crate::stream::HttpSseResponse, HttpTransportError>> {
+        ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
             let body = "data: {\"candidates\":[{\"index\":0,\"finishReason\":\"STOP\",\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"leaked super-secret-gemini-key\"}]}}]}\n\n";
             Box::pin(async move {
-                Ok(crate::stream::HttpSseResponse {
+                Ok(HttpSseResponse {
                     status: 200,
                     stream: Box::pin(VecChunkStream(VecDeque::from(vec![Ok(Bytes::from(body))]))),
                 })
@@ -482,7 +482,7 @@ fn a_larger_window_keeps_more_of_what_another_backend_did() {
     for (window, expected) in
         [(64_000, [600, 591, 2_000]), (256_000, [1_536, 1_527, 5_120]), (1_000_000, [6_000, 5_991, 20_000])]
     {
-        let mut table = CapabilityTable::default();
+        let mut table = crate::CapabilityTable::default();
         table.apply_wire_context_window("agy", "gemini-4-hydrogen-low", window);
         let payload = provider.prepare_with_capability_table(request.clone(), &table).unwrap().payload;
         let kept: Vec<usize> = payload["contents"]

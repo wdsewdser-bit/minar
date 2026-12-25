@@ -393,8 +393,8 @@ fn import_is_explicit_validated_and_does_not_accept_api_key_only_auth() {
     value["tokens"]["oauth_provenance"] = json!({"client_id":"wrong-client"});
     assert_eq!(native::parse_codex_auth(&value.to_string()).unwrap_err(), AuthError::IdentityMismatch);
 }
-/// 付费账号样本（数值取自 CLIProxyAPI codex_quota_test.go 的真实形状，换算成 /wham/usage 的秒数字段）：
-/// Plus 为 5 小时 + 每周；部分套餐只有每周窗口且放在 primary 位置。
+/// A paid account: Plus has 5 hours and a week. The numbers have the shape of CLIProxyAPI's codex_quota_test.go, in the
+/// second fields of /wham/usage. Some plans only have the weekly window, in the primary position.
 /// Paid-plan shapes from CLIProxyAPI fixtures: 5h + weekly, and weekly-only in the primary slot.
 #[test]
 fn usage_json_paid_plan_five_hour_weekly_and_weekly_only() {
@@ -409,7 +409,7 @@ fn usage_json_paid_plan_five_hour_weekly_and_weekly_only() {
     assert_eq!((weekly.windows[0].window_minutes, weekly.windows[0].used_percent), (10080, 48.0));
 }
 
-/// Plus 升 Pro（同账号不重登）后只剩周窗口：旧的 5 小时和旧 secondary 都不能残留。
+/// Plus became Pro on the same login: only the weekly window is left, nothing of the old 5 hours or the old secondary.
 /// Plus -> Pro without re-login: only the weekly window remains; no stale 5h or secondary.
 #[test]
 fn usage_json_plan_change_to_pro_drops_stale_five_hour_window() {
@@ -419,7 +419,7 @@ fn usage_json_plan_change_to_pro_drops_stale_five_hour_window() {
     assert_eq!(q.windows.len(), 1);
     assert_eq!((q.windows[0].window_minutes, q.windows[0].used_percent), (10080, 12.0));
     assert!(q.windows.iter().all(|w| w.window_minutes != 300));
-    // 空响应不清空已有数据 / An empty response keeps the last good snapshot.
+    // An empty response keeps the last good snapshot.
     q.observe_usage(&json!({}), 3);
     assert_eq!(q.windows.len(), 1);
 }

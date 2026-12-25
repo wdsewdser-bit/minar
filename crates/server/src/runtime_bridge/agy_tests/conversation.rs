@@ -489,7 +489,7 @@ async fn agy_resident_feature_explicit_off_and_records_provider_warning_on_fallb
     let f = Fixture::new();
     let mock = Arc::new(AgyMock::new());
     let bridge = Arc::new(AgyBridge::with_runner(
-        AgyBridgeConfig { agents_dir: None, auto_register_mcp: false, settings_path: None, ..Default::default() },
+        AgyBridgeConfig { agents_dir: None, auto_register_mcp: false, ..Default::default() },
         mock.clone(),
     ));
     f.service.registry.set_agy_bridge(bridge.clone());

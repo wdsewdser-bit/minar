@@ -53,10 +53,12 @@ export class FakeBackend {
       kind: "openai",
       base_url: "http://localhost",
       api_key_env: "",
+      key_set: true,
       available: true,
       reason: "",
       checked_at_ms: 1,
       models: this.models,
+      models_source: "api",
       ...fields,
     };
   }

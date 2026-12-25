@@ -1,4 +1,4 @@
-//! 按触发顺序验证探针生命周期 / Probe lifecycle regressions in trigger order.
+//! Probe lifecycle regressions in trigger order.
 use harness_providers::agy_bridge::{
     parse_agy_usage_json, run_usage_command, AgyBridge, AgyBridgeConfig, AgyCommandRunner, SpawnedAgyTurn,
 };
@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 struct Dir(PathBuf);
 impl Dir {
     fn new() -> Self {
-        // 并行测试可能取到同一时刻，先结束的会删掉别人的目录 / Parallel tests can read the same clock value; the first to finish would delete the others' directory.
+        // Parallel tests can read the same clock value; the first to finish would delete the others' directory.
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let p = std::env::temp_dir().join(format!(
             "agy-usage-review-{}-{}-{}",
@@ -90,7 +90,7 @@ async fn started(marker: &Path) -> Vec<u32> {
     .unwrap()
 }
 async fn assert_reaped(pids: &[u32]) {
-    // Job 计数和 PID 查询的退出通知可相差几个调度片；有界等待内核信号 / Job accounting and PID exit notification can differ by a scheduling slice.
+    // Job accounting and PID exit notification can differ by a scheduling slice.
     tokio::time::timeout(Duration::from_secs(30), async {
         while pids.iter().any(|pid| harness_tools::is_process_alive(*pid)) {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -105,7 +105,7 @@ async fn lifecycle(shutdown: bool) {
     let dir = Dir::new();
     let script = dir.0.join("fake-agy.mjs");
     let marker = dir.0.join("pids.json");
-    // 父子均永不退出，模拟挂死 AGY 和它的子进程 / Both processes hang forever, simulating AGY and its child.
+    // Both processes hang forever, simulating AGY and its child.
     std::fs::write(&script,"import fs from 'node:fs'; import {spawn} from 'node:child_process'; const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'inherit'});fs.writeFileSync(process.argv[2],JSON.stringify([process.pid,c.pid]));setInterval(()=>{},1000);").unwrap();
     let runner = Arc::new(Hanging { script, marker: marker.clone(), calls: AtomicUsize::new(0) });
     let bridge = Arc::new(AgyBridge::with_runner(
@@ -115,7 +115,7 @@ async fn lifecycle(shutdown: bool) {
         },
         runner.clone(),
     ));
-    // 1 查询启动后台探针；2 并发网页/调用共享同一个探针 / Start probe, then concurrent callers share it.
+    // Start probe, then concurrent callers share it.
     assert!(bridge.cached_usage().refreshing);
     let pids = started(&marker).await;
     assert!(pids.iter().all(|p| harness_tools::is_process_alive(*p)));
@@ -129,7 +129,7 @@ async fn lifecycle(shutdown: bool) {
     };
     waiting.abort();
     let _ = waiting.await;
-    // 3 超时或 shutdown；4 完成返回前，父子已经终止且 Child 已 wait / Deadline or shutdown; all children reaped before completion.
+    // Deadline or shutdown; all children reaped before completion.
     if shutdown {
         tokio::time::timeout(Duration::from_secs(30), bridge.shutdown(Duration::from_secs(1))).await.unwrap();
     }
@@ -178,13 +178,13 @@ async fn orphaned_child_cannot_outlive_usage_completion() {
     assert_reaped(&child).await;
 }
 
-/// 没登录的 AGY，每次被叫起来都想打开浏览器 / A signed-out AGY that tries to open a browser whenever it is started.
+/// A signed-out AGY that tries to open a browser whenever it is started.
 #[cfg(windows)]
 #[tokio::test]
 async fn a_signed_out_agy_says_so_and_cannot_open_a_browser() {
     let dir = Dir::new();
     let agy = dir.0.join("agy.cmd");
-    // 另起一个进程写标记，代表打开浏览器 / A second process writes the mark; it stands for the browser.
+    // A second process writes the mark; it stands for the browser.
     std::fs::write(&agy, "@echo off\r\necho %*>>\"%~dp0calls\"\r\ncmd /c echo opened^>\"%~dp0browser\"\r\necho Error: Please sign in to view account usage.>&2\r\nexit /b 1\r\n").unwrap();
     let bridge = AgyBridge::new(AgyBridgeConfig { agy_bin: Some(agy), ..Default::default() });
     let error = bridge.query_usage().await.unwrap_err();
@@ -198,8 +198,8 @@ async fn a_signed_out_agy_says_so_and_cannot_open_a_browser() {
 #[tokio::test]
 async fn each_account_reports_its_own_quota() {
     let dir = Dir::new();
-    // 按登录目录给出不同余量；账号查询必须带隔离令牌存储 / Quota depends on the login directory; an account query needs isolated token storage.
-    // 纯批处理：查额度时不许再起别的进程 / Plain batch: a quota probe may not start another process.
+    // Quota depends on the login directory; an account query needs isolated token storage.
+    // Plain batch: a quota probe may not start another process.
     let fake = r#"@echo off
 set "login="
 set "left=0.1"
@@ -231,7 +231,7 @@ echo {"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","bucke
     }
     assert_eq!(left, [0.1, 0.8, 0.5]);
     bridge.query_usage().await.unwrap();
-    // 每个登录只启动一次进程；关停后账号探针也不再启动 / One process per login; after shutdown no account probe starts either.
+    // One process per login; after shutdown no account probe starts either.
     assert_eq!(std::fs::read_to_string(dir.0.join("calls")).unwrap(), "default acc-a acc-b ");
     bridge.shutdown(Duration::from_secs(1)).await;
     let late = bridge.query_usage_for(Some(&account("acc-c", "1"))).await;
@@ -271,7 +271,7 @@ async fn cache_returns_immediately_preserves_snapshot_and_cools_down_failures() 
         AgyBridgeConfig { usage_cache_ttl: Duration::from_millis(100), ..Default::default() },
         runner.clone(),
     );
-    // 1 未查询为空且立即返回；2 完成后缓存真实值 / Empty immediate snapshot, then successful cache.
+    // Empty immediate snapshot, then successful cache.
     let first = bridge.cached_usage();
     assert!(first.stale);
     bridge.query_usage().await.unwrap();
@@ -284,7 +284,7 @@ async fn cache_returns_immediately_preserves_snapshot_and_cools_down_failures() 
         bridge.cached_usage();
     }
     assert_eq!(runner.0.load(Ordering::SeqCst), 1);
-    // 3 过期触发刷新失败；4 保留旧值并标 stale，不连续拉起失败探针 / Expired refresh fails; preserve old value, mark stale and cool down.
+    // Expired refresh fails; preserve old value, mark stale and cool down.
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(bridge.query_usage().await.is_err());
     let stale = bridge.cached_usage();
@@ -339,7 +339,7 @@ async fn polling_keeps_a_sample_for_minutes_and_a_refresh_does_not_wait() {
         let before = probes();
         read() || probes() > before
     };
-    // 1 额度自动化每 5 秒读一次缓存，持续一小时；每次探测都是一个约 200 MB 的进程 / Quota automation reads the cache every 5 seconds for an hour; each probe is a process of about 200 MB.
+    // Quota automation reads the cache every 5 seconds for an hour; each probe is a process of about 200 MB.
     for _ in 0..720 {
         if bridge.cached_usage().refreshing {
             bridge.query_usage().await.unwrap();
@@ -347,7 +347,7 @@ async fn polling_keeps_a_sample_for_minutes_and_a_refresh_does_not_wait() {
         tokio::time::advance(Duration::from_secs(5)).await;
     }
     assert_eq!(probes(), 20);
-    // 2 手动刷新不等缓存到期；3 主动查询（解释限流）只认半分钟内的样本 / A manual refresh ignores the cache; an explicit query (explaining a rate limit) wants a sample from the last half minute.
+    // A manual refresh ignores the cache; an explicit query (explaining a rate limit) wants a sample from the last half minute.
     assert!(starts_probe(&|| bridge.refresh_usage_for(None).refreshing));
     bridge.query_usage().await.unwrap();
     assert_eq!(probes(), 21);
@@ -355,7 +355,7 @@ async fn polling_keeps_a_sample_for_minutes_and_a_refresh_does_not_wait() {
     assert!(!bridge.cached_usage().refreshing);
     bridge.query_usage().await.unwrap();
     assert_eq!(probes(), 22);
-    // 4 失败半分钟后就重试，不等几分钟 / A failure is retried after half a minute, not after minutes.
+    // A failure is retried after half a minute, not after minutes.
     *runner.error.lock().unwrap() = Some(ProviderError::Cancelled);
     bridge.refresh_usage_for(None);
     assert!(bridge.query_usage().await.is_err());
@@ -363,7 +363,7 @@ async fn polling_keeps_a_sample_for_minutes_and_a_refresh_does_not_wait() {
     assert!(!bridge.cached_usage().refreshing);
     tokio::time::advance(Duration::from_secs(1)).await;
     assert!(starts_probe(&|| bridge.cached_usage().refreshing));
-    // 5 没登录不会自己变，等缓存到期再查 / Being signed out does not change by itself: wait for the cache to expire.
+    // Being signed out does not change by itself: wait for the cache to expire.
     let message = "Please sign in".to_owned();
     *runner.error.lock().unwrap() = Some(ProviderError::AuthRequired { message });
     let _ = bridge.query_usage().await;
@@ -379,7 +379,7 @@ async fn polling_keeps_a_sample_for_minutes_and_a_refresh_does_not_wait() {
 #[test]
 fn invalid_remaining_fraction_is_unknown_not_exhausted() {
     use serde_json::{json, Value};
-    // 1 结构有效；2 某个桶字段漂移；3 另一个桶仍可读 / Valid envelope, one malformed bucket, other bucket remains readable.
+    // Valid envelope, one malformed bucket, other bucket remains readable.
     for invalid in
         [None, Some(Value::Null), Some(json!("0.5")), Some(json!(false)), Some(json!(-0.1)), Some(json!(1.1))]
     {

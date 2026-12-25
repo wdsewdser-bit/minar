@@ -58,7 +58,7 @@ pub(crate) fn load_records<R: serde::de::DeserializeOwned>(path: &Path) -> io::R
             let mut aside = path.as_os_str().to_owned();
             aside.push(".corrupt");
             eprintln!("[process-guard] unreadable registry {}: {error}; moved aside", path.display());
-            std::fs::rename(path, aside)?;
+            harness_process::retry_while_held(|| std::fs::rename(path, &aside))?;
             Ok(Vec::new())
         }
     }

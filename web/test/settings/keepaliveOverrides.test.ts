@@ -88,7 +88,7 @@ test("an empty field shows what it stands for", () => {
 });
 
 test("newer limits of a model stay unless they were edited", () => {
-  const before = { enabled: true, max_idle_keepalives: 2, providers: { p: 300 } } as CacheKeepaliveConfig;
+  const before: CacheKeepaliveConfig = { ...config, providers: { p: 300 }, models: {} };
   const latest = { ...before, providers: { p: 600 }, models: { p: { m: 300 } } };
   const edited = { ...before, enabled: false };
   assert.deepEqual(mergeKeepalive(latest, before, edited), { ...latest, enabled: false });
@@ -96,7 +96,7 @@ test("newer limits of a model stay unless they were edited", () => {
 });
 
 test("editing one limit keeps newer values and deletions of the others", () => {
-  const before = { providers: { p: 300 }, models: { p: { a: 300, b: 600 } } } as CacheKeepaliveConfig;
+  const before: CacheKeepaliveConfig = { ...config, providers: { p: 300 }, models: { p: { a: 300, b: 600 } } };
   const latest = { ...before, providers: { p: 900 }, models: { p: { a: 300, c: 200 } } };
   const draft = JSON.stringify({ providers: before.providers, models: { p: { a: 120, b: 600 } } });
   const result = mergeKeepalive(latest, before, before, draft);

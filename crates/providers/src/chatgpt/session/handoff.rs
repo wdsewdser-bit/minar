@@ -1,6 +1,17 @@
 //! A catalog-only reservation for a *new* root run. No prompt, run budget,
 //! encrypted state, prepared wire or bearer is copied between accounts.
-use super::*;
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::time::timeout;
+
+use super::accounts::quota_now_ms;
+use super::{Account, ChatGptSession};
+use crate::chatgpt::persistent::{self};
+use crate::chatgpt::{auth, AuthError};
 
 /// Local, non-secret state needed if the old release has to reattach.
 #[derive(serde::Serialize, serde::Deserialize)]

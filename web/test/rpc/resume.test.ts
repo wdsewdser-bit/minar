@@ -221,9 +221,9 @@ test("an event that could not be applied is never acknowledged", () => {
   }
   fail = false;
   client.handleRawMessage(event);
-  assert.equal(client.appliedCursor.gseq, "2");
+  assert.equal(client.appliedCursor?.gseq, "2");
   client.handleRawMessage(watermark);
-  assert.equal(client.appliedCursor.gseq, "3");
+  assert.equal(client.appliedCursor?.gseq, "3");
 });
 
 test("the checkpoint moves only after an event was applied", () => {

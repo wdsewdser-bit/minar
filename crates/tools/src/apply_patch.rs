@@ -28,6 +28,14 @@ pub(crate) struct Hunk {
     pub eof: bool,
 }
 
+impl Hunk {
+    fn push_context(&mut self, line: &str) {
+        self.context.push((self.old.len(), self.new.len()));
+        self.old.push(line.to_owned());
+        self.new.push(line.to_owned());
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PatchOp {
     Add { path: String, content: String },
@@ -124,6 +132,9 @@ fn parse_hunk_header(raw: &str) -> (Option<String>, bool, Option<usize>, Option<
     (Some(trimmed.to_owned()), false, None, None)
 }
 
+/// Git writes "\ No newline at end of file" below the last line; an update keeps the ending of the file anyway.
+const NO_NEWLINE: &str = "\\ ";
+
 pub(crate) fn parse(patch: &str) -> Result<Vec<PatchOp>, ToolsError> {
     let text = patch.replace("\r\n", "\n");
     let mut lines: Vec<&str> = text.split('\n').collect();
@@ -155,6 +166,10 @@ pub(crate) fn parse(patch: &str) -> Result<Vec<PatchOp>, ToolsError> {
                 content.push('\n');
                 i += 1;
             }
+            if body.get(i).is_some_and(|l| l.starts_with(NO_NEWLINE)) {
+                content.pop();
+                i += 1;
+            }
             ops.push(PatchOp::Add { path: p.trim().to_owned(), content });
         } else if let Some(p) = line.strip_prefix("*** Delete File: ") {
             ops.push(PatchOp::Delete { path: p.trim().to_owned() });
@@ -168,34 +183,33 @@ pub(crate) fn parse(patch: &str) -> Result<Vec<PatchOp>, ToolsError> {
             }
             let mut hunks: Vec<Hunk> = Vec::new();
             let mut cur: Option<Hunk> = None;
+            // Lines without even the leading space. Between lines of a hunk they are blank context,
+            // before a header they only separate the sections.
+            let mut blank = 0;
             while i < body.len() {
                 let l = body[i];
                 if l == "*** End of File" {
                     if let Some(h) = cur.as_mut() {
+                        (0..std::mem::take(&mut blank)).for_each(|_| h.push_context(""));
                         h.eof = true;
                     }
                 } else if l.starts_with("*** ") {
                     break;
                 } else if l == "@@" || l.starts_with("@@ ") {
                     hunks.extend(cur.take());
+                    blank = 0;
                     let (header, soft_header, hint_line, insert_at) = parse_hunk_header(&l[2..]);
                     cur = Some(Hunk { header, soft_header, hint_line, insert_at, ..Default::default() });
-                } else {
+                } else if l.is_empty() {
+                    blank += 1;
+                } else if !l.starts_with(NO_NEWLINE) {
                     let h = cur.get_or_insert_with(Hunk::default);
+                    (0..std::mem::take(&mut blank)).for_each(|_| h.push_context(""));
                     match l.chars().next() {
-                        None => {
-                            h.context.push((h.old.len(), h.new.len()));
-                            h.old.push(String::new());
-                            h.new.push(String::new());
-                        }
-                        Some(' ') => {
-                            h.context.push((h.old.len(), h.new.len()));
-                            h.old.push(l[1..].to_owned());
-                            h.new.push(l[1..].to_owned());
-                        }
+                        Some(' ') => h.push_context(&l[1..]),
                         Some('-') => h.old.push(l[1..].to_owned()),
                         Some('+') => h.new.push(l[1..].to_owned()),
-                        Some(_) => return Err(bad(format!("unexpected line in hunk of {p}: {l:?}"))),
+                        _ => return Err(bad(format!("unexpected line in hunk of {p}: {l:?}"))),
                     }
                 }
                 i += 1;

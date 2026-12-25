@@ -3,5 +3,5 @@
 pub mod browser;
 pub mod client;
 pub mod config;
+pub mod files;
 pub mod paths;
-pub mod web_assets;

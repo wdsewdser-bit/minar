@@ -366,28 +366,44 @@ mod tests {
     }
 
     #[test]
-    fn pid_identity_mismatch_fails_closed_for_stop_and_replacement() {
+    fn a_service_whose_pid_was_reused_counts_as_stopped_and_the_new_process_gets_no_signal() {
         let root = tempfile::tempdir().unwrap();
         let owner = owner(root.path());
-        let mut command = Command::new("sleep");
-        command.arg("30");
-        let status = owner.start_for("fixture", "sleep 30", &options(), command, 10).unwrap();
-        let pid = status.pid.unwrap();
+        let sleep = || {
+            let mut command = Command::new("sleep");
+            command.arg("60");
+            command
+        };
+        let started = owner.start_for("fixture", "sleep 60", &options(), sleep(), 60).unwrap();
+        let stranger = started.pid.unwrap();
         {
             let mut registry = Registry::open(root.path()).unwrap();
-            registry.records[0].group.start += 1;
+            registry.records[0].as_if_pid_was_reused();
             registry.save().unwrap();
         }
-        assert_eq!(owner.daemon("fixture", true).unwrap_err().kind(), io::ErrorKind::InvalidData);
-        assert!(owner.discard_stopped_daemon("fixture").is_err());
-        assert!(is_process_alive(pid));
+        // Every call that may send a signal.
+        assert_eq!(owner.list_daemons().unwrap()[0].state, DaemonState::Stopped);
+        assert_eq!(owner.daemon("fixture", false).unwrap().unwrap().0.state, DaemonState::Stopped);
+        assert_eq!(owner.daemon("fixture", true).unwrap().unwrap().0.state, DaemonState::Stopped);
+        // The name is free again.
+        let next = owner.start_for("fixture", "sleep 60", &options(), sleep(), 60).unwrap();
+        let own = next.pid.unwrap();
+        assert_ne!(own, stranger);
         {
             let mut registry = Registry::open(root.path()).unwrap();
-            registry.records[0].group.start -= 1;
+            assert_eq!(registry.records.len(), 1);
+            registry.records[0].as_if_pid_was_reused();
             registry.save().unwrap();
         }
-        owner.daemon("fixture", true).unwrap();
-        assert!(!is_process_alive(pid));
+        owner.delete_session_daemons().unwrap();
+        assert!(Registry::open(root.path()).unwrap().records.is_empty());
+        // A signal needs a moment to end its process.
+        thread::sleep(Duration::from_millis(300));
+        assert!(is_process_alive(stranger) && is_process_alive(own));
+        for pid in [stranger, own] {
+            kill_background_group(pid).unwrap();
+            wait_for(|| !is_process_alive(pid));
+        }
     }
 
     #[test]
