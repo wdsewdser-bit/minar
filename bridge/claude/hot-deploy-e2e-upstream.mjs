@@ -1,5 +1,5 @@
 // Scripted Anthropic endpoint for hot_deploy_e2e.rs. Binds loopback, never forwards,
-// and reports only counters/boolean witnesses from this synthetic conversation.
+// and reports only counters, boolean witnesses and an unexpected tool answer of this synthetic conversation.
 
 import { once } from "node:events";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -27,6 +27,14 @@ const tool = (ordinal, name, input) => ({
   name: "mcp__harness__" + name,
   input,
 });
+/** Script text that runs `look` until it returns. A busy machine needs seconds to start a program. */
+const lookUntilSeen = (look, failure) => `
+  for (const until = Date.now() + 40_000; ; ) {
+    ${look}
+    if (Date.now() > until) throw Error('${failure}');
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+`;
 const deploy = tool(1, "deploy_hot", { release_dir: releaseDir });
 const write = tool(7, "write", {
   path: "approval-witness.txt",
@@ -46,28 +54,25 @@ const childAfterGo = tool(21, "read", { path: "fixture.txt" });
 const start = tool(3, "run_code", {
   code: `
   const daemon = await h.daemon_start('hot-dev', 'node synthetic-hot-dev-server.cjs', { max_log_lines: 5000 });
-  for (let attempt = 0; attempt < 100; attempt++) {
-    const logs = await h.daemon_logs('hot-dev', { lines: 5000 });
-    if (logs.lines.some(line => line.text === 'stdout-hot-1') &&
-        logs.lines.some(line => line.text === 'stderr-hot-1')) {
-      console.log('hot-daemon-start:' + daemon.pid);
-      return;
-    }
-  }
-  throw Error('initial stdout/stderr not observed');
+  ${lookUntilSeen(
+    `
+    const { lines } = await h.daemon_logs('hot-dev', { lines: 5000 });
+    if (['stdout-hot-1', 'stderr-hot-1'].every(text => lines.some(line => line.text === text))) {
+      return console.log('hot-daemon-start:' + daemon.pid);
+    }`,
+    "initial stdout/stderr not observed",
+  )}
 `,
 });
 const startWaitDaemon = tool(8, "run_code", {
   code: `
   const daemon = await h.daemon_start('hot-dev', 'node synthetic-hot-dev-server.cjs');
-  for (let attempt = 0; attempt < 100; attempt++) {
-    const logs = await h.daemon_logs('hot-dev');
-    if (logs.lines.some(line => line.text === 'stdout-hot-1')) {
-      console.log('keeper-job:' + daemon.job_id);
-      return;
-    }
-  }
-  throw Error('daemon did not open its test port');
+  ${lookUntilSeen(
+    `
+    const { lines } = await h.daemon_logs('hot-dev', { lines: 5000 });
+    if (lines.some(line => line.text === 'stdout-hot-1')) return console.log('keeper-job:' + daemon.job_id);`,
+    "daemon printed nothing",
+  )}
 `,
 });
 const waitJob = (id, ordinal = 9) => tool(ordinal, "job", { action: "wait", job_id: id, wait_ms: 180000 });
@@ -272,22 +277,21 @@ function browserResult(messages, call) {
 
 function checkLogs(expected) {
   return tool(6, "run_code", {
-    code: `
-    for (let attempt = 0; attempt < 100; attempt++) {
+    code: lookUntilSeen(
+      `
       const logs = await h.daemon_logs('hot-dev', { lines: 5000 });
-      if (logs.total_lines < 2 * ${expected}) continue;
-      let complete = !logs.truncated && logs.dropped_lines === 0 &&
-        logs.total_lines === 2 * ${expected};
-      for (const stream of ['stdout', 'stderr']) {
-        const rows = logs.lines.filter(line => line.stream === stream);
-        complete &&= rows.length === ${expected} &&
-          rows.every((line, index) => line.text === stream + '-hot-' + (index + 1));
-      }
-      console.log('hot-daemon-finish:' + logs.pid + ':' + complete);
-      return;
-    }
-    throw Error('daemon watcher did not collect the expected output');
-  `,
+      if (logs.total_lines >= 2 * ${expected}) {
+        let complete = !logs.truncated && logs.dropped_lines === 0 &&
+          logs.total_lines === 2 * ${expected};
+        for (const stream of ['stdout', 'stderr']) {
+          const rows = logs.lines.filter(line => line.stream === stream);
+          complete &&= rows.length === ${expected} &&
+            rows.every((line, index) => line.text === stream + '-hot-' + (index + 1));
+        }
+        return console.log('hot-daemon-finish:' + logs.pid + ':' + complete);
+      }`,
+      "daemon watcher did not collect the expected output",
+    ),
   });
 }
 
@@ -510,7 +514,7 @@ async function request(req, res) {
       const daemon = textOf(resultFor(body.messages, start.id)?.result?.content);
       report.daemon_pid_before = Number(daemon.match(/hot-daemon-start:(\d+)/)?.[1]);
       if (!report.daemon_pid_before || browserResult(body.messages, open).data !== 73) {
-        throw Error("missing daemon and browser setup witnesses");
+        throw Error("missing daemon and browser setup witnesses: " + daemon.slice(0, 500));
       }
       report.gate = "before_deploy";
       save();
@@ -519,7 +523,7 @@ async function request(req, res) {
     if (withKeeperWait && index === 2) {
       const started = textOf(resultFor(body.messages, startWaitDaemon.id)?.result?.content);
       const id = started.match(/keeper-job:(notif-daemon-[0-9a-f-]{36})/)?.[1];
-      if (!id?.startsWith("notif-daemon-")) throw Error("no keeper daemon launch handle");
+      if (!id?.startsWith("notif-daemon-")) throw Error("no keeper daemon launch handle: " + started.slice(0, 500));
       report.keeper_job_id = id;
       report.gate = "keeper_wait_tool";
       nextTool = waitJob(id);
