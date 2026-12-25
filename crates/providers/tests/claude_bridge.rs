@@ -1612,6 +1612,29 @@ async fn a_parked_turn_goes_on_in_the_next_server_which_replaces_the_process_onc
     }
 }
 
+/// Everything that the release before wrote is still read, and written under the same name.
+#[test]
+fn a_turn_that_the_release_before_handed_over_is_understood() {
+    fn compare(old: &Value, new: &Value, path: &str, lost: &mut Vec<String>) {
+        let Some(fields) = old.as_object() else {
+            return if old != new {
+                lost.push(format!("{path}: {old} became {new}"))
+            };
+        };
+        for (name, value) in fields {
+            match new.get(name) {
+                Some(now) => compare(value, now, &format!("{path}.{name}"), lost),
+                None => lost.push(format!("{path}.{name} is gone")),
+            }
+        }
+    }
+    let old: Value = serde_json::from_str(include_str!("fixtures/handed_over_claude_turn.json")).unwrap();
+    let batch: ClaudeRunningBatch = serde_json::from_value(old.clone()).unwrap();
+    let mut lost = Vec::new();
+    compare(&old, &serde_json::to_value(&batch).unwrap(), "turn", &mut lost);
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
 #[tokio::test]
 async fn a_turn_changes_hands_only_in_the_middle_and_for_the_deploy_that_parked_it() {
     let result = |is_error: bool| json!({"type":"event","event":"turn_completed","data":{"session_id":"cs-regression","is_error":is_error}});
