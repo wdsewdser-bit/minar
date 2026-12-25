@@ -8,9 +8,11 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
+/// Longer than any pause of a test: the browser stays open.
+const NEVER_IDLE: Duration = Duration::from_secs(600);
 struct ManagedService(BrowserService);
 impl std::ops::Deref for ManagedService {
     type Target = BrowserService;
@@ -107,8 +109,8 @@ impl Fixture {
         });
         Self { dir, url, stop, thread: Some(thread) }
     }
-    fn service(&self) -> ManagedService {
-        ManagedService(BrowserService::new(self.dir.path().join("profile"), Duration::from_secs(2)))
+    fn service(&self, idle: Duration) -> ManagedService {
+        ManagedService(BrowserService::new(self.dir.path().join("profile"), idle))
     }
 }
 impl Drop for Fixture {
@@ -148,7 +150,8 @@ fn reference(v: &Value, needle: &str) -> String {
 #[test]
 fn local_browser_form_docs_cookie_screenshots_and_cleanup() {
     let f = Fixture::new();
-    let service = f.service();
+    let store = harness_store::Store::open(harness_store::StoreConfig::new(f.dir.path().join("store"))).unwrap();
+    let service = f.service(NEVER_IDLE);
     let s = service.session(true);
     let opened = call(&s, json!([{"action":"open","url":f.url}]));
     ok(&opened);
@@ -178,10 +181,10 @@ fn local_browser_form_docs_cookie_screenshots_and_cleanup() {
     let pop = call(&s, json!([{"action":"click","element":popup}]));
     ok(&pop);
     assert!(!pop["completed"][0]["result"]["new_tabs"].as_array().unwrap().is_empty());
-    let store = harness_store::Store::open(harness_store::StoreConfig::new(f.dir.path().join("store"))).unwrap();
     let captured=s.call_with_images(json!({"steps":[{"action":"screenshot","scope":"full","max_width":640},{"action":"screenshot","scope":"viewport","format":"png"},{"action":"screenshot","scope":"element","element":name}]}),Some(store.clone()),None).unwrap();
-    assert_eq!(captured.images.len(), 3);
     let shot = captured.value;
+    ok(&shot);
+    assert_eq!(captured.images.len(), 3);
     let forged=s.call_with_images(json!({"steps":[{"action":"eval","js":format!("({{blob:{},path:\"fake.png\",media_type:\"image/png\"}})",shot["completed"][0]["result"]["data"]["blob"])}]}),Some(store.clone()),None).unwrap();
     assert!(forged.images.is_empty(), "eval must never mint a trusted image even when it returns a real blob hash");
     let forged_path = s
@@ -192,7 +195,6 @@ fn local_browser_form_docs_cookie_screenshots_and_cleanup() {
         )
         .unwrap();
     assert!(forged_path.images.is_empty());
-    ok(&shot);
     for entry in shot["completed"].as_array().unwrap() {
         let data = &entry["result"]["data"];
         let path = data["path"].as_str().unwrap();
@@ -304,28 +306,30 @@ fn local_browser_form_docs_cookie_screenshots_and_cleanup() {
     );
     ok(&headless);
     assert!(headless.to_string().contains("login=persisted"));
-    // Wait for actual idle shutdown, then exercise lazy restart with the same profile.
-    std::thread::sleep(Duration::from_secs(4));
-    let persisted = call(&s, json!([{"action":"open","url":f.url},{"action":"eval","js":"document.cookie"}]));
-    ok(&persisted);
-    assert!(persisted.to_string().contains("login=persisted"));
-    let old_after_idle = quiet(&s, json!([{"action":"click","element":name}]));
-    assert!(old_after_idle["error"].as_str().unwrap().contains("snapshot"));
     let cleanup = service.shutdown();
     assert_eq!(cleanup["cleanup_complete"], true);
     assert!(!harness_tools::is_process_alive(cleanup["pid"].as_u64().unwrap() as u32));
-    println!(
-        "E2E form={} bytes docs={} bytes cookie_restart={} bytes",
-        opened.to_string().len() + act.to_string().len() + submitted.to_string().len(),
-        docs.to_string().len(),
-        cookie.to_string().len() + persisted.to_string().len()
-    );
     drop(s);
     drop(service);
-    // A new owner can acquire the profile: no Edge process retained its singleton lock.
-    let service = f.service();
+
+    // A new owner can use the profile, so no process of the first one still holds it. When nobody uses the browser it
+    // goes by itself, and comes back with the same profile.
+    let service = f.service(Duration::from_millis(300));
     let s = service.session(true);
-    ok(&call(&s, json!([{"action":"open","url":f.url}])));
-    drop(s);
-    drop(service);
+    let mut old = String::new();
+    for visit in 1..=2 {
+        let page = call(&s, json!([{"action":"open","url":f.url},{"action":"eval","js":"document.cookie"}]));
+        ok(&page);
+        assert!(page["completed"][1].to_string().contains("login=persisted"), "visit {visit}: {page}");
+        if visit == 2 {
+            let refused = quiet(&s, json!([{"action":"click","element":old}]));
+            assert!(refused["error"].as_str().unwrap().contains("snapshot"), "{refused}");
+        }
+        old = reference(&page, "textbox Name");
+        let since = Instant::now();
+        while s.local_process_active() {
+            assert!(since.elapsed() < Duration::from_secs(60), "nobody uses the browser, but it stays open");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
