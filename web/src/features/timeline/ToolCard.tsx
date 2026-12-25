@@ -1,4 +1,5 @@
 import { createMemo, Match, Show, Switch } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { toolDisplayName, toolVerb } from "../../lib/toolNames.ts";
 import { AutoTierLine } from "./AutoTierLine.tsx";
 import { DeferredOutput } from "./DeferredOutput.tsx";
@@ -24,13 +25,13 @@ function ToolOutput(props: { tool: ToolData; label: string }) {
     formatToolDisplay(props.tool.display, props.label) ??
     (props.tool.output != null
       ? formatToolOutput(props.tool.output, props.label)
-      : String(props.tool.error ?? "等待工具结果"));
+      : String(props.tool.error ?? t("Waiting for the result of the tool")));
   return (
     <Show
       when={awaiting()}
       fallback={<pre data-tool-kind={typeof kind() === "string" ? String(kind()) : undefined}>{output()}</pre>}
     >
-      <div class="act-skeleton" role="status" aria-label="等待工具结果">
+      <div class="act-skeleton" role="status" aria-label={t("Waiting for the result of the tool")}>
         <i />
         <i />
         <i />
@@ -40,13 +41,13 @@ function ToolOutput(props: { tool: ToolData; label: string }) {
 }
 
 function PlainToolCard(props: { tool: ToolData; now: number }) {
-  const label = () => toolDisplayName(String(props.tool.name ?? "工具"));
+  const label = () => toolDisplayName(String(props.tool.name ?? t("Tool")));
   const running = () => isToolRunning(props.tool);
   const hint = createMemo(() => runCodeHint(props.tool));
   const state = () =>
     props.tool.background === true && running()
-      ? "后台运行中"
-      : (hint() ? "脚本" : "") + toolStateLabel(props.tool.state);
+      ? t("Running in the background")
+      : (hint() ? t("Script") : "") + toolStateLabel(props.tool.state);
   // The row starts with a verb. The name of the tool stands in when there is nothing else to say.
   const summary = createMemo(
     () =>

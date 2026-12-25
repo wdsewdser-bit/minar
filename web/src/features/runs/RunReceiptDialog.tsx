@@ -1,5 +1,6 @@
 import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import { Dialog } from "../../components/Dialog.tsx";
+import { locale, t } from "../../i18n/translate.ts";
 import { errorText } from "../../lib/errors.ts";
 import { formatTime } from "../../lib/format/time.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
@@ -7,19 +8,19 @@ import type { ReceiptAttempt, RunReceipt } from "../../rpc/wire.ts";
 import { RunDiagnostics } from "./RunDiagnostics.tsx";
 import { RECEIPT_TOKEN_FIELDS, readRunReceipt, receiptBillingProfile, receiptTokens, runElapsedMs } from "./receipt.ts";
 
-const STATUS = { complete: "完整记录", partial: "部分记录", unknown: "未知" } as const;
+const STATUS = { complete: t("Complete record"), partial: t("Partial record"), unknown: t("Unknown") } as const;
 
 const RUN_STATE: Record<string, string> = {
-  starting: "启动中",
-  running: "运行中",
-  gated: "等待审批",
-  stopping: "正在停止",
-  succeeded: "执行完成",
-  failed: "失败",
-  cancelled: "已停止",
-  uncertain: "未确认",
-  interrupted: "已中断",
-  quota_ended: "额度耗尽",
+  starting: t("Starting up"),
+  running: t("Running"),
+  gated: t("Waiting for approval"),
+  stopping: t("Stopping"),
+  succeeded: t("Completed"),
+  failed: t("Failed"),
+  cancelled: t("Stopped"),
+  uncertain: t("Not confirmed"),
+  interrupted: t("Interrupted"),
+  quota_ended: t("Quota used up"),
 };
 
 function Attempt(props: { row: ReceiptAttempt }) {
@@ -27,33 +28,33 @@ function Attempt(props: { row: ReceiptAttempt }) {
   return (
     <details class="fold receipt-attempt">
       <summary>
-        <span>{row().effective_route ? row().effective_route!.model_id : "实际模型未知"}</span>
+        <span>{row().effective_route ? row().effective_route!.model_id : t("Model unknown")}</span>
         <span class="muted"> · {STATUS[row().status]}</span>
         <Show when={row().observed_at_ms != null}>
           <span class="muted"> · {formatTime(row().observed_at_ms!)}</span>
         </Show>
       </summary>
       <dl>
-        <dt>请求</dt>
+        <dt>{t("Request")}</dt>
         <dd class="mono wrap">{row().request_key}</dd>
-        <dt>所选供应商 / 模型</dt>
+        <dt>{t("Chosen provider / model")}</dt>
         <dd>
           {row().requested_route
             ? `${row().requested_route!.provider_id} / ${row().requested_route!.model_id}`
-            : "未知"}
+            : t("Unknown")}
         </dd>
-        <dt>实际供应商 / 模型</dt>
+        <dt>{t("Provider / model that answered")}</dt>
         <dd>
           {row().effective_route
             ? `${row().effective_route!.provider_id} / ${row().effective_route!.model_id}`
-            : "未知"}
+            : t("Unknown")}
         </dd>
-        <dt>计费口径</dt>
+        <dt>{t("Billing")}</dt>
         <dd>{receiptBillingProfile(row().effective_route?.billing_profile)}</dd>
         <Show when={row().requested_service_tier || row().service_tier}>
-          <dt>服务档（请求 / 实际）</dt>
+          <dt>{t("Service tier (asked for / given)")}</dt>
           <dd>
-            {row().requested_service_tier ?? "未知"} / {row().service_tier ?? "未知"}
+            {row().requested_service_tier ?? t("Unknown")} / {row().service_tier ?? t("Unknown")}
           </dd>
         </Show>
         <For each={RECEIPT_TOKEN_FIELDS}>
@@ -99,25 +100,27 @@ export function RunReceiptDialog(props: {
 
   return (
     <Dialog
-      title="本轮用量明细"
+      title={t("Usage of this turn")}
       wide
       onClose={props.onClose}
       footer={
         <>
           <button type="button" class="btn-secondary" disabled={busy()} onClick={() => void load()}>
-            刷新明细
+            {t("Refresh the details")}
           </button>
           <button type="button" class="btn-secondary" onClick={props.onClose}>
-            关闭
+            {t("Close")}
           </button>
         </>
       }
     >
       <p class="muted">
-        仅统计主模型计量记录，不含子代理、预取和保活。订阅桥接的一条记录可能合并多次模型调用。实际扣费与订阅扣额尚未对账；未知不等于零。
+        {t(
+          "Only the records of the main model, without subagents, prefetch and keeping the cache warm. With a subscription, one record can stand for several calls of the model. The numbers were not compared with a bill or with the quota of the subscription. Unknown does not mean zero.",
+        )}
       </p>
       <Show when={busy()}>
-        <p role="status">正在读取用量明细…</p>
+        <p role="status">{t("Reading the usage details…")}</p>
       </Show>
       <Show when={error()}>
         <p class="warn-text" role="alert">
@@ -130,18 +133,25 @@ export function RunReceiptDialog(props: {
           return (
             <div class="receipt-content">
               <p>
-                回合状态：{RUN_STATE[snapshot().state] ?? "未知"}
+                {t("State of the turn: {state}", { state: RUN_STATE[snapshot().state] ?? t("Unknown") })}
                 <Show when={elapsed() != null}>
-                  {" "}
-                  · 回合共 {(elapsed()! / 1000).toLocaleString("zh-CN", { maximumFractionDigits: 2 })} 秒
+                  {t(" · the turn took {seconds} s", {
+                    seconds: (elapsed()! / 1000).toLocaleString(locale, { maximumFractionDigits: 2 }),
+                  })}
                 </Show>
               </p>
               <p>
-                共 {snapshot().coverage.total} 条计量记录 · 完整记录 {snapshot().coverage.complete} · 部分记录{" "}
-                {snapshot().coverage.partial} · 未知 {snapshot().coverage.unknown}
+                {t("Usage records: {n} · complete: {complete} · partial: ", {
+                  n: snapshot().coverage.total,
+                  complete: snapshot().coverage.complete,
+                })}
+                {t("{partial} · unknown: {unknown}", {
+                  partial: snapshot().coverage.partial,
+                  unknown: snapshot().coverage.unknown,
+                })}
               </p>
               <RunDiagnostics receipt={snapshot()} client={props.client} />
-              <h4>已记录的 token</h4>
+              <h4>{t("Recorded tokens")}</h4>
               <dl class="receipt-totals">
                 <For each={RECEIPT_TOKEN_FIELDS}>
                   {([key, label]) => {
@@ -152,8 +162,10 @@ export function RunReceiptDialog(props: {
                         <dd>
                           {receiptTokens(amount()?.tokens)}
                           <small class="muted">
-                            {" "}
-                            · {amount()?.reported_attempts ?? 0}/{snapshot().coverage.total} 条有记录
+                            {t(" · in {n} of {total} records", {
+                              n: amount()?.reported_attempts ?? 0,
+                              total: snapshot().coverage.total,
+                            })}
                           </small>
                         </dd>
                       </>
@@ -161,11 +173,18 @@ export function RunReceiptDialog(props: {
                   }}
                 </For>
               </dl>
-              <h4>计量记录</h4>
+              <h4>{t("Usage records")}</h4>
               <Show when={snapshot().attempts_truncated}>
-                <p class="muted">下方仅列最近 100 条；上方统计覆盖本轮全部主模型计量记录。</p>
+                <p class="muted">
+                  {t(
+                    "Only the last 100 are listed below. The numbers above cover all records of the main model in this turn.",
+                  )}
+                </p>
               </Show>
-              <For each={snapshot().attempts} fallback={<p class="muted">此回合没有主模型计量记录。</p>}>
+              <For
+                each={snapshot().attempts}
+                fallback={<p class="muted">{t("This turn has no usage records of the main model.")}</p>}
+              >
                 {(row) => <Attempt row={row} />}
               </For>
             </div>

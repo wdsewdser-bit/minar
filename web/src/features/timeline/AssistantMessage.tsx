@@ -2,6 +2,7 @@ import { Show } from "solid-js";
 import { Fold } from "../../components/Fold.tsx";
 import { Icon } from "../../components/Icon.tsx";
 import { Markdown } from "../../components/Markdown.tsx";
+import { rich, t } from "../../i18n/translate.ts";
 import { roleLabel } from "../../lib/labels.ts";
 import type { TimelineMessage } from "../../types.ts";
 import { modelMismatch } from "../providers/providerStatus.ts";
@@ -40,7 +41,7 @@ export function AssistantMessage(props: {
             {roleLabel(m().role)}
           </span>
           <Show when={m().actualModel}>
-            <span class="muted" title="实际响应的模型">
+            <span class="muted" title={t("Model that answered")}>
               {m().actualModel}
             </span>
           </Show>
@@ -65,7 +66,10 @@ export function AssistantMessage(props: {
         <div class="inline-alert" role="alert">
           <Icon name="alert" size={15} />
           <div>
-            所选模型与实际模型不一致：{m().selectedModel} → {m().actualModel}
+            {rich("Another model than the chosen one answered: {chosen} → {actual}", {
+              chosen: m().selectedModel,
+              actual: m().actualModel,
+            })}
           </div>
         </div>
       </Show>

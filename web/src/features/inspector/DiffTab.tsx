@@ -13,12 +13,9 @@ export function DiffTab(props: {
   onOpenRevertPreview?: () => void;
   revertPreviewAvailable: boolean;
 }) {
+  const ready = () => props.revertPreviewAvailable && !!props.session?.checkpoints.length;
   const revertState = () =>
-    !props.revertPreviewAvailable
-      ? t("Not supported by this server")
-      : props.session?.checkpoints.length
-        ? t("Ready")
-        : t("No checkpoint yet");
+    ready() ? t("Ready") : props.revertPreviewAvailable ? t("No checkpoint yet") : t("Not supported by this server");
   return (
     <>
       <div class="sec-head">
@@ -105,7 +102,7 @@ export function DiffTab(props: {
       <div class="panel-card">
         <div class="sec-head">
           <span>{t("Go back")}</span>
-          <span class={`micro-badge${revertState() === "就绪" ? " ok" : ""}`}>{revertState()}</span>
+          <span class={`micro-badge${ready() ? " ok" : ""}`}>{revertState()}</span>
         </div>
         <div class="kv-row">
           <span class="k">{t("Checkpoint")}</span>

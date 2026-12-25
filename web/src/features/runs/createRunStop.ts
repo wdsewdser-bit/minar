@@ -1,10 +1,15 @@
 import { createSignal } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
 import type { SafeRpc } from "../../rpc/safeRpc.ts";
 import { interruptTurn } from "../../rpc/turn.ts";
 import type { AuthSessionInfo, SessionView } from "../../types.ts";
 
-const STOPPING_HINT = "正在停止…";
+const STOPPING = t("Stopping…");
+const MESSAGES_LEFT = t("The turn has ended, its messages are still loading");
+const TOLD_TO_STOP = t("The turn was told to stop and is finishing");
+/** What the page says from the click on Stop until the end of the run arrives. */
+export const STOP_HINTS: ReadonlySet<string> = new Set([STOPPING, MESSAGES_LEFT, TOLD_TO_STOP]);
 
 /** Stops the run of the open session. The request goes over HTTP, so it also works without the connection of the page. */
 export function createRunStop(deps: {
@@ -25,19 +30,19 @@ export function createRunStop(deps: {
     if (!session?.activeRunId || !auth || stopping()) return;
     const stop = { sessionId: session.session_id, runId: session.activeRunId };
     setStopInFlight(stop);
-    setActionFeedback(STOPPING_HINT);
+    setActionFeedback(STOPPING);
     try {
       const res = await deps.safeRpc(() => interruptTurn(stop.sessionId, stop.runId, auth.csrf_token));
       if (stopInFlight() !== stop || activeSession()?.session_id !== stop.sessionId) return;
       if (activeSession()?.activeRunId !== stop.runId) {
-        setActionFeedback((now) => (now === STOPPING_HINT ? "回合已结束" : now));
+        setActionFeedback((now) => (now === STOPPING ? t("The turn has ended") : now));
       } else if (!res.ok) {
-        setActionFeedback("未能确认停止，请重试");
+        setActionFeedback(t("It is not known whether the turn stopped. Try again"));
       } else if (res.value.status === "already_terminal") {
-        setActionFeedback("回合已结束，等待同步");
+        setActionFeedback(MESSAGES_LEFT);
         if (client.isConnected) void deps.refreshSessionDirectory();
       } else {
-        setActionFeedback("已发送停止请求，正在收尾");
+        setActionFeedback(TOLD_TO_STOP);
       }
     } finally {
       if (stopInFlight() === stop) setStopInFlight(undefined);

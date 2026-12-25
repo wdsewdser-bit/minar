@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createSignal, Show, useContext } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import type { ToolData } from "./toolCalls.ts";
 import { ToolContentReader } from "./toolContext.ts";
 
@@ -24,10 +25,10 @@ export function DeferredOutput(props: { tool: ToolData }) {
   return (
     <Show when={missing()}>
       <p class="muted" role="status">
-        {loading() ? "正在加载完整工具输出…" : "完整工具输出尚未加载"}
+        {loading() ? t("Loading the full output of the tool…") : t("The full output of the tool is not loaded")}
         <Show when={read && !loading()}>
           <button type="button" class="btn-secondary" onClick={() => void load()}>
-            重试
+            {t("Try again")}
           </button>
         </Show>
       </p>

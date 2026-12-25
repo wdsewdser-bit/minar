@@ -1,3 +1,4 @@
+import { count, t } from "../../i18n/translate.ts";
 import type { ToolData } from "./toolCalls.ts";
 import { toolStateLabel } from "./toolText.ts";
 
@@ -6,50 +7,46 @@ import { toolStateLabel } from "./toolText.ts";
  * shown.
  */
 export const PREFETCH_REASON_LABELS: Record<string, string> = {
-  main_not_dearer: "主模型不比子代理贵，预取不省钱",
-  non_positive_net: "预计省不下钱",
-  positive_net: "预计能省钱",
-  unknown_price: "缺少价格数据",
-  locating: "正在本地定位",
-  investigating: "正在只读调查",
-  precise_local: "本地精确定位完成",
-  ranked_local: "排名定位完成",
-  subagent_disabled: "未启用预取子代理",
-  no_evidence: "未注入预取证据",
-  agent_finished: "只读调查完成",
-  timeout: "预取超时，继续主对话",
-  fallback: "已回退到主对话",
-  net_negative_auto_off: "净收益为负，已自动关闭决策 API",
-  explicit_skip: "本回合已跳过预取",
-  disabled: "预取未启用",
-  no_source_workset: "没有可定位的源码文件",
-  classifier_failed: "预取判断失败",
-  slice_generation_failed: "定位坐标生成失败",
-  source_read_failed: "源码读取失败",
-  slice_rejected: "定位结果未通过校验",
-  vision_failed: "图片信息提取失败",
-  vision_unsupported: "当前预取模型不支持图片",
-  not_needed: "不需要预取",
-  evidence_ready: "预取证据已就绪",
+  main_not_dearer: t("The main model costs no more than the subagent, so a prefetch saves nothing"),
+  non_positive_net: t("Would probably save nothing"),
+  positive_net: t("Will probably save money"),
+  unknown_price: t("No prices known"),
+  locating: t("Locating the code"),
+  investigating: t("Searching, read only"),
+  precise_local: t("Exact places found"),
+  ranked_local: t("Likely places found"),
+  subagent_disabled: t("The prefetch subagent is off"),
+  no_evidence: t("No evidence was added"),
+  agent_finished: t("Search finished, read only"),
+  timeout: t("The prefetch took too long, the conversation goes on"),
+  fallback: t("Left to the main model"),
+  net_negative_auto_off: t("It cost more than it saved, so the decision API was switched off"),
+  explicit_skip: t("No prefetch in this turn"),
+  disabled: t("Prefetch is off"),
+  no_source_workset: t("No source files to search"),
+  classifier_failed: t("The prefetch decision failed"),
+  slice_generation_failed: t("The places could not be worked out"),
+  source_read_failed: t("The source could not be read"),
+  slice_rejected: t("The places did not pass the check"),
+  vision_failed: t("The picture could not be read"),
+  vision_unsupported: t("The prefetch model takes no pictures"),
+  not_needed: t("No prefetch needed"),
+  evidence_ready: t("The evidence is ready"),
 };
 
-/** The label of the server or of a known code. Raw reasons and unknown codes are shown as skipped. */
+/** Why the prefetch did what it did. Raw reasons and unknown codes are shown as skipped. */
 export function prefetchReasonLabel(data: Record<string, unknown> | undefined): string | null {
-  if (!data) return null;
-  if (typeof data.reason_label === "string" && data.reason_label.trim() && /[一-鿿]/.test(data.reason_label))
-    return data.reason_label;
-  const code =
-    typeof data.reason_code === "string" ? data.reason_code : typeof data.reason === "string" ? data.reason : "";
-  if (!code) return null;
-  return PREFETCH_REASON_LABELS[code] ?? "已跳过";
+  const code = data?.reason_code ?? data?.reason;
+  if (typeof code !== "string" || !code) return null;
+  return PREFETCH_REASON_LABELS[code] ?? t("Skipped");
 }
 
 export const PATH_LABELS: Record<string, string> = {
-  local: "本地定位",
-  subagent: "只读调查",
-  pass: "未注入",
-  skipped: "已跳过",
-  fallback: "回退主对话",
+  local: t("Search in the files"),
+  subagent: t("Search by a subagent"),
+  pass: t("Nothing added"),
+  skipped: t("Skipped"),
+  fallback: t("Main model"),
 };
 
 const COST_SKIP_CODES = new Set(["main_not_dearer", "non_positive_net", "unknown_price"]);
@@ -67,7 +64,8 @@ function legacyCostSkip(tool: ToolData): ToolData | undefined {
     : undefined;
 }
 
-const hitLabel = (count: number) => (count === 0 ? "未命中" : `命中 ${count} 段`);
+const hitLabel = (hits: number) =>
+  hits === 0 ? t("nothing found") : count(hits, "{n} place found", "{n} places found");
 
 export function prefetchStages(tool: ToolData): { label: string; text: string }[] {
   const stages = stagesFor(tool),
@@ -76,27 +74,34 @@ export function prefetchStages(tool: ToolData): { label: string; text: string }[
   const rows: { label: string; text: string }[] = [];
   if (typeof stages?.exact_slices === "number" || legacy) {
     rows.push({
-      label: "精确定位",
+      label: t("Exact places"),
       text: hitLabel(typeof stages?.exact_slices === "number" ? stages.exact_slices : 0),
     });
   } else if (phases.exact || phases.local) {
     const p = phases.exact ?? phases.local;
     rows.push({
-      label: "精确定位",
+      label: t("Exact places"),
       text: [toolStateLabel(p.state), typeof p.duration_ms === "number" ? `${p.duration_ms} ms` : null]
         .filter(Boolean)
         .join(" · "),
     });
   }
-  if (typeof stages?.ranked_slices === "number") rows.push({ label: "排名定位", text: hitLabel(stages.ranked_slices) });
+  if (typeof stages?.ranked_slices === "number")
+    rows.push({ label: t("Likely places"), text: hitLabel(stages.ranked_slices) });
   if (COST_SKIP_CODES.has(String(stages?.subagent_cost_reason))) {
-    rows.push({ label: "子代理", text: `因成本跳过（${stages!.subagent_cost_reason}）` });
+    rows.push({
+      label: t("Subagent"),
+      text: t("skipped because of the cost ({reason})", { reason: String(stages!.subagent_cost_reason) }),
+    });
   } else if (legacy) {
-    rows.push({ label: "子代理", text: `因成本跳过（${prefetchReasonLabel(legacy)}）` });
+    rows.push({
+      label: t("Subagent"),
+      text: t("skipped because of the cost ({reason})", { reason: prefetchReasonLabel(legacy)! }),
+    });
   } else if (phases.agent) {
     const p = phases.agent;
     rows.push({
-      label: "子代理",
+      label: t("Subagent"),
       text: [
         toolStateLabel(p.state),
         prefetchReasonLabel(p),
@@ -113,24 +118,29 @@ export function prefetchStages(tool: ToolData): { label: string; text: string }[
 export function prefetchSummary(tool: ToolData): string {
   const final = tool.final as ToolData | undefined;
   const ms =
-    typeof tool.decision_api_ms === "number" && tool.decision_api_ms > 0 ? ` · 决策 ${tool.decision_api_ms}ms` : "";
+    typeof tool.decision_api_ms === "number" && tool.decision_api_ms > 0
+      ? t(" · decision {ms} ms", { ms: tool.decision_api_ms })
+      : "";
   if (final) {
     const slices = Array.isArray(final.slices) ? final.slices.length : 0;
-    if (final.timeout) return "超时，继续主对话" + ms;
-    if (final.action === "prefetch") return (slices ? `已注入 ${slices} 段代码` : "证据已就绪") + ms;
+    if (final.timeout) return t("Took too long, the conversation goes on{time}", { time: ms });
+    if (final.action === "prefetch")
+      return (
+        (slices ? count(slices, "{n} piece of code added", "{n} pieces of code added") : t("Evidence is ready")) + ms
+      );
     if (final.action === "pass") {
       if (
         typeof stagesFor(tool)?.exact_slices === "number" ||
         legacyCostSkip(tool) ||
         final.reason_code === "no_evidence"
       )
-        return "未注入预取证据" + ms;
-      return "不需要" + ms;
+        return t("No evidence was added{time}", { time: ms });
+      return t("Not needed{time}", { time: ms });
     }
-    return (prefetchReasonLabel(final) ?? "已跳过") + ms;
+    return (prefetchReasonLabel(final) ?? t("Skipped")) + ms;
   }
   const stage = prefetchStages(tool).at(-1);
   return stage
-    ? `${tool.phase === "agent" && tool.state === "running" ? "子代理调查" : stage.label} · ${stage.text}`
-    : `精确定位 · ${toolStateLabel(tool.state)}`;
+    ? `${tool.phase === "agent" && tool.state === "running" ? t("Subagent is searching") : stage.label} · ${stage.text}`
+    : t("Exact places · {state}", { state: toolStateLabel(tool.state) });
 }

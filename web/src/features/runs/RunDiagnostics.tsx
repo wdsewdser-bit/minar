@@ -1,4 +1,5 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
+import { locale, t } from "../../i18n/translate.ts";
 import type { RunReceipt } from "../../rpc/wire.ts";
 import { CLASSES, compareRuns, inspectRun, MARKS, METRICS } from "./diagnostics.ts";
 import { receiptTokens } from "./receipt.ts";
@@ -8,29 +9,31 @@ import { receiptTokens } from "./receipt.ts";
 type Baseline = { run: string; result: ReturnType<typeof inspectRun> };
 const pinned = new WeakMap<object, Baseline>();
 const ms = (n: number | null) =>
-  n == null ? "未知" : (n / 1e3).toLocaleString("zh-CN", { maximumFractionDigits: 3 }) + " 秒";
-const usd = (n: number | null) => (n == null ? "未知" : "$" + n.toFixed(5));
+  n == null
+    ? t("Unknown")
+    : t("{seconds} s", { seconds: (n / 1e3).toLocaleString(locale, { maximumFractionDigits: 3 }) });
+const usd = (n: number | null) => (n == null ? t("Unknown") : "$" + n.toFixed(5));
 const value = (key: string, n: number | null) =>
-  n == null ? "未知" : key === "usd" ? n.toFixed(5) : n.toLocaleString("zh-CN");
+  n == null ? t("Unknown") : key === "usd" ? n.toFixed(5) : n.toLocaleString(locale);
 
 export function RunDiagnostics(props: { receipt: RunReceipt; client: object }) {
   const current = createMemo(() => inspectRun(props.receipt));
   const [baseline, setBaseline] = createSignal(pinned.get(props.client));
   const [index, setIndex] = createSignal(0);
   const selected = () => current().cells[index()] ?? current().cells[0];
-  const elapsed = (t: number) =>
-    props.receipt.started_at_ms == null ? "未知" : "+" + ms(t - props.receipt.started_at_ms);
+  const elapsed = (at: number) =>
+    props.receipt.started_at_ms == null ? t("Unknown") : "+" + ms(at - props.receipt.started_at_ms);
   const pin = () => {
     const row = { run: props.receipt.run_id, result: current() };
     pinned.set(props.client, row);
     setBaseline(row);
   };
   return (
-    <section class="run-diagnostics" aria-label="运行体检">
+    <section class="run-diagnostics" aria-label={t("Check of the run")}>
       <div class="run-diag-head">
-        <h4>运行体检</h4>
+        <h4>{t("Check of the run")}</h4>
         <button type="button" class="btn-secondary" disabled={props.receipt.ended_at_ms == null} onClick={pin}>
-          设为对比基准
+          {t("Use as baseline")}
         </button>
         <Show when={baseline()}>
           <button
@@ -41,7 +44,7 @@ export function RunDiagnostics(props: { receipt: RunReceipt; client: object }) {
               setBaseline(undefined);
             }}
           >
-            清除基准
+            {t("Clear the baseline")}
           </button>
         </Show>
       </div>
@@ -49,17 +52,19 @@ export function RunDiagnostics(props: { receipt: RunReceipt; client: object }) {
         {(base) => (
           <Show
             when={base().run !== props.receipt.run_id}
-            fallback={<p class="muted">已选本轮。打开另一轮的用量明细即可对比。</p>}
+            fallback={
+              <p class="muted">{t("This turn is the baseline. Open the usage details of another turn to compare.")}</p>
+            }
           >
             <details open>
-              <summary>与基准回合对比</summary>
+              <summary>{t("Compared with the baseline")}</summary>
               <table>
                 <thead>
                   <tr>
-                    <th>指标</th>
-                    <th>基准</th>
-                    <th>本轮</th>
-                    <th>差值</th>
+                    <th>{t("Measure")}</th>
+                    <th>{t("Baseline")}</th>
+                    <th>{t("This one")}</th>
+                    <th>{t("Difference")}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -79,7 +84,9 @@ export function RunDiagnostics(props: { receipt: RunReceipt; client: object }) {
                 </tbody>
               </table>
               <small class="muted">
-                本轮减基准。计价或计时口径不同、覆盖不足时不算对应差值。两轮差异不能证明因果。
+                {t(
+                  "This turn minus the baseline. There is no difference where prices or times were measured in another way, or where records are missing. A difference between two turns does not prove a cause.",
+                )}
               </small>
             </details>
           </Show>
@@ -87,23 +94,45 @@ export function RunDiagnostics(props: { receipt: RunReceipt; client: object }) {
       </Show>
       <Show
         when={current().cells.length}
-        fallback={<p class="muted">暂无可核对的响应标识，响应数和分布未知。历史记录不会按计量行推算次数。</p>}
+        fallback={
+          <p class="muted">
+            {t(
+              "There are no response IDs, so the number of responses is unknown. It is not guessed from the usage records.",
+            )}
+          </p>
+        }
       >
         <p>
-          观测到 {current().cells.length} 个独立响应 · 换窗 {receiptTokens(current().metrics.windows)} 次 · 折算{" "}
+          {t("Responses: {n} · new windows: {windows} · estimated cost: ", {
+            n: current().cells.length,
+            windows: receiptTokens(current().metrics.windows),
+          })}
           {usd(current().metrics.usd)}
         </p>
         <p>
-          单发 {current().batch.single} · 批量 {current().batch.multiple} · 无工具 {current().batch.noTool} · 未知{" "}
-          {current().batch.unknown} · 最长连续单发 {current().batch.longest}
+          {t("Single calls: {single} · batches: {multiple} · no tool: {none} · unknown: ", {
+            single: current().batch.single,
+            multiple: current().batch.multiple,
+            none: current().batch.noTool,
+          })}
+          {t("{unknown} · longest run of single calls: {longest}", {
+            unknown: current().batch.unknown,
+            longest: current().batch.longest,
+          })}
         </p>
         <small class="muted">
-          仅统计模型显式工具调用，不拆分脚本内动作。响应按上游标识去重，不代表 HTTP 尝试或扣费笔数。
+          {t(
+            "Counts only the tool calls that the model made itself, not the steps inside a script. Responses are told apart by the ID that the provider gives them. This is not the number of HTTP requests or of charges.",
+          )}
         </small>
         <Show when={!current().balanced}>
-          <p class="warn-text">仅列已观测样本。回合未结束、明细截断或用量未对齐，不估算整轮费用。</p>
+          <p class="warn-text">
+            {t(
+              "Only what was seen is listed. The turn is still running, its details were cut or the usage does not add up, so there is no estimate for the whole turn.",
+            )}
+          </p>
         </Show>
-        <div class="diag-timeline" role="group" aria-label="按时间排列的模型响应">
+        <div class="diag-timeline" role="group" aria-label={t("Responses of the model in order of time")}>
           <For each={current().cells}>
             {(cell) => (
               <>
@@ -118,7 +147,11 @@ export function RunDiagnostics(props: { receipt: RunReceipt; client: object }) {
                   type="button"
                   class={"diag-cell cell-" + cell.kind}
                   classList={{ streak: cell.streak >= 2 }}
-                  aria-label={`第 ${cell.index + 1} 条 · ${CLASSES[cell.kind]} · ${elapsed(cell.sample.at_ms)}`}
+                  aria-label={t("No. {n} · {kind} · {time}", {
+                    n: cell.index + 1,
+                    kind: CLASSES[cell.kind],
+                    time: elapsed(cell.sample.at_ms),
+                  })}
                   aria-pressed={selected()?.index === cell.index}
                   onClick={() => setIndex(cell.index)}
                 />
@@ -138,10 +171,20 @@ export function RunDiagnostics(props: { receipt: RunReceipt; client: object }) {
             const s = () => cell().sample;
             return (
               <p class="diag-focus">
-                #{cell().index + 1} · {elapsed(s().at_ms)} · {CLASSES[cell().kind]} · 工具 {receiptTokens(s().batch)} 次
-                ·{ms(s().duration_ms)} · {usd(s().estimated_usd)}
+                {t("#{n} · {time} · {kind} · tool calls: {calls} · {duration} · {cost}", {
+                  n: cell().index + 1,
+                  time: elapsed(s().at_ms),
+                  kind: CLASSES[cell().kind],
+                  calls: receiptTokens(s().batch),
+                  duration: ms(s().duration_ms),
+                  cost: usd(s().estimated_usd),
+                })}
                 <br />
-                未缓存 {receiptTokens(s().input)} · 读 {receiptTokens(s().read)} · 写 {receiptTokens(s().write)} · 输出{" "}
+                {t("Not cached {input} · read {read} · written {written} · output ", {
+                  input: receiptTokens(s().input),
+                  read: receiptTokens(s().read),
+                  written: receiptTokens(s().write),
+                })}
                 {receiptTokens(s().output)}
               </p>
             );
@@ -150,10 +193,10 @@ export function RunDiagnostics(props: { receipt: RunReceipt; client: object }) {
         <table>
           <thead>
             <tr>
-              <th>类别</th>
-              <th>响应</th>
-              <th>耗时</th>
-              <th>折算费用</th>
+              <th>{t("Kind")}</th>
+              <th>{t("Responses")}</th>
+              <th>{t("Time")}</th>
+              <th>{t("Estimated cost")}</th>
             </tr>
           </thead>
           <tbody>
@@ -173,7 +216,7 @@ export function RunDiagnostics(props: { receipt: RunReceipt; client: object }) {
           </tbody>
         </table>
         <details>
-          <summary>标记与口径 · {current().marks.length} 条</summary>
+          <summary>{t("Marks and how it is counted · {n}", { n: current().marks.length })}</summary>
           <For each={current().marks}>
             {(m) => (
               <p>
@@ -182,9 +225,9 @@ export function RunDiagnostics(props: { receipt: RunReceipt; client: object }) {
             )}
           </For>
           <small class="muted">
-            橙线为连续单发。直连从派发计时，SDK 从首帧计时，不含首字等待。
-            高上下文提示仅统计桥接批次实际保留的提醒。折算使用本地模型参考价，Claude 订阅按相同的短缓存写价折算两种
-            TTL，API 分开计算。不代表账单或订阅扣额。
+            {t(
+              "An orange line marks single calls in a row. For direct channels the time starts with the request, for the SDK with the first frame, without the wait for the first word. Marks about a large context count only the hints that a batch of the bridge kept. Estimates use the reference prices of the models. For Claude subscriptions, both cache times are counted at the price of the short one, for the API separately. This is not a bill, and not what a subscription is charged.",
+            )}
           </small>
         </details>
       </Show>

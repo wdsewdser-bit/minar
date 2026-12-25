@@ -1,5 +1,6 @@
 import { createEffect, type JSX, onCleanup, Show } from "solid-js";
 import { Icon } from "../../components/Icon.tsx";
+import { t } from "../../i18n/translate.ts";
 import { pasteHandling } from "../attachments/attachments.ts";
 import { DeliveryToggle } from "./DeliveryToggle.tsx";
 
@@ -75,9 +76,14 @@ export function Composer(props: {
     form?.requestSubmit();
   };
   const coarse = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
-  const sendLabel = () => (props.sending ? "发送中" : props.retrySend ? "重试确认上一条" : "发送");
+  const sendLabel = () =>
+    props.sending ? t("Sending") : props.retrySend ? t("Ask again about the last message") : t("Send");
   const stopTitle = () =>
-    props.stopUnsupported ? "当前服务不支持停止" : props.running ? "停止当前回合" : "当前没有运行中的回合";
+    props.stopUnsupported
+      ? t("This server cannot stop a turn")
+      : props.running
+        ? t("Stop the turn")
+        : t("No turn is running");
   return (
     <form ref={form} class="composer" onSubmit={props.onSubmit}>
       {props.approval}
@@ -85,19 +91,19 @@ export function Composer(props: {
       <textarea
         ref={area}
         rows={1}
-        aria-label="消息输入框"
+        aria-label={t("Message box")}
         placeholder={
           props.running
             ? props.delivery === "steer"
               ? coarse
-                ? "插话：打断当前输出立即送达"
-                : "回合运行中，发送的消息会打断当前输出并立即送达"
+                ? t("Interrupt: stops the output now")
+                : t("A turn is running. Your message stops the output and is delivered at once")
               : coarse
-                ? "排队：当前工具结束后送达"
-                : "回合运行中，发送的消息会在当前工具结束后送达"
+                ? t("Queue: after the running tool")
+                : t("A turn is running. Your message is delivered after the tool that runs now")
             : coarse
-              ? "输入消息"
-              : "输入消息，Enter 发送，Shift+Enter 换行"
+              ? t("Write a message")
+              : t("Write a message. Enter sends it, Shift+Enter starts a new line")
         }
         value={props.text}
         onInput={(e) => {
@@ -134,7 +140,7 @@ export function Composer(props: {
                   type="button"
                   class="ultra-toggle"
                   aria-pressed={ultra().enabled}
-                  title="不计成本打磨：并发子代理审查，直到收敛"
+                  title={t("Polish at any cost: several subagents review until nothing is left to improve")}
                   disabled={ultra().disabled}
                   onClick={() => ultra().onToggle()}
                 >
@@ -153,13 +159,13 @@ export function Composer(props: {
                 type="button"
                 class="stop-btn active"
                 disabled={props.disconnected || props.stopping || !props.running || props.stopUnsupported}
-                aria-label={props.stopping ? "正在停止" : "停止"}
-                title={props.disconnected ? "连接已断开，等待重新连接" : stopTitle()}
+                aria-label={props.stopping ? t("Stopping") : t("Stop")}
+                title={props.disconnected ? t("No connection. Waiting for it to come back") : stopTitle()}
                 onClick={props.onStop}
               >
                 <Icon name="stop" size={14} />
                 <span class="stop-text">
-                  {props.stopping ? "正在停止…" : props.stopUnsupported ? "停止不可用" : "停止"}
+                  {props.stopping ? t("Stopping…") : props.stopUnsupported ? t("Cannot stop") : t("Stop")}
                 </span>
               </button>
             </Show>
@@ -169,11 +175,11 @@ export function Composer(props: {
               aria-label={sendLabel()}
               title={
                 props.disconnected
-                  ? "连接已断开，等待重新连接"
+                  ? t("No connection. Waiting for it to come back")
                   : props.sendUnsupported
-                    ? "当前服务不支持发送"
+                    ? t("This server cannot send")
                     : props.routeChecking
-                      ? "正在检查当前模型"
+                      ? t("Checking the model")
                       : sendLabel()
               }
               disabled={
@@ -186,10 +192,12 @@ export function Composer(props: {
             >
               <Show
                 when={props.sending}
-                fallback={props.retrySend ? <span class="send-text">重试确认</span> : <Icon name="send" size={16} />}
+                fallback={
+                  props.retrySend ? <span class="send-text">{t("Ask again")}</span> : <Icon name="send" size={16} />
+                }
               >
                 <span class="spinner sm" aria-hidden="true" />
-                <span class="send-text">发送中</span>
+                <span class="send-text">{t("Sending")}</span>
               </Show>
             </button>
           </div>

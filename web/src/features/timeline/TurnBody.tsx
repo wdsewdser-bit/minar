@@ -2,6 +2,7 @@ import { createEffect, createMemo, createSignal, For, Match, onCleanup, Show, Sw
 import { ErrorNote } from "../../components/ErrorNote.tsx";
 import { Icon } from "../../components/Icon.tsx";
 import { Markdown } from "../../components/Markdown.tsx";
+import { t } from "../../i18n/translate.ts";
 import { turnClock } from "../../lib/visibility.ts";
 import { createLogMemo, createQuiet } from "../../state/store.ts";
 import type { DurableEvent, TurnUsageSummary } from "../../types.ts";
@@ -30,7 +31,9 @@ function TruncatedNotice(props: { reason: string; onContinue?: () => void; busy?
             type="button"
             class="btn-secondary btn-sm"
             disabled={props.busy}
-            title={`发送“${CONTINUE_TEXT}”让助手接着写，不影响输入框里的草稿`}
+            title={t("Sends “{text}” so that the assistant writes on. The draft in the message box stays", {
+              text: CONTINUE_TEXT,
+            })}
             onClick={() => go()()}
           >
             {CONTINUE_TEXT}
@@ -110,7 +113,7 @@ export function TurnBody(props: {
         }
       >
         <article class="msg msg-assistant turn-flow">
-          <span class="sr-only">助手：</span>
+          <span class="sr-only">{t("Assistant:")}</span>
           <For each={keys()}>
             {(id) => (
               <Show when={segments().get(id)}>

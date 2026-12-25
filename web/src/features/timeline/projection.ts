@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 import { createFoldCache, foldEvents } from "../../state/foldEvents.ts";
 import {
   blockerSummary,
@@ -132,7 +133,7 @@ function stepUsage(st: ProjectionAcc, e: DurableEvent, runId: string | undefined
 function stepAutoHandoff(st: ProjectionAcc, e: DurableEvent, d: DurableEvent["data"]): void {
   if (e.type === "context.bridge_auto_handoff_planned") {
     st.pendingAutoHandoff = e;
-    st.pendingAutoHandoffNotice = String(d.message ?? "将自动换窗；5 秒内发送消息可取消。");
+    st.pendingAutoHandoffNotice = String(d.message ?? t("A new window starts. A message within 5 seconds stops it."));
     return;
   }
   if (!st.pendingAutoHandoff) return;

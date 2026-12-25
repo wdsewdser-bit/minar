@@ -3,7 +3,7 @@ import type { createComposerSubmit } from "../features/composer/createComposerSu
 import { ROUTE_CHECKING_HINT } from "../features/composer/createSendChecks.ts";
 import { UNCONFIRMED_SEND_HINT } from "../features/composer/createSendState.ts";
 import { providerAvailability } from "../features/providers/providerStatus.ts";
-import { liveThinkingProgress, runActivity, waitingSinceMs } from "../features/runs/runStatus.ts";
+import { liveThinkingProgress, runActivity, THINKING, waitingSinceMs } from "../features/runs/runStatus.ts";
 import { t } from "../i18n/translate.ts";
 import { formatElapsed } from "../lib/format/time.ts";
 import { zhOnly } from "../lib/text.ts";
@@ -70,7 +70,7 @@ export function createRunStatus(deps: {
       phase,
       activity: act.activity,
       lastOutputAtMs,
-      thinkingTokens: act.activity === "思考中" ? liveProg.thinkingTokens : null,
+      thinkingTokens: act.activity === THINKING ? liveProg.thinkingTokens : null,
     };
   });
 

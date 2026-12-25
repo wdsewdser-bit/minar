@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, Index, Show, untrack } from "solid-js";
 import { Fold } from "../../components/Fold.tsx";
+import { rich, t } from "../../i18n/translate.ts";
 import type { ThinkingStatus } from "../../types.ts";
 import { thinkingBlocks, thinkingPreview } from "./thinkingText.ts";
 
@@ -29,11 +30,16 @@ export function Thinking(
     if (props.status === "text_unavailable")
       return (
         <p class="fold-line muted">
-          {(props.tokens ?? 0) > 0 ? `已思考 ${props.tokens} tokens，` : ""}供应商没有返回思考文本
+          {t("{thought}The provider sent no text of the thinking", {
+            thought: (props.tokens ?? 0) > 0 ? t("{tokens} tokens of thinking. ", { tokens: props.tokens! }) : "",
+          })}
         </p>
       );
-    if ((props.tokens ?? 0) > 0) return <p class="fold-line muted">已思考 {props.tokens} tokens</p>;
-    return props.status === undefined && claude() ? <p class="fold-line muted">此回合供应商未返回思考正文</p> : null;
+    if ((props.tokens ?? 0) > 0)
+      return <p class="fold-line muted">{rich("{tokens} tokens of thinking", { tokens: props.tokens })}</p>;
+    return props.status === undefined && claude() ? (
+      <p class="fold-line muted">{t("The provider sent no thinking text in this turn")}</p>
+    ) : null;
   };
   return (
     <Show when={props.reasoning || props.deferred} fallback={fallback()}>
@@ -43,9 +49,9 @@ export function Thinking(
         summary={
           <>
             <span class={`act-dot ${props.live ? "is-running" : "is-done"}`} aria-hidden="true" />
-            <span class="k">思考</span>
+            <span class="k">{t("Thoughts")}</span>
             <span class="s">
-              {props.live ? "进行中 · " : ""}
+              {props.live ? t("in progress · ") : ""}
               {thinkingPreview(props.reasoning ?? "", props.live)}
             </span>
             <Show when={(props.tokens ?? 0) > 0}>
@@ -120,11 +126,15 @@ function ThinkingText(props: ThinkingTextProps) {
         <span class="thinking-note">
           <Show
             when={loadFailed()}
-            fallback={props.onLoadFull ? "（仅显示开头，正在加载完整思考…）" : "（仅显示开头，完整思考过长已截断）"}
+            fallback={
+              props.onLoadFull
+                ? t("(Only the beginning. The rest is loading…)")
+                : t("(Only the beginning. The whole text is too long and was cut)")
+            }
           >
-            （仅显示开头，完整思考加载失败）
+            {t("(Only the beginning. The rest could not be loaded) ")}
             <button type="button" class="btn-link" onClick={() => void loadFull()}>
-              重试
+              {t("Try again")}
             </button>
           </Show>
         </span>

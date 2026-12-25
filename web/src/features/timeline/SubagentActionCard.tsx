@@ -1,6 +1,7 @@
 import { createMemo, Show } from "solid-js";
 import { KeyedFor } from "../../components/KeyedFor.tsx";
 import { Markdown } from "../../components/Markdown.tsx";
+import { t } from "../../i18n/translate.ts";
 import { messageLabel, stateLabel } from "../../lib/labels.ts";
 import { asStr } from "../../lib/text.ts";
 import { DeferredOutput } from "./DeferredOutput.tsx";
@@ -9,8 +10,8 @@ import { isToolFailed, type ToolData } from "./toolCalls.ts";
 import { formatToolOutput, parseJson } from "./toolOutput.ts";
 import { firstLine, toolTime } from "./toolText.ts";
 
-const LABEL = "子代理";
-const VERBS: Record<string, string> = { list: "查看", wait: "等待", send: "插话", stop: "停止" };
+const LABEL = t("Subagent");
+const VERBS: Record<string, string> = { list: t("View"), wait: t("Wait"), send: t("Message"), stop: t("Stop") };
 
 /** A subagent that a call is about, and what came of it. */
 interface NamedChild {
@@ -59,7 +60,7 @@ export function SubagentActionCard(props: { tool: ToolData; action: string; now:
   const children = createMemo(() => namedChildren(props.tool, props.action, answer()));
   const summary = () => {
     const names = props.tool.children ? children().map((child) => child.name) : (args().names ?? []);
-    return [names.join("、") || LABEL, firstLine(args().text)].filter(Boolean).join(" · ");
+    return [names.join(t(", ")) || LABEL, firstLine(args().text)].filter(Boolean).join(" · ");
   };
   /** A message that was not read matters more than that the call went through. */
   const unread = () => (props.action === "send" ? children().find((child) => child.state !== "delivered") : undefined);
@@ -73,7 +74,7 @@ export function SubagentActionCard(props: { tool: ToolData; action: string; now:
     <div class="fold-wrap">
       <ToolRow
         tool={props.tool}
-        verb={VERBS[props.action] ?? "工具"}
+        verb={VERBS[props.action] ?? t("Tool")}
         label={LABEL}
         text={
           <>
@@ -89,7 +90,7 @@ export function SubagentActionCard(props: { tool: ToolData; action: string; now:
           <Show when={asStr(args().text)}>
             {(message) => (
               <div class="subagent-section">
-                <strong>插话内容</strong>
+                <strong>{t("Text of the message")}</strong>
                 <pre>{message()}</pre>
               </div>
             )}
@@ -103,7 +104,9 @@ export function SubagentActionCard(props: { tool: ToolData; action: string; now:
                 <Show when={child().report}>
                   {(report) => (
                     <details class="nested">
-                      <summary>{child().state === "waiting" ? "子代理的问题" : "子代理结论"}</summary>
+                      <summary>
+                        {child().state === "waiting" ? t("Question of the subagent") : t("Result of the subagent")}
+                      </summary>
                       <div class="subagent-prose">
                         <Markdown text={report()} />
                       </div>

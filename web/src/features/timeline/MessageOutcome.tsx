@@ -1,5 +1,6 @@
 import { Show } from "solid-js";
 import { ErrorNote } from "../../components/ErrorNote.tsx";
+import { t } from "../../i18n/translate.ts";
 import type { TimelineMessage } from "../../types.ts";
 import type { MessageCommands } from "./commands.ts";
 
@@ -20,22 +21,30 @@ export function MessageOutcome(props: { msg: TimelineMessage; running: boolean; 
     <>
       <Show when={messageFailed(m())}>
         <ErrorNote
-          lead={m().status === "uncertain" ? "执行结果未确认，请先核对记录，勿重复发送。" : "本轮失败："}
+          lead={
+            m().status === "uncertain"
+              ? t("It is not known how this ended. Check the messages first and do not send it again. ")
+              : t("The turn failed: ")
+          }
           message={m().failureReason ?? ""}
-          label="原因"
+          label={t("Reason")}
         >
           <Show when={canRestore()}>
             <button type="button" class="btn-link" onClick={() => props.commands.onRestoreFailed?.(m())}>
-              恢复到草稿后重试（不自动发送）
+              {t("Put it back into the draft to try again (it is not sent by itself)")}
             </button>
           </Show>
         </ErrorNote>
       </Show>
       <Show when={m().status === "partial"}>
-        <ErrorNote lead="已收到回复，但后续步骤失败：" message={m().failureReason ?? ""} label="原因" />
+        <ErrorNote
+          lead={t("The answer arrived, but a later step failed: ")}
+          message={m().failureReason ?? ""}
+          label={t("Reason")}
+        />
       </Show>
       <Show when={m().failureReason !== "quota_paused" && (m().status === "interrupted" || m().status === "cancelled")}>
-        <div class="inline-note">已中断</div>
+        <div class="inline-note">{t("Interrupted")}</div>
       </Show>
     </>
   );

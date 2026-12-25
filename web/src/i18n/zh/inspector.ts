@@ -1,5 +1,4 @@
 export const inspector = {
-  Unknown: "未知",
   "Limit {limit} tokens": "上限 {limit} tokens",
   "No usage yet": "还没有用量数据",
   "Context · window {window}": "上下文用量 · 窗 {window}",
@@ -63,7 +62,6 @@ export const inspector = {
   Progress: "进展 (progress)",
   Decision: "决策 (decision)",
   "Reason (reasoning)": "推理 (reasoning)",
-  Pin: "钉住",
   "A rule, a goal or a result that every new window must know…": "输入需要跨上下文换窗保留的约束、目标或结论…",
   "Save entry": "保存记录",
   started: "已启动",

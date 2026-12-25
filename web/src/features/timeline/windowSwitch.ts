@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 import { formatTokens } from "../../lib/format/tokens.ts";
 import type { DurableEvent } from "../../types.ts";
 import type { SessionWindow } from "../usage/contextUsage.ts";
@@ -8,9 +9,14 @@ export const isWindowSwitch = (e: DurableEvent) =>
 /** The text of a window card: a bridge handoff carries the reason and the usage before the switch. */
 export function handoffDetail(bridge: DurableEvent | undefined): string {
   if (!bridge) return "";
-  const why = bridge.data.reason === "force" ? "超过上限，自动换窗" : "模型记账后主动换窗";
+  const why =
+    bridge.data.reason === "force"
+      ? t("New window, the limit was reached")
+      : t("New window, the model asked for it after writing the ledger");
   const tokens = Number(bridge.data.input_tokens);
-  return Number.isFinite(tokens) && tokens > 0 ? `${why} · 换窗前约 ${formatTokens(tokens)} tokens` : why;
+  return Number.isFinite(tokens) && tokens > 0
+    ? t("{why} · about {tokens} tokens before", { why, tokens: formatTokens(tokens) })
+    : why;
 }
 
 export function windowSwitchDetail(activation: DurableEvent, events: DurableEvent[]): string {

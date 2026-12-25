@@ -1,6 +1,7 @@
 import { Match, Show, Switch } from "solid-js";
 import { Fold } from "../../components/Fold.tsx";
 import { Markdown } from "../../components/Markdown.tsx";
+import { t } from "../../i18n/translate.ts";
 import { copyText } from "../../lib/clipboard.ts";
 import type { TimelineMessage, TurnUsageSummary } from "../../types.ts";
 import { MessageAttachments } from "../attachments/MessageAttachments.tsx";
@@ -23,7 +24,7 @@ function ToolResult(props: { msg: TimelineMessage }) {
         <>
           <span class="act-dot is-done" aria-hidden="true" />
           <span class="chev" aria-hidden="true" />
-          <span class="k">工具结果</span> <span class="s">{firstLine()}</span>
+          <span class="k">{t("Tool result")}</span> <span class="s">{firstLine()}</span>
         </>
       }
     >
@@ -52,7 +53,7 @@ export function MessageItem(props: {
   const isUser = () => m().role === "user";
   const copy = async () => {
     const { onFeedback, onLoadFull } = props.commands;
-    if (m().contentDeferred) onFeedback("正在读取完整正文…");
+    if (m().contentDeferred) onFeedback(t("Reading the full text…"));
     onFeedback(
       await copyMessageText({
         deferred: () => !!m().contentDeferred,
@@ -93,7 +94,7 @@ export function MessageItem(props: {
         </Match>
         <Match when={isUser()}>
           <div class="bubble">
-            <span class="sr-only">你：</span>
+            <span class="sr-only">{t("You:")}</span>
             <Markdown text={m().text} />
             <MessageAttachments items={m().attachments} delivery={m().attachmentDelivery} />
           </div>
@@ -102,7 +103,7 @@ export function MessageItem(props: {
       </Switch>
       <Show when={m().contentDeferred}>
         <button type="button" class="btn-link" onClick={() => void props.commands.onLoadFull(m())}>
-          加载完整正文
+          {t("Load the full text")}
         </button>
       </Show>
       <Show when={props.turnUsage || props.turnQuota || props.onShowReceipt}>

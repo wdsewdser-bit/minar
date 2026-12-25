@@ -1,5 +1,6 @@
 import { For, Show } from "solid-js";
 import { Icon } from "../../components/Icon.tsx";
+import { t } from "../../i18n/translate.ts";
 import { PATH_LABELS, prefetchReasonLabel, prefetchStages, prefetchSummary } from "./prefetch.ts";
 import type { ToolData } from "./toolCalls.ts";
 
@@ -15,7 +16,11 @@ export function PrefetchBody(props: { tool: ToolData }) {
         when={slices().length > 0}
         fallback={
           <p class="muted">
-            {final() ? (final()!.action === "prefetch" ? "证据已注入，未列出代码段" : "没有注入代码") : "定位中…"}
+            {final()
+              ? final()!.action === "prefetch"
+                ? t("Evidence was added, its code is not listed")
+                : t("No code was added")
+              : t("Locating…")}
           </p>
         }
       >
@@ -26,7 +31,9 @@ export function PrefetchBody(props: { tool: ToolData }) {
                 <Icon name="file" size={13} />
                 <span class="mono">{String(sl.path ?? "")}</span>
                 <span class="muted mono">
-                  {sl.start_line != null ? `第 ${sl.start_line}–${sl.end_line ?? sl.start_line} 行` : ""}
+                  {sl.start_line != null
+                    ? t("lines {from}–{to}", { from: String(sl.start_line), to: String(sl.end_line ?? sl.start_line) })
+                    : ""}
                 </span>
                 <Show when={sl.reason && /[\u4e00-\u9fff]/.test(String(sl.reason))}>
                   <span class="muted">{String(sl.reason)}</span>
@@ -46,27 +53,33 @@ export function PrefetchBody(props: { tool: ToolData }) {
           )}
         </For>
         <Show when={final()}>
-          <dt>结论</dt>
+          <dt>{t("Result")}</dt>
           <dd>{prefetchSummary({ ...props.tool, decision_api_ms: undefined })}</dd>
         </Show>
         <Show when={final()?.reason_code === "precise_local" && prefetchReasonLabel(final())}>
-          <dt>原因</dt>
+          <dt>{t("Reason")}</dt>
           <dd>{prefetchReasonLabel(final())}</dd>
         </Show>
         <Show when={autoOff()}>
-          <dt>自动降级</dt>
-          <dd>{String(autoOff()!.reason ?? prefetchReasonLabel(autoOff()) ?? "净收益为负，已自动关闭决策 API")}</dd>
+          <dt>{t("Switched off")}</dt>
+          <dd>
+            {String(
+              autoOff()!.reason ??
+                prefetchReasonLabel(autoOff()) ??
+                t("It cost more than it saved, so the decision API was switched off"),
+            )}
+          </dd>
         </Show>
         <Show when={typeof props.tool.resolved_path === "string"}>
-          <dt>路径</dt>
-          <dd>{PATH_LABELS[String(props.tool.resolved_path)] ?? "其他"}</dd>
+          <dt>{t("Path")}</dt>
+          <dd>{PATH_LABELS[String(props.tool.resolved_path)] ?? t("Other")}</dd>
         </Show>
         <Show when={cost() && prefetchReasonLabel(cost())}>
-          <dt>成本判断</dt>
+          <dt>{t("Cost")}</dt>
           <dd>{prefetchReasonLabel(cost())}</dd>
         </Show>
         <Show when={typeof props.tool.decision_api_ms === "number" && Number(props.tool.decision_api_ms) > 0}>
-          <dt>决策耗时</dt>
+          <dt>{t("Decision time")}</dt>
           <dd>{String(props.tool.decision_api_ms)} ms</dd>
         </Show>
       </dl>

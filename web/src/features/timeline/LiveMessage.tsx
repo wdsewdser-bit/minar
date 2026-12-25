@@ -1,4 +1,5 @@
 import { Markdown } from "../../components/Markdown.tsx";
+import { t } from "../../i18n/translate.ts";
 import { roleLabel } from "../../lib/labels.ts";
 import type { LiveBlock } from "../../types.ts";
 import { Thinking, thinkingFoldId } from "./Thinking.tsx";
@@ -9,9 +10,9 @@ export function LiveMessage(props: { id: string; block: LiveBlock; thinkingScrol
     <article
       data-message-id={props.id}
       class={`msg msg-${props.block.role === "user" ? "user" : "assistant"} live`}
-      title={`流式块 rev ${props.block.rev}`}
+      title={t("Streamed block, rev {rev}", { rev: props.block.rev })}
     >
-      <span class="sr-only">{roleLabel(props.block.role)}：</span>
+      <span class="sr-only">{t("{role}:", { role: roleLabel(props.block.role) })}</span>
       <Thinking
         reasoning={props.block.reasoning}
         live

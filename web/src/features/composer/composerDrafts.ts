@@ -1,5 +1,6 @@
 import { createSignal } from "solid-js";
-import { LocalDrafts } from "./localDrafts.ts";
+import { t } from "../../i18n/translate.ts";
+import { DRAFT_TOO_LONG, LocalDrafts } from "./localDrafts.ts";
 
 export interface SubmittedDraft {
   session: string | undefined;
@@ -29,9 +30,9 @@ export class ComposerDrafts {
       if (this.storage) fn(this.storage);
     } catch (e) {
       this.onError?.(
-        e instanceof Error && e.message.startsWith("草稿超过")
+        e instanceof Error && e.message === DRAFT_TOO_LONG
           ? e.message
-          : "本机草稿存储不可用，请检查浏览器权限和空间。",
+          : t("Drafts cannot be saved on this device. Check the permissions and the free space of the browser."),
       );
     }
   }
@@ -74,7 +75,7 @@ export class ComposerDrafts {
 
   enableLocal(enabled: boolean) {
     if (!this.storage) {
-      this.onError?.("无法使用本机草稿存储。");
+      this.onError?.(t("Drafts cannot be saved on this device."));
       return;
     }
     this.withFlushedStore((db) => {

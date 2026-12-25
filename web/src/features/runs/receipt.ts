@@ -1,18 +1,19 @@
+import { locale, t } from "../../i18n/translate.ts";
 import type { HarnessRpcClient } from "../../rpc/client.ts";
 import type { RunReceipt, TokenField } from "../../rpc/wire.ts";
 
 export const RUN_RECEIPT_METHOD = "usage.receipt";
 
 export const RECEIPT_TOKEN_FIELDS: ReadonlyArray<readonly [TokenField, string]> = [
-  ["input_uncached", "未缓存输入"],
-  ["cache_read", "缓存读取"],
-  ["cache_write", "缓存写入"],
-  ["cache_write_5m", "其中 5 分钟写入"],
-  ["cache_write_1h", "其中 1 小时写入"],
-  ["cache_write_30m", "其中 30 分钟写入"],
-  ["cache_write_12h", "其中 12 小时写入"],
-  ["output", "输出"],
-  ["reasoning", "其中思考输出"],
+  ["input_uncached", t("Input, not cached")],
+  ["cache_read", t("Read from the cache")],
+  ["cache_write", t("Written to the cache")],
+  ["cache_write_5m", t("of this for 5 minutes")],
+  ["cache_write_1h", t("of this for 1 hour")],
+  ["cache_write_30m", t("of this for 30 minutes")],
+  ["cache_write_12h", t("of this for 12 hours")],
+  ["output", t("Output")],
+  ["reasoning", t("of this for thinking")],
 ];
 
 export async function readRunReceipt(
@@ -27,12 +28,12 @@ export async function readRunReceipt(
     receipt.run_id !== runId ||
     receipt.scope !== "main_requests_only"
   )
-    throw new Error("用量明细的版本或所属回合不匹配");
+    throw new Error(t("The usage details have another version or belong to another turn"));
   return receipt;
 }
 
 export const receiptTokens = (value: number | null | undefined): string =>
-  typeof value === "number" && Number.isFinite(value) && value >= 0 ? value.toLocaleString("zh-CN") : "未知";
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? value.toLocaleString(locale) : t("Unknown");
 
 export function receiptBillingProfile(profile: string | null | undefined): string {
   switch (profile) {
@@ -41,11 +42,11 @@ export function receiptBillingProfile(profile: string | null | undefined): strin
     case "anthropic_api":
       return "Anthropic API";
     case "claude_subscription":
-      return "Claude 订阅";
+      return t("Claude subscription");
     case "chatgpt_subscription":
-      return "ChatGPT 订阅";
+      return t("ChatGPT subscription");
     default:
-      return "计费口径未知";
+      return t("Billing unknown");
   }
 }
 

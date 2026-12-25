@@ -1,5 +1,6 @@
 import { type JSX, Show } from "solid-js";
 import { Fold } from "../../components/Fold.tsx";
+import { t } from "../../i18n/translate.ts";
 import { ChatImageThumbs } from "../attachments/ChatImageThumbs.tsx";
 import { chatImagePreviewOn } from "../attachments/gallery.ts";
 import { isToolFailed, isToolRunning, type ToolData } from "./toolCalls.ts";
@@ -89,7 +90,7 @@ export function ToolBodyEnd(props: { tool: ToolData; label: string }) {
     <>
       <ToolImages tool={props.tool} label={props.label} inBody />
       <Show when={props.tool.output_truncated}>
-        <p class="muted">显示摘要，完整输出保存在工具记录中</p>
+        <p class="muted">{t("This is a summary. The full output is kept in the log of the tool")}</p>
       </Show>
     </>
   );

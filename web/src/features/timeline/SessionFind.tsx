@@ -1,4 +1,5 @@
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import type { DurableEvent, LiveBlock, TimelineMessage } from "../../types.ts";
 import { turnFlow } from "./turnFlow.ts";
 import { revealMessage } from "./WindowSlot.tsx";
@@ -76,7 +77,7 @@ export function SessionFind(props: { rows: FindRow[]; close: () => void }) {
       class="session-find"
       ref={bar}
       role="search"
-      aria-label="会话内查找"
+      aria-label={t("Find in this session")}
       onKeyDown={(e) => {
         if (e.isComposing) return;
         if (e.key === "Escape") {
@@ -90,8 +91,8 @@ export function SessionFind(props: { rows: FindRow[]; close: () => void }) {
       }}
     >
       <input
-        aria-label="查找已加载的消息"
-        placeholder="查找已加载的消息"
+        aria-label={t("Find in the loaded messages")}
+        placeholder={t("Find in the loaded messages")}
         onInput={(e) => {
           setIndex(0);
           setQuery(e.currentTarget.value);
@@ -100,13 +101,19 @@ export function SessionFind(props: { rows: FindRow[]; close: () => void }) {
       <span role="status">
         {current() + 1}/{hits().length}
       </span>
-      <button type="button" class="icon-btn" aria-label="上一个" disabled={!hits().length} onClick={() => move(-1)}>
+      <button
+        type="button"
+        class="icon-btn"
+        aria-label={t("Previous")}
+        disabled={!hits().length}
+        onClick={() => move(-1)}
+      >
         ↑
       </button>
-      <button type="button" class="icon-btn" aria-label="下一个" disabled={!hits().length} onClick={() => move(1)}>
+      <button type="button" class="icon-btn" aria-label={t("Next")} disabled={!hits().length} onClick={() => move(1)}>
         ↓
       </button>
-      <button type="button" class="icon-btn" aria-label="关闭查找" onClick={props.close}>
+      <button type="button" class="icon-btn" aria-label={t("Close the search")} onClick={props.close}>
         ×
       </button>
     </div>

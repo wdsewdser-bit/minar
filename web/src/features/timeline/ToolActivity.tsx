@@ -1,5 +1,6 @@
 import { createEffect, createMemo, createSignal, onCleanup, Show } from "solid-js";
 import { KeyedFor } from "../../components/KeyedFor.tsx";
+import { t } from "../../i18n/translate.ts";
 import { visibleClock } from "../../lib/visibility.ts";
 import type { DurableEvent } from "../../types.ts";
 import { ReportLine } from "./ReportLine.tsx";
@@ -27,7 +28,7 @@ export function ToolActivity(props: {
     onCleanup(() => id());
   });
   return (
-    <section class="tool-activity" aria-label="工具调用">
+    <section class="tool-activity" aria-label={t("Tool calls")}>
       <KeyedFor each={rows()} by={(row) => row.id}>
         {(row) => (
           <Show

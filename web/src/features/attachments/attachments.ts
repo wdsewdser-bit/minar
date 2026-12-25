@@ -22,13 +22,16 @@ export function fileError(file: Pick<File, "size" | "type" | "name">): string | 
   return undefined;
 }
 
+/** A message with pictures can still be sent then. */
+export const PICTURES_LEFT_OUT = "图片未送达：AGY 未开网关时会跳过图片（文字和文件仍可发送）";
+
 export function visionNotice(
   kind: string,
   _model: string,
   supports?: boolean,
   agyGateway?: boolean,
 ): string | undefined {
-  if (kind === "agy" && !agyGateway) return "图片未送达：AGY 未开网关时会跳过图片（文字和文件仍可发送）";
+  if (kind === "agy" && !agyGateway) return PICTURES_LEFT_OUT;
   if (supports === false) return "当前模型不支持看图，请更换支持视觉的模型后再发送";
   return undefined;
 }
