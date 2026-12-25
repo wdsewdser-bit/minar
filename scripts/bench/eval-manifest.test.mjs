@@ -1,30 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { createDatabase } from "../test/database.mjs";
+import { tempFolder } from "../test/resources.mjs";
 import { compare, observe, plan } from "./eval-manifest.mjs";
 
 const script = fileURLToPath(new URL("./eval-manifest.mjs", import.meta.url));
-const migrationDir = fileURLToPath(new URL("../../crates/store/migrations/", import.meta.url));
-const migrationSql = fs
-  .readdirSync(migrationDir)
-  .filter((f) => f.endsWith(".sql"))
-  .sort()
-  .map((f) => {
-    const sql = fs.readFileSync(path.join(migrationDir, f), "utf8");
-    // Match the session rebuild in crates/store/src/migrate.rs: keep views
-    // referencing session while its replacement has a temporary table name.
-    return f === "0032_thinking_persistent.sql"
-      ? "PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;\n" +
-          sql +
-          "\nPRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;"
-      : sql;
-  })
-  .join("\n");
 const ROOT_SESSION = "ses_local_should_not_appear";
 const spec = (on = false) => ({
   task_id: "tinyledger-v6s",
@@ -42,9 +27,8 @@ const spec = (on = false) => ({
   usd_per_million: { input_uncached: 3, cache_read: 0.3, cache_write_5m: 3.75, cache_write_1h: 6, output_total: 15 },
 });
 
-function fixture(t, { on = false, route = "claude-sonnet-fixture", cache = "split", child = false } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "minar-eval-manifest-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+function fixture({ on = false, route = "claude-sonnet-fixture", cache = "split", child = false } = {}) {
+  const root = tempFolder("minar-eval-manifest-");
   for (const folder of ["environment", "tests"]) fs.mkdirSync(path.join(root, folder));
   for (const [name, value] of Object.entries({
     "task.toml": "[task]",
@@ -56,11 +40,7 @@ function fixture(t, { on = false, route = "claude-sonnet-fixture", cache = "spli
     fs.writeFileSync(path.join(root, name), value);
   }
   const dbFile = path.join(root, "private.sqlite");
-  const db = new DatabaseSync(dbFile);
-  // A fixture need not survive a power loss, and the migrations wait for the disk at every statement.
-  db.exec("PRAGMA synchronous=OFF");
-  db.exec(migrationSql);
-  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
+  const db = createDatabase(dbFile);
   db.exec("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES('w','/secret/private/task','w',0)");
   db.prepare("INSERT INTO stream(id,kind) VALUES(?,'session')").run(ROOT_SESSION);
   db.prepare(`INSERT INTO session(id,workspace_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
@@ -91,9 +71,9 @@ function fixture(t, { on = false, route = "claude-sonnet-fixture", cache = "spli
 
 const actual = (f, planned = plan(f)) => observe({ ...f, planned });
 
-test("same controls and one observed feature change produce deterministic pair fingerprints", async (t) => {
-  const a = fixture(t),
-    b = fixture(t, { on: true });
+test("same controls and one observed feature change produce deterministic pair fingerprints", async () => {
+  const a = fixture(),
+    b = fixture({ on: true });
   const before = fs.readFileSync(a.dbFile);
   const base = await actual(a),
     candidate = await actual(b);
@@ -114,9 +94,9 @@ test("same controls and one observed feature change produce deterministic pair f
   assert.doesNotMatch(JSON.stringify(base), /private|synthetic-secret|ses_local|\.sqlite|instruction\.md/);
 });
 
-test("rejects different grader, cache TTL, window, price, route, missing expected flip and plan drift", async (t) => {
-  const a = fixture(t),
-    b = fixture(t, { on: true });
+test("rejects different grader, cache TTL, window, price, route, missing expected flip and plan drift", async () => {
+  const a = fixture(),
+    b = fixture({ on: true });
   const base = await actual(a);
   for (const [changes, key] of [
     [{ cache_ttl_secs: 3600 }, "cache_ttl_secs"],
@@ -137,34 +117,34 @@ test("rejects different grader, cache TTL, window, price, route, missing expecte
   assert.ok(pair.differences.includes("grader_digest"));
   assert.equal(pair.comparable, false);
 
-  const wrong = await actual(fixture(t, { on: true, route: "different-model" }));
+  const wrong = await actual(fixture({ on: true, route: "different-model" }));
   assert.ok(wrong.evidence.issues.includes("unexpected_or_missing_route"));
   assert.equal(wrong.evidence.metrics.normalized_usd_by_component, null);
   assert.equal(compare(base, wrong, "feature:receipt_facts").comparable, false);
   assert.equal(compare(base, base, "feature:receipt_facts").comparable, false);
 });
 
-test("unknown or partial costs stay unknown; excludes child sessions, known config drift and edited manifests", async (t) => {
-  const base = await actual(fixture(t));
-  const f = fixture(t, { on: true });
+test("unknown or partial costs stay unknown; excludes child sessions, known config drift and edited manifests", async () => {
+  const base = await actual(fixture());
+  const f = fixture({ on: true });
   const planOn = plan(f);
   const configMismatch = await actual({ ...f, spec: spec(false) }, planOn);
   assert.ok(configMismatch.evidence.issues.includes("features_drift"));
   for (const cache of ["unknown", "partial"]) {
-    const row = await actual(fixture(t, { on: true, cache }));
+    const row = await actual(fixture({ on: true, cache }));
     assert.equal(row.evidence.metrics.normalized_usd_by_component, null);
     assert.ok(row.evidence.metrics.unknown_or_partial_rows + row.evidence.metrics.unknown_cache_split_rows);
     assert.equal(compare(base, row, "feature:receipt_facts").comparable, true);
   }
-  const child = await actual(fixture(t, { on: true, child: true }));
+  const child = await actual(fixture({ on: true, child: true }));
   assert.ok(child.evidence.issues.includes("not_single_root_session"));
   assert.equal(compare(base, child, "feature:receipt_facts").comparable, false);
   assert.throws(() => compare(base, { ...child, fingerprint: "0".repeat(64) }, "stage"), /fingerprint mismatch/);
   assert.throws(() => compare(planOn, child, "stage"), /actual manifest/);
 });
 
-test("CLI plan does not need SQLite; actual and compare are offline and enforce non-comparable exit status", (t) => {
-  const f = fixture(t);
+test("CLI plan does not need SQLite; actual and compare are offline and enforce non-comparable exit status", () => {
+  const f = fixture();
   const specFile = path.join(f.task, "local-spec.json");
   const planFile = path.join(f.task, "local-plan.json");
   const actualFile = path.join(f.task, "local-actual.json");
@@ -194,9 +174,9 @@ test("CLI plan does not need SQLite; actual and compare are offline and enforce 
   assert.equal(JSON.parse(outcome.stdout).comparable, false);
 });
 
-test("an omitted feature or different commit label alone is not an observed change", async (t) => {
-  const a = fixture(t),
-    b = fixture(t);
+test("an omitted feature or different commit label alone is not an observed change", async () => {
+  const a = fixture(),
+    b = fixture();
   const base = await actual(a);
   const omitted = await actual({ ...b, spec: { ...b.spec, features: {} } });
   assert.equal(compare(base, omitted, "feature:receipt_facts").comparable, false);
@@ -223,8 +203,8 @@ test("an omitted feature or different commit label alone is not an observed chan
   );
 });
 
-test("offline response evidence is separate from aggregate usage, raw IDs and HTTP attempts", async (t) => {
-  const f = fixture(t);
+test("offline response evidence is separate from aggregate usage, raw IDs and HTTP attempts", async () => {
+  const f = fixture();
   const db = new DatabaseSync(f.dbFile);
   const sample = {
     key: "a".repeat(64),
@@ -270,14 +250,14 @@ test("offline response evidence is separate from aggregate usage, raw IDs and HT
   assert.equal(m.responses.samples[1].kind, "no_tool");
   assert.deepEqual(m.responses.markers, [{ kind: "window", at_ms: 50 }]);
   assert.doesNotMatch(JSON.stringify(manifest), /anonymous-|private text|a{64}|b{64}/);
-  assert.equal((await actual(fixture(t))).evidence.metrics.responses.observed, null);
+  assert.equal((await actual(fixture())).evidence.metrics.responses.observed, null);
 });
 
-test("launch captures only allowlisted controls and a unique grader result; repeated pairs reject overlaps and duplicates", async (t) => {
+test("launch captures only allowlisted controls and a unique grader result; repeated pairs reject overlaps and duplicates", async () => {
   const { startLaunch, finishLaunch } = await import("./eval-launch.mjs");
   const { repeat } = await import("./eval-manifest.mjs");
-  const a = fixture(t),
-    b = fixture(t, { on: true });
+  const a = fixture(),
+    b = fixture({ on: true });
   const trial = async (f, n, start, score) => {
     const out = path.join(f.task, "run-" + n);
     const jobs = path.join(out, "jobs");
@@ -369,9 +349,9 @@ test("runner dry run never invokes a provider; both transports use mounted files
   }
 });
 
-test("blank readings stay unknown; an ungraded retry invalidates even one successful reward", async (t) => {
+test("blank readings stay unknown; an ungraded retry invalidates even one successful reward", async () => {
   const { startLaunch, finishLaunch } = await import("./eval-launch.mjs");
-  const f = fixture(t),
+  const f = fixture(),
     out = path.join(f.task, "blank"),
     jobs = path.join(out, "jobs");
   const row = startLaunch(
