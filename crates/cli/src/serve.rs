@@ -268,7 +268,7 @@ fn configure(options: &mut ServeOptions, config_file: &Path, takes_over: bool) -
 
 /// Child processes and connections belong to the keeper, so that they outlive this server.
 fn work_through_keeper(registry: &ProviderRegistry, endpoint: String, replaceable: bool) -> CliResult {
-    registry.set_keeper_processes(Arc::new(hot_process::ProcessClient(endpoint.clone())))?;
+    registry.set_keeper_processes(Arc::new(hot_process::ProcessClient::new(endpoint.clone())))?;
     registry.set_keeper_http(Arc::new(hot_http::HttpClient(endpoint.clone())));
     registry.set_keeper_agy_gateway(Arc::new(hot_http::AgyGatewayClient(endpoint.clone())));
     if replaceable {

@@ -187,26 +187,8 @@ impl KeeperHttpClient for HttpClient {
         let endpoint = self.0.clone();
         Box::pin(async move {
             let cmd = json!({"op":"http_attach","stream_id":stream_id,"from_offset":from_offset});
-            let mut link = tokio::time::timeout(Duration::from_secs(20), async {
-                let mut link = BufReader::new(hot_ipc::connect(&endpoint).await?);
-                let mut bytes = serde_json::to_vec(&cmd).map_err(io::Error::other)?;
-                bytes.push(b'\n');
-                link.get_mut().write_all(&bytes).await?;
-                link.get_mut().flush().await?;
-                let mut line = String::new();
-                link.read_line(&mut line).await?;
-                let reply: Value = serde_json::from_str(&line).map_err(io::Error::other)?;
-                if reply["ok"] != true {
-                    return Err(io::Error::other(reply["error"].as_str().unwrap_or("keeper rejected http_attach")));
-                }
-                Ok::<_, io::Error>(link)
-            })
-            .await
-            .map_err(|_| ProviderError::Transport {
-                message: "keeper http_attach response deadline".to_owned(),
-                retryable: false,
-            })?
-            .map_err(|e| ipc_err("http_attach", e))?;
+            let (mut link, _) =
+                hot::open_link(hot::ANSWER_LIMIT, &endpoint, &cmd).await.map_err(|e| ipc_err("http_attach", e))?;
 
             let (tx, rx) = mpsc::channel::<KeeperHttpFrame>(256);
             tokio::spawn(async move {
