@@ -35,12 +35,7 @@ function Owners {
     return $result
 }
 function Health {
-    try {
-        $request = [Net.HttpWebRequest]::Create("http://127.0.0.1:$Port/healthz")
-        $request.Proxy = $null; $request.Timeout = 2000
-        $response = $request.GetResponse()
-        try { $reader = New-Object IO.StreamReader($response.GetResponseStream()); return ($reader.ReadToEnd() | ConvertFrom-Json) } finally { $response.Dispose() }
-    } catch { return $null }
+    try { return (Read-HarnessHealth $Port 2000 | ConvertFrom-Json) } catch { return $null }
 }
 function ShowStatus($owners) {
     if ($owners.Count -eq 0) { Say "Harness ($Port) 未运行"; return }

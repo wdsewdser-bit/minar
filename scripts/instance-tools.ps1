@@ -72,9 +72,9 @@ function Wait-HarnessPortBindable([int]$InstancePort, [int]$TimeoutSeconds = 30)
         Start-Sleep -Milliseconds 200
     }
 }
-function Test-HarnessResponsive([int]$InstancePort, [int]$TimeoutMs = 3000) {
-    # One real /healthz request with a hard timeout. A brain that holds the port but is
-    # deadlocked accepts the connection and never answers, so a bound port is not health.
+# The text that /healthz answers with status 200, or $null when no such answer comes in time. A server that is
+# deadlocked holds the port and accepts connections without ever answering: a port in use is not a healthy server.
+function Read-HarnessHealth([int]$InstancePort, [int]$TimeoutMs) {
     $response = $null
     try {
         $request = [Net.HttpWebRequest]::Create("http://127.0.0.1:$InstancePort/healthz")
@@ -83,11 +83,19 @@ function Test-HarnessResponsive([int]$InstancePort, [int]$TimeoutMs = 3000) {
         $request.Timeout = $TimeoutMs
         $request.ReadWriteTimeout = $TimeoutMs
         $response = $request.GetResponse()
-        return ([int]$response.StatusCode -eq 200)
-    } catch {
+        if ([int]$response.StatusCode -ne 200) { return $null }
+        $reader = New-Object IO.StreamReader($response.GetResponseStream())
+        try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+    } catch [Net.WebException] {
+        # .NET allows two connections to an address: an error answer that stays open blocks the next requests.
         if ($_.Exception.Response) { $_.Exception.Response.Dispose() }
-        return $false
+        return $null
+    } catch {
+        return $null
     } finally { if ($response) { $response.Dispose() } }
+}
+function Test-HarnessResponsive([int]$InstancePort, [int]$TimeoutMs = 3000) {
+    return $null -ne (Read-HarnessHealth $InstancePort $TimeoutMs)
 }
 function Get-HarnessListenerIds([int]$InstancePort) {
     # Do not suppress provider/access errors: a failed inspection must not mean 'port free'.
@@ -130,28 +138,16 @@ function Wait-HarnessHealth($Running, [int]$InstancePort, [int]$TimeoutSeconds, 
     do {
         $Running.process.Refresh()
         if ($Running.process.HasExited) { throw "Process exited ($($Running.process.ExitCode)); see $($Running.stderr)" }
-        $uri = "http://127.0.0.1:$InstancePort/healthz"
-        $response = $null
-        try {
-            $request = [Net.HttpWebRequest]::Create($uri)
-            $request.Proxy = $null
-            $request.AllowAutoRedirect = $false
-            $request.Timeout = 500
-            $request.ReadWriteTimeout = 500
-            $response = $request.GetResponse()
-            if ([int]$response.StatusCode -eq 200) {
-                $reader = New-Object IO.StreamReader($response.GetResponseStream())
-                try { $health = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
-                if ($health.ok -eq $true -and $health.protocol_major -eq 1) {
-                    if ($ExpectedCommit -and $health.backend_commit -ne $ExpectedCommit) {
-                        throw "Health build mismatch: expected $ExpectedCommit, got $($health.backend_commit)"
-                    }
-                    return $health
+        $text = Read-HarnessHealth $InstancePort 500
+        if ($text) {
+            $health = $text | ConvertFrom-Json
+            if ($health.ok -eq $true -and $health.protocol_major -eq 1) {
+                if ($ExpectedCommit -and $health.backend_commit -ne $ExpectedCommit) {
+                    throw "Health build mismatch: expected $ExpectedCommit, got $($health.backend_commit)"
                 }
+                return $health
             }
-        } catch [Net.WebException] {
-            if ($_.Exception.Response) { $_.Exception.Response.Dispose() }
-        } finally { if ($response) { $response.Dispose() } }
+        }
         Start-Sleep -Milliseconds 100
     } while ($deadline.Elapsed.TotalSeconds -lt $TimeoutSeconds)
     throw "Health check timed out; see $($Running.stderr)"
