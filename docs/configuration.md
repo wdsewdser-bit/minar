@@ -25,7 +25,7 @@ The columns show the three presets: `ultra_saver` (`Save context`, the default),
 |---|---|---|---|---|
 | `tool_surface_mode`<br>`Tool surface` | compact_2 | classic_tools | classic_tools | `compact_2` gives the model `run_code` and a few control tools; `classic_tools` lists every tool |
 | `enable_skeletal_handoff`<br>`New windows for long conversations` | on | on | off | Compress old history and continue in a new window when the context fills up |
-| `enable_claude_in_turn_handoff`<br>`New windows inside a Claude turn` | on | on | on | Let a long Claude turn change windows between two tool calls. Needs `enable_skeletal_handoff` |
+| `enable_in_turn_handoff`<br>`New windows inside a turn` | on | on | on | Let a long turn change windows between two tool calls. Needs `enable_skeletal_handoff` |
 | `handoff_soft_remind_percent`<br>`Reminder before a new window (%)` | empty | empty | empty | When to start asking for a handoff, 10 to 95. Empty means 75 on Claude and 65 elsewhere |
 | `handoff_force_percent`<br>`Automatic new window (%)` | empty | empty | empty | The upper handoff line, 15 to 99 and above the soft one. Empty means 90 on Claude and 75 elsewhere |
 | `image_ttl_turns`<br>`Turns whose images are kept` | 3 | 3 | 3 | Turns an unpinned image survives when the window changes |
@@ -129,12 +129,19 @@ already running. Every API provider also reads the variable that you name in its
 | `HARNESS_CLAUDE_API_KEY_FILE` | | File with an API key. Claude is then billed through the API, not the subscription |
 | `HARNESS_CLAUDE_OAUTH_TOKEN_FILE` | | File with an OAuth token. Set only one of these two |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Claude's own directory; Minar follows it |
-| `HARNESS_CLAUDE_HANDOFF_LIMIT_TOKENS` | the session's context limit | Context size that handoff is measured against |
-| `HARNESS_CLAUDE_HANDOFF_THRESHOLDS` | `{"hint":0.5,"urge":0.75,"force":0.9}` | Handoff lines as JSON. The two percentages in Settings win. Invalid values are ignored |
-| `HARNESS_CLAUDE_HANDOFF_COOLDOWN_REQUESTS` | 30 | Another handoff is possible after this many requests. 0 turns the wait off |
-| `HARNESS_CLAUDE_HANDOFF_COOLDOWN_TOKENS` | 60000 | Or after the context has grown by this many tokens, whichever comes first |
-| `HARNESS_CLAUDE_HANDOFF_COST_HINT_TOKENS` | 0 (off) | Experiment: mention the cost of a large context from this size on |
-| `HARNESS_CLAUDE_ECONOMIC_HANDOFF` | off | Experiment: decide by cost when to change the window. See [Window design](development/window-design.md) |
+
+### Context windows
+
+These hold for every channel. Older names that begin with `HARNESS_CLAUDE_` instead of `HARNESS_` still work.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `HARNESS_HANDOFF_LIMIT_TOKENS` | the session's context limit | Context size that handoff is measured against |
+| `HARNESS_HANDOFF_THRESHOLDS` | `{"hint":0.5,"urge":0.75,"force":0.9}` | Handoff lines as JSON. The two percentages in Settings win. Invalid values are ignored |
+| `HARNESS_HANDOFF_COOLDOWN_REQUESTS` | 30 | Another handoff is possible after this many requests. 0 turns the wait off |
+| `HARNESS_HANDOFF_COOLDOWN_TOKENS` | 60000 | Or after the context has grown by this many tokens, whichever comes first |
+| `HARNESS_HANDOFF_COST_HINT_TOKENS` | 0 (off) | Experiment: mention the cost of a large context from this size on |
+| `HARNESS_ECONOMIC_HANDOFF` | off | Experiment, only on the Claude Agent SDK: decide by cost when to change the window. See [Window design](development/window-design.md) |
 
 ### Time limits
 

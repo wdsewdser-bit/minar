@@ -27,13 +27,13 @@ Two lines decide when it happens:
 | Line | Claude | Other channels | What happens there |
 |---|---|---|---|
 | `Reminder before a new window (%)` (soft) | 75% | 65% | The assistant is asked to write down its progress and to change windows at the next good moment |
-| `Automatic new window (%)` (upper) | 90% | 75% | Minar changes the window at the next safe point. While Claude is working on a turn, it asks Claude to do so, and does it itself only when the window is full |
+| `Automatic new window (%)` (upper) | 90% | 75% | Minar changes the window at the next safe point. While Claude or AGY is working on a turn, it asks the model to do so, and does it itself only when the turn is over or the window is full |
 
 You can change both [in the settings](configuration.md#feature-switches). Lower values make each step cheaper, but the assistant has to look up details
 more often. The tab `Context` of the inspector (`Ctrl+J`) shows how full the window is.
 
 You can also ask for it: "Write down your progress and continue in a new window." This makes sense when one part of the work is done and the next part
-needs little of what was said before. On AGY and with the interactive Claude CLI the assistant cannot do this itself.
+needs little of what was said before.
 
 [Window design](development/window-design.md) describes the exact rules.
 

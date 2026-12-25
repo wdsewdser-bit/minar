@@ -182,10 +182,10 @@ and the output. The tab `Context` of the inspector shows the cache hit rate of t
 ## Task constraint
 
 One rule that the assistant must keep in mind during the whole session, for example "Do not change the public API". Open `Task rules` below the input box, write
-up to 1,200 bytes (about 200 English words or 400 Chinese characters) and confirm with `Switch on`. Minar sends the text with every request of the main model,
-also after the context window has changed.
+up to 1,200 bytes (about 200 English words or 400 Chinese characters) and confirm with `Switch on`. Minar gives the text to the main model,
+and gives it again after the context window has changed.
 
-- It works with API providers and ChatGPT, not with Claude and AGY. Subagents do not receive it.
+- It works on every channel. Subagents do not receive it.
 - You can change or remove it while the session is idle.
 - It does not grant any permission.
 

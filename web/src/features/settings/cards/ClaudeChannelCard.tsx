@@ -77,7 +77,7 @@ export function ClaudeChannelCard(props: {
           <div class="row-l">
             <div class="row-d">
               {t(
-                "The interactive CLI offers only the tools of Harness, which still checks the rights. The tools of the CLI itself are off. It has no pictures, no messages into a running turn, no going back, no forks, no keeping warm, no cutting of the end and no new window inside a turn. Text appears once the transcript is written, the quota comes from the status line, and the list of models is fixed. The CLI may wrap long input in pasted_content, and input that starts with / ! # or @ is refused. An old session cannot move into or out of the separate folder of this CLI. Automatic use may be limited by the terms of service, and nobody can promise that it saves quota or stays available.",
+                "The interactive CLI offers only the tools of Harness, which still checks the rights. The tools of the CLI itself are off. You cannot send it pictures, and it has no messages into a running turn, no going back, no forks, no keeping warm and no cutting of the end. Text appears once the transcript is written, the quota comes from the status line, and the list of models is fixed. The CLI may wrap long input in pasted_content, and input that starts with / ! # or @ is refused. An old session cannot move into or out of the separate folder of this CLI. Automatic use may be limited by the terms of service, and nobody can promise that it saves quota or stays available.",
               )}
             </div>
           </div>

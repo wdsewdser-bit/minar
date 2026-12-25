@@ -1,4 +1,4 @@
-<!-- source: docs/development/window-design.md 28f6f3a9eb79 -->
+<!-- source: docs/development/window-design.md 26a26ad987fd -->
 
 [English](../../development/window-design.md)
 
@@ -14,7 +14,7 @@
 | [模型要求换窗时](#模型要求换窗时) | 笔记要新，等待时间要过，还要在安全点上 |
 | [新窗口从什么开始](#新窗口从什么开始) | 固定的顺序，固定的上限 |
 | [账本的字段](#账本的字段) | 写给下一个窗口的笔记 |
-| [一轮结束后继续](#一轮结束后继续) | Claude 可以自己接着做，最多三次 |
+| [一轮结束后继续](#一轮结束后继续) | 模型可以自己接着做，最多三次 |
 | [子代理](#子代理) | 连续两个窗口没有进展，工作就结束 |
 | [保住缓存](#保住缓存) | 窗口的开头从不改变 |
 | [实验](#实验) | 两个关闭着的功能，以及测量结果 |
@@ -30,13 +30,13 @@
 
 | 通道 | 对话由谁保存 | 哪里可以换窗 |
 |---|---|---|
-| API 供应商、ChatGPT | Minar。每个请求都带上全部消息 | 一批工具调用全部完成之后，以及两轮之间 |
+| API 供应商、ChatGPT、AGY 网关 | Minar。每个请求都带上全部消息 | 一批工具调用全部完成之后，以及两轮之间 |
 | Claude Agent SDK | Claude Code 程序，保存在它自己的会话里 | 同上。Minar 用交接文字打开第二个 Claude 会话，等它启动之后再放弃第一个 |
-| AGY、交互式 Claude CLI | 程序自己 | 只能在两轮之间 |
+| AGY、交互式 Claude CLI | 程序自己 | 同上。一轮进行中，只有模型要求时才换：它的程序结束，这一轮在新对话里继续，新对话以交接文字开头 |
 
 一批，是指一次回答里的所有工具调用。换窗绝不会发生在工具调用和它的结果之间。
 
-开关 `enable_claude_in_turn_handoff` 关掉 Claude 在一轮进行中的换窗，`enable_skeletal_handoff` 关掉所有换窗。详情见[配置](../configuration.md#功能开关)。
+开关 `enable_in_turn_handoff` 关掉后，每个通道上的一轮都留在自己的窗口里：模型不能要求换窗，只有窗口满了，或者供应商拒绝了请求，才会在这一轮结束之前换。`enable_skeletal_handoff` 关掉所有换窗。详情见[配置](../configuration.md#功能开关)。
 
 ## 什么时候换窗
 
@@ -54,7 +54,7 @@ Minar 拿最后一个请求的 token 数和会话的上下文上限比较。
 
 - **API 供应商和 ChatGPT**：如果笔记过时了，Minar 请模型补写一次，再放行一步，然后换窗。如果连一步的空间都没有，就立刻换。
 - **正在做一轮的 Claude**：Minar 请模型写笔记，但换不换由模型决定。只有到了上下文上限，Minar 才自己换。
-- **AGY、交互式 Claude CLI**：这一轮结束后换窗。
+- **AGY、交互式 Claude CLI**：Minar 请模型写笔记。模型没有要求换窗时，等这一轮结束后再换。
 
 下列情况也会换窗：
 
@@ -127,7 +127,7 @@ API 供应商和 ChatGPT 得到同样的部分，只是形式不同：用户的�
 
 ## 一轮结束后继续
 
-一轮结束时，工作可能还没有做完。模型可以用 `continue_after_turn: true` 请 Minar 在新窗口里继续。只有 Claude Agent SDK 上的主会话能这样做。
+一轮结束时，工作可能还没有做完。模型可以用 `continue_after_turn: true` 请 Minar 在新窗口里继续。每个通道上的主会话都能这样做，除非关掉了 `enable_in_turn_handoff`。
 
 一轮结束五秒后，Minar 开始下一轮。如果用户在这段时间里发了消息，就取消。要继续，这一轮必须成功，窗口必须超过提示线，账本必须是新的并且写了下一步，模型也不能以提问结尾。这样接连继续，最多三轮。从第二轮起，还必须真的换过窗，在新窗口里至少有一次工具调用成功，并且下一步和上次不同。
 
@@ -152,11 +152,11 @@ OpenAI 有一个特殊情况：对某些模型，`instructions` 字段里的文�
 
 ## 实验
 
-两个功能都是关闭的，要用[环境变量](../configuration.md#claude)打开。
+两个功能都是关闭的，要用[环境变量](../configuration.md#上下文窗口)打开。
 
-**按费用换窗**（`HARNESS_CLAUDE_ECONOMIC_HANDOFF=1`）：每完成一批工具调用，Minar 就比较两种费用：从缓存读旧窗口，和写入新窗口。只按一个请求计算，新窗口更便宜就换。在长的评测任务里，大约每 130,000 个 token 换一次。费用的变化在 4% 以内，模型的回答次数多了 32% 到 39%，任务大约多花 10 分钟。所以它是关闭的。
+**按费用换窗**（`HARNESS_ECONOMIC_HANDOFF=1`），只用于 Claude Agent SDK：每完成一批工具调用，Minar 就比较两种费用：从缓存读旧窗口，和写入新窗口。只按一个请求计算，新窗口更便宜就换。在长的评测任务里，大约每 130,000 个 token 换一次。费用的变化在 4% 以内，模型的回答次数多了 32% 到 39%，任务大约多花 10 分钟。所以它是关闭的。
 
-**提到费用**（`HARNESS_CLAUDE_HANDOFF_COST_HINT_TOKENS=100000`）：窗口达到这个大小，而且模型刚写过账本时，Minar 会提到开新窗口能节省输入，每个窗口只提一次。它自己绝不换窗。
+**提到费用**（`HARNESS_HANDOFF_COST_HINT_TOKENS=100000`）：窗口达到这个大小，而且模型刚写过账本时，Minar 会提到开新窗口能节省输入，每个窗口只提一次。它自己绝不换窗。
 
 要评价这样的功能，请用同样的模型、通道和 Minar 版本，把同一个任务运行多次来比较。先看质量，再看时间、窗口数和总费用。[评测工具](benchmarks-tools.md)能帮上忙。
 
@@ -166,8 +166,8 @@ OpenAI 有一个特殊情况：对某些模型，`instructions` 字段里的文�
 
 | 事件 | 含义 |
 |---|---|
-| `context.bridge_handoff` | Claude 在新窗口里继续 |
-| `context.api_window` | API 供应商或 ChatGPT 在一轮进行中换到新窗口 |
+| `context.bridge_handoff` | Claude Agent SDK 在新窗口里继续 |
+| `context.api_window` | 其他通道在一轮进行中换到新窗口 |
 | `context.activated` | 开始使用新的记忆塔，每个通道都有 |
 | `context.handoff_advised` | Minar 提醒了模型。来自上面的实验时，`level` 是 `cost` |
 | `context.handoff_rejected` | 等待时间还没过，附有剩余的部分 |

@@ -1,4 +1,4 @@
-<!-- source: docs/configuration.md ca77b77657fb -->
+<!-- source: docs/configuration.md c27929dd8bf1 -->
 
 [English](../configuration.md)
 
@@ -25,7 +25,7 @@
 |---|---|---|---|---|
 | `tool_surface_mode`<br>`工具面模式` | compact_2 | classic_tools | classic_tools | `compact_2` 只给模型 `run_code` 和几个控制工具；`classic_tools` 列出每个工具 |
 | `enable_skeletal_handoff`<br>`长对话自动换窗与历史压缩` | 开 | 开 | 关 | 上下文快满时压缩旧的历史，在新窗口里继续 |
-| `enable_claude_in_turn_handoff`<br>`Claude 回合内自动换窗` | 开 | 开 | 开 | Claude 的一轮很长时，可以在两次工具调用之间换窗。需要 `enable_skeletal_handoff` |
+| `enable_in_turn_handoff`<br>`回合内自动换窗` | 开 | 开 | 开 | 一轮很长时，可以在两次工具调用之间换窗。需要 `enable_skeletal_handoff` |
 | `handoff_soft_remind_percent`<br>`换窗软提醒阈值（%）` | 空 | 空 | 空 | 从什么时候开始请助手换窗，10 到 95。空表示 Claude 上 75，其他通道 65 |
 | `handoff_force_percent`<br>`自动换窗阈值（%）` | 空 | 空 | 空 | 换窗的上限，15 到 99，并且高于软提醒的值。空表示 Claude 上 90，其他通道 75 |
 | `image_ttl_turns`<br>`历史图片跨窗留存轮数` | 3 | 3 | 3 | 换窗时，没有钉住的图片能保留几轮 |
@@ -127,12 +127,19 @@ Minar 第一次启动时会写这个文件。设置页把供应商存在里面�
 | `HARNESS_CLAUDE_API_KEY_FILE` | | 存有 API 密钥的文件。设了以后，Claude 按 API 计费，不用订阅 |
 | `HARNESS_CLAUDE_OAUTH_TOKEN_FILE` | | 存有 OAuth 令牌的文件。这两个只能设一个 |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Claude 自己的目录，Minar 也用它 |
-| `HARNESS_CLAUDE_HANDOFF_LIMIT_TOKENS` | 会话的上下文上限 | 计算换窗比例时所用的上下文大小 |
-| `HARNESS_CLAUDE_HANDOFF_THRESHOLDS` | `{"hint":0.5,"urge":0.75,"force":0.9}` | 各条换窗线，JSON 格式。设置里的两个百分比优先。无效的值会被忽略 |
-| `HARNESS_CLAUDE_HANDOFF_COOLDOWN_REQUESTS` | 30 | 再过这么多次请求，才能再次换窗。0 表示不用等 |
-| `HARNESS_CLAUDE_HANDOFF_COOLDOWN_TOKENS` | 60000 | 或者上下文又增加了这么多 token，以先到的为准 |
-| `HARNESS_CLAUDE_HANDOFF_COST_HINT_TOKENS` | 0（关） | 实验：上下文达到这个大小后，提示它的费用 |
-| `HARNESS_CLAUDE_ECONOMIC_HANDOFF` | 关 | 实验：按费用决定什么时候换窗。见[窗口设计](development/window-design.md) |
+
+### 上下文窗口
+
+对每个通道都有效。以 `HARNESS_CLAUDE_` 开头的旧名字（现在是 `HARNESS_`）仍然可用。
+
+| 变量 | 默认值 | 作用 |
+|---|---|---|
+| `HARNESS_HANDOFF_LIMIT_TOKENS` | 会话的上下文上限 | 计算换窗比例时所用的上下文大小 |
+| `HARNESS_HANDOFF_THRESHOLDS` | `{"hint":0.5,"urge":0.75,"force":0.9}` | 各条换窗线，JSON 格式。设置里的两个百分比优先。无效的值会被忽略 |
+| `HARNESS_HANDOFF_COOLDOWN_REQUESTS` | 30 | 再过这么多次请求，才能再次换窗。0 表示不用等 |
+| `HARNESS_HANDOFF_COOLDOWN_TOKENS` | 60000 | 或者上下文又增加了这么多 token，以先到的为准 |
+| `HARNESS_HANDOFF_COST_HINT_TOKENS` | 0（关） | 实验：上下文达到这个大小后，提示它的费用 |
+| `HARNESS_ECONOMIC_HANDOFF` | 关 | 实验，只用于 Claude Agent SDK：按费用决定什么时候换窗。见[窗口设计](development/window-design.md) |
 
 ### 时间限制
 

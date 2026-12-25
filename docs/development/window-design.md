@@ -13,7 +13,7 @@ This page explains the rules by which Minar starts a new context window, what th
 | [When the model asks for it](#when-the-model-asks-for-it) | Fresh notes, a waiting time and a safe point |
 | [What the new window starts with](#what-the-new-window-starts-with) | A fixed order with fixed limits |
 | [Ledger fields](#ledger-fields) | The notes that are written for the next window |
-| [Continuing after the turn](#continuing-after-the-turn) | Claude can go on by itself, up to three times |
+| [Continuing after the turn](#continuing-after-the-turn) | The model can go on by itself, up to three times |
 | [Subagents](#subagents) | Two windows without progress end the work |
 | [Keeping the cache](#keeping-the-cache) | The beginning of a window never changes |
 | [Experiments](#experiments) | Two functions that are off, and what was measured |
@@ -32,13 +32,14 @@ of the work is done.
 
 | Channel | Who keeps the conversation | Where the window can change |
 |---|---|---|
-| API providers, ChatGPT | Minar. It sends all messages with every request | After a complete round of tool calls, and between two turns |
+| API providers, ChatGPT, AGY gateway | Minar. It sends all messages with every request | After a complete round of tool calls, and between two turns |
 | Claude Agent SDK | The program Claude Code, in a session of its own | The same places. Minar opens a second Claude session with the handoff text and drops the first one when the second has started |
-| AGY, interactive Claude CLI | The program itself | Only between two turns |
+| AGY, interactive Claude CLI | The program itself | The same places. During a turn only when the model asks: its program ends, and the turn goes on in a new conversation that begins with the handoff text |
 
 A round is all tool calls of one answer. The window never changes between a tool call and its result.
 
-The switch `enable_claude_in_turn_handoff` turns off changes inside a Claude turn, `enable_skeletal_handoff` turns off all changes.
+The switch `enable_in_turn_handoff` keeps a turn in its window, on every channel. The model cannot ask for a new one then, and only a full window or a request
+that the provider refused still changes it before the turn is over. `enable_skeletal_handoff` turns off all changes.
 [Configuration](../configuration.md#feature-switches) has the details.
 
 ## When a window changes
@@ -58,7 +59,7 @@ What happens at the upper line depends on the channel:
 - **API providers and ChatGPT.** If the notes are out of date, Minar asks for them once and lets one more step pass. Then it changes the window. If there
   is no room for another step, it changes at once.
 - **Claude during a turn.** Minar asks for the notes, but the model decides. Minar changes the window itself only when the limit is reached.
-- **AGY, interactive Claude CLI.** The window changes when the turn has ended.
+- **AGY, interactive Claude CLI.** Minar asks for the notes. If the model does not ask for a new window, it changes when the turn has ended.
 
 A window also changes in these cases:
 
@@ -139,8 +140,8 @@ for word.
 
 ## Continuing after the turn
 
-A turn can end while work is left. With `continue_after_turn: true` the model asks Minar to go on in a new window. This exists for main sessions on the
-Claude Agent SDK only.
+A turn can end while work is left. With `continue_after_turn: true` the model asks Minar to go on in a new window. Main sessions on
+every channel can do this, unless `enable_in_turn_handoff` is off.
 
 Five seconds after the end of the turn, Minar starts the next one. A message from the user during this time cancels it. Minar goes on only if the turn
 succeeded, the window is above the hint line, the ledger is fresh and has a next step, and the model did not end with a question. One chain has at most
@@ -171,13 +172,13 @@ See [Channels](../channels.md#openai-standing-instructions).
 
 ## Experiments
 
-Both functions are off. The [environment variables](../configuration.md#claude) turn them on.
+Both functions are off. The [environment variables](../configuration.md#context-windows) turn them on.
 
-**Change by cost** (`HARNESS_CLAUDE_ECONOMIC_HANDOFF=1`). After each round, Minar compares reading the old window from the cache with writing a new one,
+**Change by cost** (`HARNESS_ECONOMIC_HANDOFF=1`), only on the Claude Agent SDK. After each round, Minar compares reading the old window from the cache with writing a new one,
 for a single request, and changes when the new one is cheaper. In long benchmark tasks this happened about every 130,000 tokens. The cost stayed within 4%,
 the model needed 32 to 39% more responses, and the tasks took about 10 minutes longer. That is why it is off.
 
-**Mention the cost** (`HARNESS_CLAUDE_HANDOFF_COST_HINT_TOKENS=100000`). When the window has reached this size and the model has just written to the
+**Mention the cost** (`HARNESS_HANDOFF_COST_HINT_TOKENS=100000`). When the window has reached this size and the model has just written to the
 ledger, Minar mentions once per window that a new window would save input. It never changes the window by itself.
 
 To judge such a function, compare runs of the same task with the same model, channel and version of Minar. Look at the quality first, then at the time, the
@@ -189,8 +190,8 @@ These events are stored with the session:
 
 | Event | Meaning |
 |---|---|
-| `context.bridge_handoff` | Claude continues in a new window |
-| `context.api_window` | An API provider or ChatGPT continues in a new window during a turn |
+| `context.bridge_handoff` | The Claude Agent SDK continues in a new window |
+| `context.api_window` | Another channel continues in a new window during a turn |
 | `context.activated` | A new memory tower is in use, on every channel |
 | `context.handoff_advised` | Minar reminded the model. `level` is `cost` for the experiment above |
 | `context.handoff_rejected` | The waiting time was not over, with the rest of it |
