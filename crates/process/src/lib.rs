@@ -49,6 +49,15 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     cmd
 }
 
+/// The exit code of a process. If a signal ended it, that is 128 plus the number of the signal, as shells report it.
+pub fn exit_code(status: std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return Some(128 + signal);
+    }
+    status.code()
+}
+
 /// Resolve a program name typed by the user. Windows starts only `.exe` files by bare name,
 /// but npm installs `npx`, `pnpm` and the like as `.cmd` files, so without an `.exe` this
 /// returns the full path of the `.bat` or `.cmd`. `Command` runs those through cmd.exe with

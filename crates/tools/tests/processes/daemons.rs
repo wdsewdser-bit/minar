@@ -70,12 +70,16 @@ fn a_daemon_that_ends_by_itself_is_reported_after_its_start_and_leaves_nothing_b
     let mut commands = Commands::new();
     let (_, session) = commands.gateway.bootstrap_session().unwrap();
     // One that ends at once is over before its start has been reported.
-    for (id, command, state, code) in [
+    let mut cases = vec![
         ("web", "node tree.cjs 7", "failed", 7),
         ("fast 1", "exit 1", "failed", 1),
         ("fast 2", "exit 1", "failed", 1),
         ("fast 3", "exit 0", "stopped", 0),
-    ] {
+    ];
+    if cfg!(unix) {
+        cases.push(("by a signal", "kill -9 $$", "failed", 137));
+    }
+    for (id, command, state, code) in cases {
         commands.gateway.daemon_start(id, command, DaemonStartOptions::default()).unwrap();
         // Nobody asks for its status: the report has to come by itself.
         wait_for("the report of the end", || states(&commands, &session, id).len() >= 2);

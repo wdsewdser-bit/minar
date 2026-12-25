@@ -126,9 +126,12 @@ pub fn run_command_in_job(
     if untracked {
         warnings.push(UNTRACKED_DESCENDANTS.to_owned());
     }
+    if let Some(by_signal) = exit_status.filter(|status| status.code().is_none()) {
+        warnings.push(format!("the command was ended by {by_signal}"));
+    }
     Ok(ProcessTreeOutcome {
         status,
-        exit_code: exit_status.and_then(|status| status.code()),
+        exit_code: exit_status.and_then(harness_process::exit_code),
         exit_status,
         stdout: stdout.text,
         stderr: stderr.text,

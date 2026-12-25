@@ -125,7 +125,8 @@ impl ExitWatch {
                 match exit {
                     Ok(None) => std::thread::sleep(Duration::from_millis(40)),
                     Ok(Some(status)) => {
-                        return on_daemon_process_exited(&shared, &name, generation, status.code().unwrap_or(-1));
+                        let code = harness_process::exit_code(status).unwrap_or(-1);
+                        return on_daemon_process_exited(&shared, &name, generation, code);
                     }
                     Err(_) => return,
                 }
