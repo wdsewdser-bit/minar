@@ -29,66 +29,81 @@ export class UnsafeExecutableError extends Error {
   }
 }
 
-function resolveCmdShimToExe(cmdPath) {
-  if (!cmdPath || typeof cmdPath !== "string") return null;
-  const dir = path.dirname(cmdPath);
-  const candidate = path.join(dir, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
-  if (fs.existsSync(candidate)) return candidate;
+const WINDOWS = process.platform === "win32";
+const NPM_CLAUDE = path.join("node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
+
+// npm puts a .cmd file on PATH; the program behind it can be started without a shell.
+function behindWrapper(file) {
+  if (!WINDOWS || !/\.(cmd|bat)$/i.test(file)) return file;
+  const program = path.join(path.dirname(file), NPM_CLAUDE);
+  if (fs.existsSync(program)) return program;
+  throw new UnsafeExecutableError(`Refusing .cmd/.bat wrapper on Windows without claude.exe target: ${file}`, {
+    candidate: file,
+  });
+}
+
+function programDirectories() {
+  const listed = (process.env.PATH || "").split(path.delimiter).map((dir) => dir.replace(/^"(.*)"$/, "$1"));
+  const npm = WINDOWS && process.env.APPDATA ? [path.join(process.env.APPDATA, "npm")] : [];
+  // Where the installers put claude. A service of systemd or launchd does not have these on its PATH.
+  const installers = [path.join(os.homedir(), ".local", "bin")];
+  if (!WINDOWS) installers.push("/opt/homebrew/bin", "/usr/local/bin");
+  return [...npm, ...listed, ...installers].filter((dir) => path.isAbsolute(dir));
+}
+
+function findProgram(command) {
+  const name = WINDOWS ? command.replace(/\.(exe|cmd|bat)$/i, "") : command;
+  const files = !WINDOWS ? [name] : name.toLowerCase() === "claude" ? ["claude.exe", NPM_CLAUDE] : [`${name}.exe`];
+  for (const dir of programDirectories()) {
+    for (const file of files.map((entry) => path.join(dir, entry))) {
+      try {
+        fs.accessSync(file, fs.constants.X_OK);
+        if (fs.statSync(file).isFile()) return file;
+      } catch {
+        /* not in this directory */
+      }
+    }
+  }
   return null;
 }
 
-export function resolveClaudeExecutable(explicitPath = null, inheritedOverride = true) {
-  const rawCandidate = explicitPath || (inheritedOverride ? process.env.CLAUDE_EXE : null) || null;
-
-  if (process.platform !== "win32") {
-    return rawCandidate || "claude";
+// The copy that the Agent SDK starts when it is not told which CLI to use; the same choice as in the SDK.
+function bundledClaude() {
+  const { platform, arch } = process;
+  const targets = [`${platform}-${arch}`];
+  if (platform === "linux") {
+    targets.push(`linux-${arch}-musl`);
+    if (process.report.getReport().header.glibcVersionRuntime === undefined) targets.reverse();
   }
-
-  if (rawCandidate) {
-    if (/\.(cmd|bat)$/i.test(rawCandidate)) {
-      const exe = resolveCmdShimToExe(rawCandidate);
-      if (exe) return exe;
-      throw new UnsafeExecutableError(
-        `Refusing .cmd/.bat wrapper on Windows without claude.exe target: ${rawCandidate}`,
-        {
-          candidate: rawCandidate,
-        },
-      );
-    }
-    if (path.isAbsolute(rawCandidate) || rawCandidate.toLowerCase().endsWith(".exe")) {
-      return rawCandidate;
+  for (const target of targets) {
+    try {
+      const sdk = createRequire(require.resolve("@anthropic-ai/claude-agent-sdk"));
+      return sdk.resolve(`@anthropic-ai/claude-agent-sdk-${target}/claude${WINDOWS ? ".exe" : ""}`);
+    } catch {
+      /* installed without this package */
     }
   }
-
-  const appData = process.env.APPDATA;
-  if (appData && (!rawCandidate || rawCandidate === "claude" || rawCandidate === "claude.exe")) {
-    const npmExe = path.join(appData, "npm", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
-    if (fs.existsSync(npmExe)) return npmExe;
-  }
-
-  const pathDirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
-  for (const dir of pathDirs) {
-    const directExe = path.join(dir, "claude.exe");
-    if (fs.existsSync(directExe)) return directExe;
-    const siblingExe = path.join(dir, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
-    if (fs.existsSync(siblingExe)) return siblingExe;
-  }
-
-  if (rawCandidate) {
-    return rawCandidate.toLowerCase().endsWith(".exe") ? rawCandidate : `${rawCandidate}.exe`;
-  }
-  return "claude.exe";
+  return null;
 }
 
 /**
- * 无异常安全解析 claude 可执行文件路径：shim 找不到 .exe 时不抛错，交由自检标记 CLI 不可用。
- * Non-throwing wrapper for resolveClaudeExecutable so constructor never aborts SDK startup on bad shims.
+ * The Claude CLI to start, or null. A command name is searched here and never handed to spawn as it is: the
+ * bridge runs in the user's workspace, and Windows looks for a program there before it looks at PATH.
+ * `installedOnly` leaves out CLAUDE_EXE and the copy that comes with the Agent SDK.
  */
-export function safeResolveClaudeExecutable(explicitPath = null, inheritedOverride = true) {
+export function resolveClaudeExecutable(explicitPath = null, installedOnly = false) {
+  const configured = explicitPath || (installedOnly ? null : process.env.CLAUDE_EXE) || null;
+  if (configured && path.basename(configured) !== configured) return behindWrapper(configured);
+  const found = findProgram(configured ?? "claude");
+  return found || configured || installedOnly ? found : bundledClaude();
+}
+
+// A wrapper without its program must not keep a session from starting: the self-check reports it.
+export function safeResolveClaudeExecutable(explicitPath = null, installedOnly = false) {
   try {
-    return { executable: resolveClaudeExecutable(explicitPath, inheritedOverride), unsafeError: null };
+    return { executable: resolveClaudeExecutable(explicitPath, installedOnly), unsafeError: null };
   } catch (err) {
-    return { executable: null, unsafeError: err.message, candidate: explicitPath || process.env.CLAUDE_EXE || null };
+    return { executable: null, unsafeError: err.message };
   }
 }
 
@@ -126,9 +141,9 @@ export function defaultCliRunner(executable, args, options = {}) {
         });
       },
     );
-    if (child.stdin) {
-      child.stdin.end(input);
-    }
+    // A CLI that exits without reading its input closes the pipe; its exit code is the answer.
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(input);
   });
 }
 
@@ -216,7 +231,7 @@ export async function checkCliAvailability(options = {}) {
       executable: null,
       version: null,
       resume_session_at_supported: false,
-      error: resolved.unsafeError || "Unable to resolve safe claude executable",
+      error: resolved.unsafeError || "the Claude CLI was not found",
     };
   }
   const cliExecutable = resolved.executable;
@@ -315,7 +330,7 @@ export async function checkInteractiveCli({
   const failure = (code, error) => ({ available: false, code, error, resume_session_at_supported: false });
   if (platform !== "win32")
     return failure("PTY_PLATFORM_UNSUPPORTED", "Interactive Claude CLI requires Windows ConPTY");
-  const resolved = safeResolveClaudeExecutable(cliExecutable, false);
+  const resolved = safeResolveClaudeExecutable(cliExecutable, true);
   if (!resolved.executable) return failure("PTY_CLI_MISSING", "Install the official Claude CLI executable");
   let env;
   try {

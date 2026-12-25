@@ -414,6 +414,7 @@ test("self-check no-login is explicit and does not load SDK", async (t) => {
   let count = 0;
   const options = {
     platform: "win32",
+    cliExecutable: "C:/fake/claude.exe",
     inherited: { USERPROFILE: path.dirname(path.dirname(f.cfg)), CLAUDE_CODE_ENTRYPOINT: "inherited" },
     pythonCheck: async () => true,
     cliRunner: async (_exe, args, opts) => {

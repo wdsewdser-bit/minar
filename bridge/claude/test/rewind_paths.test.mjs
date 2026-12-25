@@ -109,6 +109,7 @@ test("rewind_fallback_path_uses_cli_resume_session_at_when_sdk_unavailable", asy
 
   const session = new ClaudeBridgeSession({
     cwd: HERE,
+    cliExecutable: "C:/fake/claude.exe",
     emitEvent: (ev) => emittedEvents.push(ev),
     sdkModuleLoader: async () => {
       throw new Error("SDK missing");

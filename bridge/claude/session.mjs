@@ -3,6 +3,7 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
 import {
   cacheOptionFingerprint,
   mcpScriptDigest,
@@ -402,7 +403,9 @@ function defaultCliSpawn(executable, args, options = {}) {
 }
 
 function defaultTaskkillSpawn(pid) {
-  return spawnHidden("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+  // By its full path: Windows would look in the current directory first, which is the user's workspace.
+  const taskkill = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
+  return spawnHidden(taskkill, ["/PID", String(pid), "/T", "/F"], {
     shell: false,
     stdio: "ignore",
   });

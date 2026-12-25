@@ -105,7 +105,7 @@ test("selfcheck_both_sdk_and_cli_pass", async () => {
   const res = await runSelfCheck({
     sdkModuleLoader: async () => ({ query: () => {} }),
     sdkInspector: async () => ({ available: true, version: "0.3.325", resume_session_at_supported: true }),
-    cliExecutable: "claude.exe",
+    cliExecutable: "C:/fake/claude.exe",
     cliRunner: async (_exe, args) => {
       if (args.includes("--version")) return { code: 0, stdout: "2.1.319 (Claude Code)\n", stderr: "" };
       if (args.includes("--resume-session-at"))
@@ -128,7 +128,7 @@ test("selfcheck_sdk_missing_falls_back_to_cli_with_warning", async () => {
     sdkModuleLoader: async () => {
       throw new Error("Cannot find package @anthropic-ai/claude-agent-sdk");
     },
-    cliExecutable: "claude.exe",
+    cliExecutable: "C:/fake/claude.exe",
     cliRunner: async (_exe, args) => {
       if (args.includes("--version")) return { code: 0, stdout: "2.1.319 (Claude Code)", stderr: "" };
       if (args.includes("--resume-session-at"))
@@ -153,7 +153,7 @@ test("selfcheck_both_fail_sets_rewind_unavailable_and_warns", async () => {
       resume_session_at_supported: false,
       error: "no resumeSessionAt",
     }),
-    cliExecutable: "claude.exe",
+    cliExecutable: "C:/fake/claude.exe",
     cliRunner: async (_exe, args) => {
       if (args.includes("--version")) return { code: 0, stdout: "1.0.0", stderr: "" };
       return { code: 1, stdout: "", stderr: "error: unknown option '--resume-session-at'" };
@@ -167,7 +167,7 @@ test("selfcheck_both_fail_sets_rewind_unavailable_and_warns", async () => {
 test("selfcheck_cli_probe_injects_lean_env_and_isolation_flags", async () => {
   const seenCalls = [];
   const res = await checkCliAvailability({
-    cliExecutable: "claude.exe",
+    cliExecutable: "C:/fake/claude.exe",
     cliRunner: async (exe, args, opts) => {
       seenCalls.push({ exe, args, opts });
       if (args.includes("--version")) return { code: 0, stdout: "2.1.319", stderr: "" };

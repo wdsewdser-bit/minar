@@ -18,7 +18,7 @@ test("custom SDK channel replaces inherited and per-call values without changing
   const seen = [];
   await checkCliAvailability({
     channel: SDK_HARNESS,
-    cliExecutable: "claude.exe",
+    cliExecutable: "C:/fake/claude.exe",
     cliRunner: async (_bin, args, options) => {
       seen.push(options.env.CLAUDE_CODE_ENTRYPOINT);
       return {

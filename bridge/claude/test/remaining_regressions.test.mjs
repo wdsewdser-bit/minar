@@ -3,6 +3,7 @@ import childProcess from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 import { stripTailFile } from "../jsonl_strip.mjs";
@@ -269,7 +270,8 @@ test("windows_first_termination_spawns_taskkill_directly_with_numeric_pid_and_tr
   await turn.completion;
   assert.equal(parentKills, 0);
   assert.equal(calls.length, 1);
-  assert.equal(calls[0][0], "taskkill.exe");
+  const system = path.join(process.env.SystemRoot, "System32");
+  assert.equal(calls[0][0], path.join(system, "taskkill.exe"), "never looked up in the workspace");
   assert.deepEqual(calls[0][1], ["/PID", "45678", "/T", "/F"]);
   assert.equal(calls[0][2].shell, false);
 });
