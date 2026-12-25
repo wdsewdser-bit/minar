@@ -37,14 +37,13 @@ fn read_returns_blake3_digest_slice_and_outline() {
     assert_eq!(outline[1]["line"], 5);
 }
 
-#[cfg(windows)]
 #[test]
-fn large_host_read_keeps_both_ends_and_full_digest() {
+fn a_large_file_is_read_with_both_ends_and_the_revision_of_all_of_it() {
     let fx = TestFixture::new();
     let text = format!("FIRST\n{}\nLAST", "文".repeat(80_000));
     fx.seed_file("large.txt", text.as_bytes());
     let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::balanced());
-    let value = gw.call_tool("h.read", serde_json::json!({"path":"large.txt"})).unwrap();
+    let value = gw.call_tool("h.read", json!({"path": "large.txt"})).unwrap();
     let content = value["content"].as_str().unwrap();
     assert!(content.starts_with("FIRST") && content.ends_with("LAST"));
     assert!(content.chars().count() <= 32768 && !content.contains('�'));

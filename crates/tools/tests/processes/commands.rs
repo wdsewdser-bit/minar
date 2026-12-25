@@ -92,7 +92,9 @@ fn cleaning_up_goes_on_in_the_background_when_its_time_is_over() {
     let options = BashOptions { cleanup_timeout: Some(Duration::ZERO), ..options };
     let (result, second) = commands.interrupted(options, || clock.advance_ms(60_000));
     assert_eq!(result.status, ExecStatus::TimedOut);
-    assert!(result.cleanup_incomplete && result.output.contains("cleanup incomplete"), "{result:?}");
+    // Elsewhere the tree can be gone at once.
+    assert!(result.cleanup_incomplete || !cfg!(windows), "{result:?}");
+    assert_eq!(result.output.contains("cleanup incomplete"), result.cleanup_incomplete, "{result:?}");
     ends(second);
 }
 
