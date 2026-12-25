@@ -172,5 +172,5 @@ The scripts described in [Deploying on Windows](operations/deploy-windows.md) re
 | `HARNESS_DEV_TARGET` | Server that the web development server talks to. Default: `http://127.0.0.1:8787` |
 | `HARNESS_BUILD_COMMIT_OVERRIDE` | Commit recorded in the binary at build time |
 
-Other `HARNESS_*` variables (`HARNESS_MCP_ENDPOINT`, `HARNESS_MCP_TOKEN`, `HARNESS_CLAUDE_CHANNEL`,
-`HARNESS_PTY_*` and so on) are how Minar passes data to its own child processes. Do not set them.
+Other `HARNESS_*` variables (`HARNESS_MCP_ENDPOINT`, `HARNESS_MCP_TOKEN`, `HARNESS_CLAUDE_CHANNEL`, `HARNESS_PTY_*` and so on) are how Minar passes data to
+its own child processes. Do not set them.

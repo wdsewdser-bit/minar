@@ -1,7 +1,7 @@
 # Platforms
 
-Minar runs on Windows, Linux and macOS. It is developed on Windows, where all tests run. Linux and macOS get less testing:
-please [report](https://github.com/wdsewdser-bit/minar/issues) what does not work.
+Minar runs on Windows, Linux and macOS. It is developed on Windows, where all tests run. Linux and macOS get less testing: please
+[report](https://github.com/wdsewdser-bit/minar/issues) what does not work.
 
 ## What works where
 
@@ -19,23 +19,23 @@ please [report](https://github.com/wdsewdser-bit/minar/issues) what does not wor
 | Background services that outlive Minar | yes | yes | no |
 | Deployment scripts and `harness ops` | yes | no | no |
 
-Keys typed into the settings and the ChatGPT sign-in are stored with the encryption of your Windows account. Other systems have no
-such store in Minar yet: put API keys into environment variables. See [Channels](channels.md).
+Keys typed into the settings and the ChatGPT sign-in are stored with the encryption of your Windows account. Other systems have no such store in Minar yet:
+put API keys into environment variables. See [Channels](channels.md).
 
 ## Windows
 
 - **Running.** Install Node.js 22.18 or later. The interactive Claude channel also needs Python 3, reachable as `python.exe`.
-- **Building.** Install the Visual Studio Build Tools with the workload "Desktop development with C++", and Rust with the default
-  `x86_64-pc-windows-msvc` toolchain. The linker comes with Rust.
+- **Building.** Install the Visual Studio Build Tools with the workload "Desktop development with C++", and Rust with the default `x86_64-pc-windows-msvc`
+  toolchain. The linker comes with Rust.
 - **Commands.** The assistant runs commands in `cmd.exe` and can ask for PowerShell.
 - **Browser tool.** Uses Edge or Chrome from the usual installation folders.
-- **Start at sign-in.** Press Win+R, enter `shell:startup` and create a shortcut to `harness.exe serve --no-open` in that folder.
-  [Deploying on Windows](operations/deploy-windows.md) describes a setup with rollback and updates without a restart.
+- **Start at sign-in.** Press Win+R, enter `shell:startup` and create a shortcut to `harness.exe serve --no-open` in that folder. [Deploying on
+  Windows](operations/deploy-windows.md) describes a setup with rollback and updates without a restart.
 
 ## Linux
 
-- **Running.** Install Node.js 22.18 or later. Many distributions ship an older version: use the packages from
-  [nodejs.org](https://nodejs.org) or a version manager. Minimal images also need `bash` and `procps`.
+- **Running.** Install Node.js 22.18 or later. Many distributions ship an older version: use the packages from [nodejs.org](https://nodejs.org) or a
+  version manager. Minimal images also need `bash` and `procps`.
 - **Building.** Install Git, Rust and a C compiler. On Debian and Ubuntu:
 
 ```bash
@@ -43,8 +43,8 @@ sudo apt install git build-essential
 ```
 
 - **Commands.** The assistant runs commands with `bash -lc`, so your login profile applies.
-- **Browser tool.** Uses the first of `microsoft-edge`, `google-chrome` or `chromium` on `PATH`. Chromium from a snap package
-  cannot open the profile folder of Minar: install Chrome, Edge or a regular package.
+- **Browser tool.** Uses the first of `microsoft-edge`, `google-chrome` or `chromium` on `PATH`. Chromium from a snap package cannot open the profile
+  folder of Minar: install Chrome, Edge or a regular package.
 - **Phone access.** `--lan` finds one address: the one your default route uses. With a VPN or several network cards name the right one with
   `--lan-address`.
 - **WSL 2.** Works like Linux. The virtual machine stops when nothing uses it, and Minar with it.
@@ -70,8 +70,8 @@ Restart=on-failure
 WantedBy=default.target
 ```
 
-`PATH` must contain the folders of `node`, `claude` and your build tools. Put API keys into `~/.config/minar.env`, one `NAME=value` per line,
-and protect the file:
+`PATH` must contain the folders of `node`, `claude` and your build tools. Put API keys into `~/.config/minar.env`, one `NAME=value` per line, and protect
+the file:
 
 ```bash
 chmod 600 ~/.config/minar.env
@@ -83,8 +83,8 @@ loginctl enable-linger               # keep running after you log out
 
 ### Background services that outlive Minar
 
-The assistant can start a development server that keeps running when Minar stops (`h.daemon_start` with `persist: true`,
-see [Tools](tools.md)). On Linux this needs GNU coreutils: `/usr/bin/timeout --version` must start with `timeout (GNU coreutils)`.
+The assistant can start a development server that keeps running when Minar stops (`h.daemon_start` with `persist: true`, see [Tools](tools.md)). On Linux
+this needs GNU coreutils: `/usr/bin/timeout --version` must start with `timeout (GNU coreutils)`.
 
 - The service ends after one hour at the latest, also when Minar is not running. Stopping it or deleting its session ends it earlier.
 - The command must stay in the foreground: no `&` at the end and no option that moves it to the background.
@@ -94,8 +94,8 @@ see [Tools](tools.md)). On Linux this needs GNU coreutils: `/usr/bin/timeout --v
 
 ## macOS
 
-- **Running.** Install Node.js 22.18 or later, for example with `brew install node`. If macOS refuses to open the downloaded program, remove
-  the download mark: `xattr -dr com.apple.quarantine path/to/minar`.
+- **Running.** Install Node.js 22.18 or later, for example with `brew install node`. If macOS refuses to open the downloaded program, remove the download
+  mark: `xattr -dr com.apple.quarantine path/to/minar`.
 - **Building.** Install the command line tools with `xcode-select --install`, and Rust.
 - **Commands.** The assistant runs commands with `bash -lc`. Bash does not read the files of zsh: set `PATH` in `~/.bash_profile` too.
 - **Browser tool.** Uses Edge, Chrome or Chromium from `/Applications`.

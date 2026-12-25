@@ -3,8 +3,8 @@
 The assistant works with tools: it reads and changes files, runs commands, starts programs and opens websites. All of this happens on the computer on which
 the Minar server runs. You decide in the [approval mode](features.md#approvals) what it may do without asking.
 
-> A command can do everything your user account can do. The working directory limits the file tools, not the commands.
-> See [Security](../SECURITY.md) before you work with a project you do not trust.
+> A command can do everything your user account can do. The working directory limits the file tools, not the commands. See [Security](../SECURITY.md)
+> before you work with a project you do not trust.
 
 | Topic | In short |
 |---|---|
@@ -20,12 +20,12 @@ the Minar server runs. You decide in the [approval mode](features.md#approvals) 
 
 The file tools work inside the working directory of the session, and on files you attach to a message. Paths that lead out of it are refused.
 
-- **Your changes are safe.** To change a file, the assistant has to know its current content. If you saved the file in the meantime, the change is
-  refused and the assistant has to read the file again.
+- **Your changes are safe.** To change a file, the assistant has to know its current content. If you saved the file in the meantime, the change is refused
+  and the assistant has to read the file again.
 - **Every change is recorded.** The tab `变更` of the inspector (`Ctrl+J`) shows what was changed. You can [take it back](features.md#going-back). This
   covers the file tools only, not files that a command writes.
-- **Mistakes show up early.** After a change Minar checks the syntax of JavaScript, TypeScript, Python, Rust and JSON files, if the program for the check is
-  installed. The assistant sees the error at once. The switch is `文件写入静默语法预检` (`enable_silent_preflight`).
+- **Mistakes show up early.** After a change Minar checks the syntax of JavaScript, TypeScript, Python, Rust and JSON files, if the program for the check
+  is installed. The assistant sees the error at once. The switch is `文件写入静默语法预检` (`enable_silent_preflight`).
 - **Search follows `.gitignore`.** Ignored files do not show up, and files over 2 MB are skipped.
 
 ## Commands
@@ -58,8 +58,8 @@ A command can also leave programs behind that nobody waits for. Minar keeps trac
 ## Browser
 
 The assistant can open web pages, read them, click, type and take screenshots, for example to test the page it has just built. It uses Microsoft Edge,
-Google Chrome or Chromium, whichever is installed. The browser runs without a window and with a profile of its own: it never sees your bookmarks,
-cookies or passwords.
+Google Chrome or Chromium, whichever is installed. The browser runs without a window and with a profile of its own: it never sees your bookmarks, cookies
+or passwords.
 
 - **Every site needs your permission** once per session, unless the approval mode is `全部允许`. This includes the sites from which a page loads scripts,
   images or data. Pages on your own computer are approved one port at a time, such as `localhost:5173`.
@@ -69,15 +69,15 @@ cookies or passwords.
 
 ## Images
 
-- The assistant can look at PNG and JPEG files and at the screenshots of its browser. They also appear in the chat. The switch
-  `聊天内图片与截图预览` (`enable_chat_image_preview`) hides them.
+- The assistant can look at PNG and JPEG files and at the screenshots of its browser. They also appear in the chat. The switch `聊天内图片与截图预览`
+  (`enable_chat_image_preview`) hides them.
 - If you are signed in to [ChatGPT](channels.md#chatgpt), it can also draw images and change existing ones. They are saved as PNG files in the working
   directory. One image takes about 30 seconds and uses up some of your ChatGPT limit.
 
 ## MCP servers
 
-MCP is a common standard for tools that others have written: for databases, design programs, issue trackers and much more. Minar can use every MCP server that
-is a program on your computer (transport `stdio`). Servers that only have a web address are not supported.
+MCP is a common standard for tools that others have written: for databases, design programs, issue trackers and much more. Minar can use every MCP server
+that is a program on your computer (transport `stdio`). Servers that only have a web address are not supported.
 
 To add one, open `设置` → `MCP 服务器`:
 
@@ -106,7 +106,7 @@ Good to know:
 By default the assistant does not call the tools one by one. It writes a short JavaScript program that reads files, changes them and runs the tests in one
 go. This is faster and cheaper, because the model does not have to be asked again after every step. In the chat you see the program and each of its steps.
 
-The program has no access of its own to files, commands or the network. It can only use the tools on this page, and every step needs the same permission
-as a single call.
+The program has no access of its own to files, commands or the network. It can only use the tools on this page, and every step needs the same permission as
+a single call.
 
 If you prefer single calls, choose `classic_tools` as `工具面模式` in the [settings](configuration.md#feature-switches).

@@ -53,8 +53,8 @@ prove that something is done. A new window starts from these notes.
 You find it in the inspector, tab `账本`, with one card per task.
 
 - **Read along.** The cards show what the assistant believes to be true. If something is wrong, say so in the chat.
-- **Add a note.** `+ 新增约束` opens a small form. Choose the type (`约束` a rule, `进展` progress, `决策` a decision, `推理` a reason), write the note
-  and press `保存记录`. The assistant reads it when the next window starts. If it has to know right away, write it in the chat as well.
+- **Add a note.** `+ 新增约束` opens a small form. Choose the type (`约束` a rule, `进展` progress, `决策` a decision, `推理` a reason), write the note and press
+  `保存记录`. The assistant reads it when the next window starts. If it has to know right away, write it in the chat as well.
 - **Tidy up.** A single note can be marked as done (`完成`), opened again (`重开`) or deleted (`删除`).
 
 ### Standing requirements
@@ -67,8 +67,8 @@ session there is also the [task constraint](features.md#task-constraint).
 
 ## Pins
 
-A pinned message is part of every new window. Open the menu of the message and choose `钉住`; `取消钉住` removes the pin. The tab `账本` lists all pins
-under `已钉住`.
+A pinned message is part of every new window. Open the menu of the message and choose `钉住`; `取消钉住` removes the pin. The tab `账本` lists all pins under
+`已钉住`.
 
 Pin what must not get lost, such as a specification or a list of rules, but not everything: pins take up space in every window. A very long message is
 carried as an excerpt, together with the number under which the assistant finds the full text.

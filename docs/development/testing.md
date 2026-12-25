@@ -71,8 +71,8 @@ Two groups of tests need more than Node.js:
 
 - `test:browser` opens Chrome, Edge or Chromium and runs the modules in `test/browser` there. It is skipped if no browser is installed.
   `HARNESS_REPLAY_BROWSER` names the program to use. One module alone: `node --test test/browser/name.ts`.
-- `test:server` starts a real server. Build it first with `cargo build -p harness-cli`. `HARNESS_TEST_BIN` names another program. Without a server
-  program these tests fail.
+- `test:server` starts a real server. Build it first with `cargo build -p harness-cli`. `HARNESS_TEST_BIN` names another program. Without a server program
+  these tests fail.
 
 The other folders of `test` have the names of the folders in `src`. To run a single file: `node --test test/state/recovery.test.ts`.
 

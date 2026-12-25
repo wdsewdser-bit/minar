@@ -1,7 +1,7 @@
 # Command line
 
-One program, `harness` (`harness.exe` on Windows), is the server, the terminal interface and the command-line client.
-Everything you do here shows up in the web interface too: all clients work on the same sessions.
+One program, `harness` (`harness.exe` on Windows), is the server, the terminal interface and the command-line client. Everything you do here shows up in
+the web interface too: all clients work on the same sessions.
 
 ```text
 harness                 terminal interface (same as harness tui)
@@ -31,14 +31,13 @@ Client commands (`tui`, `chat`, `run`, `sessions`, `session`, `settings`, `chatg
 | `--url URL` | Server to use. Without it: `HARNESS_URL`, then `http://127.0.0.1:8787` |
 | `--no-autostart` | Do not start a server when none is running |
 
-- **Local server.** If nothing answers on the default local port, the client starts `harness serve --no-open` in the background
-  and writes its output to `logs/cli-serve.out` and `logs/cli-serve.err` in the Minar home directory. Sign-in is automatic.
-- **Remote server.** The first command asks for a pairing code. Create one in the web interface of that server.
-  The credential is stored in `cli-token` in the Minar home directory and belongs to one address. For a second server, point
-  `HARNESS_CLI_TOKEN_FILE` to another file.
+- **Local server.** If nothing answers on the default local port, the client starts `harness serve --no-open` in the background and writes its output to
+  `logs/cli-serve.out` and `logs/cli-serve.err` in the Minar home directory. Sign-in is automatic.
+- **Remote server.** The first command asks for a pairing code. Create one in the web interface of that server. The credential is stored in `cli-token` in
+  the Minar home directory and belongs to one address. For a second server, point `HARNESS_CLI_TOKEN_FILE` to another file.
 
-The address must be a plain `http` or `https` origin: no path, user name or password. Over plain `http` to another machine the client
-warns you, because pairing codes and tokens travel unencrypted.
+The address must be a plain `http` or `https` origin: no path, user name or password. Over plain `http` to another machine the client warns you, because
+pairing codes and tokens travel unencrypted.
 
 ## `harness serve`
 
@@ -59,8 +58,8 @@ Starts the server on `127.0.0.1:8787` and opens the web interface in your defaul
 | `--origin ORIGIN` | | Accept requests from this extra web origin. Can be repeated |
 | `--keeper-ipc ENDPOINT` | | Connect to a keeper. Set by the deployment scripts |
 
-`~` stands for your home directory. `HARNESS_HOME` replaces `~/.harness`. See [Getting started](getting-started.md#use-it-from-your-phone)
-for the local network and [Security](../SECURITY.md) before you open the server to other machines.
+`~` stands for your home directory. `HARNESS_HOME` replaces `~/.harness`. See [Getting started](getting-started.md#use-it-from-your-phone) for the local
+network and [Security](../SECURITY.md) before you open the server to other machines.
 
 ## `harness tui`
 
@@ -116,13 +115,12 @@ harness run "Summarize the open changes" --json --no-stream
 
 Without `--json` the last answer goes to standard output. Progress, approvals and warnings go to standard error.
 
-An approval request waits for `/approve once`, `/approve always` or `/approve reject` on standard input. When standard input is closed,
-the request is rejected, so a script never hangs. To run without questions, create the session with a fitting policy first
-(see [`session`](#harness-session)).
+An approval request waits for `/approve once`, `/approve always` or `/approve reject` on standard input. When standard input is closed, the request is
+rejected, so a script never hangs. To run without questions, create the session with a fitting policy first (see [`session`](#harness-session)).
 
-**JSON lines.** Every line is a JSON-RPC notification. Lines with `"method":"event"` carry a stored event: its name is in
-`params.type` (for example `run.started`, `tool.state`, `message.finalized`, `permission.requested`, `run.finished`) and its content in `params.data`.
-Lines with `stream.snapshot` and `stream.delta` carry the text while it is written.
+**JSON lines.** Every line is a JSON-RPC notification. Lines with `"method":"event"` carry a stored event: its name is in `params.type` (for example
+`run.started`, `tool.state`, `message.finalized`, `permission.requested`, `run.finished`) and its content in `params.data`. Lines with `stream.snapshot`
+and `stream.delta` carry the text while it is written.
 
 **Exit codes**
 
@@ -172,8 +170,8 @@ harness settings
 harness settings providers --json
 ```
 
-Shows the settings of the server; it changes nothing, and keys are hidden. Sections: `features`, `tiers`, `decision`, `providers`, `mcp`,
-`devices`, `usage`, `appearance`. Change settings in the web interface.
+Shows the settings of the server; it changes nothing, and keys are hidden. Sections: `features`, `tiers`, `decision`, `providers`, `mcp`, `devices`,
+`usage`, `appearance`. Change settings in the web interface.
 
 ## `harness chatgpt`
 

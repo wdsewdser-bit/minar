@@ -125,7 +125,8 @@ Everything that happens is an event: a message, a tool call, an approval, a file
 number in it. Tables such as sessions, messages and usage are updated in the same transaction as the event, so they always agree.
 
 - The server writes through one connection. Eight more connections only read.
-- Contents of more than 32 KiB are not in the database. They are files in the folder `blobs`, named by the BLAKE3 hash of their content. A file is packed with gzip if that saves at least a tenth. The row keeps the length of the content, and a file that is shorter than that is packed.
+- Contents of more than 32 KiB are not in the database. They are files in the folder `blobs`, named by the BLAKE3 hash of their content. A file is packed
+  with gzip if that saves at least a tenth. The row keeps the length of the content, and a file that is shorter than that is packed.
 - Clients subscribe to a session. They first receive its current state and then every new event. After a break they continue where they stopped.
 - The server applies missing migrations when it starts. It remembers a checksum of each one and does not start if an applied migration was changed. So a
   released migration file must never be edited: add a new one.
