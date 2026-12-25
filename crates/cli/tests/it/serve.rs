@@ -1,6 +1,6 @@
-//! 使用临时目录验证真实二进制入口 / Exercise the real binary exclusively with temporary directories.
+//! The command serve of the real program, and what the server gives a browser without a login.
 
-use crate::support::{free_port, ChildGuard};
+use crate::support::{free_port, ChildGuard, TestServer};
 use std::{
     io::{Read, Write},
     net::TcpStream,
@@ -25,8 +25,7 @@ fn serve_binds_loopback_and_uses_supplied_directories() {
             .spawn()
             .unwrap(),
     );
-    // 冷启动在监听前串行做 provider 探测（claude auth status、SDK 模型发现）和 claude-bridge 自检，空闲时约 5 秒，并行跑全量测试时会翻倍。
-    // Cold start runs provider probes and the claude-bridge self-check before binding: ~5s idle, roughly double under a parallel full test run.
+    // Before it listens the server asks for the login of Claude Code and starts the bridge: about 5 s on an idle computer.
     let deadline = Instant::now() + SERVE_START_DEADLINE;
     let mut stream = loop {
         if let Ok(s) = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)) {
@@ -74,7 +73,7 @@ fn saved_lan_without_cli_override_and_no_open_survives_missing_interface() {
         assert!(child.0.try_wait().unwrap().is_none());
         std::thread::sleep(Duration::from_millis(50));
     }
-    // 等待一次实际 LAN 绑定尝试记录，不等待重试间隔 / Wait for the first bind attempt, not the retry interval.
+    // The first attempt to listen there, not the next one.
     loop {
         let log = std::fs::read_to_string(&log_path).unwrap();
         if log.contains("LAN pending") {
@@ -121,4 +120,24 @@ fn reports_the_compiled_server_commit_without_opening_a_profile() {
     );
     assert_eq!(harness_server::backend_build_commit(), "unknown");
     assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_page_and_its_files_are_served_and_without_them_a_note() {
+    let get = |server: &TestServer, path: &str| {
+        let reply = server.http_raw("GET", path, None, None);
+        assert!(reply.starts_with("HTTP/1.1 200"), "{path}: {reply}");
+        reply
+    };
+    let server = TestServer::start(None).await;
+    get(&server, "/healthz");
+    assert!(get(&server, "/").contains("Harness RPC v1"));
+
+    let page = tempfile::tempdir().unwrap();
+    std::fs::create_dir(page.path().join("assets")).unwrap();
+    std::fs::write(page.path().join("index.html"), "<html><body>Custom Web UI</body></html>").unwrap();
+    std::fs::write(page.path().join("assets/app.js"), "console.log('ok');").unwrap();
+    let server = TestServer::start(Some(page.path().to_owned())).await;
+    assert!(get(&server, "/").contains("Custom Web UI"));
+    assert!(get(&server, "/assets/app.js").contains("console.log('ok')"));
 }

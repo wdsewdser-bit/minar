@@ -1,8 +1,9 @@
 //! A server in this process, with a fake model behind every tier or with real providers.
 
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use harness_cli::config::AppConfig;
@@ -17,9 +18,10 @@ use harness_types::{
     ids::ProviderId,
     tiers::{ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget},
 };
+use serde_json::json;
 use tokio::sync::oneshot;
 
-use super::{connect_ws, free_port, http_raw, pair_web, FakeModel, WsConn};
+use super::{command, connect_ws, free_port, hello, http_raw, local, pair_web, rpc_result, Chat, FakeModel, WsConn};
 
 pub struct TestServer {
     pub port: u16,
@@ -27,6 +29,8 @@ pub struct TestServer {
     pub model: Arc<FakeModel>,
     pub store: Store,
     pub providers: Arc<ProviderRegistry>,
+    /// The cookies of the devices by name.
+    devices: Mutex<HashMap<String, String>>,
     runtime: Option<Arc<RuntimeService>>,
     shutdown: Option<oneshot::Sender<()>>,
     done: Option<oneshot::Receiver<()>>,
@@ -131,6 +135,7 @@ impl TestServer {
             model,
             store,
             providers,
+            devices: Mutex::default(),
             runtime: Some(runtime),
             shutdown: Some(shutdown),
             done: Some(done),
@@ -139,15 +144,40 @@ impl TestServer {
     }
 
     pub fn http_raw(&self, method: &str, path: &str, origin: Option<&str>, body: Option<&str>) -> String {
-        http_raw(self.port, method, path, origin, body)
+        http_raw(local(self.port), method, path, origin, body)
     }
 
     pub fn pair_web(&self, label: &str) -> String {
-        pair_web(self.port, &self.master_token, label)
+        pair_web(local(self.port), &self.master_token, label)
     }
 
     pub async fn connect_ws(&self, cookie: &str) -> WsConn {
-        connect_ws(self.port, cookie).await
+        connect_ws(local(self.port), cookie).await
+    }
+
+    /// A connection of the device with this name, which is paired the first time.
+    pub async fn connect(&self, device: &str) -> WsConn {
+        let cookie = self.devices.lock().unwrap().get(device).cloned();
+        let cookie = cookie.unwrap_or_else(|| self.pair_web(device));
+        self.devices.lock().unwrap().insert(device.to_owned(), cookie.clone());
+        let mut ws = self.connect_ws(&cookie).await;
+        hello(&mut ws, device).await;
+        ws
+    }
+
+    /// The device with this name in a new session on the middle tier. The preset is the one of the whole server.
+    pub async fn chat(&self, name: &str, preset: &str) -> Chat {
+        let mut ws = self.connect(name).await;
+        let features = json!({"scope": "machine", "preset": preset, "command": command()});
+        rpc_result(&mut ws, "preset", "features.set", features).await;
+        Chat::create(ws, name, "med").await
+    }
+
+    /// The directory in which the tools of a session work.
+    pub fn workspace(&self, chat: &Chat) -> PathBuf {
+        let sql = "SELECT w.path_display FROM session s JOIN workspace w ON w.id = s.workspace_id WHERE s.id=?1";
+        let path = self.store.read_with(|c| Ok(c.query_row(sql, [&chat.session_id], |row| row.get::<_, String>(0))?));
+        PathBuf::from(path.unwrap())
     }
 }
 

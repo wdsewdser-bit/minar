@@ -1,14 +1,17 @@
 //! A model that plays recorded answers and keeps every request that it gets.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use futures_util::stream;
 use harness_providers::{BoxFuture, ModelStream, RequestProvider};
 use harness_types::{
-    ModelEvent, PreparedRequest, ProviderError, RequestCapabilities, SquashStrategy, TokenUsage, WireRequest,
+    ids::CallId, ModelEvent, PreparedRequest, ProviderError, RequestCapabilities, SquashStrategy, TokenUsage,
+    WireRequest,
 };
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 /// The events of one answer, with a pause between any two of them.
@@ -41,6 +44,7 @@ pub struct FakeModel {
     requests: Mutex<Vec<PreparedRequest>>,
     turns: Mutex<VecDeque<Script>>,
     prefetches: Mutex<VecDeque<Script>>,
+    calls: AtomicU32,
 }
 
 impl FakeModel {
@@ -60,17 +64,25 @@ impl FakeModel {
         self.turns.lock().unwrap().push_back(script);
     }
 
+    /// The next step only calls this tool.
+    pub fn push_call(&self, tool: &str, input: Value) {
+        let call = self.call(tool, input);
+        self.push_events(vec![call, Self::calls_end()], Duration::from_millis(5));
+    }
+
+    /// A call with an id of its own.
+    pub fn call(&self, tool: &str, input: Value) -> ModelEvent {
+        let id = format!("call-{}", self.calls.fetch_add(1, Ordering::Relaxed));
+        ModelEvent::ToolCall { call_id: CallId::new(id), name: tool.to_owned(), input }
+    }
+
+    /// The end of a step that waits for its tools.
+    pub fn calls_end() -> ModelEvent {
+        ModelEvent::Finished { finish_reason: "tool_calls".to_owned(), native_finish_reason: None }
+    }
+
     pub fn push_events(&self, events: Vec<ModelEvent>, pause: Duration) {
         self.turns.lock().unwrap().push_back(Script { events, pause });
-    }
-
-    pub fn push_prefetch(&self, reply: &str) {
-        self.prefetches.lock().unwrap().push_back(Script::text(&[reply], Duration::from_millis(5)));
-    }
-
-    /// The prefetch answers that nobody asked for.
-    pub fn forget_prefetches(&self) {
-        self.prefetches.lock().unwrap().clear();
     }
 
     /// The requests since the last call.

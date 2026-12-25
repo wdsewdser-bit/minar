@@ -3,7 +3,6 @@
 
 mod backup_verify;
 mod client;
-mod end_to_end;
 mod hot_deploy;
 #[cfg(windows)]
 mod hot_keeper;

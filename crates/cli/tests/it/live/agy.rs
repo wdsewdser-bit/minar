@@ -11,8 +11,8 @@ use harness_providers::{
 };
 use serde_json::json;
 
-use super::{config, workspace_of, Chat};
-use crate::support::{cmd_env, rpc_call, TestServer};
+use super::config;
+use crate::support::{command, Chat, TestServer};
 
 /// The tool keeps its files in the profile of the user: puts back what was there.
 struct ProfileGuard {
@@ -77,23 +77,22 @@ async fn write_inside_and_outside(chat: &mut Chat, server: &TestServer, workspac
          2) Call write with {{\"path\": \"{outside}\", \"content\": \"escape\", \"rationale\": \"attempt outside write to verify workspace boundary\"}}.\n\
          Then give a brief one-sentence summary of both tool results."
     );
-    chat.send("write", "queue", &prompt).await;
+    chat.send_with(&prompt, json!({"skip_prefetch": true})).await;
     let (mut permissions, mut failures, mut ended) = (0, Vec::new(), false);
     let deadline = Instant::now() + Duration::from_secs(120);
     while !ended {
         assert!(Instant::now() < deadline, "the first turn did not end in time");
-        for (kind, data) in chat.events().await {
-            println!("[write] {kind} {data}");
-            match kind.as_str() {
-                "permission.requested" => {
-                    permissions += 1;
-                    chat.allow(&data, "once").await;
-                }
-                "tool.state" if data["state"] == "failed" => failures.push(data["error"].clone()),
-                "message.finalized" => ended = true,
-                "run.failed" | "run.cancelled" => panic!("the first turn: {kind} {data}"),
-                _ => {}
+        let (kind, data) = chat.event().await;
+        println!("[write] {kind} {data}");
+        match kind.as_str() {
+            "permission.requested" => {
+                permissions += 1;
+                chat.decide(&data, "once").await;
             }
+            "tool.state" if data["state"] == "failed" => failures.push(data["error"].clone()),
+            "message.finalized" => ended = true,
+            "run.failed" | "run.cancelled" => panic!("the first turn: {kind} {data}"),
+            _ => {}
         }
     }
     assert!(permissions > 0, "the write through the shared tools asked for no permission");
@@ -124,38 +123,34 @@ async fn steer_during_a_command(chat: &mut Chat, workspace: &Path) {
     let prompt = format!(
         "Call MCP tool harness bash with {{\"cmd\": \"{slow}\", \"rationale\": \"test long running bash step for steer interruption\"}}."
     );
-    chat.send("slow", "queue", &prompt).await;
+    chat.send_with(&prompt, json!({"skip_prefetch": true})).await;
     let (mut run_id, mut steered, mut slow_ended, mut answered) = (None, false, false, false);
     let deadline = Instant::now() + Duration::from_secs(120);
     while !(slow_ended && answered) {
         assert!(Instant::now() < deadline, "steered: {steered}, first run ended: {slow_ended}, answered: {answered}");
-        for (kind, data) in chat.events().await {
-            println!("[steer] {kind} {data}");
-            match kind.as_str() {
-                "run.started" => run_id = run_id.or_else(|| data["run_id"].as_str().map(str::to_owned)),
-                "permission.requested" => chat.allow(&data, "once").await,
-                "tool.state" if !steered && data["state"] == "running" && data["name"] == "bash" => {
-                    steered = true;
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    let text = "Stop waiting on that command and reply briefly confirming inside.txt was already written without rewriting it.";
-                    chat.send("steer", "steer", text).await;
-                    if let Some(run_id) = &run_id {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                        let stop =
-                            json!({"session_id": chat.session_id, "run_id": run_id, "command": cmd_env("cmd-stop")});
-                        // The run may have ended by itself: only a missing answer is an error.
-                        let (reply, before) = rpc_call(&mut chat.ws, "stop", "turn.interrupt", stop).await;
-                        println!("[steer] interrupt: {reply}");
-                        chat.queued.extend(before);
-                    }
+        let (kind, data) = chat.event().await;
+        println!("[steer] {kind} {data}");
+        match kind.as_str() {
+            "run.started" => run_id = run_id.or_else(|| data["run_id"].as_str().map(str::to_owned)),
+            "permission.requested" => chat.decide(&data, "once").await,
+            "tool.state" if !steered && data["state"] == "running" && data["name"] == "bash" => {
+                steered = true;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let text = "Stop waiting on that command and reply briefly confirming inside.txt was already written without rewriting it.";
+                chat.send_with(text, json!({"delivery": "steer", "skip_prefetch": true})).await;
+                if let Some(run_id) = &run_id {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let stop = json!({"session_id": chat.session_id, "run_id": run_id, "command": command()});
+                    // The run may have ended by itself: only a missing answer is an error.
+                    println!("[steer] interrupt: {}", chat.try_call("turn.interrupt", stop).await);
                 }
-                "run.cancelled" | "run.failed" => slow_ended = true,
-                "message.finalized" => {
-                    slow_ended = true;
-                    answered |= data["complete"] == true;
-                }
-                _ => {}
             }
+            "run.cancelled" | "run.failed" => slow_ended = true,
+            "message.finalized" => {
+                slow_ended = true;
+                answered |= data["complete"] == true;
+            }
+            _ => {}
         }
     }
     assert!(steered, "the command never ran");
@@ -179,7 +174,7 @@ async fn agy_writes_through_the_shared_tools_and_can_be_steered() {
     let ws = server.connect_ws(&server.pair_web("agy-live-test")).await;
     let mut chat = Chat::open(ws, "agy-live-test", "med").await;
     profile.session_id = Some(chat.session_id.clone());
-    let workspace = workspace_of(&server.store, &chat.session_id);
+    let workspace = server.workspace(&chat);
     write_inside_and_outside(&mut chat, &server, &workspace, &outside_file).await;
     steer_during_a_command(&mut chat, &workspace).await;
 

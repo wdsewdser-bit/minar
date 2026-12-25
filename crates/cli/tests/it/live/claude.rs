@@ -10,10 +10,11 @@ use harness_providers::{
     ClaudeBridge, ClaudeTurnOptions,
 };
 use harness_types::{BackendEvent, ModelEvent, ThinkingLevel};
+use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use super::{config, workspace_of, Chat};
-use crate::support::TestServer;
+use super::config;
+use crate::support::{Chat, TestServer};
 
 /// Claude Code keeps the transcripts of this test in the profile of the user: removes them.
 struct TranscriptGuard {
@@ -43,24 +44,22 @@ impl Drop for TranscriptGuard {
 
 /// The answer to a prompt.
 async fn ask(chat: &mut Chat, id: &str, prompt: &str) -> String {
-    chat.send(id, "queue", prompt).await;
+    chat.send_with(prompt, json!({"skip_prefetch": true})).await;
     let mut streamed = String::new();
     let deadline = Instant::now() + Duration::from_secs(120);
     while Instant::now() < deadline {
-        for (kind, data) in chat.events().await {
-            println!("[{id}] {kind} {data}");
-            match kind.as_str() {
-                "text.delta" | "message.delta" => streamed.push_str(data["text"].as_str().unwrap_or("")),
-                "message.finalized" => {
-                    let blocks = data["content"].as_array().into_iter().flatten();
-                    let texts =
-                        blocks.filter(|block| block["type"] == "text").filter_map(|block| block["text"].as_str());
-                    let whole = data["text"].as_str().map_or_else(|| texts.collect(), str::to_owned);
-                    return if whole.is_empty() { streamed } else { whole };
-                }
-                "run.failed" | "run.cancelled" => panic!("{id}: {kind} {data}"),
-                _ => {}
+        let (kind, data) = chat.event().await;
+        println!("[{id}] {kind} {data}");
+        match kind.as_str() {
+            "text.delta" | "message.delta" => streamed.push_str(data["text"].as_str().unwrap_or("")),
+            "message.finalized" => {
+                let blocks = data["content"].as_array().into_iter().flatten();
+                let texts = blocks.filter(|block| block["type"] == "text").filter_map(|block| block["text"].as_str());
+                let whole = data["text"].as_str().map_or_else(|| texts.collect(), str::to_owned);
+                return if whole.is_empty() { streamed } else { whole };
             }
+            "run.failed" | "run.cancelled" => panic!("{id}: {kind} {data}"),
+            _ => {}
         }
     }
     panic!("{id} did not end in time");
@@ -93,7 +92,7 @@ async fn a_claude_session_that_is_rewound_forgets_the_turn_after_the_anchor() {
     let mut transcripts = TranscriptGuard {
         claude: Arc::clone(&claude),
         session_id: session_id.clone(),
-        workspace: workspace_of(&server.store, &session_id),
+        workspace: server.workspace(&chat),
         claude_session_id: None,
     };
 

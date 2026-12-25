@@ -7,9 +7,10 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use harness_types::tiers::ThinkingLevel;
+use serde_json::json;
 
-use super::{config, Chat};
-use crate::support::{connect_ws, free_port, pair_web, ChildGuard};
+use super::config;
+use crate::support::{connect_ws, free_port, local, pair_web, Chat, ChildGuard};
 
 /// Parent and command line of every process.
 fn processes() -> BTreeMap<u32, (u32, String)> {
@@ -81,18 +82,18 @@ async fn no_process_of_a_bridge_survives_a_killed_server() {
     }
 
     let key = harness_server::auth::load_or_create_key(&auth_dir).unwrap();
-    let ws = connect_ws(port, &pair_web(port, &key, "shutdown-live-test")).await;
+    let ws = connect_ws(local(port), &pair_web(local(port), &key, "shutdown-live-test")).await;
     let mut chat = Chat::open(ws, "shutdown-live-test", "med").await;
     let prompt = "Use call_mcp_tool with ServerName \"harness\" and ToolName \"bash\" exactly once: Arguments {\"cmd\": \"ping -n 90 127.0.0.1\", \"rationale\": \"long running command to verify shutdown process cleanup\"}. Then reply done.";
-    chat.send("ping", "queue", prompt).await;
+    chat.send_with(prompt, json!({"skip_prefetch": true})).await;
 
     // The tool itself and the node process that gives it the shared tools.
     let deadline = Instant::now() + Duration::from_secs(120);
     while descendants(server_pid).len() < 2 {
         assert!(Instant::now() < deadline, "the bridge started no process:\n{}", log());
-        if let Ok(events) = tokio::time::timeout(Duration::from_millis(200), chat.events()).await {
-            for (_, data) in events.iter().filter(|(kind, _)| kind == "permission.requested") {
-                chat.allow(data, "always").await;
+        while let Ok((kind, data)) = tokio::time::timeout(Duration::from_millis(200), chat.event()).await {
+            if kind == "permission.requested" {
+                chat.decide(&data, "always").await;
             }
         }
     }
