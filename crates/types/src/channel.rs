@@ -2,8 +2,10 @@
 //! each, and a switch of the machine or of the session chooses between them.
 
 use crate::{is_agy_kind, is_claude_kind};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ChannelKind {
     /// Claude through the Agent SDK.
     ClaudeSdk,

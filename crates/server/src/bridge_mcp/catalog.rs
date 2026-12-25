@@ -116,6 +116,11 @@ impl BridgeMcpServer {
         Ok(())
     }
 
+    /// Keeps a list that a turn of this session offers instead of the one that was made for it.
+    pub(crate) fn pin_list(&self, session_id: &str, tools: Vec<Value>) -> Option<PinnedBridgeCatalog> {
+        Some(self.inner.sessions.lock().expect("mcp_sessions").get(session_id)?.pin(tools))
+    }
+
     /// The tools that the newest run of a session offers.
     #[cfg(test)]
     pub(crate) fn last_catalog(&self, session_id: &str) -> Vec<Value> {

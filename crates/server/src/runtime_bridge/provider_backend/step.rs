@@ -93,7 +93,7 @@ impl Step {
     }
 
     /// The tools of a turn with those of its window, on a channel that opens a new window only between turns.
-    pub(super) fn window_between_turns(
+    pub(super) async fn window_between_turns(
         &self,
         catalog: PinnedBridgeCatalog,
     ) -> (PinnedBridgeCatalog, Option<Arc<WindowTurn>>) {
@@ -101,7 +101,8 @@ impl Step {
         let (plan, sid) = (&self.plan, &self.ids.session);
         let mistake_notes = machine_mistake_notes_enabled(store);
         let pinned = plan.bridge_mcp.pin_window_tools(sid, &catalog, plan.channel.window_mode(), mistake_notes);
-        let Some((catalog, mistake_notes)) = pinned else { return (catalog, None) };
+        let Some((catalog, mistake_notes)) = pinned else { return (self.keep_catalog(catalog).await, None) };
+        let catalog = self.keep_catalog(catalog).await;
         let window = WindowTurn::automatic(
             catalog.id.clone(),
             sid.clone(),

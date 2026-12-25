@@ -5,7 +5,7 @@ use super::*;
 pub(super) async fn start(
     mut step: Step,
     mut request: PreparedRequest,
-    mut stable_prefix: Option<StableDeveloperPrefix>,
+    stable_prefix: Option<StableDeveloperPrefix>,
     dispatch: Option<Arc<harness_runtime::StepDispatch>>,
     input_control: Arc<harness_runtime::TurnInputControl>,
     cancel: CancellationToken,
@@ -14,7 +14,7 @@ pub(super) async fn start(
     let provider = step.plan.entry.provider.clone().ok_or_else(|| ProviderError::AuthRequired {
         message: format!("API key missing for provider {}", step.plan.entry.id),
     })?;
-    let team_note = join_team(&step, &mut request, &mut stable_prefix)?;
+    let team_note = team_offer(&step, &mut request)?;
     step.remember_parent(&request, None, None);
     let constrained = attach_constraint(&mut step, &mut request)?;
     request.model_id = step.plan.expanded_model.clone();
@@ -87,25 +87,12 @@ pub(super) async fn start(
     Ok(step.into_events(answer))
 }
 
-/// Gives a member of an Ultra team its tools and what the others left for it. An Ultra session may start on an API
-/// tier on purpose. This can be the only request after a handoff, so nothing that waits may be left behind.
-fn join_team(
-    step: &Step,
-    request: &mut PreparedRequest,
-    stable_prefix: &mut Option<StableDeveloperPrefix>,
-) -> StepResult<Option<(i64, Message)>> {
+/// Gives a member of an Ultra team what the others left for it. This can be the only request after a handoff, so nothing
+/// that waits may be left behind.
+fn team_offer(step: &Step, request: &mut PreparedRequest) -> StepResult<Option<(i64, Message)>> {
     let sid = &step.ids.session;
-    let root = step.ultra_root;
     let member = step.child.as_ref().is_some_and(|child| child.native_team);
-    let lead = step.child.as_ref().is_some_and(|child| child.team_lead);
-    step.plan
-        .bridge_mcp
-        .update_access(sid, |access| (access.team_root, access.team_child, access.team_lead) = (root, member, lead));
-    crate::bridge_mcp::team::extend_native_schema(&mut request.tools_schema, root, member, lead);
-    if step.child.is_none() {
-        sync_native_tool_surface(request, stable_prefix);
-    }
-    let Some(store) = step.store().filter(|_| root || member) else {
+    let Some(store) = step.store().filter(|_| step.ultra_root || member) else {
         return Ok(None);
     };
     let offer = store

@@ -15,12 +15,12 @@ mod cli_conversation;
 mod history_text;
 mod native_api;
 mod plan;
+mod stable_tools;
 mod step;
 
 #[cfg(test)]
 use agy_route::agy_route_key;
 use agy_route::load_agy_last_route;
-use api_wire::sync_native_tool_surface;
 use cli_conversation::Conversation;
 pub(super) use history_text::message_text;
 use history_text::{
@@ -690,7 +690,7 @@ impl ProviderRegistry {
         Box::pin(async move {
             let step = Step::begin(plan, child, dispatch.as_deref(), &mut request).await?;
             if !step.plan.channel.calls_tools_itself() {
-                api_wire::prepare_tools(&step, &mut request, &mut stable_prefix);
+                api_wire::prepare_tools(&step, &mut request, &mut stable_prefix).await;
             }
             match step.plan.channel {
                 ChannelKind::ClaudeSdk | ChannelKind::ClaudeInteractive => {
