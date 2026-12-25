@@ -28,7 +28,8 @@ function recoverToolExcerpt(json: string): string {
 
 const isMcpTool = (name: string | undefined) => name && toolDisplayName(name).startsWith("mcp__");
 
-function parseJson(text: string): unknown {
+/** Undefined for text that is no JSON. */
+export function parseJson(text: string): unknown {
   try {
     return JSON.parse(text);
   } catch {

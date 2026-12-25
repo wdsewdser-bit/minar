@@ -1,7 +1,7 @@
 import { asStr } from "../../lib/text.ts";
 import { createFoldCache, foldEvents } from "../../state/foldEvents.ts";
 import type { DurableEvent, SubagentItem } from "../../types.ts";
-import { subagentEventState } from "../timeline/toolCalls.ts";
+import { childAction, subagentEventState } from "../timeline/toolCalls.ts";
 
 interface SubagentEventsIndex {
   calls: Map<string, Record<string, unknown>>;
@@ -49,7 +49,7 @@ function getSubagentEventsIndex(events: readonly DurableEvent[]): {
   if (st.dirtyCards) {
     const latest = new Map<unknown, Record<string, unknown>>();
     for (const [callId, card] of st.calls) {
-      if (card.name !== "subagent") continue;
+      if (card.name !== "subagent" || childAction(card)) continue;
       const key = asStr(card.child_id) ?? callId;
       latest.delete(key);
       latest.set(key, card);

@@ -3,9 +3,11 @@ import { toolDisplayName, toolVerb } from "../../lib/toolNames.ts";
 import { AutoTierLine } from "./AutoTierLine.tsx";
 import { DeferredOutput } from "./DeferredOutput.tsx";
 import { PrefetchCard } from "./PrefetchCard.tsx";
+import { SubagentActionCard } from "./SubagentActionCard.tsx";
 import { SubagentCard } from "./SubagentCard.tsx";
+import { SubagentMessageRow } from "./SubagentMessageRow.tsx";
 import { StateChip, ToolBodyEnd, ToolRow } from "./ToolRow.tsx";
-import { isToolRunning, type ToolData } from "./toolCalls.ts";
+import { childAction, isToolRunning, type ToolData } from "./toolCalls.ts";
 import { formatToolDisplay, formatToolOutput } from "./toolOutput.ts";
 import { cleanRationale, firstLine, RATIONALE_PREFIX, runCodeHint, toolStateLabel, toolTime } from "./toolText.ts";
 
@@ -93,6 +95,12 @@ export function ToolCard(props: {
     <Switch fallback={<PlainToolCard tool={props.tool} now={props.now} />}>
       <Match when={props.tool.name === "tier"}>
         <AutoTierLine tool={props.tool} />
+      </Match>
+      <Match when={childAction(props.tool)}>
+        {(action) => <SubagentActionCard tool={props.tool} action={action()} now={props.now} />}
+      </Match>
+      <Match when={props.tool.name === "subagent.message"}>
+        <SubagentMessageRow tool={props.tool} />
       </Match>
       <Match when={props.tool.name === "subagent"}>
         <SubagentCard tool={props.tool} now={props.now} />

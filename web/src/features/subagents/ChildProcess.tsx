@@ -6,7 +6,7 @@ import { toolActivity } from "../timeline/toolCalls.ts";
 import type { ChildSessionViewData } from "./childView.ts";
 
 export function childProcessCounts(round: ChildSessionViewData) {
-  const tools = toolActivity(round.toolEvents);
+  const tools = toolActivity(round.toolEvents).filter((tool) => tool.name !== "subagent.message");
   return {
     count: tools.length,
     failed: tools.filter((tool) => tool.state === "failed").length,

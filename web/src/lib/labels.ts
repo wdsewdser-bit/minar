@@ -15,13 +15,19 @@ const STATE_LABELS: Record<string, string> = {
   timed_out: "已超时",
   uncertain: "结果未确认",
   quota_ended: "额度耗尽",
-  // Only subagents report the last two.
+  // Only subagents report the last three.
   paused: "被中断（未完成）",
   pending_delivery: "结果待送达",
+  not_running: "没有在运行",
 };
 
 /** A state that this version does not know is shown as the server wrote it. */
 export const stateLabel = (state: string): string => STATE_LABELS[state] ?? state;
+
+/** What became of a message to a subagent at work. */
+const MESSAGE_LABELS: Record<string, string> = { delivered: "已送达", ended: "未读到", failed: "未送达" };
+
+export const messageLabel = (state: string): string => MESSAGE_LABELS[state] ?? stateLabel(state);
 
 /** The dot in front of a step. */
 export type StateMark = "running" | "failed" | "stopped" | "done";
