@@ -1,17 +1,19 @@
 //! One WebSocket connection: the handshake, its requests in wire order, and the events it subscribed to.
 
 use super::{
-    dispatch, parse, registry, response,
+    dispatch, parse,
+    registry::{self, Route},
+    response,
     writer::{CloseReason, Connection},
 };
 use crate::{
     auth::{self, Device},
-    replay::{Subscribe, Subscription},
+    replay::{BaselineResume, Replay, Subscribe},
     Error, Server,
 };
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, Stream, StreamExt};
-use harness_types::{events::LIVE_BLOCK_DELTA_V1, rpc::MAX_WS_FRAME_BYTES, InitializeParams};
+use harness_types::{events::LIVE_BLOCK_DELTA_V1, rpc::MAX_WS_FRAME_BYTES, DeviceScope, InitializeParams, RpcMethod};
 use serde_json::{json, Value};
 use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -19,8 +21,16 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+mod feed;
 #[cfg(test)]
 mod tests;
+
+use feed::Feed;
+
+pub(super) const ROUTES: &[Route] = &[
+    Route::connection(RpcMethod::Initialize, DeviceScope::Read),
+    Route::connection(RpcMethod::EventSubscribe, DeviceScope::Read),
+];
 
 const SLOW_REQUEST_THRESHOLD: Duration = Duration::from_millis(500);
 // Reads under way, those that wait for a slot included. Later requests wait once it is reached.
@@ -40,31 +50,6 @@ fn log_slow_request(method: &str, id: &str, device: &Device, received_at: Instan
             device.id,
         );
     }
-}
-
-// Read scope alone does not rule out connection state or side effects.
-// In particular session.get can enqueue a decision warm-up audit write.
-pub(super) fn is_parallel_read(method: &str) -> bool {
-    matches!(
-        method,
-        "session.list"
-            | "session.subagents"
-            | "usage.get"
-            | "usage.receipt"
-            | "session.events"
-            | "history.search"
-            | "ledger.evidence"
-            | "ledger.get"
-            | "job.list"
-            | "daemon.list"
-            | "automation.list"
-            | "system.health"
-            | "tool.content"
-            | "message.content"
-            | "provider.list"
-            | "tier.list"
-            | "permission.inbox"
-    )
 }
 
 /// Only a definite "not authenticated" may log the page out: 4401 also stops it from reconnecting.
@@ -90,14 +75,8 @@ async fn check_initial_auth(
     tokio::time::timeout_at(deadline, check_current(server, device)).await.map_err(|_| CloseReason::InitTimeout)?
 }
 
-async fn dispatch_parallel_read(
-    server: Server,
-    device: Device,
-    id: String,
-    method: String,
-    params: Value,
-    received_at: Instant,
-) -> Result<Value, CloseReason> {
+async fn dispatch_parallel_read(server: Server, device: Device, request: Request) -> Result<Value, CloseReason> {
+    let Request { id, method, params, received_at } = request;
     let Ok(permit) = server.rpc_read_slots.clone().acquire_owned().await else {
         return Ok(response(json!(id), Err(Error::internal())));
     };
@@ -107,7 +86,7 @@ async fn dispatch_parallel_read(
         let _permit = permit;
         server.auth.current(&device, auth::now_ms()).map_err(auth_close)?;
         let started_at = Instant::now();
-        let result = registry::dispatch_blocking(&server, &device, &method, params);
+        let result = registry::dispatch_parallel(&server, &device, &method, params);
         log_slow_request(&method, &request_id, &device, received_at, started_at);
         Ok(response(json!(request_id), result))
     })
@@ -183,12 +162,7 @@ async fn receive_requests<E>(
                         if let Ok((id, method, params)) = parse(text) {
                             if method == "turn.interrupt" && stops.len() < 4 {
                                 check_current(server, device).await?;
-                                stops.push(async move {
-                                    let started_at = Instant::now();
-                                    let result = dispatch(server, device, &method, params).await;
-                                    log_slow_request(&method, &id, device, received_at, started_at);
-                                    response(json!(id), result)
-                                });
+                                stops.push(Request { id, method, params, received_at }.run(server, device));
                                 continue;
                             }
                         }
@@ -197,6 +171,101 @@ async fn receive_requests<E>(
                 waiting = Some((frame, received_at));
             }
         }
+    }
+}
+
+/// What the client said it understands.
+struct Client {
+    live_deltas: bool,
+    timeline: bool,
+    compact_baseline: bool,
+    resumable_baseline: bool,
+    gzip: bool,
+}
+
+impl Client {
+    /// Checks the parameters of `initialize`.
+    fn accept(params: Value) -> crate::Result<Self> {
+        let known = ["client", "protocol", "features", "client_instance_id"];
+        if params.as_object().is_some_and(|params| params.keys().any(|key| !known.contains(&key.as_str()))) {
+            return Err(Error::invalid());
+        }
+        let params: InitializeParams = serde_json::from_value(params).map_err(|_| Error::invalid())?;
+        if params.protocol.major != 1 || params.protocol.min_minor != 0 {
+            return Err(Error::rpc(-32003, "VERSION_UNSUPPORTED"));
+        }
+        let understands = |feature: &str| params.features.iter().any(|f| f == feature);
+        Ok(Self {
+            live_deltas: understands(LIVE_BLOCK_DELTA_V1),
+            timeline: understands(crate::replay::TIMELINE_WINDOW_V1),
+            compact_baseline: understands(crate::replay::BASELINE_COMPACT_V1),
+            resumable_baseline: understands(crate::replay::BASELINE_RESUME_V1),
+            gzip: understands(BASELINE_GZIP_V1),
+        })
+    }
+}
+
+fn greeting(server: &Server, device: &Device) -> Value {
+    json!({
+        "server_instance_id": server.rpc.instance_id,
+        "protocol": {"major": 1, "minor": 0},
+        "device": {"id": device.id, "scopes": device.scopes},
+        "limits": {"max_frame_bytes": MAX_WS_FRAME_BYTES},
+        "capabilities": {
+            "methods": registry::offered(server),
+            "ephemeral_blocks_v1": true,
+            "live_block_delta_v1": true,
+            "timeline_window_v1": true,
+            "baseline_resume_v1": true,
+            "baseline_compact_v1": true,
+            "baseline_gzip_v1": true,
+        },
+        "log_epoch": server.dispatcher.log_epoch,
+    })
+}
+
+async fn subscribe(server: &Server, device: &Device, client: &Client, mut params: Value) -> crate::Result<Replay> {
+    // Whoever follows a session is likely to need the decision service soon.
+    let follows_a_session = |ids: &Vec<Value>| ids.iter().filter_map(Value::as_str).any(|id| id != "global");
+    if let Some(rt) = &server.runtime {
+        if params["session_ids"].as_array().is_some_and(follows_a_session) {
+            rt.registry.decision.warm();
+        }
+    }
+    let (live_deltas, timeline, compact) = (client.live_deltas, client.timeline, client.compact_baseline);
+    let resumable = client.resumable_baseline;
+    let dispatcher = server.dispatcher.clone();
+    let device = device.clone();
+    crate::blocking(move || {
+        let resume = if resumable {
+            let checkpoint = params.as_object_mut().and_then(|params| params.remove("baseline_checkpoint"));
+            let checkpoint = checkpoint.map(|token| {
+                let token = token.as_str().filter(|token| token.len() <= 512).ok_or_else(Error::invalid)?;
+                serde_json::from_str(token).map_err(|_| Error::invalid())
+            });
+            Some(BaselineResume { checkpoint: checkpoint.transpose()? })
+        } else {
+            None
+        };
+        let request: Subscribe = serde_json::from_value(params)?;
+        dispatcher.begin_with_timeline(&device, request, live_deltas, timeline, compact, resume)
+    })
+    .await
+}
+
+struct Request {
+    id: String,
+    method: String,
+    params: Value,
+    received_at: Instant,
+}
+
+impl Request {
+    async fn run(self, server: &Server, device: &Device) -> Value {
+        let started_at = Instant::now();
+        let result = dispatch(server, device, &self.method, self.params).await;
+        log_slow_request(&self.method, &self.id, device, self.received_at, started_at);
+        response(json!(self.id), result)
     }
 }
 
@@ -213,216 +282,94 @@ async fn serve(
     if conn.is_revoked() {
         return Err(CloseReason::Unauthenticated);
     }
-    let mut initialized = false;
-    let mut live_deltas = false;
-    let mut timeline_v1 = false;
-    let mut compact_baseline = false;
-    let mut baseline_resumable = false;
-    let mut subscription: Option<Subscription> = None;
-    let mut normal: Option<BoxFuture<'_, Value>> = None;
+    let mut client: Option<Client> = None;
+    let mut feed = Feed::new(server.dispatcher.clone());
+    let mut running: Option<BoxFuture<'_, Value>> = None;
     let mut reads = FuturesUnordered::new();
-    let mut tick = tokio::time::interval(Duration::from_millis(200));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut changes = server.dispatcher.subscribe_changes();
     let mut last_auth_check = tokio::time::Instant::now();
-    let mut last_replay = None;
-    // Drain a pending replay without waiting for the tick, but only while pages make progress.
-    let mut drain = false;
     loop {
-        let (id, method, mut params, received_at) = {
-            tokio::select! {
+        let request = tokio::select! {
             _ = conn.revoked.changed() => return Err(CloseReason::Unauthenticated),
-            _ = tokio::time::sleep_until(deadline), if !initialized => return Err(CloseReason::InitTimeout),
-            // One page per iteration so revocation, interrupts and replies still interleave.
-            _ = async {
-                if drain {
-                    tokio::task::yield_now().await;
-                } else if subscription.is_some() {
-                    tokio::select! {
-                        _ = tick.tick() => {},
-                        res = changes.changed() => {
-                            if res.is_err() {
-                                tick.tick().await;
-                            }
-                        }
-                    }
-                } else {
-                    tick.tick().await;
-                }
-            } => {
-                let now = auth::now_ms();
-                if device.expires_at_ms.is_some_and(|e| e <= now) {
+            _ = tokio::time::sleep_until(deadline), if client.is_none() => return Err(CloseReason::InitTimeout),
+            // One page per turn of the loop, so that revocation, stops and replies come in between.
+            () = feed.due() => {
+                if device.expires_at_ms.is_some_and(|expires| expires <= auth::now_ms()) {
                     return Err(CloseReason::Unauthenticated);
                 }
-                let refresh = last_auth_check.elapsed() >= Duration::from_secs(2);
-                if refresh {
+                let recheck = last_auth_check.elapsed() >= Duration::from_secs(2);
+                if recheck {
                     check_current(server, device).await?;
                     last_auth_check = tokio::time::Instant::now();
                 }
-                drain = false;
-                if let Some(mut sub) = subscription.take() {
-                    if !sub.replay_pending() {
-                        // Sample before polling: a concurrent change must wake us again.
-                        let version = server.dispatcher.replay_version();
-                        if !refresh && last_replay == Some(version) {
-                            subscription = Some(sub);
-                            continue;
-                        }
-                        last_replay = Some(version);
-                    }
-                    let through = sub.through;
-                    let dispatcher = server.dispatcher.clone();
-                    let (sub, messages) = crate::blocking(move || {
-                        let messages = dispatcher.poll(&mut sub)?;
-                        Ok((sub, messages))
-                    }).await.map_err(|error| CloseReason::SubscriptionPollError { error, through })?;
-                    drain = !messages.is_empty() && sub.replay_pending();
-                    subscription = Some(sub);
-                    for message in messages {
-                        conn.send(message).await?;
-                    }
+                for message in feed.page(recheck).await? {
+                    conn.send(message).await?;
                 }
                 continue;
-            },
+            }
             Some(reply) = interrupts.recv() => { conn.send_reply(reply).await?; continue; }
             Some(reply) = reads.next(), if !reads.is_empty() => { conn.send_reply(reply?).await?; continue; }
-            reply = async { normal.as_mut().expect("pending RPC").await }, if normal.is_some() => {
-                normal = None;
+            reply = async { running.as_mut().expect("a request runs").await }, if running.is_some() => {
+                running = None;
                 conn.send_reply(reply).await?;
                 continue;
             }
-            // Do not take the next request while a normal RPC is pending: a parallel read sent after a
-            // write on the same connection must observe that write (read-your-writes).
-            message = requests.recv(), if normal.is_none() && reads.len() < PARALLEL_READ_CAP => {
-                let (text, received_at) = match message {
-                    Some((Message::Text(t), received_at)) => (t, received_at),
+            // Nothing is taken while a request runs: a read that the client sent after a write on this
+            // connection must see that write.
+            request = requests.recv(), if running.is_none() && reads.len() < PARALLEL_READ_CAP => {
+                let (text, received_at) = match request {
+                    Some((Message::Text(text), received_at)) => (text, received_at),
+                    Some(_) => return Err(CloseReason::Protocol),
                     None => return Ok(()),
-                    _ => return Err(CloseReason::Protocol),
                 };
-                let (id, method, params) = match parse(&text) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        conn.send_reply(response(Value::Null, Err(e))).await?;
+                match parse(&text) {
+                    Ok((id, method, params)) => Request { id, method, params, received_at },
+                    Err(error) => {
+                        conn.send_reply(response(Value::Null, Err(error))).await?;
                         continue;
                     }
-                };
-                if initialized && is_parallel_read(&method) {
-                    reads.push(dispatch_parallel_read(server.clone(), device.clone(), id, method, params, received_at));
-                    continue;
                 }
-                (id, method, params, received_at)
-            }
             }
         };
-        if !initialized {
-            check_initial_auth(server, device, deadline).await?;
-        } else {
-            check_current(server, device).await?;
+        if client.is_some() && registry::is_parallel(&request.method) {
+            reads.push(dispatch_parallel_read(server.clone(), device.clone(), request));
+            continue;
+        }
+        match client {
+            None => check_initial_auth(server, device, deadline).await?,
+            Some(_) => check_current(server, device).await?,
         }
         if conn.is_revoked() {
             return Err(CloseReason::Unauthenticated);
         }
         let started_at = Instant::now();
-        let result = if !initialized {
-            if method != "initialize" {
-                Err(Error::rpc(-32600, "INVALID_REQUEST"))
-            } else if params.as_object().is_some_and(|p| {
-                p.keys().any(|k| !matches!(k.as_str(), "client" | "protocol" | "features" | "client_instance_id"))
-            }) {
-                Err(Error::invalid())
-            } else {
-                match serde_json::from_value::<InitializeParams>(params.clone()) {
-                    Ok(p)
-                        if p.protocol.major == 1
-                            && p.protocol.min_minor == 0
-                            && p.protocol.max_minor >= p.protocol.min_minor =>
-                    {
-                        initialized = true;
-                        live_deltas = p.features.iter().any(|f| f == LIVE_BLOCK_DELTA_V1);
-                        timeline_v1 = p.features.iter().any(|f| f == crate::replay::TIMELINE_WINDOW_V1);
-                        compact_baseline = p.features.iter().any(|f| f == crate::replay::BASELINE_COMPACT_V1);
-                        baseline_resumable = p.features.iter().any(|f| f == crate::replay::BASELINE_RESUME_V1);
-                        let gzip_frames = p.features.iter().any(|f| f == BASELINE_GZIP_V1);
-                        let methods = registry::advertised_methods(server.runtime.is_some());
-                        conn.gzip = gzip_frames;
-                        Ok(
-                            json!({"server_instance_id":server.rpc.instance_id,"protocol":{"major":1,"minor":0},"device":{"id":device.id,"scopes":device.scopes},"limits":{"max_frame_bytes":MAX_WS_FRAME_BYTES},"capabilities":{"methods":methods,"ephemeral_blocks_v1":true,"live_block_delta_v1":true,"timeline_window_v1":true,"baseline_resume_v1":true,"baseline_compact_v1":true,"baseline_gzip_v1":true},"log_epoch":server.dispatcher.log_epoch}),
-                        )
-                    }
-                    Ok(_) => Err(Error::rpc(-32003, "VERSION_UNSUPPORTED")),
-                    Err(_) => Err(Error::invalid()),
-                }
-            }
-        } else if method == "initialize" {
-            Err(Error::rpc(-32600, "INVALID_REQUEST"))
-        } else if method == "event.subscribe" {
-            // Subscribing to a timeline opens the session: warm the decision pool.
-            if let Some(rt) = &server.runtime {
-                if params
-                    .get("session_ids")
-                    .and_then(Value::as_array)
-                    .is_some_and(|ids| ids.iter().filter_map(Value::as_str).any(|id| id != "global"))
-                {
-                    rt.registry.decision.warm();
-                }
-            }
-            let dispatcher = server.dispatcher.clone();
-            let replay_device = device.clone();
-            let replay = crate::blocking(move || {
-                let resume = if baseline_resumable {
-                    let checkpoint = params
-                        .as_object_mut()
-                        .and_then(|params| params.remove("baseline_checkpoint"))
-                        .map(|value| {
-                            let token = value.as_str().filter(|s| s.len() <= 512).ok_or_else(Error::invalid)?;
-                            serde_json::from_str::<crate::replay::BaselineCheckpoint>(token)
-                                .map_err(|_| Error::invalid())
-                        })
-                        .transpose()?;
-                    Some(crate::replay::BaselineResume { checkpoint })
-                } else {
-                    None
-                };
-                let request = serde_json::from_value::<Subscribe>(params)?;
-                dispatcher.begin_with_timeline(
-                    &replay_device,
-                    request,
-                    live_deltas,
-                    timeline_v1,
-                    compact_baseline,
-                    resume,
-                )
-            })
-            .await;
-            match replay {
+        let Request { id, method, params, received_at } = request;
+        let result = match (&client, method.as_str()) {
+            (None, "initialize") => Client::accept(params).map(|accepted| {
+                conn.gzip = accepted.gzip;
+                client = Some(accepted);
+                ready.store(true, Ordering::Release);
+                greeting(server, device)
+            }),
+            (None, _) | (Some(_), "initialize") => Err(Error::rpc(-32600, "INVALID_REQUEST")),
+            (Some(client), "event.subscribe") => match subscribe(server, device, client, params).await {
                 Ok(replay) => {
                     log_slow_request(&method, &id, device, received_at, started_at);
-                    if !conn.send_reply(response(json!(id), Ok(replay.acceptance))).await? {
-                        continue;
+                    if conn.send_reply(response(json!(id), Ok(replay.acceptance))).await? {
+                        feed.start(replay.subscription, &replay.notifications);
+                        for message in replay.notifications {
+                            conn.send(message).await?;
+                        }
                     }
-                    drain = !replay.notifications.is_empty() && replay.subscription.replay_pending();
-                    for message in replay.notifications {
-                        conn.send(message).await?;
-                    }
-                    last_replay = None;
-                    subscription = Some(replay.subscription);
                     continue;
                 }
-                Err(e) => Err(e),
+                Err(error) => Err(error),
+            },
+            (Some(_), _) => {
+                running = Some(Box::pin(Request { id, method, params, received_at }.run(server, device)));
+                continue;
             }
-        } else {
-            normal = Some(Box::pin(async move {
-                let started_at = Instant::now();
-                let result = dispatch(server, device, &method, params).await;
-                log_slow_request(&method, &id, device, received_at, started_at);
-                response(json!(id), result)
-            }));
-            continue;
         };
         log_slow_request(&method, &id, device, received_at, started_at);
-        if initialized {
-            ready.store(true, Ordering::Release);
-        }
         conn.send_reply(response(json!(id), result)).await?;
     }
 }

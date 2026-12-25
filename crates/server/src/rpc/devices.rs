@@ -2,7 +2,7 @@
 
 use harness_types::{DeviceScope::*, RpcMethod::*};
 
-use super::registry::Route;
+use super::registry::{Handler, Route};
 use crate::{
     auth::{self, Device},
     Error, Result, Server,
@@ -10,11 +10,11 @@ use crate::{
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Mutex};
 
-const DEVICE_PAIR_CREATE: super::registry::Handler =
-    handler!(|server, device, method, params| { server.rpc.device_commands.mutation(server, device, method, params) });
+const COMMAND: Handler<Server> =
+    handler!(|server, device, method, params| server.rpc.device_commands.mutation(server, device, method, params));
 
 pub(super) const ROUTES: &[Route] = &[
-    Route::core(DevicePairCreate, Manage, DEVICE_PAIR_CREATE),
+    Route::core(DevicePairCreate, Manage, COMMAND),
     Route::core(
         DeviceList,
         Manage,
@@ -45,7 +45,7 @@ pub(super) const ROUTES: &[Route] = &[
             Ok(json!({"items":items}))
         }),
     ),
-    Route::core(DeviceRevoke, Manage, DEVICE_PAIR_CREATE),
+    Route::core(DeviceRevoke, Manage, COMMAND),
 ];
 
 struct Cached {
@@ -127,7 +127,7 @@ impl CommandCache {
                 server.auth.revoke_recorded(device, id, now, Some(record))?;
                 json!({"revoked":true})
             }
-            _ => return Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+            _ => return Err(Error::internal()),
         };
         cache.retain(|_, c| now.saturating_sub(c.at) < 300_000);
         if cache.len() >= 4096 {

@@ -11,16 +11,11 @@ fn request(id: &str, method: &str) -> Result<Message, Infallible> {
 /// Stop matters most on a busy connection, so it may not wait until the requests behind it are taken.
 #[tokio::test(start_paused = true)]
 async fn a_stop_is_answered_while_the_request_queue_is_full() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
-    let allowlist = auth::Allowlist::new(vec!["localhost".into()], vec![]).unwrap();
+    let (_dir, server, device) = crate::rpc::test_support::server();
     // The closed gate holds the stop back until the queue is full.
     let gate = crate::HotWriteGate::default();
     gate.close().await;
-    let server = Server::new(store, allowlist).unwrap().with_hot_write_gate(gate.clone());
-    let key = auth::random_secret().unwrap();
-    server.auth.bootstrap(&key, auth::now_ms()).unwrap();
-    let device = server.auth.by_token(&key, auth::now_ms()).unwrap();
+    let server = server.with_hot_write_gate(gate.clone());
 
     let frames =
         [request("stop", "turn.interrupt"), request("read-1", "session.list"), request("read-2", "session.list")];
