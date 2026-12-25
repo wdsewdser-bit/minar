@@ -6,9 +6,13 @@ import { BridgeError } from "./errors.mjs";
 import { quotaSampleOrder, rateLimitWindow } from "./quota.mjs";
 import { SessionState } from "./states.mjs";
 
+/** The host ends a turn from which nothing comes for a time, so it hears at least this often that Claude is at work. */
+const SIGN_OF_LIFE_MS = 10_000;
+
 export class StreamEvents {
   #session;
   #quota;
+  #sentAt = 0;
 
   constructor(session, { quota }) {
     this.#session = session;
@@ -39,7 +43,14 @@ export class StreamEvents {
     else if (msg.type === "control_response" && msg.response?.request_id) this.#onControlResponse(msg.response);
     else if (msg.type === "result") this.#onResult(msg);
 
-    session.emit("stream_message", msg);
+    this.#send(msg);
+  }
+
+  #send(msg) {
+    const now = Date.now();
+    if (isUnread(msg) && now - this.#sentAt < SIGN_OF_LIFE_MS) return;
+    this.#sentAt = now;
+    this.#session.emit("stream_message", msg);
   }
 
   #onRateLimit(info) {
@@ -137,6 +148,17 @@ export class StreamEvents {
     session.emit("turn_completed", summary);
     return summary;
   }
+}
+
+/**
+ * Of a message that is being written the host reads the text, the thinking and the counters (`on_stream_event` in
+ * crates/providers). The rest it gets with the complete message: a large tool input alone comes in thousands of pieces.
+ */
+function isUnread(msg) {
+  if (msg.type !== "stream_event") return false;
+  const { type, delta } = msg.event ?? {};
+  if (type === "content_block_delta") return typeof delta?.text !== "string" && typeof delta?.thinking !== "string";
+  return type === "content_block_start" || type === "content_block_stop" || type === "ping";
 }
 
 /** A hot deployment may hold a turn only where Claude has nothing of its own running. */
