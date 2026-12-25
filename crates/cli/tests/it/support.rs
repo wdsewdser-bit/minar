@@ -3,12 +3,14 @@
 mod chat;
 mod fake_model;
 mod free_port;
+mod program;
 mod rpc;
 mod server;
 
 pub use chat::{gseq, Chat};
 pub use fake_model::FakeModel;
 pub use free_port::free_port;
+pub use program::Program;
 pub use rpc::{
     cmd_env, command, connect_token, connect_ws, hello, http_raw, local, pair_web, rpc_call, rpc_result, WsConn,
 };

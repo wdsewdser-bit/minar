@@ -2,10 +2,8 @@
 //! connection in the middle of a turn, and both see the same events.
 //! HARNESS_LIVE_API_URL, HARNESS_LIVE_API_KEY and HARNESS_LIVE_API_MODEL name a server with the Responses interface.
 
-use std::net::{SocketAddrV4, TcpStream};
+use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::{Duration, Instant};
 
 use harness_providers::agy_bridge::{default_agents_dir, remove_session_agent};
 use harness_server::auth::now_ms;
@@ -15,7 +13,7 @@ use serde_json::json;
 use super::config;
 use crate::sessions::devices::lose_the_connection;
 use crate::support::{
-    command, connect_token, connect_ws, free_port, hello, local, pair_web, rpc_result, Chat, ChildGuard,
+    command, connect_token, connect_ws, free_port, hello, local, pair_web, rpc_result, Chat, Program,
 };
 
 /// The agent of this session, which a killed server leaves in the profile of the user.
@@ -69,7 +67,7 @@ async fn a_lost_connection(kind: &str, model: &str, desktop_sends: bool) {
         tier.fallback = None;
     }
     let dir = tempfile::tempdir().unwrap();
-    let (config_path, auth_dir) = (dir.path().join("config.json"), dir.path().join("auth"));
+    let config_path = dir.path().join("config.json");
     std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
 
     let port = free_port();
@@ -77,30 +75,14 @@ async fn a_lost_connection(kind: &str, model: &str, desktop_sends: bool) {
     let lan = SocketAddrV4::new(address, port);
     // Before the server, so that it goes after the server.
     let mut agent = AgentGuard(None);
-    let mut serve = ChildGuard(
-        harness_process::command(env!("CARGO_BIN_EXE_harness"))
-            .args(["serve", "--no-open", "--port", &port.to_string(), "--lan-address", &address.to_string()])
-            .arg("--config")
-            .arg(&config_path)
-            .arg("--auth-dir")
-            .arg(&auth_dir)
-            .arg("--data-dir")
-            .arg(dir.path().join("data"))
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("the server"),
-    );
-    let started = Instant::now();
-    while TcpStream::connect(lan).is_err() {
-        assert!(serve.0.try_wait().unwrap().is_none(), "the server ended");
-        assert!(started.elapsed() < Duration::from_secs(60), "the server does not listen");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let mut server = Program::serve(dir.path(), port, |command| {
+        command.args(["--lan-address", &address.to_string(), "--config"]).arg(&config_path);
+    });
+    server.listens_on(lan);
 
-    let key = std::fs::read_to_string(auth_dir.join("auth.key")).unwrap();
+    let key = server.key();
     let desktop_connection = || async {
-        let mut ws = connect_token(local(port), key.trim()).await;
+        let mut ws = connect_token(local(port), &key).await;
         hello(&mut ws, "desktop").await;
         ws
     };

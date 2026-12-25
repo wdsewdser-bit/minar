@@ -1,104 +1,41 @@
 //! The command serve of the real program, and what the server gives a browser without a login.
 
-use crate::support::{free_port, ChildGuard, TestServer};
-use std::{
-    io::{Read, Write},
-    net::TcpStream,
-    process::Stdio,
-    time::{Duration, Instant},
-};
-const SERVE_START_DEADLINE: Duration = Duration::from_secs(30);
+use harness_cli::config::AppConfig;
+
+use crate::support::{free_port, http_raw, local, Program, TestServer};
+
 #[test]
-fn serve_binds_loopback_and_uses_supplied_directories() {
+fn the_server_listens_on_this_computer_and_keeps_its_files_where_it_is_told() {
     let dir = tempfile::tempdir().unwrap();
-    let auth = dir.path().join("auth");
-    let data = dir.path().join("data");
-    let port = free_port();
-    let mut child = ChildGuard(
-        harness_process::command(env!("CARGO_BIN_EXE_harness"))
-            .args(["serve", "--no-open", "--port", &port.to_string(), "--auth-dir"])
-            .arg(&auth)
-            .arg("--data-dir")
-            .arg(&data)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    // Before it listens the server asks for the login of Claude Code and starts the bridge: about 5 s on an idle computer.
-    let deadline = Instant::now() + SERVE_START_DEADLINE;
-    let mut stream = loop {
-        if let Ok(s) = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)) {
-            break s;
-        }
-        assert!(Instant::now() < deadline, "serve did not start");
-        assert!(child.0.try_wait().unwrap().is_none(), "serve exited before listening");
-        std::thread::sleep(Duration::from_millis(25));
-    };
-    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    write!(stream, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    assert!(response.starts_with("HTTP/1.1 200"));
-    assert!(response.contains("\"protocol_major\":1"));
-    assert!(auth.join("auth.key").is_file());
-    assert!(data.join("database.sqlite").is_file());
-    drop(child);
+    let server = Program::serve(dir.path(), free_port(), |_| ());
+    let health = http_raw(local(server.port), "GET", "/healthz", None, None);
+    assert!(health.starts_with("HTTP/1.1 200") && health.contains("\"protocol_major\":1"), "{health}");
+    assert!(dir.path().join("auth/auth.key").is_file());
+    assert!(dir.path().join("data/database.sqlite").is_file());
 }
+
 #[test]
-fn saved_lan_without_cli_override_and_no_open_survives_missing_interface() {
+fn a_saved_address_that_is_not_there_does_not_stop_the_server() {
     let dir = tempfile::tempdir().unwrap();
-    let auth = dir.path().join("auth");
-    let port = free_port();
-    harness_cli::config::AppConfig::save_lan(&auth.join("config.json"), &["10.255.255.254".parse().unwrap()]).unwrap();
-    let log_path = dir.path().join("serve.log");
-    let log = std::fs::File::create(&log_path).unwrap();
-    let mut child = ChildGuard(
-        harness_process::command(env!("CARGO_BIN_EXE_harness"))
-            .args(["serve", "--no-open", "--port", &port.to_string(), "--auth-dir"])
-            .arg(&auth)
-            .arg("--data-dir")
-            .arg(dir.path().join("data"))
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + SERVE_START_DEADLINE;
-    loop {
-        if TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
-            break;
-        }
-        assert!(Instant::now() < deadline);
-        assert!(child.0.try_wait().unwrap().is_none());
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    // The first attempt to listen there, not the next one.
-    loop {
-        let log = std::fs::read_to_string(&log_path).unwrap();
-        if log.contains("LAN pending") {
-            break;
-        }
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    let log = std::fs::read_to_string(log_path).unwrap();
-    assert!(log.contains("10.255.255.254"));
-    assert!(!log.contains("browser"));
-    assert!(!log.contains("#local="));
+    let address = "10.255.255.254";
+    AppConfig::save_lan(&dir.path().join("auth/config.json"), &[address.parse().unwrap()]).unwrap();
+    let mut server = Program::serve(dir.path(), free_port(), |_| ());
+    let log = server.says("LAN pending");
+    assert!(log.contains(address), "{log}");
+    // --no-open: no browser, and nothing in the log that signs in whoever reads it.
+    assert!(!log.contains("browser") && !log.contains("#local="), "{log}");
 }
+
 #[test]
-fn invalid_subcommand_and_zero_port_do_not_create_auth_files() {
-    assert!(!harness_process::command(env!("CARGO_BIN_EXE_harness")).arg("unknown").output().unwrap().status.success());
+fn a_wrong_command_line_creates_no_files() {
     let dir = tempfile::tempdir().unwrap();
     let auth = dir.path().join("not-created");
-    assert!(!harness_process::command(env!("CARGO_BIN_EXE_harness"))
-        .args(["serve", "--port", "0", "--auth-dir"])
-        .arg(&auth)
-        .output()
-        .unwrap()
-        .status
-        .success());
+    let run = |args: &[&str]| {
+        let mut command = harness_process::command(env!("CARGO_BIN_EXE_harness"));
+        command.args(args).arg("--auth-dir").arg(&auth).output().unwrap().status
+    };
+    assert!(!run(&["unknown"]).success());
+    assert!(!run(&["serve", "--port", "0"]).success());
     assert!(!auth.exists());
 }
 
