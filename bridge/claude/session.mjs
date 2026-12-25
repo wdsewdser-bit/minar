@@ -30,10 +30,11 @@ import {
   queryEnv,
 } from "./launch-options.mjs";
 import { AsyncInputQueue, BackgroundTasks, PendingRequestTracker, ToolGateTracker, TurnTracker } from "./pending.mjs";
-import { quotaSampleOrder, rateLimitWindow, usageWindows } from "./quota.mjs";
+import { quotaSampleOrder, usageWindows } from "./quota.mjs";
 import { QuotaSampler, UNKNOWN_QUOTA } from "./quota-sampler.mjs";
 import { assertDirectExecutable, runSelfCheck, safeResolveClaudeExecutable } from "./selfcheck.mjs";
 import { ALLOWED_TRANSITIONS, InvalidStateTransitionError, SessionState } from "./states.mjs";
+import { StreamEvents } from "./stream-events.mjs";
 import { TailStrip } from "./tail-strip.mjs";
 import { teamUpdates } from "./team-updates.mjs";
 import { hasRewindAnchor, waitForToolResults } from "./transcript.mjs";
@@ -155,6 +156,7 @@ export class ClaudeBridgeSession {
       stripFile: options.stripTailFn,
       fsOps: this.#fsOps,
     });
+    this.#events = new StreamEvents(this, { quota: this.#quota });
 
     this.#initGeneration = 0;
   }
@@ -209,6 +211,7 @@ export class ClaudeBridgeSession {
   }
   hot = new HotGate(this);
   #emitEvent;
+  #events;
   #quota;
   #tasks = new BackgroundTasks();
   #sdkQuery;
@@ -561,7 +564,7 @@ export class ClaudeBridgeSession {
         this.transition(SessionState.DRAINING, "turn_stream_ended");
       }
 
-      const summary = this.#finalizeTurnSummary();
+      const summary = this.#events.endTurn();
       if (this.state === SessionState.DRAINING) {
         this.transition(SessionState.IDLE, "turn_completed");
       }
@@ -1187,7 +1190,7 @@ export class ClaudeBridgeSession {
             });
           }
           if (!isCurrent()) break;
-          this.#handleStreamMessage(boundaryEnd ? { ...msg, harness_batch_boundary_end: true } : msg);
+          this.#events.take(boundaryEnd ? { ...msg, harness_batch_boundary_end: true } : msg);
         }
         if (resultAt !== null) {
           receivedResult = true;
@@ -1303,7 +1306,7 @@ export class ClaudeBridgeSession {
           });
           return;
         }
-        this.#handleStreamMessage(msg);
+        this.#events.take(msg);
         if (msg?.type === "result" && child.stdin && !child.stdin.writableEnded) {
           child.stdin.end();
         }
@@ -1383,161 +1386,6 @@ export class ClaudeBridgeSession {
         settleResolve();
       });
     });
-  }
-
-  #handleStreamMessage(msg) {
-    if (!msg || typeof msg !== "object") return;
-    if (msg.type === "rate_limit_event") {
-      if (process.env.HARNESS_CLAUDE_API_KEY_MODE === "1") return;
-      const info = msg.rate_limit_info;
-      const windows = rateLimitWindow(info);
-      if (this.activeTurn && info?.status === "rejected" && !info.isUsingOverage) {
-        const reset = windows.find((window) => window.id === info.rateLimitType)?.reset_at_ms;
-        if (Number.isSafeInteger(reset) && reset > Date.now()) this.activeTurn.quotaResetAtMs = reset;
-      }
-      if (windows.length)
-        this.#quota.publish({ windows, observed_at_ms: Date.now(), stale: false }, quotaSampleOrder(), true);
-      return; // Raw SDK data must never enter persisted native items.
-    }
-    if (msg.type === "result" && msg.is_error && this.activeTurn?.quotaResetAtMs) {
-      // Preserve only the normalized time on the terminal error, never raw SDK rate-limit metadata.
-      msg = {
-        ...msg,
-        result: "Claude usage limit rejected: " + JSON.stringify({ reset_at_ms: this.activeTurn.quotaResetAtMs }),
-      };
-    }
-    // Opt-in test evidence records only frame kinds/counts, never prompts or credentials.
-    if (process.env.HARNESS_CLAUDE_EVENT_TRACE) {
-      const event = msg.event ?? {};
-      fs.appendFileSync(
-        process.env.HARNESS_CLAUDE_EVENT_TRACE,
-        JSON.stringify({
-          at: Date.now(),
-          type: msg.type,
-          event: event.type,
-          index: event.index,
-          delta: event.delta?.type,
-          textChars: event.delta?.text?.length ?? 0,
-          thinkingChars: event.delta?.thinking?.length ?? 0,
-          model: msg.message?.model ?? msg.model,
-          modelUsage: msg.modelUsage ? Object.keys(msg.modelUsage) : undefined,
-        }) + "\n",
-      );
-    }
-    if (msg.session_id) {
-      this.sessionId = msg.session_id;
-    }
-
-    if (this.activeTurn) {
-      // A tool running for 30s emits a tool_progress heartbeat whose parent is the tool itself, not
-      // an SDK child. Real children are caught by their Agent/Task call and their own messages.
-      if (
-        (msg.parent_tool_use_id && msg.type !== "tool_progress") ||
-        (msg.type === "assistant" &&
-          msg.message?.content?.some?.((b) => b?.type === "tool_use" && ["Agent", "Task"].includes(b.name)))
-      ) {
-        this.activeTurn.hotNested = true;
-      }
-      if (!msg.parent_tool_use_id && msg.type === "stream_event") {
-        if (msg.event?.type === "message_start") this.activeTurn.hotMessageEnded = false;
-        if (msg.event?.type === "message_stop") this.activeTurn.hotMessageEnded = true;
-      }
-    }
-    if (!msg.parent_tool_use_id) {
-      if (msg.type === "stream_event" && msg.event?.type === "message_start") {
-        this.activeTurn?.recordCacheRequest(msg.event.message);
-      } else if (msg.type === "assistant") {
-        this.activeTurn?.recordCacheRequest(msg.message);
-      }
-    }
-
-    if (msg.type === "assistant" && msg.message) {
-      this.activeTurn?.recordAssistantMessage(msg);
-      if (this.activeTurn && msg.message.model && msg.message.model !== "<synthetic>") {
-        this.activeTurn.actualModel = msg.message.model;
-      }
-      const seen = this.activeTurn?.assistantUuids.at(-1);
-      if (this.sessionId && msg.uuid && seen?.uuid === msg.uuid) this.tailStrip.protect(seen);
-      const content = Array.isArray(msg.message.content) ? msg.message.content : [];
-      for (const block of content) {
-        if (block?.type === "tool_use") {
-          this.pendingTools.onToolUse(block.id, block.name);
-        }
-      }
-      if (this.pendingTools.hasOpenTools() && this.state === SessionState.REQUESTING) {
-        this.transition(SessionState.GATED, "tool_use_opened");
-      }
-    } else if (msg.type === "user" && Array.isArray(msg.message?.content)) {
-      this.activeTurn?.recordUserMessage(msg);
-      for (const block of msg.message.content) {
-        if (block?.type === "tool_result" && block.tool_use_id) {
-          this.pendingTools.onToolResult(block.tool_use_id);
-        }
-      }
-      if (!this.pendingTools.hasOpenTools() && this.state === SessionState.GATED) {
-        this.transition(SessionState.REQUESTING, "tool_results_closed");
-      }
-    } else if (msg.type === "control_response" && msg.response?.request_id) {
-      const reqId = msg.response.request_id;
-      if (msg.response.subtype === "error") {
-        const errMsg = msg.response.error || "Control request rejected";
-        this.emitWarning("INTERRUPT_CONTROL_REJECTED", `Control request ${reqId} failed: ${errMsg}`, {
-          request_id: reqId,
-          response: msg.response,
-        });
-        this.pendingRequests.reject(reqId, new BridgeError("CONTROL_REQUEST_REJECTED", errMsg, { request_id: reqId }));
-      } else {
-        this.pendingRequests.resolve(reqId, msg.response);
-      }
-    } else if (msg.type === "result") {
-      if (this.activeTurn) {
-        this.activeTurn.resultEvent = msg;
-      }
-      this.pendingTools.clear();
-      if (this.state === SessionState.REQUESTING || this.state === SessionState.GATED) {
-        this.transition(SessionState.DRAINING, "result_received");
-      }
-    }
-
-    this.emit("stream_message", msg);
-  }
-
-  #finalizeTurnSummary() {
-    const turn = this.activeTurn;
-    const usage = turn ? turn.summarizeUsage() : { perRequest: [], lastRequest: null, resultUsage: null };
-    const cacheCheck = this.tailStrip.checkTurn(turn);
-    const summary = {
-      turn_id: turn?.turnId || null,
-      model: turn?.actualModel ?? turn?.requestedModel,
-      at_ms: Date.now(),
-      system_fingerprint: turn?.systemFingerprint,
-      session_id: this.sessionId,
-      is_error: Boolean(turn?.resultEvent?.is_error),
-      ...(this.channel !== INTERACTIVE &&
-      this.cache.hasOptions &&
-      turn?.resultEvent &&
-      !turn.resultEvent.is_error &&
-      !turn.interrupted
-        ? { cache_baseline_available: true }
-        : {}),
-      ...(turn?.resultEvent?.harness_batch_boundary_end ? { batch_boundary_end: true } : {}),
-      ...(this.channel === INTERACTIVE && turn?.interrupted ? { interrupted: true } : {}),
-      stop_reason: turn?.resultEvent?.stop_reason ?? null,
-      result_text: turn?.resultEvent?.result ?? null,
-      usage,
-      cache_check: cacheCheck,
-      ...(this.tailStrip.guard.strikes ? { tail_strip_guard: this.tailStrip.guard } : {}),
-      assistant_uuids: turn?.assistantUuids || [],
-      last_assistant_uuid: turn?.lastAssistantUuid || null,
-      safe_rewind_anchor: turn?.safeRewindAnchor || null,
-    };
-    if (this.sessionId) for (const seen of summary.assistant_uuids) this.tailStrip.protect(seen);
-    this.lastTurnSummary = summary;
-    this.hot.end("turn_completed");
-    this.activeTurn = null;
-    if (cacheCheck) this.emit("tail_strip_cache_check", cacheCheck);
-    this.emit("turn_completed", summary);
-    return summary;
   }
 
   async steer(content) {
