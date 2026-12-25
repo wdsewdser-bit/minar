@@ -128,7 +128,7 @@ jobs:
       - run: >-
           node --test --test-timeout=120000
           "bridge/**/*.test.mjs" "runners/**/*.test.mjs" "sidecars/**/*.test.mjs" "scripts/bench/*.test.mjs"
-          "${{ matrix.scripts }}"
+          "scripts/release/*.test.mjs" "${{ matrix.scripts }}"
       - name: Python scripts
         if: runner.os == 'Linux'
         run: for test in scripts/test-*.py; do python3 "$test"; done
