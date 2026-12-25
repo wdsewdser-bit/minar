@@ -19,7 +19,7 @@ use self::read_pool::ReadPool;
 use self::slow_log::{report_slow, slow_write_line};
 use crate::blobs::cleanup_stale_tmp_files;
 use crate::cached_sql::STATEMENT_CACHE;
-use crate::disk_space::{available_disk_bytes, DiskSpaceBudget};
+use crate::disk_space::{volume_space, DiskSpaceBudget};
 use crate::migrate::apply_migrations;
 use crate::StoreError;
 
@@ -369,7 +369,7 @@ impl Store {
     pub fn disk_space_status(&self) -> Result<DiskSpaceStatus, StoreError> {
         let available_bytes = match self.inner.config.simulated_free_bytes {
             Some(v) => v,
-            None => available_disk_bytes(&self.inner.config.root_dir)?,
+            None => volume_space(&self.inner.config.root_dir)?.available,
         };
         Ok(DiskSpaceStatus {
             available_bytes,
