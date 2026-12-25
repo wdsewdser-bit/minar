@@ -97,7 +97,7 @@ pub(crate) fn card_spec(task: &str, input: &Value, workspace: &std::path::Path) 
 fn card_definition() -> Value {
     json!({
         "type":"object",
-        "description":"Opt a background fresh Claude SDK or native API child into the team. Copy any producer name from team.read. Freeze a check before dispatch.",
+        "description":"Opt a background fresh child on the Claude SDK, AGY or a native API into the team. Copy any producer name from team.read. Freeze a check before dispatch.",
         "properties":{
             "needs":{"type":"object","properties":{"producer":{"type":"string"},"key":{"type":"string"},"paths":{"type":"array","items":{"type":"string"},"description":"Exact workspace-relative contract files this consumer depends on. Applied writes by the named producer trigger a reread notice; use post_fact to explain why."}},"required":["producer","key"],"additionalProperties":false},
             "acceptance":{"oneOf":[
