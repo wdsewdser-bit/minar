@@ -332,10 +332,11 @@ impl HSummaryTracker {
         }
     }
 
-    /// Remember when this program first ran a shell command that mentions JSON.
+    /// Remember when this program first ran a shell command that names a JSON file. One that only prints JSON is not
+    /// worth the walk through the workspace that follows.
     pub(super) fn note_shell_json(&mut self, args: &Value) {
         let cmd = args["cmd"].as_str().or_else(|| args["command"].as_str()).unwrap_or_default();
-        if self.shell_json_since_ms.is_none() && cmd.to_ascii_lowercase().contains("json") {
+        if self.shell_json_since_ms.is_none() && cmd.to_ascii_lowercase().contains(".json") {
             self.shell_json_since_ms = Some(auth::now_ms());
         }
     }

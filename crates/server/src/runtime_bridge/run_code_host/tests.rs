@@ -486,3 +486,24 @@ fn model_view_drops_diff_keeps_revs_and_hunks() {
     assert_eq!(o["lines_removed"], 1);
     assert_eq!(o["hunks"][0], "-3,2 +3,3");
 }
+
+/// Looking through the workspace takes up to half a second.
+#[test]
+fn json_is_checked_after_a_shell_command_that_names_a_json_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let found_after = |cmd: &str| {
+        let mut tracker = HSummaryTracker::default();
+        tracker.note_shell_json(&json!({ "cmd": cmd }));
+        std::fs::write(dir.path().join("data.json"), "{").unwrap();
+        let nothing_written = json!({ "batch_id": 1, "changes": [], "squash_allowed": true });
+        let mut report: BatchReport = serde_json::from_value(nothing_written).unwrap();
+        tracker.add_shell_json_diagnostics(dir.path(), &mut report);
+        report.diagnostics.into_iter().filter_map(|diagnostic| diagnostic.path).collect::<Vec<_>>()
+    };
+    assert_eq!(found_after("node fix.mjs data.JSON"), ["data.json"]);
+    for only_a_format in
+        ["gh pr list --json number", "cargo test --message-format=json", "curl -H Accept:application/json x"]
+    {
+        assert!(found_after(only_a_format).is_empty(), "{only_a_format}");
+    }
+}
