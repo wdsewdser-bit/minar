@@ -24,19 +24,16 @@ export const composer = {
   Queue: "排队",
   Interrupt: "插话",
   "The server gave no usable answer about the task rules.": "服务端未提供可用的任务约束信息。",
-  "The channel is not known yet, so the rules cannot be set or replaced.": "当前通道尚未确认，暂不能启用或替换约束。",
-  "The chosen channel takes no task rules. Saved rules can still be read or switched off. They apply again on a channel that takes them.":
-    "当前所选通道不接收任务约束。已保存的约束仍可查看或停用，切到兼容通道后才会生效。",
   "Switched off.": "已停用",
-  "Only for a main model that is reached through its API": "仅对兼容的原生 API 主模型生效",
+  "Rules that the main model of this session always has": "本会话的主模型始终带着的约束",
   "Task rules": "任务约束",
   "Task rules of the session": "会话任务约束",
   "Yes, switch off": "确认停用",
   "Switch off": "停用约束",
   Replace: "确认替换",
   "Switch on": "确认启用",
-  "From the next request on, they go only to the main model of this session, and only when it is reached directly through its API (also with a ChatGPT account). They do not go to the Claude and AGY channels, to subagents or to the requests that keep the cache warm. They are not permissions for tools.":
-    "从下一次请求起，只发给本会话直接走接口的主模型（包括 ChatGPT 账号），不发给 Claude、AGY 通道，也不发给子代理和后台保活。它不是工具权限设置。",
+  "From the next message on, the main model of this session has them, on every channel. Subagents and the requests that keep the cache warm do not get them. They are not permissions for tools.":
+    "从下一条消息起，本会话的主模型都会带上它，不分通道。子代理和后台保活不会收到。它不是工具权限设置。",
   "Reading the task rules…": "正在读取任务约束…",
   "No task rules yet.": "尚未启用任务约束。",
   "Set by {device} · revision {revision} · ": "来源：{device}确认 · 修订 {revision} · ",

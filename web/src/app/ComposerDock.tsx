@@ -20,7 +20,6 @@ export function ComposerDock() {
     activeSessionId,
     announcedStatus,
     blockedSendMessage,
-    bootstrap,
     canManage,
     client,
     composer,
@@ -50,7 +49,6 @@ export function ComposerDock() {
     statusTone,
     subagentListOpen,
     subagents,
-    targetInvalid,
     toggleSubagentList,
     usage,
     warmDecision,
@@ -176,11 +174,6 @@ export function ComposerDock() {
         <Show when={ready() && !isUnsupported("session.get") ? activeSessionId() : null} keyed>
           {(sid) => (
             <SessionConstraintCard
-              routeKind={
-                bootstrap.catalogState() === "loaded" && !targetInvalid()
-                  ? bootstrap.providerStatus(currentTarget().provider_id)?.kind
-                  : undefined
-              }
               canManage={canManage() && scopes().includes("send")}
               canEdit={
                 canManage() &&

@@ -7,13 +7,11 @@ import {
   CONSTRAINT_MAX_BYTES,
   type ConstraintView,
   constraintBytes,
-  constraintRoute,
   readConstraintView,
   validConstraint,
 } from "./sessionConstraint.ts";
 
 export function SessionConstraintCard(props: {
-  routeKind?: string;
   canManage: boolean;
   canEdit: boolean;
   load: () => Promise<unknown>;
@@ -58,21 +56,13 @@ export function SessionConstraintCard(props: {
     generation++;
     setOpen(false);
   };
-  const route = () => constraintRoute(props.routeKind);
-  const supported = () => route() === "supported";
-  const routeNote = () =>
-    route() === "unknown"
-      ? t("The channel is not known yet, so the rules cannot be set or replaced.")
-      : t(
-          "The chosen channel takes no task rules. Saved rules can still be read or switched off. They apply again on a channel that takes them.",
-        );
   const editReady = () => props.canManage && props.canEdit && !!view() && !loading() && !saving();
   const save = async (text: string | null) => {
     const before = view();
     if (
       !before ||
       !editReady() ||
-      (text !== null && (!supported() || !validConstraint(text) || text === before.constraint?.text)) ||
+      (text !== null && (!validConstraint(text) || text === before.constraint?.text)) ||
       (text === null && (!before.constraint || !revoke()))
     )
       return;
@@ -95,21 +85,18 @@ export function SessionConstraintCard(props: {
 
   return (
     <>
-      {/* A channel that does not read constraints has no entry for them. */}
-      <Show when={supported()}>
-        <button
-          type="button"
-          class="status-link"
-          onClick={() => {
-            setOpen(true);
-            setFeedback("");
-            void load();
-          }}
-          title={t("Only for a main model that is reached through its API")}
-        >
-          {t("Task rules")}
-        </button>
-      </Show>
+      <button
+        type="button"
+        class="status-link"
+        onClick={() => {
+          setOpen(true);
+          setFeedback("");
+          void load();
+        }}
+        title={t("Rules that the main model of this session always has")}
+      >
+        {t("Task rules")}
+      </button>
       <Show when={open()}>
         <Dialog
           title={t("Task rules of the session")}
@@ -133,7 +120,7 @@ export function SessionConstraintCard(props: {
                   {revoke() ? t("Yes, switch off") : t("Switch off")}
                 </button>
               </Show>
-              <Show when={view() && supported() && props.canManage && !revoke()}>
+              <Show when={view() && props.canManage && !revoke()}>
                 <button
                   type="button"
                   class="btn-primary"
@@ -146,14 +133,9 @@ export function SessionConstraintCard(props: {
             </>
           }
         >
-          <Show when={!supported()}>
-            <p class="warn-text" role="status">
-              {routeNote()}
-            </p>
-          </Show>
           <p class="muted">
             {t(
-              "From the next request on, they go only to the main model of this session, and only when it is reached directly through its API (also with a ChatGPT account). They do not go to the Claude and AGY channels, to subagents or to the requests that keep the cache warm. They are not permissions for tools.",
+              "From the next message on, the main model of this session has them, on every channel. Subagents and the requests that keep the cache warm do not get them. They are not permissions for tools.",
             )}
           </p>
           <Show when={loading()}>
@@ -187,14 +169,14 @@ export function SessionConstraintCard(props: {
                     {t("They can be changed only while the session is connected, idle and not archived.")}
                   </p>
                 </Show>
-                <Show when={(props.canManage && supported()) || current.constraint}>
+                <Show when={props.canManage || current.constraint}>
                   <label class="field">
                     <span>{t("Text of the rules")}</span>
                     <textarea
                       class="code-input session-constraint-text"
                       rows={4}
-                      value={props.canManage && supported() ? draft() : (current.constraint?.text ?? "")}
-                      readonly={!supported() || !editReady()}
+                      value={props.canManage ? draft() : (current.constraint?.text ?? "")}
+                      readonly={!editReady()}
                       onInput={(e) => {
                         setDraft(e.currentTarget.value);
                         setRevoke(false);
@@ -202,7 +184,7 @@ export function SessionConstraintCard(props: {
                     />
                   </label>
                 </Show>
-                <Show when={props.canManage && supported()}>
+                <Show when={props.canManage}>
                   <p class="muted">
                     {t("{bytes} / {limit} bytes", { bytes: constraintBytes(draft()), limit: CONSTRAINT_MAX_BYTES })}
                   </p>

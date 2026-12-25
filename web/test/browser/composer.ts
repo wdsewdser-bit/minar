@@ -52,6 +52,35 @@ test("the composer", { timeout: SCENARIO_MS }, async (t) => {
       await attached(3);
     });
 
+    await t.test("a session that runs on Claude takes task rules like any other", async () => {
+      await tab.resize(1440, 900);
+      await start(`
+        let rule = null;
+        backend.replies["provider.list"] = () => ({ items: [backend.provider({ kind: "claude-bridge" })] });
+        backend.replies["session.get"] = () => ({ view_revision: "2", summary: { session_constraint: rule } });
+        backend.replies["session.update"] = ({ patch }) => {
+          const source = { device_id: "d-1", device_label: "Desk", seq: "2", at_ms: 1 };
+          rule = { text: patch.session_constraint.text, applies_to: "native_api", source };
+          return { seq: "2" };
+        };
+        backend.addSession("one", "Session")`);
+      const button = (name: string) =>
+        `[...document.querySelectorAll("button")].find((button) => button.innerText === "${name}" && !button.disabled)`;
+      await seen(button("Task rules"), "the entry");
+      await evaluate(`${button("Task rules")}.click()`);
+      await seen("document.querySelector('.session-constraint-text:not(:read-only)')", "the field");
+      await evaluate("document.querySelector('.session-constraint-text').focus()");
+      await keyboard.type("Only read");
+      await evaluate(`${button("Switch on")}.click()`);
+      await seen("document.querySelector('[role=dialog]').innerText.includes('Set by Desk')", "the saved rules");
+      assert.deepEqual(
+        await evaluate(
+          "backend.calls.filter((call) => call.method === 'session.update').map((call) => call.params.patch)",
+        ),
+        [{ session_constraint: { text: "Only read", confirmed: true } }],
+      );
+    });
+
     for (const running of [false, true]) {
       await t.test(`the bar of a phone stays in one row ${running ? "during a turn" : "between turns"}`, async () => {
         await tab.resize(360, 780);
@@ -93,7 +122,7 @@ test("the composer", { timeout: SCENARIO_MS }, async (t) => {
             .map((link) => [link.innerText, Math.ceil(link.getBoundingClientRect().right) <= innerWidth])`);
         await seen("document.querySelector('.composer-status .status-link[title*=subagents]')", "the children below");
         const children = [running ? "1 subagent running" : "Subagents", true];
-        assert.deepEqual(await links(), [children, ["Quota", true]]);
+        assert.deepEqual(await links(), [["Task rules", true], children, ["Quota", true]]);
         // Even a text that fills the row on its own leaves the quota where it is.
         await evaluate(
           "document.querySelector('.composer-status .status-link[title*=subagents]').textContent = 'x'.repeat(200)",
