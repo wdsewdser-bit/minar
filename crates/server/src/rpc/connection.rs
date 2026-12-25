@@ -10,11 +10,7 @@ use crate::{
     Error, Server,
 };
 use axum::extract::ws::{Message, WebSocket};
-use futures_util::{
-    future::BoxFuture,
-    stream::{FuturesUnordered, SplitStream},
-    StreamExt,
-};
+use futures_util::{future::BoxFuture, stream::FuturesUnordered, Stream, StreamExt};
 use harness_types::{events::LIVE_BLOCK_DELTA_V1, rpc::MAX_WS_FRAME_BYTES, InitializeParams};
 use serde_json::{json, Value};
 use std::{
@@ -22,6 +18,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
+
+#[cfg(test)]
+mod tests;
 
 const SLOW_REQUEST_THRESHOLD: Duration = Duration::from_millis(500);
 // Reads under way, those that wait for a slot included. Later requests wait once it is reached.
@@ -143,11 +142,11 @@ pub(super) async fn run(socket: WebSocket, server: Server, device: Device) {
     server.auth.prune_disconnected(&device.id);
 }
 
-// Read independently of the writer so replay/backpressure cannot delay an
-// authorized stop. Requests are admitted in wire order; allowlisted reads
-// can finish out of order and interleave with replay pages.
-async fn receive_requests(
-    mut source: SplitStream<WebSocket>,
+/// Reads requests independently of the writer, so that a replay or a slow socket cannot delay an authorized
+/// stop. Requests are admitted in wire order; allowlisted reads can finish out of order and interleave
+/// with replay pages.
+async fn receive_requests<E>(
+    mut source: impl Stream<Item = Result<Message, E>> + Unpin,
     server: &Server,
     device: &Device,
     initialized: &AtomicBool,
@@ -156,12 +155,19 @@ async fn receive_requests(
     outgoing: mpsc::Sender<Value>,
 ) -> Result<(), CloseReason> {
     let mut stops = FuturesUnordered::new();
+    // The request that found the queue full. Nothing more is read until it has its place: that slows the
+    // peer down, where a reset would cut a healthy connection. The stops under way go on meanwhile.
+    let mut waiting = None;
     loop {
         tokio::select! {
             Some(reply) = stops.next(), if !stops.is_empty() => {
                 if outgoing.send(reply).await.is_err() { return Ok(()); }
             }
-            frame = source.next() => {
+            place = incoming.reserve(), if waiting.is_some() => {
+                let (Ok(place), Some(request)) = (place, waiting.take()) else { return Ok(()) };
+                place.send(request);
+            }
+            frame = source.next(), if waiting.is_none() => {
                 let Some(Ok(frame)) = frame else { return Ok(()); };
                 match &frame {
                     Message::Close(_) => return Ok(()),
@@ -188,9 +194,7 @@ async fn receive_requests(
                         }
                     }
                 }
-                // Apply backpressure to the peer, never reset an otherwise
-                // healthy socket because the bounded request queue is full.
-                if incoming.send((frame, received_at)).await.is_err() { return Ok(()); }
+                waiting = Some((frame, received_at));
             }
         }
     }
