@@ -50,7 +50,6 @@ pub struct TraceFrameSnippet {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
     pub rev_short: String,
-    pub blake3: String,
     pub start_line: usize,
     pub end_line: usize,
     pub lines: Vec<String>,
@@ -210,7 +209,7 @@ fn bundle_frames(
         let Ok(raw_bytes) = fs::read(&resolved.abs) else {
             continue;
         };
-        let (blake3, rev_short) = compute_blake3(&raw_bytes);
+        let (_, rev_short) = compute_blake3(&raw_bytes);
         let text = String::from_utf8_lossy(&raw_bytes);
         let all_lines: Vec<&str> = text.lines().collect();
         if all_lines.is_empty() || frame.line > all_lines.len() {
@@ -260,7 +259,6 @@ fn bundle_frames(
             line: frame.line,
             symbol: frame.symbol,
             rev_short,
-            blake3,
             start_line,
             end_line: actual_end,
             lines: snippet_lines,

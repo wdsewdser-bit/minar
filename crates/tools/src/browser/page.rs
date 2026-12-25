@@ -270,7 +270,7 @@ impl Browser {
         let has_frames =
             self.eval(&sid, "document.querySelectorAll('iframe,frame').length > 0").await?.as_bool().unwrap_or(false);
         Ok(
-            json!({"title":title,"changed":lines,"removed":removed,"total":total,"next_offset":if next<total {Some(next)}else{None},"unread_frames":frames||has_frames,"frame_note":if frames||has_frames {Some("有未读取的框架（第一版不读取跨域 iframe）")}else{None}}),
+            json!({"title":title,"changed":lines,"removed":removed,"total":total,"next_offset":if next<total {Some(next)}else{None},"unread_frames":frames||has_frames,"frame_note":if frames||has_frames {Some("some frames were not read: only the main document is")}else{None}}),
         )
     }
     pub(super) async fn step(
@@ -542,7 +542,7 @@ impl Browser {
             });
         }
         Ok(
-            json!({"path":path,"width":width,"height":height,"blob":blob,"media_type":format!("image/{format}"),"note":"Screenshot saved. Image is delivered separately when the selected backend supports vision; otherwise a model-invisible placeholder is returned. No base64 is included."}),
+            json!({"path":path,"width":width,"height":height,"blob":blob,"media_type":format!("image/{format}"),"note":"Shown to you as a picture if this model can see images."}),
         )
     }
 }

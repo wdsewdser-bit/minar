@@ -89,7 +89,6 @@ pub use run_code::{
 pub use targeted_verify::{
     execute_verify_targets, BaselineChanges, VerifyTargetsOptions, VerifyTargetsResult,
     DEFAULT_VERIFY_MAX_CAPTURE_BYTES, DEFAULT_VERIFY_TARGETS_TIMEOUT_MS, MAX_VERIFY_TARGETS_TIMEOUT_MS,
-    TARGETED_VERIFY_SCOPE, TARGETED_VERIFY_SCOPE_NOTE,
 };
 pub use trace_bundling::{
     build_trace_bundle, extract_trace_frames, project_trace_bundle, TraceBundle, TraceBundleOptions, TraceFrameSnippet,

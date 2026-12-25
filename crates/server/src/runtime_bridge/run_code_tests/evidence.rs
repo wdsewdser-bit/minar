@@ -227,7 +227,7 @@ node mock_pytest.js %*
                         targets: ["tests/pkg/test_tv.py::test_fixed", "tests/pkg/test_tv.py::test_regressed"],
                         baseline_failures: ["tests/pkg/test_tv.py::test_fixed"]
                     });
-                    const s = await h.evidence_slice({ ref: v.evidence_ref, offset: 0, limit: 8192 });
+                    const s = await h.evidence_slice({ ref: v.output_ref, offset: 0, limit: 8192 });
                     return { v, sliceText: s.text };
                 "#,
                 "timeout_ms": 15000
@@ -239,8 +239,6 @@ node mock_pytest.js %*
     let out_on: Value = serde_json::from_str(&res_on.output).unwrap();
     let v = &out_on["value"]["v"];
     assert_eq!(v["status"], "failed");
-    assert_eq!(v["scope"], "targeted");
-    assert_eq!(v["is_full_suite"], false);
     assert_eq!(v["baseline"], "known");
     assert_eq!(v["new_failures"], json!(["tests/pkg/test_tv.py::test_regressed"]));
     assert_eq!(v["baseline_changes"]["turned_green"], json!(["tests/pkg/test_tv.py::test_fixed"]));
@@ -359,7 +357,7 @@ async fn traces_are_bundled_and_a_patch_carries_its_proof() {
     assert_eq!(rc_json["value"]["revision"]["receipt_id"], rc_json["value"]["p"]["receipt_id"]);
     assert_eq!(rc_json["value"]["p"]["valid"], true, "{}", rc.output);
     assert_eq!(rc_json["value"]["c1"]["valid"], true);
-    assert_eq!(rc_json["value"]["c1"]["is_full_suite"], false);
+    assert!(rc_json["value"]["c1"]["scope_note"].as_str().unwrap().contains("not the full suite"));
 
     // Mutate file and verify proof invalidates
     std::fs::write(root.join("src/calc.py"), "def div_zero(): return 1\n").unwrap();

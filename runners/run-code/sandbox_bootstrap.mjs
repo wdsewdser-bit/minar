@@ -237,14 +237,12 @@ export const SANDBOX_BOOTSTRAP = `"use strict";
     return _Promise.reject(makeUnsupportedError(method, detail));
   }
 
-  function cloneOmit(obj, kind) {
+  function cloneOmit(obj, omit) {
     const out = {};
     const keys = _Object_keys(obj);
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
-      if (kind === 1 && k === "content") continue;
-      if (kind === 2 && (k === "stdout" || k === "stderr")) continue;
-      out[k] = obj[k];
+      if (omit[k] !== true) out[k] = obj[k];
     }
     return out;
   }
@@ -260,10 +258,8 @@ export const SANDBOX_BOOTSTRAP = `"use strict";
     try {
       const s = _JSON_stringify(val, function (_key, v) {
         if (v !== null && typeof v === "object") {
-          const kind = bridge("omitToolKeys", v);
-          if (kind === 1 || kind === 2) {
-            return cloneOmit(v, kind);
-          }
+          const omit = bridge("omitToolKeys", v);
+          if (omit) return cloneOmit(v, _JSON_parse(omit));
         }
         return v;
       });
