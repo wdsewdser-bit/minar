@@ -4,6 +4,21 @@ import os from "node:os";
 import path from "node:path";
 import { hasEnded } from "./child-process.mjs";
 
+/**
+ * Where the server keeps its files (crates/process/src/home.rs). Null for a relative path: the server counts it from its
+ * own directory, and a bridge runs in the workspace of the user.
+ */
+export function harnessHome() {
+  const home = process.env.HARNESS_HOME || path.join(os.homedir(), ".harness");
+  return path.isAbsolute(home) ? home : null;
+}
+
+/** The directory for the copies of transcripts. Only the server sets this variable: a test or a manual run has none. */
+export function transcriptBackupDir() {
+  const home = process.env.HARNESS_CLAUDE_CHANNEL && harnessHome();
+  return home ? path.join(home, "tmp", "claude-transcripts") : null;
+}
+
 // harness-claude-pty-<bridge pid>-XXXXXX/ is ours; harness-claude-mcp-<host pid>-<session>.json is written by the Rust host.
 const OWNED = /^harness-claude-(?:pty-(\d+)-[^-]+|mcp-(\d+)-.+\.json)$/;
 // The CLI reads its config only while it starts, so an older file of an exited owner has no reader left.

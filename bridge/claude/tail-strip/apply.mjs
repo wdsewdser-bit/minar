@@ -1,15 +1,12 @@
 // Replaces a transcript with its stripped form. A backup is written first and comes back when a check fails.
 
-import crypto from "node:crypto";
 import fs from "node:fs";
-import path from "node:path";
+import { removeOldBackups, writeBackup } from "./backups.mjs";
 import { StripConcurrentWriteError, StripForbiddenError, StripVerificationError } from "./errors.mjs";
-import { removeQuietly, replaceFile } from "./files.mjs";
+import { replaceFile } from "./files.mjs";
 import { withStripLock } from "./lock.mjs";
 import { parseTranscriptJsonl, stripTailFromEntries } from "./plan.mjs";
 import { verifyStrippedTranscript } from "./verify.mjs";
-
-const MAX_BACKUPS = 3;
 
 /**
  * `guard` is what the session is doing: nothing else may use the transcript. `beforeRenameHook` and `verifyHook` let a
@@ -34,7 +31,7 @@ export function stripTailFile(filePath, options = {}) {
       } catch (error) {
         throw error instanceof StripConcurrentWriteError ? error : restoreTranscript(job, stamp, error);
       }
-      removeOldBackups(backupPath, path.basename(filePath), fsOps);
+      removeOldBackups(filePath, backupPath, fsOps);
     }
     const { changed, strippedBlocks, droppedEntries, lastRealUserIdx } = plan;
     return { changed, filePath, backupPath, strippedBlocks, droppedEntries, lastRealUserIdx, restored: false };
@@ -70,22 +67,6 @@ function readTranscript(filePath, fsOps) {
   }
   const lines = new WeakMap(); // The entries that stay keep every byte of their line.
   return { stamp, text, lines, entries: parseTranscriptJsonl(text, lines) };
-}
-
-function writeBackup(filePath, text, { backupDir, fsOps }) {
-  if (backupDir) fsOps.mkdirSync(backupDir, { recursive: true });
-  const time = new Date().toISOString().replace(/[:.]/g, "-");
-  const name = `${path.basename(filePath)}.bak-${time}-${crypto.randomBytes(3).toString("hex")}`;
-  const backupPath = path.join(backupDir || path.dirname(filePath), name);
-  fsOps.writeFileSync(backupPath, text, "utf8");
-  return backupPath;
-}
-
-/** The names of the backups contain the time, so the oldest come first. */
-function removeOldBackups(newest, transcriptName, fsOps) {
-  const dir = path.dirname(newest);
-  const backups = fsOps.readdirSync(dir).filter((name) => name.startsWith(`${transcriptName}.bak-`));
-  for (const name of backups.sort().slice(0, -MAX_BACKUPS)) removeQuietly(path.join(dir, name), fsOps);
 }
 
 /** Returns the stamp of the new file. */

@@ -9,7 +9,7 @@ import { lineReader } from "./lines.mjs";
 import { OPERATIONS, PROTOCOL_VERSION } from "./operations.mjs";
 import { ClaudeBridgeSession } from "./session.mjs";
 import { FrameWriter } from "./stdio.mjs";
-import { sweepTokenFiles } from "./temp-files.mjs";
+import { sweepTokenFiles, transcriptBackupDir } from "./temp-files.mjs";
 
 export function createBridgeServer({
   stdin = process.stdin,
@@ -154,6 +154,7 @@ if (isMain(import.meta.url)) {
   };
   const hostGone = () => endOnce(() => void finishBridgeOnEof(server));
   const server = createBridgeServer({
+    sessionOptions: { backupDir: transcriptBackupDir() },
     onShutdown: (exitCode) => endOnce(() => process.exit(exitCode)),
     onOutputClosed: hostGone,
   });

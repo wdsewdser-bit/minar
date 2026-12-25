@@ -5,6 +5,7 @@ import { CLAUDE_FIXED_OVERHEAD } from "./launch-options.mjs";
 import { SessionState } from "./states.mjs";
 import { stripTailFile } from "./tail-strip/apply.mjs";
 import { StripConcurrentWriteError, StripForbiddenError, StripVerificationError } from "./tail-strip/errors.mjs";
+import { removeQuietly } from "./tail-strip/files.mjs";
 import { verifyPostStripCacheHit } from "./tail-strip/verify.mjs";
 
 const COOLDOWN_TURNS = 3;
@@ -21,6 +22,7 @@ export class TailStrip {
   #lastRequest = null; // of the last turn
   #beforeStrip = null; // the request that the next turn is compared with
   #anchors = new Map(); // entries that a rewind may name, by native conversation
+  #backup = null; // of the last strip, until a turn has shown that Claude can go on with the new transcript
 
   constructor(session, { run, quota, stripFile = stripTailFile, fsOps }) {
     this.#session = session;
@@ -79,11 +81,19 @@ export class TailStrip {
   checkTurn(turn) {
     const { first, last } = turn?.cacheRequestBounds() ?? {};
     this.#lastRequest = last;
+    this.#dropBackup(turn);
     const before = this.#beforeStrip;
     this.#beforeStrip = null;
     if (before) return this.#compare(before, turn, first);
     if (turn?.resultEvent && this.#guard.cooldown_turns_remaining > 0) this.#coolDown();
     return null;
+  }
+
+  #dropBackup(turn) {
+    const result = turn?.resultEvent;
+    if (!this.#backup || !result || result.is_error || this.#backup.sessionId !== this.#session.sessionId) return;
+    removeQuietly(this.#backup.path, this.#fsOps);
+    this.#backup = null;
   }
 
   /** Compares the last request before the strip with the first one after it, never with the total of the turn. */
@@ -177,6 +187,7 @@ export class TailStrip {
       throw err;
     }
     if (result.changed) {
+      this.#backup = { path: result.backupPath, sessionId };
       this.#expectCacheHit();
       session.emit("tail_stripped", result);
     }

@@ -11,6 +11,7 @@ import { execFileHidden } from "./child-process.mjs";
 import { checkPtyPython, INTERACTIVE_LOGIN, interactiveEnv } from "./interactive-env.mjs";
 import { LEAN_ENV } from "./launch-options.mjs";
 import { stripTailFromEntries } from "./tail-strip/plan.mjs";
+import { harnessHome } from "./temp-files.mjs";
 
 const require = createRequire(import.meta.url);
 
@@ -398,7 +399,7 @@ export async function runSelfCheck(options = {}) {
       stamp(path.join(locateInstalledSdkDir(), "package.json")),
       stamp(executable),
     ]);
-    file = path.join(process.env.HARNESS_HOME || path.join(os.homedir(), ".harness"), "cache", "claude-selfcheck.json");
+    file = path.join(harnessHome(), "cache", "claude-selfcheck.json");
     const cached = JSON.parse(fs.readFileSync(file, "utf8"));
     if (cached.key === key && cached.report?.preferred_transport === "sdk") return cached.report;
   } catch {
