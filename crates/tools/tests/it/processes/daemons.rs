@@ -1,10 +1,12 @@
 //! Daemons on every system.
 
-use std::sync::Barrier;
+use std::net::TcpListener;
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use harness_tools::{is_process_alive, DaemonStartOptions, ToolsError};
+use harness_tools::{is_process_alive, CancelToken, DaemonStartOptions, JobKind, JobState, ToolGateway, ToolsError};
+use harness_types::events::DaemonState;
 use harness_types::SessionId;
 use serde_json::{json, Value};
 
@@ -75,7 +77,7 @@ fn daemons_end_with_their_gateway() {
     let started = commands.gateway.daemon_start("web", "node tree.cjs", DaemonStartOptions::default()).unwrap();
     let second = commands.second();
     let elsewhere = tempfile::tempdir().unwrap();
-    let other = harness_tools::ToolGateway::new(elsewhere.path(), commands.store.clone(), Default::default());
+    let other = ToolGateway::new(elsewhere.path(), commands.store.clone(), Default::default());
     drop(std::mem::replace(&mut commands.gateway, other));
     ends(started.pid.unwrap());
     ends(second);
@@ -104,6 +106,51 @@ fn a_daemon_that_ends_by_itself_is_reported_after_its_start_and_leaves_nothing_b
         assert_eq!((status.exit_code, status.pid, status.stopped_at_ms.is_some()), (Some(code), None, true), "{id}");
     }
     ends(commands.second());
+}
+
+#[test]
+fn a_start_can_wait_until_a_port_answers() {
+    let mut commands = Commands::new();
+    let without_port = json!({"id": "web", "cmd": "echo", "ready_timeout_ms": 1000});
+    let refused = commands.gateway.call_tool("h.daemon_start", without_port);
+    assert!(matches!(refused, Err(ToolsError::InvalidArgument(_))), "{refused:?}");
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let open = server.local_addr().unwrap().port();
+    let runs = "node -e \"setTimeout(Date, 60000)\"";
+    let begin = Instant::now();
+    // Nobody answers on port 1.
+    for (id, cmd, port, limit, ready, state) in [
+        ("ready", runs, open, 60_000, true, DaemonState::Running),
+        ("silent", runs, 1, 100, false, DaemonState::Running),
+        ("broken", "exit 1", 1, 60_000, false, DaemonState::Failed),
+    ] {
+        let args = json!({"id": id, "cmd": cmd, "port": port, "ready_timeout_ms": limit});
+        let started = commands.gateway.call_tool("h.daemon_start", args).unwrap();
+        assert_eq!((&started["ready"], started.get("wait_hint")), (&json!(ready), None), "{started}");
+        assert_eq!(commands.gateway.daemons().status(id).unwrap().state, state, "{id}");
+    }
+    assert!(begin.elapsed() < Duration::from_secs(50), "the wait goes on after the end of the daemon");
+}
+
+/// The session was made by another gateway.
+#[test]
+fn the_end_of_a_program_in_the_background_wakes_the_session() {
+    let mut commands = Commands::new();
+    let (workspace, session) = commands.gateway.bootstrap_session().unwrap();
+    let mut gateway = ToolGateway::new(&commands.workspace, commands.store.clone(), Default::default());
+    gateway.attach_session(workspace, session);
+    let wake = Arc::new(tokio::sync::Notify::new());
+    gateway.set_job_wake_notify(Arc::clone(&wake));
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let limit = Duration::from_secs(30);
+    let woken = || runtime.block_on(async { tokio::time::timeout(limit, wake.notified()).await.is_ok() });
+
+    gateway.daemon_start("web", "exit 1", DaemonStartOptions::default()).unwrap();
+    assert!(woken(), "by a daemon");
+    let job = gateway.jobs().register_job(JobKind::Exec, "make", CancelToken::new());
+    gateway.jobs().finish_job(&job, JobState::Failed, Some(1), vec![], None);
+    assert!(woken(), "by a job");
 }
 
 /// A stop can take seconds, and in this time the page and the model ask about the other daemons.

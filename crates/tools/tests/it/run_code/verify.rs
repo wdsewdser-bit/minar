@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use harness_tools::ToolGateway;
+use harness_tools::gateway::KeeperVerification;
+use harness_tools::{CancelToken, ToolGateway, ToolsError};
 use harness_types::features::tool_surface_for_features;
 use harness_types::HarnessFeatures;
 use serde_json::json;
@@ -37,8 +38,7 @@ fn a_passed_check_lists_its_tests_and_keeps_its_output() {
         tests\\test_a.py::test_two PASSED [100%]\n\n=== 2 passed in 0.02s ===\n" }));
     let value = scripts.value(
         "const check = await h.verify_targets(['tests/test_a.py::test_one', 'tests/test_a.py::test_two']);
-        const output = await h.evidence_slice({ ref: check.output_ref, offset: 0, limit: 8192 });
-        return { check, output: output.text };",
+        return { check, output: await h.evidence_slice({ handle: check.evidence_handle }) };",
     );
     let check = &value["check"];
     assert_eq!(check["status"], "passed");
@@ -46,7 +46,13 @@ fn a_passed_check_lists_its_tests_and_keeps_its_output() {
     assert_eq!(check["failed_targets"], json!([]));
     assert_eq!(check["baseline"], "unknown");
     assert!(check.get("new_failures").is_none() && check.get("baseline_changes").is_none());
-    assert!(value["output"].as_str().unwrap().contains("2 passed in 0.02s"));
+    let output = &value["output"];
+    assert!(output["text"].as_str().unwrap().contains("2 passed in 0.02s"));
+    for flag in
+        ["stdout_truncated", "stderr_truncated", "stdout_lossy", "stderr_lossy", "streams_merged_not_interleaved"]
+    {
+        assert_eq!(output[flag], false, "{flag}");
+    }
 }
 
 #[test]
@@ -66,11 +72,16 @@ fn a_failed_check_shows_the_source_at_the_failure() {
 }
 
 #[test]
-fn a_check_ends_at_its_time_limit() {
+fn a_check_ends_at_its_time_limit_and_does_not_begin_once_it_is_cancelled() {
     let mut scripts = Scripts::with_pytest();
     scripts.pytest_reports(json!({ "waits": true }));
     let check = scripts.value("return await h.verify_targets(['tests/test_a.py::test_slow'], 150);");
     assert_eq!((&check["status"], &check["timed_out"]), (&json!("timed_out"), &json!(true)));
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let args = json!({"targets": ["tests/test_a.py::test_slow"]});
+    let late = scripts.gateway.verify_targets_from_args(&args, Some(cancel));
+    assert!(matches!(late, Err(ToolsError::Cancelled(_))), "{late:?}");
 }
 
 #[test]
@@ -101,4 +112,49 @@ fn a_check_keeps_writes_out_but_not_reads() {
     assert_eq!(result.exit_code, Some(0));
     assert_eq!(gateway.lock().unwrap().last_verify_result(), Some(&result));
     assert!(write_lock.try_lock().is_ok());
+}
+
+/// The next process takes a check up again after a hot switch.
+#[test]
+fn a_check_in_the_keeper_is_started_once_and_judged_by_the_files_of_its_start() {
+    let scripts = Scripts::with_pytest();
+    scripts.write("src/a.py", "x = 1\n");
+    scripts.write("tests/test_a.py", "def test_one(): pass\n");
+    let mut parent = scripts.gateway.fork_for_keeper(scripts.gateway.features().clone());
+    let gateway = Mutex::new(scripts.gateway);
+    let args = json!({"targets": ["tests/test_a.py::test_one"], "require_exact": true, "proof_paths": ["src/a.py"]});
+    let mut saved = String::new();
+    let switched = ToolGateway::verify_targets_keeper(&gateway, &args, CancelToken::new(), None, |check, command| {
+        let (command, _) = command.expect("the first process starts it");
+        assert!(command.contains("tests/test_a.py::test_one"), "{command}");
+        assert!(gateway.try_lock().is_ok(), "other calls go on");
+        saved = serde_json::to_string(check).unwrap();
+        Err(ToolsError::Cancelled("hot switch".to_owned()))
+    });
+    assert!(matches!(switched, Err(ToolsError::Cancelled(_))), "{switched:?}");
+
+    let saved: KeeperVerification = serde_json::from_str(&saved).unwrap();
+    let resume = || {
+        ToolGateway::verify_targets_keeper(&gateway, &args, CancelToken::new(), Some(&saved), |_, command| {
+            assert!(command.is_none(), "it has been started");
+            let report = "collected 1 item\ntests/test_a.py::test_one PASSED [100%]\n=== 1 passed in 0.01s ===\n";
+            Ok(serde_json::from_value(json!({
+                "job_id": "j", "status": "succeeded", "exit_code": 0, "timed_out": false, "cancelled": false,
+                "compressed": false, "stdout": report, "stderr": "", "output": report, "stdout_lossy": false,
+                "stderr_lossy": false, "duration_ms": 5,
+            }))
+            .unwrap())
+        })
+        .unwrap()
+    };
+    let result = resume();
+    assert_eq!(result.status, "passed");
+    assert!(result.revision.as_ref().unwrap().receipt_id.is_some());
+    assert_eq!(gateway.lock().unwrap().last_verify_result(), Some(&result));
+    parent.accept_foreground_verification(&gateway.lock().unwrap());
+    assert_eq!(parent.last_verify_result(), Some(&result));
+
+    std::fs::write(scripts.workspace.join("src/a.py"), "x = 2\n").unwrap();
+    let late = resume();
+    assert_eq!((late.status.as_str(), late.revision.unwrap().stale_paths), ("incomplete", vec!["src/a.py".to_owned()]));
 }

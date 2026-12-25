@@ -92,7 +92,7 @@ struct Case {
     job: String,
     manager: DaemonManager,
     store: Store,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Case {
@@ -106,7 +106,7 @@ impl Case {
         let keeper = Arc::new(Keeper(Mutex::new(process)));
         let jobs = manager.set_keeper(keeper.clone());
         let job = manager.start("web", "echo", Default::default()).unwrap().job_id.unwrap();
-        let case = Self { keeper, jobs, job, manager, store, _dir: dir };
+        let case = Self { keeper, jobs, job, manager, store, dir };
         assert_eq!(case.log(), (DaemonState::Running, "ready".to_owned()));
         case
     }
@@ -182,4 +182,15 @@ fn a_daemon_whose_output_stays_open_ends_all_the_same() {
         scope.spawn(|| ends(true));
         ends(false);
     });
+}
+
+#[test]
+fn a_start_in_the_keeper_says_how_to_wait_for_the_end() {
+    let case = Case::new();
+    case.keeper.set(|process| process.eof = true);
+    let mut gateway = crate::ToolGateway::new(case.dir.path(), case.store.clone(), Default::default());
+    gateway.daemons().set_keeper(case.keeper.clone());
+    let started = gateway.call_tool("h.daemon_start", json!({"id": "api", "cmd": "echo"})).unwrap();
+    assert!(started["job_id"].is_string(), "{started}");
+    assert!(started["wait_hint"].as_str().unwrap().contains("action=wait with this job_id"), "{started}");
 }

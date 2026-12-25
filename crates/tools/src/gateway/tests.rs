@@ -11,6 +11,7 @@ use super::write::write_lease;
 use super::ToolGateway;
 use crate::files::WriteOptions;
 use crate::journal::ChangeOperation;
+use crate::{CancelToken, ToolsError};
 
 fn test_gateway() -> (tempfile::TempDir, PathBuf, ToolGateway) {
     let tmp = tempfile::tempdir().unwrap();
@@ -99,7 +100,7 @@ fn delete_locked_enforces_cas_and_rejects_symlinks_and_non_files() {
     let dir = ws.join("adir");
     std::fs::create_dir(&dir).unwrap();
     let gone = gw.delete_locked("gone.txt", &orig_short).unwrap_err();
-    assert!(matches!(gone, crate::ToolsError::NotFound { .. }), "{gone:?}");
+    assert!(matches!(gone, ToolsError::NotFound { .. }), "{gone:?}");
     let dir_err = gw.delete_locked("adir", &orig_short).unwrap_err();
     assert_eq!(dir_err.rejection_code(), Some(RejectionCode::StaleRevision));
     assert!(dir.is_dir());
@@ -135,6 +136,7 @@ fn a_forced_read_is_never_clipped() {
 
     let clipped = gw.call_tool("h.read", json!({ "path": "big.txt" })).unwrap();
     assert_eq!(clipped["output_truncated"], true);
+    assert!(clipped["hint"].as_str().unwrap().contains("force: true"), "{}", clipped["hint"]);
     assert!(clipped["content"].as_str().unwrap().len() < body.len());
 
     let forced = json!({ "path": "big.txt", "force": true });
@@ -143,6 +145,20 @@ fn a_forced_read_is_never_clipped() {
     assert_eq!(full["content"].as_str().unwrap(), body);
     assert!(crate::model_view::classic_read_preview("read", &forced, &full).is_none());
     assert!(crate::model_view::classic_read_preview("read", &json!({ "path": "big.txt" }), &full).is_some());
+}
+
+#[test]
+fn a_call_that_is_cancelled_before_its_turn_does_nothing() {
+    let (_tmp, _ws, gw) = test_gateway();
+    let cancel = CancelToken::new();
+    let call = gw.independent_call("h.daemon_start", json!({"id": "web", "cmd": "echo"}), Some(cancel.clone()));
+    cancel.cancel();
+    let result = call();
+    assert!(matches!(result, Err(ToolsError::Cancelled(_))) && gw.daemon_list().is_empty(), "{result:?}");
+
+    let handed_over = || Err(ToolsError::Cancelled("handed over".to_owned()));
+    let wait = ToolGateway::keeper_daemon_ready(&Mutex::new(gw), "web", 1, Duration::from_secs(60), handed_over);
+    assert!(matches!(wait, Err(ToolsError::Cancelled(_))), "{wait:?}");
 }
 
 #[test]
