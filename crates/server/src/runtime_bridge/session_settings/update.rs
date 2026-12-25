@@ -274,7 +274,6 @@ impl Update {
         let reply = json!({
             "seq": event.seq.to_string(),
             "effective_at": "next_turn",
-            "next_epoch_required": false,
         });
         insert_dedupe_in_tx(tx, &request.cmd, event.gseq, &reply.to_string())?;
         Ok((reply, family))

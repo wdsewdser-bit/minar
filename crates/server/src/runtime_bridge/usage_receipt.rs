@@ -170,12 +170,6 @@ impl RuntimeService {
                     "diagnostics":health.finish(&tx,sid,run)?,
                     "attempts_truncated":receipt.coverage.total > DISPLAY_LIMIT as u64,
                     "attempts":receipt.attempts,
-                    // Provider route and credits are independent of actual cash.
-                    // Do not transpose direct-API TTLs or long-context rates onto
-                    // paid-plan/relay transports, or treat a missing bill as $0.
-                    "charges": {
-                        "basis":"not_reconciled", "billed_usd":null, "estimated_usd":null, "subscription_units":null,
-                    },
                 }))
             })
             .map_err(Into::into)
@@ -248,7 +242,6 @@ mod tests {
         assert!(d["samples"][0]["duration_ms"].is_null());
         assert!(d["samples"][0]["estimated_usd"].is_number());
         assert_eq!(d["samples"][1]["class"], "no_tool");
-        assert!(receipt["charges"]["billed_usd"].is_null());
         assert!(!receipt.to_string().contains("never-export"));
         assert!(!receipt.to_string().contains(&"a".repeat(64)));
     }
@@ -305,10 +298,6 @@ mod tests {
         assert_eq!(response["totals"]["cache_write_30m"], json!({"tokens":0,"reported_attempts":1}));
         assert_eq!(response["totals"]["reasoning"], json!({"tokens":1,"reported_attempts":1}));
         assert_eq!(response["totals"]["output"]["tokens"], 2);
-        assert_eq!(
-            response["charges"],
-            json!({"basis":"not_reconciled","billed_usd":null,"estimated_usd":null,"subscription_units":null})
-        );
         assert_eq!(response["state"], "running");
         assert!(!response.to_string().contains(&secret));
         let attempts = response["attempts"].as_array().unwrap();
