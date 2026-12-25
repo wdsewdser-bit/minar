@@ -1,95 +1,69 @@
-// AbortController and AbortSignal, and the controller that the end of the call aborts.
-class GuestAbortSignal {
-  constructor() {
-    this._aborted = false;
-    this._reason = undefined;
-    this._listeners = new _Set();
-    this.onabort = null;
-  }
+// AbortController and AbortSignal.
+let abortSignal;
+
+const GuestAbortSignal = class AbortSignal {
+  #aborted = false;
+  #reason;
+  #listeners = new _Set();
+  #onabort = null;
+  #callOnabort = (event) => {
+    if (typeof this.#onabort === "function") this.#onabort(event);
+  };
+
   get aborted() {
-    return this._aborted;
+    return this.#aborted;
   }
   get reason() {
-    return this._reason;
+    return this.#reason;
   }
-  addEventListener(type, listener, options) {
-    if (type !== "abort" || !listener) return;
-    const entry = {
-      listener,
-      once: Boolean(options && typeof options === "object" && options.once),
-    };
-    this._listeners.add(entry);
+  get onabort() {
+    return this.#onabort;
+  }
+  set onabort(handler) {
+    this.#onabort = handler ?? null;
+    this.addEventListener("abort", this.#callOnabort);
+  }
+  addEventListener(type, listener) {
+    if (type === "abort" && listener) this.#listeners.add(listener);
   }
   removeEventListener(type, listener) {
-    if (type !== "abort" || !listener) return;
-    for (const entry of this._listeners) {
-      if (entry.listener === listener) {
-        this._listeners.delete(entry);
-      }
-    }
-  }
-  dispatchEvent(event) {
-    if (event?.type !== "abort") return true;
-    if (typeof this.onabort === "function") {
-      try {
-        this.onabort(event);
-      } catch {}
-    }
-    for (const entry of _Array.from(this._listeners)) {
-      if (entry.once) {
-        this._listeners.delete(entry);
-      }
-      try {
-        if (typeof entry.listener === "function") {
-          entry.listener(event);
-        } else if (entry.listener && typeof entry.listener.handleEvent === "function") {
-          entry.listener.handleEvent(event);
-        }
-      } catch {}
-    }
-    return true;
+    if (type === "abort") this.#listeners.delete(listener);
   }
   throwIfAborted() {
-    if (this._aborted) {
-      throw this._reason;
-    }
+    if (this.#aborted) throw this.#reason;
   }
-  static abort(reason) {
-    const sig = new GuestAbortSignal();
-    sig._aborted = true;
-    if (reason !== undefined) {
-      sig._reason = reason;
-    } else {
-      const e = new _Error("This operation was aborted");
-      e.name = "AbortError";
-      sig._reason = e;
-    }
-    return sig;
-  }
-}
 
-class GuestAbortController {
-  constructor() {
-    this.signal = new GuestAbortSignal();
+  static abort(reason) {
+    const signal = new GuestAbortSignal();
+    abortSignal(signal, reason);
+    return signal;
+  }
+
+  static {
+    abortSignal = (signal, reason = errorNamed("AbortError", "This operation was aborted", 20)) => {
+      if (signal.#aborted) return;
+      signal.#aborted = true;
+      signal.#reason = reason;
+      const event = { type: "abort", target: signal };
+      for (const listener of [...signal.#listeners]) {
+        // One that ran before may have removed this one.
+        if (!signal.#listeners.has(listener)) continue;
+        try {
+          if (typeof listener === "function") listener.call(signal, event);
+          else listener.handleEvent(event);
+        } catch {}
+      }
+    };
+  }
+};
+
+const GuestAbortController = class AbortController {
+  #signal = new GuestAbortSignal();
+
+  get signal() {
+    return this.#signal;
   }
   abort(reason) {
-    if (this.signal._aborted) return;
-    this.signal._aborted = true;
-    if (reason !== undefined) {
-      this.signal._reason = reason;
-    } else {
-      const e = new _Error("This operation was aborted");
-      e.name = "AbortError";
-      this.signal._reason = e;
-    }
-    this.signal.dispatchEvent({ type: "abort", target: this.signal });
+    abortSignal(this.#signal, reason);
   }
-}
-
-const hostController = new GuestAbortController();
-bridge("onAbort", (code, msg) => {
-  const e = new _Error(msg || "call aborted");
-  e.name = code || "AbortError";
-  e.code = code || "ABORT_ERR";
-  hostController.abort(e);
-});
+};

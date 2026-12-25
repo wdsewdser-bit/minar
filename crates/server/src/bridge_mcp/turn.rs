@@ -53,6 +53,15 @@ impl BridgeMcpServer {
         self.enter(session, token, native, jobs::TurnJobs::new(run, parent).with_input_control(control));
     }
 
+    /// What reached the last turn too late for its model to read it. Only a turn of the Claude SDK can have that.
+    pub(crate) async fn unread_messages(&self, session: &str) -> Vec<String> {
+        let window = self.inner.sessions.lock().expect("mcp_sessions").get(session).and_then(|reg| reg.window.clone());
+        match window {
+            Some(window) => window.unread().await,
+            None => Vec::new(),
+        }
+    }
+
     /// Keep tools/list available to an in-process keeper, but retire the run itself.
     pub(crate) fn retire_subagent_turn(&self, session: &str) {
         let mut sessions = self.inner.sessions.lock().expect("mcp_sessions");

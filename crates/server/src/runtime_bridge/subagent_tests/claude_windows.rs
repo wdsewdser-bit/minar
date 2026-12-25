@@ -2,7 +2,9 @@
 
 use super::*;
 
-async fn start_claude_child_window_fixture(f: &Fixture, safety: bool) -> (Arc<ClaudeBridge>, String) {
+/// `mode` is what happens to the child: "blocked" by a safeguard, "rollovers" until there are none left, or "unanswered",
+/// a request for a window that nobody decides about.
+async fn start_claude_child_window_fixture(f: &Fixture, mode: &str) -> (Arc<ClaudeBridge>, String) {
     let script = f._dir.path().join("claude-child-window.mjs");
     std::fs::write(&script, r#"
 import assert from 'node:assert/strict';
@@ -10,6 +12,7 @@ import fs from 'node:fs';
 import readline from 'node:readline';
 const catalogFile = new URL('./parent-catalog', import.meta.url);
 const emit = x => console.log(JSON.stringify(x));
+const mode = '__MODE__';
 let round = 0, live;
 readline.createInterface({ input: process.stdin }).on('line', async line => {
   const r = JSON.parse(line), p = r.params ?? {};
@@ -41,7 +44,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
   const frame = (native, text, uuid) => emit({type:'event',event:'stream_message',data:{type:'assistant',session_id:native,uuid,message:{content:[{type:'text',text}]}}});
   let native, text, exhausted = false;
   await control('enabled');
-  if (__SAFETY__ && config.on_resume) {
+  if (mode === 'blocked' && config.on_resume) {
     if (!config.safety_switch) {
       native = 'child-blocked';
       await observe(native, 1024, 'before-block');
@@ -108,6 +111,12 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     emit({type:'event',event:'window_handoff',data:{session_id:native,previous_session_id}});
     await observe(native, 1024, 'follow-up-new-window');
     text = 'RESUMED_FROM_LATEST_WINDOW';
+  } else if (mode === 'unanswered') {
+    native = 'child-native-1';
+    await observe(native, 1024, 'start');
+    await ledger('child-only', 'HALF_DONE');
+    assert.match((await tool('context', {action:'new'})).output, /requested/);
+    text = 'The next window goes on.';
   } else {
     const parent = JSON.parse(fs.readFileSync(catalogFile, 'utf8'));
     assert.equal(config.catalog_id, parent.id, 'fork pins the parent SDK catalog verbatim');
@@ -151,7 +160,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
   emit({type:'event',event:'turn_completed',data:{session_id:native,is_error:false,batch_boundary_end:exhausted}});
   emit({type:'event',event:'state_changed',data:{to:'Idle'}});
 });
-"#.replace("__SAFETY__", if safety { "true" } else { "false" })).unwrap();
+"#.replace("__MODE__", mode)).unwrap();
     let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
         bridge_script: Some(script),
         auto_strip_tail_on_idle: false,
@@ -195,7 +204,7 @@ async fn claude_child_safety_switch_preserves_tool_result_and_ledger() {
     let f = Fixture::new();
     std::fs::create_dir_all(f._dir.path().join("data/workspaces/isolated")).unwrap();
     initialize_rollover_file(&f);
-    let (bridge, sid) = start_claude_child_window_fixture(&f, true).await;
+    let (bridge, sid) = start_claude_child_window_fixture(&f, "blocked").await;
     let reply = f.finalized(&sid).await;
     assert!(reply["text"].as_str().unwrap().contains("CONTINUED_AFTER_HANDOFF"), "{reply}");
     let started = f.events(&sid, "subagent.started");
@@ -207,10 +216,25 @@ async fn claude_child_safety_switch_preserves_tool_result_and_ledger() {
     f.shutdown().await;
 }
 
+/// The bridge process of an older release can outlive a hot deployment. It ends the turn of the child without a word
+/// about the window that the child has asked for.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_whose_new_window_never_came_is_paused_and_its_parent_reads_why() {
+    let f = Fixture::new();
+    let (bridge, sid) = start_claude_child_window_fixture(&f, "unanswered").await;
+    let reply = f.finalized(&sid).await;
+    let text = reply["text"].as_str().unwrap();
+    assert!(text.contains("窗口没有换成") && text.contains("任务未完成") && text.contains("HALF_DONE"), "{text}");
+    let ended = f.events(&sid, "subagent.completed");
+    assert_eq!(json!([ended.len(), ended[0]["status"]]), json!([1, "paused"]), "{ended:?}");
+    bridge.shutdown(Duration::from_secs(2)).await;
+    f.shutdown().await;
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_claude_sdk_fork_rollovers_keep_private_ledger_and_resume_latest() {
     let f = Fixture::new();
-    let (bridge, sid) = start_claude_child_window_fixture(&f, false).await;
+    let (bridge, sid) = start_claude_child_window_fixture(&f, "rollovers").await;
     let reply = f.finalized(&sid).await;
     let text = reply["text"].as_str().unwrap();
     assert!(

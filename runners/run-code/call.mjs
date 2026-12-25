@@ -3,10 +3,10 @@ import { parentPort } from "node:worker_threads";
 import { SCRIPT_NAME } from "./errors.mjs";
 
 export function sendToParent(message) {
-  parentPort?.postMessage(message);
+  parentPort.postMessage(message);
 }
 
-export function createCall(callId, code) {
+export function createCall(callId, code, dropped) {
   return {
     callId,
     startNs: process.hrtime.bigint(),
@@ -15,61 +15,49 @@ export function createCall(callId, code) {
     /** Ends the call when its time is up. */
     timer: null,
 
-    // active -> draining (the script has returned, its tool calls have not) -> revoked
-    active: true,
-    draining: false,
-    revoked: false,
-    settled: false,
-    running: false,
-    flushed: false,
+    // running -> draining (the script has returned, its tool calls have not) -> ended
+    phase: "running",
+    /** The script may still loop in this worker. */
+    isLoose: false,
     drainTarget: null,
 
     logs: [],
     logChars: 0,
     logsTruncated: false,
-    droppedLogCalls: 0,
-    droppedErrorCalls: 0,
+    /** The console calls over the limit, all and errors. */
+    dropped,
     warnings: [],
 
     timers: new Map(),
     timerSeq: 0,
-    revokedLateTimers: 0,
     pendingRpc: new Map(),
     lateCalls: [],
     toolResultViews: new WeakMap(),
-    guestAbortCb: null,
     promiseProto: null,
     unhandled: new Map(),
 
-    // Objects of the host behind handles of the script.
-    handleSeq: 0,
-    cryptoObjs: new Map(),
-    urls: new Map(),
-    urlSearchParams: new Map(),
-    textDecoders: new Map(),
+    /** Objects of the host by the handles that the script has of them. */
+    held: new Map(),
   };
 }
 
 /** Whether the script may still change something. */
 export function isCallMutable(state) {
-  return state.active && !state.revoked && !state.draining;
+  return state.phase === "running";
 }
 
-export function requireMutable(state) {
-  if (!isCallMutable(state)) {
-    throw Object.assign(new Error("call is draining or ended"), { code: "CALL_REVOKED" });
-  }
+/** Calls back into the sandbox. An error in there must not end the warm worker. */
+export function callGuest(callback, ...args) {
+  try {
+    callback(...args);
+  } catch {}
 }
 
 /** Keeps an object for the script and returns its handle. */
-export function hold(state, objects, object) {
-  const id = ++state.handleSeq;
-  objects.set(id, object);
+export function hold(state, object) {
+  const id = state.held.size + 1;
+  state.held.set(id, object);
   return id;
 }
 
-export function held(objects, id, name) {
-  const object = objects.get(id);
-  if (!object) throw new TypeError(`Invalid ${name} handle`);
-  return object;
-}
+export const held = (state, id) => state.held.get(id);

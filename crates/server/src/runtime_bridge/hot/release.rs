@@ -33,7 +33,9 @@ impl RuntimeService {
             // Stay inside the keeper's abort grace even for a wedged mailbox.
             tokio::time::timeout(Duration::from_secs(15), handle.hot_release_with_verdict(id, verdict))
                 .await
-                .map_err(|_| format!("release actor {sid}: deadline"))?
+                .map_err(|_| "deadline".to_owned())
+                .and_then(|answer| self.unless_ended(sid, answer))
+                .map(drop)
                 .map_err(|e| format!("release actor {sid}: {e}"))
         }));
         let bridges = async {
@@ -88,7 +90,7 @@ impl RuntimeService {
             if let Err(error) = continued {
                 errors.push(format!("continue {sid}: {error}"));
             }
-            if let Err(error) = handle.hot_release_with_verdict(id, verdict).await {
+            if let Err(error) = self.unless_ended(&sid, handle.hot_release_with_verdict(id, verdict).await) {
                 errors.push(format!("release {sid}: {error}"));
             }
         }
@@ -101,7 +103,7 @@ impl RuntimeService {
 
     /// Finish a parked Persistent run and queue its continuation; `false` means a plain release is due.
     async fn hot_continue_persistent(&self, id: u64, sid: &str, handle: &SessionActorHandle) -> Hot<bool> {
-        let parked = handle.hot_native_parked_run(id).await.map_err(serr)?;
+        let parked = self.unless_ended(sid, handle.hot_native_parked_run(id).await)?.flatten();
         let Some(run) = parked.filter(|r| self.registry.chatgpt.is_persistent_run(r.as_str())) else {
             return Ok(false);
         };

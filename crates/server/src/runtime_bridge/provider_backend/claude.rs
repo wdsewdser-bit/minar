@@ -79,14 +79,17 @@ pub(super) async fn start(
     let resumed = course.resumed().map(str::to_owned);
     let answer = step.cli_events(events, resumed, resume_ref_of, course.conversation.activation);
     let window = tools.window;
-    let events = step.into_events(answer).map(move |event| {
+    let events = step.into_events(answer).then(move |event| {
         // Let the bridge capture the last prefix before the delegation is reported as incomplete.
-        if matches!(event, Ok(ModelEvent::Finished { .. })) {
-            if let Some(window) = window.as_ref().filter(|window| window.budget_exhausted()) {
-                return Err(ProviderError::Protocol { message: window.budget_message() });
+        let ended = window.clone().filter(|_| matches!(event, Ok(ModelEvent::Finished { .. })));
+        async move {
+            if let Some(window) = ended {
+                if let Some(message) = window.unfinished().await {
+                    return Err(ProviderError::Protocol { message });
+                }
             }
+            event
         }
-        event
     });
     Ok(Box::pin(events))
 }

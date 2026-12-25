@@ -1,5 +1,5 @@
 use harness_store::{Store, StoreConfig};
-use harness_tools::ToolGateway;
+use harness_tools::{CancelToken, ToolGateway, ToolsError};
 use harness_types::HarnessFeatures;
 use serde_json::json;
 
@@ -53,4 +53,8 @@ fn png_read_uses_typed_result_and_workspace_boundary() {
     assert!(fake.is_empty());
     std::fs::write(d.path().join("outside.png"), &png).unwrap();
     assert!(gateway.call_tool_with_images("read", json!({"path":"../outside.png"}), None).is_err());
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let late = gateway.call_tool_with_images("read", json!({"path":"picture.png"}), Some(cancel));
+    assert!(matches!(late, Err(ToolsError::Cancelled(_))), "{late:?}");
 }

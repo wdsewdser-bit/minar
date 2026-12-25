@@ -5,6 +5,8 @@ use super::*;
 pub(super) const SWITCH: &str = "context.bridge_handoff";
 /// A native API channel opened a fresh window inside a run.
 pub(super) const API_WINDOW: &str = "context.api_window";
+/// The model reads it with the results of the finished batch. The next window would never see it.
+const MESSAGE_WAITS: &str = "a message for you has just arrived";
 /// How long no other call may begin or end until the calls of a reply count as complete.
 const REPLY_QUIET: std::time::Duration = std::time::Duration::from_millis(400);
 
@@ -228,13 +230,26 @@ impl WindowTurn {
     pub(super) fn reject_at_boundary(&self, native: &str, reason: &str) -> Result<Value, String> {
         let message = format!("Context switch cancelled at the tool boundary: {reason}. Continue in this window; request a switch again only when ready.");
         self.event("context.bridge_handoff_cancelled", json!({"native":native,"message":message}))?;
-        Ok(json!({"switch":false,"switch_rejected":message}))
+        Ok(json!({"switch":false,"reason":reason,"switch_rejected":message}))
     }
 
     /// Leaves the window when that is possible now: checks, collects the first message of the next one, and waits for the commit.
     pub(super) async fn prepare(&self, reg: &SessionMcpRegistration, args: &Value) -> Result<Value, String> {
         let mut state = self.state.lock().await;
-        let candidate = match self.gate(reg, &mut state, args)? {
+        if matches!(args["op"].as_str(), Some("prepare" | "complete")) {
+            // The bridge asks again, so the last plan never reached it.
+            state.pending = None;
+        }
+        let answer = self.plan(reg, &mut state, args).await?;
+        // Otherwise the request of the model stays open: until the commit, or until the model hears why there is none.
+        if ["switch_rejected", "ledger_rejected", "need_ledger"].iter().any(|refusal| answer.get(refusal).is_some()) {
+            state.requested = false;
+        }
+        Ok(answer)
+    }
+
+    async fn plan(&self, reg: &SessionMcpRegistration, state: &mut State, args: &Value) -> Result<Value, String> {
+        let candidate = match self.gate(reg, state, args)? {
             Gate::Stay(answer) => return Ok(answer),
             Gate::Go(candidate) => candidate,
         };
@@ -250,7 +265,8 @@ impl WindowTurn {
         }
         let include_images = candidate.resume || (!candidate.automatic && needs_images(&entries));
         let epoch = required(&preview, "epoch_id", 120)?.to_owned();
-        let (prompt, first_sdk_request) = self.first_message(reg, &candidate, &preview, entries).await?;
+        let (prompt, first_sdk_request) =
+            self.first_message(reg, &candidate, &preview, entries, &args["messages"]).await?;
         if candidate.economic && !cheaper_to_rebuild(state.window.tokens, &prompt) {
             return Ok(json!({"switch":false}));
         }
@@ -266,7 +282,6 @@ impl WindowTurn {
             state.model_requested = true;
         }
         let token = auth::random_secret().map_err(|e| e.to_string())?;
-        state.requested = false;
         state.pending = Some(Pending {
             token: token.clone(),
             epoch,
@@ -312,13 +327,13 @@ impl WindowTurn {
                 "the request came from a window that is no longer current"
             })));
         }
-        // A request belongs to one tool batch. Don't silently switch on a later batch.
-        let explicit = !automatic && !resume && !safety && std::mem::take(&mut state.requested);
+        let explicit = !automatic && !resume && !safety && state.requested;
         let ledger_rejected = explicit && state.batch_ledger_failed;
         if explicit {
             state.model_requested = false;
         }
-        if let Some(reason) = unsafe_boundary_reason(reg) {
+        let message_waits = (args["message_waits"] == true).then(|| MESSAGE_WAITS.to_owned());
+        if let Some(reason) = unsafe_boundary_reason(reg).or(message_waits) {
             if explicit && !ledger_rejected {
                 return self.reject_at_boundary(old, &reason).map(Gate::Stay);
             }
@@ -432,6 +447,7 @@ impl WindowTurn {
         candidate: &Candidate,
         preview: &Value,
         entries: Vec<Value>,
+        messages: &Value,
     ) -> Result<(String, Option<BridgeFirstRequestMetrics>), String> {
         let Candidate { automatic, resume, forced, .. } = *candidate;
         let run = self.after_turn.as_ref().filter(|_| automatic).map_or(&self.run, |wake| &wake.origin_run);
@@ -439,7 +455,7 @@ impl WindowTurn {
         // A resumed child is receiving a new instruction, not a repeat. For an
         // ordinary continuation link to the exact accepted input (not a later steer).
         let input_seq = if resume || automatic { None } else { self.accepted_input(run)? };
-        let request = continuation_request(original, input_seq);
+        let request = with_messages(continuation_request(original, input_seq), messages);
         let tower = dedupe_tower(preview["tower"].as_str().unwrap_or(""));
         let packet = self.packet(reg, run, entries, self.mistake_trial() && !automatic && !resume).await?;
         // The old window may have no ledger at all, so carry the public history too.
@@ -569,37 +585,92 @@ impl WindowTurn {
         Ok(json!({"committed":true}))
     }
 
+    /// The bridge could not ask for a window or did not open it. The answer has what a model must hear that asked for one.
+    /// After the turn nobody can tell it. Then its request stays open, and the end of the turn has to deal with it.
+    async fn give_up(&self, args: &Value) -> Result<Value, String> {
+        let mut state = self.state.lock().await;
+        let pending = state.pending.take();
+        let tell = state.requested && args["continuing_old_window"] == true;
+        state.requested &= !tell;
+        state.model_requested = false;
+        let old = pending.as_ref().map(|p| p.old.clone()).unwrap_or_else(|| state.window.native.clone());
+        if args["message_waits"] == true {
+            // Nothing is wrong with the new window. The model may ask again as soon as it has read the message.
+            return if tell { self.reject_at_boundary(&old, MESSAGE_WAITS) } else { Ok(json!({"ok":true})) };
+        }
+        let reason = pending.map(|p| {
+            if p.forced {
+                state.failed_hard_native = Some(old.clone());
+                "force"
+            } else {
+                state.failed_requested_native = Some(old.clone());
+                "requested"
+            }
+        });
+        self.event(
+            "context.bridge_handoff_failed",
+            json!({"native":old,"message":args["message"],"code":args["code"],
+            "reason":reason,"continuing_old_window":args["continuing_old_window"]}),
+        )?;
+        if tell {
+            let message = args["message"].as_str().unwrap_or("unknown error");
+            return Ok(json!({"ok":true,"switch_rejected":
+                format!("Context switch failed at the tool boundary: {message}. Continue in this window.")}));
+        }
+        Ok(json!({"ok":true}))
+    }
+
+    /// The turn has ended. A model that got no answer to its request for a new window ended it because it expects the
+    /// next window to go on. So the request is decided now. If that is impossible, the work is not done.
+    async fn complete(&self, reg: &SessionMcpRegistration, args: &Value) -> Result<Value, String> {
+        let normal = args["normal"] == true;
+        {
+            let mut state = self.state.lock().await;
+            state.terminal_normal = normal;
+            state.unread = serde_json::from_value(args["unread"].clone()).unwrap_or_default();
+            if state.requested && args["at_batch"] == true {
+                // The next turn begins with what the user wrote, in this window.
+                state.requested = false;
+                state.model_requested = false;
+                self.reject_at_boundary(&state.window.native, "a new message of the user comes first")?;
+            }
+            if !state.requested || !normal {
+                return Ok(json!({"ok":true}));
+            }
+        }
+        let answer = if args["native"].is_string() {
+            self.prepare(reg, args).await
+        } else {
+            Err("the bridge of an older release cannot open one after the turn".to_owned())
+        };
+        let refusal = match &answer {
+            Ok(plan) if plan["switch"] == true || plan["budget_exhausted"] == true => return answer,
+            Ok(plan) => {
+                plan["reason"].as_str().or(plan["ledger_rejected"].as_str()).unwrap_or("no new window is allowed")
+            }
+            Err(error) => error,
+        };
+        let mut state = self.state.lock().await;
+        state.requested = false;
+        if self.rollover_budget.is_some() {
+            state.unfinished = Some(refusal.to_owned());
+        } else {
+            // The page shows this event.
+            self.event(
+                "context.bridge_handoff_failed",
+                json!({"native":args["native"],"message":refusal,"reason":"requested","continuing_old_window":true}),
+            )?;
+        }
+        Ok(json!({"ok":true}))
+    }
+
     pub(super) async fn control(&self, reg: &SessionMcpRegistration, args: Value) -> Result<Value, String> {
         match args["op"].as_str() {
             Some("observe") => self.observe(&args).await,
             Some("prepare" | "prepare_auto" | "prepare_resume" | "prepare_safety") => self.prepare(reg, &args).await,
             Some("commit") => self.commit(reg, &args).await,
-            Some("complete") => {
-                self.state.lock().await.terminal_normal = args["normal"] == true;
-                Ok(json!({"ok":true}))
-            }
-            Some("failed") => {
-                let mut state = self.state.lock().await;
-                let pending = state.pending.take();
-                let old = pending.as_ref().map(|p| p.old.clone()).unwrap_or_else(|| state.window.native.clone());
-                let reason = pending.map(|p| {
-                    if p.forced {
-                        state.failed_hard_native = Some(old.clone());
-                        "force"
-                    } else {
-                        state.failed_requested_native = Some(old.clone());
-                        "requested"
-                    }
-                });
-                state.requested = false;
-                state.model_requested = false;
-                self.event(
-                    "context.bridge_handoff_failed",
-                    json!({"native":old,"message":args["message"],"code":args["code"],
-                    "reason":reason,"continuing_old_window":args["continuing_old_window"]}),
-                )?;
-                Ok(json!({"ok":true}))
-            }
+            Some("complete") => self.complete(reg, &args).await,
+            Some("failed") => self.give_up(&args).await,
             Some("degraded") => {
                 self.state.lock().await.degraded = true;
                 self.event(

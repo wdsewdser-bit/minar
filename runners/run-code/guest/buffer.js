@@ -1,187 +1,34 @@
-// Buffer.
-class GuestBuffer extends _Uint8Array {
-  constructor(...args) {
-    if (typeof args[0] === "string") {
-      const res = unwrapBridgeJson(bridge("bufFromString", args[0], args[1] === undefined ? "utf8" : _String(args[1])));
-      const u8 = base64ToBytes(res.b64);
-      super(u8.buffer, u8.byteOffset, u8.byteLength);
-    } else {
-      super(...args);
-    }
+// Buffer, after lib/buffer.js of node: the same arguments give the same value, or an error of the same name.
+
+/** Checks a size, an offset or a length: a number from 0 to `max`, and a whole one unless told otherwise. */
+function checkNumber(value, name, max, whole = true) {
+  if (typeof value !== "number") {
+    throw new _TypeError(`The "${name}" argument must be of type number`);
+  }
+  if (!(value >= 0 && value <= max) || (whole && !_Number_isInteger(value))) {
+    throw new _RangeError(
+      `The value of "${name}" is out of range. It must be ${whole ? "an integer " : ""}>= 0 and <= ${max}. Received ${value}`,
+    );
+  }
+}
+
+function checkBytes(value, name) {
+  if (!(value instanceof _Uint8Array)) {
+    throw new _TypeError(`The "${name}" argument must be an instance of Buffer or Uint8Array`);
+  }
+}
+
+class FastBuffer extends _Uint8Array {
+  toString(encoding, start, end) {
+    const from = start > 0 ? _Math_trunc(start) : 0;
+    const to = end === undefined ? this.length : _Math_min(_Math_trunc(end) || 0, this.length);
+    if (from >= to) return "";
+    const b64 = bytesToBase64(this.subarray(from, to));
+    return ask("bufToString", b64, encoding === undefined ? undefined : `${encoding}`).value;
   }
 
-  static isBuffer(obj) {
-    return obj instanceof GuestBuffer;
-  }
-
-  static isEncoding(encoding) {
-    return typeof encoding === "string" && _Boolean(bridge("bufIsEncoding", encoding));
-  }
-
-  static byteLength(value, encoding) {
-    if (typeof value === "string") {
-      const res = unwrapBridgeJson(bridge("bufByteLength", value, encoding === undefined ? "utf8" : _String(encoding)));
-      return res.value;
-    }
-    if (
-      _ArrayBuffer.isView(value) ||
-      value instanceof _ArrayBuffer ||
-      (_SharedArrayBuffer && value instanceof _SharedArrayBuffer)
-    ) {
-      return value.byteLength;
-    }
-    throw new _TypeError('The "string" argument must be of type string or an instance of Buffer or ArrayBuffer');
-  }
-
-  static from(value, encodingOrOffset, length) {
-    if (typeof value === "string") {
-      const enc = encodingOrOffset === undefined ? "utf8" : _String(encodingOrOffset);
-      const res = unwrapBridgeJson(bridge("bufFromString", value, enc));
-      const u8 = base64ToBytes(res.b64);
-      return new GuestBuffer(u8.buffer, u8.byteOffset, u8.byteLength);
-    }
-    if (value instanceof _ArrayBuffer || (_SharedArrayBuffer && value instanceof _SharedArrayBuffer)) {
-      if (length !== undefined) {
-        return new GuestBuffer(value, encodingOrOffset, length);
-      }
-      if (encodingOrOffset !== undefined) {
-        return new GuestBuffer(value, encodingOrOffset);
-      }
-      return new GuestBuffer(value);
-    }
-    if (value instanceof _Uint8Array) {
-      const copy = new _Uint8Array(value.length);
-      copy.set(value);
-      return new GuestBuffer(copy.buffer, copy.byteOffset, copy.byteLength);
-    }
-    if (_ArrayBuffer.isView(value)) {
-      if (value instanceof _DataView) {
-        return new GuestBuffer(0);
-      }
-      const copy = new _Uint8Array(value);
-      return new GuestBuffer(copy.buffer, copy.byteOffset, copy.byteLength);
-    }
-    if (value && typeof value === "object" && value.type === "Buffer" && _Array_isArray(value.data)) {
-      const copy = new _Uint8Array(value.data);
-      return new GuestBuffer(copy.buffer, copy.byteOffset, copy.byteLength);
-    }
-    if (
-      value !== null &&
-      typeof value === "object" &&
-      (typeof value.length === "number" || typeof value[_Symbol.iterator] === "function")
-    ) {
-      const copy = _Uint8Array.from(value);
-      return new GuestBuffer(copy.buffer, copy.byteOffset, copy.byteLength);
-    }
-    throw new _TypeError("The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array");
-  }
-
-  static alloc(size, fill, encoding) {
-    const n = _Number(size);
-    if (!_Number_isFinite(n) || n < 0) {
-      throw new _RangeError('The value of "size" is out of range');
-    }
-    const buf = new GuestBuffer(_Math_trunc(n));
-    if (fill !== undefined && buf.length > 0) {
-      buf.fill(fill, 0, buf.length, encoding);
-    }
-    return buf;
-  }
-
-  static allocUnsafe(size) {
-    return GuestBuffer.alloc(size);
-  }
-
-  static allocUnsafeSlow(size) {
-    return GuestBuffer.alloc(size);
-  }
-
-  static concat(list, totalLength) {
-    if (!_Array_isArray(list)) {
-      throw new _TypeError('The "list" argument must be an instance of Array');
-    }
-    if (list.length === 0) return GuestBuffer.alloc(0);
-    let len = 0;
-    const views = [];
-    for (let i = 0; i < list.length; i++) {
-      const item = list[i];
-      if (!(item instanceof _Uint8Array)) {
-        throw new _TypeError('The "list[' + i + ']" argument must be an instance of Buffer or Uint8Array');
-      }
-      views.push(item);
-      len += item.length;
-    }
-    if (totalLength !== undefined) {
-      len = _Math_max(0, _Math_trunc(_Number(totalLength)));
-    }
-    const out = GuestBuffer.alloc(len);
-    let offset = 0;
-    for (let i = 0; i < views.length && offset < len; i++) {
-      const item = views[i];
-      const copyLen = _Math_min(item.length, len - offset);
-      out.set(copyLen < item.length ? item.subarray(0, copyLen) : item, offset);
-      offset += copyLen;
-    }
-    return out;
-  }
-
-  static compare(buf1, buf2) {
-    if (!(buf1 instanceof _Uint8Array) || !(buf2 instanceof _Uint8Array)) {
-      throw new _TypeError('The "buf1", "buf2" arguments must be an instance of Buffer or Uint8Array');
-    }
-    const minLen = _Math_min(buf1.length, buf2.length);
-    for (let i = 0; i < minLen; i++) {
-      if (buf1[i] !== buf2[i]) return buf1[i] < buf2[i] ? -1 : 1;
-    }
-    return buf1.length === buf2.length ? 0 : buf1.length < buf2.length ? -1 : 1;
-  }
-
-  toString(encoding = "utf8", start = 0, end = this.length) {
-    const len = this.length;
-    let s = start === undefined ? 0 : _Math_trunc(_Number(start));
-    let e = end === undefined ? len : _Math_trunc(_Number(end));
-    if (s < 0) s = _Math_max(0, len + s);
-    if (e < 0) e = _Math_max(0, len + e);
-    s = _Math_min(s, len);
-    e = _Math_min(e, len);
-    if (s >= e) return "";
-    const b64 = bytesToBase64(this.subarray(s, e));
-    const res = unwrapBridgeJson(bridge("bufToString", b64, encoding === undefined ? "utf8" : _String(encoding)));
-    return res.value;
-  }
-
-  write(str, offset, length, encoding) {
-    if (typeof str !== "string") {
-      throw new _TypeError("Argument must be a string");
-    }
-    let off = 0;
-    let maxLen = this.length;
-    let enc = "utf8";
-    if (typeof offset === "string") {
-      enc = offset;
-    } else if (offset !== undefined) {
-      off = _Math_trunc(_Number(offset));
-      if (typeof length === "string") {
-        enc = length;
-        maxLen = this.length - off;
-      } else if (length !== undefined) {
-        maxLen = _Math_trunc(_Number(length));
-        if (encoding !== undefined) enc = _String(encoding);
-      } else {
-        maxLen = this.length - off;
-      }
-    }
-    if (off < 0 || off > this.length) {
-      throw new _RangeError("Attempt to write outside buffer bounds");
-    }
-    const avail = _Math_max(0, _Math_min(maxLen, this.length - off));
-    if (avail === 0) return 0;
-    const res = unwrapBridgeJson(bridge("bufWrite", str, avail, enc));
-    if (res.written > 0) {
-      const src = base64ToBytes(res.b64);
-      this.set(src, off);
-    }
-    return res.written;
+  toLocaleString(...args) {
+    return this.toString(...args);
   }
 
   toJSON() {
@@ -192,135 +39,339 @@ class GuestBuffer extends _Uint8Array {
     return this.subarray(start, end);
   }
 
-  equals(other) {
-    if (!(other instanceof _Uint8Array)) {
-      throw new _TypeError('The "otherBuffer" argument must be an instance of Buffer or Uint8Array');
-    }
-    if (this.length !== other.length) return false;
-    for (let i = 0; i < this.length; i++) {
-      if (this[i] !== other[i]) return false;
-    }
-    return true;
-  }
-
-  compare(target, targetStart = 0, targetEnd = target?.length, sourceStart = 0, sourceEnd = this.length) {
-    if (!(target instanceof _Uint8Array)) {
-      throw new _TypeError('The "target" argument must be an instance of Buffer or Uint8Array');
-    }
-    const a = this.subarray(sourceStart, sourceEnd);
-    const b = target.subarray(targetStart, targetEnd);
-    return GuestBuffer.compare(a, b);
-  }
-
-  copy(target, targetStart = 0, sourceStart = 0, sourceEnd = this.length) {
-    if (!(target instanceof _Uint8Array)) {
-      throw new _TypeError('The "target" argument must be an instance of Buffer or Uint8Array');
-    }
-    const sStart = _Math_max(0, _Math_trunc(_Number(sourceStart)));
-    const sEnd = _Math_min(this.length, _Math_trunc(_Number(sourceEnd)));
-    const tStart = _Math_max(0, _Math_trunc(_Number(targetStart)));
-    if (sStart >= sEnd || tStart >= target.length) return 0;
-    const n = _Math_min(sEnd - sStart, target.length - tStart);
-    target.set(this.subarray(sStart, sStart + n), tStart);
-    return n;
-  }
-
-  fill(value, offset = 0, end = this.length, encoding = "utf8") {
-    if (typeof offset === "string") {
+  write(text, offset, length, encoding) {
+    let at = 0;
+    let room = this.length;
+    if (offset === undefined) {
+      encoding = undefined;
+    } else if (typeof offset === "string" && length === undefined) {
       encoding = offset;
-      offset = 0;
-      end = this.length;
-    } else if (typeof end === "string") {
-      encoding = end;
-      end = this.length;
+    } else {
+      checkNumber(offset, "offset", this.length);
+      at = offset;
+      room -= offset;
+      if (typeof length === "string") {
+        encoding = length;
+      } else if (length !== undefined) {
+        checkNumber(length, "length", this.length);
+        room = _Math_min(room, length);
+      }
     }
-    const start = _Math_max(0, _Math_trunc(_Number(offset)));
-    const stop = _Math_min(this.length, _Math_trunc(_Number(end)));
-    if (start >= stop) return this;
-    if (typeof value === "number") {
-      super.fill(value & 0xff, start, stop);
-      return this;
+    if (typeof text !== "string") {
+      throw new _TypeError('The "string" argument must be of type string');
     }
+    const { written, b64 } = ask("bufWrite", text, room, encoding ? `${encoding}` : undefined);
+    this.set(base64ToBytes(b64), at);
+    return written;
+  }
+
+  fill(value, offset, end, encoding) {
+    let from = offset;
+    let to = end;
     let pattern;
     if (typeof value === "string") {
-      pattern = GuestBuffer.from(value, encoding);
-    } else if (value instanceof _Uint8Array) {
-      pattern = value;
+      if (from === undefined || typeof from === "string") {
+        encoding = from;
+        from = undefined;
+      } else if (typeof to === "string") {
+        encoding = to;
+        to = undefined;
+      }
+      pattern = bytesOfText(value, encoding === undefined || encoding === null ? undefined : `${encoding}`);
+    }
+    if (from === undefined) {
+      from = 0;
+      to = this.length;
     } else {
-      super.fill(_Number(value) & 0xff, start, stop);
-      return this;
+      checkNumber(from, "offset", Infinity);
+      if (to === undefined) to = this.length;
+      else checkNumber(to, "end", this.length);
     }
+    if (from >= to) return this;
+    if (value === "") pattern = [0];
+    pattern ??= _ArrayBuffer.isView(value) ? viewToBytes(value) : [value & 255];
     if (pattern.length === 0) {
-      super.fill(0, start, stop);
-      return this;
+      throw new _TypeError('The argument "value" is invalid: it has no bytes to fill with');
     }
-    if (pattern.length === 1) {
-      super.fill(pattern[0], start, stop);
-      return this;
-    }
-    for (let i = start; i < stop; i++) {
-      this[i] = pattern[(i - start) % pattern.length];
-    }
+    if (pattern.length === 1) return super.fill(pattern[0], from, to);
+    for (let i = from; i < to; i++) this[i] = pattern[(i - from) % pattern.length];
     return this;
   }
 
-  indexOf(value, byteOffset = 0, encoding = "utf8") {
-    if (typeof byteOffset === "string") {
-      encoding = byteOffset;
-      byteOffset = 0;
-    }
-    let start = _Math_trunc(_Number(byteOffset)) || 0;
-    if (start < 0) start = _Math_max(0, this.length + start);
-    if (typeof value === "number") {
-      return super.indexOf(value & 0xff, start);
-    }
-    const needle = typeof value === "string" ? GuestBuffer.from(value, encoding) : viewToBytes(value);
-    if (needle.length === 0) return _Math_min(start, this.length);
-    outer: for (let i = start; i <= this.length - needle.length; i++) {
-      for (let j = 0; j < needle.length; j++) {
-        if (this[i + j] !== needle[j]) continue outer;
-      }
-      return i;
-    }
-    return -1;
+  equals(other) {
+    checkBytes(other, "otherBuffer");
+    return this.length === other.length && GuestBuffer.compare(this, other) === 0;
   }
 
-  includes(value, byteOffset = 0, encoding = "utf8") {
+  compare(target, targetStart = 0, targetEnd = target?.length, sourceStart = 0, sourceEnd = this.length) {
+    checkBytes(target, "target");
+    checkNumber(targetStart, "targetStart", Infinity);
+    checkNumber(targetEnd, "targetEnd", target.length);
+    checkNumber(sourceStart, "sourceStart", Infinity);
+    checkNumber(sourceEnd, "sourceEnd", this.length);
+    return GuestBuffer.compare(this.subarray(sourceStart, sourceEnd), target.subarray(targetStart, targetEnd));
+  }
+
+  copy(target, targetStart = 0, sourceStart = 0, sourceEnd = this.length) {
+    if (!_ArrayBuffer.isView(target)) {
+      throw new _TypeError('The "target" argument must be an instance of Buffer or Uint8Array');
+    }
+    const [to, from, end] = [targetStart, sourceStart, sourceEnd].map((value) => _Math_floor(value) || 0);
+    checkNumber(to, "targetStart", Infinity);
+    checkNumber(from, "sourceStart", this.length);
+    checkNumber(end, "sourceEnd", Infinity);
+    const room = viewToBytes(target).subarray(to);
+    const bytes = this.subarray(from, end).subarray(0, room.length);
+    room.set(bytes);
+    return bytes.length;
+  }
+
+  indexOf(value, byteOffset, encoding) {
+    return findBytes(this, value, byteOffset, encoding, true);
+  }
+
+  lastIndexOf(value, byteOffset, encoding) {
+    return findBytes(this, value, byteOffset, encoding, false);
+  }
+
+  includes(value, byteOffset, encoding) {
     return this.indexOf(value, byteOffset, encoding) !== -1;
   }
 }
 
-// The numbers of a Buffer: their name here, that in DataView, and their size in bytes.
-const BUFFER_NUMBERS = [
-  ["UInt8", "Uint8", 1],
-  ["Int8", "Int8", 1],
-  ["UInt16", "Uint16", 2],
-  ["Int16", "Int16", 2],
-  ["UInt32", "Uint32", 4],
-  ["Int32", "Int32", 4],
+const asBuffer = (bytes) => new FastBuffer(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+/** The bytes of a text. An encoding that is no text counts as utf8. */
+const bytesOfText = (text, encoding) =>
+  base64ToBytes(ask("bufFromString", text, typeof encoding === "string" ? encoding : undefined).b64);
+
+/** The first place of a value from an offset on, or the last one up to it; -1 when there is none. */
+function findBytes(buffer, value, byteOffset, encoding, forwards) {
+  if (typeof byteOffset === "string") {
+    encoding = byteOffset;
+    byteOffset = undefined;
+  }
+  let offset = _Math_trunc(+byteOffset);
+  if (_Number_isNaN(offset)) offset = forwards ? 0 : buffer.length;
+  if (offset < 0) offset += buffer.length;
+
+  const unit = encoding === undefined ? "utf8" : `${encoding}`;
+  let wanted;
+  if (typeof value === "number") wanted = [value & 255];
+  else if (typeof value === "string") wanted = bytesOfText(value, unit);
+  else checkBytes(value, "value");
+  wanted ??= value;
+
+  if (wanted.length === 0) return _Math_min(_Math_max(offset, 0), buffer.length);
+  // A text of 16-bit units begins only at an even place.
+  const step = typeof value !== "number" && /^(ucs-?2|utf-?16le)$/i.test(unit) ? 2 : 1;
+  const last = buffer.length - wanted.length;
+  const start = forwards ? _Math_max(offset, 0) : _Math_min(offset, last);
+  for (let at = start - (start % step); at >= 0 && at <= last; at += forwards ? step : -step) {
+    let same = 0;
+    while (same < wanted.length && buffer[at + same] === wanted[same]) same++;
+    if (same === wanted.length) return at;
+  }
+  return -1;
+}
+
+/** The part of an ArrayBuffer that the caller names, not a copy of it. */
+function viewOfArrayBuffer(buffer, byteOffset, length) {
+  const offset = +byteOffset || 0;
+  const rest = buffer.byteLength - offset;
+  const size = length === undefined ? rest : _Math_max(+length || 0, 0);
+  if (rest < 0 || size > rest) {
+    throw new _RangeError(`"${rest < 0 ? "offset" : "length"}" is outside of buffer bounds`);
+  }
+  return new FastBuffer(buffer, offset, size);
+}
+
+function bufferOfList(list) {
+  const buffer = new FastBuffer(_Math_max(list.length, 0));
+  buffer.set(list);
+  return buffer;
+}
+
+function bufferFrom(value, encodingOrOffset, length) {
+  if (typeof value === "string") return asBuffer(bytesOfText(value, encodingOrOffset));
+  if (typeof value === "object" && value !== null) {
+    if (isAnyArrayBuffer(value)) return viewOfArrayBuffer(value, encodingOrOffset, length);
+    const inner = value.valueOf?.();
+    if (inner !== value && (typeof inner === "string" || (typeof inner === "object" && inner !== null))) {
+      return bufferFrom(inner, encodingOrOffset, length);
+    }
+    if (value.length !== undefined || isAnyArrayBuffer(value.buffer)) {
+      return bufferOfList(typeof value.length === "number" ? value : []);
+    }
+    if (value.type === "Buffer" && _Array_isArray(value.data)) return bufferOfList(value.data);
+    const text = value[_Symbol.toPrimitive]?.("string");
+    if (typeof text === "string") return bufferFrom(text, encodingOrOffset);
+  }
+  throw new _TypeError(
+    "The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array or an Array-like Object",
+  );
+}
+
+function bufferAlloc(size, fill, encoding) {
+  checkNumber(size, "size", Infinity, false);
+  const buffer = new FastBuffer(size);
+  return fill === undefined || buffer.length === 0 ? buffer : buffer.fill(fill, 0, buffer.length, encoding);
+}
+
+const GuestBuffer = function Buffer(value, encodingOrOffset, length) {
+  if (typeof value !== "number") return bufferFrom(value, encodingOrOffset, length);
+  if (typeof encodingOrOffset === "string") {
+    throw new _TypeError('The "string" argument must be of type string. Received type number');
+  }
+  return bufferAlloc(value);
+};
+_Object.setPrototypeOf(GuestBuffer, _Uint8Array);
+GuestBuffer.prototype = FastBuffer.prototype;
+_Object.assign(GuestBuffer, {
+  from: bufferFrom,
+  alloc: bufferAlloc,
+  allocUnsafe: (size) => bufferAlloc(size),
+  allocUnsafeSlow: (size) => bufferAlloc(size),
+  isBuffer: (value) => value instanceof GuestBuffer,
+  isEncoding: (encoding) => bridge("bufIsEncoding", primitiveOf(encoding)),
+
+  byteLength(value, encoding) {
+    if (typeof value === "string") return ask("bufByteLength", value, encoding && `${encoding}`).value;
+    if (_ArrayBuffer.isView(value) || isAnyArrayBuffer(value)) return value.byteLength;
+    throw new _TypeError('The "string" argument must be of type string or an instance of Buffer or ArrayBuffer');
+  },
+
+  concat(list, length) {
+    if (!_Array_isArray(list)) {
+      throw new _TypeError('The "list" argument must be an instance of Array');
+    }
+    if (list.length === 0) return new FastBuffer(0);
+    if (length !== undefined) checkNumber(length, "length", Infinity);
+    for (let i = 0; i < list.length; i++) checkBytes(list[i], `list[${i}]`);
+    const size = length ?? list.reduce((sum, bytes) => sum + bytes.length, 0);
+    const buffer = new FastBuffer(size);
+    let used = 0;
+    for (const bytes of list) {
+      const part = bytes.subarray(0, size - used);
+      buffer.set(part, used);
+      used += part.length;
+    }
+    return buffer;
+  },
+
+  compare(a, b) {
+    checkBytes(a, "buf1");
+    checkBytes(b, "buf2");
+    const shared = _Math_min(a.length, b.length);
+    for (let i = 0; i < shared; i++) {
+      if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+    }
+    return _Math_sign(a.length - b.length);
+  },
+});
+
+function defineMethod(name, value) {
+  // Node has both spellings.
+  for (const spelling of [name, name.replace("UInt", "Uint")]) {
+    _Object.defineProperty(FastBuffer.prototype, spelling, { value, writable: true, configurable: true });
+  }
+}
+defineMethod("constructor", GuestBuffer);
+
+const checkPlace = (buffer, offset, size) => checkNumber(offset, "offset", buffer.length - size);
+
+function checkValue(value, min, max) {
+  if (value < min || value > max) {
+    throw new _RangeError(
+      `The value of "value" is out of range. It must be >= ${min} and <= ${max}. Received ${value}`,
+    );
+  }
+}
+
+function readInteger(buffer, offset, size, signed, littleEndian) {
+  checkPlace(buffer, offset, size);
+  let value = 0;
+  for (let i = 0; i < size; i++) value = value * 256 + buffer[offset + (littleEndian ? size - 1 - i : i)];
+  const limit = 2 ** (8 * size);
+  return signed && value >= limit / 2 ? value - limit : value;
+}
+
+function writeInteger(buffer, value, offset, size, signed, littleEndian) {
+  const limit = 2 ** (8 * size);
+  const min = signed ? -limit / 2 : 0;
+  checkValue(+value, min, min + limit - 1);
+  checkPlace(buffer, offset, size);
+  let rest = _Math_trunc(value) || 0;
+  for (let i = 0; i < size; i++) {
+    buffer[offset + (littleEndian ? i : size - 1 - i)] = rest;
+    rest = _Math_floor(rest / 256);
+  }
+  return offset + size;
+}
+
+function checkSize(size) {
+  checkNumber(size, "byteLength", 6);
+  if (size === 0) throw new _RangeError('The value of "byteLength" is out of range. It must be >= 1 and <= 6');
+}
+
+for (const signed of [false, true]) {
+  const kind = signed ? "Int" : "UInt";
+  for (const littleEndian of [false, true]) {
+    const order = littleEndian ? "LE" : "BE";
+    for (const size of [1, 2, 4]) {
+      const name = `${kind}${8 * size}${size === 1 ? "" : order}`;
+      defineMethod(`read${name}`, function (offset = 0) {
+        return readInteger(this, offset, size, signed, littleEndian);
+      });
+      defineMethod(`write${name}`, function (value, offset = 0) {
+        return writeInteger(this, value, offset, size, signed, littleEndian);
+      });
+    }
+    defineMethod(`read${kind}${order}`, function (offset, size) {
+      checkSize(size);
+      return readInteger(this, offset, size, signed, littleEndian);
+    });
+    defineMethod(`write${kind}${order}`, function (value, offset, size) {
+      checkSize(size);
+      return writeInteger(this, value, offset, size, signed, littleEndian);
+    });
+  }
+}
+
+// The numbers that DataView reads and writes: their name here, that in DataView, their size, and the lowest and the
+// highest where it would wrap one that is outside.
+for (const [name, type, size, min, max] of [
   ["Float", "Float32", 4],
   ["Double", "Float64", 8],
-  ["BigUInt64", "BigUint64", 8],
-  ["BigInt64", "BigInt64", 8],
-];
-const dataViewOf = (buffer) => new _DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
-for (const [kind, type, size] of BUFFER_NUMBERS) {
-  for (const order of size === 1 ? [""] : ["BE", "LE"]) {
-    const [get, set, littleEndian] = ["get" + type, "set" + type, order === "LE"];
-    const methods = {
-      ["read" + kind + order](offset = 0) {
-        return dataViewOf(this)[get](offset, littleEndian);
-      },
-      ["write" + kind + order](value, offset = 0) {
-        dataViewOf(this)[set](offset, value, littleEndian);
-        return offset + size;
-      },
+  ["BigInt64", "BigInt64", 8, -(2n ** 63n), 2n ** 63n - 1n],
+  ["BigUInt64", "BigUint64", 8, 0n, 2n ** 64n - 1n],
+]) {
+  for (const littleEndian of [false, true]) {
+    const order = littleEndian ? "LE" : "BE";
+    const viewAt = (buffer, offset) => {
+      checkPlace(buffer, offset, size);
+      return new _DataView(buffer.buffer, buffer.byteOffset + offset);
     };
-    for (const name of _Object_keys(methods)) {
-      const method = { value: methods[name], writable: true, configurable: true };
-      _Object.defineProperty(GuestBuffer.prototype, name, method);
-      // Node has both spellings.
-      _Object.defineProperty(GuestBuffer.prototype, name.replace("UInt", "Uint"), method);
-    }
+    defineMethod(`read${name}${order}`, function (offset = 0) {
+      return viewAt(this, offset)[`get${type}`](0, littleEndian);
+    });
+    defineMethod(`write${name}${order}`, function (value, offset = 0) {
+      if (min !== undefined) {
+        checkValue(value, min, max);
+        if (typeof value !== "bigint") throw new _TypeError('The "value" argument must be of type bigint');
+      }
+      viewAt(this, offset)[`set${type}`](0, value, littleEndian);
+      return offset + size;
+    });
   }
+}
+
+for (const size of [2, 4, 8]) {
+  defineMethod(`swap${8 * size}`, function () {
+    if (this.length % size !== 0) {
+      throw new _RangeError(`Buffer size must be a multiple of ${8 * size}-bits`);
+    }
+    for (let i = 0; i < this.length; i += size) this.subarray(i, i + size).reverse();
+    return this;
+  });
 }

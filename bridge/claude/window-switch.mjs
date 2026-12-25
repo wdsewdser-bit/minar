@@ -217,34 +217,44 @@ class WindowControl {
 
   /** Asks the host after every batch of tool calls whether the turn should go on in a new window. */
   async afterBatch(input) {
-    const steered = () => this.#session.activeTurn.windowSteered;
-    if (!this.#active() || steered() || !this.#request || input.session_id !== this.#request.native) return {};
+    if (!this.#active() || !this.#request || input.session_id !== this.#request.native) return {};
     await this.observed;
-    try {
-      const plan = await this.#window.call("prepare", { native: this.#request.native });
-      const open = this.#active() && !steered();
-      if (plan.budget_exhausted && open) {
-        this.budgetExhausted = true;
-        return { continue: false, stopReason: "Harness delegation rollover budget exhausted" };
-      }
-      if (plan.switch && open) {
-        this.proposal = { ...plan, old: this.#request.native };
-        this.#session.activeTurn.windowTransition = true;
-        return { continue: false, stopReason: "Harness context handoff at a completed tool batch" };
-      }
-      if (plan.switch) {
-        await this.#window.call("failed", {
-          message: "A steer or cancellation arrived before the boundary",
-          continuing_old_window: this.#active(),
-        });
-      }
-      const rejected = plan.ledger_rejected || plan.switch_rejected;
-      if (rejected) return batchContext(rejected);
-      if (plan.need_ledger) return batchContext(NEED_LEDGER);
-    } catch (error) {
-      await this.#window.call("failed", { message: error.message, continuing_old_window: true }).catch(() => {});
+    const plan = await this.#ask("prepare").catch((error) => this.#stay(error.message));
+    if (this.proposal) return { continue: false, stopReason: "Harness context handoff at a completed tool batch" };
+    if (plan.budget_exhausted && this.#canLeave()) {
+      this.budgetExhausted = true;
+      return { continue: false, stopReason: "Harness delegation rollover budget exhausted" };
     }
-    return {};
+    const refusal = plan.ledger_rejected || plan.switch_rejected || (plan.need_ledger && NEED_LEDGER);
+    return refusal ? batchContext(refusal) : {};
+  }
+
+  /** What the host decides about the window. `proposal` is the next one when the turn has to go on there. */
+  async #ask(op, more = {}) {
+    const turn = this.#session.activeTurn;
+    const native = this.#request?.native;
+    const args = { ...more, native, messages: turn?.messages, message_waits: turn?.messageWaits };
+    const plan = await this.#window.call(op, args);
+    if (!plan.switch) return plan;
+    if (!this.#canLeave()) {
+      const goesOn = op === "prepare"; // after "complete" there is no model that could hear the answer
+      return this.#stay("A message or a cancellation arrived before the boundary", goesOn);
+    }
+    this.proposal = { ...plan, old: native };
+    turn.windowTransition = true;
+    return plan;
+  }
+
+  /** Only this conversation has a message that the model has not read yet. */
+  #canLeave() {
+    return this.#active() && !this.#session.activeTurn.messageWaits;
+  }
+
+  /** The answer of the host has what a model must hear that has asked for the new window. */
+  #stay(message, goesOn = true) {
+    const message_waits = this.#session.activeTurn?.messageWaits;
+    const continuing_old_window = goesOn && Boolean(this.#active());
+    return this.#window.call("failed", { message, message_waits, continuing_old_window }).catch(() => ({}));
   }
 
   /** Returns whether the message belongs to the turn. */
@@ -312,11 +322,8 @@ class WindowControl {
   }
 
   async #onResult(msg) {
-    if (this.proposal && !msg.is_error && msg.stop_reason === "tool_use") {
-      addToSplit(this.#usage, msg.usage);
-      this.#session.emit("window_usage", { usage: msg.usage ?? null });
-      return false; // This result ends the window, not the turn.
-    }
+    const at_batch = !msg.is_error && msg.stop_reason === "tool_use";
+    if (this.proposal && at_batch) return this.#leaveWindow(msg);
     if (this.proposal) {
       const message = "Claude did not stop successfully at the tool boundary";
       await this.#window.call("failed", { message, continuing_old_window: false }).catch(() => {});
@@ -327,13 +334,28 @@ class WindowControl {
       msg.is_error === false &&
       (["end_turn", "stop", "stop_sequence"].includes(msg.stop_reason) ||
         (msg.stop_reason == null && msg.subtype === "success"));
-    await this.#window.call("complete", { normal }).catch(() => {});
+    const turn = this.#session.activeTurn;
+    if (turn) turn.ending = true;
+    // The model may have asked for a window without an answer. Then it ended its turn because it expects the next one.
+    // The host also tells the sender of a message that came too late for the model.
+    await this.#ask("complete", { normal, at_batch, unread: turn?.unreadMessages }).catch(() => {});
+    if (this.proposal) {
+      turn.ending = false;
+      return this.#leaveWindow(msg);
+    }
     if (this.#usage.split) {
       // The result has the sum of all windows. The host also gets the last one, to tell a report from a lower bound.
       msg.harness_window_result_usage = msg.usage ?? null;
       if (this.#usage.before && msg.usage) msg.usage = addUsage(this.#usage.before, msg.usage);
     }
     return true;
+  }
+
+  /** This result ends the window, not the turn. */
+  #leaveWindow(msg) {
+    addToSplit(this.#usage, msg.usage);
+    this.#session.emit("window_usage", { usage: msg.usage ?? null });
+    return false;
   }
 }
 

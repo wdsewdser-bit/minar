@@ -76,8 +76,8 @@ The model calls the tool `context` with `action: "new"`. Minar decides when the 
 - **The notes are fresh.** The model wrote to the ledger in this window. Since then there were at most five tool calls, and none of them changed a file.
 - **The waiting time is over.** After a change, the window must have grown by 60,000 tokens since its first request, or 30 requests must have been sent.
   There is no waiting time in the first window of a session, above the upper line and for subagents.
-- **Nothing is in the way.** No tool call or background command is running, no message of the user is waiting, and no entry for the ledger failed in the
-  same round.
+- **Nothing is in the way.** No tool call or background command is running, and no entry for the ledger failed in the same batch. With Claude no message
+  may be waiting either: the model reads it first and may then ask again. With an API provider the new window opens first, and the message follows in it.
 
 If one point is missing, the model gets the reason as text, and its request is over. Minar does not come back to it after a later round. `context` with
 `action: "status"` shows how much of the waiting time is left (`cooldown_remaining_tokens`, `cooldown_remaining_requests`).

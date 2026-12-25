@@ -157,7 +157,9 @@ impl RuntimeService {
             return Ok(Some(format!("brain-owned job has not settled: {}", blocker_detail(&owned))));
         }
         for (sid, actor, _) in sessions {
-            let snapshot = actor.snapshot().await.map_err(serr)?;
+            let Some(snapshot) = self.unless_ended(&sid, actor.snapshot().await)? else {
+                return Ok(Some(format!("subagent is writing its report: session_id={sid}")));
+            };
             if snapshot.state != harness_runtime::actor::SessionActorState::Idle && !live.iter().any(|(s, _)| s == &sid)
             {
                 return Ok(Some(format!(

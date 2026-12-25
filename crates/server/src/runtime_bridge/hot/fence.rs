@@ -167,7 +167,7 @@ impl<'a> Fence<'a> {
             if self.native.iter().any(|(armed, _)| *armed == sid) {
                 continue;
             }
-            if let Some(run) = actor.hot_arm_native(self.deploy).await.map_err(serr)? {
+            if let Some(Some(run)) = self.service.unless_ended(&sid, actor.hot_arm_native(self.deploy).await)? {
                 self.native.push((sid, run.0));
             }
         }
@@ -191,7 +191,7 @@ impl<'a> Fence<'a> {
         let mut ready = Vec::new();
         for (sid, actor, _) in self.service.hot_sessions() {
             let Some(turn) = self.native.iter().find(|(armed, _)| *armed == sid) else { continue };
-            if actor.hot_native_parked(self.deploy).await.map_err(serr)? {
+            if self.service.unless_ended(&sid, actor.hot_native_parked(self.deploy).await)? == Some(true) {
                 ready.push(turn.clone());
             }
         }

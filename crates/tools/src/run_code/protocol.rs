@@ -34,7 +34,6 @@ pub struct RunCodeExecOutcome {
     pub dropped_error_calls: Option<u64>,
     pub duration_ms: u64,
     pub wall_ms: u64,
-    pub revoked_late_timers: u64,
     pub reused_warm_process: bool,
     pub runner_pid: u32,
 }
@@ -148,7 +147,6 @@ pub fn decode_exec_result(msg: &Value, wall_ms: u64, reused_warm_process: bool, 
     let dropped_log_calls = msg.get("dropped_log_calls").and_then(Value::as_u64);
     let dropped_error_calls = msg.get("dropped_error_calls").and_then(Value::as_u64);
     let duration_ms = msg["duration_ms"].as_u64().unwrap_or(wall_ms);
-    let revoked_late_timers = msg["revoked_late_timers"].as_u64().unwrap_or(0);
 
     RunCodeExecOutcome {
         ok,
@@ -160,7 +158,6 @@ pub fn decode_exec_result(msg: &Value, wall_ms: u64, reused_warm_process: bool, 
         dropped_error_calls,
         duration_ms,
         wall_ms,
-        revoked_late_timers,
         reused_warm_process,
         runner_pid,
     }

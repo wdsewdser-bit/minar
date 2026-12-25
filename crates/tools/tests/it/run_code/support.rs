@@ -49,16 +49,17 @@ else {
 
 /// One runner for several scripts, on a workspace of its own.
 pub(super) struct Scripts {
-    pub(super) dir: TempDir,
     pub(super) workspace: PathBuf,
     pub(super) gateway: ToolGateway,
     pub(super) runner: RunCodeRunner,
+    // Last, so that the runner has ended and the store is closed before their directory goes.
+    pub(super) dir: TempDir,
 }
 
 impl Scripts {
     pub(super) fn new() -> Self {
         let (dir, workspace, gateway) = new_gateway_harness();
-        Self { dir, workspace, gateway, runner: RunCodeRunner::new(RunCodeConfig::default()) }
+        Self { workspace, gateway, runner: RunCodeRunner::new(RunCodeConfig::default()), dir }
     }
 
     /// Scripts that may check and prove patches, with a pytest that reports what the test wants.
@@ -97,8 +98,9 @@ impl Scripts {
         fs::write(path, text).unwrap();
     }
 
+    /// The time limit only catches a hang: on a machine under load a few commands have taken 16 s.
     pub(super) fn run(&mut self, code: &str) -> RunCodeExecOutcome {
-        self.runner.exec("test", code, Some(30_000), None, &mut self.gateway).unwrap()
+        self.runner.exec("test", code, Some(60_000), None, &mut self.gateway).unwrap()
     }
 
     /// The value of a script that has to succeed.

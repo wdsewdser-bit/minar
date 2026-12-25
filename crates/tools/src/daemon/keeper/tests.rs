@@ -13,6 +13,8 @@ struct Process {
     error: Option<fn() -> io::Error>,
     exit: Option<i32>,
     eof: bool,
+    /// Nothing ends what the daemon has started.
+    resists: bool,
     forgotten: usize,
 }
 
@@ -56,6 +58,9 @@ impl KeeperProcesses for Keeper {
         })
     }
     fn stop(&self, id: &str) -> io::Result<ProcessStatus> {
+        if self.0.lock().unwrap().resists {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         self.answer(|process| process.exit = process.exit.or(Some(1)))?;
         self.status(id)
     }
@@ -92,7 +97,7 @@ struct Case {
     job: String,
     manager: DaemonManager,
     store: Store,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Case {
@@ -102,11 +107,11 @@ impl Case {
         add_session(&store, "own");
         let manager = DaemonManager::new(dir.path(), Some(store.clone()));
         manager.attach_session(WorkspaceId::new("ws"), SessionId::new("own"), None);
-        let process = Process { error: None, exit: None, eof: false, forgotten: 0 };
+        let process = Process { error: None, exit: None, eof: false, resists: false, forgotten: 0 };
         let keeper = Arc::new(Keeper(Mutex::new(process)));
         let jobs = manager.set_keeper(keeper.clone());
         let job = manager.start("web", "echo", Default::default()).unwrap().job_id.unwrap();
-        let case = Self { keeper, jobs, job, manager, store, _dir: dir };
+        let case = Self { keeper, jobs, job, manager, store, dir };
         assert_eq!(case.log(), (DaemonState::Running, "ready".to_owned()));
         case
     }
@@ -163,12 +168,12 @@ fn a_daemon_goes_on_while_its_keeper_does_not_answer() {
 
 #[test]
 fn a_daemon_whose_output_stays_open_ends_all_the_same() {
-    let ends = |stopped: bool| {
+    let ends = |stopped: bool, resists: bool| {
         let case = Case::new();
         let status = if stopped {
             case.manager.stop("web").unwrap()
         } else {
-            case.keeper.set(|process| process.exit = Some(0));
+            case.keeper.set(|process| (process.exit, process.resists) = (Some(0), resists));
             case.end()
         };
         assert_eq!((status.state, status.pid), (DaemonState::Stopped, None));
@@ -179,7 +184,33 @@ fn a_daemon_whose_output_stays_open_ends_all_the_same() {
         assert_eq!(case.notice().is_some(), !stopped, "only an end nobody asked for is announced");
     };
     std::thread::scope(|scope| {
-        scope.spawn(|| ends(true));
-        ends(false);
+        scope.spawn(|| ends(true, false));
+        scope.spawn(|| ends(false, true));
+        ends(false, false);
     });
+}
+
+/// After a hot switch the next server has the daemons.
+#[test]
+fn a_server_that_ends_stops_its_daemons_unless_it_has_handed_them_over() {
+    for handed_over in [false, true] {
+        let case = Case::new();
+        case.keeper.set(|process| process.eof = true);
+        if handed_over {
+            case.manager.detach_for_handoff().unwrap();
+        }
+        drop(case.manager);
+        assert_eq!(case.keeper.0.lock().unwrap().exit.is_some(), !handed_over);
+    }
+}
+
+#[test]
+fn a_start_in_the_keeper_says_how_to_wait_for_the_end() {
+    let case = Case::new();
+    case.keeper.set(|process| process.eof = true);
+    let mut gateway = crate::ToolGateway::new(case.dir.path(), case.store.clone(), Default::default());
+    gateway.daemons().set_keeper(case.keeper.clone());
+    let started = gateway.call_tool("h.daemon_start", json!({"id": "api", "cmd": "echo"})).unwrap();
+    assert!(started["job_id"].is_string(), "{started}");
+    assert!(started["wait_hint"].as_str().unwrap().contains("action=wait with this job_id"), "{started}");
 }

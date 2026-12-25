@@ -142,8 +142,15 @@ export class SdkSegment {
 
   /** After every finished batch of tool calls, before the model gets the results. */
   async #afterBatch(input) {
-    const session = this.#session;
     if (input?.agent_id) return {}; // the batch of a subagent
+    const decision = await this.#decideAfterBatch(input);
+    // With this answer the model also gets every message that has arrived so far.
+    this.#session.activeTurn?.messagesAreRead();
+    return decision;
+  }
+
+  async #decideAfterBatch(input) {
+    const session = this.#session;
     // The deployment failed twice: there is no server that could answer a question.
     if (session.activeTurn?.hotVerdict?.terminate) return session.hot.holdBatch(session.activeTurn, {});
     const control = this.#control;

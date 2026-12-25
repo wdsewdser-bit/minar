@@ -1,4 +1,4 @@
-<!-- source: docs/development/window-design.md d33ce038dd31 -->
+<!-- source: docs/development/window-design.md 28f6f3a9eb79 -->
 
 [English](../../development/window-design.md)
 
@@ -71,7 +71,7 @@ Minar 拿最后一个请求的 token 数和会话的上下文上限比较。
 
 - **笔记是新的**：模型在这个窗口里写过账本。之后最多有五次工具调用，而且都没有改动文件。
 - **等待时间已过**：换窗之后，窗口要比它的第一个请求多出 60,000 个 token，或者已经发出 30 个请求。会话的第一个窗口、超过最高线的窗口和子代理没有等待时间。
-- **没有别的事挡着**：没有工具调用或后台命令在运行，没有用户的消息在等待，同一批里也没有写入账本失败的调用。
+- **没有别的事挡着**：没有工具调用或后台命令在运行，同一批里也没有写入账本失败的调用。走 Claude 通道时，也不能有模型还没读到的消息：模型先读到它，之后可以再请求一次。走 API 供应商时先换窗口，消息跟着进新窗口。
 
 只要有一点不满足，模型就会收到一段说明原因的文字，这次要求到此为止。下一批完成时，Minar 不会再回头看它。用 `action: "status"` 调用 `context`，可以看到等待时间还剩多少（`cooldown_remaining_tokens`、`cooldown_remaining_requests`）。
 

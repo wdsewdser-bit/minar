@@ -69,6 +69,7 @@ fn rust_and_node_shorten_a_result_in_the_same_way() {
         bash(json!({"warnings": ["w1"], "output": "build complete\nlint notice\n[warning: w1]"})),
         bash(json!({"status": "failed", "exit_code": 1, "output": "err"})),
         bash(json!({"stdout_truncated": true})),
+        bash(json!({"stdout": "", "output": "lint notice"})),
         json!({"tool": "h.read", "value": null}),
         json!({"tool": "h.bash", "value": [1, 2, 3]}),
     ];

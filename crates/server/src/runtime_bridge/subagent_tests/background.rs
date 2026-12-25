@@ -490,10 +490,7 @@ async fn hot_deploy_reports_a_subagent_that_the_new_version_cannot_adopt() {
     new.hot_attach_after_go(&manifest).await.unwrap();
 
     provider.push_low(vec![ModelEvent::TextDelta { text: "parent read the notice".into() }]);
-    // The child may have been cleaned up by now. As long as it is listed, the error names it.
-    if let Err(error) = new.hot_resume_native(63, None, Some("[部署 63] 已切换到 next。")).await {
-        assert!(error.contains(&child), "the broken session is named: {error}");
-    }
+    new.hot_resume_native(63, None, Some("[部署 63] 已切换到 next。")).await.unwrap();
     let ended = f.until("the notice about the child: failed", || notice(&f, &sid, "failed")).await;
     assert_eq!(ended["notification"]["child_id"], child.as_str());
     f.runs_finish(&sid, 2).await;
