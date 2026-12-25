@@ -47,6 +47,6 @@ impl DeployState {
         self.record["previous"] = self.descriptor(previous);
         self.record["process_id"] = json!(pid);
         self.record["changed_at"] = json!(chrono::Utc::now().to_rfc3339());
-        harness_cli::files::write_atomic(&self.path, &serde_json::to_vec_pretty(&self.record)?)
+        crate::files::write_atomic(&self.path, &serde_json::to_vec_pretty(&self.record)?)
     }
 }

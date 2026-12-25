@@ -1,9 +1,9 @@
 //! Opt-in keeper entry points: managed brain handoff, process ownership and preflight.
 
 use crate::{
-    hot_bridge::BridgeBroker, hot_http::HttpBroker, hot_ipc, hot_process::ProcessBroker, hot_switch::StatusBook,
+    config::AppConfig, hot_bridge::BridgeBroker, hot_http::HttpBroker, hot_ipc, hot_process::ProcessBroker,
+    hot_switch::StatusBook,
 };
-use harness_cli::config::AppConfig;
 use harness_providers::{ClaudeBridgeRunner, SpawnedClaudeBridge};
 use harness_types::ProviderError;
 use serde::Serialize;
