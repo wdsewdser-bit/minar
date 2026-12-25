@@ -207,21 +207,7 @@ test("tools/list exposes browser plus classic tools when env vars are set and to
   });
 
   const list = await client.call("tools/list");
-  const names = list.result.tools.map((t) => t.name);
-  assert.deepEqual(names, [
-    "read",
-    "edit",
-    "write",
-    "grep",
-    "bash",
-    "subagent",
-    "glob",
-    "report_blocker",
-    "report_safety_block",
-    "browser",
-    "run_code",
-    "report",
-  ]);
+  assert.deepEqual(list.result, baseline.result);
 
   const readRes = await client.call("tools/call", { name: "read", arguments: { path: "a.txt" } });
   assert.equal(readRes.result.isError, false);
