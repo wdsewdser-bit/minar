@@ -74,6 +74,19 @@ fn what_a_finished_command_leaves_behind_runs_on_only_if_it_can_be_found_again()
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_command_that_a_signal_ended_fails_with_the_code_that_shells_give_it() {
+    let mut commands = Commands::new();
+    for (command, before) in
+        [("kill -9 $$", "[bash exited with code 137 and no captured output]"), ("echo up; kill -9 $$", "up")]
+    {
+        let result = commands.bash(command);
+        assert_eq!((result.status, result.exit_code), (ExecStatus::Failed, Some(137)));
+        assert_eq!(result.output, format!("{before}\n[warning: the command was ended by signal: 9 (SIGKILL)]"));
+    }
+}
+
 #[test]
 fn a_cancelled_call_starts_nothing() {
     let mut commands = Commands::new();

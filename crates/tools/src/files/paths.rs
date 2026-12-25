@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{LazyLock, RwLock};
 
 use harness_process::path_for_node;
@@ -78,7 +78,23 @@ fn strip_root_prefix_preserve_steps(path: &Path, base: &Path) -> Option<Vec<Path
     Some(steps)
 }
 
-/// Resolve user_path inside workspace_root, chasing symlinks (including multi-hop dangling links and physical '..') up to 40 hops.
+/// The steps to an absolute path that names the workspace differently than its root does: through a link (`/tmp` of
+/// macOS is one), a junction or a short name of Windows. The part of the path that exists is asked for its real name.
+fn steps_by_real_name(path: &Path, root_canon: &Path, raw_path: &str) -> Option<Vec<PathStep>> {
+    // To ask for a share would be a login at a server that only this path names.
+    let elsewhere = |prefix: Prefix<'_>| !matches!(prefix, Prefix::Disk(_));
+    if matches!(path.components().next(), Some(Component::Prefix(prefix)) if elsewhere(prefix.kind())) {
+        return None;
+    }
+    let (known, rest) =
+        path.ancestors().find_map(|known| Some((fs::canonicalize(known).ok()?, path.strip_prefix(known).ok()?)))?;
+    let mut steps = strip_root_prefix_preserve_steps(&path_for_node(&known), root_canon)?;
+    steps.extend(components_to_steps(rest.components(), raw_path).ok()?);
+    Some(steps)
+}
+
+/// Resolves `user_path` inside the workspace. Links are followed, also dangling ones, for up to 40 steps, and `..` goes
+/// to the parent of the folder that a link points to.
 pub fn resolve_workspace_path(workspace_root: &Path, user_path: &str) -> Result<WorkspacePath, ToolsError> {
     resolve_workspace_path_impl(workspace_root, user_path).map_err(|e| match e {
         ToolsError::PathEscape { path, root: None } => {
@@ -117,20 +133,18 @@ fn resolve_workspace_path_impl(workspace_root: &Path, user_path: &str) -> Result
 
     let (root_canon, root_lexical) = cached_workspace_roots(workspace_root)?;
     let candidate = Path::new(user_path);
+    let escape = || ToolsError::PathEscape { path: user_path.to_owned(), root: None };
+    let below_root = |path: &Path| {
+        strip_root_prefix_preserve_steps(path, &root_canon)
+            .or_else(|| strip_root_prefix_preserve_steps(path, &root_lexical))
+    };
 
     let initial_steps: Vec<PathStep> = if candidate.is_absolute() {
-        let clean_cand = path_for_node(candidate);
-        if let Some(steps) = strip_root_prefix_preserve_steps(&clean_cand, &root_canon)
-            .or_else(|| strip_root_prefix_preserve_steps(&clean_cand, &root_lexical))
-        {
-            steps
-        } else {
-            let norm_candidate = path_for_node(&normalize_lexical(candidate)).into_owned();
-            let rel = strip_prefix_case_aware(&norm_candidate, &root_canon)
-                .or_else(|()| strip_prefix_case_aware(&norm_candidate, &root_lexical))
-                .map_err(|()| ToolsError::PathEscape { path: user_path.to_owned(), root: None })?;
-            rel.into_iter().map(PathStep::Segment).collect()
-        }
+        let clean = path_for_node(candidate);
+        below_root(&clean)
+            .or_else(|| below_root(&path_for_node(&normalize_lexical(candidate))))
+            .or_else(|| steps_by_real_name(&clean, &root_canon, user_path))
+            .ok_or_else(escape)?
     } else {
         // Preserve ParentDir ('..') until preceding symlink components expand physically.
         components_to_steps(candidate.components(), user_path)?
@@ -146,7 +160,7 @@ fn resolve_workspace_path_impl(workspace_root: &Path, user_path: &str) -> Result
         match step {
             PathStep::ParentDir => {
                 if cur_rel.pop().is_none() {
-                    return Err(ToolsError::PathEscape { path: user_path.to_owned(), root: None });
+                    return Err(escape());
                 }
                 cur.pop();
             }
@@ -156,21 +170,21 @@ fn resolve_workspace_path_impl(workspace_root: &Path, user_path: &str) -> Result
 
                 match fs::symlink_metadata(&cur) {
                     Ok(meta) => {
-                        // Directory junctions of Windows are symbolic links to the standard library, cloud files are not.
+                        // To the standard library a directory junction of Windows is a symbolic link, a file in a cloud is not.
                         if meta.is_symlink() {
                             symlink_hops += 1;
                             if symlink_hops > MAX_SYMLINK_HOPS {
-                                return Err(ToolsError::PathEscape { path: user_path.to_owned(), root: None });
+                                return Err(escape());
                             }
                             let link_target = fs::read_link(&cur)?;
                             cur.pop();
                             cur_rel.pop();
 
                             if link_target.is_absolute() {
-                                let clean_target = path_for_node(&link_target);
-                                let target_steps = strip_root_prefix_preserve_steps(&clean_target, &root_canon)
-                                    .or_else(|| strip_root_prefix_preserve_steps(&clean_target, &root_lexical))
-                                    .ok_or_else(|| ToolsError::PathEscape { path: user_path.to_owned(), root: None })?;
+                                let target = path_for_node(&link_target);
+                                let target_steps = below_root(&target)
+                                    .or_else(|| steps_by_real_name(&target, &root_canon, user_path))
+                                    .ok_or_else(escape)?;
                                 cur = root_canon.clone();
                                 cur_rel.clear();
                                 push_steps_reversed(&mut queue, target_steps);
@@ -180,8 +194,7 @@ fn resolve_workspace_path_impl(workspace_root: &Path, user_path: &str) -> Result
                             }
                         } else {
                             let canon = path_for_node(&fs::canonicalize(&cur)?).into_owned();
-                            let canon_rel = strip_prefix_case_aware(&canon, &root_canon)
-                                .map_err(|()| ToolsError::PathEscape { path: user_path.to_owned(), root: None })?;
+                            let canon_rel = strip_prefix_case_aware(&canon, &root_canon).map_err(|()| escape())?;
                             cur = canon;
                             cur_rel = canon_rel;
                         }
@@ -196,8 +209,7 @@ fn resolve_workspace_path_impl(workspace_root: &Path, user_path: &str) -> Result
 
     verify_existing_ancestor(&root_canon, &cur, user_path)?;
 
-    let final_rel = strip_prefix_case_aware(&path_for_node(&cur), &root_canon)
-        .map_err(|()| ToolsError::PathEscape { path: user_path.to_owned(), root: None })?;
+    let final_rel = strip_prefix_case_aware(&path_for_node(&cur), &root_canon).map_err(|()| escape())?;
 
     let display = if final_rel.is_empty() { ".".to_owned() } else { final_rel.join("/") };
     let key = if cfg!(windows) { display.to_ascii_lowercase() } else { display.clone() };

@@ -13,6 +13,7 @@ import { createBridgeServer, finishBridgeOnEof } from "../../../../bridge/claude
 import { forwardToolCall } from "../../../../bridge/mcp/harness-tools.mjs";
 
 const self = fileURLToPath(import.meta.url).replaceAll("\\", "/");
+const nearlyUsed = { rateLimitType: "five_hour", utilization: 0.97, resetsAt: Math.ceil(Date.now() / 1000) + 3600 };
 const [mode, ...args] = process.argv.slice(2);
 if (mode === "relay") await relay(args[0], Number(args[1]));
 else if (mode === "verdict") verdict(args[0], args[1]);
@@ -72,10 +73,9 @@ function runBridge() {
 async function* answer(prompt, options) {
   let text = prompt;
   if (typeof prompt !== "string") {
-    for await (const message of prompt) {
-      text = JSON.stringify(message.message.content);
-      break;
-    }
+    // No `for await`: leaving it would close the input, and a running turn can still get messages.
+    const { value } = await prompt[Symbol.asyncIterator]().next();
+    text = JSON.stringify(value.message.content);
   }
   const native = options.resume ?? options.sessionId ?? randomUUID();
   const model = options.model;
@@ -85,6 +85,7 @@ async function* answer(prompt, options) {
 
   async function* batch(calls, results, who) {
     const id = "msg-" + randomUUID();
+    if (existsSync("quota-high")) yield frame({ type: "rate_limit_event", rate_limit_info: nearlyUsed });
     yield frame({ type: "stream_event", event: { type: "message_start", message: message(id, []) } });
     // The model thinks for as long as the test wants it to.
     while (existsSync(`think-${who}`)) {
