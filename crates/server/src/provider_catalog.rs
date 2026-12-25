@@ -440,7 +440,6 @@ impl ProviderRegistry {
         entry.has_key = state["key_set"] == true;
         entry.provider = key.and_then(|key| assemble_with_images(&p, key, self.image_resolver()));
         self.register(entry);
-        let mut state = state;
         if state["transient"] == true {
             // Inconclusive check (e.g. timeout): never replace a known-good state with available=false.
             if let Some(prev) = self.catalog.state_of(id).filter(|v| v["available"] == true) {

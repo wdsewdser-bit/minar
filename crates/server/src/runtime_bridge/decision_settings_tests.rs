@@ -263,12 +263,11 @@ async fn unavailable_missing_key_auth_failure_timeout_and_safe_audit() {
             }
         }
         assert_eq!(hits.load(Ordering::SeqCst), 1);
-        let audits = audits.lock().unwrap();
+        let audits = audits.lock().unwrap().clone();
         assert_eq!(audits.iter().filter(|a| a.phase == "completed").count(), 1);
         assert!(audits.last().unwrap().fallback);
         assert!(!serde_json::to_string(&audits[0]).unwrap().contains("decision-fixture-not-a-secret"));
         assert!(backend.public_state()["reason"].as_str().unwrap().contains(reason));
-        drop(audits);
         task.abort();
         let _ = task.await;
     }
@@ -428,9 +427,8 @@ async fn quota_rotation_daily_minute_all_exhausted_and_restart_state() {
             assert_eq!(result, DecisionResult::Available(0.8));
         }
         assert_eq!(count.load(Ordering::SeqCst), 2);
-        let bodies = captured.lock().unwrap();
+        let bodies = captured.lock().unwrap().clone();
         assert_eq!(bodies[0], bodies[1], "rotation must retry the identical batch");
-        drop(bodies);
         let state = f.service.registry.decision_get();
         let keys = state["keys"].as_array().unwrap();
         assert_eq!(keys.len(), 2);

@@ -265,6 +265,7 @@ mod tests {
         assert_eq!(service.shutdown()["cleanup_complete"], true);
     }
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    #[expect(clippy::await_holding_lock, reason = "the browser must work while the gateway is busy")]
     async fn synchronous_browser_host_does_not_hold_gateway_and_preserves_partial_timeout() {
         let f = Fixture::new();
         let sid = f.create();
