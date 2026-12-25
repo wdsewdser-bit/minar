@@ -1,6 +1,6 @@
 //! The registry and its services on every system. What only one of them can do is in `system`.
 use super::*;
-use crate::{is_process_alive, BashShell, DaemonManager};
+use crate::{daemon::DaemonLogsOptions, is_process_alive, BashShell, DaemonManager};
 use harness_store::{Store, StoreConfig};
 use harness_types::{SessionId, WorkspaceId};
 use std::{process::Stdio, time::Instant};
@@ -330,4 +330,30 @@ fn a_manager_that_finds_a_running_service_goes_on_trimming_its_log() {
     let next = all.manager(Some("own"));
     wait_for("the shorter log", || fs::metadata(&log).unwrap().len() <= 256 * 1024);
     next.stop("tail").unwrap();
+}
+
+#[test]
+fn the_log_of_a_service_is_shown_as_whole_lines() {
+    let all = Managers::new();
+    let manager = all.manager(Some("own"));
+    manager.start("log", SERVICE, options(true)).unwrap();
+    let (_, path) = all.data.owner("own").daemon("log", false).unwrap().unwrap();
+    manager.stop("log").unwrap();
+    let show = |text: String| {
+        fs::write(&path, text).unwrap();
+        manager.logs("log", DaemonLogsOptions { lines: Some(1000) }).unwrap()
+    };
+    let short = show("first\r\nsecond\r\n".into());
+    assert_eq!((short.text.as_str(), short.total_lines, short.dropped_lines), ("first\nsecond", 2, 0));
+    assert!(!short.truncated);
+
+    let line = |n: usize| format!("{n:03} {}", "é".repeat(500));
+    let long = show((0..200).map(|n| line(n) + "\r\n").collect());
+    let shown = long.lines.len();
+    assert!(shown > 100 && long.truncated, "{shown}");
+    assert_eq!((long.total_lines, long.dropped_lines), (shown as u64 + 1, 1));
+    assert_eq!(long.text, (200 - shown..200).map(line).collect::<Vec<_>>().join("\n"));
+
+    let one_line = show("x".to_owned() + &"é".repeat(100_000));
+    assert!(one_line.lines.iter().all(|line| line.text.chars().all(|c| c == 'é')), "whole characters");
 }

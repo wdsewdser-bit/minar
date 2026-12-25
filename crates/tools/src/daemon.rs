@@ -232,6 +232,30 @@ fn finish_log_bytes(pending: &mut Vec<u8>, stream: LogStream, ring: &LogRingBuff
     pending.clear();
 }
 
+/// Puts the end of a log file into `ring` and tells whether the file begins earlier. Only this much is read, even when a
+/// service has written a large log on its own.
+fn read_log_tail(path: &std::path::Path, ring: &LogRingBuffer) -> std::io::Result<bool> {
+    use std::io::{Seek, SeekFrom};
+    const TAIL_BYTES: u64 = 128 * 1024;
+    let mut file = std::fs::File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(TAIL_BYTES);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut bytes)?;
+    let mut window = bytes.as_slice();
+    if start > 0 {
+        // The window begins inside a line: show what comes after it, or at least whole characters of it.
+        let cut = window.iter().position(|byte| *byte == b'\n').map(|end| end + 1);
+        window = &window[cut.unwrap_or_else(|| window.iter().take(3).take_while(|b| **b & 0xC0 == 0x80).count())..];
+    }
+    let mut pending = Vec::new();
+    for chunk in window.chunks(4096) {
+        feed_log_bytes(&mut pending, chunk, LogStream::Stdout, ring, DEFAULT_DAEMON_MAX_LINE_BYTES);
+    }
+    finish_log_bytes(&mut pending, LogStream::Stdout, ring, DEFAULT_DAEMON_MAX_LINE_BYTES);
+    Ok(start > 0)
+}
+
 fn pump_stream_to_ring<R: Read>(
     mut pipe: R,
     stream: LogStream,
@@ -326,6 +350,22 @@ pub struct DaemonLogs {
     pub total_lines: u64,
     pub dropped_lines: u64,
     pub truncated: bool,
+}
+
+impl DaemonLogs {
+    fn tail(status: &DaemonStatus, ring: &LogRingBuffer, count: Option<usize>) -> Self {
+        let (lines, total_lines, dropped_lines, truncated) = ring.tail(count);
+        Self {
+            daemon_id: status.daemon_id.clone(),
+            state: status.state,
+            pid: status.pid,
+            text: lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n"),
+            lines,
+            total_lines,
+            dropped_lines,
+            truncated,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -615,11 +655,10 @@ impl DaemonManagerShared {
             command: Some(status.cmd.clone()),
             exit_code: status.exit_code,
             summary: Some(summary),
-            error: if status.state == DaemonState::Failed {
-                Some(format!("daemon '{}' exited with code {:?}", status.daemon_id.as_str(), status.exit_code))
-            } else {
-                None
-            },
+            error: (status.state == DaemonState::Failed).then(|| match status.exit_code {
+                Some(code) => format!("daemon '{}' exited with code {code}", status.daemon_id.as_str()),
+                None => status.warnings.last().cloned().unwrap_or_else(|| "the daemon is lost".to_owned()),
+            }),
             daemon_id: Some(status.daemon_id.as_str().to_owned()),
             port: status.port,
             output_refs: None,
@@ -1101,31 +1140,17 @@ impl DaemonManager {
 
         if let Some(owner) = self.persistent_owner() {
             if let Some((status, path)) = owner.daemon(id, false)? {
-                use std::io::{Seek, SeekFrom};
-                // Only the requested tail is read, even when an offline daemon wrote a large log.
-                const TAIL_BYTES: u64 = 128 * 1024;
-                let mut file = std::fs::File::open(path)?;
-                let start = file.metadata()?.len().saturating_sub(TAIL_BYTES);
-                file.seek(SeekFrom::Start(start))?;
-                let mut bytes = Vec::new();
-                file.take(TAIL_BYTES).read_to_end(&mut bytes)?;
+                // A persistent service has one log file for both streams and no pipes to the brain.
                 let ring = LogRingBuffer::new(self.shared.default_max_log_lines)?;
-                // Persistent output is a single combined disk log, with no pipes to the brain.
-                for line in bytes.split_inclusive(|byte| *byte == b'\n') {
-                    ring.push_raw_line(LogStream::Stdout, line.strip_suffix(b"\n").unwrap_or(line));
+                let begins_earlier = read_log_tail(&path, &ring)?;
+                let mut logs = DaemonLogs::tail(&status, &ring, opts.lines);
+                if begins_earlier {
+                    // How many lines came before is not known; at least one did.
+                    logs.total_lines += 1;
+                    logs.dropped_lines += 1;
+                    logs.truncated = true;
                 }
-                let (lines, total_lines, dropped_lines, truncated) = ring.tail(opts.lines);
-                let text = lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n");
-                return Ok(DaemonLogs {
-                    daemon_id: status.daemon_id,
-                    state: status.state,
-                    pid: status.pid,
-                    lines,
-                    text,
-                    total_lines,
-                    dropped_lines,
-                    truncated: truncated || start > 0,
-                });
+                return Ok(logs);
             }
         }
         if let Some(keeper) = self.keeper.get() {
@@ -1142,19 +1167,7 @@ impl DaemonManager {
             }
         };
 
-        let (lines, total_lines, dropped_lines, truncated) = ring.tail(opts.lines);
-        let text = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
-
-        Ok(DaemonLogs {
-            daemon_id: status.daemon_id,
-            state: status.state,
-            pid: status.pid,
-            lines,
-            text,
-            total_lines,
-            dropped_lines,
-            truncated,
-        })
+        Ok(DaemonLogs::tail(&status, &ring, opts.lines))
     }
 
     /// h.daemon_stop：锁外有界强杀守护进程整棵进程树（父、子、孙）并更新状态。
