@@ -382,12 +382,9 @@ async fn shared_stdio_mcp_lists_and_dispatches_host_tools() {
 async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability() {
     let f = Fixture::new();
 
-    // 1. Default config includes anode example (disabled by default).
+    // 1. No server is configured at first.
     let initial = f.service.registry.mcp_get();
-    assert_eq!(initial["config"]["servers"]["anode"]["enabled"], false);
-    assert_eq!(initial["config"]["servers"]["anode"]["command"], "");
-    assert_eq!(initial["config"]["servers"]["anode"]["args"], json!(["mcp"]));
-    assert_eq!(initial["config"]["servers"]["anode"]["timeout_secs"], 120);
+    assert_eq!(initial["config"], json!({"servers": {}}));
     assert_eq!(initial["runtime"]["tools"].as_array().unwrap().len(), 0);
 
     // Non-Manage device cannot mutate MCP settings.
@@ -409,7 +406,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
     let cfg = json!({
         "config": {
             "servers": {
-                "anode": initial["config"]["servers"]["anode"].clone(),
+                "switched-off": {"enabled": false, "command": ""},
                 "fake": {
                     "enabled": true,
                     "command": "node",
@@ -662,6 +659,27 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
     assert!(!is_process_alive(pid_restarted));
 }
 
+#[harness_fixture_test::test]
+async fn stored_mcp_settings_that_cannot_be_read_are_reported_and_kept() {
+    let f = Fixture::new();
+    let (registry, store) = (&f.service.registry, &f.service.store);
+    let stored = |key: &'static str| store.read_with(move |c| harness_store::meta::get_raw(c, key)).unwrap();
+    let without_command = r#"{"servers":{"docs":{"args":[]}}}"#;
+    let with_bad_name = r#"{"servers":{"my__docs":{"command":"docs"}}}"#;
+    for broken in [without_command, with_bad_name] {
+        store.write_with(move |tx, _| harness_store::meta::set_raw(tx, "mcp_settings", broken)).unwrap();
+        registry.set_store(store.clone());
+        let state = registry.mcp_get();
+        assert!(!state["config_error"].as_str().unwrap().is_empty());
+        assert_eq!(state["config"], json!({"servers": {}}));
+        assert_eq!(stored("mcp_settings").unwrap(), broken);
+
+        let saved = registry.mcp_set(&f.admin, json!({"config": {"servers": {}}})).await.unwrap();
+        assert!(saved.get("config_error").is_none());
+        assert_eq!(stored("mcp_settings_unreadable").unwrap(), broken);
+    }
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn classic_tools_mode_and_rpc_routes_expose_mcp_tools() {
     let f = Fixture::new();
@@ -670,7 +688,7 @@ async fn classic_tools_mode_and_rpc_routes_expose_mcp_tools() {
 
     // Verify RPC routes mcp.get / mcp.set / mcp.reconnect dispatch properly through registry.
     let init_get = crate::rpc::dispatch(&server, &f.admin, "mcp.get", json!({})).await.unwrap();
-    assert_eq!(init_get["config"]["servers"]["anode"]["enabled"], false);
+    assert_eq!(init_get["config"], json!({"servers": {}}));
 
     crate::rpc::dispatch(
         &server,

@@ -13,11 +13,13 @@ mod agy_accounts;
 mod cache_keepalive;
 mod chatgpt;
 mod codex_companion;
+mod config_file;
 mod decision_settings;
 mod mcp_settings;
 pub mod provider_catalog;
 pub mod rpc;
 pub mod runtime_bridge;
+mod supervise;
 mod usage;
 use auth::{Allowlist, Auth};
 use axum::{
@@ -296,12 +298,14 @@ impl Server {
             let scheduler = runtime.clone();
             let scheduler_stop = stop_rx.clone();
             tasks.push(tokio::spawn(async move {
-                scheduler.run_makefun(scheduler_stop).await;
+                supervise::supervised("the automation scheduler", scheduler_stop, |stop| scheduler.run_makefun(stop))
+                    .await;
                 Ok(())
             }));
             let quota_stop = stop_rx.clone();
             tasks.push(tokio::spawn(async move {
-                runtime.run_quota_automation(quota_stop).await;
+                supervise::supervised("the quota automation", quota_stop, |stop| runtime.run_quota_automation(stop))
+                    .await;
                 Ok(())
             }));
         }

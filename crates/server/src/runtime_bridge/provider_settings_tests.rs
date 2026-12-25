@@ -84,7 +84,24 @@ async fn provider_save_requires_manage_preserves_config_and_checks_immediately()
     assert!(saved["providers"][0].get("api_key").is_none());
 }
 
-// /models 成功不证明可对话；401 置灰，显式检测仅清回待验证，不发对话探测。
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_config_file_that_the_settings_page_creates_leaves_its_version_to_the_next_start() {
+    let f = Fixture::new();
+    let provider = json!({"id":"fixture","kind":"chat_completions","base_url":"http://127.0.0.1:1/v1","api_key_env":"HARNESS_KEY_W16D_UNSET","models":["fixture-flash"]});
+    for name in ["provider", "decision"] {
+        let path = f._dir.path().join(name).join("config.json");
+        f.service.registry.configure_catalog(path.clone(), vec![]);
+        if name == "provider" {
+            f.service.provider_save(&f.admin, json!({ "provider": provider })).await.unwrap();
+        } else {
+            f.service.registry.decision_set(&f.admin, json!({"config":{"prefetch_backend":"low"}})).unwrap();
+        }
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved["providers"].is_array() || saved["decision_api"].is_object());
+        assert_eq!(saved["schema_version"], Value::Null);
+    }
+}
+
 // Successful model discovery is not chat authorization; 401 disables selection, recheck returns to unverified without chat probes.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actual_auth_failure_disables_provider_and_recheck_only_fetches_models() {

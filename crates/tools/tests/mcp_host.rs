@@ -32,18 +32,13 @@ fn make_server(tag: &str, srv_arg: &str, state_file: Option<&Path>) -> McpServer
 }
 
 #[test]
-fn anode_default_example_matches_spec_and_validates() {
-    let cfg = McpConfig::default_with_anode_example();
-    assert!(validate_mcp_config(&cfg).is_ok());
-    let anode = cfg.servers.get("anode").expect("anode example present");
-    assert!(!anode.enabled);
-    assert!(anode.command.is_empty());
-    assert_eq!(anode.args, vec!["mcp"]);
-    assert!(anode.env.is_empty());
-    assert_eq!(anode.timeout_secs, 120);
-    assert_eq!(anode.allowed_tools.len(), 15);
-    assert!(anode.blocked_tools.contains(&"seat_stop".to_owned()));
-    assert!(anode.blocked_tools.contains(&"host_real_input".to_owned()));
+fn a_server_that_is_switched_off_needs_no_command() {
+    let config = |enabled: bool| -> McpConfig {
+        serde_json::from_value(json!({"servers": {"docs": {"enabled": enabled, "command": ""}}})).unwrap()
+    };
+    assert_eq!(config(false).servers["docs"].timeout_secs, 120);
+    assert!(validate_mcp_config(&config(false)).is_ok());
+    assert!(validate_mcp_config(&config(true)).is_err());
 }
 
 /// A server with one tool, "demo". `on_message` handles everything but the start.
