@@ -38,6 +38,8 @@ is not a service for several people who do not trust each other.
 
 - **Minar is not a sandbox.** Commands run with the rights of your user. A hostile model, tool, package or project that can run a command can do everything
   you can do. Approvals and checks of paths prevent mistakes. They do not stop an attacker.
+- **Other users of the same computer.** Whoever opens `http://127.0.0.1:8787` on this computer is signed in with all rights, also from another user
+  account. Do not run Minar on a computer that you share with people you do not trust.
 - **Text can give orders.** A website, a file or the output of a tool can contain instructions for the model. Read what an approval card shows before you
   allow it.
 
