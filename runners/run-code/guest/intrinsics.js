@@ -6,14 +6,10 @@ delete globalThis.__harnessBridge;
 const _Error = Error;
 const _TypeError = TypeError;
 const _RangeError = RangeError;
-const _SyntaxError = SyntaxError;
-const _ReferenceError = ReferenceError;
-const _URIError = URIError;
-const _EvalError = EvalError;
 const _Object = Object;
 const _Object_freeze = Object.freeze;
 const _Object_keys = Object.keys;
-const _Object_getPrototypeOf = Object.getPrototypeOf;
+const _Object_hasOwn = Object.hasOwn;
 const _Array = Array;
 const _Array_isArray = Array.isArray;
 const _JSON_parse = JSON.parse;
@@ -21,41 +17,40 @@ const _JSON_stringify = JSON.stringify;
 const _Promise = Promise;
 const _Set = Set;
 const _Map = Map;
-const _WeakMap = WeakMap;
-const _WeakSet = WeakSet;
-const _WeakRef = typeof WeakRef !== "undefined" ? WeakRef : undefined;
-const _FinalizationRegistry = typeof FinalizationRegistry !== "undefined" ? FinalizationRegistry : undefined;
-const _Date = Date;
-const _RegExp = RegExp;
 const _Symbol = Symbol;
 const _ArrayBuffer = ArrayBuffer;
-const _SharedArrayBuffer = typeof SharedArrayBuffer !== "undefined" ? SharedArrayBuffer : undefined;
+const _SharedArrayBuffer = SharedArrayBuffer;
 const _DataView = DataView;
 const _Uint8Array = Uint8Array;
-const _Int8Array = Int8Array;
-const _Uint8ClampedArray = Uint8ClampedArray;
-const _Int16Array = Int16Array;
-const _Uint16Array = Uint16Array;
-const _Int32Array = Int32Array;
-const _Uint32Array = Uint32Array;
-const _Float32Array = Float32Array;
-const _Float64Array = Float64Array;
-const _BigInt64Array = typeof BigInt64Array !== "undefined" ? BigInt64Array : undefined;
-const _BigUint64Array = typeof BigUint64Array !== "undefined" ? BigUint64Array : undefined;
 const _Math_min = Math.min;
 const _Math_max = Math.max;
+const _Math_floor = Math.floor;
 const _Math_trunc = Math.trunc;
+const _Math_sign = Math.sign;
 const _Number = Number;
-const _Number_isFinite = Number.isFinite;
+const _Number_isInteger = Number.isInteger;
+const _BigInt = BigInt;
 const _String = String;
 const _Boolean = Boolean;
+const _Date = Date;
+const _RegExp = RegExp;
 
 const callId = bridge("callId");
 
+const ERROR_CLASSES = new _Map(
+  [EvalError, RangeError, ReferenceError, SyntaxError, TypeError, URIError].map((Class) => [Class.name, Class]),
+);
+
+/** An error of the class with this name, or a plain one that bears the name. */
+function errorNamed(name, message, code) {
+  const err = new (ERROR_CLASSES.get(name) ?? _Error)(message);
+  if (err.name !== name) err.name = name;
+  if (code !== undefined) err.code = code;
+  return err;
+}
+
 function makeCodedError(code, message, detailJson) {
-  const err = new _Error(message);
-  err.name = code;
-  err.code = code;
+  const err = errorNamed(code, message, code);
   if (detailJson !== undefined) {
     err.detail = _JSON_parse(detailJson);
   }

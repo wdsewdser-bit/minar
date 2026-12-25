@@ -1,42 +1,26 @@
-// URL and URLSearchParams for the script.
-import { held, hold, requireMutable } from "../call.mjs";
-import { answering } from "./answer.mjs";
+// URL and URLSearchParams for the script. Arguments come as text, and one that is missing is missing here too: what
+// that means, and how it is refused, is up to node.
+import { held, hold } from "../call.mjs";
+import { answering, changing } from "./answer.mjs";
 
-const PARAMS_CHANGES = new Set(["append", "delete", "set", "sort"]);
-
-const holdUrl = (state, url) => ({
-  urlId: hold(state, state.urls, url),
-  uspId: hold(state, state.urlSearchParams, url.searchParams),
-});
+const holdUrl = (state, url) => ({ id: hold(state, url), paramsId: hold(state, url.searchParams) });
 
 export const urlOperations = {
-  urlNew: answering((state, input, hasBase, base) => {
-    requireMutable(state);
-    return holdUrl(state, hasBase ? new URL(input, base) : new URL(input));
+  urlNew: changing((state, ...args) => holdUrl(state, new URL(...args))),
+  urlParse: changing((state, ...args) => {
+    const url = URL.parse(...args);
+    return url ? holdUrl(state, url) : {};
   }),
-  urlCanParse: (_state, input, hasBase, base) => (hasBase ? URL.canParse(input, base) : URL.canParse(input)),
-  urlParse: answering((state, input, hasBase, base) => {
-    requireMutable(state);
-    const url = hasBase ? URL.parse(input, base) : URL.parse(input);
-    return url ? { found: true, ...holdUrl(state, url) } : { found: false };
+  urlCanParse: answering((_state, ...args) => ({ value: URL.canParse(...args) })),
+  urlGet: answering((state, id, name) => ({ value: held(state, id)[name] })),
+  urlSet: changing((state, id, name, value) => {
+    held(state, id)[name] = value;
   }),
-  urlProp: answering((state, id, name, isWrite, value) => {
-    if (isWrite) requireMutable(state);
-    const url = held(state.urls, id, "URL");
-    if (!isWrite) return { value: url[name] };
-    url[name] = value;
-    return {};
+
+  paramsNew: changing((state, init) => ({ id: hold(state, new URLSearchParams(JSON.parse(init))) })),
+  paramsRead: answering((state, id, method, ...args) => ({ value: held(state, id)[method](...args) })),
+  paramsChange: changing((state, id, method, ...args) => {
+    held(state, id)[method](...args);
   }),
-  uspNew: answering((state, kind, init) => {
-    requireMutable(state);
-    const params = kind === "empty" ? new URLSearchParams() : new URLSearchParams(JSON.parse(init));
-    return { id: hold(state, state.urlSearchParams, params) };
-  }),
-  uspOp: answering((state, id, method, args) => {
-    if (PARAMS_CHANGES.has(method)) requireMutable(state);
-    const params = held(state.urlSearchParams, id, "URLSearchParams");
-    if (method === "__size__") return { value: params.size };
-    if (method === "__entries__") return { value: [...params.entries()] };
-    return { value: params[method](...JSON.parse(args || "[]")) };
-  }),
+  paramsEntry: answering((state, id, index) => held(state, id).entries().drop(index).next()),
 };

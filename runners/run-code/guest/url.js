@@ -1,203 +1,119 @@
-// URL and URLSearchParams.
-const USP_INTERNAL = _Symbol("uspInternal");
-class GuestURLSearchParams {
-  constructor(init, internalToken) {
-    if (init === USP_INTERNAL) {
-      this._id = internalToken;
-      return;
-    }
-    let kind = "empty";
-    let payload = null;
-    if (init !== undefined) {
-      if (init instanceof GuestURLSearchParams) {
-        kind = "string";
-        payload = init.toString();
-      } else if (typeof init === "string") {
-        kind = "string";
-        payload = init;
-      } else if (
-        _Array_isArray(init) ||
-        (init && typeof init === "object" && typeof init[_Symbol.iterator] === "function")
-      ) {
-        kind = "entries";
-        payload = _Array.from(init, (pair) => {
-          if (!_Array_isArray(pair) && (!pair || typeof pair[_Symbol.iterator] !== "function")) {
-            throw new _TypeError("Failed to construct 'URLSearchParams': Each pair must be iterable");
-          }
-          const arr = _Array.from(pair);
-          if (arr.length !== 2) {
-            throw new _TypeError("Failed to construct 'URLSearchParams': Each pair must have 2 elements");
-          }
-          return [_String(arr[0]), _String(arr[1])];
-        });
-      } else if (init && typeof init === "object") {
-        kind = "record";
-        const rec = {};
-        const keys = _Object_keys(init);
-        for (let i = 0; i < keys.length; i++) {
-          rec[keys[i]] = _String(init[keys[i]]);
-        }
-        payload = rec;
-      } else {
-        kind = "string";
-        payload = _String(init);
-      }
-    }
-    const res = unwrapBridgeJson(bridge("uspNew", kind, payload === null ? "" : _JSON_stringify(payload)));
-    this._id = res.id;
+// URL and URLSearchParams. The host keeps them; the sandbox has their handles.
+const HELD = _Symbol("held by the host");
+
+/** Arguments of which the second is optional: undefined is as good as none. */
+const optionalSecond = (args) => textsOf(args[1] === undefined ? args.slice(0, 1) : args);
+
+/** What a list of names and values is made from: a text to parse, or pairs of texts. */
+function paramsInit(init) {
+  if (init === undefined || init === null) return [];
+  if (init !== _Object(init)) return `${init}`;
+  if (init[_Symbol.iterator] === undefined) return _Object_keys(init).map((name) => [name, `${init[name]}`]);
+  return _Array.from(init, (pair) => {
+    const texts = pair === _Object(pair) && pair[_Symbol.iterator] ? textsOf([...pair]) : [];
+    if (texts.length !== 2) throw new _TypeError("Each query pair must be an iterable [name, value] tuple");
+    return texts;
+  });
+}
+
+const GuestURLSearchParams = class URLSearchParams {
+  #id;
+
+  constructor(init, id) {
+    this.#id = init === HELD ? id : ask("paramsNew", _JSON_stringify(paramsInit(init))).id;
   }
 
   get size() {
-    return unwrapBridgeJson(bridge("uspOp", this._id, "__size__", "[]")).value;
+    return ask("urlGet", this.#id, "size").value;
   }
-  append(name, value) {
-    unwrapBridgeJson(bridge("uspOp", this._id, "append", _JSON_stringify([_String(name), _String(value)])));
+  append(...args) {
+    ask("paramsChange", this.#id, "append", ...textsOf(args));
   }
-  delete(name, value) {
-    const args = value === undefined ? [_String(name)] : [_String(name), _String(value)];
-    unwrapBridgeJson(bridge("uspOp", this._id, "delete", _JSON_stringify(args)));
+  delete(...args) {
+    ask("paramsChange", this.#id, "delete", ...optionalSecond(args));
   }
-  get(name) {
-    return unwrapBridgeJson(bridge("uspOp", this._id, "get", _JSON_stringify([_String(name)]))).value;
-  }
-  getAll(name) {
-    return unwrapBridgeJson(bridge("uspOp", this._id, "getAll", _JSON_stringify([_String(name)]))).value;
-  }
-  has(name, value) {
-    const args = value === undefined ? [_String(name)] : [_String(name), _String(value)];
-    return unwrapBridgeJson(bridge("uspOp", this._id, "has", _JSON_stringify(args))).value;
-  }
-  set(name, value) {
-    unwrapBridgeJson(bridge("uspOp", this._id, "set", _JSON_stringify([_String(name), _String(value)])));
+  set(...args) {
+    ask("paramsChange", this.#id, "set", ...textsOf(args));
   }
   sort() {
-    unwrapBridgeJson(bridge("uspOp", this._id, "sort", "[]"));
+    ask("paramsChange", this.#id, "sort");
+  }
+  get(...args) {
+    return ask("paramsRead", this.#id, "get", ...textsOf(args)).value;
+  }
+  getAll(...args) {
+    return ask("paramsRead", this.#id, "getAll", ...textsOf(args)).value;
+  }
+  has(...args) {
+    return ask("paramsRead", this.#id, "has", ...optionalSecond(args)).value;
   }
   toString() {
-    return unwrapBridgeJson(bridge("uspOp", this._id, "toString", "[]")).value;
+    return ask("paramsRead", this.#id, "toString").value;
   }
+  // One pair at a time: what the script changes meanwhile counts, as in node.
   *entries() {
-    const list = unwrapBridgeJson(bridge("uspOp", this._id, "__entries__", "[]")).value;
-    for (let i = 0; i < list.length; i++) {
-      yield [list[i][0], list[i][1]];
+    for (let i = 0; ; i++) {
+      const { value } = ask("paramsEntry", this.#id, i);
+      if (!value) return;
+      yield value;
     }
   }
   *keys() {
-    const list = unwrapBridgeJson(bridge("uspOp", this._id, "__entries__", "[]")).value;
-    for (let i = 0; i < list.length; i++) {
-      yield list[i][0];
-    }
+    for (const [name] of this.entries()) yield name;
   }
   *values() {
-    const list = unwrapBridgeJson(bridge("uspOp", this._id, "__entries__", "[]")).value;
-    for (let i = 0; i < list.length; i++) {
-      yield list[i][1];
-    }
+    for (const [, value] of this.entries()) yield value;
   }
   forEach(callback, thisArg) {
     if (typeof callback !== "function") {
-      throw new _TypeError("callback must be a function");
+      throw new _TypeError('The "callback" argument must be of type function');
     }
-    const list = unwrapBridgeJson(bridge("uspOp", this._id, "__entries__", "[]")).value;
-    for (let i = 0; i < list.length; i++) {
-      callback.call(thisArg, list[i][1], list[i][0], this);
-    }
+    for (const [name, value] of this.entries()) callback.call(thisArg, value, name, this);
   }
   [_Symbol.iterator]() {
     return this.entries();
   }
-}
+};
 
-class GuestURL {
-  constructor(input, base) {
-    if (input === USP_INTERNAL) {
-      this._id = base.urlId;
-      this._searchParams = new GuestURLSearchParams(USP_INTERNAL, base.uspId);
-      return;
+const GuestURL = class URL {
+  #id;
+  #searchParams;
+
+  constructor(...args) {
+    const { id, paramsId } = args[0] === HELD ? args[1] : ask("urlNew", ...optionalSecond(args));
+    this.#id = id;
+    this.#searchParams = new GuestURLSearchParams(HELD, paramsId);
+  }
+
+  static canParse(...args) {
+    return ask("urlCanParse", ...optionalSecond(args)).value;
+  }
+  static parse(...args) {
+    const url = ask("urlParse", ...optionalSecond(args));
+    return url.id ? new GuestURL(HELD, url) : null;
+  }
+
+  static {
+    const parts = ["protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash"];
+    for (const name of ["href", "origin", ...parts]) {
+      _Object.defineProperty(this.prototype, name, {
+        get() {
+          return ask("urlGet", this.#id, name).value;
+        },
+        set:
+          name === "origin"
+            ? undefined
+            : function set(value) {
+                ask("urlSet", this.#id, name, `${value}`);
+              },
+        enumerable: true,
+        configurable: true,
+      });
     }
-    const hasBase = base !== undefined;
-    const res = unwrapBridgeJson(bridge("urlNew", _String(input), hasBase, hasBase ? _String(base) : ""));
-    this._id = res.urlId;
-    this._searchParams = new GuestURLSearchParams(USP_INTERNAL, res.uspId);
   }
 
-  static canParse(input, base) {
-    const hasBase = base !== undefined;
-    return _Boolean(bridge("urlCanParse", _String(input), hasBase, hasBase ? _String(base) : ""));
-  }
-
-  static parse(input, base) {
-    const hasBase = base !== undefined;
-    const res = unwrapBridgeJson(bridge("urlParse", _String(input), hasBase, hasBase ? _String(base) : ""));
-    if (!res.found) return null;
-    return new GuestURL(USP_INTERNAL, res);
-  }
-
-  get href() {
-    return unwrapBridgeJson(bridge("urlProp", this._id, "href", false, "")).value;
-  }
-  set href(v) {
-    unwrapBridgeJson(bridge("urlProp", this._id, "href", true, _String(v)));
-  }
-  get origin() {
-    return unwrapBridgeJson(bridge("urlProp", this._id, "origin", false, "")).value;
-  }
-  get protocol() {
-    return unwrapBridgeJson(bridge("urlProp", this._id, "protocol", false, "")).value;
-  }
-  set protocol(v) {
-    unwrapBridgeJson(bridge("urlProp", this._id, "protocol", true, _String(v)));
-  }
-  get username() {
-    return unwrapBridgeJson(bridge("urlProp", this._id, "username", false, "")).value;
-  }
-  set username(v) {
-    unwrapBridgeJson(bridge("urlProp", this._id, "username", true, _String(v)));
-  }
-  get password() {
-    return unwrapBridgeJson(bridge("urlProp", this._id, "password", false, "")).value;
-  }
-  set password(v) {
-    unwrapBridgeJson(bridge("urlProp", this._id, "password", true, _String(v)));
-  }
-  get host() {
-    return unwrapBridgeJson(bridge("urlProp", this._id, "host", false, "")).value;
-  }
-  set host(v) {
-    unwrapBridgeJson(bridge("urlProp", this._id, "host", true, _String(v)));
-  }
-  get hostname() {
-    return unwrapBridgeJson(bridge("urlProp", this._id, "hostname", false, "")).value;
-  }
-  set hostname(v) {
-    unwrapBridgeJson(bridge("urlProp", this._id, "hostname", true, _String(v)));
-  }
-  get port() {
-    return unwrapBridgeJson(bridge("urlProp", this._id, "port", false, "")).value;
-  }
-  set port(v) {
-    unwrapBridgeJson(bridge("urlProp", this._id, "port", true, _String(v)));
-  }
-  get pathname() {
-    return unwrapBridgeJson(bridge("urlProp", this._id, "pathname", false, "")).value;
-  }
-  set pathname(v) {
-    unwrapBridgeJson(bridge("urlProp", this._id, "pathname", true, _String(v)));
-  }
-  get search() {
-    return unwrapBridgeJson(bridge("urlProp", this._id, "search", false, "")).value;
-  }
-  set search(v) {
-    unwrapBridgeJson(bridge("urlProp", this._id, "search", true, _String(v)));
-  }
-  get hash() {
-    return unwrapBridgeJson(bridge("urlProp", this._id, "hash", false, "")).value;
-  }
-  set hash(v) {
-    unwrapBridgeJson(bridge("urlProp", this._id, "hash", true, _String(v)));
-  }
   get searchParams() {
-    return this._searchParams;
+    return this.#searchParams;
   }
   toString() {
     return this.href;
@@ -205,4 +121,4 @@ class GuestURL {
   toJSON() {
     return this.href;
   }
-}
+};

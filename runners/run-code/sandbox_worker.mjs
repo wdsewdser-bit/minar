@@ -34,7 +34,7 @@ function deactivateCall(state, code, reason) {
   state.revoked = true;
 
   clearTimers(state);
-  for (const objects of [state.cryptoObjs, state.urls, state.urlSearchParams, state.textDecoders]) objects.clear();
+  state.held.clear();
 
   const abort = state.guestAbortCb;
   state.guestAbortCb = null;

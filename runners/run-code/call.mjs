@@ -41,12 +41,8 @@ export function createCall(callId, code) {
     promiseProto: null,
     unhandled: new Map(),
 
-    // Objects of the host behind handles of the script.
-    handleSeq: 0,
-    cryptoObjs: new Map(),
-    urls: new Map(),
-    urlSearchParams: new Map(),
-    textDecoders: new Map(),
+    /** Objects of the host by the handles that the script has of them. */
+    held: new Map(),
   };
 }
 
@@ -62,14 +58,10 @@ export function requireMutable(state) {
 }
 
 /** Keeps an object for the script and returns its handle. */
-export function hold(state, objects, object) {
-  const id = ++state.handleSeq;
-  objects.set(id, object);
+export function hold(state, object) {
+  const id = state.held.size + 1;
+  state.held.set(id, object);
   return id;
 }
 
-export function held(objects, id, name) {
-  const object = objects.get(id);
-  if (!object) throw new TypeError(`Invalid ${name} handle`);
-  return object;
-}
+export const held = (state, id) => state.held.get(id);
