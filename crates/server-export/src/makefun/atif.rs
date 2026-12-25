@@ -3,6 +3,7 @@
 //! of Claude is read.
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use harness_types::text::clip_chars;
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
@@ -109,15 +110,11 @@ fn is_claude(provider: &str) -> bool {
     provider.starts_with("claude")
 }
 
-fn clip(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
-}
-
 fn tool_result_text(b: &Value) -> String {
     match &b["content"] {
-        Value::String(s) => clip(s, MAX_OBSERVATION_CHARS),
+        Value::String(s) => clip_chars(s, MAX_OBSERVATION_CHARS, ""),
         Value::Null => String::new(),
-        other => clip(&other.to_string(), MAX_OBSERVATION_CHARS),
+        other => clip_chars(&other.to_string(), MAX_OBSERVATION_CHARS, ""),
     }
 }
 
