@@ -177,7 +177,10 @@ fn start_server(home: &Path, port: u16) -> Result<Child> {
         command.env("HARNESS_HOME", home);
     }
     #[cfg(windows)]
-    harness_process::set_windows_flags(&mut command, harness_process::CREATE_NEW_PROCESS_GROUP);
+    {
+        harness_process::set_windows_flags(&mut command, harness_process::CREATE_NEW_PROCESS_GROUP);
+        keep_own_streams();
+    }
     // A session of its own: the terminal can close without ending the server.
     #[cfg(unix)]
     // SAFETY: between fork and exec the child calls only setsid, which is safe there.
@@ -194,6 +197,18 @@ fn start_server(home: &Path, port: u16) -> Result<Child> {
         home.join("logs/cli-serve.err").display()
     );
     Ok(process)
+}
+
+/// Windows gives a new process every handle that may be inherited, also the streams of this program. In the server a
+/// pipe among them would stay open, and `harness sessions | more` would not end before the server does.
+#[cfg(windows)]
+fn keep_own_streams() {
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+    for stream in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: changes a flag of a handle of this process. Without such a stream the call fails, which is fine.
+        unsafe { SetHandleInformation(GetStdHandle(stream), HANDLE_FLAG_INHERIT, 0) };
+    }
 }
 
 /// Open a log of the server for appending. One that has grown large is kept beside it as `.old`.
