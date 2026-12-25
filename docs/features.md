@@ -126,7 +126,8 @@ state (`进行中` in progress, `待验收` to be checked, `需修改` needs wor
 ## Automations
 
 An automation starts a session with a fixed prompt: every full hour (`每小时整点`), at an interval of up to a week (`固定间隔（分钟）`), by a cron expression
-(`Cron 表达式`, five fields, local time) or only when you press `立即运行` (`仅手动运行`). Create one under `自动化` in the settings with `新建任务`.
+(`Cron 表达式`, five fields, local time; when it names a day of the month and a day of the week, one of them is enough) or only when you press `立即运行`
+(`仅手动运行`). Create one under `自动化` in the settings with `新建任务`.
 
 | Setting | Meaning |
 |---|---|
@@ -149,6 +150,8 @@ For the subscriptions of Claude and ChatGPT. It is on by default; the settings a
 - When 90 % of the five-hour quota is used, Minar lets the assistant finish its current step and pauses the session. It continues by itself 90 seconds
   after the quota resets.
 - When 90 % of the weekly quota is used, Minar asks for a handoff, so that the work can go on elsewhere.
+- Running subagents are told too: they save or write down what is unfinished and end. When one still works after five minutes, the page says so. Minar does
+  not stop it by force.
 - `额度使用阈值（%）` changes the 90 %.
 - `订阅额度用尽时使用积分` lets Minar use paid credits when all accounts are used up. Off by default.
 
@@ -183,8 +186,8 @@ Rules that belong to a project are better kept in a file of that project: see [P
 ## Prefetch
 
 With `回答前源码切片预取` Minar looks for the relevant source code before the model answers. It decides whether the question needs that, lets a cheap model search
-the project without changing anything, and adds the passages it found to your message. This can save the main model several steps in a large project. By
-default it takes at most about 35 seconds.
+the project without changing anything, and adds the passages it found to your message. This can save the main model several steps in a large project. It
+takes at most 10 seconds, with the Gemini decision model up to 35.
 
 Under `预取分流后端` you choose who decides: the model of the `low` tier (default) or the Gemini decision model.
 
