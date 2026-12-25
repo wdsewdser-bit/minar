@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::jobs::now_unix_ms;
 use crate::process_tree::decode_raw_output;
 use crate::ToolsError;
+use harness_types::clock::now_ms;
 
 /// Default ring-buffer capacity in lines.
 pub const DEFAULT_DAEMON_LOG_LINES: usize = 2000;
@@ -86,7 +86,7 @@ impl LogRingBuffer {
             stream,
             text: decoded.text,
             lossy: decoded.lossy,
-            timestamp_ms: now_unix_ms(),
+            timestamp_ms: now_ms(),
         });
     }
 

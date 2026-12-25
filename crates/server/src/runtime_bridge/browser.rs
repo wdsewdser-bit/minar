@@ -101,7 +101,7 @@ pub(super) fn call_sync(
 ) -> std::result::Result<Value, ToolsError> {
     let ac = host.async_cancel.child_token();
     let c = cancel.unwrap_or_default();
-    let _hook = run_code_host::AbortHook::cancels(Some(&c), &ac);
+    let _hook = run_code_host::cancel_with(Some(&c), &ac);
     let policy = ApprovalPolicy::from(host.policy.lock().expect("policy").as_str());
     host.tokio_handle.block_on(approve(
         &host.browser,

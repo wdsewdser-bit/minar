@@ -23,7 +23,7 @@ use harness_types::{Clock, ManualClock, SystemClock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::jobs::CancelToken;
+use crate::jobs::{AbortHook, CancelToken};
 use crate::journal::ChangeOperation;
 use crate::process_tree::{run_command_in_job, ProcessTreeRunConfig, ProcessTreeStatus, DEFAULT_MAX_CAPTURE_BYTES};
 
@@ -446,25 +446,11 @@ impl SyntaxToolRunner for UnavailableSyntaxToolRunner {
     }
 }
 
-struct CancelHookGuard {
-    cancel: CancelToken,
-    hook_id: Option<u64>,
-}
-
-impl Drop for CancelHookGuard {
-    fn drop(&mut self) {
-        if let Some(id) = self.hook_id.take() {
-            self.cancel.unregister_abort_hook(id);
-        }
-    }
-}
-
-fn link_child_cancel(parent: &CancelToken) -> (CancelToken, CancelHookGuard) {
+fn link_child_cancel(parent: &CancelToken) -> (CancelToken, AbortHook) {
     let child = CancelToken::new();
     let child_hook = child.clone();
-    let hook_id = parent.register_abort_hook(move || child_hook.cancel());
-    let guard = CancelHookGuard { cancel: parent.clone(), hook_id };
-    (child, guard)
+    let link = parent.on_cancel(move || child_hook.cancel());
+    (child, link)
 }
 
 fn join_bounded_worker(handle: std::thread::JoinHandle<()>, done_rx: &mpsc::Receiver<()>, grace: Duration) {
@@ -496,10 +482,9 @@ fn run_with_deadline_cancel<T: Send + 'static>(
     let (tx, rx) = mpsc::sync_channel::<Option<T>>(2);
     let (done_tx, done_rx) = mpsc::sync_channel::<()>(0);
     let cancel_wake_tx = tx.clone();
-    let wake_hook_id = worker_cancel.register_abort_hook(move || {
+    let _wake_guard = worker_cancel.on_cancel(move || {
         let _ = cancel_wake_tx.try_send(None);
     });
-    let _wake_guard = CancelHookGuard { cancel: worker_cancel.clone(), hook_id: wake_hook_id };
     let thread_cancel = worker_cancel.clone();
     let Ok(handle) = std::thread::Builder::new().name(thread_name.to_owned()).spawn(move || {
         let _done = done_tx;

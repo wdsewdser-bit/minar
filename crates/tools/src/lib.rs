@@ -11,6 +11,7 @@ pub mod files;
 mod image_reads;
 pub mod images;
 pub mod output_limit;
+mod session_events;
 mod text_codec;
 pub use apply_patch::patch_paths;
 pub use background::{reap_background, BackgroundOnSessionEnd, BackgroundOwner};
@@ -57,7 +58,7 @@ pub use harness_store::{
     EvidenceAnchor, EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice,
     DEFAULT_MAX_HANDLE_READ_BYTES, DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES, MAX_EVIDENCE_SLICE_BYTES,
 };
-pub use jobs::{CancelToken, HotDrainSignal, JobKind, JobRecord, JobRegistry, JobState};
+pub use jobs::{AbortHook, CancelToken, HotDrainSignal, JobKind, JobRecord, JobRegistry, JobState};
 pub use journal::{ChangeJournal, ChangeOperation, ChangePhase, JournalEntry, RollbackConflict, RollbackReport};
 pub use model_view::{
     classic_read_preview, compact_file_mutation_ack, logs_truncated_hint, object_object_log_hint,

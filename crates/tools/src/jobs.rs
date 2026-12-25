@@ -1,17 +1,18 @@
 //! Unified cancellation token and background job registry.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use harness_store::{AppendEventRequest, IdempotentCommand, Store};
+use harness_store::Store;
+use harness_types::clock::now_ms;
 use harness_types::events::{JobNotificationPayload, PersistentEvent};
-use harness_types::{BlobRef, CallId, CommandId, DeviceId, EventId, JobId, SessionId, StreamId};
+use harness_types::{BlobRef, CallId, DeviceId, JobId, SessionId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::files::compute_blake3;
+use crate::session_events;
 
 mod cancel;
 mod events;
@@ -22,7 +23,7 @@ mod record;
 #[cfg(test)]
 mod tests;
 
-pub use cancel::CancelToken;
+pub use cancel::{AbortHook, CancelToken};
 use execution::ExecutionPhase;
 pub use execution::{ForegroundSlot, JobExecution, JobExecutionGuard, JobOutputTail, SteerProtection};
 pub use keeper_bash::{AdoptedBash, KeeperBashHandoff, KeeperRunCodeJob};
@@ -202,7 +203,7 @@ impl JobRegistry {
         call_id: Option<&CallId>,
     ) -> Option<JobId> {
         let job_id = JobId::new(crate::journal::persistent_id(&format!("job-{}", kind.as_str())));
-        let now_ms = now_unix_ms();
+        let now_ms = now_ms();
         let record = JobRecord {
             job_id: job_id.clone(),
             kind,
@@ -253,7 +254,7 @@ impl JobRegistry {
         let mut map = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get_mut(job_id.as_str()) {
             entry.record.pid = Some(pid);
-            entry.record.updated_at_ms = now_unix_ms();
+            entry.record.updated_at_ms = now_ms();
         }
     }
 
@@ -344,7 +345,7 @@ impl JobRegistry {
                      AND (SELECT COUNT(*) FROM job j JOIN session s ON s.id=j.session_id
                        WHERE s.workspace_id=owner.workspace_id AND j.state IN ('queued','running')
                          AND json_extract(j.spec_json,'$.bridge_background')=1) < ?8",
-                    (r.job_id.as_str(), sid, run, r.kind.as_str(), json!({"bridge_background":true,"command":r.command,"detach_reason":reason,"call_id":call}).to_string(), r.created_at_ms, now_unix_ms(), ACTIVE_BRIDGE_WORKSPACE_LIMIT))?;
+                    (r.job_id.as_str(), sid, run, r.kind.as_str(), json!({"bridge_background":true,"command":r.command,"detach_reason":reason,"call_id":call}).to_string(), r.created_at_ms, now_ms(), ACTIVE_BRIDGE_WORKSPACE_LIMIT))?;
                 Ok(inserted != 0)
             })?;
             if !persisted {
@@ -472,7 +473,7 @@ impl JobRegistry {
         result: Option<String>,
         applied_file_changes: usize,
     ) {
-        let now_ms = now_unix_ms();
+        let now_ms = now_ms();
         let (snapshot, background, origin_run) = {
             let mut map = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = map.get_mut(job_id.as_str()) else {
@@ -642,8 +643,4 @@ impl JobRegistry {
             t.cancel();
         }
     }
-}
-
-pub(crate) fn now_unix_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }

@@ -2,8 +2,6 @@
 
 use super::*;
 
-static DAEMON_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
-
 impl DaemonManagerShared {
     pub(super) fn emit_daemon_changed(&self, status: &DaemonStatus) {
         let Some(store) = &self.store else {
@@ -11,12 +9,6 @@ impl DaemonManagerShared {
         };
         let ctx = self.session_ctx.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(ctx) = ctx else {
-            return;
-        };
-
-        let seq = DAEMON_EVENT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let now_ms = now_unix_ms();
-        let Ok(device_id) = crate::journal::audit_device(store, ctx.device_id.as_ref(), &ctx.session_id, now_ms) else {
             return;
         };
 
@@ -28,45 +20,13 @@ impl DaemonManagerShared {
             port: status.port,
             cmd: status.cmd.clone(),
         };
-        let payload_json = match serde_json::to_value(&ev) {
-            Ok(mut v) => v.as_object_mut().and_then(|obj| obj.remove("data")).unwrap_or(Value::Null),
-            Err(_) => json!({
-                "daemon_id": status.daemon_id,
-                "state": status.state,
-                "cmd": status.cmd,
-            }),
-        };
-        let (params_hash, _) = compute_blake3(payload_json.to_string().as_bytes());
-        let _ = store.append_event_idempotent(
-            IdempotentCommand {
-                device_id,
-                command_id: CommandId::new(crate::journal::persistent_id(&format!(
-                    "cmd-daemon-{}-{seq}",
-                    status.daemon_id.as_str()
-                ))),
-                method: "daemon.changed".to_owned(),
-                params_hash,
-                expected_seq: None,
-                created_at_ms: now_ms,
-            },
-            AppendEventRequest {
-                event_id: EventId::new(crate::journal::persistent_id(&format!(
-                    "ev-daemon-{}-{seq}",
-                    status.daemon_id.as_str()
-                ))),
-                stream_id: StreamId::new(ctx.session_id.as_str()),
-                event_type: "daemon.changed".to_owned(),
-                event_version: 1,
-                at_ms: now_ms,
-                operation_id: None,
-                run_id: None,
-                payload_json,
-            },
-        );
+        let about = format!("daemon-{}", status.daemon_id.as_str());
+        let payload = session_events::data(&ev);
+        session_events::append(store, &ctx.session_id, ctx.device_id.as_ref(), "daemon.changed", &about, payload);
     }
 
     fn enqueue_completion_notification(&self, status: &DaemonStatus, notif_id: &str) -> bool {
-        let now_ms = status.stopped_at_ms.unwrap_or_else(now_unix_ms);
+        let now_ms = status.stopped_at_ms.unwrap_or_else(now_ms);
         let Some(store) = &self.store else {
             return false;
         };

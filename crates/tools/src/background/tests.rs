@@ -127,17 +127,17 @@ fn a_finished_shell_returns_while_its_background_program_holds_the_pipes() {
 fn the_end_of_a_session_follows_the_policy_and_spares_other_sessions() {
     let data = Data::new();
     let mut owner = data.owner("ends");
-    let begin = now_unix_ms();
+    let begin = now_ms();
     let (mut kept, mut other) = (Group::registered(&owner), Group::registered(&data.owner("goes on")));
     let expires = || data.records().iter().find(|r| r.session == "ends").unwrap().expires;
     owner.close().unwrap();
     assert!(kept.runs() && expires() >= begin + TTL_MS, "keeping is the default");
 
     owner.policy = BackgroundOnSessionEnd::StopAfterTtl;
-    let closed = now_unix_ms();
+    let closed = now_ms();
     owner.close().unwrap();
-    assert!(kept.runs() && (closed + CLOSE_TTL_MS..=now_unix_ms() + CLOSE_TTL_MS).contains(&expires()));
-    Registry::open(data.root()).unwrap().prune(now_unix_ms() + CLOSE_TTL_MS, false).unwrap();
+    assert!(kept.runs() && (closed + CLOSE_TTL_MS..=now_ms() + CLOSE_TTL_MS).contains(&expires()));
+    Registry::open(data.root()).unwrap().prune(now_ms() + CLOSE_TTL_MS, false).unwrap();
     assert!(kept.ends());
 
     let mut stopped = Group::registered(&owner);

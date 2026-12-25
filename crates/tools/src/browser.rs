@@ -67,17 +67,6 @@ enum Reply {
     Cancelled,
     Wake,
 }
-struct CancelHookGuard {
-    cancel: CancelToken,
-    hook_id: Option<u64>,
-}
-impl Drop for CancelHookGuard {
-    fn drop(&mut self) {
-        if let Some(id) = self.hook_id.take() {
-            self.cancel.unregister_abort_hook(id);
-        }
-    }
-}
 pub struct BrowserCall {
     pub value: Value,
     pub images: Vec<harness_types::ToolImage>,
@@ -207,8 +196,7 @@ impl BrowserService {
                     r.started.store(true, Ordering::Release);
                     let cancel_notify = Arc::new(tokio::sync::Notify::new());
                     let notify_hook = cancel_notify.clone();
-                    let hook_id = r.cancel.register_abort_hook(move || notify_hook.notify_waiters());
-                    let _cancel_guard = CancelHookGuard { cancel: r.cancel.clone(), hook_id };
+                    let _cancel_guard = r.cancel.on_cancel(move || notify_hook.notify_waiters());
                     if browser.as_mut().is_some_and(|b| b.process.exited()) { browser = None; }
                     let mut completed = Vec::new();
                     let mut error = None;
@@ -436,10 +424,9 @@ impl BrowserSession {
         }
         let (reply, rx) = mpsc::channel();
         let wake_tx = reply.clone();
-        let hook_id = cancel.register_abort_hook(move || {
+        let _cancel_guard = cancel.on_cancel(move || {
             let _ = wake_tx.send(Reply::Wake);
         });
-        let _cancel_guard = CancelHookGuard { cancel: cancel.clone(), hook_id };
         let started = Arc::new(AtomicBool::new(false));
         self.lease
             .service

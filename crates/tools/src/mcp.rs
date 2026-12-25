@@ -288,19 +288,6 @@ impl PendingReply {
     }
 }
 
-struct CancelHookGuard {
-    cancel: CancelToken,
-    hook_id: Option<u64>,
-}
-
-impl Drop for CancelHookGuard {
-    fn drop(&mut self) {
-        if let Some(id) = self.hook_id.take() {
-            self.cancel.unregister_abort_hook(id);
-        }
-    }
-}
-
 struct LiveStdioConnection {
     config: McpServerConfig,
     pid: u32,
@@ -521,8 +508,7 @@ impl LiveStdioConnection {
                 }
                 let notify = Arc::new(Notify::new());
                 let notify_hook = Arc::clone(&notify);
-                let hook_id = cancel.register_abort_hook(move || notify_hook.notify_one());
-                let _guard = CancelHookGuard { cancel: cancel.clone(), hook_id };
+                let _guard = cancel.on_cancel(move || notify_hook.notify_one());
                 tokio::select! {
                     _ = async {
                         let notified = notify.notified();
@@ -1083,8 +1069,7 @@ impl McpHost {
 
         let notify = Arc::new(Notify::new());
         let notify_hook = Arc::clone(&notify);
-        let hook_id = cancel.register_abort_hook(move || notify_hook.notify_one());
-        let _guard = CancelHookGuard { cancel: cancel.clone(), hook_id };
+        let _guard = cancel.on_cancel(move || notify_hook.notify_one());
 
         let result_val = tokio::select! {
             _ = async {
@@ -1161,8 +1146,7 @@ impl McpHost {
 
         let cancel_notify = Arc::new(Notify::new());
         let cancel_hook = Arc::clone(&cancel_notify);
-        let hook_id = cancel.register_abort_hook(move || cancel_hook.notify_waiters());
-        let _cancel_guard = CancelHookGuard { cancel: cancel.clone(), hook_id };
+        let _cancel_guard = cancel.on_cancel(move || cancel_hook.notify_waiters());
         let wait_cancel = || {
             let notify = Arc::clone(&cancel_notify);
             let token = cancel.clone();

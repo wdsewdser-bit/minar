@@ -8,17 +8,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use harness_process::keeper::KeeperProcesses;
-use harness_store::{AppendEventRequest, IdempotentCommand, Store};
+use harness_store::Store;
 use harness_types::events::{DaemonState, JobNotificationPayload, PersistentEvent};
-use harness_types::{CommandId, DaemonId, DeviceId, EventId, SessionId, StreamId, WorkspaceId};
+use harness_types::{DaemonId, DeviceId, SessionId, WorkspaceId};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 
 use crate::exec::{build_shell_command, resolve_workspace_cwd, BashShell};
-use crate::files::compute_blake3;
-use crate::jobs::now_unix_ms;
 use crate::process_tree::{ProcessControlHooks, DEFAULT_CLEANUP_TIMEOUT, UNTRACKED_DESCENDANTS};
+use crate::session_events;
 use crate::ToolsError;
+use harness_types::clock::now_ms;
 
 mod events;
 mod keeper;
@@ -132,7 +132,7 @@ impl ManagedDaemon {
     fn finish(&mut self, state: DaemonState, teardown: TeardownReport) {
         self.status.state = state;
         self.status.pid = None;
-        self.status.stopped_at_ms = Some(now_unix_ms());
+        self.status.stopped_at_ms = Some(now_ms());
         self.status.cleanup_incomplete |= teardown.deadline_overrun || teardown.untracked;
         if teardown.deadline_overrun {
             let warning = "daemon cleanup incomplete before deadline; background reaper continuing";
@@ -394,7 +394,7 @@ impl DaemonManager {
             exit_code: None,
             cleanup_incomplete: false,
             warnings,
-            started_at_ms: now_unix_ms(),
+            started_at_ms: now_ms(),
             stopped_at_ms: None,
         };
         // Without a watch the daemon still runs; its end is noticed by the next start of the same name.

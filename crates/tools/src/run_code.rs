@@ -166,19 +166,6 @@ impl KillHandle {
     }
 }
 
-struct CancelHookGuard {
-    cancel: Option<CancelToken>,
-    hook_id: Option<u64>,
-}
-
-impl Drop for CancelHookGuard {
-    fn drop(&mut self) {
-        if let (Some(c), Some(id)) = (self.cancel.as_ref(), self.hook_id.take()) {
-            c.unregister_abort_hook(id);
-        }
-    }
-}
-
 struct WatchdogGuard {
     done: Arc<(Mutex<bool>, Condvar)>,
     handle: Option<JoinHandle<()>>,
@@ -377,15 +364,13 @@ impl RunCodeRunner {
         let kill_handle = Arc::clone(&proc.kill_handle);
         let exec_cancel = cancel.as_ref().map(CancelToken::nested).unwrap_or_default();
         let timed_out_by_watchdog = Arc::new(AtomicBool::new(false));
-        let hook_id = cancel.as_ref().and_then(|c| {
-            let kh = Arc::clone(&kill_handle);
-            let ec = exec_cancel.clone();
-            c.register_abort_hook(move || {
-                ec.cancel();
-                kh.kill_tree();
+        let _cancel_guard = cancel.as_ref().map(|cancel| {
+            let (nested, runner) = (exec_cancel.clone(), Arc::clone(&kill_handle));
+            cancel.on_cancel(move || {
+                nested.cancel();
+                runner.kill_tree();
             })
         });
-        let _cancel_guard = CancelHookGuard { cancel: cancel.clone(), hook_id };
 
         let call_start = Instant::now();
         let js_deadline = call_start + Duration::from_millis(js_timeout_ms);

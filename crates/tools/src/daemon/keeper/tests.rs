@@ -1,6 +1,8 @@
 use super::*;
 use harness_process::keeper::{OutputChunk, ProcessStatus, SpawnProcess};
 use harness_store::StoreConfig;
+use harness_types::EventId;
+use serde_json::Value;
 use std::io;
 
 /// A keeper with one process, whose answers the test decides.

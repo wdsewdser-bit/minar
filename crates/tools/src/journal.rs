@@ -7,18 +7,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use harness_store::{
-    AppendEventRequest, CompletePreparedFileChangeRequest, CreateSessionRequest, IdempotentCommand,
-    RecordFileChangeRequest, Store, StoreError,
+    CompletePreparedFileChangeRequest, CreateSessionRequest, RecordFileChangeRequest, Store, StoreError,
 };
-use harness_types::{
-    BlobRef, ChangeId, CommandId, DeviceId, EventId, JobId, RejectionCode, RunId, SessionId, StreamId, Tier,
-    WorkspaceId,
-};
+use harness_types::clock::now_ms;
+use harness_types::{BlobRef, ChangeId, DeviceId, EventId, JobId, RejectionCode, RunId, SessionId, Tier, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::files::{atomic_remove_file, atomic_write_bytes, compute_blake3, WorkspacePath};
 use crate::preflight::{PreflightOutcome, PreflightStatus};
+use crate::session_events;
 use crate::ToolsError;
 
 /// Attribute tool audit to the real input device, not a synthetic paired device.
@@ -228,7 +226,7 @@ impl ChangeJournal {
         let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
         let workspace_id = WorkspaceId::new(persistent_id(&format!("tools-ws-{seq}")));
         let session_id = SessionId::new(persistent_id(&format!("tools-sess-{seq}")));
-        let now_ms = now_unix_ms();
+        let now_ms = now_ms();
 
         let root_display = workspace_root.to_string_lossy().replace('\\', "/");
         let root_key = if cfg!(windows) { root_display.to_ascii_lowercase() } else { root_display.clone() };
@@ -303,7 +301,7 @@ impl ChangeJournal {
                     unified_diff: String::new(),
                     phase: ChangePhase::Prepared.as_str().to_owned(),
                     event_id: EventId::new(persistent_id(&format!("ev-fc-prep-{ev_seq}"))),
-                    at_ms: now_unix_ms(),
+                    at_ms: now_ms(),
                 },
                 bridge_origin.clone(),
             )?;
@@ -360,7 +358,7 @@ impl ChangeJournal {
             let entry = &self.entries[entry_idx];
             let ev_seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
             let event_id = EventId::new(persistent_id(&format!("ev-fc-{ev_seq}")));
-            let now_ms = now_unix_ms();
+            let now_ms = now_ms();
             match self.store.complete_prepared_file_change(CompletePreparedFileChangeRequest {
                 change_id: entry.change_id.clone(),
                 session_id: ctx.session_id.clone(),
@@ -424,7 +422,7 @@ impl ChangeJournal {
         if let Some(ctx) = &self.session_ctx {
             let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
             let ev_id = EventId::new(persistent_id(&format!("ev-fc-uncertain-{seq}")));
-            let now_ms = now_unix_ms();
+            let now_ms = now_ms();
             let transitioned = self
                 .store
                 .mark_prepared_file_change_uncertain(&cloned.change_id, &ctx.session_id, &ev_id, now_ms)
@@ -473,11 +471,6 @@ impl ChangeJournal {
         }
         if let Some(ctx) = &self.session_ctx {
             let _ = self.store.update_file_change_preflight_results(updates);
-            let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-            let now_ms = now_unix_ms();
-            let Ok(device_id) = audit_device(&self.store, ctx.device_id.as_ref(), &ctx.session_id, now_ms) else {
-                return;
-            };
             let payload_json = json!({
                 "batch_id": batch_id,
                 "status": outcome.status.as_str(),
@@ -486,27 +479,8 @@ impl ChangeJournal {
                 "allow_squash": outcome.allow_squash,
                 "diagnostics": outcome.diagnostics,
             });
-            let (params_hash, _) = compute_blake3(payload_json.to_string().as_bytes());
-            let _ = self.store.append_event_idempotent(
-                IdempotentCommand {
-                    device_id,
-                    command_id: CommandId::new(persistent_id(&format!("cmd-preflight-{batch_id}-{seq}"))),
-                    method: "file.preflight".to_owned(),
-                    params_hash,
-                    expected_seq: None,
-                    created_at_ms: now_ms,
-                },
-                AppendEventRequest {
-                    event_id: EventId::new(persistent_id(&format!("ev-preflight-{batch_id}-{seq}"))),
-                    stream_id: StreamId::new(ctx.session_id.as_str()),
-                    event_type: "file.preflight".to_owned(),
-                    event_version: 1,
-                    at_ms: now_ms,
-                    operation_id: None,
-                    run_id: None,
-                    payload_json,
-                },
-            );
+            let (device, about) = (ctx.device_id.as_ref(), format!("preflight-{batch_id}"));
+            session_events::append(&self.store, &ctx.session_id, device, "file.preflight", &about, payload_json);
         }
     }
 
@@ -684,17 +658,13 @@ impl ChangeJournal {
                     unified_diff: String::new(),
                     phase: ChangePhase::Restored.as_str().to_owned(),
                     event_id: EventId::new(persistent_id(&format!("ev-fc-restore-{seq}"))),
-                    at_ms: now_unix_ms(),
+                    at_ms: now_ms(),
                 })?;
             }
         }
 
         Ok(RollbackReport { restored_paths, all_restored: conflicts.is_empty(), conflicts })
     }
-}
-
-fn now_unix_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 #[cfg(test)]

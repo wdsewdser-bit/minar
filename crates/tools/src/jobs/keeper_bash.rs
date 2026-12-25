@@ -411,7 +411,7 @@ mod routing_tests {
                 policy_json: json!({}),
                 settings_json: json!({}),
                 created_at_ms: 1,
-                event_id: EventId::new("ev-hot-sess"),
+                event_id: harness_types::EventId::new("ev-hot-sess"),
                 command: None,
             })
             .unwrap();

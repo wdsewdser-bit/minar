@@ -184,7 +184,7 @@ fn a_service_ends_at_its_time_although_no_other_part_of_minar_runs() {
     let supervisor = record.group.leader.pid;
     assert_ne!(service, supervisor);
     wait_for("the deadline", || !is_process_alive(service) && !is_process_alive(supervisor));
-    assert!(now_unix_ms() - record.daemon.unwrap().status.started_at_ms >= LIFE_MS, "it ended early");
+    assert!(now_ms() - record.daemon.unwrap().status.started_at_ms >= LIFE_MS, "it ended early");
     assert!(group_members(supervisor, true).unwrap().is_empty() && log.exists());
     reap_background(data.root()).unwrap();
     assert!(!log.exists() && data.records().is_empty());

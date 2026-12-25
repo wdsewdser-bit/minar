@@ -1,7 +1,7 @@
 //! Process groups that outlive the call that started them: shell jobs left in the background and services started with
 //! `persist`. One registry in the data directory names them, so that a later server, keeper or session can stop them.
-use crate::jobs::now_unix_ms;
 use crate::{DaemonStartOptions, DaemonStatus, JobObject, ToolsError};
+use harness_types::clock::now_ms;
 use harness_types::events::DaemonState;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -145,7 +145,7 @@ impl Registry {
     /// Make room for a new record. One that cannot be checked waits for the regular sweep;
     /// it says nothing about the group being added.
     fn prune_dead(&mut self) {
-        if let Err(error) = self.prune(now_unix_ms(), true) {
+        if let Err(error) = self.prune(now_ms(), true) {
             eprintln!("[background] skipped a group that could not be checked: {error}");
         }
     }
@@ -202,7 +202,7 @@ impl Registry {
 pub fn reap_background(root: &Path) -> io::Result<()> {
     let Some(mut registry) = Registry::existing(root)? else { return Ok(()) };
     let followed = registry.follow_members();
-    registry.prune(now_unix_ms(), false).and(followed)
+    registry.prune(now_ms(), false).and(followed)
 }
 
 impl BackgroundOwner {
@@ -220,7 +220,7 @@ impl BackgroundOwner {
             let mut registry = Registry::open(&self.root)?;
             registry.prune_dead();
             registry.check_room()?;
-            registry.add(job, self.record(group, now_unix_ms().saturating_add(TTL_MS), None))
+            registry.add(job, self.record(group, now_ms().saturating_add(TTL_MS), None))
         });
         if result.is_err() {
             let _ = job.terminate(1);
@@ -244,7 +244,7 @@ impl BackgroundOwner {
 
     fn end_within(&self, life_ms: i64, which: impl Fn(&Record) -> bool) -> io::Result<()> {
         let Some(mut registry) = Registry::existing(&self.root)? else { return Ok(()) };
-        let now = now_unix_ms();
+        let now = now_ms();
         let mut found = false;
         for record in registry.records.iter_mut().filter(|r| r.session == self.session && which(r)) {
             record.expires = record.expires.min(now.saturating_add(life_ms));
@@ -286,7 +286,7 @@ impl BackgroundOwner {
         }
         registry.check_room()?;
         let job = JobObject::retention_candidate()?;
-        let started = now_unix_ms();
+        let started = now_ms();
         let (mut service, log_name) = platform::Service::new(
             &job,
             DaemonStatus {
@@ -345,7 +345,7 @@ impl BackgroundOwner {
                 None => false,
             };
             status.warnings = Vec::from_iter(status.cleanup_incomplete.then(|| STILL_RUNNING.into()));
-            status.stopped_at_ms.get_or_insert_with(now_unix_ms);
+            status.stopped_at_ms.get_or_insert_with(now_ms);
             service.status = status.clone();
             registry.save()?;
         }

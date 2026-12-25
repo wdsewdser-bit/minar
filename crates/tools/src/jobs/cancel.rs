@@ -2,12 +2,12 @@
 
 use super::*;
 
-type AbortHook = Box<dyn FnOnce() + Send>;
+type Hook = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
 struct CancelWaiters {
     next_id: u64,
-    hooks: Vec<(u64, AbortHook)>,
+    hooks: Vec<(u64, Hook)>,
 }
 
 struct CancelInner {
@@ -78,7 +78,7 @@ impl CancelToken {
     /// Trigger cancellation and immediately invoke all registered abort hooks (idempotent).
     pub fn cancel(&self) {
         self.inner.cancelled.store(true, Ordering::Release);
-        let hooks: Vec<AbortHook> = {
+        let hooks: Vec<Hook> = {
             let mut guard = self.inner.waiters.lock().unwrap_or_else(|e| e.into_inner());
             guard.hooks.drain(..).map(|(_, h)| h).collect()
         };
@@ -121,11 +121,30 @@ impl CancelToken {
         Some(id)
     }
 
-    /// Unregister a previously registered abort hook.
-    pub fn unregister_abort_hook(&self, hook_id: u64) {
+    /// Runs a hook when the token is cancelled, at once if it already is. The hook goes away with the guard.
+    pub fn on_cancel(&self, hook: impl FnOnce() + Send + 'static) -> AbortHook {
+        AbortHook { id: self.register_abort_hook(hook), token: self.clone() }
+    }
+
+    fn unregister_abort_hook(&self, hook_id: u64) {
         let mut guard = self.inner.waiters.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = guard.hooks.iter().position(|(id, _)| *id == hook_id) {
             let (_removed_id, _removed_hook) = guard.hooks.swap_remove(pos);
+        }
+    }
+}
+
+/// A hook on a token. It is gone when this guard is dropped.
+#[must_use = "the hook goes away with its guard"]
+pub struct AbortHook {
+    token: CancelToken,
+    id: Option<u64>,
+}
+
+impl Drop for AbortHook {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.token.unregister_abort_hook(id);
         }
     }
 }

@@ -2,8 +2,6 @@
 
 use super::*;
 
-static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
-
 impl JobRegistry {
     pub(super) fn emit_job_changed(&self, record: &JobRecord, output_refs: Vec<BlobRef>, error: Option<Value>) {
         self.emit_job_changed_inner(record, output_refs, error, None, false, None, None);
@@ -27,12 +25,6 @@ impl JobRegistry {
             return;
         };
 
-        let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
-        let now_ms = now_unix_ms();
-        let Ok(device_id) = crate::journal::audit_device(store, ctx.device_id.as_ref(), &ctx.session_id, now_ms) else {
-            return;
-        };
-
         let ev = PersistentEvent::JobChanged {
             job_id: record.job_id.clone(),
             kind: record.kind.as_str().to_owned(),
@@ -47,15 +39,7 @@ impl JobRegistry {
             output_refs,
             error,
         };
-        let mut payload_json = match serde_json::to_value(&ev) {
-            Ok(mut v) => v.as_object_mut().and_then(|obj| obj.remove("data")).unwrap_or(Value::Null),
-            Err(_) => json!({
-                "job_id": record.job_id,
-                "kind": record.kind.as_str(),
-                "state": record.state.as_str(),
-                "output_refs": [],
-            }),
-        };
+        let mut payload_json = session_events::data(&ev);
         if let Some(run) = origin_run {
             payload_json["origin_run_id"] = json!(run);
             payload_json["background"] = json!(detached);
@@ -66,33 +50,8 @@ impl JobRegistry {
                 payload_json["output_summary"] = json!(output.map(|text| text.chars().take(600).collect::<String>()));
             }
         }
-        let (params_hash, _) = compute_blake3(payload_json.to_string().as_bytes());
-        let _ = store.append_event_idempotent(
-            IdempotentCommand {
-                device_id,
-                command_id: CommandId::new(crate::journal::persistent_id(&format!(
-                    "cmd-job-{}-{seq}",
-                    record.job_id.as_str()
-                ))),
-                method: "job.changed".to_owned(),
-                params_hash,
-                expected_seq: None,
-                created_at_ms: now_ms,
-            },
-            AppendEventRequest {
-                event_id: EventId::new(crate::journal::persistent_id(&format!(
-                    "ev-job-{}-{seq}",
-                    record.job_id.as_str()
-                ))),
-                stream_id: StreamId::new(ctx.session_id.as_str()),
-                event_type: "job.changed".to_owned(),
-                event_version: 1,
-                at_ms: now_ms,
-                operation_id: None,
-                run_id: None,
-                payload_json,
-            },
-        );
+        let about = format!("job-{}", record.job_id.as_str());
+        session_events::append(store, &ctx.session_id, ctx.device_id.as_ref(), "job.changed", &about, payload_json);
     }
 
     // Returns (terminal result committed, pending notification inserted).
@@ -115,7 +74,7 @@ impl JobRegistry {
         let id = record.job_id.to_string();
         let sid = ctx.session_id.to_string();
         let state = if record.state == JobState::TimedOut { "failed" } else { record.state.as_str() };
-        let now = now_unix_ms();
+        let now = now_ms();
         match store.write_with(move |tx, _| {
             let data = payload.to_string();
             if tx.execute("UPDATE job SET state=?2,result_json=json_set(?3,'$.attribution','pending','$.job',json(?5)),updated_at_ms=?4 WHERE id=?1 AND state='running'", (&id, state, &data, now, &record_json))? == 0 { return Ok((false, false)); }
