@@ -66,7 +66,7 @@ export function commandItems(app: AppModel): CommandPaletteItem[] {
     {
       id: "tab-diff",
       category: "检查器",
-      label: "文件变更 & 三向回退预览",
+      label: "文件变更与回退",
       hint: "Inspector · Diff",
       keywords: "diff revert blake3",
       onSelect: () => showInspectorTab("diff"),

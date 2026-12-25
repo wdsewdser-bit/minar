@@ -17,10 +17,10 @@ export function DiffTab(props: {
   return (
     <>
       <div class="sec-head">
-        <span>BLAKE3 文件快照 ({props.files.length})</span>
+        <span>改动的文件 ({props.files.length})</span>
         <Show when={props.onOpenRevertPreview}>
           <button type="button" class="usage-link warn" onClick={() => props.onOpenRevertPreview?.()}>
-            三向回退预览
+            预览回退
           </button>
         </Show>
       </div>
@@ -30,8 +30,7 @@ export function DiffTab(props: {
         fallback={
           <div class="panel-card">
             <div class="muted" style={{ "font-size": "12.5px" }}>
-              当前会话尚未产生文件修改快照。助手使用 <code>edit</code> / <code>write</code>{" "}
-              修改文件后，这里会自动展示变更列表与统一 Diff。
+              这个会话还没有改动文件。助手改动文件后，这里会列出每个文件和改动的行。
             </div>
           </div>
         }
@@ -96,11 +95,11 @@ export function DiffTab(props: {
 
       <div class="panel-card">
         <div class="sec-head">
-          <span>三向回退安全状态</span>
+          <span>回退</span>
           <span class={`micro-badge${revertState() === "就绪" ? " ok" : ""}`}>{revertState()}</span>
         </div>
         <div class="kv-row">
-          <span class="k">已密封检查点</span>
+          <span class="k">检查点</span>
           <span class="v mono">{props.session?.checkpoints.length ?? 0}</span>
         </div>
         <div class="kv-row">
