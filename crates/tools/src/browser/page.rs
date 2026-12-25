@@ -289,10 +289,9 @@ impl Browser {
         let id = self.tab_for(owner, action, s, allowed, root).await?;
         let sid = self.pages[&id].sid.clone();
         self.permit(&sid, allowed, root);
-        // A popup lies in front of its page. A visible window is not pushed in front of what the user does, except for a
-        // picture, which needs it.
-        let must_be_in_front = action == "screenshot" || (action != "open" && !self.headed);
-        if must_be_in_front && self.eval(&sid, "document.hidden").await? == true {
+        // A popup lies in front of its page, and a page that is covered may not draw for seconds. The tabs of a visible
+        // window stay as they are: the user may be typing in one of them.
+        if action != "open" && !self.headed && self.eval(&sid, "document.hidden").await? == true {
             self.cdp.call(Some(&sid), "Page.bringToFront", json!({})).await?;
         }
         let data = match action {
