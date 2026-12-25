@@ -1,4 +1,4 @@
-<!-- source: docs/operations/recovery.md ee55efe2d782 -->
+<!-- source: docs/operations/recovery.md 386bdf7277dd -->
 
 [English](../../operations/recovery.md)
 
@@ -89,8 +89,8 @@ Get-Content "$env:USERPROFILE\.harness\deploy-history.jsonl" -Tail 5
 
    ```powershell
    $before = '<backup folder>\pre-stop\data\database.sqlite'
-   node scripts\deploy-db-check.mjs $before
-   node scripts\deploy-rollback-schema.mjs $before "$env:USERPROFILE\.harness\data\database.sqlite"
+   node scripts\deploy\db.mjs check $before
+   node scripts\deploy\db.mjs compare $before "$env:USERPROFILE\.harness\data\database.sqlite"
    ```
 
    如果结构不同，第二个命令会以错误码结束。

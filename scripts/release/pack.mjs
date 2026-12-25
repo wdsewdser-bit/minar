@@ -7,8 +7,9 @@
 import { execFileSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, posix, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { isMain } from "../../bridge/is-main.mjs";
 
 export const PLATFORMS = ["linux-x64", "linux-arm64", "macos-x64", "macos-arm64", "windows-x64"];
 
@@ -110,7 +111,7 @@ export function pack({ root, exe, platform, licenses, out }) {
   return archive;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (isMain(import.meta.url)) {
   const text = { type: "string" };
   const { values } = parseArgs({ options: { exe: text, platform: text, licenses: text, out: text } });
   for (const name of ["exe", "platform", "licenses", "out"]) if (!values[name]) throw new Error("missing --" + name);

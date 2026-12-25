@@ -31,6 +31,7 @@ impl BridgeMcpServer {
                 vision: false,
                 team_dispatcher: None,
                 team_job: None,
+                team_news: None,
                 token: token.clone(),
                 scoped_token: None,
                 workspace_root,
@@ -119,6 +120,11 @@ impl BridgeMcpServer {
 
     pub(crate) fn set_team_job(&self, session: &str, job: Option<String>) {
         self.change(session, |reg| reg.team_job = job);
+    }
+
+    /// From now on the results of the calls of this run bring the news of the team along.
+    pub(crate) fn set_team_news(&self, session: &str, news: Option<Arc<team::TeamNews>>) {
+        self.change(session, |reg| reg.team_news = news);
     }
 
     pub(crate) fn set_tool_activity(&self, session: &str, activity: ToolActivity) {

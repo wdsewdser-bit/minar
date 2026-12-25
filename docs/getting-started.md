@@ -150,7 +150,7 @@ preview first.
 2. On the computer open `设备与配对` (devices and pairing) in the settings and choose `生成配对码` (create a pairing code).
 3. Scan the QR code with the phone. Phone and computer must be in the same network or VPN.
 
-If your router gives the computer another address later, name it once: `harness serve --lan-address 192.168.1.20 --save-lan`.
+If your router gives the computer another address later, run `harness serve --lan --save-lan` once more. It looks for the address again.
 
 A code works once and only for two minutes. The phone can then read, write and approve; settings, accounts and the deletion of sessions stay with the
 computer. You can remove a paired device on the same page. Never forward a port from the internet to Minar: read [Security](../SECURITY.md) first.

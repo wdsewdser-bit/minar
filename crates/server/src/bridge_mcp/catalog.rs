@@ -67,7 +67,9 @@ pub(crate) struct CatalogOptions {
     pub(crate) effort: bool,
     /// Shells and scripts may go on in the background.
     pub(crate) jobs: bool,
-    /// The Claude SDK drives the run: children may roll over by themselves, and the service may be deployed.
+    /// Children open new windows by themselves: the model may say how many, and when the work of a child is done.
+    pub(crate) child_budget: bool,
+    /// The Claude SDK drives the run: the service may be deployed.
     pub(crate) claude_sdk: bool,
 }
 
@@ -206,15 +208,16 @@ impl BridgeMcpServer {
         if options.jobs && reg.tool_runner.bridge_job_registry().is_some_and(|jobs| jobs.has_durable_owner()) {
             jobs::extend_catalog(&mut tools, "inputSchema");
         }
-        if options.claude_sdk {
+        if options.child_budget {
             advertise_subagent_rollover_budget(&mut tools, "inputSchema");
-            if !reg.access.is_subagent
-                && !reg.access.disable_subagent
-                && reg.tool_runner.readonly_tool_access().is_none()
-                && self.inner.hot_deployer.lock().expect("hot deployer").is_some()
-            {
-                tools.push(mcp_definition(&deploy_hot_tool_schema()));
-            }
+        }
+        if options.claude_sdk
+            && !reg.access.is_subagent
+            && !reg.access.disable_subagent
+            && reg.tool_runner.readonly_tool_access().is_none()
+            && self.inner.hot_deployer.lock().expect("hot deployer").is_some()
+        {
+            tools.push(mcp_definition(&deploy_hot_tool_schema()));
         }
         if reg.access.team_root || reg.access.team_lead {
             team::extend_catalog(&mut tools, reg.access.team_lead, reg.access.team_child);

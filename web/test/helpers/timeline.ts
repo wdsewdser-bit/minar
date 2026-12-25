@@ -1,6 +1,6 @@
 import { reduceState } from "../../src/state/reducer.ts";
 import { createInitialState } from "../../src/state/selectors.ts";
-import type { DurableEvent, SessionView } from "../../src/types.ts";
+import type { DurableEvent, LiveBlock, SessionView } from "../../src/types.ts";
 import { htmlOf } from "./html.ts";
 
 /** A session with these events and, unless the test says otherwise, one question. */
@@ -20,14 +20,19 @@ export const sessionWith = (
     messages,
   }) as unknown as SessionView;
 
-/** The timeline of the session "s" after these events, as HTML. */
-export const sessionHtml = (MessageList: any, events: DurableEvent[], activeRunId: string | null) => {
+/** The timeline of the session "s" after these events, as HTML. `live` is what streams in and is not stored yet. */
+export const sessionHtml = (
+  MessageList: any,
+  events: DurableEvent[],
+  activeRunId: string | null,
+  live: LiveBlock[] = [],
+) => {
   let state = createInitialState();
   for (const event of events) state = reduceState(state, { type: "event.received", event });
   return htmlOf(() =>
     MessageList({
       session: { ...state.sessions.s, activeRunId },
-      live: [],
+      live,
       noProvider: false,
       waiting: null,
       idleNote: null,

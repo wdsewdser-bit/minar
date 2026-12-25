@@ -1,4 +1,4 @@
-<!-- source: docs/operations/backup.md 35212e09fae6 -->
+<!-- source: docs/operations/backup.md 4c797a830614 -->
 
 [English](../../operations/backup.md)
 
@@ -41,7 +41,7 @@ Minar 保存的东西都在它的主目录里：`~/.harness`，Windows 上是 `%
 **服务运行时**：需要克隆好的仓库，以及 Node.js 24 或更高版本。目标必须是一个新文件夹：
 
 ```bash
-node scripts/deploy-snapshot.mjs "$HOME/.harness" "<new folder>"
+node scripts/deploy/db.mjs snapshot "$HOME/.harness" "<new folder>"
 ```
 
 脚本先复制数据库，保证副本处于同一时刻的完整状态，再检查副本。之后复制 `data` 里的其他文件、`config.json` 和 `auth.key`。如果不想重新登录，请自己复制 `credentials` 和 `agy-accounts`。脚本工作时不要删除会话。

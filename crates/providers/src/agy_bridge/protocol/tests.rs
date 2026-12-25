@@ -66,8 +66,7 @@ async fn reasoning_is_read_from_the_transcript_while_the_turn_runs_and_only_once
 #[tokio::test]
 async fn a_recorded_transcript_gives_the_reasoning_of_its_steps_in_order() {
     let brain = TempDir::new();
-    let recorded =
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../../bridge/agy/fixtures/sanitized/resident-interactive-turn.jsonl");
+    let recorded = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/agy/transcript.jsonl");
     write_transcript(&brain, "conv-fixture-01", &std::fs::read_to_string(recorded).unwrap());
     let thoughts = new_thoughts(&mut parser(&brain, "conv-fixture-01")).await;
     assert_eq!(thoughts, ["First inspect src/lib.rs via run_code.", "Tool returned 42, now answer."]);

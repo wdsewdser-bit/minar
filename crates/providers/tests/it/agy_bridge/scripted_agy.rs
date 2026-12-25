@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::support::temp_dir::TempDir;
 
 pub fn fixture_path(rel: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bridge/agy/fixtures").join(rel)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agy").join(rel)
 }
 
 pub fn read_fixture(rel: &str) -> String {
@@ -110,7 +110,7 @@ impl AgyCommandRunner for ScriptedAgy {
 
     fn usage(&self, _agy_bin: &Path) -> Result<String, ProviderError> {
         run_hook(&self.before_usage);
-        Ok(self.usage_responses.lock().unwrap().pop_front().unwrap_or_else(|| read_fixture("w14p/usage.json")))
+        Ok(self.usage_responses.lock().unwrap().pop_front().unwrap_or_else(|| read_fixture("usage.json")))
     }
 
     fn mcp_add(&self, _agy_bin: &Path, _script_path: &str) -> Result<(), ProviderError> {

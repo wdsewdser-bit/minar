@@ -12,7 +12,8 @@ fn admitted(f: &Fixture, parent: &str, background: bool) -> HotChild {
         call: call.into(),
         team: None,
     });
-    let settings = ChildSettings { readonly: true, max_rollovers: 2, native_claude: true };
+    let channel = Some(harness_types::ChannelKind::ClaudeSdk);
+    let settings = ChildSettings { readonly: true, max_rollovers: 2, channel };
     let mut features = HarnessFeatures::ultra_saver();
     settings.restrict(&mut features);
     let run = sessions::ChildRun {
@@ -21,7 +22,7 @@ fn admitted(f: &Fixture, parent: &str, background: bool) -> HotChild {
         tier: Tier::Low,
         thinking: ThinkingLevel::Medium,
         features: &features,
-        api: Some(settings),
+        limits: settings,
         job: job.clone(),
     };
     let (dispatch_seq, name) = sessions::insert_child_session(

@@ -95,6 +95,10 @@ test("unified rate limit windows take precedence and scalar data fills missing w
 test("active SDK queries usage proactively then keeps timestamped cache on failure", async () => {
   const events = [];
   let calls = 0;
+  let askAgain;
+  const asked = new Promise((resolve) => {
+    askAgain = resolve;
+  });
   const q = {
     usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async (opts) => {
       assert.equal(opts.skipBehaviors, true);
@@ -107,6 +111,7 @@ test("active SDK queries usage proactively then keeps timestamped cache on failu
         type: "rate_limit_event",
         rate_limit_info: { rateLimitType: "seven_day", utilization: 0.2, resetsAt: 100 },
       };
+      await asked;
       yield {
         type: "result",
         session_id: "quota-session",
@@ -119,7 +124,6 @@ test("active SDK queries usage proactively then keeps timestamped cache on failu
   };
   const session = new ClaudeBridgeSession({
     quotaMinIntervalMs: 0,
-    quotaResultMinIntervalMs: 0,
     quotaBackoffMaxMs: 0,
     emitEvent: (e) => events.push(e),
     sdkQuery: () => q,
@@ -134,6 +138,9 @@ test("active SDK queries usage proactively then keeps timestamped cache on failu
   });
   await session.initialize({ cwd: process.cwd(), model: "haiku" });
   const turn = await session.sendTurn({ prompt: "test", streaming_input: true });
+  while (events.filter((e) => e.event === "quota").length < 2) await new Promise(setImmediate);
+  await session.queryUsage();
+  askAgain();
   await turn.completion;
   const quota = await session.queryUsage();
   assert.equal(calls, 2);
@@ -149,9 +156,12 @@ test("quota events and cached RPC replies carry only the latest update, not unre
   for (const failedRefresh of [false, true]) {
     const updates = [];
     let calls = 0;
+    let askAgain;
+    const asked = new Promise((resolve) => {
+      askAgain = resolve;
+    });
     const session = new ClaudeBridgeSession({
       quotaMinIntervalMs: 0,
-      quotaResultMinIntervalMs: 0,
       emitEvent: (event) => {
         if (event.event === "quota") updates.push(event.data);
       },
@@ -170,6 +180,7 @@ test("quota events and cached RPC replies carry only the latest update, not unre
         async *[Symbol.asyncIterator]() {
           yield { type: "system", subtype: "init", session_id: "A" };
           yield { type: "rate_limit_event", rate_limit_info: { rateLimitType: "seven_day", utilization: 0.13 } };
+          await asked;
           yield { type: "result", session_id: "A", is_error: false, result: "ok" };
         },
         close() {},
@@ -178,6 +189,9 @@ test("quota events and cached RPC replies carry only the latest update, not unre
     try {
       await session.initialize({ cwd: process.cwd(), model: "haiku" });
       const turn = await session.sendTurn({ prompt: "fixture", streaming_input: true });
+      while (updates.length < 2) await new Promise(setImmediate);
+      await session.queryUsage();
+      askAgain();
       await turn.completion;
       assert.deepEqual(
         updates.map((u) => u.windows.map((w) => w.used_percent)),
@@ -296,10 +310,13 @@ test("usage polling is throttled by default and backs off after failures", async
     fail = false;
     await session.queryUsage();
     assert.equal(calls, 7, "backoff caps at 60 min");
-    now += 30_000;
+    now += 60_000;
+    await session.queryUsage();
+    assert.equal(calls, 8, "an answer resets the backoff");
+    now += 60_000;
     q.release();
     await turn.completion;
-    assert.equal(calls, 7, "result in the same minute is skipped; success reset backoff");
+    assert.equal(calls, 8, "the end of a turn asks for nothing by itself");
     await session.stop();
   } finally {
     Date.now = realNow;

@@ -94,10 +94,7 @@ async fn revert_cancels_pending_origin_jobs_before_the_checkpoint_change() {
     assert_eq!(serde_json::from_str::<Value>(&withdrawn.payload).unwrap()["withdrawn"], true);
     assert!(f.events(&sid, "input.enqueued").iter().all(|event| event["role"] != "system_notification"));
     // The independent session's turn is settled by a detached task; let it release the store first.
-    f.until("the end of the independent turn", || {
-        f.service.pending_submissions.lock().unwrap().get(&other).is_none_or(|count| *count == 0)
-    })
-    .await;
+    f.at_rest(&other).await;
     f.shutdown().await;
 }
 
@@ -477,7 +474,8 @@ async fn user_stop_keeps_old_and_late_receipts_without_starting_turns() {
     *f.model.pause_after_first.lock().unwrap() = Some(release);
     script_reply(&f);
     let stopped = handle.submit_turn_channel(TurnRequest::new("stopped work")).await.unwrap();
-    f.until("the start of a turn", || !f.events(&sid, "run.started").is_empty()).await;
+    // The model holds its pause from here on. A stop that comes earlier leaves the pause to the next turn.
+    f.until("the turn to take the first event", || f.model.paused_streams.load(Ordering::SeqCst) == 1).await;
     let run = f.events(&sid, "run.started")[0]["run_id"].as_str().unwrap().to_owned();
     let enqueue = |i: u32| {
         let id = format!("old-receipt-{i}");

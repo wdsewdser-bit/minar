@@ -255,7 +255,7 @@ function validateThread(result, expectedThreadId) {
   return thread.id;
 }
 
-async function executeTurn(wire, { threadId, prompt, cwd, signal, emit }) {
+async function executeTurn(wire, { threadId, prompt, cwd, signal, emit, interruptMs }) {
   let turnId;
   let interrupted = false;
   let refusal;
@@ -291,7 +291,7 @@ async function executeTurn(wire, { threadId, prompt, cwd, signal, emit }) {
     for (;;) {
       if (waiting.length === 0 && (refusal || signal?.aborted) && !interrupted) {
         interrupted = true;
-        interruptDeadline = AbortSignal.timeout(wire.controlMs);
+        interruptDeadline = AbortSignal.timeout(interruptMs);
         try {
           await wire.call("turn/interrupt", { threadId, turnId }, { signal: interruptDeadline, observe });
         } catch (error) {
@@ -351,6 +351,7 @@ export async function runCodexPersistent(
     emit = (value) => process.stdout.write(JSON.stringify(value) + "\n"),
     spawnChild = spawn,
     controlMs = CONTROL_MS,
+    interruptMs = controlMs,
   } = {},
 ) {
   const { check, prompt, resume } = options;
@@ -385,7 +386,7 @@ export async function runCodexPersistent(
     const threadId = validateThread(result, resume);
     emit({ type: "thread", threadId });
     await assertSubscription(wire, { signal });
-    return await executeTurn(wire, { threadId, prompt, cwd, signal, emit });
+    return await executeTurn(wire, { threadId, prompt, cwd, signal, emit, interruptMs });
   } finally {
     try {
       await wire?.close();

@@ -301,6 +301,18 @@ impl BrowserService {
     }
     /// Ends the browser and waits until its processes are gone. Only tests call it, so the limit only catches a hang.
     pub fn shutdown(&self) -> Value {
+        self.end(Duration::from_secs(60))
+    }
+
+    /// Ends the browser that this program has started without a keeper, if there is one. On Windows and Linux it would
+    /// end with the program, on macOS it would stay and keep its profile locked.
+    pub fn shutdown_global(limit: Duration) {
+        if let Some(service) = GLOBAL.get() {
+            service.end(limit);
+        }
+    }
+
+    fn end(&self, limit: Duration) -> Value {
         let (reply, rx) = mpsc::channel();
         if self
             .tx
@@ -321,7 +333,7 @@ impl BrowserService {
         {
             return json!({"cleanup_complete":true});
         }
-        match rx.recv_timeout(Duration::from_secs(60)) {
+        match rx.recv_timeout(limit) {
             Ok(Reply::Done(v)) => v,
             _ => json!({"cleanup_complete":false}),
         }

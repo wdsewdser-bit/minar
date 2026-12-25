@@ -303,7 +303,7 @@ pub(super) async fn record_stream_error(
 
 /// Queue SQL behind everything already handed to the writer, and wait for its commit off the worker thread.
 /// It keeps its place even when the caller is dropped: a cancelled turn never writes after its own end.
-pub(super) async fn write_in_order(
+pub(crate) async fn write_in_order(
     store: &Store,
     op: impl Fn(&Transaction<'_>) -> std::result::Result<(), StoreError> + Send + 'static,
 ) -> std::result::Result<(), StoreError> {

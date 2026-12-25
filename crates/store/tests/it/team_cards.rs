@@ -188,6 +188,27 @@ fn prior_unmatched_fact_stays_owner_only_and_ordered_pages_are_not_lost() {
     assert_eq!(team::read_board(&c, "a", "c").unwrap()["facts"].as_array().unwrap().len(), 9);
 }
 
+/// For a model that gets updates with several results before it is known whether it has read the first.
+#[test]
+fn a_recipient_gets_the_next_page_before_it_has_confirmed_the_last() {
+    let mut c = db();
+    job(&mut c, "a", "p", None);
+    job(&mut c, "a", "c", Some(("p", "schema")));
+    for i in 1..10 {
+        publish(&mut c, "p", Some("schema"), &format!("item-{i}"), None);
+    }
+    let first = team::offer(&c, "c").unwrap().unwrap();
+    assert_eq!(team::offer_after(&c, "c", 0).unwrap().unwrap(), first);
+    let second = team::offer_after(&c, "c", first.through).unwrap().unwrap();
+    assert!(second.text.contains("item-9") && !second.text.contains("item-8"), "{}", second.text);
+    assert!(team::offer_after(&c, "c", second.through).unwrap().is_none());
+    assert_eq!(team::offer(&c, "c").unwrap().unwrap(), first, "to hand out is not to confirm");
+    let tx = c.transaction().unwrap();
+    team::advance(&tx, "c", second.through).unwrap();
+    tx.commit().unwrap();
+    assert!(team::offer_after(&c, "c", first.through).unwrap().is_none(), "what was read does not come back");
+}
+
 #[test]
 fn lone_finished_consumer_does_not_swallow_late_publications() {
     let mut c = db();

@@ -107,7 +107,7 @@
         }
       ],
       "thinking": {
-        "display": "summarized",
+        "display": "titles",
         "type": "adaptive"
       },
       "tools": [
@@ -142,12 +142,13 @@
         }
       ]
     },
-    "body_blake3": "f80368f427316bcbae56efdbeeeb08144c54a79de19de3a29e1f0398d65ab6f0",
-    "bytes": 1457,
+    "body_blake3": "d9c51b119352b30cdffb5fc725eb5761451047df77c5edba0de4be4539e0d85c",
+    "bytes": 1453,
     "headers": [
       "content-type: application/json",
       "x-api-key: <key>",
-      "anthropic-version: 2023-06-01"
+      "anthropic-version: 2023-06-01",
+      "anthropic-beta: thinking-display-titles-2026-12-01,thinking-token-count-2026-05-13"
     ],
     "url": "https://api.anthropic.com/v1/messages"
   },
@@ -273,7 +274,7 @@
         }
       ],
       "thinking": {
-        "display": "summarized",
+        "display": "titles",
         "type": "adaptive"
       },
       "tools": [
@@ -308,12 +309,13 @@
         }
       ]
     },
-    "body_blake3": "b13a7db17c33fff90f7bf3981cb0448ff4b4e8a81820c088861a644d1732b00f",
-    "bytes": 1589,
+    "body_blake3": "58039aa9c9fed33628231666d1d5a6201ba30d37e64161c85f353f943863e81d",
+    "bytes": 1585,
     "headers": [
       "content-type: application/json",
       "x-api-key: <key>",
-      "anthropic-version: 2023-06-01"
+      "anthropic-version: 2023-06-01",
+      "anthropic-beta: thinking-display-titles-2026-12-01,thinking-token-count-2026-05-13"
     ],
     "url": "https://api.anthropic.com/v1/messages"
   },
@@ -368,7 +370,7 @@
         }
       ],
       "thinking": {
-        "display": "summarized",
+        "display": "titles",
         "type": "adaptive"
       },
       "tools": [
@@ -403,12 +405,13 @@
         }
       ]
     },
-    "body_blake3": "fb1ed4c131007e15101c1eb4eaca68ee6cc83d12dff1aed4c6f95fe9da0d9a63",
-    "bytes": 850,
+    "body_blake3": "f5e937cc79c3bbb90044855cd2b063e9c1e0fa50b26ff60735a232a66d923895",
+    "bytes": 846,
     "headers": [
       "content-type: application/json",
       "x-api-key: <key>",
-      "anthropic-version: 2023-06-01"
+      "anthropic-version: 2023-06-01",
+      "anthropic-beta: thinking-display-titles-2026-12-01,thinking-token-count-2026-05-13"
     ],
     "url": "https://api.anthropic.com/v1/messages"
   },
@@ -516,7 +519,7 @@
         }
       ],
       "thinking": {
-        "display": "summarized",
+        "display": "titles",
         "type": "adaptive"
       },
       "tools": [
@@ -551,12 +554,13 @@
         }
       ]
     },
-    "body_blake3": "4436597f9f4c5a84e4a983f0714b9196e2af2605549ea23b7b975cb6727b24f5",
-    "bytes": 1369,
+    "body_blake3": "0f2b73aa95ff02129bb6fdb6c9d52f0b706134c3d8ca07618d524985a232ea34",
+    "bytes": 1365,
     "headers": [
       "content-type: application/json",
       "x-api-key: <key>",
-      "anthropic-version: 2023-06-01"
+      "anthropic-version: 2023-06-01",
+      "anthropic-beta: thinking-display-titles-2026-12-01,thinking-token-count-2026-05-13"
     ],
     "url": "https://api.anthropic.com/v1/messages"
   },
@@ -619,7 +623,7 @@
         }
       ],
       "thinking": {
-        "display": "summarized",
+        "display": "titles",
         "type": "adaptive"
       },
       "tools": [
@@ -654,12 +658,13 @@
         }
       ]
     },
-    "body_blake3": "a0091d14b54479a559a20b36a64ce3f444b5d4f8aa10294224ac463fb2de0e0e",
-    "bytes": 1018,
+    "body_blake3": "8ed9695a6ee31eb9bb11f92684cbee3f91733bdea0ce3cdbfcb0760e6033d7ce",
+    "bytes": 1014,
     "headers": [
       "content-type: application/json",
       "x-api-key: <key>",
-      "anthropic-version: 2023-06-01"
+      "anthropic-version: 2023-06-01",
+      "anthropic-beta: thinking-display-titles-2026-12-01,thinking-token-count-2026-05-13"
     ],
     "url": "https://api.anthropic.com/v1/messages"
   },
@@ -764,7 +769,7 @@
         }
       ],
       "thinking": {
-        "display": "summarized",
+        "display": "titles",
         "type": "adaptive"
       },
       "tools": [
@@ -799,12 +804,13 @@
         }
       ]
     },
-    "body_blake3": "a09e0acd34993dd862406d5546d244625d2abed81d625da8eee628340fd056d8",
-    "bytes": 1382,
+    "body_blake3": "b313e9aa3dd562e2e65276410719e288e62cb244fd86768b9627b9b5904c4f15",
+    "bytes": 1378,
     "headers": [
       "content-type: application/json",
       "x-api-key: <key>",
-      "anthropic-version: 2023-06-01"
+      "anthropic-version: 2023-06-01",
+      "anthropic-beta: thinking-display-titles-2026-12-01,thinking-token-count-2026-05-13"
     ],
     "url": "https://api.anthropic.com/v1/messages"
   }

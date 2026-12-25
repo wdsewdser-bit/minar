@@ -89,6 +89,8 @@ struct SessionMcpRegistration {
     vision: bool,
     team_dispatcher: Option<crate::Dispatcher>,
     team_job: Option<String>,
+    /// For a program that has no other way to get news of its team between two requests.
+    team_news: Option<Arc<team::TeamNews>>,
     token: String,
     scoped_token: Option<String>,
     workspace_root: PathBuf,

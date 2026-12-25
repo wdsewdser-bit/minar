@@ -13,17 +13,7 @@ pub(super) fn failure_reason(raw: &str, model: Option<&str>, timed_out: bool, in
         let tag = if lower.contains("reasoning_extraction") {
             "reasoning_extraction"
         } else {
-            lower
-                .split_once("details:")
-                .and_then(|(_, rest)| rest.trim_start().strip_prefix('['))
-                .and_then(|rest| rest.split_once(']'))
-                .map(|(tag, _)| tag)
-                .filter(|tag| {
-                    !tag.is_empty()
-                        && tag.len() <= 40
-                        && tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-                })
-                .unwrap_or(if aup { "AUP" } else { "未提供" })
+            harness_types::StopClass::safety_category(&lower).unwrap_or(if aup { "AUP" } else { "未提供" })
         };
         let model = model.filter(|s| !s.trim().is_empty()).unwrap_or("未知");
         return format!("上游安全过滤误报（模型 {model} 拦截，细节标签 {tag}，与任务内容不一定相关）：{excerpt}");
@@ -162,8 +152,6 @@ pub(super) struct LiveRun {
     pub hot: Option<Arc<subagent::api::OwnedChild>>,
     /// When this process started or took over the run.
     pub started_ms: i64,
-    /// Only for a child whose CLI reads input at the start of a turn: starts its next turn.
-    pub next_turn: Option<tokio::sync::mpsc::UnboundedSender<subagent::message::NextTurnInput>>,
 }
 
 impl ProviderRegistry {
@@ -297,7 +285,6 @@ async fn stuck_child_stop_deadline() {
         readonly: false,
         hot: None,
         started_ms: 0,
-        next_turn: None,
     };
     assert_eq!(ProviderRegistry::stop_live_children(vec![run]).await.unwrap_err().message, "SUBAGENT_STOP_TIMEOUT");
     assert!(cancel.is_cancelled());

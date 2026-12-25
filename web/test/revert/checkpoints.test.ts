@@ -15,7 +15,7 @@ test("the badge counts real checkpoints, and only when the server supports them"
       revertPreviewAvailable: true,
       ...props,
     });
-    const card = findAll(root, (node) => node.props.class === "panel-card" && textOf(node).startsWith("三向回退"))[0];
+    const card = findAll(root, (node) => node.props.class === "panel-card" && textOf(node).startsWith("回退"))[0];
     const found = findAll(card, (node) => String(node.props.class).startsWith("micro-badge"))[0];
     dispose();
     return [textOf(found), String(found.props.class).includes("ok")];

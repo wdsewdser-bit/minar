@@ -63,8 +63,7 @@ impl AgyBridge {
 impl BackendControl for AgyBridge {
     fn command(&self, cmd: BackendCommand) -> BoxFuture<Result<BackendAck, ProviderError>> {
         let run_id = match cmd {
-            // AGY cannot read more input in a running turn: both end the turn, and the caller starts the next one.
-            BackendCommand::CancelStep { run_id, .. } | BackendCommand::Steer { run_id, .. } => run_id,
+            BackendCommand::CancelStep { run_id, .. } => run_id,
             BackendCommand::RewindTo { .. } => {
                 return Box::pin(async {
                     Err(ProviderError::CapabilityUnsupported { capability: "rewind_to".to_owned() })

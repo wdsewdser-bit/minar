@@ -212,7 +212,8 @@ pub(super) fn write_rewind_transcript(path: &Path, native: &str, anchor: &str) {
 pub(super) fn bridge_config() -> ClaudeBridgeConfig {
     ClaudeBridgeConfig {
         bridge_script: Some(PathBuf::from("fake_main.mjs")),
-        rpc_timeout: std::time::Duration::from_millis(100),
+        // Only catches a hang. A test that waits for this limit sets a short one.
+        rpc_timeout: std::time::Duration::from_secs(30),
         shutdown_timeout: std::time::Duration::from_millis(10),
         turn_timeout: std::time::Duration::from_secs(20),
         auto_strip_tail_on_idle: false,

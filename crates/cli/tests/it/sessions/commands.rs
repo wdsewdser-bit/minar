@@ -31,7 +31,7 @@ async fn a_repeated_command_runs_once_and_a_late_interrupt_spares_the_next_run()
     let made = list["items"].as_array().unwrap().iter().filter(|item| item["title"] == "Repeated");
     assert_eq!(made.count(), 1);
 
-    let _held = server.model.push_held("the slow half", " and the rest");
+    let _held = server.model.push_held("the first half", " and the rest");
     let turn = json!({
         "session_id": chat.session_id,
         "content": [{"type": "text", "text": "Slow turn"}],
@@ -39,9 +39,8 @@ async fn a_repeated_command_runs_once_and_a_late_interrupt_spares_the_next_run()
         "command": command(),
     });
     twice(&mut chat, "turn.send", turn).await;
-    let started = chat.events_until("run.started").await;
-    let run = started.last().unwrap()["run_id"].clone();
-    // The model has begun to answer. A run that ends before it asks the model leaves its answer to the next one.
+    let run = chat.events_until("run.started").await.pop().unwrap()["run_id"].clone();
+    // An interrupt that comes before the request leaves the answer to the next turn.
     while chat.frame().await["method"] != "stream.snapshot" {}
     let interrupt = json!({"session_id": chat.session_id, "run_id": run, "command": command()});
     assert_eq!(twice(&mut chat, "turn.interrupt", interrupt).await["status"], "requested");

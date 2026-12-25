@@ -132,7 +132,7 @@ mod turns;
 mod usage_receipt;
 #[cfg(test)]
 use turns::cancel_with_agy_fallback;
-mod persistence;
+pub(crate) mod persistence;
 pub(crate) use persistence::check_command_age;
 pub(crate) use persistence::commit_event;
 use persistence::commit_persistent_event;

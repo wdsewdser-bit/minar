@@ -43,7 +43,7 @@ impl LeftoverJob {
         f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "started".into() }]);
         f.service.turn_send(&f.admin, message(sid, "start")).await.unwrap();
         f.finalized(sid).await;
-        f.until("the end of the turn", || !f.service.pending_submissions.lock().unwrap().contains_key(sid)).await;
+        f.at_rest(sid).await;
         let run = f.events(sid, "run.started")[0]["run_id"].as_str().unwrap().to_owned();
         let jobs = {
             let sessions = f.service.sessions.lock().unwrap();

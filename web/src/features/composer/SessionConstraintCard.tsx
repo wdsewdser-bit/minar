@@ -147,8 +147,8 @@ export function SessionConstraintCard(props: {
             </p>
           </Show>
           <p class="muted">
-            从下一次兼容请求起，只向本会话的原生 API 主模型发送，不送给订阅通道、Claude/AGY
-            桥接、子代理或后台保活。它不是工具权限设置。
+            从下一次请求起，只发给本会话直接走接口的主模型（包括 ChatGPT 账号），不发给 Claude、AGY
+            通道，也不发给子代理和后台保活。它不是工具权限设置。
           </p>
           <Show when={loading()}>
             <p class="muted" role="status">

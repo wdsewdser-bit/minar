@@ -43,6 +43,8 @@ where
         self.pending_turns.push_back(QueuedTurn { input_id, device_id, request, deferred, reply });
         if !busy {
             self.start_next_queued_turn().await;
+        } else if let Some(turn) = &self.active_turn {
+            self.ask_for_next_step(turn);
         }
     }
 
@@ -67,10 +69,11 @@ where
         // Drop the admission channels: their waiter treats this as closed
         // and leaves the cancellation already committed by the fence alone.
         self.pending_turns.remove(index);
-        if self.pending_turns.is_empty() {
-            if let Some(turn) = self.active_turn.as_ref().filter(|turn| turn.dispatching.is_none()) {
+        if let Some(turn) = &self.active_turn {
+            if self.pending_turns.is_empty() {
                 turn.input_control.clear_queue_waiting();
             }
+            self.ask_for_next_step(turn);
         }
         Ok(true)
     }

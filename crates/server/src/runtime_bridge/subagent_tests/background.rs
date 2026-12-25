@@ -323,6 +323,10 @@ fn subagent_failure_details_recognize_upstream_markers_and_other_categories() {
         ),
         ("AUP rejection", "上游安全过滤误报（模型 Sonnet 拦截，细节标签 AUP，与任务内容不一定相关）"),
         ("safeguards flagged", "上游安全过滤误报（模型 Sonnet 拦截，细节标签 未提供，与任务内容不一定相关）"),
+        (
+            "safeguards flagged. Details: `[cyber]`",
+            "上游安全过滤误报（模型 Sonnet 拦截，细节标签 cyber，与任务内容不一定相关）",
+        ),
         ("auth required", "被拒"),
         ("deadline exceeded", "超时"),
         ("protocol error", "模型报错"),

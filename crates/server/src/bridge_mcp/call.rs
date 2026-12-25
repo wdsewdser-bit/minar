@@ -96,6 +96,9 @@ pub(super) async fn execute_mcp_tool(
     if !by_server {
         keep_result(reg, call_id, tool, &result);
     }
+    if let Some(news) = reg.team_news.clone() {
+        content.extend(off_thread(move || news.next()).await.map(text_block));
+    }
     if queued_input_waits(reg) {
         content.push(text_block(QUEUED_INPUT_NOTE));
     }

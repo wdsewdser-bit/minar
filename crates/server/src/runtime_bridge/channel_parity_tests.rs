@@ -88,13 +88,13 @@ const ALLOWED: &[Allowed] = &[
         reason: "it was added for the Claude SDK only",
     },
     Allowed {
-        channels: &[ClaudeInteractive, AgyCli],
+        channels: &[ClaudeInteractive],
         when: Case::has_children,
         differences: &["subagent: /properties/done_when is missing", "subagent: /properties/max_rollovers is missing"],
-        reason: "they were added for the Claude SDK and the API only",
+        reason: "they were added for the other channels only",
     },
     Allowed {
-        channels: &[ClaudeInteractive, AgyCli],
+        channels: &[ClaudeInteractive],
         when: Case::is_ultra,
         differences: &[
             "subagent: /properties/kind is missing",

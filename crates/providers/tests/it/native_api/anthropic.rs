@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::builders::{anthropic_test_config, base_prepared_request, sample_message};
-use crate::support::fake_transport::FakeTransport;
+use crate::support::fake_transport::{answer, refusal, FakeTransport};
 use crate::support::recorded_streams::{collect_model_events, in_chunks, recorded};
 use crate::support::scripted_api::{header, ScriptedApi};
 
@@ -74,6 +74,77 @@ fn claude_thinking(model: &str, level: ThinkingLevel) -> (Value, Value) {
     req.thinking = level;
     let payload = AnthropicProvider::new(anthropic_test_config()).build_payload(&req).unwrap();
     (payload["thinking"].clone(), payload["output_config"].clone())
+}
+
+#[tokio::test]
+async fn the_models_of_5_6_are_asked_for_titles_and_for_summaries_once_they_refused() {
+    const BETAS: &str = "thinking-display-titles-2026-12-01,thinking-token-count-2026-05-13";
+    let refused = r#"{"error":{"type":"invalid_request_error","message":"This beta is not available here."}}"#;
+    let recorded = || in_chunks(recorded("anthropic_stream.sse"), 64);
+    let transport = FakeTransport::new([recorded(), refusal(400, refused), recorded(), recorded(), recorded()]);
+    let config = AnthropicConfig { strip_historical_thinking: false, ..anthropic_test_config() };
+    let provider = AnthropicProvider::with_transport(config, transport.clone());
+    for model in ["claude-sonnet-5-6", "claude-opus-5-6", "claude-opus-5-6", "claude-opus-5-5"] {
+        let mut request = base_prepared_request("anthropic", model);
+        request.thinking = ThinkingLevel::High;
+        let wire = provider.prepare(request).unwrap();
+        let stream = provider.start(wire, CancellationToken::new()).await.unwrap();
+        assert!(collect_model_events(stream).await.iter().all(Result::is_ok), "{model}");
+    }
+
+    let sent = transport.requests();
+    let asked = sent.iter().map(|request| {
+        let body = request.body.json();
+        let betas = request.headers.iter().find(|(name, _)| name == "anthropic-beta").map(|(_, betas)| betas.as_str());
+        (body["model"].as_str().unwrap().to_owned(), body["thinking"]["display"].as_str().unwrap().to_owned(), betas)
+    });
+    let expected = [
+        ("claude-sonnet-5-6", "titles", Some(BETAS)),
+        ("claude-opus-5-6", "titles", Some(BETAS)),
+        ("claude-opus-5-6", "summarized", None),
+        // The next request to this model does not ask again.
+        ("claude-opus-5-6", "summarized", None),
+        ("claude-opus-5-5", "summarized", None),
+    ];
+    assert!(asked.eq(expected.map(|(model, display, betas)| (model.to_owned(), display.to_owned(), betas))));
+}
+
+#[tokio::test]
+async fn titles_and_a_growing_count_show_how_a_thought_goes_on() {
+    let thought = |title: &str, tokens: Value| {
+        let delta = json!({"type": "thinking_delta", "thinking": title, "estimated_tokens": tokens});
+        json!({"type": "content_block_delta", "index": 0, "delta": delta})
+    };
+    let signed = json!({"type": "signature_delta", "signature": "sig"});
+    let stream = [
+        json!({"type": "message_start", "message": {"id": "msg_1", "usage": {"input_tokens": 4, "output_tokens": 1}}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+        thought("", json!(150)),
+        thought("Reading the login code.\n", json!(50)),
+        thought("", Value::Null),
+        thought("", json!(25)),
+        json!({"type": "content_block_delta", "index": 0, "delta": signed}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 230}}),
+        json!({"type": "message_stop"}),
+    ];
+    let transport = FakeTransport::new([answer(stream.map(|event| format!("data: {event}\n\n")))]);
+    let provider = AnthropicProvider::with_transport(anthropic_test_config(), transport);
+    let wire = provider.prepare(base_prepared_request("anthropic", "claude-opus-5-6")).unwrap();
+    let stream = provider.start(wire, CancellationToken::new()).await.unwrap();
+    let events: Vec<ModelEvent> = collect_model_events(stream).await.into_iter().map(Result::unwrap).collect();
+
+    let progress = |estimated_tokens: u64| ModelEvent::ThinkingProgress { estimated_tokens };
+    let title = ModelEvent::ReasoningDelta { text: "Reading the login code.\n".to_owned() };
+    let shown =
+        |event: &&ModelEvent| matches!(event, ModelEvent::ReasoningDelta { .. } | ModelEvent::ThinkingProgress { .. });
+    let shown: Vec<&ModelEvent> = events.iter().filter(shown).collect();
+    assert_eq!(shown, [&progress(150), &title, &progress(200), &progress(225)]);
+    // The block goes back to the API as it came.
+    let block = json!({"type": "thinking", "thinking": "Reading the login code.\n", "signature": "sig"});
+    assert!(events.iter().any(|event| {
+        matches!(event, ModelEvent::NativeItemCaptured { item } if item.kind == "thinking" && item.payload == block)
+    }));
 }
 
 #[test]

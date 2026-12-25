@@ -18,10 +18,11 @@ use super::retry::{
 use super::transport::{HttpRequestSpec, HttpSseResponse, HttpTransport, HttpTransportError};
 use crate::{BoxFuture, ModelStream};
 
-/// The context snapshot and service tier are metadata; a replay is still safe after them.
+/// The context snapshot, the count of thinking tokens and the service tier are metadata; a replay is still safe after
+/// them.
 pub(crate) fn commits_output(event: &ModelEvent) -> bool {
     match event {
-        ModelEvent::ContextSnapshot { .. } => false,
+        ModelEvent::ContextSnapshot { .. } | ModelEvent::ThinkingProgress { .. } => false,
         ModelEvent::NativeItemCaptured { item } => item.kind != "service_tier",
         _ => true,
     }

@@ -90,48 +90,6 @@ fn ledger_schema_advertises_the_validator_utf8_byte_boundaries() {
     }
 }
 
-#[tokio::test]
-async fn native_window_standalone_agy_child_persists_and_rebuilds_ledger() {
-    let (dir, fixture) = fixture();
-    let server = BridgeMcpServer::new();
-    let token = server
-        .register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()))
-        .unwrap();
-    server.update_access("s", |access| access.is_subagent = true);
-    let base = server.pin_tools("s", &json!({"tools":[]})).unwrap();
-    let (catalog, _) = server.pin_window_tools("s", &base, WindowMode::BetweenTurns, false).unwrap();
-    let window = Arc::new(WindowTurn::automatic(
-        catalog.id.clone(),
-        "s".into(),
-        "r".into(),
-        fixture.store.clone(),
-        fixture.dispatcher.clone(),
-        Some(100),
-    ));
-    assert!(catalog.tools.iter().any(|t| t["name"] == "ledger_append" && t["inputSchema"].is_object()));
-    server.set_bridge_window("s", Some(window.clone()));
-    assert!(server.idle_claude_window("s").is_none());
-    let mut headers = HeaderMap::new();
-    headers.insert("x-harness-mcp-token", token.parse().unwrap());
-    headers.insert("x-harness-mcp-catalog", catalog.id.parse().unwrap());
-    let (status, Json(result)) = handle_mcp_tool(
-        State(server.inner.clone()),
-        headers,
-        Json(McpToolRequest {
-            tool: "ledger_append".into(),
-            call_id: None,
-            arguments: json!({
-                "task_id":"agy", "title":"Investigate", "status":"in_progress", "text":"located", "next_step":"AGY_NEXT"
-            }),
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(result["is_error"], false, "{result}");
-    let prompt = window.child_resume_prompt("Continue", "Earlier").unwrap().unwrap();
-    assert!(prompt.contains("Task ledger (latest per task)") && prompt.contains("AGY_NEXT"));
-}
-
 #[test]
 fn handoff_budget_protects_open_tasks_and_decisions() {
     let mut entries = (0..25).map(|i| json!({"status":"done","task_id":i,"text":"旧".repeat(600)})).collect::<Vec<_>>();
@@ -292,7 +250,7 @@ async fn handoff_shows_standing_verbatim_before_next_step_and_omits_it_when_abse
 
 #[test]
 fn standing_block_is_counted_in_first_request_metrics() {
-    let (prompt, metrics) = prepare_prompt_with_standing(["request", "tower", "[]", "", "[]"], "keep X", None, 0);
+    let (prompt, metrics) = prepare_prompt(["request", "tower", "[]", "", "[]"], "keep X", None, 0);
     assert!(prompt.contains("keep X"));
     assert_eq!(metrics.unwrap().text_utf8_bytes, prompt.len() as u64);
 }
@@ -331,7 +289,7 @@ fn handoff_carries_latest_work_style_in_ledger_and_keeps_legacy_entries_valid() 
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["work_style"], value["work_style"]);
     let ledger = serde_json::to_string(&entries).unwrap();
-    let (prompt, metrics) = prepare_prompt(["request", "tower", &ledger, "anchors", "actions"], None, 0);
+    let (prompt, metrics) = prepare_prompt(["request", "tower", &ledger, "anchors", "actions"], "", None, 0);
     assert!(prompt.contains(value["work_style"].as_str().unwrap()));
     assert!(!prompt.contains("Read each config separately"));
     assert!(prompt.contains("where it still fits the task and the user's instructions"));

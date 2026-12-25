@@ -31,6 +31,9 @@ struct Record {
     /// The line of the system prompt that names the tools. The first versions did not write it down.
     #[serde(default)]
     line: Option<String>,
+    /// Whether the agent file of AGY says what the tools do. A version that does not note it wrote only their signatures.
+    #[serde(default)]
+    described: bool,
 }
 
 /// What the user decided about the tools of a session.
@@ -92,6 +95,15 @@ impl Step {
         (tools.unwrap_or(made), kept.line)
     }
 
+    /// Whether the agent file of AGY, which is the start of every request as well, may describe the tools. Ask this after
+    /// `keep_catalog`, which puts a new window on record.
+    pub(super) fn describes_tools(&self) -> bool {
+        let Some(store) = self.store().filter(|_| self.child.is_none()) else { return true };
+        let key = record_key(&self.ids.session);
+        let record: Option<Record> = store.read_with(|db| Ok(meta::get(db, &key).ok().flatten())).ok().flatten();
+        record.is_none_or(|record| record.described)
+    }
+
     /// What the window goes on with, and its record if that has to be written.
     fn find_tools(&self, store: &Store, made: &[Value]) -> std::result::Result<(Kept, Option<Record>), StoreError> {
         let sid = &self.ids.session;
@@ -114,6 +126,7 @@ impl Step {
             },
             list: blake3::hash(&serde_json::to_vec(made)?).to_hex().to_string(),
             line: None,
+            described: true,
         };
         // A window is on record before its first answer, unless an older version began it that made no record.
         let without_record = old.is_none() && answered;

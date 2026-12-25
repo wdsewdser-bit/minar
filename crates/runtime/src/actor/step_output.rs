@@ -14,7 +14,7 @@ where
         // The calls of a blocked step never run, also when it is not tried again.
         if output.safety_blocked
             && stop.is_none()
-            && self.safety_retry_or_stop(&mut turn, &output.text, &output.reasoning_text).await
+            && self.safety_retry_or_stop(&mut turn, &output.text, &output.reasoning_text, None).await
         {
             self.go_on(turn).await;
             return;

@@ -1,4 +1,4 @@
-<!-- source: docs/cli.md 3cdaaa0b263f -->
+<!-- source: docs/cli.md d18c34c53b7d -->
 
 [English](../cli.md)
 
@@ -67,7 +67,7 @@ Stop-Process -Id (Get-Content ~/.harness/logs/cli-serve-8787.pid)   # Windows
 | `--web-dist DIR` | 自动查找 | 网页构建所在的文件夹 |
 | `--lan` | 关 | 也在这台电脑的私有网络地址上监听；如果存过地址，就只用存下的 |
 | `--lan-address IP` | | 在这个私有 IPv4 地址上监听。可以重复，最多 8 个地址 |
-| `--save-lan` | 关 | 把这次启动用的地址存进 `config.json`，以后启动时不加选项也在这些地址上监听。要换地址，用 `--lan-address` 指定新的 |
+| `--save-lan` | 关 | 把这次启动用的地址存进 `config.json`，以后启动时不加选项也在这些地址上监听。地址变了就再用一次：它会重新查找，除非用 `--lan-address` 指定 |
 | `--host HOST` | | 额外接受请求里的这个主机名。可以重复 |
 | `--origin ORIGIN` | | 额外接受来自这个网页源的请求。可以重复 |
 | `--keeper-ipc ENDPOINT` | | 连接到 keeper（看管进程）。由部署脚本设置 |

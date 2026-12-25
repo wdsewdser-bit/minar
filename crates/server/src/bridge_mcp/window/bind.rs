@@ -120,11 +120,8 @@ impl BridgeMcpServer {
         mistake_notes: bool,
     ) -> Option<(PinnedBridgeCatalog, bool)> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
-        // A child on the command line of AGY runs without an actor. The Claude SDK opens a window through its actor.
-        let reg = sessions.get(sid).filter(|reg| {
-            reg.automatic_window_access()
-                && (reg.actor.is_some() || (mode == WindowMode::BetweenTurns && reg.access.is_subagent))
-        })?;
+        // The actor of the session opens the window.
+        let reg = sessions.get(sid).filter(|reg| reg.automatic_window_access() && reg.actor.is_some())?;
         let mistake_notes = reg.mistake_trial_allowed(mistake_notes);
         let mut tools = base.tools.to_vec();
         extend(&mut tools, "inputSchema", mode, mistake_notes);

@@ -163,16 +163,6 @@ export function bindIdleTimeout(response, job, ms, onTimeout) {
   return { reset, clear };
 }
 
-export function isCachedBinaryFresh(binaryPath, sourcePaths, statSync = fs.statSync) {
-  const binStat = statSync(binaryPath, { throwIfNoEntry: false });
-  if (!binStat?.isFile() || binStat.size === 0) return false;
-  for (const src of sourcePaths) {
-    const srcStat = statSync(src, { throwIfNoEntry: false });
-    if (srcStat && binStat.mtimeMs <= srcStat.mtimeMs) return false;
-  }
-  return true;
-}
-
 // The Go forwarder in `state`, named after its sources: releases with the same sources share one
 // build, and a new one never has to replace the file a running gateway holds open.
 export async function cachedUpstream(state, sourceDir, build, ext = process.platform === "win32" ? ".exe" : "") {
@@ -201,15 +191,6 @@ export async function cachedUpstream(state, sourceDir, build, ext = process.plat
     await build(tmp);
   } catch (e) {
     discard();
-    // Earlier versions left an unhashed binary here; it is the only one a machine without Go has.
-    const legacy = path.join(state, "upstream" + ext);
-    if (
-      isCachedBinaryFresh(
-        legacy,
-        sources.map((name) => path.join(sourceDir, name)),
-      )
-    )
-      return legacy;
     throw e;
   }
   try {

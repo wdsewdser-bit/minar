@@ -49,6 +49,7 @@ pub struct AnthropicStreamDecoder {
     saw_usage: bool,
     stop_reason: Option<String>,
     stopped: bool,
+    thought_tokens: u64,
 }
 
 impl AnthropicStreamDecoder {
@@ -61,6 +62,7 @@ impl AnthropicStreamDecoder {
             saw_usage: false,
             stop_reason: None,
             stopped: false,
+            thought_tokens: 0,
         }
     }
 
@@ -139,6 +141,12 @@ impl AnthropicStreamDecoder {
         event
     }
 
+    /// Each piece of a thought can say how many tokens came since the one before.
+    fn thinking_progress(&mut self, delta: &Value) -> Option<ModelEvent> {
+        self.thought_tokens += delta["estimated_tokens"].as_u64().filter(|&tokens| tokens > 0)?;
+        Some(ModelEvent::ThinkingProgress { estimated_tokens: self.thought_tokens })
+    }
+
     fn message_stop(&mut self) -> Vec<ModelEvent> {
         self.stopped = true;
         // Some compatible servers leave out content_block_stop; a tool call must not disappear with it.
@@ -171,7 +179,11 @@ impl SseEventDecoder for AnthropicStreamDecoder {
         let event = match data["type"].as_str().or(event.event.as_deref()).unwrap_or_default() {
             "message_start" => self.message_start(&data["message"]),
             "content_block_start" => self.block_start(index, &data["content_block"]),
-            "content_block_delta" => self.block_delta(index, &data["delta"]),
+            "content_block_delta" => {
+                let delta = &data["delta"];
+                let piece = self.block_delta(index, delta);
+                return Ok(piece.into_iter().chain(self.thinking_progress(delta)).collect());
+            }
             "content_block_stop" => self.blocks.remove(&index).and_then(OpenBlock::close),
             "message_delta" => {
                 if let Some(reason) = data["delta"]["stop_reason"].as_str() {

@@ -2,7 +2,7 @@
 use super::*;
 use harness_process::keeper::KeeperProcesses;
 use harness_tools::{
-    browser::{BrowserHandoff, BrowserService, BrowserSession},
+    browser::{BrowserHandoff, BrowserService},
     daemon::{DaemonHandoff, DaemonManager},
     jobs::KeeperBashHandoff,
 };
@@ -81,15 +81,6 @@ impl ProviderRegistry {
             runner.jobs.set_keeper_processes(keeper.process.clone());
             runner.keeper_bash_enabled.store(true, Ordering::Release);
         }
-    }
-
-    pub(super) fn browser_tool_session(&self, sid: &str, enabled: bool, root: PathBuf) -> BrowserSession {
-        let keeper = self.keeper_tools.lock().expect("keeper tools").clone();
-        let session = match keeper {
-            Some(keeper) => keeper.browser.session_for(sid, enabled),
-            None => BrowserService::global().session(enabled),
-        };
-        session.with_root(Some(root))
     }
 }
 

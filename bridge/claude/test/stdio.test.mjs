@@ -1,10 +1,9 @@
 // How the bridge process treats a stdout that is slow or gone.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { PassThrough, Writable } from "node:stream";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { HANG_MS, startNode } from "../../test/child.mjs";
 import { createBridgeServer, finishBridgeOnEof } from "../main.mjs";
 
 const main = fileURLToPath(new URL("../main.mjs", import.meta.url));
@@ -45,19 +44,11 @@ test("a closed stdout stops the session and then ends the bridge", async () => {
   assert.deepEqual(calls, ["stop"]);
 });
 
-test("the bridge process exits by itself when its host closes stdout", { timeout: 20_000 }, async (t) => {
-  const child = spawn(process.execPath, [main], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
-  t.after(() => child.kill());
-  let stderr = "";
-  child.stderr.on("data", (text) => {
-    stderr += text;
-  });
-  child.stdin.on("error", () => {}); // it may exit while pings are on their way
-  child.stdout.destroy();
-  const exited = once(child, "exit");
-  const ping = setInterval(() => child.stdin.write(`${JSON.stringify({ id: 1, op: "ping" })}\n`), 20);
+test("the bridge process exits by itself when its host closes stdout", { timeout: HANG_MS }, async (t) => {
+  const bridge = startNode(t, [main]);
+  bridge.child.stdout.destroy();
+  const ping = setInterval(() => bridge.send({ id: 1, op: "ping" }), 20);
   t.after(() => clearInterval(ping));
-  const [code] = await exited;
-  assert.equal(code, 0, stderr);
-  assert.equal(stderr, "");
+  assert.equal(await bridge.exited, 0, bridge.stderr());
+  assert.equal(bridge.stderr(), "");
 });

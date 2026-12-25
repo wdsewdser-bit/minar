@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { freePort, listen } from "../../bridge/test/listen.mjs";
 
 const LIMIT = 60_000;
 const NOTE = "a file that only the tool can read";
@@ -46,21 +47,7 @@ const model = createServer(async (request, response) => {
 });
 const toolResults = [];
 
-async function listen(server) {
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  return server.address().port;
-}
-
-async function freePort() {
-  const server = createServer();
-  const port = await listen(server);
-  server.close();
-  await once(server, "close");
-  return port;
-}
-
-const modelPort = await listen(model);
+const modelUrl = await listen(model);
 const port = await freePort();
 const url = `http://127.0.0.1:${port}`;
 const env = { ...process.env, HARNESS_HOME: home, SMOKE_KEY: "key" };
@@ -73,7 +60,7 @@ writeFileSync(
       {
         id: "smoke",
         kind: "chat_completions",
-        base_url: `http://127.0.0.1:${modelPort}/v1`,
+        base_url: `${modelUrl}/v1`,
         api_key_env: "SMOKE_KEY",
         models: ["smoke-model"],
       },

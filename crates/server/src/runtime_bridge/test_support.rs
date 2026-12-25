@@ -309,6 +309,12 @@ impl Fixture {
     pub(super) fn runs_finish<'a>(&'a self, sid: &'a str, count: usize) -> impl std::future::Future<Output = ()> + 'a {
         self.until("the end of a turn", move || self.events(sid, "run.finished").len() >= count)
     }
+    /// Waits until nobody works for the session any more. Only then may it be changed: a turn that a notice started
+    /// stores its last event a moment before that.
+    #[track_caller]
+    pub(super) fn at_rest<'a>(&'a self, sid: &'a str) -> impl std::future::Future<Output = ()> + 'a {
+        self.until("the session at rest", move || !self.service.pending_submissions.lock().unwrap().contains_key(sid))
+    }
     /// Like the function `until`. A failure also shows the last events of every session.
     #[track_caller]
     pub(super) fn until<'a, T: Awaited + 'a>(
@@ -462,6 +468,72 @@ pub(super) fn no_browser(answer: &str) -> bool {
         eprintln!("skipped: this computer has no browser");
     }
     missing
+}
+
+/// A child with one finished run, as older versions stored it that ran it outside of the shared runtime: its row has no
+/// settings of that runtime, and its stream has the run and two messages.
+pub(super) struct OldChild<'a> {
+    pub provider: &'a str,
+    pub kind: &'a str,
+    pub model: &'a str,
+    pub brief: &'a str,
+    pub report: &'a str,
+    /// The conversation of its command line client.
+    pub native: Option<&'a str>,
+}
+
+impl OldChild<'_> {
+    pub(super) async fn insert(&self, f: &Fixture, parent: &str, id: &str) {
+        let (dispatcher, store) = (&f.service.dispatcher, &f.service.store);
+        let (run_id, now) = (format!("{id}-run-1"), auth::now_ms());
+        let run = sessions::ChildRun {
+            provider: self.provider,
+            model: self.model,
+            tier: Tier::Med,
+            thinking: ThinkingLevel::Medium,
+            features: &HarnessFeatures::default(),
+            limits: subagent::api::ChildSettings { readonly: true, max_rollovers: 0, channel: None },
+            job: None,
+        };
+        let meta = sessions::ChildSessionMeta {
+            name_base: "old-bridge",
+            task_summary: "Old direct body",
+            call_id: "old-direct-call",
+            trigger: "manual",
+            trigger_reason: None,
+            brief: self.brief,
+            readonly: true,
+            automatic: false,
+        };
+        sessions::insert_child_session(dispatcher, parent, id, run, meta, None).unwrap();
+        let old_row = "UPDATE session SET
+            settings_json=json_set(json_remove(settings_json,'$.api_child'),'$.child_mode','bridge') WHERE id=?1";
+        let row = id.to_owned();
+        store.write_with(move |tx, _| Ok(tx.execute(old_row, [&row])?)).unwrap();
+
+        let record = |kind: &str, run: Option<&str>, payload: Value| {
+            commit_event(dispatcher, id, kind, run, payload, None, now).unwrap();
+        };
+        let message = |message_id: String, role: &str, text: &str| {
+            let blob = store.put_blob(text.as_bytes(), "text/plain").unwrap();
+            json!({"message_id":message_id, "role":role, "content_ref":blob, "text":text, "extracted_notes":[],
+                "finish":"stop", "complete":true})
+        };
+        record("message.finalized", None, message(format!("umsg_{id}"), "user", self.brief));
+        let started = json!({"run_id":run_id, "input_ids":[], "epoch_id":"ep-1", "tier":"med", "backend":self.provider,
+            "model":self.model, "thinking":"medium"});
+        record("run.started", Some(&run_id), started);
+        record("message.finalized", Some(&run_id), message(format!("msg_{run_id}"), "assistant", self.report));
+        let ended = json!({"run_id":run_id, "status":"succeeded", "reason":"completed", "pending_input_ids":[]});
+        persistence::commit_run_finished(dispatcher, id, &run_id, ended, now).unwrap();
+        let replay = reconstruct_session_context_from_events(store, &SessionId::new(id)).unwrap();
+        assert!(replay.completed_turns > 0 || !replay.window_messages.is_empty(), "nothing of the old run can be read");
+        if let Some(native) = self.native {
+            let (store, session_id, backend_kind) = (store.clone(), id.to_owned(), self.kind.to_owned());
+            let sink = BackendCheckpointSink { store, session_id, backend_kind };
+            assert!(sink.save_native_ref(native, &run_id).await);
+        }
+    }
 }
 
 pub(super) fn command(id: &str, mut value: Value) -> Value {

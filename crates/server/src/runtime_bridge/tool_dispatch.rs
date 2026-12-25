@@ -340,7 +340,7 @@ impl ToolRunner for SessionToolRunner {
         let evidence = self
             .api_child
             .as_ref()
-            .filter(|child| child.claude.is_some() && name != "report")
+            .filter(|child| child.calls_tools_itself && name != "report")
             .map(|child| (Arc::clone(child), name.clone(), input.clone()));
         let execution = self.execute_checked(call_id, name, input, cancel);
         let Some((child, name, input)) = evidence else {
@@ -432,7 +432,7 @@ impl SessionToolRunner {
                     ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly("subagent tool not allowed") }
                 });
             }
-            let artifact = (name == "read" && child.claude.is_none()).then(|| self.receipt_job()).flatten();
+            let artifact = (name == "read" && !child.calls_tools_itself).then(|| self.receipt_job()).flatten();
             let original_call = call_id.clone();
             let kept = self.keeps_calls_of(&name);
             let future = if kept {
@@ -454,8 +454,8 @@ impl SessionToolRunner {
                         result.output.push_str(&handle);
                     }
                 }
-                // `execute` notes the finding of a Claude child itself.
-                if name != "report" && (kept || child.claude.is_none()) {
+                // `execute` notes the finding of a child whose program calls the tools itself.
+                if name != "report" && (kept || !child.calls_tools_itself) {
                     child.tool_finding(&name, &input, &result);
                 }
                 result

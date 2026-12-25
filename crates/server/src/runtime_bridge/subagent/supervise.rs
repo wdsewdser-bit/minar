@@ -59,7 +59,7 @@ impl SessionToolRunner {
             Err(report) => return report,
         };
         let _ = watch.child.handle.shutdown().await;
-        let report = watch.report(&outcome);
+        let report = watch.report(&outcome).await;
         registry.keep_daemons(&watch.saved.child_id, &report, &watch.child.runner);
         report
     }
@@ -162,7 +162,7 @@ impl Watch<'_> {
                 streamed.to_owned()
             }
         };
-        if self.saved.recipe.settings.native_claude {
+        if self.saved.recipe.settings.calls_tools_itself() {
             self.record_error(outcome);
         }
         let run_id = outcome.run_id.clone();
@@ -272,7 +272,7 @@ impl Watch<'_> {
     /// The report of a child whose turn ended without an outcome.
     async fn lost(&self, error: &str) -> api::Report {
         let _ = self.child.handle.shutdown().await;
-        let changes = self.changes + self.uncollected_changes();
+        let changes = self.changes + self.uncollected_changes().await;
         let work = self.child.execution.partial.lock().expect("partial");
         api::Report {
             changes,
@@ -287,8 +287,8 @@ impl Watch<'_> {
     }
 
     /// The report of a child whose actor is down: its answer, or what is left of work that did not finish.
-    fn report(&self, outcome: &TurnOutcome) -> api::Report {
-        let changes = self.changes + self.uncollected_changes();
+    async fn report(&self, outcome: &TurnOutcome) -> api::Report {
+        let changes = self.changes + self.uncollected_changes().await;
         let work = self.child.execution.partial.lock().expect("partial");
         let answer = self.without_notes(&outcome.final_assistant_text);
         let error = self.stopped.map(str::to_owned).or_else(|| self.failure.clone()).or_else(|| {
@@ -320,11 +320,15 @@ impl Watch<'_> {
     }
 
     /// File changes of tools that ended after the actor stopped collecting. Read them after its shutdown.
-    fn uncollected_changes(&self) -> usize {
-        if !self.saved.recipe.settings.native_claude {
+    async fn uncollected_changes(&self) -> usize {
+        if !self.saved.recipe.settings.calls_tools_itself() {
             return 0;
         }
-        let late = self.registry.bridge_mcp().take_completed(&self.saved.child_id);
+        let mcp = self.registry.bridge_mcp();
+        // Once the child has its report, a rewind may restore the files: no tool may write after that.
+        mcp.retire_subagent_turn(&self.saved.child_id);
+        self.child.execution.activity.wait_inactive().await;
+        let late = mcp.take_completed(&self.saved.child_id);
         late.into_iter().map(|(_, _, result)| result.applied_file_changes).sum()
     }
 

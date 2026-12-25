@@ -40,8 +40,8 @@ pub(in crate::runtime_bridge) struct ChildRun<'a> {
     pub tier: Tier,
     pub thinking: ThinkingLevel,
     pub features: &'a HarnessFeatures,
-    /// The settings of a child with an actor of its own. The AGY command line has none.
-    pub api: Option<subagent::api::ChildSettings>,
+    /// The limits of the child, and the channel it runs on.
+    pub limits: subagent::api::ChildSettings,
     /// The job of a child in the background.
     pub job: Option<subagent_background::Job>,
 }
@@ -53,13 +53,12 @@ impl ChildRun<'_> {
             ("tier", json!(self.tier)),
             ("thinking", json!(self.thinking)),
             ("explicit_model", json!(format!("{}/{}", self.provider, self.model))),
-            ("child_mode", json!(if self.api.is_some() { "api" } else { "bridge" })),
             ("readonly", json!(readonly)),
             ("brief", json!(brief.chars().take(2000).collect::<String>())),
             ("task_summary", json!(task_summary)),
+            ("api_child", json!(self.limits)),
         ];
-        let api = self.api.as_ref().map(|api| ("api_child", json!(api)));
-        settings.into_iter().chain(api).map(|(key, value)| (key.to_owned(), value)).collect()
+        settings.into_iter().map(|(key, value)| (key.to_owned(), value)).collect()
     }
 }
 
@@ -160,7 +159,6 @@ pub(in crate::runtime_bridge) fn touch_resumed_child_session(
         let stored: String =
             tx.query_row("SELECT settings_json FROM session WHERE id=?1 AND state<>'deleted'", [&sid], |r| r.get(0))?;
         let mut settings: Settings = serde_json::from_str(&stored).unwrap_or_default();
-        settings.remove("api_child");
         settings.extend(news);
         let name = settings.get("subagent_name").and_then(Value::as_str).map(str::to_owned);
         let name = name.unwrap_or_else(|| legacy_child_name(&sid));

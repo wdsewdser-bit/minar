@@ -10,6 +10,8 @@ pub(in crate::runtime_bridge) struct Execution {
     pub resident: bool,
     pub team_lead: bool,
     pub activity: ToolActivity,
+    /// The model lives in a program that calls the tools itself, through the MCP server.
+    pub calls_tools_itself: bool,
     pub claude: Option<ClaudeChild>,
     /// Its first window begins with the prompt of its parent.
     pub inherits_prompt: bool,
@@ -98,7 +100,7 @@ impl Execution {
         partial: SubagentPartialState,
     ) -> Self {
         let (settings, team) = (recipe.settings, recipe.team_job.is_some());
-        let claude = settings.native_claude.then_some(ClaudeChild {
+        let claude = settings.is_claude().then_some(ClaudeChild {
             team,
             team_resume: recipe.team_resume,
             max_rollovers: settings.max_rollovers,
@@ -111,6 +113,7 @@ impl Execution {
             resident,
             team_lead: recipe.team_lead,
             activity: ToolActivity::default(),
+            calls_tools_itself: settings.calls_tools_itself(),
             claude,
             inherits_prompt: recipe.fork_prefix.is_some(),
             partial: Mutex::new(partial),
@@ -145,7 +148,7 @@ impl Execution {
                 partial.finish_step_text();
                 registry.child_cache_new_window(id);
             }
-            ModelEvent::RequestCacheUsage { cache_read_tokens, cache_write_tokens } if self.claude.is_some() => {
+            ModelEvent::RequestCacheUsage { cache_read_tokens, cache_write_tokens } if self.calls_tools_itself => {
                 registry.child_cache_request_usage(id, *cache_read_tokens, *cache_write_tokens);
             }
             ModelEvent::PartialUsage { usage } => {

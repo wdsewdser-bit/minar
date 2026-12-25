@@ -249,19 +249,13 @@ async fn steer_hands_off_a_script_that_already_wrote_a_file() {
         Ok(rows.map(|r| r.unwrap()).collect())
     }).unwrap();
     assert_eq!(journalled, ["pre.txt", "post.txt"]);
-    f.until("the checkpoint of the turn", || f.events(&sid, "checkpoint.sealed").len() == 3).await;
-    // The wake turn has sealed its checkpoint; the session may need a moment more to go idle.
-    tokio::time::timeout(Duration::from_secs(30), async {
-        for attempt in 0.. {
-            match f.service.session_context_mutate(&f.admin, "session.revert", command(&format!("undo-script-{attempt}"), json!({
-                "session_id":sid,"target_checkpoint_id":checkpoint,"expected_seq":f.seq(&sid),"mode":"files_only"
-            }))).await {
-                Ok(_) => break,
-                Err(error) if error.message == "SESSION_BUSY" => tokio::time::sleep(Duration::from_millis(10)).await,
-                Err(error) => panic!("revert failed: {error:?}"),
-            }
-        }
-    }).await.expect("the session never went idle");
+    f.at_rest(&sid).await;
+    assert_eq!(f.events(&sid, "checkpoint.sealed").len(), 3);
+    let undo = json!({
+        "session_id":sid, "target_checkpoint_id":checkpoint, "expected_seq":f.seq(&sid), "mode":"files_only"
+    });
+    let undo = command("undo-script", undo);
+    f.service.session_context_mutate(&f.admin, "session.revert", undo).await.unwrap();
     assert!(!root.join("pre.txt").exists(), "the write made before the steer is reverted with the job");
     assert!(!root.join("post.txt").exists(), "the write made after the steer is reverted with the job");
 }

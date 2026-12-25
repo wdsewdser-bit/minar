@@ -314,7 +314,10 @@ where
             Boundary::NativeStep => !cancelled,
             Boundary::Refused => !cancelled && self.features.enable_skeletal_handoff,
             Boundary::Tools | Boundary::Notes if self.is_claude_window(provider) => false,
-            Boundary::Tools | Boundary::Notes => limit.is_some() || (!cancelled && self.owns_tool_loop(turn)),
+            Boundary::Tools => limit.is_some() || (!cancelled && self.owns_tool_loop(turn)),
+            // The answer of a native run has the text of many requests, so its notes ask for nothing: its model has a
+            // tool for that.
+            Boundary::Notes => limit.is_some() && self.owns_tool_loop(turn),
         };
         if !can_change {
             return None;
