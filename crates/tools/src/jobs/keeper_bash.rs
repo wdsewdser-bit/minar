@@ -159,24 +159,9 @@ impl JobRegistry {
         assert!(self.keeper_processes.set(host).is_ok(), "keeper processes configured twice");
     }
 
-    /// Foreground bridge `bash` calls in a keeper-managed durable session also spawn
-    /// inside the keeper process broker so soft-wait/steer/hot-deploy promotion can
-    /// hand off the live process tree and byte cursors without killing the command
-    /// or stalling `-Hot` drain up to 600s.
-    pub fn keeper_for_promotable_bash(&self, id: &JobId) -> Option<Arc<dyn KeeperProcesses>> {
-        let host = self.keeper_processes.get()?;
-        if !self.has_durable_owner() {
-            return None;
-        }
-        self.jobs.lock().unwrap().get(id.as_str()).filter(|e| {
-            e.record.kind == JobKind::Exec
-                && e.origin_run.is_some()
-                && e.call_id.is_some()
-                && e.cancel.execution.is_some()
-        })?;
-        Some(host.clone())
-    }
-
+    /// The keeper, if it is to run this command: one asked to run in the background, and in a session that outlives this
+    /// process also one that a bridge waits for. Such a command can move to the background, or to the next server during
+    /// a hot switch, without being ended.
     pub(crate) fn keeper_for_bash(&self, id: &JobId) -> Option<&Arc<dyn KeeperProcesses>> {
         let host = self.keeper_processes.get()?;
         let durable = self.has_durable_owner();
@@ -318,7 +303,6 @@ mod routing_tests {
         let local = jobs.register_foreground_job(JobKind::Exec, "test", CancelToken::new());
         jobs.set_keeper_processes(Arc::new(Keeper));
         assert!(jobs.keeper_for_bash(&id).is_none());
-        assert!(jobs.keeper_for_promotable_bash(&id).is_none());
         jobs.jobs.lock().unwrap().get_mut(id.as_str()).unwrap().background = true;
         assert!(jobs.keeper_for_bash(&id).is_none(), "non-durable or unpromotable bridge job keeps local fast path");
         jobs.jobs.lock().unwrap().get_mut(id.as_str()).unwrap().explicit_background = true;
@@ -335,12 +319,9 @@ mod routing_tests {
         let fg_id = managed
             .admit_bridge_call(JobKind::Exec, "cargo test".into(), fg_cancel, "run-1", &CallId::new("call-bash-1"))
             .unwrap();
-        assert!(managed.keeper_for_promotable_bash(&fg_id).is_some());
         assert!(managed.keeper_for_bash(&fg_id).is_some());
-        assert!(managed.keeper_for_promotable_bash(&fg_id).is_some());
         let unmanaged_fg = managed.register_foreground_job(JobKind::Exec, "local", CancelToken::new());
         assert!(managed.keeper_for_bash(&unmanaged_fg).is_none());
-        assert!(!managed.keeper_for_promotable_bash(&unmanaged_fg).is_some());
     }
 
     struct StatefulKeeper {
@@ -452,7 +433,7 @@ mod routing_tests {
                 &CallId::new("call-fg-bash"),
             )
             .unwrap();
-        assert!(jobs.keeper_for_promotable_bash(&bash_id).is_some());
+        assert!(jobs.keeper_for_bash(&bash_id).is_some());
         let mut kb = KeeperBash::start_nested(
             dir.path(),
             "echo test",
@@ -507,7 +488,6 @@ mod routing_tests {
                 &CallId::new("call-fg-rc"),
             )
             .unwrap();
-        assert!(jobs.keeper_for_promotable_run_code(&rc_id).is_some());
         assert!(jobs.keeper_for_promotable_run_code(&rc_id).is_some());
         let _rc_guard = rc_exec.start_until(Instant::now() + Duration::from_secs(60));
 
