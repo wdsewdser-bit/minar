@@ -2,10 +2,9 @@
 
 use super::*;
 
-/// 兜底摘要的字符预算：一半留给原任务，一半留给最近的进展。
 /// Character budget of the fallback summary: half for the original task, half for the latest progress.
 const FALLBACK_SUMMARY_CHARS: usize = 8000;
-/// 兜底摘要读取的最近事件条数 / How many recent events the fallback summary reads.
+/// How many recent events the fallback summary reads.
 const FALLBACK_RECENT_EVENTS: usize = 48;
 const FALLBACK_GAP_MARKER: &str = "[… earlier entries omitted …]";
 
@@ -48,7 +47,6 @@ pub(crate) fn build_child_history_fallback_summary(
         }
     } else {
         let sid = child_id.to_owned();
-        // 只读首条消息（原任务）和最近若干条：子会话可能有上万条工具事件。
         // Read only the first message (the original task) and the newest entries: a child can hold tens of thousands of tool events.
         if let Ok((first, mut recent)) = store.read_with(move |c| {
             let mut first: Option<(i64, String, String)> = None;
@@ -69,14 +67,13 @@ pub(crate) fn build_child_history_fallback_summary(
             }
             Ok((first, recent))
         }) {
-            // 多取的一条只用来判断更早处是否还有内容 / The extra row only tells whether anything older exists.
+            // The extra row only tells whether anything older exists.
             let dropped: Option<i64> = if recent.len() > FALLBACK_RECENT_EVENTS { recent.pop().map(|r| r.0) } else { None };
             recent.reverse();
             let oldest = recent.first().map(|r| r.0);
             let lead_seq = first.as_ref().map(|l| l.0);
             let lead = first.filter(|f| oldest.is_none_or(|seq| f.0 < seq));
             gap_after_first = dropped.is_some_and(|seq| lead.as_ref().is_none_or(|l| l.0 != seq));
-            // 首条是派给子代理的任务，实际常有几千字，给它预算的一半；其余消息仍按 1000 字截。
             // The first message is the brief, often several thousand characters: it may take half the budget; later messages keep the 1000 cap.
             for (seq, etype, raw) in lead.into_iter().chain(recent) {
                 let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
@@ -109,7 +106,6 @@ pub(crate) fn build_child_history_fallback_summary(
     fit_fallback_summary(&parts, gap_after_first, FALLBACK_SUMMARY_CHARS)
 }
 
-/// 落库的定稿消息正文在 content_ref 指向的 blob 里；只有少数事件内联 text。
 /// A stored finalized message keeps its body in the content_ref blob; only some events inline the text.
 pub(in crate::runtime_bridge) fn finalized_text(store: &Store, event: &Value) -> String {
     if let Some(text) = event["text"].as_str() {
@@ -144,7 +140,6 @@ fn fallback_excerpt(text: &str, cap: usize) -> String {
     excerpt
 }
 
-/// 超出预算时保留首条（原任务）并从最新的往回装，中间标出省略：重开的子代理最需要知道任务是什么、上次停在哪。
 /// Over budget, keep the first entry (the original task) and fill backwards from the newest, marking the cut:
 /// a resumed subagent most needs the task and where the last attempt stopped.
 fn fit_fallback_summary(parts: &[String], gap_after_first: bool, budget: usize) -> String {

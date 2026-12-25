@@ -2,7 +2,8 @@
 
 use super::*;
 
-// D0: run_code v2 行为范式说明里的每个示例也在真实沙箱和宿主工具上跑一遍，并校验三套 Schema 一致性。
+// D0: every example in the description of run_code v2 runs in the real sandbox with the real host tools too, and the
+// three schemas agree.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_run_code_host_evidence_slice_enforces_session_ownership_bounds_and_integrity() {
     let f = Fixture::new();

@@ -117,7 +117,7 @@ impl CommandCache {
                 let scopes = serde_json::from_value(params.get("scopes").cloned().ok_or_else(Error::invalid)?)?;
                 let ttl = params.get("ttl_seconds").and_then(Value::as_i64).ok_or_else(Error::invalid)?;
                 let (code, expires) = server.auth.create_pair(device, scopes, ttl, now, Some(record))?;
-                // 手输短码 8 位 40 bit，一次性且短期；URL 片段不进请求行与日志 / 8-char one-shot code; the URL fragment never reaches the request line or logs.
+                // 8-char one-shot code; the URL fragment never reaches the request line or logs.
                 server.phone_pair_info(&code, expires)
             }
             "device.revoke" => {

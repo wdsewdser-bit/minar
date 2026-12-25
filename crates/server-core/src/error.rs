@@ -48,7 +48,7 @@ impl Error {
     pub fn not_found() -> Self {
         Self::rpc(-32004, "NOT_FOUND")
     }
-    /// 根管理员设备（auth.key）受保护 / The root administrator device bound to auth.key is protected.
+    /// The root administrator device bound to auth.key is protected.
     pub fn protected() -> Self {
         Self::rpc(-32014, "LOCAL_ADMIN_PROTECTED")
     }
@@ -94,7 +94,7 @@ impl IntoResponse for Error {
     }
 }
 
-/// 请求入口分类，随请求扩展传给处理器 / Ingress classification carried in request extensions.
+/// Ingress classification carried in request extensions.
 #[derive(Clone, Copy)]
 pub struct Ingress {
     pub lan: bool,

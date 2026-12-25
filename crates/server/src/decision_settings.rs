@@ -151,7 +151,8 @@ impl ProviderRegistry {
         Ok(self.decision_get())
     }
 
-    /// 统计近 N 轮 prefetch.outcome 净收益；为负时自动将决策 API 分流降级为关闭（low），并写事件与持久化状态。
+    /// Adds up what the prefetch of the last N turns saved (prefetch.outcome). Below zero the decision API is switched
+    /// off for it (low); an event and the stored state say so.
     pub fn check_prefetch_auto_off(&self, session_id: &str, input_id: Option<&str>) -> Option<PrefetchAutoOffStatus> {
         let current = self.decision.stored_config();
         if current.prefetch_backend != "gemini" || current.prefetch_auto_off_window == 0 {
@@ -177,7 +178,7 @@ impl ProviderRegistry {
             })
             .ok()?;
         let summary = crate::prefetch_outcome::summarize_recent_outcomes(&payloads);
-        // 样本太少时一两轮未命中就会误关，至少攒够 min(窗口, 20) 轮再判断。
+        // With few samples one or two misses would switch it off, so it waits for at least min(window, 20) turns.
         let min_samples = current.prefetch_auto_off_window.clamp(1, 20);
         if summary.samples < min_samples || summary.net >= 0 {
             return None;

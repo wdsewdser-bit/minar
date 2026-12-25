@@ -49,7 +49,7 @@ impl BridgeMcpServer {
         Ok(token)
     }
 
-    /// 会话关闭或归档时注销凭证，阻止旧 token 继续调用工具。
+    /// Takes the credentials back when a session closes or is archived, so that an old token calls no more tools.
     pub fn unregister_session(&self, session_id: &str) {
         let removed = self.inner.sessions.lock().expect("mcp_sessions").remove(session_id);
         if let Some(reg) = removed {
@@ -76,7 +76,7 @@ impl BridgeMcpServer {
         }
     }
 
-    /// 获取当前会话的 `(HARNESS_MCP_ENDPOINT, HARNESS_MCP_TOKEN)` 与工作区路径。
+    /// The `(HARNESS_MCP_ENDPOINT, HARNESS_MCP_TOKEN)` of this session and the path of its workspace.
     pub fn session_env(&self, session_id: &str) -> Result<(String, String, PathBuf), String> {
         let endpoint = self.ensure_started()?;
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");

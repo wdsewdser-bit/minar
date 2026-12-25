@@ -134,7 +134,7 @@ async fn ping_flood_without_reading_cannot_prevent_revocation_shutdown() {
     let (mut sink, reader) = ws.split();
     let (ready, ready_rx) = tokio::sync::oneshot::channel();
     let (stop, mut stopped) = tokio::sync::oneshot::channel();
-    // 保留 reader 但绝不读取；控制帧输出最终受客户端接收窗口背压 / Keep reader alive but never read: control output eventually hits receive-window backpressure.
+    // Keep reader alive but never read: control output eventually hits receive-window backpressure.
     let writer = tokio::spawn(async move {
         let mut ready = Some(ready);
         for i in 0..100_000 {

@@ -28,11 +28,10 @@ pub(super) fn reminder(level: u8, tokens: u64, limit: u64, can_switch: bool) -> 
     format!("Context {}% ({tokens}/{limit} input tokens). {advice}", tokens.saturating_mul(100) / limit.max(1))
 }
 
-/// 记忆塔把同一正文放进钉住项、消息索引和抽骨对话流；换窗提示只保留第一次出现的长行。
 /// The tower repeats pinned bodies and notes across tiers; the handoff prompt keeps each long line once.
 pub(super) fn dedupe_tower(text: &str) -> String {
     const LONG: usize = 40;
-    // 去掉各层不同的行首标记后比较正文 / Compare bodies without the per-tier line markers.
+    // Compare bodies without the per-tier line markers.
     fn body(line: &str) -> usize {
         let after = |start: usize, mark: &str| line[start..].find(mark).map(|at| start + at + mark.len());
         if line.starts_with("- 事务笔记 (<note:") {

@@ -110,7 +110,6 @@ impl ProviderRegistry {
         p
     }
 
-    /// 订阅通道且会话有待唤醒 quota_wait 时，返回距唤醒（重置+90s）的秒数；按量通道恒为 None。
     /// Seconds until the session's pending subscription quota wake; always None for metered API providers.
     pub(crate) fn keeper_quota_wake(&self, req: &PreparedRequest) -> Option<u64> {
         let id = req.session_id.as_str();
@@ -125,7 +124,6 @@ impl ProviderRegistry {
         }
     }
 
-    /// 子代理是否要为额度重置保留缓存（即使它是后台派发的）。
     /// Whether a finished child's cache must be held for a quota reset, even for a background dispatch.
     pub(crate) fn child_quota_held(&self, id: &str) -> bool {
         let request = self.cache_keepalive.children.lock().expect("children").get(id).map(|b| b.request.clone());

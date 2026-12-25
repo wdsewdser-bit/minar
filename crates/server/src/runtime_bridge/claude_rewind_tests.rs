@@ -106,7 +106,7 @@ if(r.op==='send_turn'||r.op==='rewind'){
         .await
         .unwrap();
     until("the stopped turn to finish", || f.events(&sid, "run.finished").len() >= 3).await;
-    // 停止后模拟桥接进程回收，保留未 ACK 的已接受激活 / Reap bridge after stop; retain the unacknowledged accepted activation.
+    // Reap bridge after stop; retain the unacknowledged accepted activation.
     bridge.close_session(&sid);
     assert!(bridge.claude_session_id(&sid).is_none());
     if missing_after_stop {

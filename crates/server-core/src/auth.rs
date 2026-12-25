@@ -1,4 +1,4 @@
-//! 精确来源校验、哈希凭据和一次性配对 / Exact origins, hashed credentials and one-shot pairing.
+//! Exact origins, hashed credentials and one-shot pairing.
 use crate::{Error, Ingress, Result};
 use axum::http::{HeaderMap, Uri};
 use harness_store::{Store, StoreError};
@@ -18,7 +18,7 @@ pub use key_file::load_or_create_key;
 use pair_code::pair_hash;
 pub use pair_code::{canonical_pair_code, format_pair_code, random_pair_code, PAIR_CODE_ALPHABET};
 
-/// 只为网页导航协商 HTML，API 永远返回 JSON / HTML only for page navigation; APIs remain JSON.
+/// HTML only for page navigation; APIs remain JSON.
 pub fn rejection_response(
     method: &axum::http::Method,
     path: &str,
@@ -42,14 +42,14 @@ pub fn rejection_response(
 }
 
 pub const TOKEN_DOMAIN: &[u8] = b"harness.device-token.v1\0";
-/// auth.key 对应的根设备 id / Root device id bound to auth.key.
+/// Root device id bound to auth.key.
 pub const LOCAL_ADMIN_ID: &str = "local-admin";
 pub fn cookie_name(headers: &HeaderMap) -> Result<String> {
     let host = single(headers, "host")?.unwrap_or("127.0.0.1:8787");
     let authority: axum::http::uri::Authority = host.parse().map_err(|_| Error::forbidden())?;
     Ok(format!("harness_session_{}", authority.port_u16().unwrap_or(80)))
 }
-/// 浏览器凭据滑动保留 400 天 / Sliding browser credential lifetime: 400 days.
+/// Sliding browser credential lifetime: 400 days.
 pub const COOKIE_MAX_AGE: i64 = 400 * 24 * 60 * 60;
 pub const COOKIE_RENEW_MS: i64 = 24 * 60 * 60 * 1000;
 pub const ALL_SCOPES: [DeviceScope; 5] =
@@ -85,12 +85,12 @@ pub fn constant_time_eq_opt(actual: Option<&str>, expected: &str) -> bool {
 fn valid_secret(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-/// 只认回环 Origin 的本机主密钥通道 / Master key channel is loopback-origin only.
+/// Master key channel is loopback-origin only.
 pub fn is_loopback_origin(origin: &str) -> bool {
     let Some(rest) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else {
         return false;
     };
-    // 去掉端口，方括号形式保留 IPv6 / Strip the port, keeping bracketed IPv6 intact.
+    // Strip the port, keeping bracketed IPv6 intact.
     let host = if let Some(tail) = rest.strip_prefix('[') {
         tail.split(']').next().map(|h| format!("[{h}]"))
     } else {
@@ -99,14 +99,14 @@ pub fn is_loopback_origin(origin: &str) -> bool {
     host.as_deref().is_some_and(|h| matches!(h, "127.0.0.1" | "localhost" | "[::1]"))
 }
 
-/// 不信任转发头；远程入口必须显式登记 HTTPS Origin / Never trust forwarded headers; remote origins must use HTTPS.
+/// Never trust forwarded headers; remote origins must use HTTPS.
 #[derive(Clone)]
 pub struct Allowlist {
     hosts: Vec<String>,
     origins: Vec<String>,
 }
 impl Allowlist {
-    /// 默认回环别名，精确保留端口 / Default loopback aliases with exact ports.
+    /// Default loopback aliases with exact ports.
     pub fn add_loopback(port: u16, hosts: &mut Vec<String>, origins: &mut Vec<String>) {
         for host in ["127.0.0.1", "localhost", "[::1]"] {
             hosts.push(format!("{host}:{port}"));
@@ -136,7 +136,7 @@ impl Allowlist {
             let scheme = u.scheme_str().ok_or_else(Error::invalid)?;
             let a = u.authority().ok_or_else(Error::invalid)?;
             let local = matches!(a.host(), "127.0.0.1" | "localhost" | "[::1]");
-            // 明文 http 仅限回环与 RFC1918 局域网地址；公网仍强制 https / Cleartext http is loopback or RFC1918 LAN only.
+            // Cleartext http is loopback or RFC1918 LAN only.
             let lan = crate::lan::is_private_lan_host(a.host());
             if a.as_str().contains('@')
                 || o != &format!("{scheme}://{a}")
@@ -147,7 +147,7 @@ impl Allowlist {
         }
         Ok(Self { hosts, origins })
     }
-    /// 只读会话 GET 的浏览器同源证明 / Browser same-origin evidence only for the read-only session GET.
+    /// Browser same-origin evidence only for the read-only session GET.
     pub fn check_session_get(&self, h: &HeaderMap) -> Result<()> {
         if self.check(h)?.is_some() {
             return Ok(());
@@ -252,7 +252,7 @@ pub struct RecordedCommand {
     pub at: i64,
 }
 
-// 审计事件与设备变更同事务提交 / Audit events commit atomically with device changes.
+// Audit events commit atomically with device changes.
 macro_rules! device_event {
     ($tx:expr,$event:expr,$id:expr,$action:expr,$scopes:expr,$at:expr) => {{
         $tx.execute("UPDATE stream SET last_seq=last_seq+1 WHERE id='global'",[])?;
@@ -265,7 +265,7 @@ macro_rules! record_command {
         if let Some(c)=$command {$tx.execute("INSERT INTO command_dedupe(device_id,command_id,method,params_hash,accepted_result_json,accepted_gseq,created_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7)",(c.device_id,c.id,c.method,c.hash,$result,$gseq,c.at))?;}
     };
 }
-/// 根设备不可被普通撤销；轮换 auth.key 属于手工运维 / The root device cannot be revoked; rotating auth.key is manual.
+/// The root device cannot be revoked; rotating auth.key is manual.
 fn reject_root_revoke(id: &str) -> Result<()> {
     if id == LOCAL_ADMIN_ID {
         Err(Error::protected())
@@ -329,7 +329,7 @@ impl Auth {
     pub fn new(store: Store) -> Self {
         Self { store, connections: Arc::default(), local_login: Arc::default(), pair_attempts: Arc::default() }
     }
-    /// 根身份只用于服务端生成配对码 / Root identity only for server-generated pairing grants.
+    /// Root identity only for server-generated pairing grants.
     pub fn local_admin(&self) -> Result<Device> {
         let (id, label, scopes, auth_revision, created_at_ms, expires_at_ms, revoked_at_ms) =
             self.store.read_with(|c| Ok(c.query_row(
@@ -346,7 +346,7 @@ impl Auth {
             revoked_at_ms,
         })
     }
-    /// 只在内存保存域分离哈希；重新签发会替换旧链接 / Memory-only domain-separated hash; reissue replaces the old link.
+    /// Memory-only domain-separated hash; reissue replaces the old link.
     pub fn issue_local_login(&self, at: i64) -> Result<String> {
         let token = random_secret()?;
         let expires = at.checked_add(60_000).ok_or_else(Error::invalid)?;
@@ -354,7 +354,7 @@ impl Auth {
             Some((digest(b"harness.local-login.v1\0", &token), expires));
         Ok(token)
     }
-    /// 入口由监听器决定，拒绝远程请求时不消费令牌 / Listener decides ingress; remote rejection does not burn the token.
+    /// Listener decides ingress; remote rejection does not burn the token.
     pub fn consume_local_login(
         &self,
         token: &str,
@@ -378,7 +378,7 @@ impl Auth {
         }
         self.login_local_browser(browser, at)
     }
-    /// 标识不是登录凭据：调用方仍须验证真实回环入口 / The identifier is not a credential; callers must enforce loopback ingress.
+    /// The identifier is not a credential; callers must enforce loopback ingress.
     pub fn login_local_browser(&self, browser: Option<&str>, at: i64) -> Result<(PairGrant, String, String)> {
         let actor = self.local_admin()?;
         actor.require(DeviceScope::Manage)?;
@@ -397,7 +397,7 @@ impl Auth {
         let (id, browser, reused) = self.store.write_with(move |tx, _| {
             if !is_current(tx, &actor, at)? { return Err(StoreError::InvalidArgument("administrator authorization changed".into())); }
             let id = digest(b"harness.local-browser.v1\0", &browser);
-            // 撤销/过期只允许新建身份，绝不清除原记录的撤销标记 / Never resurrect a revoked or expired identity.
+            // Never resurrect a revoked or expired identity.
             let reusable: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?2))", (&id, at), |r| r.get(0))?;
             let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1)", [&id], |r| r.get(0))?;
             let (id, browser) = if exists && !reusable {
@@ -412,7 +412,7 @@ impl Auth {
             device_event!(tx, event_id, &id, if reusable { "reauthenticated" } else { "paired" }, ALL_SCOPES, at);
             Ok((id, browser, reusable))
         })?;
-        // 旧令牌和已连接会话一并失效 / Invalidate the old token and connected sessions together.
+        // Invalidate the old token and connected sessions together.
         if reused {
             if let Some(sender) = self.connections.lock().expect("connection registry").remove(&id) {
                 sender.send_replace(true);
@@ -457,7 +457,7 @@ impl Auth {
         }
         Ok((PairGrant { device_id: id, scopes: ALL_SCOPES.to_vec(), expires_at_ms: None, token: None }, token))
     }
-    /// 每设备每天至多续期一次，持久化节流跨重启生效 / Persisted per-device daily throttle survives restarts.
+    /// Persisted per-device daily throttle survives restarts.
     pub fn renew_cookie(&self, headers: &HeaderMap, ingress: Ingress, at: i64) -> Result<Option<String>> {
         let token = cookie(headers)?.ok_or_else(Error::unauthenticated)?;
         let device = self.cookie_session(headers, ingress, at)?;
@@ -500,7 +500,7 @@ impl Auth {
             return Err(Error::forbidden());
         }
         let token = if origin.is_some() {
-            // 浏览器只认 Cookie，Bearer 不能覆盖它 / Browser credentials are cookie-only, never Bearer.
+            // Browser credentials are cookie-only, never Bearer.
             if single(headers, "authorization")?.is_some() {
                 return Err(Error::forbidden());
             }
@@ -511,7 +511,7 @@ impl Auth {
         };
         self.by_token_for_ingress(&token, ingress, at)
     }
-    /// 仅给经过同源检查的只读 GET 使用，不给无 Origin 的 RPC 使用 / Only for same-origin-validated read-only GET, never Origin-less RPC.
+    /// Only for same-origin-validated read-only GET, never Origin-less RPC.
     pub fn cookie_session(&self, headers: &HeaderMap, ingress: Ingress, at: i64) -> Result<Device> {
         if single(headers, "authorization")?.is_some() {
             return Err(Error::forbidden());
@@ -549,7 +549,7 @@ impl Auth {
             Err(Error::unauthenticated())
         }
     }
-    /// 活跃吊销监听数，用于诊断及不读取客户端的关闭回归 / Active revocation listeners for diagnostics and no-read client shutdown regression.
+    /// Active revocation listeners for diagnostics and no-read client shutdown regression.
     pub fn connection_count(&self, device: &Device) -> usize {
         self.connections.lock().expect("connection registry").get(&device.id).map_or(0, watch::Sender::receiver_count)
     }
@@ -702,8 +702,6 @@ impl Auth {
         Ok((PairGrant { device_id: id, scopes, expires_at_ms: None, token: None }, token))
     }
     pub fn csrf(&self, device: &Device) -> String {
-        // 种子由已持久化的主密钥派生（不另存第二份秘密），热切到新进程后旧页面的令牌仍然有效。
-        // 未调用 init_csrf_seed（如测试）时退回进程内随机种子。
         // Seed derived from the persisted master key (no second stored secret) so tokens survive a hot switch;
         // falls back to a per-process random seed when init_csrf_seed was not called (tests).
         let seed = CSRF_SEED.get_or_init(|| random_secret().expect("OS entropy unavailable"));
@@ -713,7 +711,6 @@ impl Auth {
 
 static CSRF_SEED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// 启动时（冷启动和热切都要）用主密钥初始化 CSRF 种子；只生效一次。
 /// Initialise the CSRF seed from the master key at startup (cold and hot); first call wins.
 pub fn init_csrf_seed(master_key: &str) {
     let _ = CSRF_SEED.set(csrf_seed_from_key(master_key));

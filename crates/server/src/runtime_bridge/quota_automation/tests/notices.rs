@@ -138,7 +138,6 @@ async fn account_switch_withdraws_the_queued_old_wrap_even_if_its_wait_was_rejec
     f.shutdown().await;
 }
 
-/// 一条 AGY 通道，账号额度由 PerAccount 回答；`open` 时会话里有一个正在运行的 AGY 回合。
 /// An AGY route whose quota PerAccount answers; with `open` the session has a running AGY turn.
 fn agy_route(f: &Fixture, accounts: &[&str]) -> (String, Arc<AgyBridge>, Arc<crate::usage::tests::PerAccount>) {
     let registry = &f.service.registry;
@@ -180,7 +179,7 @@ async fn agy_quota_is_probed_only_while_an_agy_turn_is_open() {
     rt.quota_tick(auth::now_ms()).unwrap();
     bridge.query_usage().await.unwrap();
     assert_eq!(probes(), 1);
-    // 额度样本缓存几分钟；手动刷新不等它过期 / A sample is kept for minutes; a manual refresh does not wait for that.
+    // A sample is kept for minutes; a manual refresh does not wait for that.
     assert_eq!(rt.usage_get(json!({})).unwrap()["refreshing"], false);
     assert_eq!(rt.usage_get(json!({"refresh":true})).unwrap()["refreshing"], true);
     let _ = std::fs::remove_dir_all(rt.registry.agy_accounts.accounts_root());
@@ -200,7 +199,7 @@ async fn an_agy_account_with_a_spare_one_warns_without_telling_the_model_to_stop
     assert_eq!(f.events(&sid, "provider.warning").len(), 1);
     assert_eq!(wait_reset(&rt.store, &sid), None);
     assert!(rt.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
-    // 没有备用账号时照旧收尾并等重置 / Without a spare account it wraps up and waits for the reset as before.
+    // Without a spare account it wraps up and waits for the reset as before.
     accounts.delete_account("spare").unwrap();
     rt.quota_tick(now + 1).unwrap();
     assert!(wait_reset(&rt.store, &sid).is_some());

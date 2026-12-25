@@ -22,13 +22,13 @@ fn unrelated_history_empty_and_latest_subscriptions_do_not_read_event_bodies() {
     assert_eq!(r.subscription.metrics.decoded_bytes, 0);
     assert_eq!(r.notifications.len(), 1);
     bounded_batch(&r.subscription, &r.notifications);
-    // 校验游标失败必须早于正文预算判断 / Cursor validation must fail before any body budget check.
+    // Cursor validation must fail before any body budget check.
     history(&f, "s-a", 1, 1024 * 1024);
     latest.cursor.as_mut().unwrap().gseq = "2130".into();
     assert_eq!(err_code(f.begin(&f.admin, latest)), -32013);
 }
 
-// 真实 WS 方法识别、read scope 和分块上限 / Real WebSocket method recognition, read scope and chunk limit.
+// Real WebSocket method recognition, read scope and chunk limit.
 #[tokio::test]
 async fn message_content_is_advertised_and_readable() {
     let f = Fixture::new();
@@ -62,7 +62,7 @@ async fn message_content_is_advertised_and_readable() {
     running.stop().await;
 }
 
-// 投影后分页：多条普通 Blob 不能挤爆一页，300 KiB 单正文仍可推进 / Page expanded blobs and advance past a 300 KiB body.
+// Page expanded blobs and advance past a 300 KiB body.
 #[test]
 fn expanded_blobs_are_paged_and_an_oversized_body_stays_readable() {
     let f = Fixture::new();
@@ -138,7 +138,7 @@ fn expanded_blobs_are_paged_and_an_oversized_body_stays_readable() {
     assert!(f.server.dispatcher.message_content(json!({"session_id":"other","message_id":"large-2"})).is_err());
 }
 
-// 超长思考不能让在线、冷回放和历史页报 BUDGET_EXHAUSTED / Long reasoning must not exhaust live, replay or history budgets.
+// Long reasoning must not exhaust live, replay or history budgets.
 #[test]
 fn oversized_reasoning_is_deferred_and_fully_readable() {
     let f = Fixture::new();
@@ -300,7 +300,6 @@ fn filtered_pages_and_pending_messages_have_fixed_budgets() {
     assert!(resumed.metrics.rows_read < 100);
 }
 
-/// 行不合并时一页只用得上约一页的行；语句不能每页都按扫描上限取满再丢掉。
 /// When rows do not merge a page uses about a page of rows; the statement must not fetch the
 /// whole scan allowance for every page and throw it away.
 #[test]

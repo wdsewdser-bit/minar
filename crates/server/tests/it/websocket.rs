@@ -2,7 +2,7 @@
 
 use super::*;
 
-// 慢探针只占后台工作者，不占 WS select 循环 / A slow probe occupies a worker, never the WS select loop.
+// A slow probe occupies a worker, never the WS select loop.
 #[test]
 fn usage_refresh_does_not_block_same_socket_events_or_interrupt() {
     let mut f = Fixture::new();
@@ -164,7 +164,7 @@ async fn assert_usage_refresh_does_not_block(f: &mut Fixture) {
             break;
         }
     }
-    // 1 发 usage.get；2 在探针未完成时必须收到快照 / Request usage; receive snapshot while probe still hangs.
+    // Request usage; receive snapshot while probe still hangs.
     let res =
         tokio::time::timeout(Duration::from_secs(30), call(&mut ws, "usage", "usage.get", json!({}))).await.unwrap();
     assert_eq!(res["result"]["refreshing"], true);
@@ -176,7 +176,7 @@ async fn assert_usage_refresh_does_not_block(f: &mut Fixture) {
     })
     .await
     .unwrap();
-    // 3 推事件并发送中断；4 两者在同一连接都立刻可见 / Publish an event and interrupt; both arrive on the same socket promptly.
+    // Publish an event and interrupt; both arrive on the same socket promptly.
     f.append(&sid, "provider.warning", json!({"message":"usage concurrent event"}));
     ws.send(Message::text(json!({"jsonrpc":"2.0","id":"interrupt","method":"turn.interrupt","params":{"session_id":sid,"run_id":run_id,"command":{"id":"usage-interrupt","created_at_ms":auth::now_ms()}}}).to_string())).await.unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {

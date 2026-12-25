@@ -89,7 +89,7 @@ fn resume_events_during_replay_and_finalize_after_cut_are_exactly_once() {
     assert_eq!(event_gseq(&replay.notifications), vec![second]);
     assert_eq!(replay.notifications[1]["method"], "stream.snapshot");
     assert_eq!(replay.notifications.last().unwrap()["method"], "subscription.synced");
-    // 模拟旧补发帧还在网络排队时发生提交 / Commit while old replay frames are still queued on the network.
+    // Commit while old replay frames are still queued on the network.
     live(&f, "2", "complete");
     let third = f
         .server
@@ -397,7 +397,6 @@ fn a_listed_session_reaches_the_subscriptions_that_follow_the_global_stream() {
     assert!(only_session.notifications.iter().all(|m| m["params"]["type"] != "session.listed"));
 }
 
-// 回合 A 收尾只能清理 A 自己的活块，已自动启动的排队回合 B 的活块要保留（W17p2 r2 P2）。
 // Finalizing turn A clears only A's live block; the auto-started queued turn B keeps its snapshot.
 #[test]
 fn finalizing_one_turn_keeps_the_next_queued_turn_live_block() {

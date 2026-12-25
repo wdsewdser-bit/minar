@@ -2,8 +2,6 @@
 
 use super::*;
 
-/// 会话目录语句。每次目录轮询都会跑，事件表上的子查询必须走索引；计划由
-/// session_list_tests::directory_queries_use_event_indexes 守住。
 /// Directory statements run on every directory poll, so their event subqueries must stay
 /// index-only; session_list_tests::directory_queries_use_event_indexes guards the plan.
 pub(in crate::runtime_bridge) const SESSION_LIST_SQL: &str = "SELECT s.id, s.workspace_id, w.path_display, s.title, s.baseline_tier, s.active_tier, s.backend_id, s.model_id, s.state,
@@ -102,14 +100,12 @@ impl RuntimeService {
                     "last_event_gseq": last_event_gseq.to_string(),
                     "active_run_id": r.get::<_, Option<String>>(14)?,
                     "ultra": r.get::<_, bool>(15)?,
-                    // 侧栏按用户最后发言排序，助手输出不改变顺序 / Sidebar order follows the user's last message.
+                    // Sidebar order follows the user's last message.
                     "last_user_at_ms": r.get::<_, Option<i64>>(16)?,
                     "origin": r.get::<_, Option<String>>(17)?,
                 }));
             }
 
-            // 最近使用的目录：从所有未删除会话（含已归档）的 workspace 去重，
-            // 按最近活跃时间倒序；default 即使没有会话也保留。
             // Recent directories: dedupe workspaces of all non-deleted sessions (archived included),
             // newest activity first; default is retained even with no sessions.
             // Keep filesystem `Path::is_dir()` checks OUTSIDE this SQLite ReadPool closure so

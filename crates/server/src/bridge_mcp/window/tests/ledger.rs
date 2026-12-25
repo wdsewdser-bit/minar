@@ -122,7 +122,7 @@ async fn child_ledger_only_advances_on_changes_and_stall_survives_a_native_chang
     };
     assert!(turn.advances_ledger(&entry("in_progress", "read", "first")).unwrap(), "new task");
     record_auto_ledger(&turn, "bridge-ledger-a", "in_progress", "read");
-    // 只换措辞不算进展 / Rewording alone is not progress.
+    // Rewording alone is not progress.
     assert!(!turn.advances_ledger(&entry("in_progress", "read", "reworded")).unwrap());
     assert!(turn.advances_ledger(&entry("in_progress", "edit", "first")).unwrap(), "next_step");
     assert!(turn.advances_ledger(&entry("done", "read", "first")).unwrap(), "status");

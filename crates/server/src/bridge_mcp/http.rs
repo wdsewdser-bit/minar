@@ -26,7 +26,8 @@ pub(super) fn bind_fetch_listener<L>(
 }
 
 impl BridgeMcpServer {
-    /// 确保回环服务器在 `127.0.0.1:0` 上已启动并返回完整 URL（如 `http://127.0.0.1:54321/mcp/tool`）。
+    /// Starts the loopback server on `127.0.0.1:0` if it does not run yet, and returns the full URL, such as
+    /// `http://127.0.0.1:54321/mcp/tool`.
     pub fn ensure_started(&self) -> Result<String, String> {
         self.start_at(None)
     }

@@ -200,7 +200,6 @@ async fn actual_auth_failure_disables_provider_and_recheck_only_fetches_models()
     worker.join().unwrap();
 }
 
-// AGY 和 Claude 靠账号登录，没有密钥：一次登录失效不能写成“密钥过期”，也不能把整个供应商一直停用。
 // AGY and Claude sign in with an account: one failed sign-in is not an expired key and must not disable the provider for good.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_signed_out_account_is_reported_as_such_and_does_not_disable_its_provider() {
@@ -242,7 +241,7 @@ async fn a_signed_out_account_is_reported_as_such_and_does_not_disable_its_provi
     assert_eq!(stuck, 0, "nothing is left behind that a new sign-in would not clear");
 }
 
-// 原生 HTTP 401 必须经实际发送路径反馈，不仅是状态辅助函数 / Exercise auth feedback through a real native HTTP request.
+// Exercise auth feedback through a real native HTTP request.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_http_401_preserves_input_and_marks_provider_auth_invalid() {
     use std::io::Write;

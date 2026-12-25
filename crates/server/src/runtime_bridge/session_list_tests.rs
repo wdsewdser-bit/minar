@@ -556,7 +556,7 @@ async fn session_list_workspaces_follow_recent_activity_include_archived_and_mar
     assert_eq!(custom_item["session_count"], 1, "archived sessions still count");
     assert_eq!(custom_item["exists"], true);
 
-    // 子会话不在列表里，也不能计入目录的会话数 / Child sessions are not listed, so the directory must not count them either.
+    // Child sessions are not listed, so the directory must not count them either.
     let child = f
         .service
         .session_create(
@@ -602,7 +602,6 @@ async fn session_list_workspaces_follow_recent_activity_include_archived_and_mar
     let _ = older;
 }
 
-/// 线上曾因这两条语句对每个会话扫一遍事件再排序，一次目录请求近 1 秒并占满读池。
 /// These two statements once scanned and sorted every session's events, costing about a second
 /// per directory request and exhausting the read pool.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -631,8 +630,7 @@ async fn directory_queries_use_event_indexes() {
         let event_steps: Vec<&String> =
             plan.iter().filter(|step| step.contains(" e USING ") || step.contains("SCAN e")).collect();
         assert!(!event_steps.is_empty(), "{plan:#?}");
-        // 用户最后发言走 quota_recent_user_input 部分索引取 MAX（每会话一行）；活动时间走 event_stream_activity_at 直接取第一行；其余只读 event_stream_gseq 的索引页。
-        // 旧计划是按 stream_id 取出整个会话的事件行再排序（非覆盖的 event_stream_gseq）。
+        // The last message of the user is a MAX over the partial index quota_recent_user_input, one row for each session.
         // Activity reads the first row of event_stream_activity_at; everything else stays inside
         // event_stream_gseq. The old plan fetched every event row of the session and sorted it.
         for step in &event_steps {
@@ -647,7 +645,6 @@ async fn directory_queries_use_event_indexes() {
     }
 }
 
-/// 子代理列表每 5 秒取一次；它的事件查询只能按类型走索引，不能把整条流读一遍。
 /// The subagent list is fetched every 5 seconds; its event query must go through the type index
 /// and never read the whole stream.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

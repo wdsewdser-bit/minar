@@ -646,7 +646,6 @@ async fn revert_before_user_message_of_failed_run_after_window_change_succeeds()
     assert_ne!(unknown.message, "NOTHING_TO_REVERT");
 }
 
-// 配对设备确实没有 exec；仅文件/双回退拒绝不是供应商问题，不能放宽安全边界。
 // Paired phone scopes lack exec; file revert denial is real authorization, not provider health.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reverting_files_requires_exec_but_reverting_the_context_does_not() {

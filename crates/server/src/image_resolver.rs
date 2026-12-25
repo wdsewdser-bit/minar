@@ -37,7 +37,6 @@ pub fn native_images(
     let current = messages[..=last].iter().rposition(|m| m.role != Role::User).map_or(0, |i| i + 1);
     for (index, m) in messages.iter().enumerate().take(last + 1).skip(first) {
         for b in &m.blocks {
-            // 恢复的历史图片会落在新的用户消息里，必须写明来源，否则模型当成用户本次发送
             // Restored images travel inside the new user message, so each one states its origin.
             let refs: Vec<(&BlobRef, Option<String>)> = match b {
                 Block::Image { blob, .. } => vec![(blob, (index < current).then(|| {

@@ -72,7 +72,7 @@ async fn tier_set_on_other_tier_keeps_session_explicit_selection() {
         .await
         .unwrap();
     let handle = f.service.ensure_session(&sid).unwrap();
-    // 改绑无关的 low 档 / rebind the unrelated low tier
+    // Rebind the unrelated low tier
     f.service
         .tier_set(
             &f.admin,
@@ -167,7 +167,7 @@ async fn machine_feature_change_reaches_existing_sessions_that_did_not_override_
             (stored.image_ttl_turns, stored.enable_subagents, stored.handoff_force_percent),
             (ttl, false, Some(80))
         );
-        // 浏览器在建会话时固定；回合额度实时读机器级 / Fixed at creation; read live from the machine.
+        // Fixed at creation; read live from the machine.
         assert!(stored.enable_browser && stored.enable_turn_quota);
         if sid != &idle {
             let live = f.service.sessions.lock().unwrap()[sid.as_str()].features.lock().unwrap().clone();

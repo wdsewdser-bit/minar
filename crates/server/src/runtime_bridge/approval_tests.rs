@@ -195,7 +195,7 @@ fn permission_preview_shows_the_real_change_and_says_when_it_is_cut() {
     std::fs::write(ws.join("a.txt"), before).unwrap();
     let rev = harness_tools::files::compute_blake3(before.as_bytes()).1;
     let shown = |tool: &str, input: Value| tool_permission_preview(ws, tool, &input).as_str().unwrap().to_owned();
-    // 版本过期时算不出差异，也要看得到模型想改什么 / A stale edit still shows what was asked for.
+    // A stale edit still shows what was asked for.
     for rev in [rev.as_str(), "deadbeef"] {
         let diff = shown(
             "h.edit",

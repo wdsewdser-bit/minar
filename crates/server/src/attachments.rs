@@ -38,7 +38,7 @@ pub async fn upload(
     headers: HeaderMap,
     request: Request,
 ) -> Result<Response> {
-    // 先鉴权再读取请求体，未认证请求不能让服务端缓冲大块上传 / Authenticate before buffering the body.
+    // Authenticate before buffering the body.
     let auth_server = server.clone();
     let auth_headers = headers.clone();
     let device = crate::blocking(move || authenticate(&auth_server, &auth_headers, ingress, true)).await?;

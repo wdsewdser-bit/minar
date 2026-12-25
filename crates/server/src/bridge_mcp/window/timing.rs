@@ -196,7 +196,7 @@ impl WindowTurn {
         let tokens = args["tokens"].as_u64().ok_or("Invalid token count")?;
         let mut state = self.state.lock().await;
         if state.window.native != native {
-            // 同一 run 内换了原生会话也保留停滞计数 / Keep stall tracking across native changes within a run.
+            // Keep stall tracking across native changes within a run.
             state.window = Window {
                 native: native.into(),
                 run: self.run.clone(),
@@ -427,7 +427,7 @@ impl WindowTurn {
         )
     }
 
-    /// 硬上限或连续无进展 / The hard cap, or too many windows in a row without progress.
+    /// The hard cap, or too many windows in a row without progress.
     pub(super) fn child_must_stop(&self, state: &State) -> bool {
         self.rollover_budget.is_some_and(|limit| {
             state.rollovers >= limit
@@ -436,7 +436,7 @@ impl WindowTurn {
         })
     }
 
-    /// 子代理默认看不到剩余次数，接近硬上限或上一窗口无进展时才提醒 / Stay quiet until the cap is near or a window stalled.
+    /// Stay quiet until the cap is near or a window stalled.
     pub(super) fn child_rollover_warning(&self, rollovers: u64, window: &Window) -> Option<String> {
         let limit = self.rollover_budget?;
         let mut parts = Vec::new();

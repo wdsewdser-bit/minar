@@ -668,7 +668,7 @@ async fn websocket_large_baseline_chunks_sync_at_fixed_cut_then_deliver_concurre
     )
     .await;
     assert_eq!(acceptance["result"]["cut_gseq"], "80");
-    // 切点后立即提交；不能污染正在发送的快照 / Commit after the cut without contaminating the snapshot in flight.
+    // Commit after the cut without contaminating the snapshot in flight.
     live(&f, "2", "completed later");
     let finalized =
         f.server.dispatcher.commit(|s| Ok(append(s, "s-a", "message.finalized", json!({"message_id":"m-a"})))).unwrap();

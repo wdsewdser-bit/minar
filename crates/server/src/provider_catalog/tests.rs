@@ -317,7 +317,7 @@ fn agy_merge_and_persist_updates_config_json_and_preserves_existing_on_failure()
     let registry = ProviderRegistry::new(dispatcher);
     registry.configure_catalog(cfg_path.clone(), vec![agy.clone()]);
 
-    // 1. 假 agy models 输出：仅保留 gemini-4-* 并合并持久化 / Fake agy models output merges & persists gemini-4-* only.
+    // Fake agy models output merges & persists gemini-4-* only.
     let fake_output = "gemini-4-neon-high	Gemini 4 Neon (High)
 gemini-4-carbon-medium	Gemini 4 Carbon (Medium)
 gemini-4-argon-medium	Gemini 4 Argon (Medium)
@@ -337,7 +337,7 @@ claude-opus-5-5-low	Claude Opus 5.5 (Low)
     assert!(saved_models.iter().all(|id| !id.starts_with("gemini-4-argon-")));
     assert_eq!(saved_models, vec!["gemini-4-hydrogen-low", "gemini-4-neon-high", "gemini-4-carbon-medium",]);
 
-    // 2. 失败（解析为空）时不调用 persist_provider_models，现有列表不清空 / Failure does not clear existing list.
+    // Failure does not clear existing list.
     let empty = parse_agy_models_output(
         "claude-opus-5-5-low	Claude
 ",

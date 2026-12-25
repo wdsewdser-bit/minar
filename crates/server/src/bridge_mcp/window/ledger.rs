@@ -349,7 +349,7 @@ impl WindowTurn {
         Ok(id)
     }
 
-    /// 与已记账目比较：新任务、状态或 next_step 变化、新证据才算推进 / Only a new task, status, next_step or evidence advances.
+    /// Only a new task, status, next_step or evidence advances.
     pub(super) fn advances_ledger(&self, entry: &Entry) -> Result<bool, String> {
         let previous = self.entries(Some(&entry.task_id))?;
         let Some(latest) = previous.first() else { return Ok(true) };

@@ -1,4 +1,4 @@
-//! 回环别名与错误协商回归 / Loopback aliases and rejection negotiation regressions.
+//! Loopback aliases and rejection negotiation regressions.
 use axum::{
     body::Body,
     http::{Request, StatusCode},

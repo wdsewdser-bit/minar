@@ -1,4 +1,4 @@
-//! 供应商管理持久化与运行时检测 / Persistent provider management and runtime health checks.
+//! Persistent provider management and runtime health checks.
 use crate::{
     auth::Device,
     config_file::ConfigFile,
@@ -94,7 +94,7 @@ fn direct(p: &ProviderConfig) -> bool {
     native(p) && p.api_key_env.is_empty()
 }
 
-// 靠账号登录、没有密钥：登录失效由用户重新登录解决，不是换密钥 / Signed in with an account: a lapsed sign-in is not an expired key.
+// Signed in with an account: a lapsed sign-in is not an expired key.
 fn signs_in(p: &ProviderConfig) -> bool {
     p.kind == "chatgpt" || (!native(p) && p.api_key_env.is_empty())
 }
@@ -157,7 +157,7 @@ impl ProviderRegistry {
         Ok(())
     }
 
-    /// 原生适配器发送图片要用 Store 取图 / Native adapters resolve image blobs from the store.
+    /// Native adapters resolve image blobs from the store.
     fn image_resolver(&self) -> Option<Arc<dyn harness_providers::ImageResolver>> {
         self.store().map(|s| {
             Arc::new(crate::image_resolver::StoreImageResolver(s)) as Arc<dyn harness_providers::ImageResolver>
@@ -510,7 +510,7 @@ impl ProviderRegistry {
         }
         let (registry, id) = (Arc::clone(self), p.id.clone());
         crate::blocking(move || registry.store_provider(p, supplied)).await?;
-        // 添加后立即检测与拉取，不等待首条消息失败 / Check and discover immediately, before the first message.
+        // Check and discover immediately, before the first message.
         self.check_provider(&id).await
     }
 
@@ -584,7 +584,6 @@ struct Checked {
     recheck: bool,
 }
 
-/// 已注册的密钥来源（弱引用）：脱敏用，makefun_deliver 从这里取供应商 key。
 /// Registered secret sources (weak): used for redaction by makefun_deliver.
 static SECRET_SOURCES: Mutex<
     Vec<(std::sync::Weak<Catalog>, std::sync::Weak<harness_providers::decision::DecisionBackend>)>,
@@ -600,7 +599,6 @@ pub(crate) fn register_secret_source(
     }
 }
 
-/// Minar 已知的全部密钥值：供应商配置（直存或环境引用）、决策 key 槽、进程里名字带 KEY/TOKEN/SECRET 的变量。
 /// Every secret value Minar knows: provider keys (stored or env-referenced), decision key slots, and key-like process env vars.
 pub(crate) fn known_secrets() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -663,7 +661,7 @@ impl Catalog {
         let spec = self.specs.lock().unwrap().get(id).cloned();
         spec.and_then(|p| self.key(&p)).map(|key| blake3::hash(key.as_bytes()).to_hex().to_string()).unwrap_or_default()
     }
-    // 仅实际回合更新对话权限，不额外消耗对话额度 / Only real turns update chat authorization; no probe conversations.
+    // Only real turns update chat authorization; no probe conversations.
     pub(crate) fn observe(
         &self,
         id: &str,

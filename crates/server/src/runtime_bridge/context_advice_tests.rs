@@ -65,7 +65,6 @@ async fn soft_watermarks_do_not_prompt_or_emit_advice_before_or_after_restart() 
     assert!(!serde_json::to_string(&requests[4]).unwrap().contains("Legacy advice must never reach the model"));
 }
 
-// 核对提供商 prepare 实收请求，而不是仅检查组装器内部状态。
 // Check requests actually received by provider.prepare, not just assembler state.
 fn assert_soft_watermarks_leave_request_unchanged(previous: &PreparedRequest, current: &PreparedRequest) {
     assert_eq!(previous.system_layers, current.system_layers);
@@ -214,7 +213,6 @@ async fn legacy_handoff_advice_replay_keeps_only_epoch_scoped_status() {
         assert_eq!(state.epoch_id.as_str(), "epoch-2", "{source}");
         assert_eq!(state.handoff_advice_level, 0, "{source}");
         assert!(state.handoff_advice_prompt.is_none(), "{source}");
-        // 迟到的旧窗口事件不能恢复旧去重级别；同窗口规格也不能清掉已发建议。
         // Late old-epoch events cannot restore old dedupe; same-epoch specs cannot clear emitted advice.
         advice("epoch-1", "urge");
         assert_eq!(replay().handoff_advice_level, 0);

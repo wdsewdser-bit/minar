@@ -3,7 +3,6 @@
 use super::test_support::{command, until, Fixture};
 use super::*;
 
-// 接受与定稿共用一条用户消息；幂等重试也不能再创建一条。
 // Acceptance and finalization share one user message, including idempotent retries.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_successful_turn_has_one_user_message_even_after_a_retry() {
@@ -34,7 +33,6 @@ async fn a_successful_turn_has_one_user_message_even_after_a_retry() {
     assert_eq!(timeline["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "user").count(), 1);
 }
 
-// 相同文本不是幂等键；并发工具及进程重启共享同一持久会话。
 // Identical text is not an idempotency key; concurrent tools and restarted processes share one session.
 #[test]
 fn repeated_input_concurrent_write_child() {

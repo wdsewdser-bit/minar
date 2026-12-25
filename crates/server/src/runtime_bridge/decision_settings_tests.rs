@@ -277,9 +277,8 @@ async fn decision_warm_rpc_never_touches_the_generation_endpoint() {
     let f = Fixture::new();
     let allowlist = auth::Allowlist::new(vec!["127.0.0.1:8787".into()], vec!["http://127.0.0.1:8787".into()]).unwrap();
     let server = crate::Server::new(f.service.store.clone(), allowlist).unwrap().with_runtime(f.service.clone());
-    // 后端默认关闭时预热是空操作，但 RPC 仍立即成功 / A disabled backend is a no-op, yet the RPC still answers at once.
+    // A disabled backend is a no-op, yet the RPC still answers at once.
     assert_eq!(crate::rpc::dispatch(&server, &f.admin, "decision.warm", json!({})).await.unwrap(), json!({"ok":true}));
-    // 启用 Gemini 后端后仍立即返回，且预热不打生成端点（不消耗模型额度）。
     // Enabled, the reply stays immediate and warm-up never calls the generation endpoint (no model quota).
     let (endpoint, hits, _, task) = mock(200, 0, 0.9).await;
     f.service.registry.configure_decision(config(endpoint));

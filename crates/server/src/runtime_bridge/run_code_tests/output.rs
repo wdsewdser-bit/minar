@@ -2,7 +2,6 @@
 
 use super::*;
 
-// run_code 说明里的每个示例都在真实沙箱和宿主工具上跑一遍，防止说明与接口脱节。
 // Every example in the run_code description runs against the real sandbox and host helpers.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_code_description_examples_execute_against_real_helpers() {
@@ -129,7 +128,7 @@ async fn run_code_dropped_logs_reach_model_output() {
         "truncation notice missing: {}",
         &out[out.len().saturating_sub(400)..]
     );
-    // 审计事件同样要记下丢弃（48ecd8c）/ tool.state must carry the drop counters too.
+    // tool.state must carry the drop counters too.
     assert_eq!(states.len(), 1, "expected one completed tool.state: {states:?}");
     assert_eq!(states[0]["logs_truncated"], true, "{:?}", states[0]);
     assert_eq!(states[0]["dropped_log_calls"], 1);
@@ -170,7 +169,7 @@ async fn run_code_output_over_cap_is_clipped_and_pageable_without_read_quota() {
     assert!(text.chars().count() < 8_600, "{}", text.chars().count());
     let handle = text.split("handle: \"").nth(1).unwrap().split('"').next().unwrap();
 
-    // 读回量远超普通证据的 64KB 会话配额 / Read back far past the 64KB session quota.
+    // Read back far past the 64KB session quota.
     let page = format!(
         "let offset = 0, pages = 0, size = 0; for (;;) {{ const r = await h.evidence_slice({{ handle: '{handle}', offset, limit: 8192 }}); pages++; size = r.captured_bytes; if (!r.has_more) break; offset = r.next_offset; }} for (let i = 0; i < 4; i++) {{ for (let o = 0; o < size - 8192; o += 8192) await h.evidence_slice({{ handle: '{handle}', offset: 0, limit: 8192 }}); }} return {{ pages, size }};"
     );
@@ -181,7 +180,7 @@ async fn run_code_output_over_cap_is_clipped_and_pageable_without_read_quota() {
     let val: Value = serde_json::from_str(&res.output).unwrap();
     assert!(val["value"]["size"].as_u64().unwrap() > 40_000, "{val}");
 
-    // 分页读回不占普通证据的会话配额 / Paging must not consume the ordinary evidence quota.
+    // Paging must not consume the ordinary evidence quota.
     let res = runner
         .execute(
             CallId::new("cap-ref"),
@@ -193,7 +192,7 @@ async fn run_code_output_over_cap_is_clipped_and_pageable_without_read_quota() {
     let val: Value = serde_json::from_str(&res.output).unwrap();
     assert_eq!(val["value"], 200, "{}", res.output);
 
-    // maxChars 放宽后不截断 / A larger maxChars leaves output intact.
+    // A larger maxChars leaves output intact.
     let res = runner
         .execute(
             CallId::new("cap-3"),
@@ -204,7 +203,7 @@ async fn run_code_output_over_cap_is_clipped_and_pageable_without_read_quota() {
         .await;
     assert!(!res.output.contains("output_truncated"), "{}", res.output.len());
 
-    // 失败路径同样限长 / The failure path is capped too.
+    // The failure path is capped too.
     let res = runner
         .execute(
             CallId::new("cap-4"),

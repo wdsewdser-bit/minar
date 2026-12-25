@@ -4,7 +4,7 @@ use super::{random_secret, valid_secret};
 use crate::{Error, Result};
 use std::path::Path;
 
-/// 仅在调用者指定的目录操作，测试不访问真实家目录 / Only touch the supplied directory, never the real home in tests.
+/// Only touch the supplied directory, never the real home in tests.
 pub fn load_or_create_key(directory: &Path) -> Result<String> {
     use std::{fs, io::Write};
     fs::create_dir_all(directory).map_err(|_| Error::internal())?;
@@ -51,7 +51,7 @@ fn secure_path(path: &Path, directory: bool) -> Result<()> {
         },
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
-    // 所有权限定的受保护 DACL，移除继承 / Protected owner-only DACL, no inherited grants.
+    // Protected owner-only DACL, no inherited grants.
     unsafe {
         let mut token = ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {

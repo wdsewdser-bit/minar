@@ -57,7 +57,7 @@ async fn restart_resumes_persisted_agy_conversation() {
         "CheckpointCaptured must be persisted"
     );
 
-    // 模拟进程重启：全新 registry + 全新 AgyBridge（内存为空），同一个 store。
+    // A restart of the process: a new registry and a new AgyBridge with empty memory, on the same store.
     let registry2 = Arc::new(ProviderRegistry::new(f.service.dispatcher.clone()));
     let service2 = RuntimeService::new(
         f.service.store.clone(),
@@ -80,7 +80,8 @@ async fn restart_resumes_persisted_agy_conversation() {
     );
     assert_eq!(load_backend_resume(&f.service.store, "agy", &sid).unwrap().as_deref(), Some("conv-serving-1"));
 
-    // 后端静默另起新会话时，必须显式发出 provider.warning，而不是当作新会话。
+    // A backend that quietly begins another session must say so with provider.warning; it does not pass for a new
+    // session.
     mock2.push(vec![agy_init_line("conv-unexpected"), agy_result_line("conv-unexpected", "reset")], Duration::ZERO);
     let _ = run_agy_step(&registry2, &sid, "run-3").await;
     let warnings = f.events(&sid, "provider.warning");
@@ -149,7 +150,7 @@ async fn stale_interrupt_does_not_cancel_started_agy_turn() {
     let sid = create_agy_session(&f).await;
     let _ = f.service.ensure_session(&sid).unwrap();
 
-    // 长跑回合：只发 init，不产生 result，保持 5 秒（直到被取消）。
+    // A long turn: only init and no result, for 5 seconds or until it is cancelled.
     mock.push(vec![agy_init_line("conv-stale")], Duration::from_secs(5));
     f.service
         .turn_send(
@@ -171,7 +172,7 @@ async fn stale_interrupt_does_not_cancel_started_agy_turn() {
     }
     let active_run = bridge.active_turn_run_id(&sid).expect("active run");
 
-    // 针对旧 run 的延迟停止请求：不得取消刚开始的新回合。
+    // A late request to stop the old run must not cancel the turn that has just begun.
     let stale_run = format!("{sid}-run-999");
     let stale = f
         .service
@@ -183,7 +184,7 @@ async fn stale_interrupt_does_not_cancel_started_agy_turn() {
     assert!(bridge.has_active_turn(&sid), "a stop request for an old run cancelled the newly started agy turn");
     assert_eq!(mock.killed_count(), 0);
 
-    // 真正匹配 run_id 的停止请求才应生效。
+    // Only a request with the run_id of this turn stops it.
     let real = f
         .service
         .turn_interrupt(&f.admin, command("real-stop", json!({"session_id": sid, "run_id": active_run})))

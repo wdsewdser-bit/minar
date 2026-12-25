@@ -302,7 +302,7 @@ async fn closed_code(ws: &mut Ws) -> u16 {
     }
 }
 
-// 大夹具只占一次写事务，避免测试被 fsync 主导 / Bulk fixtures use one writer transaction rather than fsync per event.
+// Bulk fixtures use one writer transaction rather than fsync per event.
 fn history(f: &Fixture, stream: &str, count: usize, bytes: usize) {
     let stream = stream.to_owned();
     let text = "x".repeat(bytes);

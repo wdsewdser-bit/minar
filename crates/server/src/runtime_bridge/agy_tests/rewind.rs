@@ -2,7 +2,7 @@
 
 use super::*;
 
-// 取消后立即回退：终态前正文和笔记已完成 / Finalize partial text and notes before an immediate post-cancel revert.
+// Finalize partial text and notes before an immediate post-cancel revert.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_revert_right_after_a_cancel_waits_for_the_partial_answer() {
     let f = Fixture::new();
@@ -149,7 +149,7 @@ async fn backend_context_is_acknowledged_only_after_the_turn_and_survives_a_rest
     assert!(pending_backend_context(&restarted.store, &sid, "agy").unwrap().is_some());
 }
 
-// RPC 省略目标时也必须解析最近 squash，并在提交前拒绝不可交付锚点 / Validate the fallback squash boundary before an implicit RPC commit.
+// Validate the fallback squash boundary before an implicit RPC commit.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_implicit_squash_checks_that_the_fallback_can_deliver_it() {
     let f = Fixture::new();
@@ -180,7 +180,7 @@ async fn an_implicit_squash_checks_that_the_fallback_can_deliver_it() {
         )
         .await
         .unwrap();
-    // 以无活进程白名单的 Claude 供应商复现不可交付状态 / Install a Claude provider with no live whitelist to reproduce undeliverability.
+    // Install a Claude provider with no live whitelist to reproduce undeliverability.
     let bridge = Arc::new(ClaudeBridge::new(Default::default()));
     let mut report = harness_providers::claude_bridge::ClaudeSelfCheckReport::degraded("fixture");
     report.capabilities.rewind_available = true;
@@ -210,7 +210,7 @@ async fn an_implicit_squash_checks_that_the_fallback_can_deliver_it() {
     assert_eq!(f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap(), before);
 }
 
-// 不安全的订阅检查点必须在 RPC 变更之前拒绝 / Reject unsafe subscription checkpoints before RPC mutation.
+// Reject unsafe subscription checkpoints before RPC mutation.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_native_checkpoint_changes_nothing() {
     let f = Fixture::new();
@@ -266,7 +266,7 @@ async fn a_refused_native_checkpoint_changes_nothing() {
     assert!(f.service.validate_native_target(&sid, &ProviderId::new("test"), Some("unobserved-uuid")).is_err());
 }
 
-// 白名单丢失必须作为持久失败暴露，不能悄悄继续 / Whitelist loss must be a durable failure, never silent continuation.
+// Whitelist loss must be a durable failure, never silent continuation.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rewind_that_loses_the_whitelist_is_a_stored_failure_the_user_sees() {
     let f = Fixture::new();
@@ -312,7 +312,6 @@ async fn a_rewind_that_loses_the_whitelist_is_a_stored_failure_the_user_sees() {
     assert!(reason.contains("REWIND_WHITELIST_LOST"));
 }
 
-// AGY 明确退化为抽骨换窗，新 conversation 必须携带前缀并告警。
 // AGY explicitly degrades to skeletal handoff, with a prefixed new conversation and warnings.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_squash_becomes_a_handoff_with_a_warning_and_a_new_conversation() {

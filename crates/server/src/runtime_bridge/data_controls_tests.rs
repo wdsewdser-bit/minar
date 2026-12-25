@@ -26,7 +26,7 @@ async fn a_message_shows_the_original_text_and_the_history_keeps_the_expansion_f
         f.service.dispatcher.message_content(json!({"session_id":sid,"message_id":mid})).unwrap()["text"],
         "用户原文\n"
     );
-    // 旧缓存里的重复消息 id 经别名表仍能取到正文，且只在本会话内生效 / A stale duplicate id resolves through message_alias, scoped to its session.
+    // A stale duplicate id resolves through message_alias, scoped to its session.
     f.service
         .store
         .write_with({
@@ -423,7 +423,7 @@ async fn a_local_estimate_keeps_the_system_and_tool_overhead() {
     f.runs_finish(&sid, 1).await;
     let sample = f.events(&sid, "context.usage")[0].clone();
     let (provider, model) = (sample["provider_id"].as_str().unwrap(), sample["model_id"].as_str().unwrap());
-    // 窗口被清空后仍保留开销 / The overhead survives an emptied window.
+    // The overhead survives an emptied window.
     let empty = context_usage::local_context_estimate(&f.service.store, &sid, provider, model, None, &[]).unwrap();
     assert!(empty > 8000 && empty <= 9000, "{empty}");
     assert_eq!(context_usage::local_context_estimate(&f.service.store, &sid, provider, "other", None, &[]).unwrap(), 0);
@@ -1060,20 +1060,21 @@ async fn three_tier_context_window_inheritance_validation_and_restart_persistenc
     let f = Fixture::new();
     let sid = f.create();
 
-    // 1. 默认：全局 256k，AGY 512k，其他供应商/模型继承全局 256k（不互相影响）
+    // 1. Defaults: 256k for all and 512k for AGY. Other providers and models take the general 256k and do not touch
+    // each other.
     let u0 = f.service.usage_get(json!({"session_id": sid})).unwrap();
     assert_eq!(u0["context_usage"]["context_window"], 256_000);
     assert_eq!(u0["context_usage"]["context_window_source"], "global");
     let r_agy = f.service.registry.resolve_context_window("agy", "gemini-4-hydrogen");
     assert_eq!(r_agy.tokens, 512_000);
     assert_eq!(r_agy.source.as_str(), "provider");
-    // Claude Sonnet 5.5 物理 1M：全局设 256k 时生效 256k 且 clamped = false
+    // Claude Sonnet 5.5 has 1M: with 256k for all, 256k applies and clamped = false.
     let r_claude = f.service.registry.resolve_context_window("claude-bridge", "claude-sonnet-5-5");
     assert_eq!(r_claude.tokens, 256_000);
     assert_eq!(r_claude.source.as_str(), "global");
     assert_eq!(r_claude.physical_window, Some(1_000_000));
     assert!(!r_claude.clamped);
-    // Claude 模型单独设 150k 时生效 150k 且 clamped = false
+    // With 150k for this Claude model alone, 150k applies and clamped = false.
     f.service.registry.register(ProviderEntry {
         id: "claude-bridge".into(),
         kind: "claude-bridge".into(),
@@ -1088,11 +1089,11 @@ async fn three_tier_context_window_inheritance_validation_and_restart_persistenc
     assert_eq!(r_claude_150.source.as_str(), "model");
     assert_eq!(r_claude_150.physical_window, Some(1_000_000));
     assert!(!r_claude_150.clamped);
-    // AGY 物理 512k、供应商设 512k 时不截断
+    // AGY has 512k: 512k for the provider is not cut.
     assert_eq!(r_agy.physical_window, Some(512_000));
     assert!(!r_agy.clamped);
 
-    // 2. 范围校验：低于 1000 或高于 10_000_000 必须拒绝
+    // 2. The range: below 1000 or above 10_000_000 is refused.
     assert!(f
         .service
         .features_set(&f.admin, command("gw-bad-low", json!({"scope": "machine", "global_context_window": 999})))
@@ -1120,7 +1121,7 @@ async fn three_tier_context_window_inheritance_validation_and_restart_persistenc
         .await
         .is_err());
 
-    // 3. 全局改为 300k：未覆盖的 test/one 变为 300k (global)，AGY 仍保持 512k (provider)
+    // 3. 300k for all: test/one without a setting of its own gets 300k (global), AGY keeps 512k (provider).
     f.service
         .features_set(&f.admin, command("gw-300k", json!({"scope": "machine", "global_context_window": 300_000})))
         .await
@@ -1131,7 +1132,7 @@ async fn three_tier_context_window_inheritance_validation_and_restart_persistenc
     assert_eq!(u1["context_usage"]["context_window_source"], "global");
     assert_eq!(f.service.registry.resolve_context_window("agy", "gemini-4-hydrogen").tokens, 512_000);
 
-    // 4. 供应商通用设置覆盖全局：test 设为 400k -> test/one & test/two 均为 400k (provider)
+    // 4. The setting of a provider beats the general one: 400k for test gives test/one and test/two 400k (provider).
     f.service
         .provider_set_context_window(&f.admin, json!({"provider_id": "test", "context_window": 400_000}))
         .await
@@ -1141,7 +1142,7 @@ async fn three_tier_context_window_inheritance_validation_and_restart_persistenc
     assert_eq!(u2["context_usage"]["context_window_source"], "provider");
     assert_eq!(f.service.registry.resolve_context_window("test", "two").tokens, 400_000);
 
-    // 5. 模型单独设置覆盖供应商：test/one 设为 128k -> test/one=128k (model)，test/two 仍为 400k (provider)
+    // 5. The setting of a model beats that of its provider: test/one has 128k (model), test/two keeps 400k (provider).
     f.service
         .model_set_enabled(
             &f.admin,
@@ -1154,7 +1155,7 @@ async fn three_tier_context_window_inheritance_validation_and_restart_persistenc
     assert_eq!(u3["context_usage"]["context_window_source"], "model");
     assert_eq!(f.service.registry.resolve_context_window("test", "two").tokens, 400_000);
 
-    // 6. 重启后持久化仍然有效，且 model.list 返回三级结果
+    // 6. All of it is still there after a restart, and model.list returns the three levels.
     let restarted = f.restart();
     let u4 = restarted.usage_get(json!({"session_id": sid})).unwrap();
     assert_eq!(u4["context_usage"]["context_window"], 128_000);
@@ -1168,7 +1169,7 @@ async fn three_tier_context_window_inheritance_validation_and_restart_persistenc
     assert_eq!(one_item["context_window_source"], "model");
     assert_eq!(one_item["context_window_override"], 128_000);
 
-    // 7. 留空清除模型覆盖 -> 回落到供应商 400k；再留空清除供应商 -> 回落到全局 300k
+    // 7. Without the setting of the model the 400k of the provider apply, and without that one the general 300k.
     restarted
         .model_set_enabled(
             &f.admin,
@@ -1201,14 +1202,15 @@ async fn claude_opus_5_5_and_haiku_4_5_context_window_resolution() {
         provider: Some(f.model.clone()),
     });
 
-    // 1. Opus 5.5 在全局 256k 时生效 256k、不截断
+    // 1. Opus 5.5 with 256k for all: 256k applies and nothing is cut.
     let r_opus_global = f.service.registry.resolve_context_window("claude-bridge", "claude-opus-5-5");
     assert_eq!(r_opus_global.tokens, 256_000);
     assert_eq!(r_opus_global.source.as_str(), "global");
     assert_eq!(r_opus_global.physical_window, Some(1_000_000));
     assert!(!r_opus_global.clamped);
 
-    // 1b. 动态目录报 1M（生产里 Claude 桥的实际来源）只是物理窗口，不能变成模型单独设置
+    // 1b. The live catalogue says 1M; in production the Claude bridge gets it from there. It is only the physical
+    // window and must not turn into a setting of the model.
     f.service.registry.catalog.set_test_state(
         "claude-bridge",
         json!({
@@ -1226,7 +1228,7 @@ async fn claude_opus_5_5_and_haiku_4_5_context_window_resolution() {
         None
     );
 
-    // 2. Opus 5.5 模型单独设 800k 时生效 800k、不截断
+    // 2. With 800k for Opus 5.5 alone, 800k applies and is not cut.
     f.service
         .model_set_enabled(
             &f.admin,
@@ -1244,7 +1246,7 @@ async fn claude_opus_5_5_and_haiku_4_5_context_window_resolution() {
     assert_eq!(r_opus_800.physical_window, Some(1_000_000));
     assert!(!r_opus_800.clamped);
 
-    // 3. Haiku 4.5 设 256k（继承全局 256k 及模型单独设 256k）时截断到 200k
+    // 3. Haiku 4.5 with 256k, from the general setting or its own, is cut to 200k.
     let r_haiku_global = f.service.registry.resolve_context_window("claude-bridge", "claude-haiku-4-5");
     assert_eq!(r_haiku_global.tokens, 200_000);
     assert_eq!(r_haiku_global.source.as_str(), "global");
@@ -1343,7 +1345,7 @@ async fn default_output_limit_precedence_override_known_global() {
             .clone();
         (ml["global_max_output_tokens"].clone(), it)
     };
-    // 未知模型：默认 131072，来源 default；已知模型保持目录值
+    // An unknown model has 131072 and the source default; a known one keeps the value of the catalogue.
     let (g, one) = item(&f.service, "test", "one");
     assert_eq!(g, 131_072);
     assert_eq!(one["max_output_tokens"], 131_072);
@@ -1352,7 +1354,7 @@ async fn default_output_limit_precedence_override_known_global() {
     let known_out = known["max_output_tokens"].clone();
     assert_eq!(known["max_output_source"], "known");
 
-    // 范围校验
+    // The range.
     assert!(f
         .service
         .features_set(&f.admin, command("mo-low", json!({"scope": "machine", "default_max_output_tokens": 10})))
@@ -1367,7 +1369,7 @@ async fn default_output_limit_precedence_override_known_global() {
         .await
         .is_err());
 
-    // 全局改值：未知模型跟随，已知模型不变
+    // The general value changes: unknown models follow, known ones do not.
     f.service
         .features_set(&f.admin, command("mo-64k", json!({"scope": "machine", "default_max_output_tokens": 65_536})))
         .await
@@ -1378,7 +1380,7 @@ async fn default_output_limit_precedence_override_known_global() {
     let (_, known) = item(&f.service, "claude-bridge", "claude-sonnet-5-5");
     assert_eq!(known["max_output_tokens"], known_out);
 
-    // 按模型覆盖优先于全局默认；同供应商另一模型仍用全局
+    // The setting of a model beats the general default; another model of the same provider keeps the general one.
     f.service
         .model_set_enabled(
             &f.admin,
@@ -1393,7 +1395,7 @@ async fn default_output_limit_precedence_override_known_global() {
     let (_, two) = item(&f.service, "test", "two");
     assert_eq!(two["max_output_tokens"], 65_536);
 
-    // 重启后保留；清除覆盖回落到全局；清除全局回到 131072
+    // It is still there after a restart. Without it the general one applies, and without that one 131072.
     let restarted = f.restart();
     let (g, one) = item(&restarted, "test", "one");
     assert_eq!(g, 65_536);

@@ -19,7 +19,8 @@ struct AgyScript {
     hold: Duration,
 }
 
-/// 可控的 AGY 进程替身：按脚本回放 stream-json，并支持长跑与强杀计数。
+/// A stand-in for the AGY process: it plays a script of stream-json, can run for long, and counts how often it is
+/// killed.
 pub(super) struct AgyMock {
     scripts: Mutex<VecDeque<AgyScript>>,
     calls: Mutex<Vec<String>>,

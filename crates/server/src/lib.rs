@@ -40,7 +40,7 @@ use std::{
     sync::Arc,
 };
 
-/// 由局域网监听器插入的标记：真实入口，而非客户端可伪造的头 / Marker inserted by the LAN listener, never by a client header.
+/// Marker inserted by the LAN listener, never by a client header.
 #[derive(Clone, Copy)]
 struct LanIngress;
 
@@ -134,7 +134,7 @@ impl Server {
         self.lan_entries.write().expect("LAN entry lock")[index] = LanEntry { base: Some(base), problem: None };
         Ok(())
     }
-    /// 挂载已装配的运行时服务 / Attach wired runtime service.
+    /// Attach wired runtime service.
     pub fn with_runtime(mut self, runtime: Arc<runtime_bridge::RuntimeService>) -> Self {
         self.runtime = Some(runtime);
         self
@@ -144,7 +144,7 @@ impl Server {
         self.codex_companion = Some(codex_companion::Companion::new(home, script));
         self
     }
-    /// 配置静态前端目录（web/dist）/ Configure static web/dist directory.
+    /// Configure static web/dist directory.
     pub fn with_web_dist(mut self, web_dist: PathBuf) -> Self {
         self.web_dist = Some(web_dist);
         self
@@ -171,11 +171,11 @@ impl Server {
         blocking(move || Ok(server.web_dist_now())).await.ok().flatten()
     }
 
-    /// 回环入口路由 / Loopback ingress router.
+    /// Loopback ingress router.
     pub fn router(self) -> Router {
         self.router_with(false)
     }
-    /// 局域网入口路由：标记真实远程入口，主密钥在此永不生效 / LAN ingress: marks a real remote ingress where the master key never works.
+    /// LAN ingress: marks a real remote ingress where the master key never works.
     pub fn router_lan(self) -> Router {
         self.router_with(true)
     }
@@ -209,13 +209,13 @@ impl Server {
             .layer(middleware::from_fn_with_state(self.clone(), boundary))
             .with_state(self);
         if lan {
-            // 最外层插入入口标记 / Outermost layer so the boundary sees the marker.
+            // Outermost layer so the boundary sees the marker.
             router.layer(Extension(LanIngress))
         } else {
             router
         }
     }
-    /// 监听器由本方法创建，调用者不能传入公网 socket / The listener is created here; public sockets cannot be supplied.
+    /// The listener is created here; public sockets cannot be supplied.
     pub async fn serve(
         self,
         port: u16,
@@ -223,7 +223,7 @@ impl Server {
     ) -> std::io::Result<()> {
         self.serve_on(port, Vec::new(), |_| {}, std::future::ready(Ok(())), || {}, shutdown).await
     }
-    /// 在回环之外额外监听局域网地址；局域网地址必须是私网 IPv4 / Additionally listen on explicit private LAN addresses.
+    /// Additionally listen on explicit private LAN addresses.
     pub async fn serve_lan(
         self,
         port: u16,
@@ -232,7 +232,7 @@ impl Server {
     ) -> std::io::Result<()> {
         self.serve_on(port, lan, |_| {}, std::future::ready(Ok(())), || {}, shutdown).await
     }
-    /// 回环绑定成功后才启动浏览器 / Open the browser only after loopback has bound.
+    /// Open the browser only after loopback has bound.
     pub async fn serve_lan_ready(
         self,
         port: u16,
@@ -435,7 +435,7 @@ async fn boundary(State(server): State<Server>, mut request: Request, next: Next
     if let Err(e) = server.allowlist.check(request.headers()) {
         return auth::rejection_response(request.method(), request.uri().path(), request.headers(), e);
     }
-    // 入口分类来自监听器层，不来自任何客户端头 / Ingress class comes from the listener layer, never from headers.
+    // Ingress class comes from the listener layer, never from headers.
     let lan = request.extensions().get::<LanIngress>().is_some();
     let ingress = Ingress { lan };
     request.extensions_mut().insert(ingress);
@@ -485,7 +485,7 @@ async fn boundary(State(server): State<Server>, mut request: Request, next: Next
             }
         }
     }
-    // 带内容哈希的前端资源可长期缓存，其余一律不缓存 / Content-hashed web assets are immutable; nothing else is cached.
+    // Content-hashed web assets are immutable; nothing else is cached.
     let cache =
         if asset && response.status() == StatusCode::OK { "public, max-age=31536000, immutable" } else { "no-store" };
     response.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static(cache));
@@ -563,7 +563,7 @@ async fn static_asset(
     let Some((base, canonical)) = selected else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    // 构建时预压缩的同名 .gz 优先 / Prefer the .gz sibling produced at build time.
+    // Prefer the .gz sibling produced at build time.
     let gzip = accepts_gzip(&headers);
     let packed = if gzip {
         let mut name = canonical.clone().into_os_string();
@@ -681,7 +681,7 @@ async fn consume_local(
     headers: HeaderMap,
     input: std::result::Result<Json<LocalConsume>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response> {
-    // JSON 拒绝信息也不反射客户端秘密 / Even JSON rejection errors must not reflect client secrets.
+    // Even JSON rejection errors must not reflect client secrets.
     let Json(input) = input.map_err(|_| Error::invalid())?;
     let origin = server.allowlist.check(&headers)?;
     let local = !ingress.lan && origin.as_deref().is_some_and(auth::is_loopback_origin);
@@ -718,7 +718,7 @@ async fn consume(
     if input.client_kind == "native" && origin.is_some() {
         return Err(Error::forbidden());
     }
-    // 无 Origin 原生配对仍必须提供一次性码；主密钥不经 HTTP 返回 / Native pairing needs a one-shot code; the master key is never returned over HTTP.
+    // Native pairing needs a one-shot code; the master key is never returned over HTTP.
     let (mut grant, token) = tokio::task::spawn_blocking(move || {
         server.auth.consume(&input.code_or_token, &input.label, &input.client_kind, source, auth::now_ms())
     })

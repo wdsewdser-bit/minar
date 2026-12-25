@@ -280,9 +280,9 @@ fn root_administrator_device_cannot_be_revoked() {
     let err = f.server.auth.revoke(&f.admin, auth::LOCAL_ADMIN_ID, 1000, None).unwrap_err();
     assert_eq!(err.code, -32014);
     assert_eq!(err.message, "LOCAL_ADMIN_PROTECTED");
-    // 根密钥仍然有效 / The root key still works.
+    // The root key still works.
     assert!(f.server.auth.by_token(&f.token, 1000).is_ok());
-    // 普通设备照常可撤销 / Ordinary devices are still revocable.
+    // Ordinary devices are still revocable.
     let (child, child_token) = f.child(vec![DeviceScope::Read]);
     f.server.auth.revoke(&f.admin, &child.id, 1000, None).unwrap();
     assert!(f.server.auth.by_token(&child_token, 1000).is_err());
@@ -341,7 +341,7 @@ async fn websocket_revoke_of_root_administrator_is_refused_with_error_code() {
     .await;
     assert_eq!(res["error"]["code"], json!(-32014), "{res}");
     assert_eq!(res["error"]["data"]["code_name"], json!("LOCAL_ADMIN_PROTECTED"));
-    // 普通设备仍然可以撤销 / Ordinary devices remain revocable.
+    // Ordinary devices remain revocable.
     let (child, _) = f.child(vec![DeviceScope::Read]);
     let ok = call(
         &mut ws,

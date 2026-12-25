@@ -80,7 +80,7 @@ impl Fixture {
             req = req.header("sec-fetch-site", "same-origin");
         }
         if let Some(c) = cookie {
-            // 传设备 token，这里拼成 Cookie 头 / Callers pass the device token; the header is built here.
+            // Callers pass the device token; the header is built here.
             req = req.header("cookie", format!("harness_session_{}={c}", host.rsplit(':').next().unwrap()));
         }
         let router = if lan { self.server.clone().router_lan() } else { self.server.clone().router() };
@@ -123,7 +123,7 @@ async fn local_login_is_short_lived_single_use_and_listener_bound() {
             .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
-    // 普通配对入口不能绕过本机令牌的入口限制 / Normal pairing must not bypass the local-token ingress restriction.
+    // Normal pairing must not bypass the local-token ingress restriction.
     let (status, _, _) = f
         .http(
             true,
@@ -191,7 +191,7 @@ async fn durable_cookie_renews_daily_and_revocation_is_immediate() {
     assert_eq!(status, StatusCode::OK);
     assert!(!headers.contains_key("set-cookie"));
     let id = grant["device_id"].as_str().unwrap().to_owned();
-    // 推进数据库续期时钟而不等待一天 / Advance the persisted renewal clock without waiting a day.
+    // Advance the persisted renewal clock without waiting a day.
     f.server
         .auth
         .store
@@ -209,7 +209,7 @@ async fn durable_cookie_renews_daily_and_revocation_is_immediate() {
     let (status, headers, _) = f.http(true, "GET", "/auth/session", LAN_HOST, None, Some(token), Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     assert!(headers["set-cookie"].to_str().unwrap().contains("Max-Age=34560000"));
-    // 新连接（新 Router）仍能认证，不依赖进程内会话缓存 / Fresh router/connection authenticates without a session cache.
+    // Fresh router/connection authenticates without a session cache.
     let (status, headers, _) = f.http(true, "GET", "/auth/session", LAN_HOST, None, Some(token), Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     assert!(!headers.contains_key("set-cookie"));
@@ -288,7 +288,7 @@ struct Running {
 }
 
 impl Running {
-    /// 真实 TCP 监听，但走局域网入口路由 / Real listener driven through the LAN ingress router.
+    /// Real listener driven through the LAN ingress router.
     async fn start(f: &Fixture) -> Self {
         Self::start_on(f.server.clone().router_lan()).await
     }
@@ -361,7 +361,7 @@ fn lan_allowlist_is_exact_and_cleartext_only_for_private_addresses() {
     let good =
         Allowlist::new(vec![LOOPBACK_HOST.into(), LAN_HOST.into()], vec![LOOPBACK_ORIGIN.into(), LAN_ORIGIN.into()]);
     assert!(good.is_ok());
-    // 语法上不可能是精确 origin 的输入直接拒绝；公私网判定见下 / Malformed origins are rejected at configuration time.
+    // Malformed origins are rejected at configuration time.
     for origin in [
         "http://8.8.8.8:8787",
         "http://198.18.0.1:8787",
@@ -373,11 +373,11 @@ fn lan_allowlist_is_exact_and_cleartext_only_for_private_addresses() {
         assert!(Allowlist::new(vec![LAN_HOST.into()], vec![origin.into()]).is_err(), "{origin}");
     }
     let f = Fixture::new();
-    // 端口 / 方案不同的 origin 语法合法，但精确匹配失败
+    // An origin with another port or scheme is well formed, but it does not match exactly.
     assert!(f.server.allowlist.check(&f.headers(LAN_HOST, Some("http://192.168.1.6:9999"))).is_err());
     assert!(f.server.allowlist.check(&f.headers(LAN_HOST, Some("https://192.168.1.6:8787"))).is_err());
     assert!(f.server.allowlist.check(&f.headers(LAN_HOST, Some("http://192.168.1.6"))).is_err());
-    // Host 精确匹配，局域网地址不能靠后缀或通配
+    // The host must match exactly: an address of the LAN gets in neither by a suffix nor by a wildcard.
     for host in ["192.168.1.6", "192.168.1.6:8788", "evil.192.168.1.6:8787"] {
         assert!(f.server.allowlist.check(&f.headers(host, Some(LAN_ORIGIN))).is_err());
     }
@@ -387,13 +387,13 @@ fn lan_allowlist_is_exact_and_cleartext_only_for_private_addresses() {
 #[tokio::test]
 async fn unpaired_lan_requests_and_master_key_are_rejected() {
     let f = Fixture::new();
-    // 无 Cookie 的局域网页面读取：401
+    // A page on the LAN without a cookie: 401.
     let (status, _, _) = f.http(false, "GET", "/auth/session", LAN_HOST, Some(LAN_ORIGIN), None, Value::Null).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    // 局域网入口的静态页仍可匿名取（不含任何秘密）
+    // The static page of the LAN entry stays open to everybody; it holds no secret.
     let (status, _, _) = f.http(false, "GET", "/healthz", LAN_HOST, Some(LAN_ORIGIN), None, Value::Null).await;
     assert_eq!(status, StatusCode::OK);
-    // 局域网入口不能用主密钥换取设备
+    // The LAN entry gives no device for the master key.
     for origin in [Some(LAN_ORIGIN), Some(LOOPBACK_ORIGIN)] {
         let (status, _, _) = f
             .http(
@@ -408,7 +408,7 @@ async fn unpaired_lan_requests_and_master_key_are_rejected() {
             .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "origin={origin:?}");
     }
-    // 无 Origin 的原生客户端同样拿不到主密钥
+    // A native client without an Origin gets nothing for the master key either.
     let (status, _, _) = f
         .http(
             true,
@@ -421,7 +421,7 @@ async fn unpaired_lan_requests_and_master_key_are_rejected() {
         )
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    // 回环入口配回环 Origin 的主密钥通道保持不变
+    // At the loopback entry, with a loopback Origin, the master key works as before.
     let (status, headers, _) = f
         .http(
             false,
@@ -436,7 +436,7 @@ async fn unpaired_lan_requests_and_master_key_are_rejected() {
     assert_eq!(status, StatusCode::OK);
     assert!(headers.contains_key("set-cookie"));
 
-    // 未配对的 WebSocket 直接拒绝
+    // A WebSocket without pairing is refused at once.
     let random_token = "00".repeat(32);
     let running = Running::start(&f).await;
     for (origin, cookie, bearer) in [
@@ -564,7 +564,7 @@ async fn lan_pair_code_is_short_one_shot_expiring_and_cookie_is_http_only() {
     assert_eq!(code.len(), 9, "XXXX-XXXX: {code}");
     assert_eq!(expires, now + 60_000);
     assert!(auth::format_pair_code(&code) == code);
-    // 手机可带分隔符、小写输入
+    // The phone may send the code with separators and in lower case.
     let typed = format!(" {}", code.replace('-', "").to_ascii_lowercase());
     let (status, headers, body) = f
         .http(
@@ -589,7 +589,7 @@ async fn lan_pair_code_is_short_one_shot_expiring_and_cookie_is_http_only() {
         f.http(false, "GET", "/auth/session", LAN_HOST, Some(LAN_ORIGIN), Some(&cookie), Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["scopes"], json!(["read", "send"]));
-    // 一次性：再消费同码失败
+    // It works once: the same code fails the second time.
     let (status, _, _) = f
         .http(
             true,
@@ -602,13 +602,13 @@ async fn lan_pair_code_is_short_one_shot_expiring_and_cookie_is_http_only() {
         )
         .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    // 过期码失败
+    // An expired code fails.
     let code = f.pair(vec![DeviceScope::Read], 1, now);
     assert_eq!(
         f.server.auth.consume(&code, "late", "web", PairSource::Lan, now + 1_000).err().map(|e| e.code),
         Some(-32001)
     );
-    // 畸形码是 INVALID_PARAMS，不进入查表
+    // A malformed code is INVALID_PARAMS and is never looked up.
     for bad in ["", "abc", "123456789", "UUUUUUUU", "abcdefgh-1234"] {
         assert_eq!(
             f.server.auth.consume(bad, "bad", "web", PairSource::Lan, now).err().map(|e| e.code),
@@ -648,13 +648,13 @@ async fn paired_lan_device_gets_ws_and_revocation_cuts_it_immediately() {
     let init = initialize(&mut ws).await;
     assert_eq!(init["result"]["device"]["id"], json!(device_id));
     assert_eq!(init["result"]["device"]["scopes"], scopes);
-    // 已配对设备可以订阅
+    // A paired device may subscribe.
     let sub =
         call(&mut ws, "sub", "event.subscribe", json!({"session_ids":["s-a"],"include_global":true,"mode":"baseline"}))
             .await;
     assert_eq!(sub["result"]["mode"], json!("baseline"));
 
-    // 电脑端撤销后连接立即以 4401 关闭
+    // When the computer revokes it, the connection closes at once with 4401.
     f.server.auth.revoke(&f.admin, &device_id, auth::now_ms(), None).unwrap();
     loop {
         let m = tokio::time::timeout(Duration::from_secs(30), ws.next()).await.unwrap().unwrap().unwrap();
@@ -663,7 +663,7 @@ async fn paired_lan_device_gets_ws_and_revocation_cuts_it_immediately() {
             break;
         }
     }
-    // 撤销后 Cookie 与重连都被拒绝
+    // After that the cookie and a new connection are refused.
     let (status, _, _) =
         f.http(false, "GET", "/auth/session", LAN_HOST, Some(LAN_ORIGIN), Some(&cookie), Value::Null).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -681,7 +681,7 @@ async fn paired_lan_device_gets_ws_and_revocation_cuts_it_immediately() {
 #[tokio::test]
 async fn lan_host_and_origin_entries_are_exact_and_not_interchangeable() {
     let f = Fixture::new();
-    // 白名单外或方案/端口不符的来源一律 403
+    // An origin that is not on the list, or has another scheme or port, gets 403.
     for (host, origin) in [
         (LAN_HOST, Some("http://192.168.1.7:8787")),
         (LAN_HOST, Some("https://192.168.1.6:8787")),
@@ -694,7 +694,8 @@ async fn lan_host_and_origin_entries_are_exact_and_not_interchangeable() {
         let (status, _, _) = f.http(false, "GET", "/auth/session", host, origin, None, Value::Null).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{host} {origin:?}");
     }
-    // 两条 allowlist 各自精确匹配；交叉组合不能升级成管理员（夹具见上一个用例）
+    // Each of the two lists matches exactly and for itself. Mixing them makes nobody an administrator (fixture: see the
+    // case above).
     assert!(f.server.allowlist.check(&f.headers(LAN_HOST, Some(LOOPBACK_ORIGIN))).is_ok());
     assert!(f.server.allowlist.check(&f.headers(LOOPBACK_HOST, Some(LAN_ORIGIN))).is_ok());
 }
@@ -710,7 +711,7 @@ async fn lan_short_code_flood_does_not_rate_limit_loopback_native_pairing() {
     }
     let (_, _, body) = f.http(true, "POST", "/auth/pair/consume", LAN_HOST, Some(LAN_ORIGIN), None, junk("web")).await;
     assert_eq!(body["error"]["message"], "PAIR_CODE_RATE_LIMITED", "{body}");
-    // 本机原生客户端不带 Origin，但走真实回环入口，使用本机预算 / Origin-less native pairing on loopback keeps the local budget.
+    // Origin-less native pairing on loopback keeps the local budget.
     let (status, _, body) =
         f.http(false, "POST", "/auth/pair/consume", LOOPBACK_HOST, None, None, junk("native")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);

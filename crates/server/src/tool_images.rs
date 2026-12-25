@@ -91,7 +91,6 @@ TOOL_IMAGE_REJECTED: {error}"
         crate::auth::now_ms(),
     );
 }
-/// report 附图：登记为本会话已认领附件并返回预览载荷（与工具图片同形）。
 /// Report images: register as claimed attachments of the event session and return previews shaped like tool images.
 pub(crate) fn publish_report_images(store: &Store, session: &str, images: &[ToolImage]) -> Result<Vec<Value>, String> {
     if images.is_empty() {

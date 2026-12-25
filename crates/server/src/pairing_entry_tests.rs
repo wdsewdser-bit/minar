@@ -1,4 +1,4 @@
-//! 已绑定入口回归测试 / Bound-entry regression tests.
+//! Bound-entry regression tests.
 use super::*;
 
 fn fixture() -> (tempfile::TempDir, Server) {
@@ -15,7 +15,7 @@ fn fixture() -> (tempfile::TempDir, Server) {
 #[tokio::test]
 async fn first_unavailable_second_bound_pair_link_uses_second() {
     let (_dir, server) = fixture();
-    // 占用端口确保首项绑定失败，不依赖本机网卡 / Reserve a port for deterministic bind failure without relying on NICs.
+    // Reserve a port for deterministic bind failure without relying on NICs.
     let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     assert!(tokio::net::TcpListener::bind(occupied.local_addr().unwrap()).await.is_err());
     let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -23,7 +23,7 @@ async fn first_unavailable_second_bound_pair_link_uses_second() {
     let info = server.phone_pair_info("ABCD-EFGH", 123);
     assert_eq!(info["phone_entry_ready"], true);
     assert_eq!(info["pair_url"], format!("http://{}/#p=ABCDEFGH", second.local_addr().unwrap()));
-    // 较早配置的入口稍后上线时恢复优先级 / An earlier configured entry takes priority when it later binds.
+    // An earlier configured entry takes priority when it later binds.
     server.register_lan_listener(0, &occupied).unwrap();
     assert_eq!(
         server.phone_pair_info("ABCD-EFGH", 123)["lan_url"],
@@ -161,7 +161,7 @@ async fn browser_cookie_names_isolate_two_ports_even_in_the_same_store() {
     }
 }
 
-// 内存 Router 请求，不连接运行中的服务 / In-memory requests, never a live service.
+// In-memory requests, never a live service.
 async fn browser_login(server: &Server, path: &str, cookie: Option<&str>, body: Value, lan: bool) -> Response {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
@@ -224,7 +224,7 @@ async fn local_browser_reuses_persisted_identity_rotates_credentials_and_preserv
         browser = next_browser;
     }
     server.auth = Auth::new(server.auth.store.clone());
-    // 无会话 Cookie 仍可凭持久标识复用，但仅限本机登录入口 / Identifier reuse is restricted to local login.
+    // Identifier reuse is restricted to local login.
     let (grant, _, _) =
         browser_grant(browser_login(&server, "/auth/local/browser", Some(&browser), json!({}), false).await).await;
     assert_eq!(grant["device_id"], first["device_id"]);

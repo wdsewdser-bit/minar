@@ -1,4 +1,4 @@
-//! 配额快照与未知状态 / Quota snapshots and unknown states.
+//! Quota snapshots and unknown states.
 use crate::runtime_bridge::ProviderRegistry;
 use harness_providers::agy_bridge::AgyQuotaSnapshot;
 use serde_json::{json, Value};
@@ -124,7 +124,7 @@ fn report(snapshot: Option<&AgyQuotaSnapshot>) -> Value {
             .collect();
         buckets.push(json!({"quota_bucket_id": id, "provider_id": "agy", "label": label, "windows": windows}));
     }
-    // 订阅没有可靠配额来源；空窗口明确表示未知 / No reliable subscription quota source: empty windows mean unknown.
+    // No reliable subscription quota source: empty windows mean unknown.
     buckets.push(
         json!({"quota_bucket_id":"claude:weekly", "provider_id":"claude-bridge", "label":"Claude", "windows":[]}),
     );
@@ -140,7 +140,6 @@ pub(crate) mod tests {
         Arc,
     };
 
-    /// 每个登录目录回答自己的剩余额度，并记下探测次数；默认登录剩 0.9。
     /// Every login directory reports its own remaining quota and counts the probe; the default login has 0.9 left.
     #[derive(Default)]
     pub(crate) struct PerAccount(pub(crate) AtomicUsize);
@@ -184,7 +183,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// 账号表里依次放这些账号，第一个在用 / An account list holding these accounts, the first one active.
+    /// An account list holding these accounts, the first one active.
     pub(crate) fn write_agy_accounts(root: &Path, keys: &[&str]) {
         for key in keys {
             std::fs::create_dir_all(root.join(format!("slot-{key}"))).unwrap();
@@ -215,7 +214,6 @@ pub(crate) mod tests {
             bridge.query_usage_for(Some(&root.join(format!("slot-{key}")))).await.unwrap();
             assert_eq!(get(&registry, false)["quota_buckets"][0]["windows"][0]["used_percent"], used, "{key}");
         }
-        // 账号表读不出时显示未知，不拿默认登录的额度顶替。
         // An unreadable account list means unknown, never the quota of the default login.
         std::fs::write(root.join("index.json"), "{").unwrap();
         registry.agy_accounts = accounts();

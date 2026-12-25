@@ -145,7 +145,7 @@ use persistence::record_runtime_error;
 use persistence::runtime_rpc_error;
 pub(crate) use session_constraint::rule_text;
 pub(crate) use sessions::build_child_history_fallback_summary;
-/// 供应商公开元数据（不含密钥）/ Public provider metadata (no secrets).
+/// Public provider metadata (no secrets).
 #[derive(Clone)]
 pub struct ProviderEntry {
     pub id: String,
@@ -188,7 +188,6 @@ pub struct ProviderRegistry {
     background_breakaway: AtomicBool,
     /// Why the stored MCP settings cannot be used. Locked while the settings change.
     pub(crate) mcp_settings_error: Mutex<Option<String>>,
-    /// 由 RuntimeService 注入，用于持久化后端原生会话引用。
     /// Injected by RuntimeService to persist backend-native resume refs.
     store: Mutex<Option<Store>>,
     config_model_overrides: Mutex<BTreeMap<String, BTreeMap<String, harness_providers::ModelCapabilityOverride>>>,
@@ -204,7 +203,6 @@ pub struct ProviderRegistry {
     pub clock: Arc<dyn harness_types::Clock>,
 }
 
-/// 各会话能力按实际选中的供应商取值，不从 HashMap 任取。
 /// Resolve capabilities from this session's selected provider, not arbitrary map order.
 struct SessionBackend {
     registry: Arc<ProviderRegistry>,
@@ -270,7 +268,7 @@ struct ProviderPrefetchModel {
     tool_runner: Option<Arc<SessionToolRunner>>,
 }
 
-/// 权限决议 / Permission decision outcome.
+/// Permission decision outcome.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PermissionDecisionKind {
     Once,
@@ -278,7 +276,7 @@ pub enum PermissionDecisionKind {
     Reject,
 }
 
-/// 权限门禁管理器 / In-flight permission request manager backed by Dispatcher.
+/// In-flight permission request manager backed by Dispatcher.
 #[derive(Clone)]
 pub struct PermissionManager {
     dispatcher: Dispatcher,
@@ -293,7 +291,6 @@ pub struct PermissionManager {
     clock: Arc<dyn harness_types::Clock>,
 }
 
-/// 真实会话工具执行器：接入 ToolGateway、rationale 校验、权限门禁与静默预检。
 /// Real per-session ToolRunner backed by ToolGateway, rationale check, permission gate, and preflight.
 #[derive(Clone)]
 pub struct SessionToolRunner {
@@ -330,10 +327,10 @@ pub struct SessionToolRunner {
     workspace_root: PathBuf,
     store: Store,
     slump_context: Arc<Mutex<subagent::SlumpContext>>,
-    /// 本回合的读取与工具入参观察，用于预取效果判定；由真实会话挂接共享实例。
     /// This turn's read and tool-argument observations, used for the prefetch outcome event.
     observations: crate::prefetch_outcome::TurnObservations,
-    /// 本会话读写过的文件相对路径列表（去重保序），供预取递归候选收集使用。
+    /// Relative paths of the files that this session read or wrote, each once and in order. The prefetch takes
+    /// candidates from them.
     touched_files: Arc<Mutex<Vec<String>>>,
     behavior_gate: Arc<Mutex<Option<Arc<Mutex<harness_runtime::BehaviorGate>>>>>,
     behavior_gate_clock: Arc<Mutex<Option<Arc<dyn harness_runtime::Clock>>>>,
@@ -352,13 +349,12 @@ struct ActiveSessionState {
     features: Arc<Mutex<HarnessFeatures>>,
     policy_id: Arc<Mutex<String>>,
     session_tool_runner: Arc<SessionToolRunner>,
-    /// 与执行器共享的观察缓冲，回合结束时被取走统计。
     /// Observation buffers shared with the runner; drained at turn end for the outcome event.
     observations: crate::prefetch_outcome::TurnObservations,
     _job_notifications: job_notifications::NotificationWorker,
 }
 
-/// 已装配的运行时服务（挂载于 Server）/ Wired runtime service attached to Server.
+/// Wired runtime service attached to Server.
 #[derive(Clone)]
 pub struct RuntimeService {
     pub store: Store,
@@ -444,7 +440,8 @@ impl RuntimeService {
         let permissions = Arc::new(
             PermissionManager::with_clock(dispatcher.clone(), Arc::clone(&registry.clock)).with_store(store.clone()),
         );
-        // 让后端桥接层能持久化/恢复原生会话引用（重启续接）。
+        // The bridges of the backends store the reference of a native session with it and go on with that session after
+        // a restart.
         registry.set_store(store.clone());
         let registry_ref = Arc::downgrade(&registry);
         let builtin_prices = harness_providers::prefetch_cost::default_prices();

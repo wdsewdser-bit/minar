@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 pub use harness_providers::catalog::ProviderConfig;
 
-/// 单个档位绑定目标配置 / Tier binding target config.
+/// Tier binding target config.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TierBindingTargetConfig {
     pub provider_id: String,
@@ -33,7 +33,7 @@ pub struct TierBindingTargetConfig {
     pub default_thinking: ThinkingLevel,
 }
 
-/// 单个档位主备配置 / Primary and optional fallback binding config for a tier.
+/// Primary and optional fallback binding config for a tier.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TierBindingConfig {
     pub primary: TierBindingTargetConfig,
@@ -41,7 +41,7 @@ pub struct TierBindingConfig {
     pub fallback: Option<TierBindingTargetConfig>,
 }
 
-/// 四档位绑定总表 / Four-tier binding configuration.
+/// Four-tier binding configuration.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TierConfigMap {
     pub low: TierBindingConfig,
@@ -50,18 +50,17 @@ pub struct TierConfigMap {
     pub xhigh: TierBindingConfig,
 }
 
-/// 局域网入口配置（默认关闭）/ LAN ingress configuration, off by default.
+/// LAN ingress configuration, off by default.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LanConfig {
-    /// 是否在回环之外再监听局域网地址 / Also listen on LAN addresses besides loopback.
+    /// Also listen on LAN addresses besides loopback.
     #[serde(default)]
     pub enabled: bool,
-    /// 显式局域网 IPv4；为空时自动探测 / Explicit LAN IPv4 addresses; auto-detected when empty.
+    /// Explicit LAN IPv4 addresses; auto-detected when empty.
     #[serde(default)]
     pub addresses: Vec<String>,
 }
 
-/// 解析生效的局域网监听地址：CLI > 配置，显式 > 自动探测；只接受 RFC1918 私网地址。
 /// Resolve LAN listeners: CLI beats config, explicit beats detection, RFC1918 only.
 pub fn resolve_lan_addresses(
     config: &LanConfig,
@@ -88,7 +87,6 @@ pub fn resolve_lan_addresses(
             addresses.push(ip);
         }
     }
-    // 保留顺序：探测优先级或 --lan-address 的参数顺序，只按首次出现去重
     // Keep order: detection priority or the --lan-address argument order; dedupe by first appearance.
     let mut seen = std::collections::BTreeSet::new();
     addresses.retain(|ip| seen.insert(*ip));
@@ -98,16 +96,17 @@ pub fn resolve_lan_addresses(
     Ok(addresses)
 }
 
-/// CLI serve 完整配置 / Complete configuration for harness serve.
+/// Complete configuration for harness serve.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
-    /// AGY 模型容量覆盖 / AGY model context capacity overrides.
+    /// AGY model context capacity overrides.
     #[serde(default)]
     pub agy_context_windows: std::collections::BTreeMap<String, u64>,
-    /// AGY 本地 Gemini 原生网关地址（未设置时读 HARNESS_AGY_GATEWAY_URL / AGY_GW_PORT 或默认 http://127.0.0.1:8790）。
+    /// The address of the local gateway of AGY for native Gemini requests. Without it: HARNESS_AGY_GATEWAY_URL, then
+    /// AGY_GW_PORT, then http://127.0.0.1:8790.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_gateway_url: Option<String>,
-    /// 本地模型能力覆盖（按 provider_id -> model_id 索引）/ Local model capability overrides.
+    /// Local model capability overrides.
     #[serde(default)]
     pub model_overrides: std::collections::BTreeMap<
         String,
@@ -165,7 +164,7 @@ fn retired_low_tier() -> serde_json::Value {
 }
 
 impl AppConfig {
-    /// 出过厂的默认档位（旧的在前），作为 config 档位同步的基线 / Every tier default ever shipped, older ones first: the baseline for config tier sync.
+    /// Every tier default ever shipped, older ones first: the baseline for config tier sync.
     pub fn builtin_tier_bindings() -> Vec<TierBindingInfo> {
         let retired = serde_json::from_value(retired_low_tier()).expect("retired tier");
         let mut shipped = vec![to_binding(Tier::Low, &retired)];
@@ -173,7 +172,7 @@ impl AppConfig {
         shipped
     }
 
-    /// 显式保存监听地址，保留其他配置与未知字段 / Explicitly save listeners, preserving other and unknown fields.
+    /// Explicitly save listeners, preserving other and unknown fields.
     pub fn save_lan(path: &Path, addresses: &[Ipv4Addr]) -> Result<(), Box<dyn std::error::Error>> {
         let mut value = if path.is_file() {
             serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path)?)?
@@ -245,13 +244,12 @@ impl AppConfig {
         ]
     }
 
-    /// 装配供应商注册表（从环境变量读取 API Key，缺失时不崩溃，仅标记未配置）。
     /// Build ProviderRegistry by reading API keys from env vars; missing keys do not panic.
     pub fn build_registry(&self, dispatcher: Dispatcher) -> Arc<ProviderRegistry> {
         self.build_registry_for_data(dispatcher, None)
     }
 
-    /// 仅正式服务传入自身数据目录，测试/未知归属默认不清理。/ Serve supplies its data directory; unknown ownership never permits cleanup.
+    /// Serve supplies its data directory; unknown ownership never permits cleanup.
     pub fn build_registry_for_data(&self, dispatcher: Dispatcher, data: Option<PathBuf>) -> Arc<ProviderRegistry> {
         let images = dispatcher.commit(|store| Ok(store.clone())).ok();
         let images = images.map(|store| Arc::new(StoreImageResolver(store)) as Arc<dyn ImageResolver>);
