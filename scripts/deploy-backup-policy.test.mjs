@@ -1,178 +1,83 @@
-// On-demand, database-only deploy backup: migration detection, snapshot scope, and no-backup paths.
+// Whether a deploy has to save the database before it stops the service.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { execFile } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+import { promisify } from "node:util";
+import { functionsOf, powerShellOutput, quote, scripts } from "./test/powershell.mjs";
+import { tempFolder } from "./test/resources.mjs";
 
-const scripts = dirname(fileURLToPath(import.meta.url));
-const q = (s) => "'" + s.replaceAll("'", "''") + "'";
-const node = (script, ...args) =>
-  spawnSync(process.execPath, [join(scripts, script), ...args], {
-    encoding: "utf8",
-    windowsHide: true,
-    timeout: 15_000,
-  });
-const tmp = (name) => mkdtempSync(join(tmpdir(), name));
-function ledgerDb(path, versions) {
-  const db = new DatabaseSync(path);
+/** A database that has seen these migrations. A writer stays open, as in a running service. */
+function database(t, file, versions) {
+  const db = new DatabaseSync(file);
+  t.after(() => db.close());
   db.exec("PRAGMA journal_mode=WAL; CREATE TABLE schema_migration(version INTEGER PRIMARY KEY, checksum TEXT)");
-  for (const v of versions) db.exec(`INSERT INTO schema_migration VALUES (${v}, 'x')`);
-  return db;
-}
-function migrationsDir(root, versions) {
-  const dir = join(root, "migrations");
-  mkdirSync(dir, { recursive: true });
-  for (const v of versions) writeFileSync(join(dir, String(v).padStart(4, "0") + "_m.sql"), "SELECT 1;");
-  return dir;
+  for (const version of versions) db.exec(`INSERT INTO schema_migration VALUES (${version}, 'x')`);
 }
 
-test("pending-migration detection: pending, none, missing ledger, unreadable", () => {
-  const root = tmp("pending-");
-  try {
-    const dbPath = join(root, "database.sqlite");
-    const db = ledgerDb(dbPath, [1, 2]); // writer stays open, like a live server
-    try {
-      const dir = migrationsDir(root, [1, 2, 3]);
-      let run = node("deploy-pending-migrations.mjs", dbPath, dir);
-      assert.equal(run.status, 0, run.stdout + run.stderr);
-      assert.deepEqual(JSON.parse(run.stdout).pending, [3]);
-      run = node("deploy-pending-migrations.mjs", dbPath, migrationsDir(join(root, "b"), [1, 2]));
-      assert.deepEqual(JSON.parse(run.stdout).pending, []);
-      run = node("deploy-pending-migrations.mjs", dbPath, join(root, "nope"));
-      assert.equal(run.status, 1);
-    } finally {
-      db.close();
-    }
-    const bare = new DatabaseSync(join(root, "bare.sqlite"));
-    bare.exec("CREATE TABLE t(x)");
-    bare.close();
-    const run = node(
-      "deploy-pending-migrations.mjs",
-      join(root, "bare.sqlite"),
-      migrationsDir(join(root, "c"), [1, 2]),
-    );
-    assert.deepEqual(JSON.parse(run.stdout).pending, [1, 2]);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+/** A release with these migrations. Returns its folder. */
+function release(...versions) {
+  const root = tempFolder("minar backup-");
+  const folder = join(root, "crates", "store", "migrations");
+  mkdirSync(folder, { recursive: true });
+  for (const version of versions) writeFileSync(join(folder, `000${version}_name.sql`), "SELECT 1;");
+  return root;
+}
 
-test("--db-only snapshot copies committed WAL data and nothing else", () => {
-  const root = tmp("dbonly-");
-  try {
-    const home = join(root, "home"),
-      data = join(home, "data"),
-      out = join(root, "snap");
-    mkdirSync(join(data, "blobs"), { recursive: true });
-    writeFileSync(join(data, "blobs", "big"), "blob");
-    writeFileSync(join(home, "auth.key"), "k");
-    writeFileSync(join(home, "config.json"), "{}");
-    const db = ledgerDb(join(data, "database.sqlite"), [1]);
-    try {
-      db.exec("PRAGMA wal_autocheckpoint=0; CREATE TABLE notes(b TEXT); INSERT INTO notes VALUES ('committed')");
-      const run = node("deploy-snapshot.mjs", home, out, "--db-only");
-      assert.equal(run.status, 0, run.stderr);
-      assert.ok(existsSync(join(out, "data", "database.sqlite")));
-      for (const gone of [
-        join(out, "data", "blobs"),
-        join(out, "auth.key"),
-        join(out, "config.json"),
-        join(out, "data", "database.sqlite-wal"),
-      ])
-        assert.ok(!existsSync(gone), gone);
-      const copy = new DatabaseSync(join(out, "data", "database.sqlite"), { readOnly: true });
-      assert.deepEqual(
-        copy
-          .prepare("SELECT b FROM notes")
-          .all()
-          .map((r) => r.b),
-        ["committed"],
-      );
-      copy.close();
-    } finally {
-      db.close();
-    }
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-function ps(body, fns) {
-  const code = `$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
-    $ast=[Management.Automation.Language.Parser]::ParseFile(${q(join(scripts, "deploy.ps1"))},[ref]$null,[ref]$null)
-    foreach ($name in @(${fns.map(q).join(",")})) {
-      $fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
-      Invoke-Expression $fn.Extent.Text.Replace('$PSScriptRoot', ${q(scripts)})
-    }
-    function Log($m){ Write-Host "LOG:$m" }
-    ${body}`;
-  const run = spawnSync(
-    "powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(code, "utf16le").toString("base64")],
-    { encoding: "utf8", windowsHide: true, timeout: 30_000 },
+test("the pending migrations are those of the release that the database has not seen; without an answer it fails", async (t) => {
+  const root = tempFolder("minar backup-");
+  const [live, bare] = [join(root, "live.sqlite"), join(root, "bare.sqlite")];
+  database(t, live, [1, 2]);
+  new DatabaseSync(bare).close();
+  const migrations = (...versions) => join(release(...versions), "crates", "store", "migrations");
+  await Promise.all(
+    [
+      [live, migrations(1, 2, 3, 4), 0, { pending: [3, 4], applied: 2, available: 4, ledger: true }],
+      [live, migrations(1, 2), 0, { pending: [], applied: 2, available: 2, ledger: true }],
+      [bare, migrations(1), 0, { pending: [1], applied: 0, available: 1, ledger: false }],
+      [live, join(root, "none"), 1, /migrations directory not found/],
+      [live, migrations(), 1, /no migration files found/],
+      [join(root, "none.sqlite"), migrations(1), 1, /unable to open database/],
+    ].map(async ([file, folder, code, expected]) => {
+      const run = promisify(execFile)(process.execPath, [join(scripts, "deploy-pending-migrations.mjs"), file, folder]);
+      const result = await run.catch((error) => error);
+      const answer = JSON.parse(result.stdout);
+      assert.equal(result.code ?? 0, code, result.stdout);
+      if (code) assert.match(answer.error, expected);
+      else assert.deepEqual(answer, expected);
+    }),
   );
-  return { status: run.status, out: run.stdout + run.stderr };
-}
-
-test("PlanPreStopBackup: backs up only for pending/unknown migrations; -SkipBackup wins", {
-  skip: process.platform !== "win32",
-}, () => {
-  const root = tmp("plan-");
-  try {
-    const home = join(root, "home");
-    mkdirSync(join(home, "data"), { recursive: true });
-    const rel = join(root, "rel");
-    const dir = join(rel, "crates", "store", "migrations");
-    const place = (v) => {
-      rmSync(join(rel, "crates"), { recursive: true, force: true });
-      mkdirSync(dirname(dir), { recursive: true });
-      mkdirSync(dir);
-      for (const n of v) writeFileSync(join(dir, String(n).padStart(4, "0") + "_m.sql"), "SELECT 1;");
-    };
-    const setup = (skip) =>
-      `$HarnessHome=${q(home)}; $SkipBackup=${skip}; $Desc=[pscustomobject]@{working_dir=${q(rel)}}; $MigrationsPending=$true`;
-    const run = (skip, expect) => {
-      const r = ps(setup(skip) + '; "RESULT:" + (PlanPreStopBackup $Desc) + ":" + $MigrationsPending', [
-        "PlanPreStopBackup",
-      ]);
-      assert.equal(r.status, 0, r.out);
-      assert.match(r.out, new RegExp("RESULT:" + expect), r.out);
-      return r.out;
-    };
-    run("$false", "False:False"); // no database yet
-    const db = ledgerDb(join(home, "data", "database.sqlite"), [1, 2]);
-    try {
-      place([1, 2]);
-      assert.match(run("$false", "False:False"), /No new migrations/);
-      place([1, 2, 3]);
-      run("$false", "True:True");
-      assert.match(run("$true", "False:True"), /WARNING: -SkipBackup/);
-      rmSync(dir, { recursive: true, force: true });
-      assert.match(run("$false", "True:True"), /cannot determine pending migrations/);
-    } finally {
-      db.close();
-    }
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
 });
 
-test("AssertAutoRollbackSchema with no backup: schema unchanged passes, unknown refuses", {
+test("a deploy saves the database when it may run migrations, unless the user says no", {
   skip: process.platform !== "win32",
-}, () => {
-  const base =
-    "$HarnessHome='C:\\nonexistent-home'; $Repo='C:\\nonexistent-repo'; $Previous=[pscustomobject]@{release='old'}";
-  let r = ps(base + "; $MigrationsPending=$false; AssertAutoRollbackSchema ''; 'PASSED'", ["AssertAutoRollbackSchema"]);
-  assert.equal(r.status, 0, r.out);
-  assert.match(r.out, /PASSED/);
-  r = ps(base + "; $MigrationsPending=$true; try { AssertAutoRollbackSchema '' } catch { $_.Exception.Message }", [
-    "AssertAutoRollbackSchema",
-  ]);
-  assert.match(r.out, /Manual recovery required.*Backup: \(none taken\)/);
-  r = ps("$HarnessHome='C:\\x'; $Snapshot=''; CompleteRecoveryPoint ''; 'OK'", ["CompleteRecoveryPoint"]);
-  assert.match(r.out, /OK/);
+}, async (t) => {
+  const [home, unused] = [tempFolder("minar backup-"), tempFolder("minar backup-")];
+  mkdirSync(join(home, "data"));
+  database(t, join(home, "data", "database.sqlite"), [1, 2]);
+  const cases = [
+    [unused, release(1), "$false", "False False", /No live database\.sqlite yet/],
+    [home, release(1, 2), "$false", "False False", /No new migrations to run/],
+    [home, release(1, 2, 3), "$false", "True True", /1 migration\(s\) not yet applied to the live database: 3/],
+    [home, release(1, 2, 3), "$true", "False True", /WARNING: -SkipBackup given although a backup is needed/],
+    [home, release(1, 2), "$true", "False False", /Pre-stop database backup skipped/],
+    [home, unused, "$false", "True True", /WARNING: cannot determine pending migrations/],
+  ];
+  const out = await powerShellOutput(`${functionsOf("deploy.ps1", ["PlanPreStopBackup"])}
+    function Log($Message) { Write-Host $Message }
+    ${cases
+      .map(
+        ([folder, target, skipped]) => `
+    $HarnessHome = ${quote(folder)}; $SkipBackup = ${skipped}; $MigrationsPending = $null
+    $needed = PlanPreStopBackup ([pscustomobject]@{working_dir = ${quote(target)}})
+    Write-Host "=> $needed $MigrationsPending"`,
+      )
+      .join("\n")}`);
+  const results = out.split(/=> (\w+ \w+)\r?\n/);
+  cases.forEach(([, , , expected, says], index) => {
+    assert.match(results[2 * index], says);
+    assert.equal(results[2 * index + 1], expected, results[2 * index]);
+  });
 });

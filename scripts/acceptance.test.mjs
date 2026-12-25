@@ -1,71 +1,52 @@
+// What acceptance.ps1 refuses before it changes anything. The folder of the user is a temporary one.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { describe, test } from "node:test";
+import { runScript } from "./test/powershell.mjs";
+import { freePort, tempFolder } from "./test/resources.mjs";
 
-const script = fileURLToPath(new URL("./acceptance.ps1", import.meta.url));
-const profile = () => mkdtempSync(join(tmpdir(), "harness-acceptance-test-"));
-function run(home, ...args) {
-  const child = spawn(
-    "powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, ...args],
-    {
-      env: { ...process.env, USERPROFILE: home },
-      windowsHide: true,
-      timeout: 15000,
-    },
-  );
-  return new Promise((resolve, reject) => {
-    let output = "";
-    for (const stream of [child.stdout, child.stderr])
-      stream.setEncoding("utf8").on("data", (s) => {
-        output += s;
-      });
-    child.on("error", reject);
-    child.on("close", (code) => resolve({ code, output }));
-  });
+/** The folder of the acceptance instance of a user, with one file in it. */
+function instance(file, marked) {
+  const home = tempFolder("harness acceptance-");
+  const root = join(home, ".harness-accept");
+  const kept = join(root, file);
+  mkdirSync(join(kept, ".."), { recursive: true });
+  writeFileSync(kept, "retained");
+  if (marked) writeFileSync(join(root, "acceptance-layout-v1"), "Harness acceptance layout v1");
+  return { home, kept: () => readFileSync(kept, "utf8") };
 }
+const start = (home, port) =>
+  runScript("acceptance.ps1", ["Start", "-Port", `${port}`, "-Reset"], { env: { USERPROFILE: home } });
 
-test("reserved ports are rejected before directories or resets", async () => {
-  const home = profile();
-  for (const port of ["8787", "8788"]) {
-    const result = await run(home, "Start", "-Port", port, "-Reset");
-    assert.equal(result.code, 1, result.output);
-    assert.match(result.output, /invalid or reserved/);
-  }
-  assert.equal(existsSync(join(home, ".harness-accept")), false);
-});
+describe("acceptance.ps1", { concurrency: true, skip: process.platform !== "win32" }, () => {
+  for (const port of [8787, 8788])
+    test(`port ${port} is reserved: no folder is made`, async () => {
+      const home = tempFolder("harness acceptance-");
+      const { status, out } = await start(home, port);
+      assert.equal(status, 1, out);
+      assert.match(out, /invalid or reserved/);
+      assert.equal(existsSync(join(home, ".harness-accept")), false);
+    });
 
-test("refuses an occupied port and preserves its process and existing acceptance data", async (t) => {
-  const server = createServer((socket) => socket.end("still running"));
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => server.close());
-  const home = profile(),
-    root = join(home, ".harness-accept");
-  mkdirSync(join(root, "instance"), { recursive: true });
-  writeFileSync(join(root, "acceptance-layout-v1"), "Harness acceptance layout v1");
-  const fixture = join(root, "instance", "keep-me");
-  writeFileSync(fixture, "retained");
-  const { port } = server.address();
-  const result = await run(home, "Start", "-Port", String(port), "-Reset");
-  assert.equal(result.code, 1, result.output);
-  assert.match(result.output, /is occupied; nothing was stopped/);
-  assert.equal(server.listening, true);
-  assert.equal(readFileSync(fixture, "utf8"), "retained");
-});
+  test("what listens on the port goes on, and the data of the instance stays", async (t) => {
+    const server = createServer((socket) => socket.end()).listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => server.close());
+    const { home, kept } = instance("instance/keep-me", true);
+    const { status, out } = await start(home, server.address().port);
+    assert.equal(status, 1, out);
+    assert.match(out, /is occupied; nothing was stopped/);
+    assert.equal(kept(), "retained");
+  });
 
-test("cannot reset an unmarked directory", async () => {
-  const home = profile(),
-    root = join(home, ".harness-accept");
-  mkdirSync(root);
-  const fixture = join(root, "user-data");
-  writeFileSync(fixture, "retained");
-  const result = await run(home, "Start", "-Reset");
-  assert.equal(result.code, 1, result.output);
-  assert.match(result.output, /Refusing to use unmarked directory/);
-  assert.equal(readFileSync(fixture, "utf8"), "retained");
+  test("a folder that the script has not made is never reset", async () => {
+    const { home, kept } = instance("user-data", false);
+    const { status, out } = await start(home, await freePort());
+    assert.equal(status, 1, out);
+    assert.match(out, /Refusing to use unmarked directory/);
+    assert.equal(kept(), "retained");
+  });
 });

@@ -1,17 +1,16 @@
 // The real publisher of -WebOnly with a real git repository; only npm and the serving brain are fakes.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import { load, powerShellOutput, quote } from "./powershell.mjs";
+import { tempFolder } from "./resources.mjs";
 
 const overlay = "c".repeat(32);
 
-function fixture(t) {
-  const root = mkdtempSync(path.join(tmpdir(), "minar-web-only-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+function fixture() {
+  const root = tempFolder("minar web only-");
   const repository = path.join(root, "repo");
   mkdirSync(path.join(repository, "web"), { recursive: true });
   const git = (...args) =>
@@ -25,7 +24,8 @@ function fixture(t) {
   const live = path.join(root, "home", "web-only", "8787", overlay);
   return {
     live,
-    npmLog: path.join(root, "npm.log"),
+    /** What npm was asked to do. */
+    npm: () => readFileSync(path.join(root, "npm.log"), "utf8"),
     /** Commits one changed file and returns the commit. */
     commit(file, content) {
       writeFileSync(path.join(repository, file), content);
@@ -68,9 +68,10 @@ function Native([string]$Program, [string[]]$Arguments) {
     if ($Program -cne 'npm.cmd') { throw "unexpected program: $Program" }
     [IO.File]::AppendAllText(${quote(path.join(root, "npm.log"))}, "$($Arguments[2])\`n")
     if ($Arguments[2] -ceq 'ci') {
-        $null = [IO.Directory]::CreateDirectory((Join-Path $Arguments[1] 'node_modules'))
+        $null = New-Item -Force "$($Arguments[1])/node_modules/installed"
         return
     }
+    if (!(Test-Path "$($Arguments[1])/node_modules/installed")) { throw 'npm run without dependencies' }
     # Like vite.config.ts: the commit is compiled into the script and written to the marker.
     $built = (& git -C $Arguments[1] rev-parse HEAD).Trim()
     $assets = Join-Path $Arguments[1] 'dist/assets'
@@ -88,53 +89,53 @@ ${code}`,
   };
 }
 
-const skip = process.platform !== "win32";
-
-test("publishing a frontend switches to it and keeps the files of open pages", { skip }, async (t) => {
-  const site = fixture(t);
-  const first = site.commit("web/app.ts", "1");
-  const second = site.commit("web/app.ts", "2");
-  const [one, two] = await site.run(`Publish-WebOnly ${first} $owner | Result
+describe("deploy.ps1 -WebOnly", { concurrency: true, skip: process.platform !== "win32" }, () => {
+  test("publishing a frontend switches to it and keeps the files of open pages", async () => {
+    const site = fixture();
+    const first = site.commit("web/app.ts", "1");
+    const second = site.commit("web/app.ts", "2");
+    const [one, two] = await site.run(`Publish-WebOnly ${first} $owner | Result
 Publish-WebOnly ${second} $owner | Result`);
-  assert.deepEqual(JSON.parse(one), { frontend_commit: first, backend_commit: "a".repeat(40), brain_pid: 701 });
-  assert.equal(JSON.parse(two).frontend_commit, second);
-  assert.equal(site.pointer(), second);
-  assert.deepEqual(
-    readdirSync(path.join(site.live, "assets")).sort(),
-    [`main-${first}.js`, `main-${second}.js`].sort(),
-  );
-  assert.deepEqual(readdirSync(site.live).sort(), ["assets", "builds", "current"], "no temporary files stay behind");
-});
+    assert.deepEqual(JSON.parse(one), { frontend_commit: first, backend_commit: "a".repeat(40), brain_pid: 701 });
+    assert.equal(JSON.parse(two).frontend_commit, second);
+    assert.equal(site.pointer(), second);
+    assert.equal(site.npm(), "ci\nrun\nrun\n", "the second build uses the dependencies of the first");
+    assert.deepEqual(
+      readdirSync(path.join(site.live, "assets")).sort(),
+      [`main-${first}.js`, `main-${second}.js`].sort(),
+    );
+    assert.deepEqual(readdirSync(site.live).sort(), ["assets", "builds", "current"], "no temporary files stay behind");
+  });
 
-test("a cached build keeps the commit compiled into its script", { skip }, async (t) => {
-  const site = fixture(t);
-  const built = site.commit("web/app.ts", "1");
-  const sameFrontend = site.commit("server.rs", "2");
-  const [published, again] = await site.run(`$null = Publish-WebOnly ${built} $owner
+  test("a cached build keeps the commit compiled into its script", async () => {
+    const site = fixture();
+    const built = site.commit("web/app.ts", "1");
+    const sameFrontend = site.commit("server.rs", "2");
+    const [published, again] = await site.run(`$null = Publish-WebOnly ${built} $owner
 Publish-WebOnly ${sameFrontend} $owner | Result
 Publish-WebOnly ${sameFrontend} $owner | Result`);
-  const dist = path.join(site.live, "builds", site.pointer());
-  const script = readFileSync(
-    path.join(site.live, "assets", readFileSync(path.join(dist, "index.html"), "utf8")),
-    "utf8",
-  );
-  assert.equal(readFileSync(site.npmLog, "utf8"), "ci\nrun\n", "the second commit reuses the build");
-  assert.equal(site.pointer(), sameFrontend);
-  assert.equal(script, built);
-  assert.equal(
-    JSON.parse(readFileSync(path.join(dist, "build-info.json"), "utf8")).web_commit,
-    script,
-    "the page compares its own commit with this one and warns when they differ",
-  );
-  assert.equal(JSON.parse(published).frontend_commit, script);
-  assert.equal(again, published);
-});
+    const dist = path.join(site.live, "builds", site.pointer());
+    const script = readFileSync(
+      path.join(site.live, "assets", readFileSync(path.join(dist, "index.html"), "utf8")),
+      "utf8",
+    );
+    assert.equal(site.npm(), "ci\nrun\n", "the second commit reuses the build");
+    assert.equal(site.pointer(), sameFrontend);
+    assert.equal(script, built);
+    assert.equal(
+      JSON.parse(readFileSync(path.join(dist, "build-info.json"), "utf8")).web_commit,
+      script,
+      "the page compares its own commit with this one and warns when they differ",
+    );
+    assert.equal(JSON.parse(published).frontend_commit, script);
+    assert.equal(again, published);
+  });
 
-test("a wrong build or a replaced brain leaves the current frontend alone", { skip }, async (t) => {
-  const site = fixture(t);
-  const current = site.commit("web/app.ts", "1");
-  const next = site.commit("web/app.ts", "2");
-  const [wrongBuild, replacedBrain] = await site.run(`$null = Publish-WebOnly ${current} $owner
+  test("a wrong build or a replaced brain leaves the current frontend alone", async () => {
+    const site = fixture();
+    const current = site.commit("web/app.ts", "1");
+    const next = site.commit("web/app.ts", "2");
+    const [wrongBuild, replacedBrain] = await site.run(`$null = Publish-WebOnly ${current} $owner
 $badMarker = $true
 try { $null = Publish-WebOnly ${next} $owner; 'published' | Result } catch { $_.Exception.Message | Result }
 $badMarker = $false
@@ -144,8 +145,9 @@ function Native([string]$Program, [string[]]$Arguments) {
     if ($Arguments[2] -ceq 'run') { $script:overlay = 'd' * 32 }
 }
 try { $null = Publish-WebOnly ${next} $owner; 'published' | Result } catch { $_.Exception.Message | Result }`);
-  assert.equal(wrongBuild, `Web build mismatch: expected ${next}, got ${next}-dirty`);
-  assert.match(replacedBrain, /^Serving brain changed during build/);
-  assert.equal(site.pointer(), current);
-  assert.equal(existsSync(path.join(site.live, "builds", current, "index.html")), true);
+    assert.equal(wrongBuild, `Web build mismatch: expected ${next}, got ${next}-dirty`);
+    assert.match(replacedBrain, /^Serving brain changed during build/);
+    assert.equal(site.pointer(), current);
+    assert.equal(existsSync(path.join(site.live, "builds", current, "index.html")), true);
+  });
 });

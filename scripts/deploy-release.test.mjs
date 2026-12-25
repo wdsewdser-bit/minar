@@ -1,220 +1,200 @@
-// No production paths, actual service startup, or model calls. Run with Node 24 and PowerShell.
+// BuildRelease of deploy.ps1 on a real git repository, where only npm and cargo are fakes; and which answer counts as
+// the healthy start of a release.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
 import path from "node:path";
-import test from "node:test";
+import { describe, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { fileURLToPath } from "node:url";
-import { functionsOf, load, runPowerShell } from "./test/powershell.mjs";
+import { promisify } from "node:util";
+import { functionsOf, load, quote, runPowerShell, scripts } from "./test/powershell.mjs";
+import { tempFolder } from "./test/resources.mjs";
 
-const deploy = fileURLToPath(new URL("./deploy.ps1", import.meta.url));
-const smoke = fileURLToPath(new URL("./instance-smoke.mjs", import.meta.url));
-const pwsh = process.env.PWSH || (process.platform === "win32" ? "powershell.exe" : "pwsh");
-const quote = (text) => "'" + text.replaceAll("'", "''") + "'";
-const one = "a".repeat(40),
-  two = "b".repeat(40);
-const stagePath = (root, id, hash) => path.join(root, id, hash.slice(0, 12));
-const manifest = (dir) => path.join(dir, "deploy-release.json");
+const skip = process.platform !== "win32";
+const read = (...parts) => readFileSync(path.join(...parts), "utf8");
 
-function spawnFixture(t, exe, args) {
-  const child = spawn(exe, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
-  let log = "";
-  for (const fd of [child.stdout, child.stderr]) {
-    fd.setEncoding("utf8");
-    fd.on("data", (chunk) => {
-      log += chunk;
-    });
+/** Two commits that differ only outside of web/, and the build of either into a release root. */
+function builder() {
+  const root = tempFolder("minar build test-");
+  const repository = path.join(root, "repo");
+  const git = (...args) =>
+    execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], {
+      cwd: repository,
+      encoding: "utf8",
+      windowsHide: true,
+    }).trim();
+  const write = (file, content) => {
+    mkdirSync(path.dirname(path.join(repository, file)), { recursive: true });
+    writeFileSync(path.join(repository, file), content);
+  };
+  for (const folder of ["web", "bridge/claude"]) {
+    write(`${folder}/package.json`, "{}");
+    write(`${folder}/package-lock.json`, JSON.stringify({ name: folder }));
   }
-  const done = new Promise((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", (code) => resolve({ code, log }));
+  git("init", "--quiet");
+  const commits = ["1", "2"].map((content) => {
+    // The program of a release with this file must report the commit it was built from.
+    write("crates/cli/src/build_identity.rs", content);
+    git("add", ".");
+    git("commit", "--quiet", "-m", content);
+    return git("rev-parse", "HEAD");
   });
-  t.after(async () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill();
-    await done;
-  });
-  return done;
-}
-async function waitForFile(file) {
-  const until = Date.now() + 10_000;
-  while (Date.now() < until) {
-    if (existsSync(file)) return;
-    await delay(20);
-  }
-  throw new Error("the first stage never reached copy: " + file);
-}
-function runBuild(t, root, id, hash, { actual = hash, pauseCopy = false } = {}) {
-  const script = `
-    $ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
-    $Repo=${quote(path.dirname(path.dirname(deploy)))}
-    $ReleaseRoot=${quote(path.join(root, id))}
-    $TargetDir=${quote(path.join(root, "target with spaces"))}
-    $RunId='fixture'
-    $Utf8=[Text.UTF8Encoding]::new($false)
-    $ActualBuild=${quote(actual)}
-    $PauseCopy=${pauseCopy ? "$true" : "$false"}
-    $ast=[Management.Automation.Language.Parser]::ParseFile(${quote(deploy)},[ref]$null,[ref]$null)
-    foreach ($name in @('LockFile','JsonWrite','AssertReleaseBuild','BuildRelease')) {
-      $fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
-      if ($fn) { Invoke-Expression $fn.Extent.Text }
-    }
-    function Log($Message) {}
-    function CheckBridge($Directory) {}
-    function NewReleaseDescriptor($Hash,$Directory) { [pscustomobject]@{commit=$Hash; release=$Directory} }
-    function ReadReleaseBuildCommit($Exe) { [IO.File]::ReadAllText($Exe) }
-    function git {
-      if ($args.Count -ge 4 -and $args[0] -eq '-C' -and $args[2] -eq 'rev-parse' -and $args[3] -eq 'HEAD') {
-        $marker = Join-Path $args[1] '.git'
-        if (Test-Path -LiteralPath $marker -PathType Leaf) {
-          $global:LASTEXITCODE = 0
-          return [IO.File]::ReadAllText($marker).Trim()
+  const at = (name) => path.join(root, name);
+  return {
+    commits,
+    at,
+    release: (releases, commit) => path.join(root, releases, commit.slice(0, 12)),
+    /** What npm and cargo were asked to do. */
+    calls: () => read(root, "calls").trim().split("\n"),
+    /** `built` is the commit that the program reports, `pause` waits before the program is copied. */
+    build: (releases, commit, { built, pause = false } = {}) =>
+      runPowerShell(`${functionsOf("deploy.ps1", ["LockFile", "JsonWrite", "AssertReleaseBuild", "BuildRelease"])}
+        $Repo = ${quote(repository)}; $ReleaseRoot = ${quote(at(releases))}; $TargetDir = ${quote(at("target with spaces"))}
+        $RunId = 'fixture'; $Utf8 = [Text.UTF8Encoding]::new($false)
+        function Log($Message) {}
+        function CheckBridge($Directory) {}
+        function NewReleaseDescriptor($Hash, $Directory) { [pscustomobject]@{commit = $Hash; release = $Directory} }
+        function ReadReleaseBuildCommit($Exe) { [IO.File]::ReadAllText($Exe) }
+        function Native($Program, $Arguments) {
+          if ($Program -eq 'git') {
+            & git @Arguments | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "git failed: $Arguments" }
+            return
+          }
+          $what = if ($Program -eq 'cargo') { 'cargo' } else { "npm $($Arguments[2])" }
+          [IO.File]::AppendAllText(${quote(at("calls"))}, "$what\`n")
+          $folder = $Arguments[1]
+          if ($what -eq 'cargo') {
+            $commit = ${built ? quote(built) : "(& git -C (Join-Path $TargetDir 'deploy-src') rev-parse HEAD).Trim()"}
+            $null = New-Item -Force (Join-Path $TargetDir 'release/harness.exe') -Value $commit
+          } elseif ($what -eq 'npm ci') {
+            $null = New-Item -Force "$folder/node_modules/installed" -Value 'yes'
+          } elseif (Test-Path "$folder/node_modules/installed") {
+            $null = New-Item -Force "$folder/dist/index.html" -Value 'page'
+          } else { throw "$what without dependencies" }
         }
-      }
-      $global:LASTEXITCODE = 1
-      return $null
-    }
-    function Native($Program,$Arguments) {
-      if ($Program -eq 'git') {
-        if ($Arguments.Count -ge 4 -and $Arguments[2] -eq 'worktree' -and $Arguments[3] -eq 'prune') { return }
-        if ($Arguments.Count -ge 4 -and $Arguments[2] -eq 'clean') { return }
-        if ($Arguments.Count -ge 6 -and $Arguments[2] -eq 'checkout') {
-          [IO.File]::WriteAllText((Join-Path $Arguments[1] '.git'), $Arguments[$Arguments.Count - 1])
-          return
+        function Copy-Item($LiteralPath, $Destination) {
+          if (${pause ? "$true" : "$false"}) {
+            # Cargo is done and has let go of the target folder: only the lock of the script protects the program.
+            $null = New-Item ${quote(at("copy-ready"))}
+            $limit = [DateTime]::UtcNow.AddSeconds(60)
+            while (!(Test-Path ${quote(at("copy-go"))})) {
+              if ([DateTime]::UtcNow -ge $limit) { throw 'nobody let the copy go on' }
+              Start-Sleep -Milliseconds 20
+            }
+          }
+          Microsoft.PowerShell.Management\\Copy-Item -LiteralPath $LiteralPath -Destination $Destination
         }
-        $dir=$Arguments[$Arguments.Count - 2]
-        $rev=$Arguments[$Arguments.Count - 1]
-        $null=[IO.Directory]::CreateDirectory((Join-Path $dir 'crates/cli/src'))
-        [IO.File]::WriteAllText((Join-Path $dir '.git'),$rev)
-        [IO.File]::WriteAllText((Join-Path $dir 'crates/cli/src/build_identity.rs'),'fixture')
-        $null=[IO.Directory]::CreateDirectory((Join-Path $dir 'web/dist'))
-        [IO.File]::WriteAllText((Join-Path $dir 'web/dist/index.html'),'fixture')
-      } elseif ($Program -eq 'cargo') {
-        $null=[IO.Directory]::CreateDirectory((Join-Path $TargetDir 'release'))
-        [IO.File]::WriteAllText((Join-Path $TargetDir 'release/harness.exe'),$ActualBuild)
-      } elseif ($Program -ne 'npm.cmd') { throw "Unexpected native command: $Program" }
-    }
-    function Copy-Item($LiteralPath,$Destination) {
-      if ($PauseCopy) {
-        # Cargo already returned; this is exactly the unprotected window.
-        [IO.File]::WriteAllText(${quote(path.join(root, "copy-ready"))},'ready')
-        $until=[DateTime]::UtcNow.AddSeconds(20)
-        while (!(Test-Path -LiteralPath ${quote(path.join(root, "copy-go"))})) {
-          if ([DateTime]::UtcNow -ge $until) { throw 'copy fixture timed out' }
-          Start-Sleep -Milliseconds 20
-        }
-      }
-      Microsoft.PowerShell.Management\\Copy-Item -LiteralPath $LiteralPath -Destination $Destination
-    }
-    $result=BuildRelease ${quote(hash)}
-    Write-Output ('STAGED ' + $result.commit)
-  `;
-  return spawnFixture(t, pwsh, [
-    "-NoProfile",
-    "-NonInteractive",
-    "-EncodedCommand",
-    Buffer.from(script, "utf16le").toString("base64"),
-  ]);
-}
-async function isolated(testBody) {
-  const root = mkdtempSync(path.join(tmpdir(), "minar-build-guard-"));
-  // Run fixture cleanup and reap children before deleting their workspace.
-  const cleanup = [];
-  const fixture = { after: (fn) => cleanup.push(fn) };
-  try {
-    await testBody(fixture, root);
-  } finally {
-    try {
-      for (const fn of cleanup) await fn();
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  }
+        try { $null = BuildRelease ${quote(commit)} } catch { Write-Host $_.Exception.Message; exit 1 }`),
+  };
 }
 
-test("different release roots sharing a Cargo target cannot race the staged copy", { timeout: 30_000 }, () =>
-  isolated(async (fixture, root) => {
-    const first = runBuild(fixture, root, "first", one, { pauseCopy: true });
-    await waitForFile(path.join(root, "copy-ready"));
-    const competing = await runBuild(fixture, root, "second", two);
-    writeFileSync(path.join(root, "copy-go"), "go");
-    const complete = await first;
-    assert.notEqual(competing.code, 0, competing.log);
-    assert.match(competing.log, /Deployment lock is held.*\.minar-deploy-build\.lock/);
-    assert.equal(existsSync(stagePath(root, "second", two)), false, "contending runs must be retryable");
-    assert.equal(complete.code, 0, complete.log);
-    const retry = await runBuild(fixture, root, "second", two);
-    assert.equal(retry.code, 0, retry.log);
-    for (const [id, hash] of [
-      ["first", one],
-      ["second", two],
-    ]) {
-      const dir = stagePath(root, id, hash);
-      assert.equal(JSON.parse(readFileSync(manifest(dir), "utf8")).commit, hash);
-      assert.equal(readFileSync(path.join(dir, "harness.exe"), "utf8"), hash);
+describe("BuildRelease", { concurrency: true, skip }, () => {
+  test("two release roots that share a cargo target never get the program of the other", async () => {
+    const { commits, at, release, build } = builder();
+    const [one, two] = commits;
+    const first = build("first", one, { pause: true });
+    for (const limit = Date.now() + 60_000; !existsSync(at("copy-ready")); await delay(20))
+      assert.ok(Date.now() < limit, "the first build never came to the copy");
+    const refused = await build("second", two);
+    writeFileSync(at("copy-go"), "");
+    assert.equal(refused.status, 1, refused.out);
+    assert.match(refused.out, /Deployment lock is held.*\.minar-deploy-build\.lock/);
+    assert.equal(existsSync(release("second", two)), false, "the refused build can be tried again");
+    for (const result of [await first, await build("second", two)]) assert.equal(result.status, 0, result.out);
+    for (const folder of [release("first", one), release("second", two)]) {
+      const { commit } = JSON.parse(read(folder, "deploy-release.json"));
+      assert.equal(commit.slice(0, 12), path.basename(folder));
+      assert.equal(read(folder, "harness.exe"), commit);
     }
-  }),
-);
-
-test("wrong binaries are rejected before manifest publication and on reuse", { timeout: 30_000 }, () =>
-  isolated(async (fixture, root) => {
-    const wrong = await runBuild(fixture, root, "fresh", one, { actual: two });
-    assert.notEqual(wrong.code, 0, wrong.log);
-    assert.match(wrong.log, /Staged executable build mismatch/);
-    assert.equal(existsSync(manifest(stagePath(root, "fresh", one))), false);
-    const existing = await runBuild(fixture, root, "reused", one);
-    assert.equal(existing.code, 0, existing.log);
-    const dir = stagePath(root, "reused", one);
-    writeFileSync(path.join(dir, "harness.exe"), two);
-    const attempt = await runBuild(fixture, root, "reused", one);
-    assert.notEqual(attempt.code, 0, attempt.log);
-    assert.match(attempt.log, /Staged executable build mismatch/);
-  }),
-);
-
-test("hot deployment smoke does not accept a healthy listener with the wrong build", async (t) => {
-  const paths = [];
-  const server = createServer((req, res) => {
-    paths.push(req.url);
-    res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify({ ok: true, protocol_major: 1, backend_commit: two }));
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  t.after(() => server.close());
-  const result = await spawnFixture(t, process.execPath, [smoke, String(server.address().port), "unused.key", one]);
-  assert.equal(result.code, 1);
-  assert.match(result.log, /Smoke failed at healthz: Backend build does not match requested release/);
-  assert.deepEqual(paths, ["/healthz"]);
+
+  test("the program of another commit is refused, in a new release and in one that is used again", async () => {
+    const { commits, release, build } = builder();
+    const [one, two] = commits;
+    const wrong = await build("new", one, { built: two });
+    assert.equal(wrong.status, 1, wrong.out);
+    assert.match(wrong.out, /Staged executable build mismatch/);
+    assert.equal(existsSync(path.join(release("new", one), "deploy-release.json")), false);
+    const right = await build("used", one);
+    assert.equal(right.status, 0, right.out);
+    writeFileSync(path.join(release("used", one), "harness.exe"), two);
+    const again = await build("used", one);
+    assert.equal(again.status, 1, again.out);
+    assert.match(again.out, /Staged executable build mismatch/);
+  });
+
+  test("the next commit installs nothing again, and builds the frontend only when web/ has changed", async () => {
+    const { commits, at, release, build, calls } = builder();
+    for (const commit of commits) {
+      const result = await build("releases", commit);
+      assert.equal(result.status, 0, result.out);
+      const modules = path.join(release("releases", commit), "bridge/claude/node_modules");
+      assert.equal(lstatSync(modules).isSymbolicLink(), true);
+      assert.equal(read(modules, "installed"), "yes");
+      assert.equal(read(release("releases", commit), "web/dist/index.html"), "page");
+    }
+    assert.deepEqual(calls(), ["npm ci", "npm ci", "npm run", "cargo", "cargo"]);
+    const cached = readdirSync(at("releases/.deps-cache")).map((name) => name.replace(/-[0-9a-f]{16}$/, ""));
+    assert.deepEqual(cached.sort(), [
+      ".lock-bridge-claude",
+      ".lock-web",
+      ".lock-web-dist",
+      "bridge-claude",
+      "web",
+      "web-dist",
+    ]);
+  });
 });
 
-test("a dev build counts as healthy under its own build id, any other release only under its commit", async (t) => {
-  const stamp = `${one.slice(0, 7)}-dev-20260101T000000`;
-  const server = createServer((_req, res) =>
-    res.end(JSON.stringify({ ok: true, protocol_major: 1, backend_commit: stamp })),
-  );
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  t.after(() => server.close());
-  const waitForHealth = async (meta) => {
-    const release = mkdtempSync(path.join(tmpdir(), "minar-build-id-"));
-    t.after(() => rmSync(release, { recursive: true, force: true }));
-    writeFileSync(manifest(release), JSON.stringify(meta));
-    return runPowerShell(`
-      ${load("instance-tools.ps1")}
-      ${functionsOf("deploy.ps1", ["RunningKeeper", "WaitReleaseHealth"])}
-      $Port = ${server.address().port}; $SmokeTimeoutSeconds = 5
-      $started = [pscustomobject]@{process = (Get-Process -Id $PID); stderr = 'unused.err'}
-      $null = WaitReleaseHealth $started ([pscustomobject]@{commit = '${one}'; release = ${quote(release)}})
-      'HEALTHY'
-    `);
-  };
-  const dev = await waitForHealth({ commit: one, dev_stamp: stamp, dev_build: true });
-  assert.match(dev.out, /HEALTHY/);
-  const other = await waitForHealth({ commit: one });
-  assert.notEqual(other.status, 0);
-  assert.match(other.out, /Health build mismatch/);
+describe("the health of a new release", { concurrency: true }, () => {
+  const [one, two] = ["a", "b"].map((digit) => digit.repeat(40));
+
+  /** An instance that says it was built from `backend_commit`. */
+  async function instance(t, backend_commit) {
+    const asked = [];
+    const server = createServer((request, response) => {
+      asked.push(request.url);
+      response.end(JSON.stringify({ ok: true, protocol_major: 1, backend_commit }));
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => server.close());
+    return { port: server.address().port, asked };
+  }
+
+  test("the smoke check ends at a healthy instance with another build", async (t) => {
+    const { port, asked } = await instance(t, two);
+    const args = [path.join(scripts, "instance-smoke.mjs"), `${port}`, "unused.key", one];
+    const error = await promisify(execFile)(process.execPath, args).catch((failed) => failed);
+    assert.equal(error.code, 1);
+    const said = error.stdout + error.stderr;
+    assert.match(said, /Smoke failed at healthz: Backend build does not match requested release/);
+    assert.deepEqual(asked, ["/healthz"]);
+  });
+
+  test("a dev build is healthy under its own build id, any other release only under its commit", {
+    skip,
+  }, async (t) => {
+    const stamp = `${one.slice(0, 7)}-dev-20260101T000000`;
+    const { port } = await instance(t, stamp);
+    const start = (manifest) => {
+      const release = tempFolder("minar build id-");
+      writeFileSync(path.join(release, "deploy-release.json"), JSON.stringify(manifest));
+      return runPowerShell(`${load("instance-tools.ps1")}${functionsOf("deploy.ps1", ["RunningKeeper", "WaitReleaseHealth"])}
+        $Port = ${port}; $SmokeTimeoutSeconds = 60
+        $started = [pscustomobject]@{process = (Get-Process -Id $PID); stderr = 'unused.err'}
+        $null = WaitReleaseHealth $started ([pscustomobject]@{commit = '${one}'; release = ${quote(release)}})
+        'HEALTHY'`);
+    };
+    const [dev, other] = await Promise.all([
+      start({ commit: one, dev_stamp: stamp, dev_build: true }),
+      start({ commit: one }),
+    ]);
+    assert.match(dev.out, /HEALTHY/);
+    assert.notEqual(other.status, 0);
+    assert.match(other.out, /Health build mismatch/);
+  });
 });

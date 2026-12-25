@@ -16,7 +16,8 @@ export const quote = (text) => `'${text.replaceAll("'", "''")}'`;
 /** PowerShell code that loads a script of functions, for example "instance-tools.ps1". */
 export const load = (file) => `. ${quote(path.join(scripts, file))}\n`;
 
-/** PowerShell code that defines functions exactly as `file` contains them, without running the script itself. */
+/** PowerShell code that defines functions exactly as `file` contains them, without running the script itself. They find
+ * the files next to it as usual. */
 export const functionsOf = (file, names) => `
 $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile(${quote(path.join(scripts, file))}, [ref]$null, [ref]$parseErrors)
@@ -24,7 +25,7 @@ if ($parseErrors.Count) { throw $parseErrors[0] }
 foreach ($name in @(${names.map(quote).join(", ")})) {
   $found = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
   if (!$found) { throw "${file} does not define $name" }
-  Invoke-Expression $found.Extent.Text
+  Invoke-Expression $found.Extent.Text.Replace('$PSScriptRoot', ${quote(quote(scripts))})
 }
 `;
 

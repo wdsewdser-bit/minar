@@ -1,25 +1,21 @@
+// Whether a deploy may stop the service now: the probe that reads the database, and the steps of deploy.ps1 that ask it.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { describe, test } from "node:test";
+import { functionsOf, load, powerShellOutput, quote, scripts } from "./test/powershell.mjs";
+import { tempFolder } from "./test/resources.mjs";
 
-const probe = fileURLToPath(new URL("./deploy-busy.mjs", import.meta.url));
-const deploy = readFileSync(new URL("./deploy.ps1", import.meta.url), "utf8");
 const empty = { parent_runs: 0, child_runs: 0, background_jobs: 0, pending_inputs: 0 };
 
 function fixture(t, { schema = true } = {}) {
-  const home = mkdtempSync(join(tmpdir(), "minar busy test-"));
+  const home = tempFolder("minar busy test-");
   mkdirSync(join(home, "data"));
   const path = join(home, "data", "database.sqlite");
   const db = new DatabaseSync(path);
-  t.after(() => {
-    db.close();
-    rmSync(home, { recursive: true, force: true });
-  });
+  t.after(() => db.close());
   if (schema)
     db.exec(`
     PRAGMA journal_mode=WAL;
@@ -32,7 +28,8 @@ function fixture(t, { schema = true } = {}) {
   `);
   return { home, path, db };
 }
-const runProbe = (home) => spawnSync(process.execPath, [probe, home], { encoding: "utf8", timeout: 5000 });
+const runProbe = (home) =>
+  spawnSync(process.execPath, [join(scripts, "deploy-busy.mjs"), home], { encoding: "utf8", timeout: 60_000 });
 function counts(home) {
   const p = runProbe(home);
   assert.ifError(p.error);
@@ -94,131 +91,6 @@ test("probe fails on missing DB or missing tables, without creating a database",
   assert.equal(existsSync(missing), false);
 });
 
-const sh = process.platform === "win32" ? "powershell.exe" : "pwsh";
-const hasShell = spawnSync(sh, ["-NoProfile", "-Command", "exit 0"]).status === 0;
-function slice(begin, end) {
-  const a = deploy.indexOf(begin),
-    b = deploy.indexOf(end, a);
-  assert.ok(a >= 0 && b > a, `expected deploy steps: ${begin} .. ${end}`);
-  return deploy.slice(a, b);
-}
-const read = slice("function Read-DeployBusy(", "function Wait-DeployIdle(");
-const wait = slice("function Wait-DeployIdle(", "function StopOwned(");
-const preBackup = slice("    if ($owner -and $Force)", "    # ---- pre-stop backup ----");
-const stop = slice("    if ($BackupNeeded) { Wait-DeployIdle $owner 0 }", "    $Started = StartRelease");
-const ownerCheck = slice("function InspectCurrent(", "function FormatByteSize(");
-function powershell(body) {
-  const p = spawnSync(
-    sh,
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-EncodedCommand",
-      Buffer.from(
-        "$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest\ntry {\n" +
-          body +
-          "\n} catch { [Console]::Error.WriteLine($_.ToString()); [Console]::Error.WriteLine($_.ScriptStackTrace); exit 1 }\nexit 0",
-        "utf16le",
-      ).toString("base64"),
-    ],
-    { encoding: "utf8", timeout: 15000, windowsHide: true },
-  );
-  assert.ifError(p.error);
-  assert.equal(p.status, 0, p.stdout + p.stderr);
-}
-const setup =
-  `
-  $owner=$true; $managedOwner=$null; $Force=$false; $BackupNeeded=$true; $Stopped=$false; $IdleWaitSeconds=2; $script:reads=0; $script:kills=0
-  function Log($Message) {}
-  function StopOwned($Owner) { $script:kills++ }
-  function Counts($n) { [pscustomobject]@{ parent_runs=0; child_runs=0; background_jobs=$n; pending_inputs=0 } }
-` + wait;
-
-test("deploy waits for work to finish, then checks again before calling StopOwned", { skip: !hasShell }, () => {
-  powershell(
-    setup +
-      `
-    function Read-DeployBusy($TimeoutMs) { $script:reads++; Counts ([int]($script:reads -eq 1)) }
-    ${preBackup}
-    ${stop}
-    if ($script:reads -ne 3 -or $script:kills -ne 1) { throw 'Expected two probes before backup and a recheck before stop' }
-  `,
-  );
-});
-
-test("deploy does not stop on timeout, activity during backup, or probe error", { skip: !hasShell }, () => {
-  for (const [checks, behavior, message] of [
-    [preBackup, "$IdleWaitSeconds=1; function Read-DeployBusy($ms) { Counts 1 }", "Active work"],
-    [
-      preBackup + stop,
-      "function Read-DeployBusy($ms) { $script:reads++; Counts ([int]($script:reads -gt 1)) }",
-      "Active work",
-    ],
-    [
-      preBackup + stop,
-      "function Read-DeployBusy($ms) { $script:reads++; if ($script:reads -gt 1) { throw 'Probe unreadable' }; Counts 0 }",
-      "Probe unreadable",
-    ],
-  ]) {
-    powershell(
-      setup +
-        behavior +
-        `
-      try {
-        ${checks}
-        throw 'Expected failure'
-      } catch {
-        if ($_.Exception.Message -notlike '*${message}*') { throw }
-      }
-      if ($script:kills -ne 0 -or $Stopped) { throw 'A refusal must not stop or enter rollback' }
-    `,
-    );
-  }
-});
-
-test("Force bypasses both busy reads but does not bypass instance verification", { skip: !hasShell }, () => {
-  powershell(
-    setup +
-      ownerCheck +
-      `
-    $Force=$true; $Port=18899
-    function Read-DeployBusy($ms) { throw 'Forced deploy must not probe' }
-    function Get-HarnessListenerIds($p) { @(101,102) }
-    try { InspectCurrent $null; throw 'Expected owner verification failure' }
-    catch { if ($_.Exception.Message -notlike '*multiple owners*') { throw } }
-    if ($script:kills -ne 0) { throw 'Unknown listener stopped' }
-    ${preBackup}
-    ${stop}
-    if ($script:kills -ne 1) { throw 'Verified listener must still be stopped normally' }
-  `,
-  );
-});
-
-test("PowerShell reads the real probe with a spaced home path and rejects an unreadable DB", {
-  skip: !hasShell,
-}, (t) => {
-  const { home, db } = fixture(t);
-  db.exec("INSERT INTO job VALUES ('subagent','running')");
-  const quote = (s) => "'" + s.replaceAll("'", "''") + "'";
-  const quoting = readFileSync(new URL("./instance-tools.ps1", import.meta.url), "utf8").split(
-    "function Test-HarnessPortInUse(",
-  )[0];
-  // EncodedCommand has no PSScriptRoot. Substitute only the directory variable.
-  const body = read.replace("$PSScriptRoot", quote(fileURLToPath(new URL("./", import.meta.url))));
-  powershell(
-    quoting +
-      body +
-      `
-    $HarnessHome=${quote(home)}
-    $counts=Read-DeployBusy 3000
-    if ($counts.background_jobs -ne 1) { throw 'Real probe did not report the running job' }
-    $HarnessHome=Join-Path $HarnessHome 'does-not-exist'
-    try { Read-DeployBusy 3000; throw 'Expected probe refusal' }
-    catch { if ($_.Exception.Message -notlike '*deployment postponed*') { throw } }
-  `,
-  );
-});
-
 test("probe names the sessions and jobs that block, at most five", (t) => {
   const { home, db } = fixture(t);
   db.exec(`DROP TABLE job; CREATE TABLE job(id TEXT, session_id TEXT, kind TEXT, state TEXT);`);
@@ -233,5 +105,86 @@ test("probe names the sessions and jobs that block, at most five", (t) => {
     ["job0", "job1", "job2", "job3", "job4"],
   );
   assert.deepEqual(out.blockers[0], { session_id: "parent", job_id: "job0", kind: "run_code" });
-  assert.match(deploy, /blocking jobs: /);
+});
+
+/** The steps of the script from one text up to another. */
+function steps(begin, end) {
+  const source = readFileSync(join(scripts, "deploy.ps1"), "utf8");
+  const from = source.indexOf(begin);
+  const to = source.indexOf(end, from);
+  assert.ok(from >= 0 && to > from, `deploy.ps1 has no steps from ${begin} to ${end}`);
+  return source.slice(from, to);
+}
+const beforeBackup = steps("    if ($owner -and $Force)", "    # ---- pre-stop backup ----");
+const stop = steps("    if ($BackupNeeded) { Wait-DeployIdle $owner 0 }", "    $Started = StartRelease");
+const setup = `${functionsOf("deploy.ps1", ["Wait-DeployIdle", "InspectCurrent"])}
+  $owner = $true; $managedOwner = $null; $Force = $false; $BackupNeeded = $true; $Stopped = $false; $IdleWaitSeconds = 60
+  $script:asked = 0; $script:stops = 0
+  function Log($Message) {}
+  function StopOwned($Owner) { $script:stops++ }
+  function Jobs($count) {
+    $script:asked++
+    $blockers = @([pscustomobject]@{session_id = 's1'; job_id = 'j1'; kind = 'exec'})
+    [pscustomobject]@{parent_runs = 0; child_runs = 0; background_jobs = $count; pending_inputs = 0; blockers = $blockers}
+  }
+`;
+
+describe("deploy.ps1 stops the service", { concurrency: true, skip: process.platform !== "win32" }, () => {
+  test("when the work is done, and only after another look when the backup has been made", async () => {
+    const out = await powerShellOutput(`${setup}
+      function Read-DeployBusy($ms) { Jobs ([int]($script:asked -eq 0)) }
+      ${beforeBackup}
+      ${stop}
+      "asked $script:asked, stopped $script:stops"`);
+    assert.equal(out.trim(), "asked 3, stopped 1");
+  });
+
+  for (const [name, code, refusal] of [
+    [
+      "while work goes on that does not end in time",
+      `$IdleWaitSeconds = 1; function Read-DeployBusy($ms) { Jobs 3 }; ${beforeBackup}`,
+      /^Active work \(.*background jobs=3.*blocking jobs: session_id=s1 job_id=j1 kind=exec; \+2 more\); deployment postponed\r?$/m,
+    ],
+    [
+      "when work has begun during the backup",
+      `function Read-DeployBusy($ms) { Jobs ([int]($script:asked -gt 0)) }; ${beforeBackup}${stop}`,
+      /^Active work/m,
+    ],
+    [
+      "when the look after the backup fails",
+      `function Read-DeployBusy($ms) { if ($script:asked) { throw 'unreadable' }; Jobs 0 }; ${beforeBackup}${stop}`,
+      /^unreadable/m,
+    ],
+  ])
+    test(`never ${name}`, async () => {
+      const out = await powerShellOutput(`${setup}
+        try { ${code}; 'went on' } catch { $_.Exception.Message }
+        "stopped $script:stops $Stopped"`);
+      assert.match(out, refusal);
+      assert.match(out, /^stopped 0 False\r?$/m);
+    });
+
+  test("without a look at the work when it is forced, but never one that it does not know", async () => {
+    const out = await powerShellOutput(`${setup}
+      $Force = $true; $Port = 1
+      function Read-DeployBusy($ms) { throw 'a forced deploy does not ask' }
+      function Get-HarnessListenerIds($p) { @(101, 102) }
+      try { InspectCurrent $null; 'took it over' } catch { $_.Exception.Message }
+      "stopped $script:stops"
+      ${beforeBackup}
+      ${stop}
+      "stopped $script:stops"`);
+    assert.match(out, /multiple owners.*\r?\nstopped 0\r?\nstopped 1/);
+  });
+
+  test("after the answer of the real probe, and not without one", async (t) => {
+    const { home, db } = fixture(t);
+    db.exec("INSERT INTO job VALUES ('subagent','running')");
+    const out = await powerShellOutput(`${load("instance-tools.ps1")}${functionsOf("deploy.ps1", ["Read-DeployBusy"])}
+      $HarnessHome = ${quote(home)}
+      "jobs $((Read-DeployBusy 60000).background_jobs)"
+      $HarnessHome = ${quote(join(home, "missing"))}
+      try { Read-DeployBusy 60000 } catch { $_.Exception.Message }`);
+    assert.match(out, /^jobs 1\r?\nCannot read live activity.*deployment postponed\r?\n$/);
+  });
 });
