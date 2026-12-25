@@ -3,6 +3,12 @@ use harness_tools::ToolGateway;
 use harness_types::HarnessFeatures;
 use serde_json::json;
 
+/// The absolute path without the \\?\ prefix of Windows.
+fn dunce(path: &std::path::Path) -> std::path::PathBuf {
+    let path = std::fs::canonicalize(path).unwrap();
+    path.to_str().and_then(|p| p.strip_prefix(r"\\?\")).map_or(path.clone(), Into::into)
+}
+
 #[test]
 fn gif_and_webp_files_open_as_images_whatever_their_name_says() {
     let d = tempfile::tempdir().unwrap();
@@ -39,6 +45,8 @@ fn png_read_uses_typed_result_and_workspace_boundary() {
     let (value, images) = gateway.call_tool_with_images("read", json!({"path":"picture.png"}), None).unwrap();
     assert_eq!(images.len(), 1);
     assert_eq!((images[0].width, images[0].height), (10, 20));
+    assert_eq!(value["path"], "picture.png", "relative, like the read of a text file");
+    assert_eq!(std::path::Path::new(&images[0].path), dunce(&root.join("picture.png")));
     assert_eq!(store.get_blob(&images[0].blob.blake3).unwrap().unwrap(), png);
     assert!(!value.to_string().contains("base64"));
     let (_, fake) = gateway.call_tool_with_images("read", json!({"path":"fake.png"}), None).unwrap();

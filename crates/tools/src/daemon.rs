@@ -23,7 +23,8 @@ use crate::exec::{build_shell_command, resolve_workspace_cwd, BashShell};
 use crate::files::compute_blake3;
 use crate::jobs::now_unix_ms;
 use crate::windows_process::{
-    decode_raw_output, spawn_tree_with_hooks, JobObject, ProcessControlHooks, SpawnTreeOutcome, DEFAULT_CLEANUP_TIMEOUT,
+    decode_raw_output, spawn_tree_with_hooks, JobObject, ProcessControlHooks, SpawnTreeOutcome,
+    DEFAULT_CLEANUP_TIMEOUT, UNTRACKED_DESCENDANTS,
 };
 use crate::ToolsError;
 
@@ -602,20 +603,20 @@ impl DaemonManagerShared {
         let _ = store.append_event_idempotent(
             IdempotentCommand {
                 device_id,
-                command_id: CommandId::new(crate::journal::persistent_id(
-                    &format!("cmd-daemon-{}-{seq}", status.daemon_id.as_str()),
-                    seq,
-                )),
+                command_id: CommandId::new(crate::journal::persistent_id(&format!(
+                    "cmd-daemon-{}-{seq}",
+                    status.daemon_id.as_str()
+                ))),
                 method: "daemon.changed".to_owned(),
                 params_hash,
                 expected_seq: None,
                 created_at_ms: now_ms,
             },
             AppendEventRequest {
-                event_id: EventId::new(crate::journal::persistent_id(
-                    &format!("ev-daemon-{}-{seq}", status.daemon_id.as_str()),
-                    seq,
-                )),
+                event_id: EventId::new(crate::journal::persistent_id(&format!(
+                    "ev-daemon-{}-{seq}",
+                    status.daemon_id.as_str()
+                ))),
                 stream_id: StreamId::new(ctx.session_id.as_str()),
                 event_type: "daemon.changed".to_owned(),
                 event_version: 1,
@@ -766,17 +767,6 @@ impl DaemonManager {
     pub fn set_wake_notify(&self, notify: Arc<tokio::sync::Notify>) {
         let mut guard = self.shared.wake_notify.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(notify);
-    }
-
-    /// 配置默认日志环形缓冲行数上限 / Override default max ring-buffer lines for new daemons.
-    pub fn with_default_max_log_lines(mut self, max_lines: usize) -> Result<Self, ToolsError> {
-        if max_lines == 0 {
-            return Err(ToolsError::InvalidArgument("max_log_lines must be >= 1".to_owned()));
-        }
-        Arc::get_mut(&mut self.shared)
-            .expect("DaemonManager shared uniquely owned during builder")
-            .default_max_log_lines = max_lines;
-        Ok(self)
     }
 
     /// 绑定会话上下文以同步写入 daemon.changed 持久化事件 / Attach workspace/session for daemon.changed events.
@@ -1116,7 +1106,7 @@ impl DaemonManager {
                 id.to_owned(),
                 DaemonSlot::Managed(ManagedDaemon {
                     generation,
-                    notification_id: crate::journal::persistent_id("notif-daemon", generation),
+                    notification_id: crate::journal::persistent_id("notif-daemon"),
                     status: status.clone(),
                     ring,
                     runtime: Some(runtime),
@@ -1230,10 +1220,7 @@ impl DaemonManager {
                             );
                         }
                         if rep.degraded_toolhelp {
-                            entry.status.warnings.push(
-                                "ToolHelp fallback cannot track detached descendants (降级模式进程树追踪不完整)"
-                                    .to_owned(),
-                            );
+                            entry.status.warnings.push(UNTRACKED_DESCENDANTS.to_owned());
                         }
                     }
                     (entry.status.clone(), Some(entry.notification_id.clone()))
@@ -1338,9 +1325,7 @@ impl DaemonManager {
                         entry.status.cleanup_incomplete = true;
                     }
                     if rep.degraded_toolhelp {
-                        entry.status.warnings.push(
-                            "ToolHelp fallback cannot track detached descendants (降级模式进程树追踪不完整)".to_owned(),
-                        );
+                        entry.status.warnings.push(UNTRACKED_DESCENDANTS.to_owned());
                     }
                     emitted.push(entry.status.clone());
                 }
@@ -1395,9 +1380,7 @@ fn on_daemon_process_exited(shared: &Arc<DaemonManagerShared>, id: &str, generat
                     );
                 }
                 if rep.degraded_toolhelp {
-                    entry.status.warnings.push(
-                        "ToolHelp fallback cannot track detached descendants (降级模式进程树追踪不完整)".to_owned(),
-                    );
+                    entry.status.warnings.push(UNTRACKED_DESCENDANTS.to_owned());
                 }
                 Some((entry.status.clone(), entry.notification_id.clone()))
             }

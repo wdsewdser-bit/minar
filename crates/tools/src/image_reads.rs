@@ -21,7 +21,10 @@ impl ToolGateway {
         if matches!(name, "read" | "h.read") {
             if let Some(path) = args["path"].as_str() {
                 if let Some(image) = self.read_image(path)? {
-                    let value = serde_json::json!({"path":image.path,"width":image.width,"height":image.height,"media_type":image.blob.media_type,"note":"Image bytes delivered separately to vision-capable models"});
+                    // Like the read of a text file: relative to the workspace; an attachment has no such path.
+                    let shown = resolve_workspace_path(&self.workspace_root, path).map(|path| path.display);
+                    let shown = shown.unwrap_or_else(|_| image.path.clone());
+                    let value = serde_json::json!({"path":shown,"width":image.width,"height":image.height,"media_type":image.blob.media_type,"note":"Image bytes delivered separately to vision-capable models"});
                     return Ok((value, vec![image]));
                 }
             }

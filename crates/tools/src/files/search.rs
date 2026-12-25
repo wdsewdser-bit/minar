@@ -462,9 +462,10 @@ mod tests {
         }
         let base = search_base(tmp.path(), None).unwrap();
         let files = find_files(&base, None, None).unwrap();
+        let regex = Regex::new("hit").unwrap();
         for (max_matches, truncated) in [(1, true), (100, true), (239, true), (240, false), (241, false)] {
             let search = LineSearch {
-                regex: Regex::new("hit").unwrap(),
+                regex: regex.clone(),
                 opts: GrepOptions { context_lines: 1, ..Default::default() },
                 max_matches,
                 any_size: false,

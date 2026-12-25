@@ -46,10 +46,7 @@ pub fn classic_read_preview(tool: &str, input: &Value, raw: &Value) -> Option<Va
     if !matches!(tool, "read" | "h.read") {
         return None;
     }
-    if input.get("force").and_then(Value::as_bool) == Some(true)
-        || input.get("force_full").and_then(Value::as_bool) == Some(true)
-        || input.get("fresh").and_then(Value::as_bool) == Some(true)
-    {
+    if input.get("force").and_then(Value::as_bool) == Some(true) {
         return None;
     }
     let numbered = raw.get("numbered_content")?.as_str()?;
@@ -195,15 +192,6 @@ fn grep_by_file(raw: &Value) -> Option<Value> {
 
 fn numbered_line(line: &Value) -> Option<(u64, &str)> {
     Some((line["line"].as_u64()?, line["text"].as_str()?))
-}
-
-/// Apply feature-aware projection without workspace context.
-pub fn project_tool_result_with_features<'a>(
-    tool_name: &str,
-    raw_value: &'a Value,
-    features: &HarnessFeatures,
-) -> Cow<'a, Value> {
-    project_tool_result_with_context(tool_name, raw_value, features, None)
 }
 
 /// Deduplicate safe results and append optional trace context and receipt facts.
@@ -612,6 +600,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn view<'a>(tool: &str, raw: &'a Value, features: &HarnessFeatures) -> Cow<'a, Value> {
+        project_tool_result_with_context(tool, raw, features, None)
+    }
+
     #[test]
     fn object_object_hint_counts_occurrences_not_log_entries() {
         let twice = "[object Object]\n[object Object]".to_owned();
@@ -631,19 +623,16 @@ mod tests {
             "after_rev_short": "to", "after_blake3": "hash",
             "unified_diff": "--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n a\n-b\n++++actual content\n c\n@@ -10 +10,0 @@\n-z\n",
         });
-        assert!(matches!(
-            project_tool_result_with_features("edit", &raw, &HarnessFeatures::default()),
-            Cow::Borrowed(_)
-        ));
+        assert!(matches!(view("edit", &raw, &HarnessFeatures::default()), Cow::Borrowed(_)));
         let features = HarnessFeatures { compact_edit_ack: true, ..HarnessFeatures::default() };
         for tool in ["write", "h.write", "edit", "h.edit"] {
             assert_eq!(
-                project_tool_result_with_features(tool, &raw, &features).as_ref(),
+                view(tool, &raw, &features).as_ref(),
                 &json!({"path":"a.txt", "ok":true, "after_rev_short":"to", "line_range":[2,11]})
             );
         }
         let off = HarnessFeatures { compact_edit_ack: false, ..features };
-        assert!(matches!(project_tool_result_with_features("edit", &raw, &off), Cow::Borrowed(_)));
+        assert!(matches!(view("edit", &raw, &off), Cow::Borrowed(_)));
         assert_eq!(raw["change_id"], "change-1");
         let error = json!({"code":"STALE_REVISION", "detail":{"actual_rev_short":"latest"}});
         assert!(matches!(project_file_mutation_ack("h.edit", &error), Cow::Borrowed(_)));
@@ -688,7 +677,7 @@ mod tests {
         let raw = json!({"matches":[first, second, grep_hit("b.rs", 1, "b")], "returned_count":3, "truncated":false});
         for tool in ["grep", "h.grep"] {
             assert_eq!(
-                project_tool_result_with_features(tool, &raw, &HarnessFeatures::default()).into_owned(),
+                view(tool, &raw, &HarnessFeatures::default()).into_owned(),
                 json!({"matches":[
                     {"path":"a.rs", "rev_short":"abcd1234", "text":"7: fn a() {\n8-     let b = 1;\n9:     b"},
                     {"path":"b.rs", "rev_short":"abcd1234", "text":"1: b"},
@@ -696,21 +685,21 @@ mod tests {
             );
         }
         for unknown in [json!({"matches":[{"path":"a.rs"}]}), json!({"error":"gone"})] {
-            let view = project_tool_result_with_features("grep", &unknown, &HarnessFeatures::default());
-            assert!(matches!(view, Cow::Borrowed(_)), "{view}");
+            let shown = view("grep", &unknown, &HarnessFeatures::default());
+            assert!(matches!(shown, Cow::Borrowed(_)), "{shown}");
         }
     }
 
     #[test]
     fn direct_grep_output_is_capped_and_counts_what_is_missing() {
-        let view = |raw: &Value| {
-            let view = project_tool_result_with_features("grep", raw, &HarnessFeatures::default()).into_owned();
-            assert!(view.to_string().len() <= 32 * 1024, "{} bytes", view.to_string().len());
-            view
+        let grep = |raw: &Value| {
+            let shown = view("grep", raw, &HarnessFeatures::default()).into_owned();
+            assert!(shown.to_string().len() <= 32 * 1024, "{} bytes", shown.to_string().len());
+            shown
         };
         let file = |i: usize| format!("src/file{i}.rs");
         let many: Vec<_> = (0..200).map(|i| grep_hit(&file(i), i, &"x\"".repeat(100))).collect();
-        let capped = view(&json!({"matches":many, "returned_count":200, "truncated":false}));
+        let capped = grep(&json!({"matches":many, "returned_count":200, "truncated":false}));
         let shown = capped["matches"].as_array().unwrap();
         assert!(shown.len() > 60, "{} shown", shown.len());
         assert_eq!(shown.last().unwrap()["path"], file(shown.len() - 1));
@@ -728,7 +717,7 @@ mod tests {
             (0..5_000).map(|i| json!({"path":format!("assets/{i}.bin"), "reason":"binary file"})).collect();
         let raw = json!({"matches":[wide, grep_hit("a.rs", 61, "needle")], "returned_count":2, "truncated":false,
             "skipped":skipped});
-        let capped = view(&raw);
+        let capped = grep(&raw);
         assert_eq!(capped["matches"][0]["text"], "60: needle\n61: needle");
         assert_eq!((&capped["omitted_matches"], &capped["truncated"]), (&json!(0), &json!(true)));
         assert!(capped["hint"].as_str().unwrap().contains("some hits lost their context lines"));
@@ -737,7 +726,7 @@ mod tests {
         assert_eq!(capped["omitted_skipped"], 5_000 - listed);
 
         // One hit that is too wide on its own is cut, not dropped.
-        let huge = view(&json!({"matches":[grep_hit("a.rs", 1, &"z".repeat(100_000))], "returned_count":1}));
+        let huge = grep(&json!({"matches":[grep_hit("a.rs", 1, &"z".repeat(100_000))], "returned_count":1}));
         assert!(huge["matches"][0]["text"].as_str().unwrap().starts_with("1: zzz"));
         assert!(huge["omitted_matches"].is_null(), "{huge}");
     }

@@ -71,14 +71,6 @@ export const SANDBOX_BOOTSTRAP = `"use strict";
     );
   }
 
-  function makeUnsupportedError(method, detail) {
-    return makeCodedError(
-      "CAPABILITY_UNSUPPORTED",
-      "CAPABILITY_UNSUPPORTED: " + method + " is not available (" + detail + ")",
-      _JSON_stringify({ method, detail })
-    );
-  }
-
   class GuestAbortSignal {
     constructor() {
       this._aborted = false;
@@ -230,13 +222,6 @@ export const SANDBOX_BOOTSTRAP = `"use strict";
     });
   }
 
-  function unsupported(method, detail) {
-    if (!bridge("checkActive")) {
-      return _Promise.reject(makeRevokedError());
-    }
-    return _Promise.reject(makeUnsupportedError(method, detail));
-  }
-
   function cloneOmit(obj, omit) {
     const out = {};
     const keys = _Object_keys(obj);
@@ -297,8 +282,7 @@ export const SANDBOX_BOOTSTRAP = `"use strict";
         if (opts.start !== undefined) payload.start = opts.start;
         if (opts.end !== undefined) payload.end = opts.end;
         if (opts.outline_only !== undefined) payload.outline_only = _Boolean(opts.outline_only);
-        if (opts.force || opts.force_full) payload.force = true;
-        if (opts.fresh) payload.fresh = true;
+        if (opts.force) payload.force = true;
       }
       return invokeHost("h.read", payload);
     },
@@ -414,15 +398,7 @@ export const SANDBOX_BOOTSTRAP = `"use strict";
     apply_patch: function apply_patch(patchOrObj, opts = {}) {
       let payload;
       if (patchOrObj && typeof patchOrObj === "object" && !_Array_isArray(patchOrObj)) {
-        const patchText =
-          typeof patchOrObj.patch === "string"
-            ? patchOrObj.patch
-            : typeof patchOrObj.patchText === "string"
-              ? patchOrObj.patchText
-              : typeof patchOrObj.patch_text === "string"
-                ? patchOrObj.patch_text
-                : patchOrObj.patch;
-        payload = { patch: patchText };
+        payload = { patch: patchOrObj.patch ?? patchOrObj.patchText };
         const partial =
           patchOrObj.partial !== undefined
             ? patchOrObj.partial
@@ -508,21 +484,6 @@ export const SANDBOX_BOOTSTRAP = `"use strict";
             ? opts
             : {};
       return invokeHost("h.history", payload);
-    },
-    mcp_list: function mcp_list() {
-      return unsupported("h.mcp_list", "MCP client subsystem is not wired yet");
-    },
-    mcp_call: function mcp_call(_server, _tool, _args) {
-      return unsupported("h.mcp_call", "MCP client subsystem is not wired yet");
-    },
-    read_skill: function read_skill(_name) {
-      return unsupported("h.read_skill", "skill loader subsystem is not wired yet");
-    },
-    subagent: function subagent(_opts) {
-      return unsupported("h.subagent", "subagent pool (W15) is not wired yet");
-    },
-    subagent_batch: function subagent_batch(_list) {
-      return unsupported("h.subagent_batch", "subagent pool (W15) is not wired yet");
     },
   });
 
