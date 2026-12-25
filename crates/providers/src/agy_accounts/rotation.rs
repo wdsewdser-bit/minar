@@ -50,14 +50,20 @@ impl AgyRotation {
     }
 
     pub(crate) fn refused(&mut self, err: ProviderError) -> AfterRefusal {
+        self.refused_at(err, now_ms())
+    }
+
+    /// The clock is read once: a very short wait would otherwise be over before it is noted, and count as an unknown one.
+    pub(super) fn refused_at(&mut self, err: ProviderError, now: i64) -> AfterRefusal {
         let outcome = match &err {
             ProviderError::RateLimited { message, retry_after_ms } if account_is_out_of_quota(&err) => {
-                let now = now_ms();
                 let after_wait = |ms: u64| now.saturating_add(i64::try_from(ms).unwrap_or(i64::MAX));
                 let reset_at_ms = quota_reset_from_message(message, now).or(retry_after_ms.map(after_wait));
-                self.accounts.handle_rate_limit(&self.account.key, reset_at_ms, message)
+                self.accounts.handle_rate_limit(&self.account.key, reset_at_ms, message, now)
             }
-            ProviderError::AuthRequired { message } => self.accounts.handle_auth_failure(&self.account.key, message),
+            ProviderError::AuthRequired { message } => {
+                self.accounts.handle_auth_failure(&self.account.key, message, now)
+            }
             _ => return AfterRefusal::SameAccount(err),
         };
         match outcome {

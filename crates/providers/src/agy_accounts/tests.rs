@@ -63,21 +63,21 @@ fn three_account_rotation_cooldown_backoff_and_switch() {
     assert_eq!(sel1.key, key_a);
 
     // Rate limit A with explicit reset -> rotates to B
-    let out1 = session.handle_rate_limit_at(&key_a, Some(120_000), "HTTP 429", 20_000);
+    let out1 = session.handle_rate_limit(&key_a, Some(120_000), "HTTP 429", 20_000);
     match out1 {
         AgyRotateOutcome::Rotated(next) => assert_eq!(next.key, key_b),
         _ => panic!("expected rotation to B"),
     }
 
     // Rate limit B with unknown reset -> estimated 5m backoff, rotates to C
-    let out2 = session.handle_rate_limit_at(&key_b, None, "HTTP 429", 20_000);
+    let out2 = session.handle_rate_limit(&key_b, None, "HTTP 429", 20_000);
     match out2 {
         AgyRotateOutcome::Rotated(next) => assert_eq!(next.key, key_c),
         _ => panic!("expected rotation to C"),
     }
 
     // Auth failure on C -> all unavailable, earliest recovery is A at 120_000
-    let out3 = session.handle_auth_failure_at(&key_c, "401 UNAUTHENTICATED", 20_000);
+    let out3 = session.handle_auth_failure(&key_c, "401 UNAUTHENTICATED", 20_000);
     match out3 {
         AgyRotateOutcome::NoAlternate(ProviderError::RateLimited { retry_after_ms, .. }) => {
             assert_eq!(retry_after_ms, Some(100_000));
@@ -139,7 +139,7 @@ fn the_current_account_is_the_one_the_next_request_uses() {
     let (_root, session, key_a, key_b) = two_accounts();
     let current = || session.current_account().unwrap().unwrap();
     let limit = |key: &str| {
-        session.handle_rate_limit(key, Some(now_ms() + 3_600_000), "HTTP 429");
+        session.handle_rate_limit(key, Some(now_ms() + 3_600_000), "HTTP 429", now_ms());
     };
     assert_eq!(current().key, key_a);
     assert!(session.account_dir(&current().slot).is_dir());
@@ -177,7 +177,7 @@ fn an_unusable_index_is_an_error_and_is_never_replaced_by_an_empty_one() {
         assert!(state.starts_with("failed:"), "{state}");
         assert!(session.set_auto_rotate(false).is_err());
         session.record_success_at(&key_a, 20_000);
-        session.handle_rate_limit_at(&key_a, None, "HTTP 429", 20_000);
+        session.handle_rate_limit(&key_a, None, "HTTP 429", 20_000);
     };
 
     #[cfg(windows)]
@@ -218,15 +218,15 @@ fn concurrent_rate_limits_of_one_account_count_as_one_round() {
     let until = |now| account(&session.status_at(now), &key_a)["cooldown_until"].clone();
     // Three requests were already running when the account hit its limit.
     for now in [20_000, 20_100, 21_000] {
-        session.handle_rate_limit_at(&key_a, None, "HTTP 429", now);
+        session.handle_rate_limit(&key_a, None, "HTTP 429", now);
     }
     assert_eq!(until(21_000), 20_000 + 300_000);
     // Limited again after the cooldown: that is the second round.
-    session.handle_rate_limit_at(&key_a, None, "HTTP 429", 400_000);
+    session.handle_rate_limit(&key_a, None, "HTTP 429", 400_000);
     assert_eq!(until(400_000), 400_000 + 600_000);
     // A reset time from the upstream wins, and a late reply without one does not shorten it.
-    session.handle_rate_limit_at(&key_a, Some(9_000_000), "HTTP 429", 400_500);
-    session.handle_rate_limit_at(&key_a, None, "HTTP 429", 401_000);
+    session.handle_rate_limit(&key_a, Some(9_000_000), "HTTP 429", 400_500);
+    session.handle_rate_limit(&key_a, None, "HTTP 429", 401_000);
     assert_eq!(until(401_000), 9_000_000);
 }
 
@@ -264,7 +264,7 @@ fn requests_that_end_together_leave_the_newest_state_on_disk() {
             for key in [&key_a, &key_b] {
                 let session = &session;
                 scope.spawn(move || {
-                    session.handle_rate_limit_at(key, Some(1_000_000 + round), "HTTP 429", 20_000);
+                    session.handle_rate_limit(key, Some(1_000_000 + round), "HTTP 429", 20_000);
                 });
             }
         });
@@ -288,7 +288,7 @@ fn rejection(status: u16, google_status: &str, reason: &str) -> String {
 fn a_forbidden_account_comes_back_and_a_manual_switch_is_immediate() {
     let (_root, session, key_a, key_b) = two_accounts();
     let forbidden = rejection(403, "PERMISSION_DENIED", "MODEL_NOT_ALLOWED");
-    match session.handle_auth_failure_at(&key_a, &forbidden, 20_000) {
+    match session.handle_auth_failure(&key_a, &forbidden, 20_000) {
         AgyRotateOutcome::Rotated(next) => assert_eq!(next.key, key_b),
         other => panic!("{other:?}"),
     }
@@ -296,7 +296,7 @@ fn a_forbidden_account_comes_back_and_a_manual_switch_is_immediate() {
     assert_eq!((&a["needs_login"], &a["cooldown_until"]), (&json!(false), &json!(320_000)));
 
     // Nobody can take over from B, so it stays usable for requests it does have access to.
-    match session.handle_auth_failure_at(&key_b, &forbidden, 20_000) {
+    match session.handle_auth_failure(&key_b, &forbidden, 20_000) {
         AgyRotateOutcome::NoAlternate(ProviderError::AuthRequired { message }) => {
             assert_eq!(message, forbidden)
         }
@@ -305,7 +305,7 @@ fn a_forbidden_account_comes_back_and_a_manual_switch_is_immediate() {
     assert_eq!(session.select_account_at(20_000).unwrap().unwrap().key, key_b);
 
     // Once its cooldown is over, A is used again without anyone touching it.
-    match session.handle_auth_failure_at(&key_b, &forbidden, 330_000) {
+    match session.handle_auth_failure(&key_b, &forbidden, 330_000) {
         AgyRotateOutcome::Rotated(next) => assert_eq!(next.key, key_a),
         other => panic!("{other:?}"),
     }
@@ -316,7 +316,7 @@ fn a_forbidden_account_comes_back_and_a_manual_switch_is_immediate() {
         rejection(403, "PERMISSION_DENIED", "ACCOUNT_STATE_INVALID"),
     ] {
         session.switch_account(&key_a).unwrap();
-        session.handle_auth_failure_at(&key_a, &dead, 340_000);
+        session.handle_auth_failure(&key_a, &dead, 340_000);
         let a = account(&session.status_at(9_000_000), &key_a);
         assert_eq!(a["needs_login"], true, "{dead}");
         session.switch_account(&key_a).unwrap();
@@ -610,9 +610,8 @@ fn a_request_asks_every_account_only_once() {
     let (_root, session, _, _) = two_accounts();
     let mut rotation = AgyRotation::start(Some(&Arc::new(session))).unwrap().unwrap();
     let no_quota = || ProviderError::RateLimited { message: "HTTP 429".into(), retry_after_ms: Some(1) };
-    assert!(matches!(rotation.refused(no_quota()), AfterRefusal::NextAccount));
+    assert!(matches!(rotation.refused_at(no_quota(), 1_000), AfterRefusal::NextAccount));
     // The first account is available again by now.
-    std::thread::sleep(Duration::from_millis(20));
-    let AfterRefusal::GiveUp(err) = rotation.refused(no_quota()) else { panic!("asked an account twice") };
+    let AfterRefusal::GiveUp(err) = rotation.refused_at(no_quota(), 1_020) else { panic!("asked an account twice") };
     assert_eq!(err.to_string(), no_quota().to_string());
 }
