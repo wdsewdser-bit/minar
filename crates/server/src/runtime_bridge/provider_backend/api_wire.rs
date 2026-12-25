@@ -4,7 +4,7 @@ use super::*;
 use harness_providers::keeper_http::{with_native_stream_context, NativeStreamContext};
 
 /// The tools of a channel whose tool loop runs in the actor. A child keeps the prefix it inherited.
-pub(super) fn prepare_tools(
+pub(super) async fn prepare_tools(
     step: &Step,
     request: &mut PreparedRequest,
     stable_prefix: &mut Option<StableDeveloperPrefix>,
@@ -26,17 +26,35 @@ pub(super) fn prepare_tools(
         let features = session_features(store, sid).ok().flatten();
         bridge_mcp.bind_api_window(sid, &mut request.tools_schema, turn, features.as_ref());
     }
+    if step.plan.channel != ChannelKind::AgyGateway {
+        join_team(step, request);
+    }
     if step.child.is_none() {
+        let kept = match request.tools_schema["tools"].as_array() {
+            Some(made) => step.keep_tools(made).await,
+            None => None,
+        };
+        if let Some(tools) = kept {
+            request.tools_schema["tools"] = Value::Array(tools);
+        }
         sync_native_tool_surface(request, stable_prefix);
     }
 }
 
+/// Gives a member of an Ultra team its tools. An Ultra session may start on an API tier on purpose.
+fn join_team(step: &Step, request: &mut PreparedRequest) {
+    let root = step.ultra_root;
+    let member = step.child.as_ref().is_some_and(|child| child.native_team);
+    let lead = step.child.as_ref().is_some_and(|child| child.team_lead);
+    step.plan.bridge_mcp.update_access(&step.ids.session, |access| {
+        (access.team_root, access.team_child, access.team_lead) = (root, member, lead)
+    });
+    crate::bridge_mcp::team::extend_native_schema(&mut request.tools_schema, root, member, lead);
+}
+
 /// Names the tools that were bound after the prompt was assembled (window, jobs, team), as the bridges do.
 /// The stable developer prefix is verified by its content, so it is captured again over the same layers.
-pub(super) fn sync_native_tool_surface(
-    request: &mut PreparedRequest,
-    stable_prefix: &mut Option<StableDeveloperPrefix>,
-) {
+fn sync_native_tool_surface(request: &mut PreparedRequest, stable_prefix: &mut Option<StableDeveloperPrefix>) {
     let Some(tools) = request.tools_schema["tools"].as_array() else { return };
     let standing = stable_prefix
         .as_ref()

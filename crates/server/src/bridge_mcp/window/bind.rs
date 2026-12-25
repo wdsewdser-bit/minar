@@ -1,4 +1,4 @@
-//! Which window a turn works in: that of an API turn, of the Claude SDK or of the AGY command line.
+//! Which window a turn works in, and the tools that the model gets for it.
 
 use super::*;
 
@@ -21,7 +21,7 @@ impl BridgeMcpServer {
         let mistake_trial = reg.mistake_trial_allowed(turn.mistake_trial());
         let turn = turn.with_mistake_trial(mistake_trial).with_in_turn(features, reg.access.is_subagent);
         if let Some(tools) = schema["tools"].as_array_mut() {
-            extend_automatic(tools, "parameters", mistake_trial, true);
+            extend(tools, "parameters", WindowMode::Actor, mistake_trial);
             reg.api_window = Some(match previous {
                 Some(w) if w.same_api_turn(&turn) => w,
                 Some(w) if w.api_run(turn.run()) => Arc::new(turn.inherit(&w)),
@@ -33,7 +33,9 @@ impl BridgeMcpServer {
     fn api_window_of(&self, sid: &str, run: &str) -> Option<(SessionMcpRegistration, Arc<WindowTurn>)> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
         let reg = sessions.get(sid)?;
-        let turn = reg.api_window.as_ref().filter(|w| w.api_run(run))?;
+        // A command line client calls its tools over MCP, and that looks for the window in the other place.
+        let of_client = reg.window.as_ref().filter(|w| w.is_automatic() && w.in_turn);
+        let turn = reg.api_window.as_ref().or(of_client).filter(|w| w.api_run(run))?;
         Some((reg.clone(), Arc::clone(turn)))
     }
 
@@ -45,7 +47,9 @@ impl BridgeMcpServer {
     ) -> BoxFuture<Option<WindowVerdict>> {
         let active = self.api_window_of(sid, run);
         Box::pin(async move {
-            let (reg, turn) = active?;
+            let (mut reg, turn) = active?;
+            // Only a run that goes on asks. The token here may be that of a provider step that has ended.
+            reg.turn_cancel = Default::default();
             Some(turn.boundary(&reg, &boundary).await)
         })
     }
@@ -94,57 +98,42 @@ impl BridgeMcpServer {
         })
     }
 
-    pub(crate) fn pin_agy_window(
-        &self,
-        sid: &str,
-        base: PinnedBridgeCatalog,
-        run: String,
-        store: Store,
-        dispatcher: Dispatcher,
-        limit: Option<u64>,
-        enable_mistake_notes: bool,
-    ) -> (PinnedBridgeCatalog, Option<Arc<WindowTurn>>) {
+    /// Lets the model of a command line client open a new window before its turn is over. Each window of a run is a step
+    /// of its own, but the counters are those of the run.
+    pub(crate) fn window_in_turn(&self, turn: WindowTurn, features: &harness_types::HarnessFeatures) -> WindowTurn {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
-        let Some(reg) = sessions
-            .get(sid)
-            .filter(|reg| reg.automatic_window_access() && (reg.actor.is_some() || reg.access.is_subagent))
-        else {
-            return (base, None);
-        };
-        let mistake_trial = reg.mistake_trial_allowed(enable_mistake_notes);
-        let mut tools = base.tools.to_vec();
-        extend_automatic(&mut tools, "inputSchema", mistake_trial, false);
-        let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize MCP catalog")).to_hex().to_string();
-        let tools = reg.catalogs.lock().expect("mcp catalogs").get_or_insert_with(id.clone(), || tools.into());
-        let turn = WindowTurn::automatic(id.clone(), sid.to_owned(), run, store, dispatcher, limit)
-            .with_mistake_trial(mistake_trial);
-        (PinnedBridgeCatalog { id, tools }, Some(Arc::new(turn)))
+        let Some(reg) = sessions.get(&turn.session) else { return turn };
+        let turn = turn.with_in_turn(Some(features), reg.access.is_subagent);
+        match reg.window.as_ref().filter(|w| w.in_turn && w.api_run(&turn.run)) {
+            Some(previous) => turn.inherit(previous),
+            None => turn,
+        }
     }
 
-    pub(crate) fn pin_claude_window(
+    /// Adds the tools of the window to those of a turn whose model calls the tools itself. Returns the new list, and
+    /// whether it offers `mistake_note`. The list of a fork has the window of its parent already and keeps its order.
+    pub(crate) fn pin_window_tools(
         &self,
-        session: &str,
+        sid: &str,
         base: &PinnedBridgeCatalog,
-        enable_mistake_notes: bool,
-    ) -> Option<(String, bool)> {
+        mode: WindowMode,
+        mistake_notes: bool,
+    ) -> Option<(PinnedBridgeCatalog, bool)> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
-        let reg = sessions.get(session).filter(|r| r.actor.is_some() && r.window_access())?;
-        let has_window = base.tools.iter().any(|t| t["name"] == "ledger_append");
-        let has_mistake_trial = base.tools.iter().any(|t| t["name"] == MISTAKE_TOOL);
-        let mistake_trial = reg.mistake_trial_allowed(enable_mistake_notes);
-        if has_window && has_mistake_trial == mistake_trial {
-            return Some((base.id.clone(), mistake_trial)); // Fork already has the exact SDK directory.
+        // A child on the command line of AGY runs without an actor. The Claude SDK opens a window through its actor.
+        let reg = sessions.get(sid).filter(|reg| {
+            reg.automatic_window_access()
+                && (reg.actor.is_some() || (mode == WindowMode::BetweenTurns && reg.access.is_subagent))
+        })?;
+        let mistake_notes = reg.mistake_trial_allowed(mistake_notes);
+        let mut tools = base.tools.to_vec();
+        if tools.iter().any(|tool| tool["name"] == "ledger_append") {
+            tools.retain(|tool| tool["name"] != MISTAKE_TOOL);
+            tools.extend(mistake_notes.then(mistake_definition));
+        } else {
+            extend(&mut tools, "inputSchema", mode, mistake_notes);
         }
-        let mut tools: Vec<_> = base.tools.iter().filter(|t| t["name"] != MISTAKE_TOOL).cloned().collect();
-        if !has_window {
-            tools.extend(definitions());
-        }
-        if mistake_trial {
-            tools.push(mistake_definition());
-        }
-        let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize SDK catalog")).to_hex().to_string();
-        reg.catalogs.lock().expect("mcp catalogs").get_or_insert_with(id.clone(), || tools.into());
-        Some((id, mistake_trial))
+        Some((reg.pin(tools), mistake_notes))
     }
 
     pub(crate) fn idle_claude_window(&self, session: &str) -> Option<Arc<WindowTurn>> {

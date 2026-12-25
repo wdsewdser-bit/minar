@@ -22,14 +22,12 @@ pub(super) async fn start(
         .agy_bridge
         .clone()
         .ok_or_else(|| ProviderError::CapabilityUnsupported { capability: "agy_bridge".to_owned() })?;
-    let (mcp_env, workspace) = pin_tools(&step, &mut request, input_control, cancel.clone())?;
+    let sid = step.ids.session.clone();
+    let features = step.store().and_then(|store| session_features(store, &sid).ok().flatten()).unwrap_or_default();
+    let (mcp_env, workspace) = pin_tools(&step, &mut request, &features, input_control, cancel.clone()).await?;
     let conversation = go_on(&step, &agy, &mut request).await?;
 
-    let sid = step.ids.session.clone();
-    let resident = step
-        .store()
-        .and_then(|store| session_features(store, &sid).ok().flatten())
-        .is_some_and(|features| features.agy_resident);
+    let resident = features.agy_resident;
     eprintln!(
         "[agy] session={sid} run={} step={} model={} route=agy_native resident={resident}",
         step.ids.run, step.ids.step, request.model_id
@@ -56,9 +54,10 @@ pub(super) async fn start(
 }
 
 /// The tools of this turn as the MCP server of the tool offers them, and the workspace they work in.
-fn pin_tools(
+async fn pin_tools(
     step: &Step,
     request: &mut PreparedRequest,
+    features: &HarnessFeatures,
     input_control: Arc<harness_runtime::TurnInputControl>,
     cancel: CancellationToken,
 ) -> StepResult<(AgyMcpSessionEnv, PathBuf)> {
@@ -67,18 +66,7 @@ fn pin_tools(
     let (endpoint, token, workspace) = bridge_mcp.session_env(&sid).map_err(protocol_error)?;
     let options = CatalogOptions { effort: true, jobs: true, claude_sdk: false };
     let catalog = bridge_mcp.pin_catalog(&sid, &request.tools_schema, options).map_err(protocol_error)?;
-    let (catalog, window) = match step.store() {
-        Some(store) => bridge_mcp.pin_agy_window(
-            &sid,
-            catalog,
-            run.clone(),
-            store.clone(),
-            step.plan.dispatcher.clone(),
-            step.context_window(),
-            machine_mistake_notes_enabled(store),
-        ),
-        None => (catalog, None),
-    };
+    let (catalog, window) = step.window_of_client(catalog, features).await;
     harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
     let env = AgyMcpSessionEnv {
         catalog_id: Some(catalog.id),
@@ -145,7 +133,9 @@ async fn go_on(step: &Step, agy: &AgyBridge, request: &mut PreparedRequest) -> S
             }
         }
     }
-    if let Some(stored) = resume_ref.as_ref().filter(|_| activation.is_none()) {
+    // A change of the context opens a new conversation, so nobody expects the old one.
+    let resume_ref = resume_ref.filter(|_| activation.is_none());
+    if let Some(stored) = &resume_ref {
         if !agy.restore_conversation(sid, stored) {
             step.warn(json!({
                 "message": format!("AGY_RESUME_IGNORED: 内存中已有另一个 AGY conversation，本回合沿用内存值而非持久化值 {stored}"),

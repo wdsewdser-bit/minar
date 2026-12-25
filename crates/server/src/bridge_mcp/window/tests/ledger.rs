@@ -99,16 +99,15 @@ async fn native_window_standalone_agy_child_persists_and_rebuilds_ledger() {
         .unwrap();
     server.update_access("s", |access| access.is_subagent = true);
     let base = server.pin_tools("s", &json!({"tools":[]})).unwrap();
-    let (catalog, window) = server.pin_agy_window(
-        "s",
-        base,
+    let (catalog, _) = server.pin_window_tools("s", &base, WindowMode::BetweenTurns, false).unwrap();
+    let window = Arc::new(WindowTurn::automatic(
+        catalog.id.clone(),
+        "s".into(),
         "r".into(),
         fixture.store.clone(),
         fixture.dispatcher.clone(),
         Some(100),
-        false,
-    );
-    let window = window.unwrap();
+    ));
     assert!(catalog.tools.iter().any(|t| t["name"] == "ledger_append" && t["inputSchema"].is_object()));
     server.set_bridge_window("s", Some(window.clone()));
     assert!(server.idle_claude_window("s").is_none());

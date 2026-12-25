@@ -176,12 +176,11 @@ async fn automatic_window_mistake_note_persists_ledger_and_exposes_on_agy() {
         })
         .unwrap();
     assert_eq!(saved, vec![("reasoning".to_owned(), format!("[mistake_note] {note}"))]);
-    // Verify extend_automatic includes mistake_note when enabled and excludes when disabled.
     let mut tools_on = Vec::new();
-    extend_automatic(&mut tools_on, "parameters", true, false);
+    extend(&mut tools_on, "parameters", WindowMode::Actor, true);
     assert!(tools_on.iter().any(|t| t["name"] == MISTAKE_TOOL && t["parameters"]["type"] == "object"));
     let mut tools_off = Vec::new();
-    extend_automatic(&mut tools_off, "parameters", false, false);
+    extend(&mut tools_off, "parameters", WindowMode::Actor, false);
     assert!(tools_off.iter().all(|t| t["name"] != MISTAKE_TOOL));
     let _ = (base, &mut reg);
     finish.await;

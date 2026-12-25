@@ -12,7 +12,7 @@ pub(super) const STANDING_FULL_HINT: &str = "near the limit, do not drop any: me
 pub(super) const ANCHOR_PATH_MAX_BYTES: usize = 350;
 pub(super) const ANCHOR_TEXT_MAX_BYTES: usize = 600;
 
-pub(crate) fn definitions() -> Vec<Value> {
+pub(super) fn definitions() -> Vec<Value> {
     let def = |name, description, properties, required| {
         json!({"name":name,"description":description,
         "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
@@ -75,26 +75,23 @@ pub(crate) fn definitions() -> Vec<Value> {
     ]
 }
 
-// Automatic windows are switched by the actor/provider, never by the SDK nonce protocol.
-/// `in_turn`: the actor owns the tool loop (native API), so `context` keeps the Claude definition.
-pub(crate) fn extend_automatic(tools: &mut Vec<Value>, schema_key: &str, include_mistake: bool, in_turn: bool) {
+/// Adds the tools of a window that is opened in this `mode` to a list. The list may have older ones of the same names.
+pub(super) fn extend(tools: &mut Vec<Value>, schema_key: &str, mode: WindowMode, include_mistake: bool) {
     tools.retain(|t| !t["name"].as_str().is_some_and(tool));
     let mut defs = definitions();
     if include_mistake {
         defs.push(mistake_definition());
     }
     for mut def in defs {
-        if def["name"] == "context" && !in_turn {
-            // Switching from the tool is not implemented for the CLI-owned loop.
+        if def["name"] == "context" && mode == WindowMode::BetweenTurns {
             def["description"] = json!("Inspect context usage. Window switches are automatic. Keep ledger_append up to date with progress and next_step before the window fills; use ledger_read and history after a switch.");
             def["inputSchema"]["properties"]["action"]["enum"] = json!(["status"]);
         }
-        if def["name"] == "ledger_append" {
-            def["inputSchema"]["properties"].as_object_mut().unwrap().remove("continue_after_turn");
-        }
-        // OpenAI-compatible validators require a type even for string enums.
-        for prop in def["inputSchema"]["properties"].as_object_mut().unwrap().values_mut() {
-            if prop.get("enum").is_some() {
+        if mode != WindowMode::ClaudeSdk {
+            let properties = def["inputSchema"]["properties"].as_object_mut().unwrap();
+            properties.remove("continue_after_turn");
+            // OpenAI-compatible validators require a type even for string enums.
+            for prop in properties.values_mut().filter(|prop| prop.get("enum").is_some()) {
                 prop["type"] = json!("string");
             }
         }
@@ -106,7 +103,7 @@ pub(crate) fn extend_automatic(tools: &mut Vec<Value>, schema_key: &str, include
     }
 }
 
-pub(crate) fn mistake_definition() -> Value {
+pub(super) fn mistake_definition() -> Value {
     json!({
         "name": MISTAKE_TOOL,
         "description": "Optional self-written memory for this run only. After you cause a tool/workflow mistake and confirm a reusable correction, record one short note: when the mistake recurs, what to do instead. Call after the verified correction, not before and not at every failure. Use your own tool results, not subagent or team reports; verify a delegated fix yourself. Wrapper success alone is not verification. Do not record intentional negative tests, external outages, speculative fixes, secrets, or copied output. No extra calls to create evidence. Notes are historical suggestions, not user constraints; ignore them if the task or environment changes.",

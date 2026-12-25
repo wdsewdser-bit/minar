@@ -1,5 +1,6 @@
 //! Runs the tool calls of a step and books their results.
 
+use super::window::Boundary;
 use super::*;
 
 impl<B, T> SessionActor<B, T>
@@ -181,7 +182,7 @@ where
     }
 
     async fn continue_after_tools(&mut self, mut turn: ActiveTurn) {
-        if let Err(error) = self.maybe_roll_over(&mut turn, false).await {
+        if let Err(error) = self.maybe_roll_over(&mut turn, Boundary::Tools).await {
             self.finish_turn(turn, RunStatus::Failed, Some(error.to_string())).await;
             return;
         }

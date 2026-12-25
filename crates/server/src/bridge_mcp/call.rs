@@ -56,12 +56,17 @@ pub(super) async fn execute_mcp_tool(
     };
     let mut args = if arguments.is_null() { json!({}) } else { arguments };
     let cancel = reg.turn_cancel.lock().expect("turn_cancel").clone();
+    let idle = reg.activity.idle_elapsed();
     let active = (tool != "job" || args["action"] == "wait").then(|| reg.activity.start());
     if reg.access.is_subagent && cancel.is_cancelled() {
         return (StatusCode::OK, failed("Subagent cancelled"));
     }
     let window = rights.window.cloned();
+    if let Some(window) = &window {
+        window.begin_client_call(idle).await;
+    }
     let recorded_input = window.as_ref().map(|_| args.clone());
+    let asks_for_window = rights.window_tool && tool == "context" && args["action"] == "new";
     let batch = match &window {
         Some(window) => window.hint_batch().await,
         None => None,
@@ -95,6 +100,9 @@ pub(super) async fn execute_mcp_tool(
         content.push(text_block(QUEUED_INPUT_NOTE));
     }
     close_call(reg, open);
+    if let Some(window) = window.filter(|_| asks_for_window && !result.is_error) {
+        content.extend(window.end_client_step(reg).await.map(text_block));
+    }
     let reply =
         json!({"ok": !result.is_error, "is_error": result.is_error, "output": result.output, "content": content});
     (StatusCode::OK, Json(reply))

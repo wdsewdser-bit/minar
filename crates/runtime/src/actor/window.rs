@@ -48,6 +48,17 @@ struct RolloverBudget {
     spent: bool,
 }
 
+/// Where a running turn may change its window.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Boundary {
+    /// A batch of tools is done.
+    Tools,
+    /// The step was an answer with notes.
+    Notes,
+    /// The step of a native run was ended, maybe because its model asked for a new window.
+    NativeStep,
+}
+
 impl<B, T> SessionActor<B, T>
 where
     B: RuntimeBackend,
@@ -240,25 +251,23 @@ where
     }
 
     /// Moves a running turn to a new window between two steps if the window is full or the window controller asks for
-    /// it. `has_notes`: the step was an answer with notes and not a batch of tools. Returns whether the window changed.
-    pub(super) async fn maybe_roll_over(
-        &mut self,
-        turn: &mut ActiveTurn,
-        has_notes: bool,
-    ) -> Result<bool, RuntimeError> {
-        let Some(boundary) = self.measure_boundary(turn, has_notes) else {
+    /// it. Returns whether the window changed. A native run also goes on when its model was told why it did not, so
+    /// there the answer is whether the model asked.
+    pub(super) async fn maybe_roll_over(&mut self, turn: &mut ActiveTurn, at: Boundary) -> Result<bool, RuntimeError> {
+        let Some(boundary) = self.measure_boundary(turn, at) else {
             return Ok(false);
         };
-        let verdict = match self.question_for_controller(turn, &boundary).filter(|_| !has_notes) {
+        let verdict = match self.question_for_controller(turn, &boundary, at).filter(|_| at != Boundary::Notes) {
             Some(question) => self.tools.window_boundary(&turn.run_id, question).await,
             None => None,
         };
         let managed = match verdict {
             Some(WindowVerdict::Stay(notice)) => {
+                let told = notice.is_some();
                 if let Some(text) = notice {
                     self.push_note(turn, "context_window", text);
                 }
-                return Ok(false);
+                return Ok(told && at == Boundary::NativeStep);
             }
             Some(WindowVerdict::Switch) => true,
             None => false,
@@ -285,7 +294,7 @@ where
     }
 
     /// `None` where the window of a running turn cannot change.
-    fn measure_boundary(&self, turn: &ActiveTurn, has_notes: bool) -> Option<StepBoundary> {
+    fn measure_boundary(&self, turn: &ActiveTurn, at: Boundary) -> Option<StepBoundary> {
         let limit = self.in_turn_rollover_limit;
         // The completed step owns the usage sample, even when an effort tool has already changed the router's target
         // for the next step.
@@ -294,7 +303,9 @@ where
             return None;
         }
         let engine = self.tower_engine.as_ref()?;
-        if limit.is_none() && (turn.cancel.is_cancelled() || !self.owns_tool_loop(turn)) {
+        let (cut, cancelled) = (at == Boundary::NativeStep, turn.cancel.is_cancelled());
+        let can_change = if cut { !cancelled } else { limit.is_some() || (!cancelled && self.owns_tool_loop(turn)) };
+        if !can_change {
             return None;
         }
         let input_tokens = match turn.context_sample.load(std::sync::atomic::Ordering::Relaxed) {
@@ -310,9 +321,11 @@ where
         let decision = engine.evaluate_handoff(input_tokens, &self.features, &caps, None);
         let auto_force = limit.is_some() || engine.config().auto_handoff_on_force;
         let reason = match decision.action {
+            // The step did not end for a full window, so only a request of the model counts.
+            _ if cut => None,
             HandoffAction::ForceHandoff { reason } if auto_force => Some(reason),
             HandoffAction::MicroWindowRebuild if auto_force => Some(HandoffReason::AgyMicroWindow),
-            HandoffAction::Urge if has_notes && limit.is_some_and(|n| turn.rollovers < n) => {
+            HandoffAction::Urge if at == Boundary::Notes && limit.is_some_and(|n| turn.rollovers < n) => {
                 Some(HandoffReason::UrgeThreshold)
             }
             _ => None,
@@ -327,9 +340,15 @@ where
         self.backend.input_boundary(&self.session_id, &turn.step_provider_id) == InputBoundary::Api
     }
 
-    /// What to ask the window controller after a batch of tools.
-    fn question_for_controller(&self, turn: &ActiveTurn, boundary: &StepBoundary) -> Option<WindowBoundary> {
-        if !self.features.enable_skeletal_handoff || !self.owns_tool_loop(turn) {
+    /// What to ask the window controller after a batch of tools, or after a native run was cut.
+    fn question_for_controller(
+        &self,
+        turn: &ActiveTurn,
+        boundary: &StepBoundary,
+        at: Boundary,
+    ) -> Option<WindowBoundary> {
+        let can_change = at == Boundary::NativeStep || self.owns_tool_loop(turn);
+        if !self.features.enable_skeletal_handoff || !can_change {
             return None;
         }
         let limit = self.in_turn_rollover_limit;

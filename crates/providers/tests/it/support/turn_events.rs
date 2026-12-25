@@ -1,7 +1,7 @@
 //! What a turn of a bridge sent.
 
 use harness_providers::BackendStream;
-use harness_types::{BackendEvent, ModelEvent, ProviderError};
+use harness_types::{BackendEvent, ModelEvent, ProviderError, TokenUsage};
 
 pub type TurnEvent = Result<BackendEvent, ProviderError>;
 
@@ -28,6 +28,15 @@ pub fn thinking(events: &[TurnEvent]) -> Vec<&str> {
         _ => None,
     };
     events.iter().filter_map(thought).collect()
+}
+
+/// The usage of the turn as far as its result told it.
+pub fn usage(events: &[TurnEvent]) -> Vec<&TokenUsage> {
+    let usage = |event| match event {
+        &Ok(BackendEvent::Model(ModelEvent::Usage { ref usage })) => Some(usage),
+        _ => None,
+    };
+    events.iter().filter_map(usage).collect()
 }
 
 /// Prints the events when the turn has no regular end.

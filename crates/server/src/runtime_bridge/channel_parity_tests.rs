@@ -9,6 +9,8 @@ use harness_providers::{ClaudeBridgeConfig, ClaudeChannel};
 use harness_types::features::ToolSurfaceMode;
 use std::collections::BTreeMap;
 
+mod windows;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Channel {
     ClaudeSdk,
@@ -100,12 +102,6 @@ const ALLOWED: &[Allowed] = &[
         reason: "the Claude SDK has the ledger only while it may switch its window inside a turn",
     },
     Allowed {
-        channels: &[AgyCli],
-        when: Case::switches_inside_a_turn,
-        differences: &["context: /properties/action/enum differs", "context: description differs"],
-        reason: "the command line of AGY cannot switch its window inside a turn",
-    },
-    Allowed {
         channels: &[ClaudeInteractive],
         when: Case::switches_inside_a_turn,
         differences: &[
@@ -173,10 +169,10 @@ struct Offered {
 
 type Tools = BTreeMap<String, Offered>;
 
-fn by_name(tools: &[Value], arguments: &str) -> Tools {
+fn by_name(tools: &[Value]) -> Tools {
     let offered = |tool: &Value| Offered {
         description: tool["description"].as_str().unwrap_or_default().to_owned(),
-        arguments: tool[arguments].clone(),
+        arguments: tool.get("inputSchema").unwrap_or(&tool["parameters"]).clone(),
     };
     let named: Tools = tools.iter().map(|tool| (tool["name"].as_str().unwrap().to_owned(), offered(tool))).collect();
     assert_eq!(named.len(), tools.len(), "a tool is offered twice");
@@ -271,8 +267,8 @@ impl Channels {
         self.f.service.registry.set_claude_bridge(Arc::new(bridge));
     }
 
-    /// What the model of a new session gets in its first turn on this channel.
-    async fn offered(&self, channel: Channel, case: &Case) -> Tools {
+    /// A new session on this channel. It takes the switches of the machine.
+    async fn open(&self, channel: Channel, name: &str, ultra: bool) -> String {
         let f = &self.f;
         let model = match channel {
             ClaudeSdk | ClaudeInteractive => "claude/claude-opus-5-5",
@@ -282,33 +278,46 @@ impl Channels {
             Chat => "chat/claude-opus-5-5",
             ChatGpt => "subscription/claude-opus-5-5",
         };
-        let id = format!("{}-{channel:?}", case.name);
-        let session = json!({"workspace_id": "isolated", "explicit_model": model, "ultra": case.ultra});
+        let id = format!("{name}-{channel:?}");
+        let session = json!({"workspace_id": "isolated", "explicit_model": model, "ultra": ultra});
         let created = f.service.session_create(&f.admin, command(&id, session)).unwrap();
         let sid = created["session_id"].as_str().unwrap().to_owned();
         if channel == AgyGateway {
             let gateway = json!({"scope": "session", "id": sid, "patch": {"agy_gateway": true}});
             f.service.features_set(&f.admin, command(&format!("{id}-gateway"), gateway)).await.unwrap();
         }
-        if matches!(channel, ClaudeSdk | ClaudeInteractive) {
-            self.use_claude(channel);
-        }
-        if channel == AgyCli {
-            self.agy.push(vec![agy_init_line(&sid), agy_result_line(&sid, "ok")], Duration::ZERO);
-        }
-        let turn = json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "hello"}]});
-        f.service.turn_send(&f.admin, command(&format!("{id}-turn"), turn)).await.unwrap();
+        sid
+    }
+
+    /// The list of tools that the model gets in the next turn of a session.
+    async fn turn(&self, channel: Channel, sid: &str) -> Vec<Value> {
+        let f = &self.f;
         let registry = &f.service.registry;
-        if channel == AgyCli {
-            f.runs_finish(&sid, 1).await;
-            return by_name(&registry.bridge_mcp().last_catalog(&sid), "inputSchema");
+        match channel {
+            ClaudeSdk | ClaudeInteractive => self.use_claude(channel),
+            AgyCli => self.agy.push(vec![agy_init_line(sid), agy_result_line(sid, "ok")], Duration::ZERO),
+            _ => {}
         }
-        let sent = || registry.cache_keepalive.parents.lock().unwrap().get(&sid).cloned();
+        registry.cache_keepalive.parents.lock().unwrap().remove(sid);
+        let runs = f.events(sid, "run.finished").len();
+        let turn = json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "hello"}]});
+        f.service.turn_send(&f.admin, command(&format!("{sid}-{runs}"), turn)).await.unwrap();
+        if channel == AgyCli {
+            f.runs_finish(sid, runs + 1).await;
+            return registry.bridge_mcp().last_catalog(sid);
+        }
+        let sent = || registry.cache_keepalive.parents.lock().unwrap().get(sid).cloned();
         let snapshot = f.until("the request of the turn", sent).await;
         match snapshot.catalog {
-            Some(catalog) => by_name(&catalog.tools, "inputSchema"),
-            None => by_name(snapshot.tools_schema["tools"].as_array().unwrap(), "parameters"),
+            Some(catalog) => catalog.tools.to_vec(),
+            None => snapshot.tools_schema["tools"].as_array().unwrap().clone(),
         }
+    }
+
+    /// What the model of a new session gets in its first turn on this channel.
+    async fn offered(&self, channel: Channel, case: &Case) -> Tools {
+        let sid = self.open(channel, case.name, case.ultra).await;
+        by_name(&self.turn(channel, &sid).await)
     }
 }
 

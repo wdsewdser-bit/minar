@@ -7,7 +7,7 @@ use harness_context::STANDING_LABEL;
 use harness_runtime::rewind::{BridgeFirstRequestMetrics, NativeHandoffCommit};
 use harness_runtime::{WindowBoundary, WindowVerdict};
 use harness_store::Store;
-use harness_types::{features::ContextThresholds, handoff_prompt::HANDOFF_PROMPT};
+use harness_types::{features::ContextThresholds, handoff_prompt::HANDOFF_PROMPT, WindowMode};
 use serde::Serialize;
 
 const ACTION: &str = "context.bridge_action";
@@ -35,7 +35,6 @@ pub(super) use handoff::handle;
 pub(crate) use ledger::ledger_evidence;
 pub(super) use ledger::MISTAKE_TOOL;
 pub(crate) use schema::tool;
-pub(super) use schema::{definitions, extend_automatic, mistake_definition};
 #[cfg(test)]
 mod tests;
 
