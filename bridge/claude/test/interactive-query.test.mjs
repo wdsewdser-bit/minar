@@ -53,6 +53,7 @@ function cliFiles(args, env, dirs) {
 function start(scenario, { value, sid, transcript, event }, { cfg }) {
   if (scenario === "startup-timeout") return;
   if (SCREENS[scenario]) return fs.writeFileSync(value("--screen"), SCREENS[scenario]);
+  event("start", { session_id: "another", transcript_path: "elsewhere" });
   let transcript_path = transcript;
   if (scenario === "outside") transcript_path = path.join(cfg, sid + ".jsonl");
   if (scenario === "other-project") transcript_path = path.join(cfg, "projects", "other", sid + ".jsonl");
@@ -64,8 +65,9 @@ function start(scenario, { value, sid, transcript, event }, { cfg }) {
 }
 
 /** The answer of the CLI to the prompt. */
-function answer(scenario, { sid, transcript, event, append }) {
+function answer(scenario, { value, sid, transcript, event, append }) {
   event("prompt", { matches: scenario !== "mismatch" });
+  if (scenario === "twice") return event("prompt", { matches: true });
   if (scenario === "error") return event("failure", { kind: "overloaded" });
   if (scenario === "rate") return event("failure", { kind: "rate_limit" });
   if (scenario === "interrupt") return;
@@ -84,7 +86,15 @@ function answer(scenario, { sid, transcript, event, append }) {
     message: { role: "assistant", id: "request-1", model: "claude-haiku-5-5", content, usage, ...extra },
   });
   const text = (value, extra) => row("text", [{ type: "text", text: value }], extra);
-  const tool = (name) => row("tool", [{ type: "tool_use", id: "tool", name }], { usage: noThinking });
+  const tool = (name) =>
+    row(
+      "tool",
+      [
+        { type: "text", text: "I look. " },
+        { type: "tool_use", id: "tool", name },
+      ],
+      { usage: noThinking },
+    );
   const toolResult = {
     type: "user",
     uuid: "result",
@@ -137,13 +147,17 @@ function answer(scenario, { sid, transcript, event, append }) {
     "mixed-thinking": useTool,
     "missing-usage": () => useTool({ usage: undefined }),
     "known-zero"() {
-      append(text("OK", { usage: noThinking }));
+      append(text("", { usage: noThinking }), text("OK")); // The last row of the answer does not repeat it.
       return "OK";
     },
     "row-rate": () => apiError("rate_limit"),
     "row-login": () => apiError("authentication_failed"),
     ok() {
-      append({ ...text("of a subagent"), isSidechain: true }, text("OK"));
+      // None of this is about the turn.
+      fs.writeFileSync(value("--screen"), SCREENS.login);
+      event("failure", { prompt_id: "p0", kind: "overloaded" });
+      append({ ...text("of a subagent"), isSidechain: true }, { ...text("elsewhere"), sessionId: "another" });
+      append(text("OK"));
       return "OK";
     },
   };
@@ -163,7 +177,10 @@ function fakeHost(scenario, files, { inputs, prompted, dirs }) {
   const end = () => {
     if (scenario !== "stuck") queueMicrotask(() => host.emit("close", 0));
   };
-  host.kill = end;
+  host.kill = () => {
+    host.killed = true;
+    end();
+  };
   host.stdin = new Writable({
     write(chunk, _, done) {
       for (const input of String(chunk).trim().split("\n").map(JSON.parse)) {
@@ -210,8 +227,9 @@ function fixture(t, scenario, options = {}) {
     spawn(bin, args, { env }) {
       const files = cliFiles(args, env, dirs);
       const json = (name) => JSON.parse(fs.readFileSync(files.value(name), "utf8"));
-      calls.push({ bin, args, env, settings: json("--settings"), mcp: json("--mcp-config") });
-      return fakeHost(scenario, files, { inputs, prompted, dirs });
+      const host = fakeHost(scenario, files, { inputs, prompted, dirs });
+      calls.push({ bin, args, env, host, settings: json("--settings"), mcp: json("--mcp-config") });
+      return host;
     },
     // Only the test of a limit makes that limit short.
     bootMs: 60_000,
@@ -457,6 +475,7 @@ for (const [scenario, code, limit] of [
   ["link", "PTY_TRANSCRIPT_UNSAFE"],
   ["input-timeout", "PTY_PROMPT_TIMEOUT", { promptMs: 50 }],
   ["mismatch", "PTY_PROMPT_MISMATCH"],
+  ["twice", "PTY_PROMPT_MISMATCH"],
   ["crash", "PTY_CLI_EXIT"],
   ["error", "PTY_API_FAILED"],
   ["rate", "PTY_RATE_LIMIT"],
@@ -471,6 +490,21 @@ for (const [scenario, code, limit] of [
     if (BEFORE_THE_PROMPT.includes(scenario)) assert.equal(f.inputs.length, 1);
   });
 }
+
+test("what the interactive CLI cannot do is refused before anything starts", async (t) => {
+  for (const [change, code] of [
+    [{ resumeSessionAt: "a1" }, "PTY_REWIND_UNAVAILABLE"],
+    [{ forkSession: true }, "PTY_REWIND_UNAVAILABLE"],
+    [{ persistSession: false }, "PTY_REWIND_UNAVAILABLE"],
+    [{ hooks: {} }, "PTY_HANDOFF_UNAVAILABLE"],
+    [{ pathToClaudeCodeExecutable: undefined }, "PTY_CLI_MISSING"],
+    [{ resume: "../elsewhere" }, "PTY_INVALID_SESSION"],
+  ]) {
+    const f = fixture(t, "ok");
+    await assert.rejects(collect(f.query({ prompt: "hello", options: { ...f.options, ...change } })), { code });
+    assert.equal(f.calls.length, 0);
+  }
+});
 
 test("a query that someone closes fails, and one that its caller stops just ends", async (t) => {
   const closed = fixture(t, "interrupt");
@@ -498,6 +532,7 @@ test("a PTY host that does not end is an error, for the turn and for everyone wh
   const query = f.query({ prompt: "hello", options: f.options });
   await assert.rejects(collect(query), { code: "PTY_EXIT_UNCONFIRMED" });
   await assert.rejects(query.close(), { code: "PTY_EXIT_UNCONFIRMED" });
+  assert.equal(f.calls[0].host.killed, true);
 });
 
 test("self-check no-login is explicit and does not load SDK", async (t) => {
