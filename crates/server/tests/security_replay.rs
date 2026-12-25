@@ -1532,7 +1532,7 @@ async fn websocket_parallel_read_cap_backpressures_without_disconnect() {
     let mut ws = running.connect(Some(&f.token), None, true).await.unwrap();
     initialize(&mut ws).await;
     let mut expected = std::collections::BTreeSet::new();
-    // 多于 rpc.rs 的 PARALLEL_READ_CAP（16）/ More than PARALLEL_READ_CAP in rpc.rs.
+    // More than PARALLEL_READ_CAP in rpc/connection.rs.
     for i in 0..20 {
         let id = format!("read-{i}");
         ws.feed(parallel_read_request(&id, "usage.get", json!({}))).await.unwrap();

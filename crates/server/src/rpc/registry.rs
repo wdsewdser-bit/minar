@@ -166,7 +166,7 @@ pub(crate) async fn dispatch(server: &Server, device: &Device, method: &str, par
     let method = route.method;
     // Reuse the existing known-pure read list. Read scope alone is insufficient
     // (session.get can enqueue a decision warm-up).
-    let write = if !super::is_parallel_read(method) {
+    let write = if !super::connection::is_parallel_read(method) {
         // These wait for a hot drain to end; do that before taking a permit, never while holding one.
         if matches!(method, "turn.send" | "input.cancel") {
             if let Some(rt) = &server.runtime {
