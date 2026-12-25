@@ -1,4 +1,5 @@
-//! A turn of Claude goes on in a new conversation when its provider refuses the request.
+//! Claude on its command line opens a new window inside a turn: the step of the client ends, and the turn goes on in a new
+//! conversation.
 
 use super::*;
 
@@ -68,6 +69,26 @@ async fn in_two_windows(channels: &Channels, channel: Channel, in_turn: bool, te
 fn said(f: &Fixture, sid: &str) -> Vec<Value> {
     let messages = f.events(sid, "message.finalized");
     messages.iter().filter(|m| m["role"] == "assistant").map(|m| m["text"].clone()).collect()
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_on_its_command_line_opens_a_new_window_inside_its_turn() {
+    let channels = Channels::new().await;
+    let f = &channels.f;
+    let (sid, turns) = in_two_windows(&channels, ClaudeInteractive, true, "Measure it.").await;
+    let got = std::fs::read(f._dir.path().join("ClaudeInteractive-true").join("got.json")).unwrap();
+    let got: Value = serde_json::from_slice(&got).unwrap();
+    assert!(got["early"]["output"].as_str().unwrap().contains("Ledger is stale"), "{got}");
+    let status: Value = serde_json::from_str(got["status"]["output"].as_str().unwrap()).unwrap();
+    assert_eq!((&status["input_tokens"], &status["requests_in_window"]), (&json!(90), &json!(1)), "{status}");
+
+    assert_eq!(turns.len(), 2);
+    for part in ["[Harness context handoff: continue the current task]", "Measure the other half.", "Measure it."] {
+        assert!(turns[1].contains(part), "{part} in {}", turns[1]);
+    }
+    assert_eq!(said(f, &sid), ["Looking.", "Done."]);
+    assert_eq!(f.events(&sid, "context.api_window").len(), 1);
+    channels.gateway.abort();
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

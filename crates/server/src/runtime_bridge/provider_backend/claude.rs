@@ -131,7 +131,8 @@ impl TurnTools {
         let in_turn = features
             .as_ref()
             .filter(|features| features.changes_window_in_turn() && (agent_turn || plan.auto_handoff.is_some()));
-        let (by_bridge, by_actor) = if interactive { (None, None) } else { (in_turn, None) };
+        // The bridge of the SDK opens the new window itself. The step of the command line ends for one.
+        let (by_bridge, by_actor) = if interactive { (None, in_turn) } else { (in_turn, None) };
         let pinned = by_bridge.and_then(|features| {
             let (tools, mistake_trial) =
                 bridge_mcp.pin_window_tools(sid, &catalog, plan.channel.window_mode(true), mistake_notes)?;

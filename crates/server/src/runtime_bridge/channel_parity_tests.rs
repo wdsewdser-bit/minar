@@ -90,12 +90,6 @@ const ALLOWED: &[Allowed] = &[
         reason: "only the Claude SDK has a switch that keeps a turn in its window",
     },
     Allowed {
-        channels: &[ClaudeInteractive],
-        when: Case::switches_inside_a_turn,
-        differences: &["context: /properties/action/enum differs", "context: description differs"],
-        reason: "the command line of Claude cannot change its window inside a turn",
-    },
-    Allowed {
         channels: API,
         when: Case::classic,
         differences: &["deploy_hot is missing", "run_code is missing"],
