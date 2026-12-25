@@ -1,7 +1,10 @@
 //! A child process with everything it started.
 
 use super::tail::{drain, Tail};
-use harness_process::keeper::{ProcessStatus, ShellBackground};
+use harness_process::{
+    exit_code,
+    keeper::{ProcessStatus, ShellBackground},
+};
 use harness_tools::JobObject;
 use std::{
     io,
@@ -186,15 +189,6 @@ impl Drop for Tree {
             let _ = self.terminate();
         }
     }
-}
-
-/// A process that a signal ended has no exit code. Shells report 128 and the number of the signal, and so does this.
-fn exit_code(status: ExitStatus) -> Option<i32> {
-    #[cfg(unix)]
-    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
-        return Some(128 + signal);
-    }
-    status.code()
 }
 
 #[cfg(unix)]
