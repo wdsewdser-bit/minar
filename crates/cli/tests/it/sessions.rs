@@ -1,410 +1,30 @@
 //! W16b 个人 P1 验收；默认仅本机替身，不访问外网。
 //! Personal P1 acceptance; default tests use loopback fakes, never external networks.
 
-use crate::support::free_port;
+use crate::support::{cmd_env, free_port, rpc_call, TestServer, WsConn};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::BTreeSet,
     future::Future,
     io::{Read, Write},
     net::Ipv4Addr,
     net::TcpStream,
-    pin::Pin,
     process::{Child, Stdio},
-    sync::{Arc, Mutex},
-    task::{Context, Poll},
+    sync::Arc,
     time::Duration,
 };
 
-use futures_core::Stream;
 use futures_util::{SinkExt, StreamExt};
-use harness_providers::{BoxFuture, ModelStream, RequestProvider};
-use harness_server::{
-    auth::{load_or_create_key, now_ms, Allowlist},
-    runtime_bridge::{ProviderEntry, ProviderRegistry, RuntimeService},
-    Server,
-};
-use harness_store::{Store, StoreConfig};
+use harness_server::auth::now_ms;
 use harness_types::{
-    ids::{CallId, ProviderId},
-    tiers::{ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget},
-    ModelEvent, PreparedRequest, ProviderError, RequestCapabilities, TokenUsage, WireRequest,
+    ids::CallId,
+    tiers::{ThinkingLevel, Tier},
+    ModelEvent, PreparedRequest,
 };
 use serde_json::{json, Value};
-use tokio::sync::oneshot;
-use tokio_tungstenite::{
-    tungstenite::{client::IntoClientRequest, Message},
-    MaybeTlsStream, WebSocketStream,
-};
-use tokio_util::sync::CancellationToken;
-
-type WsConn = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-
-/// 录制好的流式响应脚本 / Recorded stream script for the fake RequestProvider.
-struct RecordedScript {
-    chunks: Vec<ModelEvent>,
-    delay_per_chunk: Duration,
-}
-
-/// 延迟逐块发射 ModelEvent 的假流 / Fake ModelStream emitting recorded chunks with a small yield.
-struct RecordedModelStream {
-    queue: VecDeque<ModelEvent>,
-    delay: Duration,
-    pending_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
-}
-
-impl Stream for RecordedModelStream {
-    type Item = Result<ModelEvent, ProviderError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Some(sleep) = self.pending_sleep.as_mut() {
-            match sleep.as_mut().poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(()) => self.pending_sleep = None,
-            }
-        }
-        match self.queue.pop_front() {
-            Some(ev) => {
-                if !self.queue.is_empty() && !self.delay.is_zero() {
-                    self.pending_sleep = Some(Box::pin(tokio::time::sleep(self.delay)));
-                }
-                Poll::Ready(Some(Ok(ev)))
-            }
-            None => Poll::Ready(None),
-        }
-    }
-}
-
-/// 实现 W07 RequestProvider trait 的离线假供应商 / Offline fake provider implementing W07 RequestProvider.
-struct FakeRecordedProvider {
-    recorded_requests: Arc<Mutex<Vec<PreparedRequest>>>,
-    scripts: Arc<Mutex<VecDeque<RecordedScript>>>,
-    prefetch_scripts: Arc<Mutex<VecDeque<RecordedScript>>>,
-}
-
-impl FakeRecordedProvider {
-    fn new() -> Self {
-        Self {
-            recorded_requests: Arc::new(Mutex::new(Vec::new())),
-            scripts: Arc::new(Mutex::new(VecDeque::new())),
-            prefetch_scripts: Arc::new(Mutex::new(VecDeque::new())),
-        }
-    }
-
-    fn usage_event() -> ModelEvent {
-        ModelEvent::Usage {
-            usage: TokenUsage {
-                input_tokens: 12,
-                output_tokens: 6,
-                cache_read_tokens: 0,
-                cache_write_tokens: 0,
-                reasoning_tokens: None,
-                cache_write_known: false,
-                cache_write_5m_tokens: None,
-                cache_write_1h_tokens: None,
-                cache_write_30m_tokens: None,
-                cache_write_12h_tokens: None,
-                quota_bucket_id: None,
-            },
-        }
-    }
-
-    fn push_text_script(&self, chunks: &[&str]) {
-        let mut events: Vec<ModelEvent> =
-            chunks.iter().map(|c| ModelEvent::TextDelta { text: (*c).to_owned() }).collect();
-        events.push(Self::usage_event());
-        events.push(ModelEvent::Finished {
-            finish_reason: "stop".to_owned(),
-            native_finish_reason: Some("end_turn".to_owned()),
-        });
-        self.scripts
-            .lock()
-            .expect("scripts")
-            .push_back(RecordedScript { chunks: events, delay_per_chunk: Duration::from_millis(45) });
-    }
-
-    fn push_events_script(&self, events: Vec<ModelEvent>, delay_per_chunk: Duration) {
-        self.scripts.lock().expect("scripts").push_back(RecordedScript { chunks: events, delay_per_chunk });
-    }
-
-    fn take_requests(&self) -> Vec<PreparedRequest> {
-        std::mem::take(&mut *self.recorded_requests.lock().expect("requests"))
-    }
-}
-
-impl RequestProvider for FakeRecordedProvider {
-    fn capabilities(&self) -> RequestCapabilities {
-        RequestCapabilities {
-            rewind_available: true,
-            squash_strategy: harness_types::SquashStrategy::NativeArrayRewind,
-            ..RequestCapabilities::default()
-        }
-    }
-
-    fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError> {
-        self.recorded_requests.lock().expect("requests").push(request.clone());
-        let mut payload =
-            serde_json::to_value(&request).map_err(|e| ProviderError::Protocol { message: e.to_string() })?;
-        payload["tools"] = request.tools_schema["tools"].clone();
-        Ok(WireRequest {
-            request_key: format!("{}:{}", request.run_id.as_str(), request.step_id.as_str()),
-            provider_id: request.provider_id,
-            model_id: request.model_id,
-            wire_hash: "fake-wire-hash".to_owned(),
-            payload,
-        })
-    }
-
-    fn start(&self, request: WireRequest, _cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
-        let is_prefetch = request.request_key.starts_with("prefetch:");
-        let script = if is_prefetch {
-            Some(self.prefetch_scripts.lock().expect("prefetch_scripts").pop_front().unwrap_or(RecordedScript {
-                chunks: vec![
-                    ModelEvent::TextDelta { text: r#"{"action":"pass"}"#.to_owned() },
-                    ModelEvent::Finished { finish_reason: "stop".to_owned(), native_finish_reason: None },
-                ],
-                delay_per_chunk: Duration::from_millis(5),
-            }))
-        } else {
-            self.scripts.lock().expect("scripts").pop_front()
-        };
-        Box::pin(async move {
-            let mut s = script.unwrap_or(RecordedScript {
-                chunks: vec![
-                    ModelEvent::TextDelta { text: "default-part1 ".to_owned() },
-                    ModelEvent::TextDelta { text: "default-part2".to_owned() },
-                    ModelEvent::Finished { finish_reason: "stop".to_owned(), native_finish_reason: None },
-                ],
-                delay_per_chunk: Duration::from_millis(40),
-            });
-            // 替身只选择实际公布的工具名。/ The fake model selects names from the tools actually received on the wire.
-            for event in &mut s.chunks {
-                if let ModelEvent::ToolCall { name, .. } = event {
-                    let advertised = request.payload["tools"].as_array().expect("request tools");
-                    let selected = advertised
-                        .iter()
-                        .find(|t| t["name"].as_str() == Some(name.as_str()))
-                        .unwrap_or_else(|| panic!("fake model attempted unadvertised tool {name}"));
-                    *name = selected["name"].as_str().unwrap().to_owned();
-                }
-            }
-            let stream: ModelStream = Box::pin(RecordedModelStream {
-                queue: VecDeque::from(s.chunks),
-                delay: s.delay_per_chunk,
-                pending_sleep: None,
-            });
-            Ok(stream)
-        })
-    }
-}
-
-struct TestHarness {
-    port: u16,
-    master_token: String,
-    provider: Arc<FakeRecordedProvider>,
-    shutdown: Option<oneshot::Sender<()>>,
-}
-
-impl Drop for TestHarness {
-    fn drop(&mut self) {
-        if let Some(tx) = self.shutdown.take() {
-            let _ = tx.send(());
-        }
-    }
-}
-
-impl TestHarness {
-    async fn start_at(root: &std::path::Path, web_dist: Option<std::path::PathBuf>) -> Self {
-        Self::start_with_bridge(root, web_dist, None).await
-    }
-    async fn start_with_bridge(
-        root: &std::path::Path,
-        web_dist: Option<std::path::PathBuf>,
-        bridge: Option<Arc<harness_providers::ClaudeBridge>>,
-    ) -> Self {
-        let auth_dir = root.join("auth");
-        let data_dir = root.join("data");
-        let port = free_port();
-        let host = format!("127.0.0.1:{port}");
-        let origin = format!("http://127.0.0.1:{port}");
-
-        let store = Store::open(StoreConfig::new(data_dir)).unwrap();
-        let mut server = Server::new(store.clone(), Allowlist::new(vec![host], vec![origin]).unwrap()).unwrap();
-
-        let provider = Arc::new(FakeRecordedProvider::new());
-        let registry = Arc::new(ProviderRegistry::new(server.dispatcher.clone()));
-        registry.register(ProviderEntry {
-            id: "fake".to_owned(),
-            kind: if bridge.is_some() { "claude-bridge" } else { "anthropic" }.to_owned(),
-            base_url: "http://127.0.0.1:0".to_owned(),
-            models: vec!["model-low".to_owned(), "model-a".to_owned(), "model-b".to_owned(), "model-xhigh".to_owned()],
-            has_key: true,
-            provider: if bridge.is_some() { None } else { Some(Arc::clone(&provider) as Arc<dyn RequestProvider>) },
-        });
-
-        if let Some(bridge) = bridge {
-            registry.set_claude_bridge(bridge);
-        }
-        let bindings = vec![
-            TierBindingInfo {
-                tier: Tier::Low,
-                primary: TierBindingTarget {
-                    provider_id: ProviderId::new("fake"),
-                    model_id: "model-low".to_owned(),
-                    default_thinking: ThinkingLevel::Off,
-                },
-                fallback: None,
-            },
-            TierBindingInfo {
-                tier: Tier::Med,
-                primary: TierBindingTarget {
-                    provider_id: ProviderId::new("fake"),
-                    model_id: "model-a".to_owned(),
-                    default_thinking: ThinkingLevel::Medium,
-                },
-                fallback: None,
-            },
-            TierBindingInfo {
-                tier: Tier::High,
-                primary: TierBindingTarget {
-                    provider_id: ProviderId::new("fake"),
-                    model_id: "model-b".to_owned(),
-                    default_thinking: ThinkingLevel::High,
-                },
-                fallback: None,
-            },
-            TierBindingInfo {
-                tier: Tier::XHigh,
-                primary: TierBindingTarget {
-                    provider_id: ProviderId::new("fake"),
-                    model_id: "model-xhigh".to_owned(),
-                    default_thinking: ThinkingLevel::XHigh,
-                },
-                fallback: None,
-            },
-        ];
-
-        let runtime = Arc::new(RuntimeService::new(store, server.dispatcher.clone(), registry, bindings).unwrap());
-        server = server.with_runtime(runtime);
-        if let Some(dist) = web_dist {
-            server = server.with_web_dist(dist);
-        }
-
-        let master_token = load_or_create_key(&auth_dir).unwrap();
-        server.auth.bootstrap(&master_token, now_ms()).unwrap();
-
-        let (tx, rx) = oneshot::channel::<()>();
-        tokio::spawn(async move {
-            let _ = server
-                .serve(port, async move {
-                    let _ = rx.await;
-                })
-                .await;
-        });
-
-        // 等待本地端口就绪 / Wait for loopback listener readiness.
-        for _ in 0..50 {
-            if TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-
-        Self { port, master_token, provider, shutdown: Some(tx) }
-    }
-
-    fn http_raw(&self, method: &str, path: &str, origin: Option<&str>, body: Option<&str>) -> String {
-        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let origin_hdr = origin.map(|o| format!("Origin: {o}\r\n")).unwrap_or_default();
-        let req = match body {
-            Some(b) => format!(
-                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{origin_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
-                self.port,
-                b.len()
-            ),
-            None => format!(
-                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{origin_hdr}Connection: close\r\n\r\n",
-                self.port
-            ),
-        };
-        stream.write_all(req.as_bytes()).unwrap();
-        let mut resp = String::new();
-        stream.read_to_string(&mut resp).unwrap();
-        resp
-    }
-
-    fn pair_web(&self, label: &str) -> String {
-        let origin = format!("http://127.0.0.1:{}", self.port);
-        let body = json!({
-            "code_or_token": self.master_token,
-            "label": label,
-            "client_kind": "web",
-        })
-        .to_string();
-        let resp = self.http_raw("POST", "/auth/pair/consume", Some(&origin), Some(&body));
-        let headers = resp.split("\r\n\r\n").next().unwrap_or("");
-        headers
-            .lines()
-            .find_map(|line| {
-                let (k, v) = line.split_once(':')?;
-                if k.eq_ignore_ascii_case("set-cookie") {
-                    Some(v.trim().split(';').next()?.to_owned())
-                } else {
-                    None
-                }
-            })
-            .expect("set-cookie header")
-    }
-
-    async fn connect_ws(&self, cookie: &str) -> WsConn {
-        let origin = format!("http://127.0.0.1:{}", self.port);
-        let url = format!("ws://127.0.0.1:{}/rpc", self.port);
-        let mut req = url.into_client_request().unwrap();
-        req.headers_mut().insert("host", format!("127.0.0.1:{}", self.port).parse().unwrap());
-        req.headers_mut().insert("origin", origin.parse().unwrap());
-        req.headers_mut().insert("cookie", cookie.parse().unwrap());
-        req.headers_mut().insert("sec-websocket-protocol", "harness.rpc.v1".parse().unwrap());
-        let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
-        ws
-    }
-}
-
-async fn rpc_call(ws: &mut WsConn, id: &str, method: &str, params: Value) -> (Value, Vec<Value>) {
-    let frame = json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": method,
-        "params": params,
-    })
-    .to_string();
-    ws.send(Message::Text(frame.into())).await.unwrap();
-    let mut notifications = Vec::new();
-    loop {
-        let msg = tokio::time::timeout(Duration::from_secs(30), ws.next())
-            .await
-            .expect("rpc timeout")
-            .expect("ws closed")
-            .expect("ws error");
-        let Message::Text(text) = msg else {
-            continue;
-        };
-        let v: Value = serde_json::from_str(&text).unwrap();
-        if v.get("id").and_then(Value::as_str) == Some(id) {
-            return (v, notifications);
-        }
-        notifications.push(v);
-    }
-}
-
-fn cmd_envelope(id: &str) -> Value {
-    json!({
-        "id": id,
-        "created_at_ms": now_ms(),
-    })
-}
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
 async fn init_and_sub(
-    harness: &TestHarness,
+    harness: &TestServer,
     token: &str,
     inst: &str,
     workspace: &str,
@@ -431,7 +51,7 @@ async fn init_and_sub(
         json!({
             "scope": "machine",
             "preset": preset,
-            "command": cmd_envelope(&format!("cmd-fset-{inst}-{preset}")),
+            "command": cmd_env(&format!("cmd-fset-{inst}-{preset}")),
         }),
     )
     .await;
@@ -446,7 +66,7 @@ async fn init_and_sub(
             "title": format!("Session {inst}"),
             "baseline_tier": "med",
             "policy_id": "default",
-            "command": cmd_envelope(&format!("cmd-sc-{inst}")),
+            "command": cmd_env(&format!("cmd-sc-{inst}")),
         }),
     )
     .await;
@@ -496,7 +116,7 @@ async fn collect_until_finalized(ws: &mut WsConn, auto_reply_once: bool) -> (Vec
                         "params": {
                             "permission_id": pid,
                             "decision": "once",
-                            "command": cmd_envelope(&format!("cmd-perm-{pid}-{perm_idx}")),
+                            "command": cmd_env(&format!("cmd-perm-{pid}-{perm_idx}")),
                         }
                     });
                     ws.send(Message::Text(req.to_string().into())).await.unwrap();
@@ -539,7 +159,7 @@ async fn initialize_client(ws: &mut WsConn, name: &str) {
 #[test]
 fn four_tiers_default_and_session_override_isolation() {
     offline_test(|root| async move {
-        let h = TestHarness::start_at(&root, None).await;
+        let h = TestServer::start_at(&root, None).await;
         let cookie = h.pair_web("tiers");
         let (mut ws, sid) = init_and_sub(&h, &cookie, "tiers-a", "tiers-a", "vanilla_classic").await;
         let (mut other, other_sid) = init_and_sub(&h, &cookie, "tiers-b", "tiers-b", "vanilla_classic").await;
@@ -557,16 +177,16 @@ fn four_tiers_default_and_session_override_isolation() {
                     let (current, _) =
                         rpc_call(&mut ws, "revision", "session.get", json!({"session_id":sid,"include":"summary"}))
                             .await;
-                    let (r, _) = rpc_call(&mut ws, "bind", "session.update", json!({"session_id":sid,"expected_seq":current["result"]["view_revision"],"patch":{"baseline_tier":tier,"explicit_model":if phase==1 {json!("model-xhigh")}else{Value::Null},"thinking":if phase==1 {json!("low")}else{Value::Null}},"command":cmd_envelope(&format!("bind-{i}-{phase}"))})).await;
+                    let (r, _) = rpc_call(&mut ws, "bind", "session.update", json!({"session_id":sid,"expected_seq":current["result"]["view_revision"],"patch":{"baseline_tier":tier,"explicit_model":if phase==1 {json!("model-xhigh")}else{Value::Null},"thinking":if phase==1 {json!("low")}else{Value::Null}},"command":cmd_env(&format!("bind-{i}-{phase}"))})).await;
                     assert!(r["error"].is_null(), "{r}");
                 }
                 let (socket, session) = if phase == 2 { (&mut other, &other_sid) } else { (&mut ws, &sid) };
-                h.provider.take_requests();
-                h.provider.push_text_script(&["ok"]);
-                let (r, _) = rpc_call(socket,"send","turn.send",json!({"session_id":session,"content":[{"type":"text","text":"short"}],"tier_override":if phase==2 {json!(tier)}else{Value::Null},"skip_prefetch":true,"command":cmd_envelope(&format!("tier-{i}-{phase}"))})).await;
+                h.model.take_requests();
+                h.model.push_text(&["ok"]);
+                let (r, _) = rpc_call(socket,"send","turn.send",json!({"session_id":session,"content":[{"type":"text","text":"short"}],"tier_override":if phase==2 {json!(tier)}else{Value::Null},"skip_prefetch":true,"command":cmd_env(&format!("tier-{i}-{phase}"))})).await;
                 assert!(r["error"].is_null(), "{r}");
                 collect_until_finalized(socket, false).await;
-                let reqs = h.provider.take_requests();
+                let reqs = h.model.take_requests();
                 assert_eq!(reqs.len(), 1);
                 assert_eq!(reqs[0].model_id, if phase == 1 { "model-xhigh" } else { model });
                 assert_eq!(serde_json::to_value(reqs[0].thinking).unwrap(), if phase == 1 { "low" } else { thinking });
@@ -577,25 +197,31 @@ fn four_tiers_default_and_session_override_isolation() {
 
 /// 每个工具步骤都进入真实 Actor/ToolGateway；替身只代替模型。/ Every step runs the real actor/gateway; only the model is fake.
 async fn behavior_turn(
-    h: &TestHarness,
+    h: &TestServer,
     ws: &mut WsConn,
     sid: &str,
     label: &str,
     calls: Vec<ModelEvent>,
     reply: &str,
 ) -> (Vec<Value>, Vec<PreparedRequest>) {
-    h.provider.take_requests();
+    h.model.take_requests();
     if !calls.is_empty() {
         let mut calls = calls;
         calls.push(ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None });
-        h.provider.push_events_script(calls, Duration::from_millis(5));
+        h.model.push_events(calls, Duration::from_millis(5));
     }
-    h.provider.push_text_script(&[reply]);
-    let (r,mut notes)=rpc_call(ws,"send","turn.send",json!({"session_id":sid,"content":[{"type":"text","text":label}],"command":cmd_envelope(&format!("{sid}-{label}"))})).await;
+    h.model.push_text(&[reply]);
+    let (r, mut notes) = rpc_call(
+        ws,
+        "send",
+        "turn.send",
+        json!({"session_id":sid,"content":[{"type":"text","text":label}],"command":cmd_env(&format!("{sid}-{label}"))}),
+    )
+    .await;
     assert!(r["error"].is_null(), "{r}");
     let (events, _) = collect_until_finalized(ws, true).await;
     notes.extend(events);
-    (notes, h.provider.take_requests())
+    (notes, h.model.take_requests())
 }
 fn call(id: &str, name: &str, input: Value) -> ModelEvent {
     ModelEvent::ToolCall { call_id: CallId::new(id), name: name.into(), input }
@@ -615,14 +241,14 @@ fn tool_outputs(request: &PreparedRequest) -> Vec<String> {
         .collect()
 }
 async fn patch_features(ws: &mut WsConn, sid: &str, id: &str, patch: Value) {
-    let (r,_)=rpc_call(ws,"patch","features.set",json!({"scope":"session","id":sid,"preset":"vanilla_classic","patch":patch,"command":cmd_envelope(&format!("{sid}-{id}"))})).await;
+    let (r,_)=rpc_call(ws,"patch","features.set",json!({"scope":"session","id":sid,"preset":"vanilla_classic","patch":patch,"command":cmd_env(&format!("{sid}-{id}"))})).await;
     assert!(r["error"].is_null(), "{r}");
 }
 #[test]
 fn every_feature_individually_on_off_and_tool_surfaces() {
     offline_test(|root| async move {
         use harness_types::features::HarnessFeatures;
-        let h = TestHarness::start_at(&root, None).await;
+        let h = TestServer::start_at(&root, None).await;
         let fields = serde_json::to_value(HarnessFeatures::vanilla_classic()).unwrap();
         assert_eq!(fields.as_object().unwrap().len(), 22, "new feature requires a behavioral test");
         for key in fields.as_object().unwrap().keys() {
@@ -730,7 +356,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                         }
                     }
                     "enable_prefetch" => {
-                        h.provider.prefetch_scripts.lock().unwrap().push_back(RecordedScript{chunks:vec![ModelEvent::TextDelta{text:r#"{"action":"prefetch","slices":[{"path":"slice.txt","start_line":1,"end_line":1,"reason":"test source"}]}"#.into()},ModelEvent::Finished{finish_reason:"stop".into(),native_finish_reason:None}],delay_per_chunk:Duration::from_millis(1)});
+                        h.model.push_prefetch(r#"{"action":"prefetch","slices":[{"path":"slice.txt","start_line":1,"end_line":1,"reason":"test source"}]}"#);
                         let (events, requests) =
                             behavior_turn(&h, &mut ws, &sid, "read slice.txt:1", vec![], "ok").await;
                         let prefetch = events.iter().find(|e| e["params"]["type"] == "prefetch.completed").unwrap();
@@ -755,7 +381,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                             })),
                             enabled
                         );
-                        h.provider.prefetch_scripts.lock().unwrap().clear();
+                        h.model.forget_prefetches();
                     }
                     "enable_inline_notes" => {
                         let(events,_)=behavior_turn(&h,&mut ws,&sid,"notes",vec![],"answer <note kind=\"decision\" task_key=\"r1\" status=\"active\" evidence_seq=\"1\">NOTE_SENTINEL</note>").await;
@@ -855,11 +481,11 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                         let (current, _) =
                             rpc_call(&mut ws, "get", "session.get", json!({"session_id":sid,"include":"summary"}))
                                 .await;
-                        let (r, _) = rpc_call(&mut ws, "low", "session.update", json!({"session_id":sid,"expected_seq":current["result"]["view_revision"],"patch":{"baseline_tier":"low"},"command":cmd_envelope(&format!("{sid}-low-mode"))})).await;
+                        let (r, _) = rpc_call(&mut ws, "low", "session.update", json!({"session_id":sid,"expected_seq":current["result"]["view_revision"],"patch":{"baseline_tier":"low"},"command":cmd_env(&format!("{sid}-low-mode"))})).await;
                         assert!(r["error"].is_null(), "{r}");
-                        h.provider.take_requests();
+                        h.model.take_requests();
                         for n in 0..2 {
-                            h.provider.push_events_script(
+                            h.model.push_events(
                                 vec![
                                     call(
                                         &format!("mode-fail-{n}"),
@@ -875,13 +501,13 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                             );
                         }
                         if enabled {
-                            h.provider.push_text_script(&["subagent advice: check exit code"]);
+                            h.model.push_text(&["subagent advice: check exit code"]);
                         }
-                        h.provider.push_text_script(&["main-after-slump"]);
-                        let (r, _) = rpc_call(&mut ws, "send", "turn.send", json!({"session_id":sid,"content":[{"type":"text","text":"trigger slump mode"}],"command":cmd_envelope(&format!("{sid}-mode-fail"))})).await;
+                        h.model.push_text(&["main-after-slump"]);
+                        let (r, _) = rpc_call(&mut ws, "send", "turn.send", json!({"session_id":sid,"content":[{"type":"text","text":"trigger slump mode"}],"command":cmd_env(&format!("{sid}-mode-fail"))})).await;
                         assert!(r["error"].is_null(), "{r}");
                         collect_until_finalized(&mut ws, true).await;
-                        let reqs = h.provider.take_requests();
+                        let reqs = h.model.take_requests();
                         if enabled {
                             assert!(
                                 reqs.iter().any(|req| req.tier == Tier::Med
@@ -889,11 +515,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                                     && req.run_id.as_str().contains("subagent")),
                                 "subagent must use med tier"
                             );
-                            let main_last = reqs
-                                .iter()
-                                .filter(|req| !req.run_id.as_str().contains("subagent"))
-                                .next_back()
-                                .unwrap();
+                            let main_last = reqs.iter().rfind(|req| !req.run_id.as_str().contains("subagent")).unwrap();
                             assert_eq!(main_last.model_id, "model-low");
                             let tool_out = tool_outputs(main_last).join("\n");
                             assert!(!tool_out.contains("ANTI-SLUMP SUBAGENT"));
@@ -920,11 +542,11 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                         let (current, _) =
                             rpc_call(&mut ws, "get", "session.get", json!({"session_id":sid,"include":"summary"}))
                                 .await;
-                        let(r,_)=rpc_call(&mut ws,"low","session.update",json!({"session_id":sid,"expected_seq":current["result"]["view_revision"],"patch":{"baseline_tier":"low"},"command":cmd_envelope(&format!("{sid}-low"))})).await;
+                        let(r,_)=rpc_call(&mut ws,"low","session.update",json!({"session_id":sid,"expected_seq":current["result"]["view_revision"],"patch":{"baseline_tier":"low"},"command":cmd_env(&format!("{sid}-low"))})).await;
                         assert!(r["error"].is_null(), "{r}");
-                        h.provider.take_requests();
+                        h.model.take_requests();
                         for n in 0..2 {
-                            h.provider.push_events_script(
+                            h.model.push_events(
                                 vec![
                                     call(&format!("fail-{n}"), "bash", json!({"cmd":"node -e \"process.exit(7)\""})),
                                     ModelEvent::Finished {
@@ -935,11 +557,11 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                                 Duration::from_millis(1),
                             );
                         }
-                        h.provider.push_text_script(&["recovered"]);
-                        let(r,_)=rpc_call(&mut ws,"send","turn.send",json!({"session_id":sid,"content":[{"type":"text","text":"trigger two failures"}],"command":cmd_envelope(&format!("{sid}-failures"))})).await;
+                        h.model.push_text(&["recovered"]);
+                        let(r,_)=rpc_call(&mut ws,"send","turn.send",json!({"session_id":sid,"content":[{"type":"text","text":"trigger two failures"}],"command":cmd_env(&format!("{sid}-failures"))})).await;
                         assert!(r["error"].is_null(), "{r}");
                         collect_until_finalized(&mut ws, true).await;
-                        let requests = h.provider.take_requests();
+                        let requests = h.model.take_requests();
                         assert_eq!(requests.last().unwrap().model_id, "model-low");
                         assert_eq!(tool_outputs(requests.last().unwrap()).join("\n").contains("ANTI-SLUMP"), enabled);
                         let (_, next) = behavior_turn(&h, &mut ws, &sid, "borrow-next", vec![], "reviewed").await;
@@ -979,7 +601,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                         let (before, _) =
                             rpc_call(&mut ws, "tower", "session.get", json!({"session_id":sid,"include":"tower"}))
                                 .await;
-                        let(r,_)=rpc_call(&mut ws,"compact","session.compact",json!({"session_id":sid,"expected_seq":before["result"]["view_revision"],"mode":"rewind_squash","target_checkpoint_id":cp,"command":cmd_envelope(&format!("{sid}-compact"))})).await;
+                        let(r,_)=rpc_call(&mut ws,"compact","session.compact",json!({"session_id":sid,"expected_seq":before["result"]["view_revision"],"mode":"rewind_squash","target_checkpoint_id":cp,"command":cmd_env(&format!("{sid}-compact"))})).await;
                         assert!(r["error"].is_null(), "{r}");
                         assert_eq!(
                             r["result"]["squash_outcome"]["outcome"],
@@ -1072,7 +694,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
 #[test]
 fn anti_slump_tracks_compact_gateway_failures_on_and_off() {
     offline_test(|root| async move {
-        let h = TestHarness::start_at(&root, None).await;
+        let h = TestServer::start_at(&root, None).await;
         for enabled in [false, true] {
             let work = root.join(format!("compact-slump-{enabled}"));
             std::fs::create_dir(&work).unwrap();
@@ -1094,11 +716,11 @@ fn anti_slump_tracks_compact_gateway_failures_on_and_off() {
             .await;
             let (current, _) =
                 rpc_call(&mut ws, "get", "session.get", json!({"session_id":sid,"include":"summary"})).await;
-            let(r,_)=rpc_call(&mut ws,"low","session.update",json!({"session_id":sid,"expected_seq":current["result"]["view_revision"],"patch":{"baseline_tier":"low"},"command":cmd_envelope(&format!("{sid}-low"))})).await;
+            let(r,_)=rpc_call(&mut ws,"low","session.update",json!({"session_id":sid,"expected_seq":current["result"]["view_revision"],"patch":{"baseline_tier":"low"},"command":cmd_env(&format!("{sid}-low"))})).await;
             assert!(r["error"].is_null(), "{r}");
-            h.provider.take_requests();
+            h.model.take_requests();
             for n in 0..2 {
-                h.provider.push_events_script(
+                h.model.push_events(
                     vec![
                         call(
                             &format!("compact-fail-{n}"),
@@ -1110,11 +732,11 @@ fn anti_slump_tracks_compact_gateway_failures_on_and_off() {
                     Duration::from_millis(1),
                 );
             }
-            h.provider.push_text_script(&["recovered"]);
-            let(r,_)=rpc_call(&mut ws,"send","turn.send",json!({"session_id":sid,"content":[{"type":"text","text":"two compact failures"}],"command":cmd_envelope(&format!("{sid}-failures"))})).await;
+            h.model.push_text(&["recovered"]);
+            let(r,_)=rpc_call(&mut ws,"send","turn.send",json!({"session_id":sid,"content":[{"type":"text","text":"two compact failures"}],"command":cmd_env(&format!("{sid}-failures"))})).await;
             assert!(r["error"].is_null(), "{r}");
             collect_until_finalized(&mut ws, true).await;
-            let requests = h.provider.take_requests();
+            let requests = h.model.take_requests();
             assert_eq!(requests.last().unwrap().model_id, "model-low");
             assert_eq!(tool_outputs(requests.last().unwrap()).join("\n").contains("ANTI-SLUMP"), enabled);
             let (_, next) = behavior_turn(&h, &mut ws, &sid, "borrow-next", vec![], "reviewed").await;
@@ -1126,7 +748,7 @@ fn anti_slump_tracks_compact_gateway_failures_on_and_off() {
 #[test]
 fn anti_slump_two_failures_in_one_run_code_escalate() {
     offline_test(|root| async move {
-        let h = TestHarness::start_at(&root, None).await;
+        let h = TestServer::start_at(&root, None).await;
         for enabled in [false, true] {
             let work = root.join(format!("compact-slump-{enabled}"));
             std::fs::create_dir(&work).unwrap();
@@ -1148,10 +770,10 @@ fn anti_slump_two_failures_in_one_run_code_escalate() {
             .await;
             let (current, _) =
                 rpc_call(&mut ws, "get", "session.get", json!({"session_id":sid,"include":"summary"})).await;
-            let(r,_)=rpc_call(&mut ws,"low","session.update",json!({"session_id":sid,"expected_seq":current["result"]["view_revision"],"patch":{"baseline_tier":"low"},"command":cmd_envelope(&format!("{sid}-low"))})).await;
+            let(r,_)=rpc_call(&mut ws,"low","session.update",json!({"session_id":sid,"expected_seq":current["result"]["view_revision"],"patch":{"baseline_tier":"low"},"command":cmd_env(&format!("{sid}-low"))})).await;
             assert!(r["error"].is_null(), "{r}");
-            h.provider.take_requests();
-            h.provider.push_events_script(
+            h.model.take_requests();
+            h.model.push_events(
                 vec![
                     call(
                         "compact-double-fail",
@@ -1165,11 +787,11 @@ fn anti_slump_two_failures_in_one_run_code_escalate() {
                 ],
                 Duration::from_millis(1),
             );
-            h.provider.push_text_script(&["recovered"]);
-            let(r,_)=rpc_call(&mut ws,"send","turn.send",json!({"session_id":sid,"content":[{"type":"text","text":"two compact failures"}],"command":cmd_envelope(&format!("{sid}-failures"))})).await;
+            h.model.push_text(&["recovered"]);
+            let(r,_)=rpc_call(&mut ws,"send","turn.send",json!({"session_id":sid,"content":[{"type":"text","text":"two compact failures"}],"command":cmd_env(&format!("{sid}-failures"))})).await;
             assert!(r["error"].is_null(), "{r}");
             collect_until_finalized(&mut ws, true).await;
-            let requests = h.provider.take_requests();
+            let requests = h.model.take_requests();
             assert_eq!(requests.last().unwrap().model_id, "model-low");
             assert_eq!(tool_outputs(requests.last().unwrap()).join("\n").contains("ANTI-SLUMP"), enabled);
             let (_, next) = behavior_turn(&h, &mut ws, &sid, "borrow-next", vec![], "reviewed").await;
@@ -1181,7 +803,7 @@ fn anti_slump_two_failures_in_one_run_code_escalate() {
 #[test]
 fn anti_slump_success_then_failure_in_next_run_code_resets_streak() {
     offline_test(|root| async move {
-        let h = TestHarness::start_at(&root, None).await;
+        let h = TestServer::start_at(&root, None).await;
         for enabled in [false, true] {
             let work = root.join(format!("compact-slump-{enabled}"));
             std::fs::create_dir(&work).unwrap();
@@ -1203,11 +825,11 @@ fn anti_slump_success_then_failure_in_next_run_code_resets_streak() {
             .await;
             let (current, _) =
                 rpc_call(&mut ws, "get", "session.get", json!({"session_id":sid,"include":"summary"})).await;
-            let(r,_)=rpc_call(&mut ws,"low","session.update",json!({"session_id":sid,"expected_seq":current["result"]["view_revision"],"patch":{"baseline_tier":"low"},"command":cmd_envelope(&format!("{sid}-low"))})).await;
+            let(r,_)=rpc_call(&mut ws,"low","session.update",json!({"session_id":sid,"expected_seq":current["result"]["view_revision"],"patch":{"baseline_tier":"low"},"command":cmd_env(&format!("{sid}-low"))})).await;
             assert!(r["error"].is_null(), "{r}");
-            h.provider.take_requests();
+            h.model.take_requests();
             for n in 0..2 {
-                h.provider.push_events_script(
+                h.model.push_events(
                     vec![
                         call(
                             &format!("compact-fail-{n}"),
@@ -1222,11 +844,11 @@ fn anti_slump_success_then_failure_in_next_run_code_resets_streak() {
                     Duration::from_millis(1),
                 );
             }
-            h.provider.push_text_script(&["recovered"]);
-            let(r,_)=rpc_call(&mut ws,"send","turn.send",json!({"session_id":sid,"content":[{"type":"text","text":"two compact failures"}],"command":cmd_envelope(&format!("{sid}-failures"))})).await;
+            h.model.push_text(&["recovered"]);
+            let(r,_)=rpc_call(&mut ws,"send","turn.send",json!({"session_id":sid,"content":[{"type":"text","text":"two compact failures"}],"command":cmd_env(&format!("{sid}-failures"))})).await;
             assert!(r["error"].is_null(), "{r}");
             collect_until_finalized(&mut ws, true).await;
-            let requests = h.provider.take_requests();
+            let requests = h.model.take_requests();
             assert_eq!(requests.last().unwrap().model_id, "model-low");
             assert!(!tool_outputs(requests.last().unwrap()).join("\n").contains("ANTI-SLUMP"));
         }
@@ -1259,7 +881,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             ..ClaudeBridgeConfig::default()
         }));
         assert!(bridge.startup_self_check().await.can_tail_strip_thinking);
-        let h = TestHarness::start_with_bridge(&root, None, Some(bridge.clone())).await;
+        let h = TestServer::start_with_bridge(&root, None, Some(bridge.clone())).await;
         for enabled in [false, true] {
             let work = root.join(format!("tail-{enabled}"));
             std::fs::create_dir(&work).unwrap();
@@ -1282,7 +904,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
             let (mut ws, sid) =
                 init_and_sub(&h, &token, &format!("tail-{enabled}"), work.to_str().unwrap(), "vanilla_classic").await;
             patch_features(&mut ws, &sid, "tail", json!({"enable_thinking_tail_strip":enabled})).await;
-            let (r,_)=rpc_call(&mut ws,"send","turn.send",json!({"session_id":sid,"content":[{"type":"text","text":"offline tail test"}],"command":cmd_envelope(&format!("{sid}-tail-turn"))})).await;
+            let (r,_)=rpc_call(&mut ws,"send","turn.send",json!({"session_id":sid,"content":[{"type":"text","text":"offline tail test"}],"command":cmd_env(&format!("{sid}-tail-turn"))})).await;
             assert!(r["error"].is_null(), "{r}");
             let (events, _) = collect_until_finalized(&mut ws, false).await;
             let stripped = paths.iter().any(|p| std::fs::read_to_string(p).unwrap() == "stripped");
@@ -1295,16 +917,16 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
 #[test]
 fn revert_and_squash_reconnect_consistency() {
     offline_test(|root| async move {
-        let harness = TestHarness::start_at(&root, None).await;
-        async fn turn(h: &TestHarness, ws: &mut WsConn, sid: &str, n: usize, write: Option<&str>) {
+        let harness = TestServer::start_at(&root, None).await;
+        async fn turn(h: &TestServer, ws: &mut WsConn, sid: &str, n: usize, write: Option<&str>) {
             if let Some(value) = write {
-                h.provider.push_events_script(vec![ModelEvent::ToolCall {
+                h.model.push_events(vec![ModelEvent::ToolCall {
                 call_id:CallId::new(format!("w17-{n}")),name:"run_code".into(),
                 input:json!({"code":format!("return await h.write('state.txt', '{}\\n', {{force:true}});",value),"rationale":"Write the requested snapshot for the rewind contract test"}),
             },ModelEvent::Finished{finish_reason:"tool_calls".into(),native_finish_reason:None}],Duration::from_millis(5));
             }
-            h.provider.push_text_script(&[&format!("done-{n}")]);
-            let (resp,_) = rpc_call(ws,"send","turn.send",json!({"session_id":sid,"content":[{"type":"text","text":format!("turn-{n}")}],"skip_prefetch":true,"command":cmd_envelope(&format!("{sid}-w17-turn-{n}"))})).await;
+            h.model.push_text(&[&format!("done-{n}")]);
+            let (resp,_) = rpc_call(ws,"send","turn.send",json!({"session_id":sid,"content":[{"type":"text","text":format!("turn-{n}")}],"skip_prefetch":true,"command":cmd_env(&format!("{sid}-w17-turn-{n}"))})).await;
             assert!(resp["error"].is_null(), "{resp}");
             collect_until_finalized(ws, true).await;
         }
@@ -1324,13 +946,13 @@ fn revert_and_squash_reconnect_consistency() {
             let target = tower(&mut ws, &sid).await;
             let cp = target["active_checkpoint_id"].clone();
             turn(&harness, &mut ws, &sid, 2, Some("v2")).await;
-            let requests = harness.provider.take_requests();
+            let requests = harness.model.take_requests();
             let before_prefix = serde_json::to_string(&requests.last().unwrap().messages).unwrap();
             assert!(before_prefix.contains("turn-1") && before_prefix.contains("turn-2"));
             assert_eq!(std::fs::read_to_string(dir.join("state.txt")).unwrap(), "v2\n");
             let before = tower(&mut ws, &sid).await;
             assert_ne!(before["active_checkpoint_id"], cp, "both tracks must be ahead of the target");
-            let params = json!({"session_id":sid,"expected_seq":before["view_revision"],"target_checkpoint_id":cp,"mode":mode,"command":cmd_envelope(&format!("revert-{mode}"))});
+            let params = json!({"session_id":sid,"expected_seq":before["view_revision"],"target_checkpoint_id":cp,"mode":mode,"command":cmd_env(&format!("revert-{mode}"))});
             let (result, _) = rpc_call(&mut ws, "revert", "session.revert", params.clone()).await;
             assert!(result["error"].is_null(), "{result}");
             let (retry, _) = rpc_call(&mut ws, "retry", "session.revert", params).await;
@@ -1344,23 +966,23 @@ fn revert_and_squash_reconnect_consistency() {
             initialize_client(&mut reconnected, "revert-reconnect").await;
             assert_eq!(online, tower(&mut reconnected, &sid).await);
             turn(&harness, &mut ws, &sid, 3, None).await;
-            let requests = harness.provider.take_requests();
+            let requests = harness.model.take_requests();
             let prefix = serde_json::to_string(&requests.last().unwrap().messages).unwrap();
             assert!(prefix.contains("turn-1") && prefix.contains("turn-3"), "{mode}: {prefix}");
             assert_eq!(prefix.contains("turn-2"), mode == "files_only", "{mode}: {prefix}");
             assert_eq!(prefix.contains("done-2"), mode == "files_only", "{mode}: {prefix}");
             turn(&harness, &mut ws, &sid, 4, Some("v4")).await;
             let before = tower(&mut ws, &sid).await;
-            let (bad,_)=rpc_call(&mut ws,"bad","session.revert",json!({"session_id":sid,"expected_seq":before["view_revision"],"target_checkpoint_id":"missing","mode":"both","command":cmd_envelope(&format!("missing-{mode}"))})).await;
+            let (bad,_)=rpc_call(&mut ws,"bad","session.revert",json!({"session_id":sid,"expected_seq":before["view_revision"],"target_checkpoint_id":"missing","mode":"both","command":cmd_env(&format!("missing-{mode}"))})).await;
             assert_eq!(bad["error"]["code"], -32004);
-            let (stale,_)=rpc_call(&mut ws,"stale","session.compact",json!({"session_id":sid,"expected_seq":"0","mode":"rewind_squash","target_checkpoint_id":cp,"command":cmd_envelope(&format!("stale-{mode}"))})).await;
+            let (stale,_)=rpc_call(&mut ws,"stale","session.compact",json!({"session_id":sid,"expected_seq":"0","mode":"rewind_squash","target_checkpoint_id":cp,"command":cmd_env(&format!("stale-{mode}"))})).await;
             assert_eq!(stale["error"]["code"], -32005);
-            let (compact,_)=rpc_call(&mut ws,"compact","session.compact",json!({"session_id":sid,"expected_seq":before["view_revision"],"mode":"rewind_squash","target_checkpoint_id":cp,"command":cmd_envelope(&format!("compact-{mode}"))})).await;
+            let (compact,_)=rpc_call(&mut ws,"compact","session.compact",json!({"session_id":sid,"expected_seq":before["view_revision"],"mode":"rewind_squash","target_checkpoint_id":cp,"command":cmd_env(&format!("compact-{mode}"))})).await;
             assert!(compact["error"].is_null(), "{compact}");
             assert_eq!(compact["result"]["squash_outcome"]["outcome"], "executed");
             assert_eq!(std::fs::read_to_string(dir.join("state.txt")).unwrap(), "v4\n");
             turn(&harness, &mut ws, &sid, 5, None).await;
-            let requests = harness.provider.take_requests();
+            let requests = harness.model.take_requests();
             let prefix = serde_json::to_string(&requests.last().unwrap().messages).unwrap();
             assert!(
                 prefix.contains("system_squash") && prefix.contains("state.txt") && prefix.contains("v4"),
@@ -1428,7 +1050,7 @@ async fn reconnect_turn(
     reconnect: impl Future<Output = WsConn>,
     label: &str,
 ) -> Vec<Value> {
-    let command = cmd_envelope(&format!("reconnect-{label}"));
+    let command = cmd_env(&format!("reconnect-{label}"));
     let params = json!({"session_id":sid,"content":[{"type":"text","text":"Read marker.txt using the read tool (or h.read via run_code) exactly once and reply only its contents. Do not run commands or write files."}],"skip_prefetch":true,"command":command});
     let (accepted, notes) = rpc_call(&mut sender, "turn", "turn.send", params.clone()).await;
     assert!(accepted["error"].is_null(), "{accepted}");
@@ -1501,7 +1123,7 @@ async fn reconnect_turn(
 #[test]
 fn desktop_phone_simultaneous_subscriptions_and_exactly_once_replay() {
     offline_test(|root| async move {
-        let h = TestHarness::start_at(&root, None).await;
+        let h = TestServer::start_at(&root, None).await;
         let workspace = root.join("workspace");
         std::fs::create_dir(&workspace).unwrap();
         std::fs::write(workspace.as_path().join("marker.txt"), "offline-marker").unwrap();
@@ -1513,7 +1135,7 @@ fn desktop_phone_simultaneous_subscriptions_and_exactly_once_replay() {
         let mut phone = h.connect_ws(&cookie).await;
         initialize_client(&mut phone, "phone").await;
         let (cursor, _) = subscribe(&mut phone, &sid, None).await;
-        h.provider.push_events_script(
+        h.model.push_events(
             vec![
                 ModelEvent::ToolCall {
                     call_id: CallId::new("read-once"),
@@ -1524,14 +1146,14 @@ fn desktop_phone_simultaneous_subscriptions_and_exactly_once_replay() {
             ],
             Duration::from_millis(75),
         );
-        h.provider.push_text_script(&["offline-marker"]);
+        h.model.push_text(&["offline-marker"]);
         let reconnect = async {
             let mut ws = h.connect_ws(&cookie).await;
             initialize_client(&mut ws, "phone-resumed").await;
             ws
         };
         let events = reconnect_turn(phone, &mut desktop, &sid, cursor, reconnect, "offline").await;
-        assert_eq!(h.provider.take_requests().len(), 2, "one tool request plus final response, no duplicated turn");
+        assert_eq!(h.model.take_requests().len(), 2, "one tool request plus final response, no duplicated turn");
         assert_eq!(events.iter().filter(|e| e["type"] == "tool.state" && e["data"]["state"] == "completed").count(), 1);
     });
 }
@@ -1659,7 +1281,13 @@ async fn live_backend(kind: &str, model: &str) {
     }
     let master = std::fs::read_to_string(auth.join("auth.key")).unwrap();
     let mut desktop = external_ws(Ipv4Addr::LOCALHOST, port, None, Some(master.trim())).await;
-    let (pair,_)=rpc_call(&mut desktop,"pair","device.pair.create",json!({"scopes":["read","send","approve"],"ttl_seconds":120,"label":"w16b-phone","command":cmd_envelope("pair")})).await;
+    let (pair, _) = rpc_call(
+        &mut desktop,
+        "pair",
+        "device.pair.create",
+        json!({"scopes":["read","send","approve"],"ttl_seconds":120,"label":"w16b-phone","command":cmd_env("pair")}),
+    )
+    .await;
     assert!(pair["error"].is_null(), "{pair}");
     let code = pair["result"]["code"].as_str().unwrap();
     let body = json!({"code_or_token":code,"label":"w16b-phone","client_kind":"web"}).to_string();
@@ -1681,11 +1309,11 @@ async fn live_backend(kind: &str, model: &str) {
         &mut desktop,
         "features",
         "features.set",
-        json!({"scope":"machine","preset":"vanilla_classic","command":cmd_envelope("preset")}),
+        json!({"scope":"machine","preset":"vanilla_classic","command":cmd_env("preset")}),
     )
     .await;
     assert!(f["error"].is_null(), "{f}");
-    let (c,_)=rpc_call(&mut desktop,"create","session.create",json!({"workspace_id":workspace.to_str().unwrap(),"title":"W16b live","baseline_tier":"med","policy_id":"default","command":cmd_envelope("create")})).await;
+    let (c,_)=rpc_call(&mut desktop,"create","session.create",json!({"workspace_id":workspace.to_str().unwrap(),"title":"W16b live","baseline_tier":"med","policy_id":"default","command":cmd_env("create")})).await;
     assert!(c["error"].is_null(), "{c}");
     let sid = c["result"]["session_id"].as_str().unwrap();
     if kind == "agy" {

@@ -1,6 +1,6 @@
 //! Real keeper + two brain processes + locked SDK, but a loopback scripted provider.
 
-use crate::support::free_port;
+use crate::support::{cmd_env, connect_ws, free_port, rpc_result, ChildGuard, WsConn};
 use futures_util::{SinkExt, StreamExt};
 use harness_cli::config::{AppConfig, ProviderConfig};
 use harness_store::{Store, StoreConfig};
@@ -9,28 +9,15 @@ use std::{
     env, fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
-use tokio_tungstenite::{
-    tungstenite::{client::IntoClientRequest, Message},
-    MaybeTlsStream, WebSocketStream,
-};
+use tokio_tungstenite::tungstenite::Message;
 
 const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const NEW: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const KEY: &str = "sk-ant-minar-synthetic-not-a-secret";
 const HARNESS: &str = env!("CARGO_BIN_EXE_harness");
-type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
-
-struct ChildGuard(Child);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 fn copy_tree(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
@@ -61,48 +48,19 @@ fn stage(root: &Path, repo: &Path, label: &str) -> PathBuf {
     release
 }
 
-async fn rpc(ws: &mut Ws, id: &str, method: &str, params: Value) -> Value {
-    ws.send(Message::Text(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string().into()))
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if let Message::Text(raw) = ws.next().await.unwrap().unwrap() {
-                let response: Value = serde_json::from_str(&raw).unwrap();
-                if response["id"] == id {
-                    assert!(response["error"].is_null(), "{method}: {response}");
-                    return response["result"].clone();
-                }
-            }
-        }
-    })
-    .await
-    .expect("RPC did not complete")
-}
-
-fn cmd(id: &str) -> Value {
-    json!({"id":id,"created_at_ms":harness_server::auth::now_ms()})
-}
-
 fn keeper_status(endpoint: &str) -> Value {
     let output = Command::new(HARNESS).args(["keeper", "status", endpoint]).output().unwrap();
     serde_json::from_slice(&output.stdout).unwrap_or(Value::Null)
 }
 
-async fn connect(port: u16, http: &str, cookie: &str, instance: &str) -> Ws {
-    let mut request = format!("ws://127.0.0.1:{port}/rpc").into_client_request().unwrap();
-    request.headers_mut().insert("Origin", http.parse().unwrap());
-    request.headers_mut().insert("Cookie", cookie.parse().unwrap());
-    request.headers_mut().insert("sec-websocket-protocol", "harness.rpc.v1".parse().unwrap());
-    let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-    rpc(
-        &mut ws,
-        "init",
-        "initialize",
-        json!({"client":{"name":"hot-deploy","version":"1"},
-        "protocol":{"major":1,"min_minor":0,"max_minor":0},"client_instance_id":instance}),
-    )
-    .await;
+async fn connect(port: u16, cookie: &str, instance: &str) -> WsConn {
+    let mut ws = connect_ws(port, cookie).await;
+    let client = json!({
+        "client": {"name": "hot-deploy", "version": "1"},
+        "protocol": {"major": 1, "min_minor": 0, "max_minor": 0},
+        "client_instance_id": instance,
+    });
+    rpc_result(&mut ws, "init", "initialize", client).await;
     ws
 }
 
@@ -547,19 +505,19 @@ async fn run_hot_deploy(mode: FixtureMode) {
         .error_for_status()
         .unwrap();
     let cookie = resp.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap();
-    let mut ws = connect(port, &http, cookie, "hot-deploy-synthetic-old").await;
+    let mut ws = connect(port, cookie, "hot-deploy-synthetic-old").await;
     let policy_id =
         if with_processes || with_keeper_wait || with_child || with_keeper_bash { "auto_approve" } else { "default" };
-    let session = rpc(&mut ws, "session", "session.create",
+    let session = rpc_result(&mut ws, "session", "session.create",
         json!({"workspace_path":work,"title":"Synthetic hot deploy","baseline_tier":"low","policy_id":policy_id,
             "features_override":{"tool_surface_mode":"classic_tools","enable_browser":with_processes,"enable_rationale":false},
-            "command":cmd("hot-new-session")})).await;
+            "command":cmd_env("hot-new-session")})).await;
     let sid = session["session_id"].as_str().unwrap();
     // Separate observer: the generic RPC helper may consume notifications while
     // reading the turn.send reply on the command socket.
     let watch = if with_approval {
-        let mut watch = connect(port, &http, cookie, "hot-deploy-permission-watcher").await;
-        rpc(
+        let mut watch = connect(port, cookie, "hot-deploy-permission-watcher").await;
+        rpc_result(
             &mut watch,
             "sub",
             "event.subscribe",
@@ -570,13 +528,13 @@ async fn run_hot_deploy(mode: FixtureMode) {
     } else {
         None
     };
-    rpc(
+    rpc_result(
         &mut ws,
         "send",
         "turn.send",
         json!({"session_id":sid,
         "content":[{"type":"text","text":"Test the offered deploy, then read fixture.txt."}],
-        "delivery":"queue","skip_prefetch":true,"command":cmd("hot-test-turn")}),
+        "delivery":"queue","skip_prefetch":true,"command":cmd_env("hot-test-turn")}),
     )
     .await;
 
@@ -597,12 +555,12 @@ async fn run_hot_deploy(mode: FixtureMode) {
         external_hot(&new, &endpoint).await;
         assert_eq!(keeper_status(&endpoint)["brain_commit"], NEW);
         assert!(!work.join("approval-witness.txt").exists(), "write ran without approval");
-        ws = connect(port, &http, cookie, "hot-deploy-approval-new").await;
-        let approved = rpc(
+        ws = connect(port, cookie, "hot-deploy-approval-new").await;
+        let approved = rpc_result(
             &mut ws,
             "approve",
             "permission.reply",
-            json!({"permission_id":id,"decision":"once","command":cmd("permit-one-write")}),
+            json!({"permission_id":id,"decision":"once","command":cmd_env("permit-one-write")}),
         )
         .await;
         assert_eq!(approved["status"], "applied", "{approved}");
@@ -687,9 +645,13 @@ async fn run_hot_deploy(mode: FixtureMode) {
         bash_pid = Some(
             tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
-                    let view =
-                        rpc(&mut ws, "idle-bash-owner", "session.get", json!({"session_id":sid,"include":"timeline"}))
-                            .await;
+                    let view = rpc_result(
+                        &mut ws,
+                        "idle-bash-owner",
+                        "session.get",
+                        json!({"session_id":sid,"include":"timeline"}),
+                    )
+                    .await;
                     if view["summary"]["state"] == "idle"
                         && view["messages"].to_string().contains("original bash turn done")
                         && (!timer || work.join("timer-started.txt").exists())
@@ -727,14 +689,14 @@ async fn run_hot_deploy(mode: FixtureMode) {
         if cancel_run_code {
             assert!(process_running(bash_pid.unwrap()));
             assert!(process_running(shell_child.unwrap()));
-            ws = connect(port, &http, cookie, "hot-deploy-cancel-new").await;
-            rpc(
+            ws = connect(port, cookie, "hot-deploy-cancel-new").await;
+            rpc_result(
                 &mut ws,
                 "cancel-turn",
                 "turn.send",
                 json!({"session_id":sid,
                 "content":[{"type":"text","text":"Cancel the detached run_code job."}],"delivery":"queue",
-                "skip_prefetch":true,"command":cmd("cancel-run-code")}),
+                "skip_prefetch":true,"command":cmd_env("cancel-run-code")}),
             )
             .await;
         } else if timer {
@@ -749,9 +711,13 @@ async fn run_hot_deploy(mode: FixtureMode) {
         if background {
             tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
-                    let view =
-                        rpc(&mut ws, "idle-parent", "session.get", json!({"session_id":sid,"include":"timeline"}))
-                            .await;
+                    let view = rpc_result(
+                        &mut ws,
+                        "idle-parent",
+                        "session.get",
+                        json!({"session_id":sid,"include":"timeline"}),
+                    )
+                    .await;
                     if view["summary"]["state"] == "idle"
                         && view["messages"].to_string().contains("waiting for synthetic background child")
                     {
@@ -896,11 +862,11 @@ async fn run_hot_deploy(mode: FixtureMode) {
     // The old socket is gone. Wait for the successor to commit terminal
     // output before killing our isolated keeper; no fixed post-GO sleep.
     drop(ws);
-    let mut ws = connect(port, &http, cookie, "hot-deploy-synthetic-new").await;
+    let mut ws = connect(port, cookie, "hot-deploy-synthetic-new").await;
     // A hot-started brain must publish real provider status, not "checking" forever.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let listed = rpc(&mut ws, "providers", "provider.list", json!({})).await;
+        let listed = rpc_result(&mut ws, "providers", "provider.list", json!({})).await;
         let items = listed["items"].as_array().unwrap();
         if !items.is_empty() && items.iter().all(|p| p["checked_at_ms"].is_number()) {
             break;
@@ -910,7 +876,8 @@ async fn run_hot_deploy(mode: FixtureMode) {
     }
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let session = rpc(&mut ws, "settled", "session.get", json!({"session_id":sid,"include":"timeline"})).await;
+        let session =
+            rpc_result(&mut ws, "settled", "session.get", json!({"session_id":sid,"include":"timeline"})).await;
         if session["summary"]["state"] == "idle" && session["messages"].to_string().contains("hot deploy verified") {
             break;
         }
@@ -932,19 +899,19 @@ async fn run_hot_deploy(mode: FixtureMode) {
         assert!(process_running(old_bridge_pid), "the adopted bridge must still be alive");
         // Give the adopted query's bounded quota tail time to drain before sending a new turn.
         tokio::time::sleep(Duration::from_millis(1600)).await;
-        rpc(
+        rpc_result(
             &mut ws,
             "after-go",
             "turn.send",
             json!({"session_id":sid,
             "content":[{"type":"text","text":"Ask for the synthetic codeword again"}],
-            "delivery":"queue","skip_prefetch":true,"command":cmd("hot-after-go")}),
+            "delivery":"queue","skip_prefetch":true,"command":cmd_env("hot-after-go")}),
         )
         .await;
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let session =
-                rpc(&mut ws, "refreshed", "session.get", json!({"session_id":sid,"include":"timeline"})).await;
+                rpc_result(&mut ws, "refreshed", "session.get", json!({"session_id":sid,"include":"timeline"})).await;
             if session["summary"]["state"] == "idle"
                 && session["messages"].to_string().contains("resumed codeword: SAPPHIRE")
             {

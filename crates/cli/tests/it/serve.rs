@@ -1,20 +1,13 @@
 //! 使用临时目录验证真实二进制入口 / Exercise the real binary exclusively with temporary directories.
 
-use crate::support::free_port;
+use crate::support::{free_port, ChildGuard};
 use std::{
     io::{Read, Write},
     net::TcpStream,
-    process::{Child, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 const SERVE_START_DEADLINE: Duration = Duration::from_secs(30);
-struct ChildGuard(Child);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 #[test]
 fn serve_binds_loopback_and_uses_supplied_directories() {
     let dir = tempfile::tempdir().unwrap();
