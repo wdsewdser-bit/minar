@@ -106,6 +106,13 @@ changes and a second opinion.
 The button `子代理` (subagents) shows them. Open one to read everything it did. A finished subagent keeps its context, so the assistant can give it a
 follow-up task.
 
+You can also change your mind while subagents work. Tell the main session, for example: "Tell the subagent to leave the tests alone" or "Stop the subagents
+and show me what they have". A message reaches a running subagent at its next step. A stopped one hands over what it has so far.
+
+A subagent can also turn to the main session. When it needs a decision, it asks and stops there. It goes on as soon as the
+assistant answers, and services that it has started keep running meanwhile. When it only has something to report, it says so
+and keeps working.
+
 Every subagent uses tokens of its own. Turn subagents off for one session or for all with `允许派发子代理与团队协作`.
 
 ## Ultra

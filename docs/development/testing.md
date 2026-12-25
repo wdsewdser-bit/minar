@@ -120,7 +120,7 @@ GitHub runs these jobs for every pull request and for every change on `main`. Th
 | `oldest-rust` | Ubuntu | `cargo check` with the oldest version of Rust that Minar supports |
 | `web` | Ubuntu | Type check, build, all tests without a server, then the tests in Chrome |
 | `node` | Ubuntu, Windows, macOS | Tests of the bridges, the script runner, the gateway and the scripts |
-| `rust` | Ubuntu, Windows, macOS | All Rust tests. On Ubuntu also the tests of the hot update, in the local network, and of the web UI with a real server |
+| `rust` | Ubuntu, Windows, macOS | All Rust tests. On Ubuntu and macOS also the browser tool with a real browser. On Ubuntu also the tests of the hot update, in the local network, and of the web UI with a real server |
 
 On macOS, a failure of `node` or `rust` is shown but does not stop a merge.
 

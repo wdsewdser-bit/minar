@@ -1,4 +1,4 @@
-<!-- source: docs/development/architecture.md 8afef1d3936a -->
+<!-- source: docs/development/architecture.md 4fb39928822c -->
 
 [English](../../development/architecture.md)
 
@@ -91,7 +91,7 @@ crate 里的这些目录值得了解：
 | `crates/runtime/src/rewind` | 回退、撤销文件改动、缩小窗口 |
 | `crates/server/src/rpc` | 接口的方法，每个主题一个文件 |
 | `crates/server/src/runtime_bridge` | 这些方法具体做的事：轮次、工具、审批、子代理、自动化、用量 |
-| `crates/server/src/agy_mcp` | 工具代理背后的端点，供 Claude 和 AGY 使用 |
+| `crates/server/src/bridge_mcp` | 工具代理背后的端点，供 Claude 和 AGY 使用 |
 | `crates/store/migrations` | 数据库结构，一组编了号的 SQL 文件 |
 
 其余的不是 Rust：

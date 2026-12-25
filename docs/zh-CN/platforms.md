@@ -1,4 +1,4 @@
-<!-- source: docs/platforms.md 52130f2378ec -->
+<!-- source: docs/platforms.md b94bb867e209 -->
 
 [English](../platforms.md)
 
@@ -49,7 +49,7 @@ sudo apt install git build-essential
 ```
 
 - **命令**：助手用 `bash -lc` 运行命令，所以你的登录配置会生效。没有 bash 的系统改用 `sh`。
-- **浏览器工具**：依次在 `PATH` 里找 `microsoft-edge`、`google-chrome`、`chromium`，用找到的第一个。snap 包里的 Chromium 打不开 Minar 的配置文件夹，请安装 Chrome、Edge 或普通软件包。
+- **浏览器工具**：依次在 `PATH` 里找 `microsoft-edge`、`google-chrome`、`chromium`，用找到的第一个。snap 包里的 Chromium 打不开 Minar 的配置文件夹，所以会被跳过：请安装 Chrome、Edge 或普通软件包。用 `root` 运行时浏览器启动不了：请用普通用户运行服务。
 - **手机访问**：`--lan` 使用电脑的所有私有地址，`--lan-address` 只指定一个。
 - **WSL 2**：和 Linux 一样。没有程序在用时，虚拟机会停止，Minar 也随之停止。
 
@@ -96,7 +96,7 @@ WantedBy=default.target
 - **运行**：安装 Node.js 22.18 或更高版本，例如用 `brew install node`。如果 macOS 不肯打开你在浏览器里下载的程序，去掉它的下载标记：`xattr -dr com.apple.quarantine path/to/minar`。
 - **构建**：用 `xcode-select --install` 安装命令行工具，再安装 Rust。
 - **命令**：助手用 `bash -lc` 运行命令。bash 不读 zsh 的配置文件，所以在 `~/.bash_profile` 里也要设置 `PATH`。
-- **浏览器工具**：使用 `/Applications` 里的 Edge、Chrome 或 Chromium。
+- **浏览器工具**：使用 `/Applications` 或 `~/Applications` 里的 Edge、Chrome 或 Chromium。
 - **手机访问**：和 Linux 一样。
 
 ### 用 launchd 启动

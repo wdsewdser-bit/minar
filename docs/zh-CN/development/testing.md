@@ -1,4 +1,4 @@
-<!-- source: docs/development/testing.md eb75ee882513 -->
+<!-- source: docs/development/testing.md 8a0e1abf387f -->
 
 [English](../../development/testing.md)
 
@@ -113,7 +113,7 @@ cargo test --locked -p harness-cli --test it -- --ignored hot_deploy:: --test-th
 | `oldest-rust` | Ubuntu | 用 Minar 支持的最旧的 Rust 版本运行 `cargo check` |
 | `web` | Ubuntu | 类型检查、构建、所有不需要服务的测试，然后是在 Chrome 里的测试 |
 | `node` | Ubuntu、Windows、macOS | 桥接程序、脚本运行器、网关和脚本的测试 |
-| `rust` | Ubuntu、Windows、macOS | 全部 Rust 测试。在 Ubuntu 上还有热更新的测试、局域网里的测试，以及网页界面用真实服务的测试 |
+| `rust` | Ubuntu、Windows、macOS | 全部 Rust 测试。在 Ubuntu 和 macOS 上还有浏览器工具用真实浏览器的测试。在 Ubuntu 上还有热更新的测试、局域网里的测试，以及网页界面用真实服务的测试 |
 
 macOS 上的 `node` 或 `rust` 失败时会显示出来，但不会阻止合并。
 

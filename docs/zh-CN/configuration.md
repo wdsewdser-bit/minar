@@ -1,4 +1,4 @@
-<!-- source: docs/configuration.md adb4a6dd6d91 -->
+<!-- source: docs/configuration.md aeece91e0bb5 -->
 
 [English](../configuration.md)
 
@@ -114,6 +114,7 @@ Minar 第一次启动时会写这个文件。设置页把供应商存在里面�
 | `HARNESS_RUN_CODE_RUNNER` | 自带的运行器 | 换用另一个 `run_code` 运行器脚本。文件必须存在 |
 | `HARNESS_RESOURCE_DIR` | `harness` 程序所在的文件夹 | 放网页界面和 Minar 所用脚本的文件夹 |
 | `HARNESS_AGY_BIN` | 自动查找 | AGY 程序 |
+| `HARNESS_BROWSER` | 自动查找 | [浏览器工具](tools.md#浏览器)使用的程序 |
 | `CLAUDE_EXE` | 自动查找 | Claude 程序 |
 | `MINAR_INSTALL_DIR` | 见[支持的系统](platforms.md#安装脚本把东西放在哪里) | 安装脚本：放各个版本的文件夹 |
 | `MINAR_BIN_DIR` | `~/.local/bin` | Linux 和 macOS 的安装脚本：放 `harness` 和 `minar` 命令的文件夹 |

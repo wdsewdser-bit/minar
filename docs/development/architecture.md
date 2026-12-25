@@ -94,7 +94,7 @@ These folders inside the crates are worth knowing:
 | `crates/runtime/src/rewind` | Going back, undoing file changes, and making a window smaller |
 | `crates/server/src/rpc` | The methods of the interface, one file per topic |
 | `crates/server/src/runtime_bridge` | What these methods do: turns, tools, approvals, subagents, automations, usage |
-| `crates/server/src/agy_mcp` | The endpoint behind the tool proxy, for Claude and AGY |
+| `crates/server/src/bridge_mcp` | The endpoint behind the tool proxy, for Claude and AGY |
 | `crates/store/migrations` | The structure of the database, as numbered SQL files |
 
 The rest is not Rust:

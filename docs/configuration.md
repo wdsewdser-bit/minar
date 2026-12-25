@@ -116,6 +116,7 @@ already running. Every API provider also reads the variable that you name in its
 | `HARNESS_RUN_CODE_RUNNER` | the bundled runner | Another `run_code` runner script. It must exist |
 | `HARNESS_RESOURCE_DIR` | the folder of the `harness` program | Folder with the web interface and the scripts that Minar runs |
 | `HARNESS_AGY_BIN` | found automatically | AGY executable |
+| `HARNESS_BROWSER` | found automatically | Program for the [browser tool](tools.md#browser) |
 | `CLAUDE_EXE` | found automatically | Claude executable |
 | `MINAR_INSTALL_DIR` | see [Platforms](platforms.md#where-the-installer-puts-things) | Installer: folder for the versions |
 | `MINAR_BIN_DIR` | `~/.local/bin` | Installer on Linux and macOS: folder for the commands `harness` and `minar` |

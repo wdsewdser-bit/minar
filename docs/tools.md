@@ -61,8 +61,8 @@ A command can also leave programs behind that nobody waits for. Minar keeps trac
 ## Browser
 
 The assistant can open web pages, read them, click, type and take screenshots, for example to test the page it has just built. It uses Microsoft Edge,
-Google Chrome or Chromium, whichever is installed. The browser runs without a window and with a profile of its own: it never sees your bookmarks, cookies
-or passwords.
+Google Chrome or Chromium, whichever is installed, or the program that [`HARNESS_BROWSER`](configuration.md#paths-and-addresses) names. The browser runs
+without a window and with a profile of its own: it never sees your bookmarks, cookies or passwords.
 
 - **Every site needs your permission** once per session, unless the approval mode is `全部允许`. Pages on your own computer are approved one port at a time,
   such as `localhost:5173`. Other addresses in your private network are refused.

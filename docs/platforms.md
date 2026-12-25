@@ -52,8 +52,8 @@ sudo apt install git build-essential
 ```
 
 - **Commands.** The assistant runs commands with `bash -lc`, so your login profile applies. On a system without bash it uses `sh`.
-- **Browser tool.** Uses the first of `microsoft-edge`, `google-chrome` or `chromium` on `PATH`. Chromium from a snap package cannot open the profile
-  folder of Minar: install Chrome, Edge or a regular package.
+- **Browser tool.** Uses the first of `microsoft-edge`, `google-chrome` or `chromium` on `PATH`. It skips a Chromium from a snap package, which cannot open
+  the profile folder of Minar: install Chrome, Edge or a regular package. No browser starts for `root`: run the server as an ordinary user.
 - **Phone access.** `--lan` uses every private address of the computer. `--lan-address` names a single one.
 - **WSL 2.** Works like Linux. The virtual machine stops when nothing uses it, and Minar with it.
 
@@ -102,7 +102,7 @@ Then run `systemctl --user daemon-reload` and `systemctl --user enable --now min
   remove the download mark: `xattr -dr com.apple.quarantine path/to/minar`.
 - **Building.** Install the command line tools with `xcode-select --install`, and Rust.
 - **Commands.** The assistant runs commands with `bash -lc`. Bash does not read the files of zsh: set `PATH` in `~/.bash_profile` too.
-- **Browser tool.** Uses Edge, Chrome or Chromium from `/Applications`.
+- **Browser tool.** Uses Edge, Chrome or Chromium from `/Applications` or `~/Applications`.
 - **Phone access.** As on Linux.
 
 ### Start with launchd
