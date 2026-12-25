@@ -11,7 +11,7 @@ import { createBridgeServer, finishBridgeOnEof } from "../main.mjs";
 import { ClaudeBridgeSession } from "../session.mjs";
 import { SessionState } from "../states.mjs";
 import { stripTailFile } from "../tail-strip/apply.mjs";
-import { writeRewindFixture } from "./rewind_fixture.mjs";
+import { writeRewindFixture } from "./rewind-fixture.mjs";
 
 const selfCheckFn = async () => ({
   sdk: { available: true, resume_session_at_supported: true },

@@ -15,7 +15,7 @@ import {
 } from "./interactive-env.mjs";
 import { stopTextHash } from "./interactive-hook.mjs";
 
-const HOST = fileURLToPath(new URL("../agy/agy-pty.py", import.meta.url));
+const HOST = fileURLToPath(new URL("./pty-host.py", import.meta.url));
 const HOOK = fileURLToPath(new URL("./interactive-hook.mjs", import.meta.url));
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_LOG_BYTES = 64 * 1024 * 1024;

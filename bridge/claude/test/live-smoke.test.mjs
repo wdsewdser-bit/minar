@@ -10,7 +10,7 @@ import test from "node:test";
 import { ClaudeBridgeSession } from "../session.mjs";
 import { SessionState } from "../states.mjs";
 
-import { createSmokeCleanup, withDefaultClaudeLogin } from "./live_smoke_helpers.mjs";
+import { createSmokeCleanup, withDefaultClaudeLogin } from "./live-smoke-helpers.mjs";
 
 const RUN_LIVE = process.env.HARNESS_LIVE_SMOKE === "1";
 

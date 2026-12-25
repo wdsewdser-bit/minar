@@ -8,10 +8,10 @@ import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { HANG_MS } from "../test/child.mjs";
-import { listen } from "../test/listen.mjs";
-import { createBridgeServer } from "./main.mjs";
-import { ClaudeBridgeSession } from "./session.mjs";
+import { HANG_MS } from "../../test/child.mjs";
+import { listen } from "../../test/listen.mjs";
+import { createBridgeServer } from "../main.mjs";
+import { ClaudeBridgeSession } from "../session.mjs";
 
 const marker = "MINAR-ULTRA-WIRE-只给下一请求";
 const toolId = "toolu_01TESTULTRAMARKER00000001";
@@ -74,9 +74,9 @@ for (const mode of ["ordinary", "rollover", "rollover_images", "hot", "hot_wait"
     const hot = mode.startsWith("hot"),
       wait = mode === "hot_wait";
     const { query } = await import("@anthropic-ai/claude-agent-sdk");
-    const packages = fileURLToPath(new URL("./node_modules/@anthropic-ai/", import.meta.url));
+    const packages = fileURLToPath(new URL("../node_modules/@anthropic-ai/", import.meta.url));
     const manifest = (dir) => JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
-    const lock = JSON.parse(readFileSync(new URL("./package-lock.json", import.meta.url), "utf8"));
+    const lock = JSON.parse(readFileSync(new URL("../package-lock.json", import.meta.url), "utf8"));
     const version = lock.packages["node_modules/@anthropic-ai/claude-agent-sdk"].version;
     assert.equal(manifest(join(packages, "claude-agent-sdk")).version, version);
     const platformPackage = join(packages, `claude-agent-sdk-${process.platform}-${process.arch}`);
@@ -274,7 +274,7 @@ for (const mode of ["ordinary", "rollover", "rollover_images", "hot", "hot_wait"
       const mcp = {
         type: "stdio",
         command: process.execPath,
-        args: [fileURLToPath(new URL("../mcp/harness-tools.mjs", import.meta.url))],
+        args: [fileURLToPath(new URL("../../mcp/harness-tools.mjs", import.meta.url))],
         env: {
           HARNESS_MCP_TOKEN: token,
           HARNESS_MCP_ENDPOINT: `${origin}/mcp/tool`,

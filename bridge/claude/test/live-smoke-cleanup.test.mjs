@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { computeClaudeProjectSlug, createSmokeCleanup, withDefaultClaudeLogin } from "./live_smoke_helpers.mjs";
+import { computeClaudeProjectSlug, createSmokeCleanup, withDefaultClaudeLogin } from "./live-smoke-helpers.mjs";
 
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-cleanup-"));

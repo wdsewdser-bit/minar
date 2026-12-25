@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { ClaudeBridgeSession } from "../session.mjs";
-import { writeRewindFixture } from "./rewind_fixture.mjs";
+import { writeRewindFixture } from "./rewind-fixture.mjs";
 
 const events = fs
   .readFileSync(new URL("../fixtures/sanitized/12-tt-t1-tool.jsonl", import.meta.url), "utf8")

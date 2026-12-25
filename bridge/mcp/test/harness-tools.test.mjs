@@ -4,13 +4,13 @@ import http from "node:http";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { HANG_MS, startNode } from "../test/child.mjs";
-import { serve } from "../test/listen.mjs";
+import { HANG_MS, startNode } from "../../test/child.mjs";
+import { serve } from "../../test/listen.mjs";
 
-const baseline = JSON.parse(await readFile(new URL("./fixtures/tools-list-no-catalog.json", import.meta.url), "utf8"));
+const baseline = JSON.parse(await readFile(new URL("../fixtures/tools-list-no-catalog.json", import.meta.url), "utf8"));
 
 test("notifications/cancelled closes the pending MCP HTTP call without responding", { timeout: HANG_MS }, async (t) => {
-  const { createMcpHandler } = await import("./harness-tools.mjs");
+  const { createMcpHandler } = await import("../harness-tools.mjs");
   let received, closed;
   const started = new Promise((resolve) => {
     received = resolve;
@@ -71,7 +71,7 @@ async function catalogServer(t, handler) {
   return { HARNESS_MCP_ENDPOINT: origin + "/mcp/tool", HARNESS_MCP_TOKEN: "test" };
 }
 
-const SERVER_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "harness-tools.mjs");
+const SERVER_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../harness-tools.mjs");
 
 /** Starts the real adapter without the settings of the environment that runs the tests. */
 function startAdapter(t, env = {}) {
@@ -263,7 +263,7 @@ test("hot handoff resends only after keeper verdict; JSON-RPC id is not the key"
   const { randomUUID } = await import("node:crypto");
   const { default: net } = await import("node:net");
   const { tmpdir } = await import("node:os");
-  const { forwardToolCall } = await import("./harness-tools.mjs");
+  const { forwardToolCall } = await import("../harness-tools.mjs");
   const fixture = "minar-mcp-" + randomUUID();
   const address = process.platform === "win32" ? "\\\\.\\pipe\\" + fixture : path.join(tmpdir(), fixture);
   let status = "switched",
@@ -370,7 +370,7 @@ function answerCalls(onCall = () => {}) {
 const readCall = { name: "read", arguments: { path: "a.txt" }, call_id: "1" };
 
 test("a tool call never goes out on a connection that the last brain closes", async (t) => {
-  const { forwardToolCall } = await import("./harness-tools.mjs");
+  const { forwardToolCall } = await import("../harness-tools.mjs");
   // After a hot switch the old brain closes its idle connections. The adapter may send its next call before it knows.
   const brain = answerCalls((req) => req.socket.end());
   await new Promise((resolve) => brain.listen(0, "127.0.0.1", resolve));
@@ -382,7 +382,7 @@ test("a tool call never goes out on a connection that the last brain closes", as
 });
 
 test("a tool call waits for the next brain while nobody listens on the port", async (t) => {
-  const { forwardToolCall } = await import("./harness-tools.mjs");
+  const { forwardToolCall } = await import("../harness-tools.mjs");
   let calls = 0;
   const brain = answerCalls(() => calls++);
   await new Promise((resolve) => brain.listen(0, "127.0.0.1", resolve));
@@ -398,7 +398,7 @@ test("a tool call waits for the next brain while nobody listens on the port", as
 
 test("a tool call asks a slow keeper again, and a keeper that is gone only once", async (t) => {
   const { default: net } = await import("node:net");
-  const { waitForHandoff } = await import("./harness-tools.mjs");
+  const { waitForHandoff } = await import("../harness-tools.mjs");
   let asked = 0;
   const keeper = net.createServer((socket) => {
     socket.on("error", () => {});
@@ -458,7 +458,7 @@ test("stdin end aborts all pending in-flight requests cleanly and exits 0", { ti
 
 test("stdout EPIPE error is handled gracefully without uncaught crash", { timeout: HANG_MS }, async (t) => {
   const { PassThrough } = await import("node:stream");
-  const { runStdioServer } = await import("./harness-tools.mjs");
+  const { runStdioServer } = await import("../harness-tools.mjs");
 
   let received, closed;
   const started = new Promise((r) => {
@@ -504,7 +504,7 @@ test("stdout EPIPE error is handled gracefully without uncaught crash", { timeou
 
 test("bounded timeouts abort hung tool calls and stuck waitForHandoff loops", { timeout: HANG_MS }, async (t) => {
   const { default: net } = await import("node:net");
-  const { forwardToolCall, createMcpHandler, waitForHandoff } = await import("./harness-tools.mjs");
+  const { forwardToolCall, createMcpHandler, waitForHandoff } = await import("../harness-tools.mjs");
 
   let reqClosed;
   const closed = new Promise((r) => {
@@ -579,7 +579,7 @@ test("bounded timeouts abort hung tool calls and stuck waitForHandoff loops", { 
 test("a tool call outlasts the longest server wait and reports progress only while it is open", {
   timeout: HANG_MS,
 }, async (t) => {
-  const { createMcpHandler } = await import("./harness-tools.mjs");
+  const { createMcpHandler } = await import("../harness-tools.mjs");
   const open = [];
   let allReceived;
   const received = new Promise((r) => {
