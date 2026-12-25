@@ -352,7 +352,7 @@ impl Watch<'_> {
         }
         let texts = std::iter::once(&work.current_text).chain(work.completed_texts.iter().rev());
         if let Some(text) = texts.map(|text| self.without_notes(text)).find(|text| !text.trim().is_empty()) {
-            let label = if paused {
+            let label = if pause.is_some() {
                 "Interim summary (the last text before the stop; it does not mean that the work was accepted)"
             } else {
                 "Last text"
