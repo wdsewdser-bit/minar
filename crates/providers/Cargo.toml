@@ -13,7 +13,6 @@ workspace = true
 [features]
 default = []
 test-support = []
-chatgpt-experimental = []
 
 [dependencies]
 harness-process.workspace = true

@@ -85,11 +85,8 @@ async fn multi_account_slots_dedup_switch_and_delete() {
         tools_schema: json!([]),
         max_output_tokens: 16,
     };
-    let prep_res = fresh_provider.prepare(prep_req);
-    #[cfg(feature = "chatgpt-experimental")]
-    prep_res.expect("prepare() must load saved accounts even if status() has not run yet");
-    #[cfg(not(feature = "chatgpt-experimental"))]
-    let _ = prep_res;
+    let prepared = fresh_provider.prepare(prep_req);
+    prepared.expect("prepare() must load saved accounts even if status() has not run yet");
     assert_eq!(fresh_after_hot.active().unwrap().record.key, bob_key);
     for account in &s.accounts.lock().unwrap().entries {
         account.usage_attempt.store(auth::unix_now(), Ordering::Release);
