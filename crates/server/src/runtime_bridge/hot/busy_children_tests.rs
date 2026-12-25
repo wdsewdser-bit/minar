@@ -9,7 +9,7 @@ use harness_providers::ClaudeBridgeConfig;
 use keeper::Keeper;
 use std::sync::atomic::AtomicU64;
 
-mod keeper;
+pub(in crate::runtime_bridge) mod keeper;
 
 fn fixture_script() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hot-busy-bridge.mjs")

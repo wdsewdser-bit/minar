@@ -1,0 +1,21 @@
+name: Suggest something
+description: An idea for Minar
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What do you want to do?
+      description: Describe the situation, not only the solution
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What should Minar do?
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: How do you do it today?

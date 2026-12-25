@@ -53,6 +53,15 @@ pub fn civil_date(days: i64) -> (i64, i64, i64) {
     (year_of_era + era * 400 + i64::from(month <= 2), month, day)
 }
 
+/// The number of days from 1970-01-01 to a date, the inverse of [`civil_date`].
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let (era, year_of_era) = (year.div_euclid(400), year.rem_euclid(400));
+    let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
 /// The UTC second of a Unix time in milliseconds, as `2026-12-24T22:54:48Z`.
 pub fn utc_iso(ms: i64) -> String {
     let seconds = ms.div_euclid(1000);
@@ -202,5 +211,15 @@ mod tests {
         clock.advance_ms(50);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(clock.monotonic_ms(), 300);
+    }
+
+    #[test]
+    fn a_date_and_its_day_number_convert_both_ways() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2000, 2, 29), 11_016);
+        for days in (-800_000..800_000).step_by(97) {
+            let (year, month, day) = civil_date(days);
+            assert_eq!(days_from_civil(year, month, day), days, "{year}-{month}-{day}");
+        }
     }
 }

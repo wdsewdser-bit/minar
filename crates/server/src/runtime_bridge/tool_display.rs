@@ -1,22 +1,16 @@
+use super::canonical_permission_action;
+use harness_types::text::clip_chars;
 use harness_types::ToolResultDisplay;
 use serde_json::Value;
 
 const MAX_DISPLAY_BODY_CHARS: usize = 16_000;
 
-fn normalize_lines(text: &str) -> String {
-    text.replace("\r\n", "\n")
+fn clip_body(text: &str) -> String {
+    clip_chars(text, MAX_DISPLAY_BODY_CHARS, "\n…（输出已截断）")
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    for (idx, ch) in text.chars().enumerate() {
-        if idx >= max_chars {
-            out.push_str("\n…（输出已截断）");
-            break;
-        }
-        out.push(ch);
-    }
-    out
+fn normalize_lines(text: &str) -> String {
+    text.replace("\r\n", "\n")
 }
 
 fn first_line_preview(text: &str) -> String {
@@ -53,10 +47,6 @@ fn infer_language(path: &str) -> &'static str {
     }
 }
 
-fn canonical_tool_name(name: &str) -> &str {
-    name.strip_prefix("h.").unwrap_or(name)
-}
-
 fn build_read_display(obj: &serde_json::Map<String, Value>) -> Option<ToolResultDisplay> {
     let body_raw =
         obj.get("numbered_content").and_then(Value::as_str).or_else(|| obj.get("content").and_then(Value::as_str))?;
@@ -70,7 +60,7 @@ fn build_read_display(obj: &serde_json::Map<String, Value>) -> Option<ToolResult
         (None, None) => String::new(),
     };
     let summary = [path, line_part.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-    let body = truncate_chars(&normalize_lines(body_raw), MAX_DISPLAY_BODY_CHARS);
+    let body = clip_body(&normalize_lines(body_raw));
     let summary = if summary.is_empty() { first_line_preview(&body) } else { summary };
     let kind = if path.is_empty() { "text" } else { infer_language(path) };
     Some(ToolResultDisplay { summary, body, kind: kind.to_owned() })
@@ -115,11 +105,7 @@ fn build_bash_display(obj: &serde_json::Map<String, Value>) -> ToolResultDisplay
             raw_body.push_str(warning);
         }
     }
-    ToolResultDisplay {
-        summary,
-        body: truncate_chars(&normalize_lines(&raw_body), MAX_DISPLAY_BODY_CHARS),
-        kind: "bash".to_owned(),
-    }
+    ToolResultDisplay { summary, body: clip_body(&normalize_lines(&raw_body)), kind: "bash".to_owned() }
 }
 
 fn build_grep_display(obj: &serde_json::Map<String, Value>) -> ToolResultDisplay {
@@ -183,17 +169,13 @@ fn build_grep_display(obj: &serde_json::Map<String, Value>) -> ToolResultDisplay
             sections.push(lines.join("\n"));
         }
     }
-    let body = if sections.is_empty() {
-        "(无匹配结果)".to_owned()
-    } else {
-        truncate_chars(&sections.join("\n\n"), MAX_DISPLAY_BODY_CHARS)
-    };
+    let body = if sections.is_empty() { "(无匹配结果)".to_owned() } else { clip_body(&sections.join("\n\n")) };
     ToolResultDisplay { summary, body, kind: "grep".to_owned() }
 }
 
 /// Build a server-formatted ToolResultDisplay from a structured tool output value.
 pub(crate) fn build_tool_display(name: &str, value: &Value) -> ToolResultDisplay {
-    let tool = canonical_tool_name(name);
+    let tool = canonical_permission_action(name);
     if let Some(obj) = value.as_object() {
         match tool {
             "read" => {
@@ -216,7 +198,7 @@ pub(crate) fn build_tool_display(name: &str, value: &Value) -> ToolResultDisplay
                 return build_tool_display(name, &parsed);
             }
         }
-        let body = truncate_chars(&normalize_lines(s), MAX_DISPLAY_BODY_CHARS);
+        let body = clip_body(&normalize_lines(s));
         let summary = first_line_preview(&body);
         return ToolResultDisplay {
             summary: if summary.is_empty() { "完成".to_owned() } else { summary },
@@ -227,7 +209,7 @@ pub(crate) fn build_tool_display(name: &str, value: &Value) -> ToolResultDisplay
     let pretty = serde_json::to_string_pretty(value)
         .map(|s| normalize_lines(&s))
         .unwrap_or_else(|_| normalize_lines(&value.to_string()));
-    let body = truncate_chars(&pretty, MAX_DISPLAY_BODY_CHARS);
+    let body = clip_body(&pretty);
     let summary = first_line_preview(&body);
     ToolResultDisplay {
         summary: if summary.is_empty() { "完成".to_owned() } else { summary },
@@ -238,7 +220,7 @@ pub(crate) fn build_tool_display(name: &str, value: &Value) -> ToolResultDisplay
 
 /// Build a ToolResultDisplay for a failed tool call.
 pub(crate) fn build_tool_error_display(_name: &str, err: &str) -> ToolResultDisplay {
-    let body = truncate_chars(&normalize_lines(err), MAX_DISPLAY_BODY_CHARS);
+    let body = clip_body(&normalize_lines(err));
     let summary = first_line_preview(&body);
     ToolResultDisplay {
         summary: if summary.is_empty() { "执行失败".to_owned() } else { summary },

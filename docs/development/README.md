@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/development/README.md)
+
 # Development
 
 These pages are for people who read or change the code of Minar. If you only want to use it, start with [Getting started](../getting-started.md).

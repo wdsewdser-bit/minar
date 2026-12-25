@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/development/testing.md)
+
 # Testing
 
 This page lists the commands that check a change, and what each one needs. Unless a section says otherwise, the tests need no account, send nothing to a
@@ -9,20 +11,21 @@ model and cost nothing.
 | [Rust](#rust) | Checks, single tests, build profiles |
 | [Web UI](#web-ui) | Type check, tests, tests in a real browser |
 | [Node.js programs and scripts](#nodejs-programs-and-scripts) | Bridges, script runner, gateway, deployment |
-| [Tests you start by hand](#tests-you-start-by-hand) | Tests with a real account or a real network |
+| [Tests you start by hand](#tests-you-start-by-hand) | Tests that take long, or need a real account or a real network |
 | [What CI runs](#what-ci-runs) | The jobs on GitHub |
 
 ## What to run
 
-Run the commands in the top folder of the repository unless the table names another one.
+Run the commands in the top folder of the repository unless the table names another one. The checks for JavaScript need the packages of this folder: run
+`npm ci` once.
 
 | You changed | Run |
 |---|---|
-| Rust code | `cargo fmt --all --check`<br>`cargo clippy --locked --workspace --all-targets`<br>`cargo test --locked --workspace -- --test-threads=2` |
+| Rust code | `cargo fmt --all --check`<br>`cargo clippy --locked --workspace --all-targets -- -D warnings`<br>`cargo test --locked --workspace -- --test-threads=2` |
 | `web` | In `web`: `npm run typecheck` and `npm test` |
-| `bridge` | In `bridge`: `node --test` |
-| `runners`, `sidecars` | `node --test runners/run-code/test/runner.test.mjs sidecars/agy-gateway/protocol.test.mjs` |
-| `scripts` | `node --test "scripts/*.test.mjs" "scripts/bench/*.test.mjs"` |
+| `bridge` | `node --test "bridge/**/*.test.mjs"` |
+| `runners`, `sidecars` | `node --test "runners/**/*.test.mjs" "sidecars/**/*.test.mjs"` |
+| `scripts` | `node --test "scripts/**/*.test.mjs"`, and the files `scripts/test-*.py` with Python 3 |
 | Any JavaScript, TypeScript, CSS or JSON | `npm run lint` |
 | Documentation | `node scripts/docs-check.mjs` |
 
@@ -30,8 +33,8 @@ Run the commands in the top folder of the repository unless the table names anot
 
 ## Rust
 
-You need Rust 1.91 or later and Node.js 22.18 or later, because some tests start the script runner and the Claude bridge. Install the packages of the
-bridge once:
+You need Rust 1.91 or later. CI uses the version in `.github/actions/rust/action.yml`; another version of Clippy can report other things. You also need
+Node.js 22.18 or later, because some tests start the script runner and the Claude bridge. Install the packages of the bridge once:
 
 ```
 npm ci --prefix bridge/claude
@@ -42,7 +45,12 @@ The whole test run takes several minutes. While you work, run only what you need
 ```
 cargo test --locked -p harness-store
 cargo test --locked -p harness-store name_of_the_test
+cargo test --locked -p harness-store --lib
+cargo test --locked -p harness-store --test it
 ```
+
+The last two commands run only the tests inside `src`, or only those in the folder `tests`. Most crates have a single test program there, with the name
+`it`.
 
 `--test-threads=2` is there because many tests start other programs and wait for them. On a busy computer, more tests at the same time can exceed their
 time limits.
@@ -50,7 +58,8 @@ time limits.
 | Build profile | Used for |
 |---|---|
 | `dev`, `test` | Daily work. Without debug information, to save disk space |
-| `release` | Archives and deployments |
+| `release` | Deployments with `scripts/deploy.ps1` |
+| `dist` | The archives of a [release](releasing.md): a smaller and faster program that takes longer to build |
 | `hot` | `scripts/hot-dev.ps1`: builds only what changed, with optimised dependencies |
 
 ## Web UI
@@ -71,8 +80,8 @@ Two groups of tests need more than Node.js:
 
 - `test:browser` opens Chrome, Edge or Chromium and runs the modules in `test/browser` there. It is skipped if no browser is installed.
   `HARNESS_REPLAY_BROWSER` names the program to use. One module alone: `node --test test/browser/name.ts`.
-- `test:server` starts a real server. Build it first with `cargo build -p harness-cli`. `HARNESS_TEST_BIN` names another program. Without a server
-  program these tests fail.
+- `test:server` starts a real server. Build it first with `cargo build -p harness-cli`. `HARNESS_TEST_BIN` names another program. Without a server program
+  these tests fail.
 
 The other folders of `test` have the names of the folders in `src`. To run a single file: `node --test test/state/recovery.test.ts`.
 
@@ -86,18 +95,18 @@ The other folders of `test` have the names of the folders in `src`. To run a sin
 
 ## Tests you start by hand
 
-Some tests need a signed-in account, a second device or a prepared computer. They are marked with `#[ignore = "..."]`, and the text says what they need.
+Some tests take minutes, need a signed-in account, or make the firewall ask. They are marked with `#[ignore = "..."]`, and the text says what they need.
 They run only if you ask for them:
 
 ```
-cargo test --locked -p harness-cli --test it -- --ignored hot_deploy::
+cargo test --locked -p harness-cli --test it -- --ignored hot_deploy:: --test-threads=2
 ```
 
 | Test | Needs | Uses up |
 |---|---|---|
-| `hot_deploy::` in `harness-cli` | Node.js 24, the packages of `bridge/claude`, for one test Chrome or Edge | Nothing |
+| `hot_deploy::` in `harness-cli`: a server hands its work over to a new version | Node.js, the packages of `bridge/claude`, for one test Chrome or Edge | Nothing |
 | `live::` in `harness-cli` | A signed-in Claude Code, a signed-in `agy`, or a server with the Responses interface | The quota of this account |
-| `lan::` in `harness-cli` | A private network | Nothing |
+| `lan::` in `harness-cli` | A private network; the firewall may ask | Nothing |
 | `test/live_smoke.test.mjs` in `bridge/claude`, with `HARNESS_LIVE_SMOKE=1` | A signed-in Claude Code | Your Claude subscription |
 
 ## What CI runs
@@ -106,7 +115,14 @@ GitHub runs these jobs for every pull request and for every change on `main`. Th
 
 | Job | System | What it does |
 |---|---|---|
+| `style` | Ubuntu | `cargo fmt` and `npm run lint` |
+| `clippy` | Ubuntu, Windows, macOS | `cargo clippy`; every warning is an error |
+| `oldest-rust` | Ubuntu | `cargo check` with the oldest version of Rust that Minar supports |
 | `web` | Ubuntu | Type check, build, all tests without a server, then the tests in Chrome |
-| `rust` | Windows | Tests of the scripts, the script runner and the gateway, `cargo clippy`, all Rust tests |
-| `rust-linux` | Ubuntu | `cargo check` for the whole workspace |
-| `bridge` | Ubuntu | Tests of the benchmark tools and of the bridges |
+| `node` | Ubuntu, Windows, macOS | Tests of the bridges, the script runner, the gateway and the scripts |
+| `rust` | Ubuntu, Windows, macOS | All Rust tests. On Ubuntu and macOS also the browser tool with a real browser. On Ubuntu also the tests of the hot update, in the local network, and of the web UI with a real server |
+
+On macOS, a failure of `node` or `rust` is shown but does not stop a merge.
+
+A second workflow, `.github/workflows/release.yml`, builds and tries the archives. It runs for pull requests that change the packaging, and for a
+[release](releasing.md).

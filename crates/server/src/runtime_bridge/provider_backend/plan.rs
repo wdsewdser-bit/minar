@@ -218,7 +218,7 @@ fn take_fallback(registry: &ProviderRegistry, request: &mut PreparedRequest) -> 
         .read_with(|c| {
             Ok(c.query_row(
                 "SELECT primary_provider_id,primary_model_id,fallback_provider_id,fallback_model_id,fallback_thinking FROM tier_binding WHERE tier=?1 AND ((scope='machine' AND owner_id='default') OR (scope='project' AND owner_id=(SELECT workspace_id FROM session WHERE id=?2))) AND fallback_provider_id IS NOT NULL ORDER BY CASE scope WHEN 'project' THEN 0 ELSE 1 END LIMIT 1",
-                (tier_to_str(request.tier), request.session_id.as_str()),
+                (request.tier.as_str(), request.session_id.as_str()),
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?)

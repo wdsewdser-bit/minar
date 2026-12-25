@@ -12,6 +12,7 @@ const STOP_ANSWER_AFTER_MS: u64 = 30_000;
 const NO_CHILDREN: &str = "This session cannot have subagents";
 const NOT_RUNNING: &str =
     "The child is not running. Send to it alone: that starts its next run with the message as its task.";
+const LEFT_ENDED: &str = "It was not running. What it had left has ended: its daemons, or its members on standby.";
 const UNKNOWN_ACTION: &str =
     "INVALID_ARGUMENT: subagent 'action' must be list, wait, send or stop (omit to dispatch or resume)";
 pub(in crate::runtime_bridge) const FROM_PARENT: &str = "[Message from the session that dispatched you, sent while you work. Take it into account and go on with your task, unless it says otherwise.]";
@@ -185,18 +186,20 @@ impl SessionToolRunner {
         let registry = self.child_registry().ok_or(NO_CHILDREN)?;
         let children = self.named_children(input, &registry).await?;
         let (store, dispatcher, parent) = (self.store.clone(), self.dispatcher.clone(), self.session_id.clone());
-        let (running, idle) = off_worker(move || {
-            let (mut running, mut idle) = (Vec::new(), Vec::new());
+        let (running, idle, ended) = off_worker(move || {
+            let (mut running, mut idle, mut ended) = (Vec::new(), Vec::new(), Vec::new());
             for child in children {
                 let id = child["child_id"].as_str().unwrap_or_default();
                 let requested = subagent_background::request_stop(&registry, &store, &dispatcher, &parent, id)?;
                 if child["status"] == "running" {
                     running.push(child["child_id"].clone());
-                } else if !requested {
+                } else if requested {
+                    ended.push(json!({"name":child["name"], "child_id":id, "state":"stopped", "note":LEFT_ENDED}));
+                } else {
                     idle.push(child["name"].clone());
                 }
             }
-            Ok::<_, Error>((running, idle))
+            Ok::<_, Error>((running, idle, ended))
         })
         .await
         .map_err(|error| error.to_string())?;
@@ -206,6 +209,7 @@ impl SessionToolRunner {
             let wait = json!({"action":"wait", "names":running, "mode":"all", "timeout_ms":STOP_ANSWER_AFTER_MS});
             self.child_results(&wait, cancel, None).await?
         };
+        answer["items"].as_array_mut().expect("a list of children").extend(ended);
         answer["not_running"] = json!(idle);
         Ok((answer, changes))
     }

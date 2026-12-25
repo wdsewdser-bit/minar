@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/development/window-design.md)
+
 # Window design
 
 This page explains the rules by which Minar starts a new context window, what the new window begins with, and why. It is for people who change this code.
@@ -45,9 +47,11 @@ Minar compares the tokens of the last request with the context limit of the sess
 
 | Line | Claude | Other channels | What Minar does |
 |---|---|---|---|
-| Hint | 50 % | 50 % | Reminds the model to keep its ledger current |
-| Soft | 75 % | 65 % | Asks for progress, decisions, the next step and the places in files that are about to be changed |
-| Upper | 90 % | 75 % | Tells the model to write its notes and to start no more work in this window |
+| Hint | 50% | 50% | Reminds the model to keep its ledger current |
+| Soft | 75% | 65% | Asks for progress, decisions, the next step and the places in files that are about to be changed |
+| Upper | 90% | 75% | Tells the model to write its notes and to start no more work in this window |
+
+The settings `handoff_soft_remind_percent` and `handoff_force_percent` move the soft and the upper line.
 
 What happens at the upper line depends on the channel:
 
@@ -60,7 +64,7 @@ A window also changes in these cases:
 
 | Case | Reason |
 |---|---|
-| The cache has expired, and the window is at least 25 % full | The next request pays the full price anyway, so it may as well be a short one |
+| The cache has expired, and the window is at least 25% full | The next request pays the full price anyway, so it may as well be a short one |
 | The data of the window reaches 20 MiB | Images need little of the token limit but much space in a request |
 | The provider refused the content of the window for safety reasons | The old window can no longer be used |
 | A subagent gets a new task, and its window is already above the upper line | The new window starts before the first request |
@@ -109,7 +113,7 @@ The memory tower is a short version of everything that happened before. It has t
 | 2 | 3,000 | One short card for each older section of the conversation |
 | 3 | 10,000 | The last messages, shortened |
 
-If the context limit is below 60,000 tokens, the tower gets 25 % of it, divided in the same way. No model writes the tower: it is cut from the original
+If the context limit is below 60,000 tokens, the tower gets 25% of it, divided in the same way. No model writes the tower: it is cut from the original
 texts. The same conversation therefore always gives the same tower.
 
 ## Ledger fields
@@ -170,8 +174,8 @@ See [Channels](../channels.md#openai-standing-instructions).
 Both functions are off. The [environment variables](../configuration.md#claude) turn them on.
 
 **Change by cost** (`HARNESS_CLAUDE_ECONOMIC_HANDOFF=1`). After each round, Minar compares reading the old window from the cache with writing a new one,
-for a single request, and changes when the new one is cheaper. In long benchmark tasks this happened about every 130,000 tokens. The cost stayed within 4
-%, the model needed 32 to 39 % more responses, and the tasks took about 10 minutes longer. That is why it is off.
+for a single request, and changes when the new one is cheaper. In long benchmark tasks this happened about every 130,000 tokens. The cost stayed within 4%,
+the model needed 32 to 39% more responses, and the tasks took about 10 minutes longer. That is why it is off.
 
 **Mention the cost** (`HARNESS_CLAUDE_HANDOFF_COST_HINT_TOKENS=100000`). When the window has reached this size and the model has just written to the
 ledger, Minar mentions once per window that a new window would save input. It never changes the window by itself.

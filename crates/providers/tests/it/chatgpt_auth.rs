@@ -1,5 +1,8 @@
 //! Offline contract of the ChatGPT login and channel, with a keyring in memory and a fake transport.
-use crate::support::fake_transport::{refusal, FakeTransport};
+use crate::support::{
+    chatgpt_login::{login, memory_keyring, MemoryKeyring},
+    fake_transport::{refusal, FakeTransport},
+};
 use harness_providers::{
     chatgpt::*,
     chatgpt::{auth::unix_now, oauth::pkce_challenge},
@@ -7,33 +10,11 @@ use harness_providers::{
 };
 use harness_types::{PreparedRequest, ProviderError, WireRequest};
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use tokio_util::sync::CancellationToken;
 
-#[derive(Default)]
-struct MemoryKeyring {
-    tokens: Mutex<Option<TokenSet>>,
-    writes: AtomicUsize,
-    fail: AtomicBool,
-}
-impl TokenKeyring for MemoryKeyring {
-    fn load(&self) -> Result<Option<TokenSet>, AuthError> {
-        if self.fail.load(Ordering::SeqCst) {
-            return Err(AuthError::KeyringUnavailable);
-        }
-        Ok(self.tokens.lock().unwrap().clone())
-    }
-    fn store(&self, t: &TokenSet) -> Result<(), AuthError> {
-        if self.fail.load(Ordering::SeqCst) {
-            return Err(AuthError::KeyringUnavailable);
-        }
-        self.writes.fetch_add(1, Ordering::SeqCst);
-        *self.tokens.lock().unwrap() = Some(t.clone());
-        Ok(())
-    }
-}
 struct OAuthFake {
     refreshes: AtomicUsize,
     outcome: Mutex<Result<TokenSet, AuthError>>,
@@ -69,22 +50,7 @@ impl OAuthTransport for OAuthFake {
     }
 }
 fn token(expires_at_secs: u64) -> TokenSet {
-    TokenSet {
-        issuer: "https://issuer.example".into(),
-        account_id: "alice".into(),
-        chatgpt_account_user_id: None,
-        email: None,
-        display_name: None,
-        plan_type: None,
-        workspace_id: None,
-        workspace_name: None,
-        access_token: "access-old".into(),
-        refresh_token: "refresh-old".into(),
-        expires_at_secs,
-    }
-}
-fn memory(tokens: Option<TokenSet>) -> Arc<MemoryKeyring> {
-    Arc::new(MemoryKeyring { tokens: Mutex::new(tokens), ..Default::default() })
+    login("https://issuer.example", "alice", expires_at_secs)
 }
 fn manager(enabled: bool, k: Arc<MemoryKeyring>, t: Arc<OAuthFake>) -> Arc<AuthManager> {
     Arc::new(AuthManager::new(enabled, "https://issuer.example".into(), "alice".into(), k, t).unwrap())
@@ -177,7 +143,7 @@ fn insecure_or_ambiguous_registration_is_rejected() {
 }
 #[tokio::test]
 async fn disabled_auth_never_reads_keyring_or_refreshes() {
-    let k = memory(None);
+    let k = memory_keyring(None);
     k.fail.store(true, Ordering::SeqCst);
     let t = Arc::new(OAuthFake::new(Err(AuthError::Permanent)));
     assert_eq!(manager(false, k, t.clone()).access_token(100).await.unwrap_err(), AuthError::Disabled);
@@ -185,7 +151,7 @@ async fn disabled_auth_never_reads_keyring_or_refreshes() {
 }
 #[tokio::test]
 async fn valid_keyring_token_is_reused_without_refresh() {
-    let k = memory(Some(token(1000)));
+    let k = memory_keyring(Some(token(1000)));
     let t = Arc::new(OAuthFake::new(Err(AuthError::Permanent)));
     assert_eq!(manager(true, k.clone(), t.clone()).access_token(100).await.unwrap(), "access-old");
     assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
@@ -194,12 +160,15 @@ async fn valid_keyring_token_is_reused_without_refresh() {
 #[tokio::test]
 async fn missing_credentials_do_not_fallback_to_other_identity() {
     let t = Arc::new(OAuthFake::new(Err(AuthError::Permanent)));
-    assert_eq!(manager(true, memory(None), t.clone()).access_token(100).await.unwrap_err(), AuthError::LoginRequired);
+    assert_eq!(
+        manager(true, memory_keyring(None), t.clone()).access_token(100).await.unwrap_err(),
+        AuthError::LoginRequired
+    );
     assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
 }
 #[tokio::test]
 async fn refresh_is_single_flight_and_rotation_is_persisted() {
-    let k = memory(Some(token(99)));
+    let k = memory_keyring(Some(token(99)));
     let mut next = token(1000);
     next.access_token = "access-new".into();
     next.refresh_token = "refresh-new".into();
@@ -220,7 +189,7 @@ async fn refresh_is_single_flight_and_rotation_is_persisted() {
 #[tokio::test]
 async fn permanent_refresh_failure_is_sticky_and_explicit() {
     let t = Arc::new(OAuthFake::new(Err(AuthError::Permanent)));
-    let a = manager(true, memory(Some(token(99))), t.clone());
+    let a = manager(true, memory_keyring(Some(token(99))), t.clone());
     let mut tasks = vec![];
     for _ in 0..8 {
         let a = a.clone();
@@ -236,7 +205,7 @@ async fn permanent_refresh_failure_is_sticky_and_explicit() {
 #[tokio::test]
 async fn concurrent_temporary_failure_is_coalesced() {
     let t = Arc::new(OAuthFake::new(Err(AuthError::Temporary)));
-    let a = manager(true, memory(Some(token(99))), t.clone());
+    let a = manager(true, memory_keyring(Some(token(99))), t.clone());
     let (x, y, z) = tokio::join!(a.access_token(100), a.access_token(100), a.access_token(100));
     assert_eq!(x.unwrap_err(), AuthError::Temporary);
     assert_eq!(y.unwrap_err(), AuthError::Temporary);
@@ -248,7 +217,7 @@ async fn loaded_or_refreshed_identity_mismatch_is_never_installed() {
     for mismatch_on_refresh in [false, true] {
         let mut wrong = token(1000);
         wrong.account_id = "bob".into();
-        let k = memory(Some(if mismatch_on_refresh { token(99) } else { wrong.clone() }));
+        let k = memory_keyring(Some(if mismatch_on_refresh { token(99) } else { wrong.clone() }));
         let t = Arc::new(OAuthFake::new(Ok(wrong)));
         let a = manager(true, k.clone(), t.clone());
         assert_eq!(a.access_token(100).await.unwrap_err(), AuthError::IdentityMismatch);
@@ -258,7 +227,7 @@ async fn loaded_or_refreshed_identity_mismatch_is_never_installed() {
 }
 #[tokio::test]
 async fn keyring_failure_has_no_file_or_environment_fallback() {
-    let k = memory(Some(token(1000)));
+    let k = memory_keyring(Some(token(1000)));
     k.fail.store(true, Ordering::SeqCst);
     assert_eq!(
         manager(true, k, Arc::new(OAuthFake::new(Err(AuthError::Permanent)))).access_token(100).await.unwrap_err(),
@@ -267,7 +236,7 @@ async fn keyring_failure_has_no_file_or_environment_fallback() {
 }
 #[tokio::test]
 async fn a_rotated_credential_survives_a_vault_that_is_out_of_order() {
-    let k = memory(Some(token(99)));
+    let k = memory_keyring(Some(token(99)));
     let rotated = TokenSet { access_token: "access-new".into(), ..token(1000) };
     let t = Arc::new(OAuthFake::new(Ok(rotated)));
     let a = manager(true, k.clone(), t.clone());
@@ -287,7 +256,7 @@ async fn a_rotated_credential_survives_a_vault_that_is_out_of_order() {
 }
 #[tokio::test]
 async fn an_unsaved_credential_is_saved_once_the_vault_works_again() {
-    let k = memory(Some(token(99)));
+    let k = memory_keyring(Some(token(99)));
     let rotated = TokenSet { access_token: "access-new".into(), ..token(1000) };
     let t = Arc::new(OAuthFake::new(Ok(rotated)));
     let a = manager(true, k.clone(), t.clone());
@@ -310,7 +279,7 @@ async fn refresh_timeout_is_uncertain_not_replayed() {
     let mut f = OAuthFake::new(Ok(token(1000)));
     f.delay = std::time::Duration::from_secs(90);
     let t = Arc::new(f);
-    let a = manager(true, memory(Some(token(99))), t.clone());
+    let a = manager(true, memory_keyring(Some(token(99))), t.clone());
     assert_eq!(a.access_token(100).await.unwrap_err(), AuthError::RefreshUncertain);
     assert_eq!(a.access_token(100).await.unwrap_err(), AuthError::RefreshUncertain);
     assert_eq!(t.refreshes.load(Ordering::SeqCst), 1);
@@ -318,7 +287,7 @@ async fn refresh_timeout_is_uncertain_not_replayed() {
 #[tokio::test]
 async fn stopped_waiter_does_not_abandon_successful_refresh() {
     let t = Arc::new(OAuthFake::new(Ok(token(1000))));
-    let k = memory(Some(token(99)));
+    let k = memory_keyring(Some(token(99)));
     let a = manager(true, k.clone(), t.clone());
     let waiter = a.clone();
     let task = tokio::spawn(async move { waiter.access_token(100).await });
@@ -333,7 +302,7 @@ async fn stopped_waiter_does_not_abandon_successful_refresh() {
 #[tokio::test]
 async fn refresh_reloads_another_process_rotation() {
     let t = Arc::new(OAuthFake::new(Ok(token(1000))));
-    let k = memory(Some(token(200)));
+    let k = memory_keyring(Some(token(200)));
     let a = manager(true, k.clone(), t.clone());
     assert!(a.access_token(100).await.is_ok());
     let mut rotated = token(1000);
@@ -348,7 +317,7 @@ async fn cancelled_refresh_is_not_replayed_with_old_rotating_credentials() {
     let mut f = OAuthFake::new(Ok(token(1000)));
     f.delay = std::time::Duration::from_secs(90);
     let t = Arc::new(f);
-    let a = manager(true, memory(Some(token(99))), t.clone());
+    let a = manager(true, memory_keyring(Some(token(99))), t.clone());
     let task = {
         let a = a.clone();
         tokio::spawn(async move { a.access_token(100).await })
@@ -368,7 +337,7 @@ async fn invalid_refreshed_tokens_and_issuer_switch_are_rejected() {
             1 => next.expires_at_secs = 100,
             _ => next.access_token = "injected\r\nheader".into(),
         }
-        let k = memory(Some(token(99)));
+        let k = memory_keyring(Some(token(99)));
         let t = Arc::new(OAuthFake::new(Ok(next)));
         let a = manager(true, k.clone(), t.clone());
         assert_eq!(
@@ -382,7 +351,7 @@ async fn invalid_refreshed_tokens_and_issuer_switch_are_rejected() {
 async fn disabled_pre_cancelled_adapter_request_does_not_refresh_or_send() {
     let h = http();
     let t = Arc::new(OAuthFake::new(Err(AuthError::Permanent)));
-    let a = manager(true, memory(Some(token(0))), t.clone());
+    let a = manager(true, memory_keyring(Some(token(0))), t.clone());
     let p = ChatGptProvider::with_transport(ChatGptConfig::default(), a, h.clone()).unwrap();
     let cancel = CancellationToken::new();
     cancel.cancel();
@@ -429,7 +398,11 @@ fn wire() -> WireRequest {
 #[tokio::test]
 async fn adapter_default_disabled_blocks_prepare_and_start_without_network() {
     let h = http();
-    let a = manager(true, memory(Some(token(unix_now() + 3600))), Arc::new(OAuthFake::new(Err(AuthError::Permanent))));
+    let a = manager(
+        true,
+        memory_keyring(Some(token(unix_now() + 3600))),
+        Arc::new(OAuthFake::new(Err(AuthError::Permanent))),
+    );
     let p = ChatGptProvider::with_transport(ChatGptConfig::default(), a, h.clone()).unwrap();
     assert!(matches!(p.prepare(prepared()), Err(ProviderError::AuthRequired { .. })));
     assert!(matches!(p.start(wire(), CancellationToken::new()).await, Err(ProviderError::AuthRequired { .. })));
@@ -444,7 +417,7 @@ async fn adapter_default_disabled_blocks_prepare_and_start_without_network() {
 async fn enabled_pre_cancelled_request_never_refreshes_or_sends() {
     let h = http();
     let t = Arc::new(OAuthFake::new(Err(AuthError::Permanent)));
-    let a = manager(true, memory(Some(token(0))), t.clone());
+    let a = manager(true, memory_keyring(Some(token(0))), t.clone());
     let p = ChatGptProvider::with_transport(
         ChatGptConfig { enabled: true, responses_url: "https://approved.example/responses".into() },
         a,
@@ -461,7 +434,7 @@ async fn enabled_pre_cancelled_request_never_refreshes_or_sends() {
 async fn experimental_adapter_reuses_responses_and_401_is_permanent_without_identity_fallback() {
     let h = http();
     let t = Arc::new(OAuthFake::new(Err(AuthError::Permanent)));
-    let a = manager(true, memory(Some(token(unix_now() + 3600))), t.clone());
+    let a = manager(true, memory_keyring(Some(token(unix_now() + 3600))), t.clone());
     let p = ChatGptProvider::with_transport(
         ChatGptConfig { enabled: true, responses_url: "https://approved.example/responses".into() },
         a,
@@ -594,7 +567,7 @@ mod status_and_generation {
     async fn model_a_403_does_not_prevent_model_b_with_same_credentials() {
         let h = ScriptedHttp::new(vec![Reply::Status(403), Reply::Success]);
         let t = Arc::new(OAuthFake::new(Err(AuthError::Permanent)));
-        let a = manager(true, memory(Some(token(unix_now() + 3600))), t.clone());
+        let a = manager(true, memory_keyring(Some(token(unix_now() + 3600))), t.clone());
         let p = provider(a.clone(), h.clone());
         match p.start(model_request(&p, "gpt-4.1"), CancellationToken::new()).await {
             Err(ProviderError::CapabilityUnsupported { capability }) => {
@@ -615,7 +588,7 @@ mod status_and_generation {
         let h = ScriptedHttp::new(vec![Reply::Status(401), Reply::Success]);
         let mut next = token(unix_now() + 3600);
         next.access_token = "access-refreshed".into();
-        let k = memory(Some(token(unix_now() + 3600)));
+        let k = memory_keyring(Some(token(unix_now() + 3600)));
         let t = Arc::new(OAuthFake::new(Ok(next)));
         let a = manager(true, k.clone(), t.clone());
         let p = provider(a.clone(), h.clone());
@@ -640,7 +613,7 @@ mod status_and_generation {
         let mut next = token(unix_now() + 3600);
         next.access_token = "access-refreshed".into();
         let t = Arc::new(OAuthFake::new(Ok(next)));
-        let a = manager(true, memory(Some(token(unix_now() + 3600))), t.clone());
+        let a = manager(true, memory_keyring(Some(token(unix_now() + 3600))), t.clone());
         let p = provider(a.clone(), h.clone());
         let old = {
             let p = p.clone();
@@ -664,7 +637,7 @@ mod status_and_generation {
         let release = Arc::new(Notify::new());
         let h = ScriptedHttp::new(vec![Reply::Delayed401(release.clone()), Reply::Success]);
         let t = Arc::new(OAuthFake::new(Err(AuthError::Permanent)));
-        let a = manager(true, memory(Some(token(unix_now() + 3600))), t.clone());
+        let a = manager(true, memory_keyring(Some(token(unix_now() + 3600))), t.clone());
         let p = provider(a.clone(), h.clone());
         let old = {
             let p = p.clone();
@@ -691,7 +664,7 @@ mod status_and_generation {
         let mut next = token(unix_now() + 3600);
         next.access_token = "access-refreshed".into();
         let t = Arc::new(OAuthFake::new(Ok(next)));
-        let a = manager(true, memory(Some(token(unix_now() + 3600))), t.clone());
+        let a = manager(true, memory_keyring(Some(token(unix_now() + 3600))), t.clone());
         let p = provider(a.clone(), h.clone());
         let old = {
             let p = p.clone();
@@ -721,7 +694,11 @@ mod status_and_generation {
 fn stable_developer_prefix_hint_does_not_change_oauth_wire() {
     use harness_types::backend::StableDeveloperPrefix;
     let h = http();
-    let a = manager(true, memory(Some(token(unix_now() + 3600))), Arc::new(OAuthFake::new(Err(AuthError::Permanent))));
+    let a = manager(
+        true,
+        memory_keyring(Some(token(unix_now() + 3600))),
+        Arc::new(OAuthFake::new(Err(AuthError::Permanent))),
+    );
     let p = ChatGptProvider::with_transport(
         ChatGptConfig { enabled: true, responses_url: "https://chatgpt.com/backend-api/codex/responses".into() },
         a,

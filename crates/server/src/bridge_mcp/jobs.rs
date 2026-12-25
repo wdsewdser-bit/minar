@@ -114,7 +114,7 @@ pub(crate) fn auto_background_after() -> Duration {
     let ms = std::env::var("HARNESS_AUTO_BACKGROUND_MS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
-        .filter(|ms| (1..=600_000).contains(ms))
+        .filter(|ms| (1..=MAX_FOREGROUND_WAIT_MS).contains(ms))
         .unwrap_or(300_000);
     Duration::from_millis(ms)
 }
@@ -147,8 +147,8 @@ pub(crate) fn job_schema() -> Value {
     json!({"name":"job","description":"Read status, briefly wait for text output, or cancel a background bash/run_code job in this session. Do not wait for a long job: the session is woken with the result when it finishes, so do other work or end the turn. Only a subagent, which cannot be woken, waits for its jobs. A keeper-backed h.daemon_start also returns a job_id for status/wait (exit status only; h.daemon_logs for logs). Run_code images and turn-control metadata are not included.","parameters":{"type":"object","properties":{"job_id":{"type":"string"},"action":{"enum":["status","wait","cancel"],"type":"string"},"wait_ms":{"type":"integer","minimum":1,"maximum":MAX_JOB_WAIT_MS,"description":"Only for wait (default 30000 ms; at most 60000 takes effect outside subagents). Return current status when this waiting budget expires; does not stop the job."}},"required":["action","job_id"],"additionalProperties":false}})
 }
 
-pub(crate) fn failure(msg: &str) -> ToolExecResult {
-    ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(msg) }
+pub(crate) fn failure(msg: impl std::fmt::Display) -> ToolExecResult {
+    ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(msg.to_string()) }
 }
 
 fn durable_control(store: Option<&harness_store::Store>, sid: &str, id: &JobId, action: &str) -> ToolExecResult {

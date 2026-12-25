@@ -656,7 +656,8 @@ impl RuntimeService {
             .await?;
         }
         // A child started before the target can still have writes after the file cutoff.
-        match plan.map(|req| req.mode).unwrap_or(harness_types::rpc::RevertMode::ContextOnly) {
+        let mode = plan.map_or(harness_types::rpc::RevertMode::ContextOnly, |req| req.mode);
+        match mode {
             harness_types::rpc::RevertMode::FilesOnly => {
                 self.registry.cancel_writable_subagents(sid).await?;
             }
@@ -666,6 +667,11 @@ impl RuntimeService {
             harness_types::rpc::RevertMode::ContextOnly => {
                 self.registry.cancel_subagents(Some(sid), Some(cutoff)).await?;
             }
+        }
+        if mode != harness_types::rpc::RevertMode::FilesOnly {
+            // Nobody will answer a child whose dispatch is taken back.
+            let (registry, store, parent) = (Arc::clone(&self.registry), self.store.clone(), sid.to_owned());
+            crate::blocking(move || registry.end_daemons_dispatched_by(&store, &parent, None, Some(cutoff))).await?;
         }
         let gate = self.session_gate(sid).lock_owned().await;
         let stream = sid.to_owned();

@@ -1,5 +1,6 @@
 //! How long the headers of a refusal ask to wait.
 
+use harness_types::clock::days_from_civil;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Milliseconds in `retry-after-ms` or `retry-after` (seconds, also with a fraction, or an HTTP date).
@@ -67,13 +68,4 @@ fn parse_imf_fixdate_unix_secs(raw: &str) -> Option<i64> {
     }
     let days = days_from_civil(year, month, day);
     Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
-}
-
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = y - i64::from(m <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }

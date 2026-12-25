@@ -1,10 +1,12 @@
+[简体中文](zh-CN/tools.md)
+
 # Tools
 
 The assistant works with tools: it reads and changes files, runs commands, starts programs and opens websites. All of this happens on the computer on which
 the Minar server runs. You decide in the [approval mode](features.md#approvals) what it may do without asking.
 
-> A command can do everything your user account can do. The working directory limits the file tools, not the commands.
-> See [Security](../SECURITY.md) before you work with a project you do not trust.
+> A command can do everything your user account can do. The working directory limits the file tools, not the commands. See [Security](../SECURITY.md)
+> before you work with a project you do not trust.
 
 | Topic | In short |
 |---|---|
@@ -20,13 +22,14 @@ the Minar server runs. You decide in the [approval mode](features.md#approvals) 
 
 The file tools work inside the working directory of the session, and on files you attach to a message. Paths that lead out of it are refused.
 
-- **Your changes are safe.** To change a file, the assistant has to know its current content. If you saved the file in the meantime, the change is
-  refused and the assistant has to read the file again.
+- **Your changes are safe.** To change a file, the assistant has to know its current content. If you saved the file in the meantime, the change is refused
+  and the assistant has to read the file again.
 - **Every change is recorded.** The tab `变更` of the inspector (`Ctrl+J`) shows what was changed. You can [take it back](features.md#going-back). This
   covers the file tools only, not files that a command writes.
-- **Mistakes show up early.** After a change Minar checks the syntax of JavaScript, TypeScript, Python, Rust and JSON files, if the program for the check is
-  installed. The assistant sees the error at once. The switch is `文件写入静默语法预检` (`enable_silent_preflight`).
-- **Search follows `.gitignore`.** Ignored files do not show up, and files over 2 MB are skipped.
+- **Mistakes show up early.** After a change Minar checks the syntax of JavaScript, TypeScript, Python, Rust and JSON files, if the program for the check
+  is installed. The assistant sees the error at once. The switch is `文件写入静默语法预检` (`enable_silent_preflight`).
+- **Search follows `.gitignore`.** Ignored files do not show up, nor do the folders `.git`, `node_modules`, `target` and `.venv`. Files over 2 MB are
+  skipped.
 
 ## Commands
 
@@ -35,7 +38,7 @@ Commands run in the working directory or in a folder inside it.
 | System | Shell | On request |
 |---|---|---|
 | Windows | `cmd.exe` | Windows PowerShell |
-| Linux, macOS | `bash` | `sh`, PowerShell 7 (`pwsh`) |
+| Linux, macOS | `bash`, or `sh` if there is no `bash` | `sh`, PowerShell 7 (`pwsh`) |
 
 Of a very long output the assistant sees the beginning and the end. It can fetch the middle part when it needs it.
 
@@ -50,38 +53,40 @@ Commands cannot ask questions: there is nobody at the keyboard. Programs that wa
 The tab `作业` of the inspector lists both. There you can end them (`停止`), start a service again (`重启`) and read its output (`日志`).
 
 A service ends with the Minar server. If it has to live longer, ask for a persistent service: it survives a restart of Minar and ends after an hour at the
-latest. This works on Windows and Linux.
+latest.
 
 A command can also leave programs behind that nobody waits for. Minar keeps track of them and ends them after one hour. With `background_on_session_end` in
-[`config.json`](configuration.md#configjson) you can have them ended earlier, when the session is closed.
+[`config.json`](configuration.md#configjson) you can have them ended earlier, as soon as the session is deleted or Minar stops.
 
 ## Browser
 
 The assistant can open web pages, read them, click, type and take screenshots, for example to test the page it has just built. It uses Microsoft Edge,
-Google Chrome or Chromium, whichever is installed. The browser runs without a window and with a profile of its own: it never sees your bookmarks,
-cookies or passwords.
+Google Chrome or Chromium, whichever is installed, or the program that [`HARNESS_BROWSER`](configuration.md#paths-and-addresses) names. The browser runs
+without a window and with a profile of its own: it never sees your bookmarks, cookies or passwords.
 
-- **Every site needs your permission** once per session, unless the approval mode is `全部允许`. This includes the sites from which a page loads scripts,
-  images or data. Pages on your own computer are approved one port at a time, such as `localhost:5173`.
+- **Every site needs your permission** once per session, unless the approval mode is `全部允许`. Pages on your own computer are approved one port at a time,
+  such as `localhost:5173`. Other addresses in your private network are refused.
+- **Pages load only from allowed sites.** Scripts, images and data from other sites are blocked. If a page looks broken, ask the assistant to open those
+  sites as well.
 - **Signing in.** If a page needs a login, ask the assistant to show the browser window, and sign in there yourself. The login stays in the profile of this
   browser.
 - **Off switch.** `内置浏览器工具` (`enable_browser`) decides for new sessions. A running session keeps what it was started with.
 
 ## Images
 
-- The assistant can look at PNG and JPEG files and at the screenshots of its browser. They also appear in the chat. The switch
+- The assistant can look at PNG, JPEG, WebP and GIF files up to 5 MB and at the screenshots of its browser. They also appear in the chat. The switch
   `聊天内图片与截图预览` (`enable_chat_image_preview`) hides them.
 - If you are signed in to [ChatGPT](channels.md#chatgpt), it can also draw images and change existing ones. They are saved as PNG files in the working
   directory. One image takes about 30 seconds and uses up some of your ChatGPT limit.
 
 ## MCP servers
 
-MCP is a common standard for tools that others have written: for databases, design programs, issue trackers and much more. Minar can use every MCP server that
-is a program on your computer (transport `stdio`). Servers that only have a web address are not supported.
+MCP is a common standard for tools that others have written: for databases, design programs, issue trackers and much more. Minar can use every MCP server
+that is a program on your computer (transport `stdio`). Servers that only have a web address are not supported.
 
 To add one, open `设置` → `MCP 服务器`:
 
-1. Under `添加 stdio MCP 服务器`, enter a name. Letters, digits, `-` and `_` are allowed.
+1. Under `添加 stdio MCP 服务器`, enter a name. Letters, digits, `-` and `_` are allowed, but not two `_` in a row.
 2. Enter the command, for example `npx`, and the arguments as a JSON list, for example `["-y", "@modelcontextprotocol/server-everything"]`.
 3. Add environment variables as a JSON object if the server needs them.
 4. Press `添加到草稿`, then `保存并应用`.
@@ -106,7 +111,24 @@ Good to know:
 By default the assistant does not call the tools one by one. It writes a short JavaScript program that reads files, changes them and runs the tests in one
 go. This is faster and cheaper, because the model does not have to be asked again after every step. In the chat you see the program and each of its steps.
 
-The program has no access of its own to files, commands or the network. It can only use the tools on this page, and every step needs the same permission
-as a single call.
+The program has no access of its own to files, commands or the network. It can only use the tools on this page, and every step needs the same permission as
+a single call.
+
+These names show up in such a program:
+
+| Name | What it does |
+|---|---|
+| `h.read`, `h.read_many` | Read a file, or several at once |
+| `h.grep`, `h.glob` | Search text, find files by name |
+| `h.edit`, `h.write`, `h.apply_patch` | Change files |
+| `h.bash`, `h.sh` | Run a command; `h.sh` returns less |
+| `h.daemon_start`, `h.daemon_logs`, `h.daemon_stop` | Start, watch and stop a background service |
+| `h.browser`, `h.image_gen` | Use the browser, create an image |
+| `h.verify_targets` | Run chosen tests |
+| `h.history`, `h.ledger` | Look up earlier parts of the session, read or change the ledger |
+| `h.subagent_wait` | Wait for subagents |
+| `h.evidence_slice` | Read the part that was left out of a long result |
+
+The description that the model gets is in `crates/types/src/run_code_desc.md`.
 
 If you prefer single calls, choose `classic_tools` as `工具面模式` in the [settings](configuration.md#feature-switches).

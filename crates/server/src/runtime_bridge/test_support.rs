@@ -183,6 +183,10 @@ pub(super) struct Fixture {
     pub(super) restarts: Restarts,
     pub(super) _dir: FixtureDir,
 }
+/// The command of a service: it prints a line and stays.
+pub(super) const SERVE: &str =
+    if cfg!(windows) { "echo ready && ping -n 60 127.0.0.1 >nul" } else { "echo ready && sleep 60" };
+
 impl Fixture {
     // Use explicitly only to exercise shutdown/restart as part of a test scenario.
     pub(super) async fn shutdown(&self) {

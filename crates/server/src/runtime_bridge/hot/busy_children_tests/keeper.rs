@@ -26,7 +26,7 @@ impl Keeper {
 
 /// Commands that outlive a brain. They are real processes, each with its whole tree.
 #[derive(Default)]
-pub(super) struct KeptCommands {
+pub(in crate::runtime_bridge) struct KeptCommands {
     all: Mutex<HashMap<String, Arc<KeptCommand>>>,
     /// The command line of every process so far.
     started: Mutex<Vec<String>>,

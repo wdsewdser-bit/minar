@@ -73,12 +73,6 @@ impl Session {
         let messages = self.f.events(&self.sid, "message.finalized");
         messages.iter().filter(|m| m["role"] == "assistant").map(|m| m["text"].clone()).collect()
     }
-
-    fn actions(&self) -> Value {
-        let tools = self.f.service.registry.bridge_mcp().last_catalog(&self.sid);
-        let context = tools.iter().find(|tool| tool["name"] == "context").unwrap();
-        context["inputSchema"]["properties"]["action"]["enum"].clone()
-    }
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -181,31 +175,4 @@ async fn a_user_who_stops_the_turn_gets_no_new_window() {
     });
     assert_eq!(s.f.events(&s.sid, "run.finished")[0]["status"], "cancelled");
     assert_eq!((s.mock.call_count(), s.said()), (1, vec![json!("Looking.")]));
-}
-
-/// The tool keeps the list of tools it was started with in its cache, so a conversation that is under way keeps its bytes.
-#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_conversation_that_an_older_version_opened_keeps_its_tools() {
-    let s = Session::new().await;
-    let key = format!("agy_tool_surface:{}", s.sid);
-    let marker = |sql: &'static str| {
-        let key = key.clone();
-        s.f.service.store.write_with(move |tx, _| Ok(tx.execute(sql, [key])?)).unwrap()
-    };
-    s.send("one", "Hello", vec![answers("old", "Hi.")]).await;
-    s.f.runs_finish(&s.sid, 1).await;
-    assert_eq!(s.actions(), json!(["status", "new"]));
-    let offered = s.f.service.registry.bridge_mcp().last_catalog(&s.sid);
-
-    assert_eq!(marker("DELETE FROM meta WHERE key = ?1"), 1);
-    s.send("two", "And now?", vec![answers("old", "Still here.")]).await;
-    s.f.runs_finish(&s.sid, 2).await;
-    assert!(s.mock.last_argv().contains("--conversation old"), "{}", s.mock.last_argv());
-    assert_eq!(s.actions(), json!(["status"]));
-
-    marker("INSERT INTO meta(key, value_json) VALUES (?1, '1')");
-    s.send("three", "And now?", vec![answers("old", "Still here.")]).await;
-    s.f.runs_finish(&s.sid, 3).await;
-    let again = s.f.service.registry.bridge_mcp().last_catalog(&s.sid);
-    assert_eq!(serde_json::to_vec(&again).unwrap(), serde_json::to_vec(&offered).unwrap());
 }

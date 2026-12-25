@@ -88,7 +88,7 @@ pub(in crate::runtime_bridge) fn insert_child_session(
         "thinking": run.thinking,
     });
     let features = serde_json::to_string(run.features)?;
-    let (tier, thinking) = (tier_to_str(run.tier), thinking_to_str(run.thinking));
+    let (tier, thinking) = (run.tier.as_str(), run.thinking.as_str());
     let (provider, model, name_base) = (run.provider.to_owned(), run.model.to_owned(), meta.name_base.to_owned());
     let (parent, sid, job) = (parent.to_owned(), sid.to_owned(), run.job);
     let (now, event_id) = (auth::now_ms(), format!("evt_{}", auth::random_secret()?));
@@ -153,7 +153,7 @@ pub(in crate::runtime_bridge) fn touch_resumed_child_session(
 ) -> Result<(Option<u64>, String)> {
     let news = run.settings(readonly, brief, task_summary);
     let features = serde_json::to_string(run.features)?;
-    let (tier, thinking) = (tier_to_str(run.tier), thinking_to_str(run.thinking));
+    let (tier, thinking) = (run.tier.as_str(), run.thinking.as_str());
     let (sid, provider, model) = (sid.to_owned(), run.provider.to_owned(), run.model.to_owned());
     let (job, now) = (run.job, auth::now_ms());
     let write = move |tx: &Transaction<'_>| {

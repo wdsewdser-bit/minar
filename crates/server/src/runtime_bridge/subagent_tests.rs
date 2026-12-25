@@ -20,6 +20,7 @@ mod resume;
 mod routing;
 mod ultra;
 mod ultra_api;
+mod waiting_daemons;
 
 enum ScriptAction {
     Events(Vec<ModelEvent>),

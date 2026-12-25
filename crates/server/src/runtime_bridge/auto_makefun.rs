@@ -240,7 +240,7 @@ impl RuntimeService {
                 .or_else(|| levels.iter().copied().find(supports))
                 .ok_or_else(|| format!("{model} 没有可用的普通档位"))?;
             if !supports(&effort) {
-                return Err(format!("{model} 不支持普通模式档位 {}", thinking_to_str(effort)));
+                return Err(format!("{model} 不支持普通模式档位 {}", effort.as_str()));
             }
             Ok(TierBindingTarget {
                 provider_id: item.provider_id.clone(),
@@ -312,8 +312,8 @@ impl RuntimeService {
             .collect())
     }
 
-    pub(crate) async fn run_makefun(&self, mut stop: tokio::sync::watch::Receiver<bool>) {
-        let state = &self.registry.makefun;
+    pub(crate) async fn run_automations(&self, mut stop: tokio::sync::watch::Receiver<bool>) {
+        let state = &self.registry.automation;
         let mut target = next_hour(&self.store, auth::now_ms()).unwrap_or_else(|_| auth::now_ms() + 30_000);
         match self.recover_archives() {
             Ok(rows) => state.archives.lock().unwrap().extend(rows),

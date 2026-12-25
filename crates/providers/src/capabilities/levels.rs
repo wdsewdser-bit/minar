@@ -44,19 +44,6 @@ pub fn fold_model_id(model_id: &str) -> &str {
     split_effort_variant(model_id).map(|(base, _)| base).unwrap_or(model_id)
 }
 
-/// Canonical suffix string for a `ThinkingLevel`.
-pub fn thinking_level_suffix(level: ThinkingLevel) -> &'static str {
-    match level {
-        ThinkingLevel::Off => "off",
-        ThinkingLevel::Low => "low",
-        ThinkingLevel::Medium => "medium",
-        ThinkingLevel::High => "high",
-        ThinkingLevel::XHigh => "xhigh",
-        ThinkingLevel::Max => "max",
-        ThinkingLevel::Persistent => "persistent",
-    }
-}
-
 /// Derive a clean human-readable display name for a model ID.
 pub fn derive_display_name(model_id: &str) -> String {
     let trimmed = model_id.trim();

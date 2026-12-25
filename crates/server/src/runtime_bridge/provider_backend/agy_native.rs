@@ -4,12 +4,6 @@
 use super::*;
 use crate::bridge_mcp::CatalogOptions;
 
-/// What a new conversation offers its model. A conversation keeps the revision it was opened with, because a change costs
-/// the cache of every request so far. The revisions, each with everything of the one before:
-/// 0: the tools as older versions opened a conversation; they recorded no revision.
-/// 1: `context` opens a new window before the turn is over.
-const TOOL_SURFACE: u64 = 1;
-
 pub(super) async fn start(
     mut step: Step,
     mut request: PreparedRequest,
@@ -30,11 +24,8 @@ pub(super) async fn start(
         .ok_or_else(|| ProviderError::CapabilityUnsupported { capability: "agy_bridge".to_owned() })?;
     let sid = step.ids.session.clone();
     let features = step.store().and_then(|store| session_features(store, &sid).ok().flatten()).unwrap_or_default();
-    let found = Found::of(&step, &agy, &request)?;
-    let surface = tool_surface(&step, found.continues).await;
-    let in_turn = (surface >= 1).then_some(&features);
-    let (mcp_env, workspace) = pin_tools(&step, &mut request, in_turn, input_control, cancel.clone()).await?;
-    let conversation = go_on(&step, &agy, &mut request, found).await?;
+    let (mcp_env, workspace) = pin_tools(&step, &mut request, &features, input_control, cancel.clone()).await?;
+    let conversation = go_on(&step, &agy, &mut request).await?;
 
     let resident = features.agy_resident;
     eprintln!(
@@ -62,48 +53,11 @@ pub(super) async fn start(
     Ok(step.into_events(answer))
 }
 
-/// What the step finds of the conversation that the tool keeps for the session.
-struct Found {
-    last_route: agy_route::LastAgyRoute,
-    resume_ref: Option<String>,
-    /// The accepted change of the context that the tool was not told about yet.
-    activation: Option<(u64, harness_runtime::ContextSpecPayload)>,
-    /// The step goes on with that conversation. Otherwise it opens a new one.
-    continues: bool,
-}
-
-impl Found {
-    fn of(step: &Step, agy: &AgyBridge, request: &PreparedRequest) -> StepResult<Self> {
-        let sid = &step.ids.session;
-        let last_route = load_agy_last_route(step.store(), sid, &request.messages).map_err(checkpoints::store_error)?;
-        let native = last_route.route != Some("agy_gateway");
-        let resume_ref = step.load_resume_ref()?.filter(|_| native);
-        let activation = step.load_activation()?;
-        let known = resume_ref.is_some() || agy.session_conversation_id(sid).is_some();
-        Ok(Self { continues: native && known && activation.is_none(), last_route, resume_ref, activation })
-    }
-}
-
-/// The revision of the tools that this conversation was opened with, or is opened with now.
-async fn tool_surface(step: &Step, continues: bool) -> u64 {
-    let Some(store) = step.store() else { return 0 };
-    let key = format!("agy_tool_surface:{}", step.ids.session);
-    if continues {
-        return store.read_with(|c| harness_store::meta::get(c, &key)).ok().flatten().unwrap_or(0);
-    }
-    let saved = persistence::write_in_order(store, move |tx| harness_store::meta::set(tx, &key, &TOOL_SURFACE)).await;
-    if let Err(error) = saved {
-        eprintln!("could not record the tools of the conversation of session {}: {error}", step.ids.session);
-        return 0;
-    }
-    TOOL_SURFACE
-}
-
 /// The tools of this turn as the MCP server of the tool offers them, and the workspace they work in.
 async fn pin_tools(
     step: &Step,
     request: &mut PreparedRequest,
-    in_turn: Option<&HarnessFeatures>,
+    features: &HarnessFeatures,
     input_control: Arc<harness_runtime::TurnInputControl>,
     cancel: CancellationToken,
 ) -> StepResult<(AgyMcpSessionEnv, PathBuf)> {
@@ -112,7 +66,7 @@ async fn pin_tools(
     let (endpoint, token, workspace) = bridge_mcp.session_env(&sid).map_err(protocol_error)?;
     let options = CatalogOptions { effort: true, jobs: true, claude_sdk: false };
     let catalog = bridge_mcp.pin_catalog(&sid, &request.tools_schema, options).map_err(protocol_error)?;
-    let (catalog, window) = step.window_of_actor(catalog, in_turn).await;
+    let (catalog, window) = step.window_of_client(catalog, features).await;
     harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
     let env = AgyMcpSessionEnv {
         catalog_id: Some(catalog.id),
@@ -131,16 +85,18 @@ async fn pin_tools(
 }
 
 /// Goes on with the conversation of the session, or opens a new one that gets the earlier turns as text.
-async fn go_on(step: &Step, agy: &AgyBridge, request: &mut PreparedRequest, found: Found) -> StepResult<Conversation> {
+async fn go_on(step: &Step, agy: &AgyBridge, request: &mut PreparedRequest) -> StepResult<Conversation> {
     let (sid, run) = (&step.ids.session, &step.ids.run);
     let mut prompt = native_user_text(&request.messages);
-    let Found { last_route, resume_ref, activation, continues } = found;
+    let last_route = load_agy_last_route(step.store(), sid, &request.messages).map_err(checkpoints::store_error)?;
     let from_gateway = last_route.route == Some("agy_gateway");
+    let mut resume_ref = step.load_resume_ref()?;
     if from_gateway {
         agy.close_session(sid);
         if let Some(store) = step.store() {
             checkpoints::clear_backend_resume(store, &step.plan.entry.kind, sid).await;
         }
+        resume_ref = None;
         let summary = summarize_gateway_history_for_native_switch(&request.messages);
         if !summary.is_empty() {
             prompt = format!("[AGY Gateway Route-Switch Summary]\n{summary}\n\n{prompt}");
@@ -158,6 +114,7 @@ async fn go_on(step: &Step, agy: &AgyBridge, request: &mut PreparedRequest, foun
     last_route.persist(step.store(), sid, "agy_native").await;
     step.remember_parent(request, Some("agy_channel_unsupported"), None);
 
+    let activation = step.load_activation()?;
     if let Some((_, spec)) = &activation {
         agy.close_session(sid);
         request.system_layers.push(conversation_text(spec.active_messages.iter(), step.context_window()));
@@ -165,6 +122,7 @@ async fn go_on(step: &Step, agy: &AgyBridge, request: &mut PreparedRequest, foun
     }
     // The summary of the gateway turns already covers every earlier turn.
     if !from_gateway {
+        let continues = activation.is_none() && (resume_ref.is_some() || agy.session_conversation_id(sid).is_some());
         let handed_over = activation.as_ref().map(|(_, spec)| spec.active_messages.as_slice());
         let kind = &step.plan.entry.kind;
         let (_, unseen) = unseen_history(&request.messages, handed_over, continues, kind, step.context_window());

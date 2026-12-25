@@ -347,6 +347,8 @@ pub(super) fn request_stop(
         }
     }
     drop(runs);
+    // A child that waits for an answer has no run, but its daemons go on.
+    requested |= registry.end_daemons_dispatched_by(store, parent, Some(child), None)?;
     if detached {
         observe_event(dispatcher, parent, "team.changed", None, json!({}), None, auth::now_ms());
         requested = true;

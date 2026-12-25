@@ -98,6 +98,18 @@ impl BridgeMcpServer {
         })
     }
 
+    /// Lets the model of a command line client open a new window before its turn is over. Each window of a run is a step
+    /// of its own, but the counters are those of the run.
+    pub(crate) fn window_in_turn(&self, turn: WindowTurn, features: &harness_types::HarnessFeatures) -> WindowTurn {
+        let sessions = self.inner.sessions.lock().expect("mcp_sessions");
+        let Some(reg) = sessions.get(&turn.session) else { return turn };
+        let turn = turn.with_in_turn(Some(features), reg.access.is_subagent);
+        match reg.window.as_ref().filter(|w| w.in_turn && w.api_run(&turn.run)) {
+            Some(previous) => turn.inherit(previous),
+            None => turn,
+        }
+    }
+
     /// Adds the tools of the window to those of a turn whose model calls the tools itself. Returns the new list, and
     /// whether it offers `mistake_note`. The list of a fork has the window of its parent already and keeps its order.
     pub(crate) fn pin_window_tools(
@@ -124,28 +136,15 @@ impl BridgeMcpServer {
         Some((reg.pin(tools), mistake_notes))
     }
 
-    /// Lets the model of a client that calls the tools itself ask for a new window before the turn is over. Each window
-    /// of a run is a step of its own, but the counters are those of the run.
-    pub(crate) fn window_in_turn(
-        &self,
-        sid: &str,
-        turn: WindowTurn,
-        features: &harness_types::HarnessFeatures,
-    ) -> WindowTurn {
-        let sessions = self.inner.sessions.lock().expect("mcp_sessions");
-        let Some(reg) = sessions.get(sid) else { return turn };
-        let turn = turn.with_in_turn(Some(features), reg.access.is_subagent);
-        match reg.window.as_ref().filter(|w| w.in_turn && w.api_run(&turn.run)) {
-            Some(previous) => turn.inherit(previous),
-            None => turn,
-        }
-    }
-
     pub(crate) fn idle_claude_window(&self, session: &str) -> Option<Arc<WindowTurn>> {
         let (window, activity, tools) = {
             let sessions = self.inner.sessions.lock().expect("mcp_sessions");
             let reg = sessions.get(session)?;
-            (reg.window.clone().filter(|w| !w.is_automatic())?, reg.activity.clone(), Arc::clone(&reg.tool_runner))
+            (
+                reg.window.clone().filter(|w| w.kind() == WindowKind::ClaudeSdk)?,
+                reg.activity.clone(),
+                Arc::clone(&reg.tool_runner),
+            )
         };
         (!activity.is_active() && !tools.blocks_window_handoff()).then_some(window)
     }

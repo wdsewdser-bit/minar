@@ -7,7 +7,15 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::questions::{normalize_noul, normalize_score};
-use super::{now_ms, DecisionBackend, DecisionResult, KeyState};
+use super::{now_ms, DecisionBackend, DecisionConfig, DecisionResult, KeyState};
+
+/// Why there is no answer, as the settings page shows it.
+type Reason = std::borrow::Cow<'static, str>;
+
+const TIMED_OUT: &str = "调用超时 / deadline exceeded";
+
+/// A larger answer is not read.
+const ANSWER_LIMIT: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct DecisionAudit {
@@ -31,6 +39,15 @@ struct AuditGuard {
     sink: Option<AuditSink>,
     start: Instant,
     audit: DecisionAudit,
+}
+
+impl AuditGuard {
+    /// The entry of one attempt. The sink may wait for a database commit, so it is only written when the attempt is
+    /// over and its answer read; that also covers one that is too large, breaks off or is cancelled.
+    fn attempt(&self, start: Instant, result: Value, reason: Option<String>, fallback: bool) -> Self {
+        let audit = DecisionAudit { phase: "attempt", result, reason, fallback, ..self.audit.clone() };
+        Self { sink: self.sink.clone(), start, audit }
+    }
 }
 
 impl Drop for AuditGuard {
@@ -58,6 +75,19 @@ pub fn next_pacific_midnight_ms(at_ms: i64) -> i64 {
         .timestamp_millis()
 }
 
+/// How long a key rests after it ran into its quota: until the next day in California if the daily one is used up.
+pub(super) fn rest_after_quota(answer: &[u8], now: i64) -> KeyState {
+    let details: Value = serde_json::from_slice(answer).unwrap_or(Value::Null);
+    let mut daily = false;
+    let mut delay_ms = 60000;
+    quota_fields(&details, &mut daily, &mut delay_ms);
+    if daily {
+        KeyState { exhausted_until_ms: next_pacific_midnight_ms(now), cooldown_until_ms: 0 }
+    } else {
+        KeyState { exhausted_until_ms: 0, cooldown_until_ms: now.saturating_add(delay_ms.max(1)) }
+    }
+}
+
 fn quota_fields(value: &Value, daily: &mut bool, delay_ms: &mut i64) {
     match value {
         Value::Object(map) => {
@@ -80,6 +110,74 @@ fn quota_fields(value: &Value, daily: &mut bool, delay_ms: &mut i64) {
         }
         _ => {}
     }
+}
+
+/// What an answer says: a number from 0 to 1 or the chosen option. Nothing if it does not fit its question.
+fn meaning(question: &Value, answer: &Value) -> Option<Value> {
+    match question["type"].as_str()? {
+        "noul" => normalize_noul(answer).map(|number| json!(number)),
+        "score" => normalize_score(question, answer).map(|number| json!(number)),
+        "choice" => {
+            let choice = answer["choice"].as_str()?;
+            question["criteria"].get(choice).map(|_| json!(choice))
+        }
+        _ => None,
+    }
+}
+
+/// The answers, if every question has one that fits it.
+pub(super) fn answers_to(questions: &Value, answer: &[u8]) -> Result<Value, &'static str> {
+    const INVALID: &str = "决策响应格式无效";
+    let value: Value = serde_json::from_slice(answer).map_err(|_| INVALID)?;
+    if value["prompt_feedback"]["block_reason"].is_string() {
+        return Err("决策输入被服务拒绝");
+    }
+    let answers = value.get("answers").filter(|v| v.is_object()).ok_or("决策响应缺少答案")?;
+    for (id, question) in questions.as_object().into_iter().flatten() {
+        if answers[id]["type"] != question["type"] || meaning(question, &answers[id]).is_none() {
+            return Err(INVALID);
+        }
+    }
+    Ok(answers.clone())
+}
+
+fn key_header(key: &str) -> Result<reqwest::header::HeaderValue, &'static str> {
+    let mut header = reqwest::header::HeaderValue::from_str(key.trim()).map_err(|_| "key 无效")?;
+    header.set_sensitive(true);
+    Ok(header)
+}
+
+/// Sends one attempt and reads its answer.
+async fn send(request: reqwest::RequestBuilder, guard: &mut AuditGuard) -> Result<(u16, Vec<u8>), &'static str> {
+    let start = Instant::now();
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(e) => {
+            let reason = if e.is_timeout() { TIMED_OUT } else { "决策连接失败" };
+            drop(guard.attempt(start, json!({"status":"unavailable"}), Some(reason.into()), true));
+            return Err(reason);
+        }
+    };
+    let status = response.status().as_u16();
+    guard.audit.http_ms = guard.audit.http_ms.saturating_add(start.elapsed().as_millis() as u64);
+    let _attempt = guard.attempt(start, json!({"http_status": status}), None, status != 200);
+    Ok((status, read_answer(response).await?))
+}
+
+async fn read_answer(mut response: reqwest::Response) -> Result<Vec<u8>, &'static str> {
+    const TOO_LARGE: &str = "决策响应超出上限";
+    if response.content_length().is_some_and(|n| n > ANSWER_LIMIT as u64) {
+        return Err(TOO_LARGE);
+    }
+    let broken = |e: reqwest::Error| if e.is_timeout() { TIMED_OUT } else { "决策响应读取失败" };
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(broken)? {
+        if bytes.len() + chunk.len() > ANSWER_LIMIT {
+            return Err(TOO_LARGE);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 impl DecisionBackend {
@@ -126,27 +224,20 @@ impl DecisionBackend {
                 phase: "completed",
             },
         };
-        let result = match tokio::time::timeout(
-            self.limit_or(Duration::from_secs(10)),
-            self.request_inner(input, questions.clone(), &mut guard, timeout_ms),
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(_) => self.unavailable("调用超时 / deadline exceeded"),
+        let limit = self.limit_or(Duration::from_secs(10));
+        let result = match tokio::time::timeout(limit, self.ask(input, &questions, &mut guard, timeout_ms)).await {
+            Ok(Ok(answers)) => {
+                *self.reason.lock().expect("decision status") = None;
+                DecisionResult::Available(answers)
+            }
+            Ok(Err(reason)) => self.unavailable(&reason),
+            Err(_) => self.unavailable(TIMED_OUT),
         };
         match &result {
             DecisionResult::Available(answers) => {
                 let mut summary = serde_json::Map::new();
-                for (id, q) in questions.as_object().into_iter().flatten() {
-                    let a = &answers[id];
-                    let v = match q["type"].as_str() {
-                        Some("noul") => normalize_noul(a).map(|s| json!(s)).unwrap_or(Value::Null),
-                        Some("score") => normalize_score(q, a).map(|s| json!(s)).unwrap_or(Value::Null),
-                        Some("choice") => a["choice"].clone(),
-                        _ => Value::Null,
-                    };
-                    summary.insert(id.clone(), v);
+                for (id, question) in questions.as_object().into_iter().flatten() {
+                    summary.insert(id.clone(), meaning(question, &answers[id]).unwrap_or(Value::Null));
                 }
                 guard.audit.result = json!({"status":"available","answers":summary});
                 guard.audit.fallback = false;
@@ -157,179 +248,83 @@ impl DecisionBackend {
         result
     }
 
-    async fn request_inner(
+    /// Asks with one key after the other until one of them gets an answer.
+    async fn ask(
         &self,
         input: String,
-        questions: Value,
+        questions: &Value,
         guard: &mut AuditGuard,
         timeout_ms: Option<u64>,
-    ) -> DecisionResult<Value> {
+    ) -> Result<Value, Reason> {
         let config = self.stored_config();
         if !config.valid() {
-            return self.unavailable("决策 API 配置无效");
+            return Err("决策 API 配置无效".into());
         }
         if input.len() > 65536 || questions.as_object().is_none_or(|q| q.is_empty() || q.len() > 1000) {
-            return self.unavailable("决策请求超出上限");
+            return Err("决策请求超出上限".into());
         }
         let limit = self.limit_or(Duration::from_millis(timeout_ms.unwrap_or(config.timeout_ms)));
         let key_start = Instant::now();
-        let gen = self.config_gen.load(std::sync::atomic::Ordering::SeqCst);
-        let keys = if let Some(keys) = self.cached_keys() {
-            keys
-        } else if let Some(keys) = self.stale_keys_refreshing(&config) {
-            keys
-        } else {
-            let keys = tokio::task::spawn_blocking(self.key_lookup(config.clone())).await.unwrap_or_default();
-            if self.config_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
-                *self.key_cache.lock().expect("key cache") = Some((gen, Instant::now(), keys.clone()));
-            }
-            keys
-        };
+        let keys = self.usable_keys(&config).await;
         guard.audit.key_lookup_ms = key_start.elapsed().as_millis() as u64;
         if keys.is_empty() {
-            return self.unavailable("未配置 key / 决策 API 未配置");
+            return Err("未配置 key / 决策 API 未配置".into());
         }
-        let client = match self.http_client() {
-            Some(client) => client,
-            None => return self.unavailable("决策连接不可用"),
-        };
+        let client = self.http_client().ok_or("决策连接不可用")?;
         let body = json!({"model":config.model,"input":input,"questions":questions}).to_string();
-        let mut attempts = 0;
-        let mut last_auth_code: Option<u16> = None;
+        let mut refused = None;
         for (index, key) in keys.iter().enumerate() {
             let fingerprint = blake3::hash(key.as_bytes()).to_hex().to_string();
-            let state = self.states.lock().expect("key states").get(&fingerprint).cloned().unwrap_or_default();
-            let now = now_ms();
-            if state.exhausted_until_ms > now || state.cooldown_until_ms > now {
+            if self.is_resting(&fingerprint) {
                 continue;
             }
             guard.audit.key_index = Some(index + 1);
             guard.audit.key_suffix = Some(key.chars().rev().take(4).collect::<String>().chars().rev().collect());
-            guard.audit.rotated = attempts > 0 || index > 0;
-            attempts += 1;
-            let mut header = match reqwest::header::HeaderValue::from_str(key.trim()) {
-                Ok(h) => h,
-                Err(_) => return self.unavailable("key 无效"),
-            };
-            header.set_sensitive(true);
+            guard.audit.rotated = index > 0;
             let request = client
                 .post(&config.endpoint)
                 .timeout(limit)
-                .header("x-goog-api-key", header)
+                .header("x-goog-api-key", key_header(key)?)
                 .header("Content-Type", "application/json")
                 .body(body.clone());
-            let attempt_start = Instant::now();
-            let response = match request.send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    let reason = if e.is_timeout() { "调用超时 / deadline exceeded" } else { "决策连接失败" };
-                    if let Some(sink) = &guard.sink {
-                        let mut attempt = guard.audit.clone();
-                        attempt.phase = "attempt";
-                        attempt.duration_ms = attempt_start.elapsed().as_millis() as u64;
-                        attempt.reason = Some(reason.into());
-                        attempt.result = json!({"status":"unavailable"});
-                        sink(attempt);
-                    }
-                    return self.unavailable(reason);
+            let (status, answer) = send(request, guard).await?;
+            let rest = match status {
+                200..=299 => return Ok(answers_to(questions, &answer)?),
+                429 => rest_after_quota(&answer, now_ms()),
+                401 | 403 => {
+                    refused = Some(status);
+                    KeyState { exhausted_until_ms: 0, cooldown_until_ms: now_ms().saturating_add(600_000) }
                 }
+                _ => return Err(format!("决策 API 请求失败（{status}）").into()),
             };
-            let code = response.status().as_u16();
-            guard.audit.http_ms = guard.audit.http_ms.saturating_add(attempt_start.elapsed().as_millis() as u64);
-            // reqwest's deadline covers the body, not just the headers. The
-            // synchronous audit sink may block on a database commit. Defer
-            // it until after the bounded read, still exactly once on early
-            // return (size limit, timeout, read error) or cancellation.
-            let http_attempt = guard.sink.as_ref().map(|sink| {
-                let mut audit = guard.audit.clone();
-                audit.phase = "attempt";
-                audit.result = json!({"http_status": code});
-                audit.reason = None;
-                audit.fallback = code != 200;
-                AuditGuard { sink: Some(sink.clone()), start: attempt_start, audit }
-            });
-            if response.content_length().is_some_and(|n| n > 2 * 1024 * 1024) {
-                return self.unavailable("决策响应超出上限");
+            // No waiting: the next key gets the same questions at once.
+            if self.remember_key_state(fingerprint, rest).is_err() {
+                return Err("决策 key 状态保存失败，已回退".into());
             }
-            let mut response = response;
-            let mut bytes = Vec::new();
-            loop {
-                match response.chunk().await {
-                    Ok(Some(chunk)) => {
-                        if bytes.len() + chunk.len() > 2 * 1024 * 1024 {
-                            return self.unavailable("决策响应超出上限");
-                        }
-                        bytes.extend_from_slice(&chunk);
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        return self.unavailable(if e.is_timeout() {
-                            "调用超时 / deadline exceeded"
-                        } else {
-                            "决策响应读取失败"
-                        })
-                    }
-                }
-            }
-            drop(http_attempt);
-            if code == 429 {
-                let details: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                let mut daily = false;
-                let mut delay_ms = 60000;
-                quota_fields(&details, &mut daily, &mut delay_ms);
-                let now = now_ms();
-                let state = if daily {
-                    KeyState { exhausted_until_ms: next_pacific_midnight_ms(now), cooldown_until_ms: 0 }
-                } else {
-                    KeyState { exhausted_until_ms: 0, cooldown_until_ms: now.saturating_add(delay_ms.max(1)) }
-                };
-                if self.remember_key_state(fingerprint, state).is_err() {
-                    return self.unavailable("决策 key 状态保存失败，已回退");
-                }
-                // No sleeping and no extra decision questions: retry the identical batch with the next key.
-                continue;
-            }
-            if matches!(code, 401 | 403) {
-                last_auth_code = Some(code);
-                let state = KeyState { exhausted_until_ms: 0, cooldown_until_ms: now_ms().saturating_add(600_000) };
-                if self.remember_key_state(fingerprint, state).is_err() {
-                    return self.unavailable("决策 key 状态保存失败，已回退");
-                }
-                // Rotate to the next configured key instead of aborting on the first invalid key.
-                continue;
-            }
-            if !(200..300).contains(&code) {
-                return self.unavailable(&format!("决策 API 请求失败（{code}）"));
-            }
-            let value: Value = match serde_json::from_slice(&bytes) {
-                Ok(v) => v,
-                Err(_) => return self.unavailable("决策响应格式无效"),
-            };
-            if value["prompt_feedback"]["block_reason"].is_string() {
-                return self.unavailable("决策输入被服务拒绝");
-            }
-            let Some(answers) = value.get("answers").filter(|v| v.is_object()) else {
-                return self.unavailable("决策响应缺少答案");
-            };
-            for (id, q) in questions.as_object().expect("validated questions") {
-                let answer = &answers[id];
-                let valid = answer["type"] == q["type"]
-                    && match q["type"].as_str() {
-                        Some("noul") => normalize_noul(answer).is_some(),
-                        Some("score") => normalize_score(q, answer).is_some(),
-                        Some("choice") => answer["choice"].as_str().is_some_and(|v| q["criteria"].get(v).is_some()),
-                        _ => false,
-                    };
-                if !valid {
-                    return self.unavailable("决策响应格式无效");
-                }
-            }
-            *self.reason.lock().expect("decision status") = None;
-            return DecisionResult::Available(answers.clone());
         }
-        if let Some(code) = last_auth_code {
-            return self.unavailable(&format!("key 无效（{code}）"));
+        Err(match refused {
+            Some(status) => format!("key 无效（{status}）").into(),
+            None => "所有 key 均在冷却中或今日已用完，已回退".into(),
+        })
+    }
+
+    /// The keys, if possible without waiting: old ones are used at once and read again in the background.
+    async fn usable_keys(&self, config: &DecisionConfig) -> Vec<String> {
+        let gen = self.config_gen.load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(keys) = self.cached_keys().or_else(|| self.stale_keys_refreshing(config)) {
+            return keys;
         }
-        self.unavailable("所有 key 均在冷却中或今日已用完，已回退")
+        let keys = tokio::task::spawn_blocking(self.key_lookup(config.clone())).await.unwrap_or_default();
+        if self.config_gen.load(std::sync::atomic::Ordering::SeqCst) == gen {
+            *self.key_cache.lock().expect("key cache") = Some((gen, Instant::now(), keys.clone()));
+        }
+        keys
+    }
+
+    /// The key ran into its quota or was refused, and its time is not over.
+    fn is_resting(&self, fingerprint: &str) -> bool {
+        let now = now_ms();
+        let states = self.states.lock().expect("key states");
+        states.get(fingerprint).is_some_and(|key| key.exhausted_until_ms > now || key.cooldown_until_ms > now)
     }
 }

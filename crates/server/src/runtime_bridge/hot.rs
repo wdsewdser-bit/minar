@@ -173,7 +173,7 @@ impl RuntimeService {
 }
 
 #[cfg(test)]
-mod busy_children_tests;
+pub(super) mod busy_children_tests;
 #[cfg(test)]
 mod continue_tests;
 #[cfg(test)]

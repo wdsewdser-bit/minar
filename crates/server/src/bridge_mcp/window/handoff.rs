@@ -627,7 +627,8 @@ pub(crate) async fn handle(
         Err(res) => return res,
     };
     let nonce = headers.get("x-harness-window-nonce").and_then(|h| h.to_str().ok());
-    let Some(turn) = reg.window.as_ref().filter(|turn| !turn.is_automatic() && Some(turn.nonce.as_str()) == nonce)
+    let Some(turn) =
+        reg.window.as_ref().filter(|turn| turn.kind() == WindowKind::ClaudeSdk && Some(turn.nonce.as_str()) == nonce)
     else {
         return (StatusCode::UNAUTHORIZED, Json(json!({"error":"Invalid window control token"})));
     };

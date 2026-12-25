@@ -201,6 +201,10 @@ impl DaemonManager {
         self.background_breakaway.store(enabled, Ordering::Release);
     }
 
+    pub(crate) fn background_breakaway(&self) -> bool {
+        self.background_breakaway.load(Ordering::Acquire)
+    }
+
     /// Persistent services belong to a session and are found through the data directory.
     fn persistent_owner(&self) -> Option<crate::BackgroundOwner> {
         let session = self.shared.session_ctx.lock().unwrap().as_ref()?.session_id.to_string();
@@ -208,7 +212,7 @@ impl DaemonManager {
             root: self.shared.store.as_ref()?.root_dir().to_owned(),
             session,
             policy: crate::BackgroundOnSessionEnd::Keep,
-            breakaway: self.background_breakaway.load(Ordering::Acquire),
+            breakaway: self.background_breakaway(),
         })
     }
 
