@@ -1,6 +1,11 @@
 //! session.get: the state of one session with its context use, and on request its messages or its tower.
 
 use super::*;
+use harness_runtime::ReconstructedSessionContext;
+use rusqlite::OptionalExtension;
+
+/// What a reply may weigh. The rest of a frame is for the envelope and the notes about what was cut.
+const REPLY_BYTES: usize = harness_types::rpc::MAX_WS_FRAME_BYTES - 65_536;
 
 impl RuntimeService {
     pub fn session_get(&self, params: Value) -> Result<Value> {
@@ -11,134 +16,150 @@ impl RuntimeService {
         &self,
         params: Value,
     ) -> Result<(Value, Option<i64>)> {
-        let session_id = params.get("session_id").and_then(Value::as_str).ok_or_else(Error::invalid)?.to_owned();
+        let sid = params.get("session_id").and_then(Value::as_str).ok_or_else(Error::invalid)?;
         let include = params.get("include").and_then(Value::as_str).unwrap_or("summary");
-        if include != "summary" && include != "timeline" && include != "tower" {
+        if !matches!(include, "summary" | "timeline" | "tower") {
             return Err(Error::invalid());
         }
-        let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(100).min(500);
+        let (mut summary, cut) = self.session_summary(sid)?;
+        // Everything else is read as of the same event as the summary.
+        summary[session_constraint::KEY] = json!(session_constraint::load(&self.store, sid, Some(cut))?);
+        let context =
+            harness_runtime::reconstruct_session_context_up_to(&self.store, &SessionId::new(sid), Some(cut), None)
+                .map_err(runtime_rpc_error)?;
+        let mut reply = json!({
+            "view_revision": cut.to_string(),
+            "context_usage": self.context_use(sid, &summary, cut, &context)?,
+            "active_checkpoint_id": context.active_checkpoint_id,
+            "auto_tier_selection": summary["auto_tier_selection"],
+            "summary": summary,
+        });
+        match include {
+            "tower" => {
+                reply["tower_summary"] = self.tower_summary(sid, &context)?;
+                reply["checkpoints"] = json!(context.checkpoints);
+            }
+            "timeline" => {
+                let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(100).min(500) as usize;
+                let first = context.window_messages.len().saturating_sub(limit);
+                let shown = context.window_messages[first..].iter();
+                reply["messages"] = shown.map(|m| self.timeline_message(sid, m)).collect::<Result<_>>()?;
+            }
+            _ => {}
+        }
+        fit_reply(&mut reply, REPLY_BYTES);
+        Ok((reply, context.last_cache_activity_ms))
+    }
 
-        let sid_q = session_id.clone();
-        let mut resp: Value = self
-            .store
-            .read_with(move |c| {
-                let mut q = c.prepare(
+    /// The row of a session as the page shows it, and the number of its last event.
+    fn session_summary(&self, sid: &str) -> Result<(Value, u64)> {
+        let found = self.store.read_with(|c| {
+            let row = c
+                .prepare_cached(
                     "SELECT s.id, s.workspace_id, s.title, s.baseline_tier, s.active_tier, s.backend_id, s.model_id,
-                            s.current_thinking, s.features_json, s.state, s.created_at_ms, s.updated_at_ms, st.last_seq, json_extract(s.policy_json,'$.policy_id'),
-                            COALESCE((SELECT e.at_ms FROM event e WHERE e.stream_id = s.id ORDER BY e.gseq DESC LIMIT 1), s.updated_at_ms) AS last_active_at_ms,
-                            (SELECT COUNT(*) FROM session ch WHERE ch.parent_session_id = s.id AND ch.state <> 'deleted') AS subagent_count,
-                            COALESCE(json_type(s.settings_json,'$.ultra')='true',0) AS ultra,
-                            json_extract(s.settings_json,'$.origin') AS origin
-                     FROM session s JOIN stream st ON st.id = s.id
-                     WHERE s.id = ?1 AND s.state <> 'deleted'",
-                )?;
-                let mut r = q.query([&sid_q])?;
-                Ok(if let Some(row) = r.next()? {
-                    let features: Value = serde_json::from_str(&row.get::<_, String>(8)?)?;
+                        s.current_thinking, s.features_json, s.state, s.created_at_ms, s.updated_at_ms, st.last_seq,
+                        json_extract(s.policy_json,'$.policy_id'),
+                        COALESCE((SELECT e.at_ms FROM event e WHERE e.stream_id = s.id ORDER BY e.gseq DESC LIMIT 1),
+                            s.updated_at_ms),
+                        (SELECT COUNT(*) FROM session ch WHERE ch.parent_session_id = s.id AND ch.state <> 'deleted'),
+                        COALESCE(json_type(s.settings_json,'$.ultra')='true',0),
+                        json_extract(s.settings_json,'$.origin')
+                 FROM session s JOIN stream st ON st.id = s.id
+                 WHERE s.id = ?1 AND s.state <> 'deleted'",
+                )?
+                .query_row([sid], |row| {
                     let state: String = row.get(9)?;
-                    let last_seq: i64 = row.get(12)?;
-                    let subagent_count: i64 = row.get(15)?;
-                    Some(json!({
-                        "summary": {
-                            "session_id": row.get::<_, String>(0)?,
-                            "workspace_id": row.get::<_, String>(1)?,
-                            "title": row.get::<_, String>(2)?,
-                            "baseline_tier": row.get::<_, String>(3)?,
-                            "active_tier": row.get::<_, String>(4)?,
-                            "backend": row.get::<_, String>(5)?,
-                            "model": row.get::<_, String>(6)?,
-                            "policy_id": row.get::<_,Option<String>>(13)?.unwrap_or_else(||"default".into()),
-                            "thinking": row.get::<_, String>(7)?,
-                            "features": features,
-                            "archived": state == "archived",
-                            "state": state,
-                            "created_at_ms": row.get::<_, i64>(10)?,
-                            "updated_at_ms": row.get::<_, i64>(11)?,
-                            "last_active_at_ms": row.get::<_, i64>(14)?,
-                            "subagent_count": subagent_count,
-                            "ultra": row.get::<_, bool>(16)?,
-                            "origin": row.get::<_, Option<String>>(17)?,
-                        },
-                        "view_revision": last_seq.to_string(),
-                    }))
-                } else {
-                    None
+                    let summary = json!({
+                        "session_id": row.get::<_, String>(0)?,
+                        "workspace_id": row.get::<_, String>(1)?,
+                        "title": row.get::<_, String>(2)?,
+                        "baseline_tier": row.get::<_, String>(3)?,
+                        "active_tier": row.get::<_, String>(4)?,
+                        "backend": row.get::<_, String>(5)?,
+                        "model": row.get::<_, String>(6)?,
+                        "policy_id": row.get::<_, Option<String>>(13)?.unwrap_or_else(|| "default".into()),
+                        "thinking": row.get::<_, String>(7)?,
+                        "archived": state == "archived",
+                        "state": state,
+                        "created_at_ms": row.get::<_, i64>(10)?,
+                        "updated_at_ms": row.get::<_, i64>(11)?,
+                        "last_active_at_ms": row.get::<_, i64>(14)?,
+                        "subagent_count": row.get::<_, i64>(15)?,
+                        "ultra": row.get::<_, bool>(16)?,
+                        "origin": row.get::<_, Option<String>>(17)?,
+                    });
+                    Ok((summary, row.get::<_, String>(8)?, row.get::<_, i64>(12)?))
                 })
-            })?
-            .ok_or_else(Error::not_found)?;
+                .optional()?;
+            Ok(row)
+        })?;
+        let (mut summary, features, last_seq) = found.ok_or_else(Error::not_found)?;
+        summary["features"] = serde_json::from_str(&features)?;
+        summary["selection_status"] =
+            json!(self.registry.selection_status(summary["backend"].as_str().unwrap_or_default()));
+        summary["auto_tier_selection"] = json!(auto_selection::load(&self.store, sid));
+        Ok((summary, last_seq as u64))
+    }
 
-        // 用同一个 seq 切点投影摘要和记忆塔 / Project summary and tower at the same sequence cut.
-        let cut = resp["view_revision"].as_str().ok_or_else(Error::internal).and_then(decimal)?;
-        resp["summary"][session_constraint::KEY] =
-            json!(session_constraint::load(&self.store, &session_id, Some(cut))?);
-        let context = harness_runtime::reconstruct_session_context_up_to(
-            &self.store,
-            &SessionId::new(&session_id),
-            Some(cut),
-            None,
-        )
-        .map_err(runtime_rpc_error)?;
-        let backend = resp["summary"]["backend"].as_str().unwrap_or("");
-        let model = resp["summary"]["model"].as_str().unwrap_or("");
-        let has_request =
-            context.completed_turns > 0 || context.window_messages.iter().any(|m| m.role == Role::Assistant);
-        let mut observed_at_ms = resp["summary"]["last_active_at_ms"].clone();
-        resp["context_usage"] = if let Some((tokens, at_ms)) =
-            context_usage::last_reported_usage(&self.store, &session_id, backend, model, Some(cut))?
+    /// How full the context is: as the provider last reported it, or counted here.
+    fn context_use(
+        &self,
+        sid: &str,
+        summary: &Value,
+        cut: u64,
+        context: &ReconstructedSessionContext,
+    ) -> Result<Value> {
+        let backend = summary["backend"].as_str().unwrap_or("");
+        let model = summary["model"].as_str().unwrap_or("");
+        let window = &context.window_messages;
+        let reported = context_usage::last_reported_usage(&self.store, sid, backend, model, Some(cut))?;
+        let observed_at_ms = reported.map_or_else(|| summary["last_active_at_ms"].clone(), |(_, at_ms)| json!(at_ms));
+        let stored = context.last_canonical_input_usage.as_ref().map(|usage| usage.total_input_tokens);
+        let mut usage = if let Some(tokens) = reported.map(|(tokens, _)| tokens).or(stored.filter(|tokens| *tokens > 0))
         {
-            observed_at_ms = json!(at_ms);
             self.registry.context_usage_value(backend, model, tokens, "reported_canonical")
-        } else if let Some(usage) = context.last_canonical_input_usage.filter(|u| u.total_input_tokens > 0) {
-            self.registry.context_usage_value(backend, model, usage.total_input_tokens, "reported_canonical")
-        } else if has_request {
-            let estimated = context_usage::local_context_estimate(
-                &self.store,
-                &session_id,
-                backend,
-                model,
-                Some(cut),
-                &context.window_messages,
-            )?;
+        } else if context.completed_turns > 0 || window.iter().any(|m| m.role == Role::Assistant) {
+            let estimated = context_usage::local_context_estimate(&self.store, sid, backend, model, Some(cut), window)?;
             self.registry.context_usage_value(backend, model, estimated, "local_estimated")
         } else {
             self.registry.empty_context_usage_value(backend, model)
         };
-        resp["context_usage"]["observed_at_ms"] = observed_at_ms;
-        resp["active_checkpoint_id"] = json!(context.active_checkpoint_id);
-        if include == "tower" {
-            let features = self.load_features("session", &session_id)?;
-            let mut engine = harness_runtime::TowerEngine::from_snapshot(
-                ContextAssemblyConfig::default(),
-                context.tower_state.clone(),
-            );
-            let rendered = engine.rebuild_sealed_layer3(&features, &context.window_messages);
-            resp["tower_summary"] =
-                build_tower_summary_value(&context.tower_state, json!(rendered), json!(engine.tower_budget()));
-            resp["checkpoints"] = json!(context.checkpoints);
-        }
-        if include == "timeline" {
-            resp["messages"] = json!(context.window_messages.iter().rev().take(limit as usize).collect::<Vec<_>>().into_iter().rev().map(|m| json!({
-                "message_id": m.id, "role": m.role, "seq": m.seq.to_string(), "text": message_text(m), "complete": m.complete,
-                "actual_model":m.native_items.iter().rev().find(|i|i.kind=="actual_model").and_then(|i|i.payload["model"].as_str()),
-                "selected_model":match &m.source {Provenance::Model{model_id,..}=>Some(model_id.as_str()),_=>None},
-                "backend":m.native_items.iter().find(|i|i.kind=="token_usage").map(|i|i.backend.as_str()),
-                "raw_thinking_tokens":m.native_items.iter().rev().find(|i|i.kind=="token_usage").and_then(|i|i.payload["reasoning_tokens"].as_u64()),
-                "reasoning":m.blocks.iter().filter_map(|b|if let Block::Reasoning{text,..}=b {Some(text.as_str())}else{None}).collect::<Vec<_>>().join("\n")
-            })).collect::<Vec<_>>());
-        }
+        usage["observed_at_ms"] = observed_at_ms;
+        Ok(usage)
+    }
 
-        if let Some(id) = resp["summary"]["backend"].as_str().map(str::to_owned) {
-            resp["summary"]["selection_status"] = json!(self.registry.selection_status(&id));
-        }
-        if let Some(messages) = resp["messages"].as_array_mut() {
-            for message in messages {
-                crate::message_projection::project_message(&self.store, &session_id, message)?;
-            }
-        }
-        resp["auto_tier_selection"] = json!(auto_selection::load(&self.store, &session_id));
-        resp["summary"]["auto_tier_selection"] = resp["auto_tier_selection"].clone();
-        fit_session_get_response_budget(&mut resp, harness_types::rpc::MAX_WS_FRAME_BYTES.saturating_sub(65_536));
-        Ok((resp, context.last_cache_activity_ms))
+    fn tower_summary(&self, sid: &str, context: &ReconstructedSessionContext) -> Result<Value> {
+        let features = self.load_features("session", sid)?;
+        let tower = context.tower_state.clone();
+        let mut engine = harness_runtime::TowerEngine::from_snapshot(ContextAssemblyConfig::default(), tower);
+        let rendered = engine.rebuild_sealed_layer3(&features, &context.window_messages);
+        Ok(build_tower_summary_value(&context.tower_state, json!(rendered), json!(engine.tower_budget())))
+    }
+
+    fn timeline_message(&self, sid: &str, m: &Message) -> Result<Value> {
+        let last_item = |kind: &str| m.native_items.iter().rev().find(|item| item.kind == kind);
+        let reasoning = m.blocks.iter().filter_map(|block| match block {
+            Block::Reasoning { text, .. } => Some(text.as_str()),
+            _ => None,
+        });
+        let mut message = json!({
+            "message_id": m.id,
+            "role": m.role,
+            "seq": m.seq.to_string(),
+            "text": message_text(m),
+            "complete": m.complete,
+            "actual_model": last_item("actual_model").and_then(|item| item.payload["model"].as_str()),
+            "selected_model": match &m.source {
+                Provenance::Model { model_id, .. } => Some(model_id.as_str()),
+                _ => None,
+            },
+            "backend": m.native_items.iter().find(|item| item.kind == "token_usage").map(|item| item.backend.as_str()),
+            "raw_thinking_tokens": last_item("token_usage").and_then(|item| item.payload["reasoning_tokens"].as_u64()),
+            "reasoning": reasoning.collect::<Vec<_>>().join("\n"),
+        });
+        // One indexed read per message. The batch cache of a replay would read the parts of the whole session.
+        crate::message_projection::project_message(&self.store, sid, &mut message)?;
+        Ok(message)
     }
 }
 
@@ -183,6 +204,8 @@ fn build_tower_summary_value(tower: &harness_runtime::TowerStateSnapshot, projec
     out
 }
 
+const CUT_NOTE: &str = "\n... [truncated for RPC frame limit]";
+
 fn truncate_utf8_with_suffix(s: &str, max_bytes: usize, suffix: &str) -> String {
     if s.len() <= max_bytes {
         return s.to_owned();
@@ -212,24 +235,14 @@ fn trim_tower_projection_field(resp: &mut Value, max_str_bytes: usize) {
     let mut truncated = false;
     match proj {
         Value::String(s) if s.len() > max_str_bytes => {
-            *s = truncate_utf8_with_suffix(
-                s,
-                max_str_bytes,
-                "
-... [truncated for RPC frame limit]",
-            );
+            *s = truncate_utf8_with_suffix(s, max_str_bytes, CUT_NOTE);
             truncated = true;
         }
         Value::Object(map) => {
             for (_, v) in map.iter_mut() {
                 if let Value::String(s) = v {
                     if s.len() > max_str_bytes {
-                        *s = truncate_utf8_with_suffix(
-                            s,
-                            max_str_bytes,
-                            "
-... [truncated for RPC frame limit]",
-                        );
+                        *s = truncate_utf8_with_suffix(s, max_str_bytes, CUT_NOTE);
                         truncated = true;
                     }
                 }
@@ -242,8 +255,8 @@ fn trim_tower_projection_field(resp: &mut Value, max_str_bytes: usize) {
     }
 }
 
-/// Ensure `session.get` replies always fit within the WebSocket RPC frame budget.
-fn fit_session_get_response_budget(resp: &mut Value, max_bytes: usize) {
+/// Cuts a reply down until it fits a frame: what the page needs least goes first.
+fn fit_reply(resp: &mut Value, max_bytes: usize) {
     if serialized_len(resp) <= max_bytes {
         return;
     }
@@ -294,43 +307,35 @@ fn fit_session_get_response_budget(resp: &mut Value, max_bytes: usize) {
             }
         }
     }
-    // 5. Guard timeline responses with huge message text/reasoning as well.
-    if serialized_len(resp) > max_bytes {
-        let mut dropped = 0usize;
-        let mut original_total = 0usize;
-        if let Some(msgs) = resp.get_mut("messages").and_then(Value::as_array_mut) {
-            original_total = msgs.len();
-            for msg in msgs.iter_mut() {
-                for field in ["reasoning", "text"] {
-                    if let Some(s) = msg.get(field).and_then(Value::as_str).map(str::to_owned) {
-                        if s.len() > 32_768 {
-                            msg[field] = json!(truncate_utf8_with_suffix(
-                                &s,
-                                32_768,
-                                "
-... [truncated for RPC frame limit]"
-                            ));
-                        }
-                    }
-                }
+    // 5. A timeline with huge messages: cut each of them, then leave out the oldest.
+    let total = serialized_len(resp);
+    let Some(messages) = resp.get_mut("messages").and_then(Value::as_array_mut).filter(|_| total > max_bytes) else {
+        return;
+    };
+    let mut over = total - max_bytes;
+    for message in messages.iter_mut() {
+        let before = serialized_len(message);
+        for field in ["reasoning", "text"] {
+            if let Some(text) = message[field].as_str().filter(|text| text.len() > 32_768) {
+                message[field] = json!(truncate_utf8_with_suffix(text, 32_768, CUT_NOTE));
             }
         }
-        while serialized_len(resp) > max_bytes {
-            let can_pop = resp.get("messages").and_then(Value::as_array).is_some_and(|a| a.len() > 1);
-            if !can_pop {
-                break;
-            }
-            if let Some(msgs) = resp.get_mut("messages").and_then(Value::as_array_mut) {
-                msgs.remove(0);
-                dropped += 1;
-            }
-        }
-        if dropped > 0 {
-            resp["messages_truncated"] = json!(true);
-            resp["messages_total"] = json!(original_total);
-        }
+        over = over.saturating_sub(before.saturating_sub(serialized_len(message)));
+    }
+    let shown = messages.len();
+    let mut dropped = 0;
+    while over > 0 && dropped + 1 < shown {
+        // With the comma after it.
+        over = over.saturating_sub(serialized_len(&messages[dropped]) + 1);
+        dropped += 1;
+    }
+    if dropped > 0 {
+        messages.drain(..dropped);
+        resp["messages_truncated"] = json!(true);
+        resp["messages_total"] = json!(shown);
     }
 }
+
 #[cfg(test)]
 mod tower_budget_tests {
     use super::*;
@@ -362,7 +367,7 @@ mod tower_budget_tests {
             "tower_summary": build_tower_summary_value(&tower, json!("rendered layer3"), json!({"used": 100})),
             "checkpoints": [],
         });
-        fit_session_get_response_budget(&mut resp, harness_types::rpc::MAX_WS_FRAME_BYTES - 65_536);
+        fit_reply(&mut resp, REPLY_BYTES);
         let serialized = serde_json::to_string(&resp).unwrap();
         assert!(
             serialized.len() < harness_types::rpc::MAX_WS_FRAME_BYTES,
@@ -371,5 +376,23 @@ mod tower_budget_tests {
         );
         assert_eq!(resp["tower_summary"]["recent_skeletal_history"].as_array().unwrap().len(), 400);
         assert_eq!(resp["tower_summary"]["epoch_id"], "epoch-1");
+    }
+
+    #[test]
+    fn a_timeline_that_does_not_fit_a_frame_keeps_the_newest_messages() {
+        let message =
+            |n: usize| json!({ "message_id": n, "text": "x".repeat(40_000), "reasoning": "y".repeat(40_000) });
+        let mut reply = json!({ "messages": (0..100).map(message).collect::<Vec<_>>() });
+        fit_reply(&mut reply, REPLY_BYTES);
+
+        assert!(serialized_len(&reply) <= harness_types::rpc::MAX_WS_FRAME_BYTES);
+        let shown = reply["messages"].as_array().unwrap();
+        assert_eq!(shown.last().unwrap()["message_id"], 99);
+        let newest: Vec<_> = (100 - shown.len()..100).map(|n| json!(n)).collect();
+        assert_eq!(shown.iter().map(|m| m["message_id"].clone()).collect::<Vec<_>>(), newest);
+        assert_eq!((&reply["messages_truncated"], &reply["messages_total"]), (&json!(true), &json!(100)));
+        assert!(shown[0]["text"].as_str().unwrap().ends_with(CUT_NOTE));
+        // No more is left out than has to be.
+        assert!(serialized_len(&reply) + serialized_len(&shown[0]) > REPLY_BYTES);
     }
 }
