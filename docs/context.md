@@ -93,11 +93,8 @@ Images and screenshots stay in view until the window changes. After that:
 Many projects keep rules for assistants in a file such as `CLAUDE.md` or `AGENTS.md`. Whether the assistant knows them depends on the channel:
 
 - **Claude with a subscription** reads the `CLAUDE.md` of the project by itself.
-- **On all other channels**, and on Claude with an API key, Minar does not read such files. Say it in your first message:
-
-  ```text
-  Read AGENTS.md first and add its rules to your standing requirements.
-  ```
+- **On all other channels**, and on Claude with an API key, Minar does not read such files. Say it in your first message: "Read `AGENTS.md` first and add
+  its rules to your standing requirements."
 
 ## Cache keepalive
 
