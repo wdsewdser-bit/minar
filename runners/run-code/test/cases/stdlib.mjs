@@ -335,6 +335,13 @@ test("paths are taken apart and put together as in node", (t) =>
     () => [failure(() => path.join("a", 5)), path.posix.win32 === path.win32, path.win32.posix === path.posix, path === path[path.sep === "/" ? "posix" : "win32"]],
   ]));
 
+// Not in the table below: older versions of node 24 take null for no argument.
+test("null is a text for URLSearchParams, as in the standard", async (t) => {
+  const runner = await startRunner(t);
+  const { value } = await runner.run("return String(new URLSearchParams(null));");
+  assert.equal(value, "null=");
+});
+
 // biome-ignore format: a table, one case per line
 test("URLs are parsed, changed and written as in node", (t) =>
   sameAsNode(t, [
@@ -375,7 +382,6 @@ test("URLs are parsed, changed and written as in node", (t) =>
       each(
         [
           undefined,
-          null,
           "",
           "?a=1&b=%20+&a=2",
           5,
