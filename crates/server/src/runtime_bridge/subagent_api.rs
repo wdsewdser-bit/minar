@@ -566,7 +566,8 @@ impl SessionToolRunner {
 
         let mcp = registry.agy_mcp();
         mcp.unregister_session(child_id);
-        mcp.register_session(child_id, self.workspace_root.clone(), runner.clone());
+        mcp.register_session(child_id, self.workspace_root.clone(), runner.clone())
+            .map_err(|error| error.to_string())?;
         mcp.attach_actor(child_id, &handle);
         mcp.set_browser_enabled(child_id, features.enable_browser);
         mcp.set_disable_subagent(child_id, !team_lead);

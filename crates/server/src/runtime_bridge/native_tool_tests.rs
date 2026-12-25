@@ -886,7 +886,7 @@ async fn native_write_sets_checkpoint_applied_writes() {
     let f = Fixture::new();
     let sid = f.create();
     let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
-    f.service.registry.agy_mcp.register_session(&sid, f._dir.path().to_owned(), runner);
+    f.service.registry.agy_mcp.register_session(&sid, f._dir.path().to_owned(), runner).unwrap();
     let result = ToolExecResult {
         applied_file_changes: 1,
         preflight_status: Some(PreflightCompileStatus::Skipped),

@@ -711,7 +711,9 @@ fn history_original_offsets_survive_unicode_lowercasing_and_round_trip_pages() {
 async fn native_window_standalone_agy_child_persists_and_rebuilds_ledger() {
     let (dir, fixture) = fixture();
     let server = AgyMcpServer::new();
-    let token = server.register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()));
+    let token = server
+        .register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()))
+        .unwrap();
     server.set_is_subagent("s", true);
     let base = server.pin_tools("s", &json!({"tools":[]})).unwrap();
     let (catalog, window) = server.pin_agy_window(
@@ -767,7 +769,9 @@ async fn history_mcp_missing_seq_only_suggests_readable_ids_in_this_session() {
         Ok(())
     }).unwrap();
     let server = AgyMcpServer::new();
-    let token = server.register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()));
+    let token = server
+        .register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()))
+        .unwrap();
     server.set_bridge_window("s", Some(Arc::new(turn)));
     let invoke = |token: &str, catalog: &str, arguments: Value| {
         let mut headers = HeaderMap::new();
@@ -873,7 +877,7 @@ fn handoff_budget_protects_open_tasks_and_decisions() {
 
 fn review_registration() -> SessionMcpRegistration {
     let server = AgyMcpServer::new();
-    server.register_session("s", std::env::temp_dir(), Arc::new(harness_runtime::fake::FakeToolRunner::new()));
+    server.register_session("s", std::env::temp_dir(), Arc::new(harness_runtime::fake::FakeToolRunner::new())).unwrap();
     let reg = server.inner.sessions.lock().unwrap().get("s").unwrap().clone();
     reg
 }
@@ -2058,8 +2062,9 @@ async fn mistake_trial_enabled_tool_round_trips_through_real_native_handoff() {
 async fn automatic_window_mistake_note_persists_ledger_and_exposes_on_agy() {
     let (dir, _fixture) = fixture();
     let server = AgyMcpServer::new();
-    let _token =
-        server.register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()));
+    let _token = server
+        .register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()))
+        .unwrap();
     let base = server.pin_tools("s", &json!({"tools":[]})).unwrap();
     // Simulate a main-session automatic AGY window with global mistake notes enabled.
     let mut reg = review_registration();

@@ -157,7 +157,7 @@ pub(super) fn deployer_for(
         return None;
     }
     let catalog = headers.get("x-harness-mcp-catalog")?.to_str().ok()?;
-    let pinned = reg.catalogs.lock().expect("mcp catalogs");
+    let mut pinned = reg.catalogs.lock().expect("mcp catalogs");
     pinned
         .get(catalog)?
         .iter()
@@ -633,7 +633,7 @@ mod tests {
     }
     fn start_fixture(server: &AgyMcpServer, runner: Arc<ApprovalFixture>, dir: &std::path::Path) {
         server.set_hot_keeper_endpoint("fixture-keeper".into());
-        server.register_session("s", dir.into(), runner);
+        server.register_session("s", dir.into(), runner).unwrap();
         let cancel = CancellationToken::new();
         server.bind_bridge_turn(
             "s",
