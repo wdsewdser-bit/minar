@@ -201,7 +201,11 @@ const untranslated = ({ language, code }) =>
 function interfaceTexts(repository) {
   return repository.files
     .filter((file) => file.startsWith(INTERFACE_TEXTS))
-    .flatMap((file) => Object.entries(runInNewContext("(" + repository.read(file).replace(/^[^{]*|;\s*$/g, "") + ")")));
+    .flatMap((file) => {
+      const source = repository.read(file);
+      const table = source.slice(source.search(/^export const /m)).replace(/^[^{]*|;\s*$/g, "");
+      return Object.entries(runInNewContext("(" + table + ")"));
+    });
 }
 
 /** A label on a page is a text of the web interface. With "…" at its end it may also be the beginning of one. */
