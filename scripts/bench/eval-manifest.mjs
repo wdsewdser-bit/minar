@@ -16,7 +16,7 @@ const shaRE = /^[a-f0-9]{64}$/;
 // HarnessFeatures omits these fields when false; do not confuse absence in
 // its serialized snapshot with an unobserved setting for these known fields.
 const FALSE_BY_OMISSION = ["targeted_verify", "trace_bundling", "proof_carrying_patch",
-  "receipt_facts", "agy_gateway", "compact_edit_ack", "object_object_hint", "edit_by_string"];
+  "receipt_facts", "agy_gateway", "compact_edit_ack", "object_object_hint", "edit_by_string", "numbered_experience"];
 const isRecord = (v) => v != null && typeof v === "object" && !Array.isArray(v);
 const number = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
 const integer = (v) => Number.isSafeInteger(v) && v >= 0;

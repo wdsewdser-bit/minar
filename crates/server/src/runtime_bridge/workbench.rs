@@ -1700,6 +1700,7 @@ impl RuntimeService {
             checkpoint_seq,
             notes,
             workset,
+            experience,
         ) = self.store.read_with(move |c| {
             let row = c
                 .query_row(
@@ -1799,6 +1800,7 @@ impl RuntimeService {
             Ok((
                 row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9, row.10,
                 row.11, row.12, cp_seq, notes, workset,
+                crate::agy_mcp::window::experience::Pool::load(c, &src_q, cut as i64)?.snapshot(),
             ))
         })?;
 
@@ -2056,6 +2058,16 @@ impl RuntimeService {
                                 cr,
                                 up,
                             ),
+                        )?;
+                    }
+
+                    // Numbered experience notes live in the parent's events: start the branch from their state at the cut.
+                    if let Some(notes) = &experience {
+                        seq += 1;
+                        tx.execute(
+                            "INSERT INTO event (event_id, stream_id, seq, type, event_version, at_ms, payload_json)
+                             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
+                            (format!("{ctx_evt_id}_experience"), &new_sid_tx, seq, crate::agy_mcp::window::experience::EVENT, now, notes.to_string()),
                         )?;
                     }
 
@@ -2360,6 +2372,11 @@ mod tests {
             .unwrap();
         }
 
+        use crate::agy_mcp::window::experience::{Pool, EVENT};
+        super::super::append_internal_event(&f.service.dispatcher, &sid, EVENT, None,
+            json!({"add":[{"n":1,"text":"kept"},{"n":2,"text":"dropped"}]}), None, auth::now_ms()).unwrap();
+        super::super::append_internal_event(&f.service.dispatcher, &sid, EVENT, None, json!({"drop":[2]}), None, auth::now_ms()).unwrap();
+
         let window = |id: &str| {
             harness_runtime::rewind::reconstruct_session_context_from_events(store, &SessionId::new(id))
                 .unwrap()
@@ -2376,6 +2393,8 @@ mod tests {
         assert_eq!(window(&forked).into_iter().map(|m| (m.role, m.blocks)).collect::<Vec<_>>(), parent);
         let ledger = store.read_with(|c| harness_store::queries::latest_bridge_ledger(c, &forked, None)).unwrap();
         assert_eq!(ledger.iter().map(|e| e["text"].as_str().unwrap()).collect::<Vec<_>>(), ["new"]);
+        let notes = store.read_with(|c| Pool::load(c, &forked, i64::MAX)).unwrap().snapshot();
+        assert_eq!(notes, Some(json!({"add":[{"n":1,"text":"kept"}],"last":2})), "numbers given out before the fork stay taken");
 
         // The branch still owns the image after its parent is gone.
         f.service

@@ -59,11 +59,18 @@ const CALL_NEW: &str = "Call context(action:new) yourself; do not leave the swit
 
 mod anchors;
 use anchors::snippets;
+pub(crate) mod experience;
 
 #[cfg(test)]
 mod tests;
 
-pub(super) fn definitions() -> Vec<Value> {
+pub(super) fn definitions(numbered_experience: bool) -> Vec<Value> {
+    let mut definitions = base_definitions();
+    if numbered_experience { experience::adapt(&mut definitions); }
+    definitions
+}
+
+fn base_definitions() -> Vec<Value> {
     let def = |name, description, properties, required| {
         json!({"name":name,"description":description,
         "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
@@ -158,11 +165,23 @@ fn dedupe_tower(text: &str) -> String {
     out.join("\n")
 }
 
+/// `base` with the window tools these options call for; None when it already offers exactly those.
+pub(super) fn claude_catalog(base: &[Value], mistake_trial: bool, numbered_experience: bool) -> Option<Vec<Value>> {
+    let has = |name: &str| base.iter().any(|t| t["name"] == name);
+    let has_window = has("ledger_append") && experience::offered(base) == numbered_experience;
+    if has_window && has(MISTAKE_TOOL) == mistake_trial { return None; }
+    let mut tools: Vec<_> = base.iter()
+        .filter(|t| t["name"] != MISTAKE_TOOL && (has_window || !t["name"].as_str().is_some_and(tool))).cloned().collect();
+    if !has_window { tools.extend(definitions(numbered_experience)); }
+    if mistake_trial { tools.push(mistake_definition()); }
+    Some(tools)
+}
+
 // Automatic windows are switched by the actor/provider, never by the SDK nonce protocol.
 /// `in_turn`: the actor owns the tool loop (native API), so `context` keeps the Claude definition.
-pub(super) fn extend_automatic(tools: &mut Vec<Value>, schema_key: &str, include_mistake: bool, in_turn: bool) {
+pub(super) fn extend_automatic(tools: &mut Vec<Value>, schema_key: &str, include_mistake: bool, in_turn: bool, numbered_experience: bool) {
     tools.retain(|t| !t["name"].as_str().is_some_and(tool));
-    let mut defs = definitions();
+    let mut defs = definitions(numbered_experience);
     if include_mistake {
         defs.push(mistake_definition());
     }
@@ -325,13 +344,14 @@ fn cheaper_to_rebuild(tokens: u64, prompt: &str) -> bool {
 fn prepare_prompt(sections: [&str; 5], history: Option<&str>, switch_mode: u8)
     -> (String, Option<BridgeFirstRequestMetrics>)
 {
-    prepare_prompt_with_standing(sections, "", history, switch_mode)
+    prepare_prompt_with_standing(sections, "", "", history, switch_mode)
 }
 
-fn prepare_prompt_with_standing(sections: [&str; 5], standing: &str, history: Option<&str>, switch_mode: u8)
+fn prepare_prompt_with_standing(sections: [&str; 5], standing: &str, experience: &str, history: Option<&str>, switch_mode: u8)
     -> (String, Option<BridgeFirstRequestMetrics>)
 {
-    let standing_block = if standing.trim().is_empty() { String::new() } else { format!("\n\n{STANDING_LABEL}\n{standing}") };
+    let mut standing_block = if standing.trim().is_empty() { String::new() } else { format!("\n\n{STANDING_LABEL}\n{standing}") };
+    if !experience.is_empty() { standing_block.push_str(&format!("\n\n{experience}")); }
     let [request, tower, ledger, anchors, actions] = sections;
     // Reserve framing and protected material before optional history.
     let left = HANDOFF_BYTES.saturating_sub(1536 + request.len() + tower.len() + standing_block.len() + ledger.len() + anchors.len());
@@ -619,6 +639,7 @@ pub(crate) struct WindowTurn {
     route: Option<(String, String)>,
     after_turn: Option<AutoHandoff>,
     mistake_trial: bool,
+    numbered_experience: bool,
     store: Store,
     dispatcher: Dispatcher,
     limit: u64,
@@ -646,6 +667,8 @@ pub(super) struct HotWindowTurn {
     after_turn: Option<AutoHandoff>,
     #[serde(default)]
     mistake_trial: bool,
+    #[serde(default)]
+    numbered_experience: bool,
     limit: u64,
     thresholds: ContextThresholds,
     cooldown: u64,
@@ -674,7 +697,7 @@ impl WindowTurn {
             catalog: self.catalog.clone(), nonce: self.nonce.clone(),
             session: self.session.clone(), run: self.run.clone(), backend: self.backend.clone(),
             route: self.route.clone(), after_turn: self.after_turn.clone(),
-            mistake_trial: self.mistake_trial,
+            mistake_trial: self.mistake_trial, numbered_experience: self.numbered_experience,
             limit: self.limit, thresholds: self.thresholds.clone(), cooldown: self.cooldown,
             cooldown_tokens: self.cooldown_tokens, cost_hint_tokens: self.cost_hint_tokens,
             rollover_budget: self.rollover_budget,
@@ -689,7 +712,7 @@ impl WindowTurn {
         Self {
             catalog: saved.catalog, nonce: saved.nonce, session: saved.session, run: saved.run,
             backend: saved.backend, route: saved.route, after_turn: saved.after_turn,
-            mistake_trial: saved.mistake_trial,
+            mistake_trial: saved.mistake_trial, numbered_experience: saved.numbered_experience,
             store, dispatcher, limit: saved.limit, thresholds: saved.thresholds,
             cooldown: saved.cooldown, cooldown_tokens: saved.cooldown_tokens, cost_hint_tokens: saved.cost_hint_tokens,
             rollover_budget: saved.rollover_budget,
@@ -744,7 +767,7 @@ impl WindowTurn {
         state.window.native = run.clone();
         Self {
             catalog, nonce: String::new(), session, run, backend: "automatic".into(),
-            route: None, after_turn: None, mistake_trial: false, store, dispatcher,
+            route: None, after_turn: None, mistake_trial: false, numbered_experience: false, store, dispatcher,
             limit: limit.unwrap_or(FALLBACK_LIMIT).max(1), thresholds: ContextThresholds::default(),
             cooldown: 0, cooldown_tokens: 0, cost_hint_tokens: 0, rollover_budget: None, in_turn: false, child: false,
             budget_exhausted: false.into(), exhausted_rollovers: 0.into(), state: tokio::sync::Mutex::new(state),
@@ -759,6 +782,7 @@ impl WindowTurn {
 
     pub(super) fn same_api_turn(&self, next: &Self) -> bool {
         self.run == next.run && self.limit == next.limit && self.mistake_trial == next.mistake_trial
+            && self.numbered_experience == next.numbered_experience
     }
 
     // Actor windows seal the same ledger notes in Layer 3. Standalone AGY children
@@ -812,6 +836,7 @@ impl WindowTurn {
             route: None,
             after_turn: None,
             mistake_trial: false,
+            numbered_experience: false,
             store,
             dispatcher,
             limit,
@@ -837,7 +862,7 @@ impl WindowTurn {
         self.in_turn = true;
         self.child = child;
         self.thresholds = configured_thresholds();
-        if let Some(features) = features { self.thresholds = features.apply_handoff_thresholds(self.thresholds); }
+        if let Some(features) = features { self = self.with_features(features); }
         self.cooldown = number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_REQUESTS", 30);
         self.cooldown_tokens = number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_TOKENS", DEFAULT_GROWTH_TOKENS);
         self.cost_hint_tokens = number("HARNESS_CLAUDE_HANDOFF_COST_HINT_TOKENS", 0);
@@ -961,14 +986,22 @@ impl WindowTurn {
         let ledger = self.handoff_ledger(entries, false)?;
         Ok(prepare_prompt_with_standing(
             ["(the request kept in the messages above)", "(carried in the system memory tower)", &ledger, &snippets, &actions.to_string()],
-            &standing, None, 1,
+            &standing, &self.experience()?.section(), None, 1,
         ).0)
     }
 
     /// 设置里配了换窗阈值就以它为准，没配才用默认值或环境变量 / Configured thresholds win over the default and the env override.
     pub(crate) fn with_features(mut self, features: &harness_types::HarnessFeatures) -> Self {
         self.thresholds = features.apply_handoff_thresholds(self.thresholds);
+        self.numbered_experience = features.numbered_experience;
         self
+    }
+
+    pub(super) fn numbered_experience(&self) -> bool { self.numbered_experience }
+
+    fn experience(&self) -> Result<experience::Pool, String> {
+        if !self.numbered_experience { return Ok(Default::default()); }
+        self.store.read_with(|db| experience::Pool::load(db, &self.session, i64::MAX)).map_err(|e| e.to_string())
     }
 
     pub(crate) fn with_mistake_trial(mut self, enabled: bool) -> Self {
@@ -1536,6 +1569,10 @@ impl WindowTurn {
                         Some(value) => value.as_bool().ok_or("add must be a boolean")?,
                         None => false,
                     };
+                    let notes = match input.as_object_mut().filter(|_| self.numbered_experience).and_then(|m| m.remove("experience")) {
+                        Some(value) => experience::Request::parse(value)?,
+                        None => Default::default(),
+                    };
                     let mut entry: Entry = serde_json::from_value(input).map_err(|e| e.to_string())?;
                     // Checked before adding, so that a missing new text is not hidden by the stored one.
                     entry.validate()?;
@@ -1546,6 +1583,13 @@ impl WindowTurn {
                     // Sticky, model-written only: omitted keeps the stored value, add appends the
                     // model's new lines, anything else replaces it.
                     let prior_standing = prior("standing");
+                    // With numbered notes, a paragraph stored before the option was on, or sent anyway, becomes one note.
+                    let paragraphs = if self.numbered_experience {
+                        let stored = previous.first().and_then(|e| e["work_style"].as_str()).unwrap_or_default().to_owned();
+                        vec![stored, std::mem::take(&mut entry.work_style)]
+                    } else {
+                        Vec::new()
+                    };
                     if add {
                         let old = previous.first().and_then(|e| e["text"].as_str()).unwrap_or_default();
                         // A decision is classified by its prefix, so it stays an entry of its own.
@@ -1553,10 +1597,10 @@ impl WindowTurn {
                             entry.text = add_lines(old, &entry.text);
                         }
                         entry.standing = add_lines(&prior_standing, &entry.standing);
-                        entry.work_style = add_lines(&prior("work_style"), &entry.work_style);
+                        if !self.numbered_experience { entry.work_style = add_lines(&prior("work_style"), &entry.work_style); }
                         entry.validate().map_err(|e| format!("With the stored lines, {e}. Nothing was saved. Send that field condensed in full, without add"))?;
                     }
-                    if entry.work_style.trim().is_empty() { entry.work_style = prior("work_style"); }
+                    if !self.numbered_experience && entry.work_style.trim().is_empty() { entry.work_style = prior("work_style"); }
                     if armed && self.is_automatic() { return Err("continue_after_turn requires Claude SDK".into()); }
                     if armed && (entry.status != "in_progress" || self.rollover_budget.is_some()) {
                         return Err("continue_after_turn requires a main-session in_progress entry".into());
@@ -1584,6 +1628,14 @@ impl WindowTurn {
                     let may_retry = !state.voluntary_retry_used &&
                         state.failed_requested_native.as_deref() == Some(state.window.native.as_str());
                     let advances = (self.rollover_budget.is_some() || may_retry) && self.advances_ledger(&entry)?;
+                    // Written first: if recording the entry fails, the retry finds the same words already kept.
+                    let mut experience_receipt = None;
+                    if self.numbered_experience {
+                        if let Some((change, receipt)) = self.experience()?.plan(&entry.task_id, notes, paragraphs) {
+                            self.event(experience::EVENT, change)?;
+                            experience_receipt = Some(receipt);
+                        }
+                    }
                     let id = format!(
                         "bridge-ledger-{}",
                         auth::random_secret().map_err(|e| e.to_string())?
@@ -1641,7 +1693,9 @@ impl WindowTurn {
                             "work_style": format!("{}/{WORK_STYLE_MAX_BYTES}", entry.work_style.len()),
                             "standing": format!("{}/{STANDING_MAX_BYTES}", entry.standing.len()),
                         });
+                        if self.numbered_experience { result["stored_bytes"].as_object_mut().unwrap().remove("work_style"); }
                     }
+                    if let Some(receipt) = experience_receipt { result["experience"] = receipt; }
                     if !standing_removed.is_empty() {
                         result["standing_removed"] = json!(standing_removed);
                         result["standing_note"] = json!("Items from your previous standing are missing from the new value. If this was not intentional, rewrite standing with them restored.");
@@ -1664,8 +1718,18 @@ impl WindowTurn {
                 result
             }
             "ledger_read" => {
-                let task = input["task_id"].as_str();
-                Ok(json!({"entries":self.entries(task)?}))
+                // Strict-schema models fill unused fields with "".
+                let given = |field: &str| input[field].as_str().filter(|s| !s.trim().is_empty());
+                if let Some(words) = given("experience").filter(|_| self.numbered_experience) {
+                    return Ok(self.experience()?.search(words));
+                }
+                let task = given("task_id");
+                let mut result = json!({"entries":self.entries(task)?});
+                if task.is_none() {
+                    let notes = self.experience()?.section();
+                    if !notes.is_empty() { result["experience"] = json!(notes); }
+                }
+                Ok(result)
             }
             "history" => self.history(&input),
             MISTAKE_TOOL if reg.mistake_trial_allowed(self.mistake_trial()) => {
@@ -2123,7 +2187,7 @@ impl WindowTurn {
         let history = resume.then(|| crate::runtime_bridge::build_child_history_fallback_summary(&self.store, &self.session, &[]));
         let switch_mode = if automatic { 2 } else if resume { 3 } else if forced { 1 } else { 0 };
         let (prompt, first_sdk_request) = prepare_prompt_with_standing(
-            [&request, &tower, &ledger, &snippets, &actions], &standing, history.as_deref(), switch_mode,
+            [&request, &tower, &ledger, &snippets, &actions], &standing, &self.experience()?.section(), history.as_deref(), switch_mode,
         );
         if economic && !cheaper_to_rebuild(state.window.tokens, &prompt) {
             return Ok(json!({"switch":false}));

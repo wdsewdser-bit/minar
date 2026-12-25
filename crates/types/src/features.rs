@@ -104,6 +104,10 @@ pub struct HarnessFeatures {
     /// h.edit 接受 {old, new} 唯一字符串替换并可省略 expected_rev，宿主自己定位行号和取 rev（默认关闭，A/B 实验用）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_edit_by_string")]
     pub edit_by_string: bool,
+    /// 换窗经验逐条编号保存：程序原样保管，模型按编号增删，代替整段重写的 work_style（默认关闭，A/B 实验用）。
+    /// Keep window experience as numbered notes instead of a rewritten work_style paragraph (default off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_numbered_experience")]
+    pub numbered_experience: bool,
     /// 批量双层静默预检启用 Tier 2 编译/类型检查（需同时开启 enable_silent_preflight，默认关闭）。
     /// Enable Tier 2 compile/typecheck silent preflight (requires enable_silent_preflight, default off).
     #[serde(default)]
@@ -154,6 +158,7 @@ impl HarnessFeatures {
             compact_edit_ack: false,
             object_object_hint: false,
             edit_by_string: false,
+            numbered_experience: false,
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
             handoff_soft_remind_percent: None,
@@ -191,6 +196,7 @@ impl HarnessFeatures {
             compact_edit_ack: false,
             object_object_hint: false,
             edit_by_string: false,
+            numbered_experience: false,
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
             handoff_soft_remind_percent: None,
@@ -228,6 +234,7 @@ impl HarnessFeatures {
             compact_edit_ack: false,
             object_object_hint: false,
             edit_by_string: false,
+            numbered_experience: false,
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
             handoff_soft_remind_percent: None,
@@ -329,6 +336,9 @@ impl HarnessFeatures {
         }
         if let Some(v) = patch.edit_by_string {
             self.edit_by_string = v;
+        }
+        if let Some(v) = patch.numbered_experience {
+            self.numbered_experience = v;
         }
         if let Some(v) = patch.enable_tier2_preflight {
             self.enable_tier2_preflight = v;
@@ -493,6 +503,8 @@ pub struct HarnessFeaturesPatch {
     pub object_object_hint: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_edit_by_string")]
     pub edit_by_string: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_numbered_experience")]
+    pub numbered_experience: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_tier2_preflight: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

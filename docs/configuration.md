@@ -56,6 +56,7 @@ Experiments, off in every preset:
 | `compact_edit_ack` | Shorter receipts for file writes. Took more turns in our benchmark, with no better score |
 | `object_object_hint` | Point out repeated `[object Object]` in script output. No gain in our benchmark |
 | `edit_by_string` | Let `h.edit` find its target by unique text, without line numbers or a revision |
+| `numbered_experience` | Keep the experience carried across window switches as numbered notes, word for word, instead of one paragraph the model rewrites |
 
 ## `config.json`
 

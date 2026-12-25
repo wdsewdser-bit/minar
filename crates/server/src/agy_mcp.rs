@@ -565,7 +565,7 @@ impl AgyMcpServer {
         let mistake_trial = reg.mistake_trial_allowed(turn.mistake_trial());
         let turn = turn.with_mistake_trial(mistake_trial).with_in_turn(features, reg.is_subagent);
         if let Some(tools) = schema["tools"].as_array_mut() {
-            window::extend_automatic(tools, "parameters", mistake_trial, true);
+            window::extend_automatic(tools, "parameters", mistake_trial, true, turn.numbered_experience());
             reg.api_window = Some(match previous {
                 Some(w) if w.same_api_turn(&turn) => w,
                 Some(w) if w.api_run(turn.run()) => Arc::new(turn.inherit(&w)),
@@ -629,7 +629,7 @@ impl AgyMcpServer {
             else { return (base, None) };
         let mistake_trial = reg.mistake_trial_allowed(enable_mistake_notes);
         let mut tools = base.tools.to_vec();
-        window::extend_automatic(&mut tools, "inputSchema", mistake_trial, false);
+        window::extend_automatic(&mut tools, "inputSchema", mistake_trial, false, false);
         let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize MCP catalog")).to_hex().to_string();
         let tools = reg.catalogs.lock().expect("mcp catalogs").get_or_insert_with(id.clone(), || tools.into());
         let turn = window::WindowTurn::automatic(id.clone(), sid.to_owned(), run, store, dispatcher, limit)
@@ -637,19 +637,14 @@ impl AgyMcpServer {
         (PinnedBridgeCatalog { id, tools }, Some(Arc::new(turn)))
     }
 
-    pub(crate) fn pin_claude_window(&self, session: &str, base: &PinnedBridgeCatalog, enable_mistake_notes: bool) -> Option<(String, bool)> {
+    pub(crate) fn pin_claude_window(&self, session: &str, base: &PinnedBridgeCatalog, enable_mistake_notes: bool, numbered_experience: bool)
+        -> Option<(String, bool)> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
         let reg = sessions.get(session).filter(|r| r.actor.is_some() && r.window_access())?;
-        let has_window = base.tools.iter().any(|t| t["name"] == "ledger_append");
-        let has_mistake_trial = base.tools.iter().any(|t| t["name"] == window::MISTAKE_TOOL);
         let mistake_trial = reg.mistake_trial_allowed(enable_mistake_notes);
-        if has_window && has_mistake_trial == mistake_trial {
+        let Some(tools) = window::claude_catalog(&base.tools, mistake_trial, numbered_experience) else {
             return Some((base.id.clone(), mistake_trial)); // Fork already has the exact SDK directory.
-        }
-        let mut tools: Vec<_> = base.tools.iter()
-            .filter(|t| t["name"] != window::MISTAKE_TOOL).cloned().collect();
-        if !has_window { tools.extend(window::definitions()); }
-        if mistake_trial { tools.push(window::mistake_definition()); }
+        };
         let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize SDK catalog")).to_hex().to_string();
         reg.catalogs.lock().expect("mcp catalogs").get_or_insert_with(id.clone(), || tools.into());
         Some((id, mistake_trial))

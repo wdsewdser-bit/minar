@@ -37,6 +37,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     compact_edit_ack: false,
     object_object_hint: false,
     edit_by_string: false,
+    numbered_experience: false,
     image_ttl_turns: 3,
     handoff_soft_remind_percent: null,
     handoff_force_percent: null,
@@ -70,6 +71,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     compact_edit_ack: false,
     object_object_hint: false,
     edit_by_string: false,
+    numbered_experience: false,
     image_ttl_turns: 3,
     handoff_soft_remind_percent: null,
     handoff_force_percent: null,
@@ -103,6 +105,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     compact_edit_ack: false,
     object_object_hint: false,
     edit_by_string: false,
+    numbered_experience: false,
     image_ttl_turns: 3,
     handoff_soft_remind_percent: null,
     handoff_force_percent: null,
@@ -398,6 +401,14 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
     group: "experimental",
     category: "experimental",
   },
+  {
+    key: "numbered_experience",
+    zh: "经验逐条编号保存",
+    en: "Numbered Experience Notes",
+    descZh: "换窗时的工作经验由程序逐条原样保存并编号，助手只增删，不再每次整段重写。",
+    group: "experimental",
+    category: "experimental",
+  },
 ];
 
 export const TIER_ORDER: Tier[] = ["low", "med", "high", "xhigh"];
@@ -458,6 +469,7 @@ export function normalizeFeatures(raw: Partial<HarnessFeatures>): HarnessFeature
     compact_edit_ack: raw.compact_edit_ack ?? false,
     object_object_hint: raw.object_object_hint ?? false,
     edit_by_string: raw.edit_by_string ?? false,
+    numbered_experience: raw.numbered_experience ?? false,
     image_ttl_turns: imageTtl,
     handoff_soft_remind_percent: softRemind,
     handoff_force_percent: forcePercent,

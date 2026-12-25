@@ -1065,7 +1065,7 @@ impl ProviderRegistry {
                 let mut window_catalog = None;
                 let window_features = features.as_ref().filter(|f| !interactive && f.enable_claude_in_turn_handoff && f.enable_skeletal_handoff && (agent_turn || auto_handoff.is_some()));
                 let window = if let Some(window_features) = window_features {
-                    agy_mcp.pin_claude_window(&session_id, &catalog, global_mistake_notes).map(|(id, mistake_trial)| {
+                    agy_mcp.pin_claude_window(&session_id, &catalog, global_mistake_notes, window_features.numbered_experience).map(|(id, mistake_trial)| {
                         window_catalog = agy_mcp.pinned_catalog(&session_id, &id);
                         crate::agy_mcp::window::WindowTurn::new(id, session_id.clone(), run_id_ev.clone(), entry.kind.clone(),
                             resume_store.as_ref().expect("features require store").clone(), dispatcher.clone(), context_window)

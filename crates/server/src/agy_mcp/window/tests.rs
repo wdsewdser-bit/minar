@@ -150,7 +150,7 @@ fn ledger_latest_ranks_only_latest_state_and_keeps_the_existing_cap() {
 
 #[test]
 fn ledger_schema_advertises_the_validator_utf8_byte_boundaries() {
-    let schema = definitions().into_iter().find(|tool| tool["name"] == "ledger_append").unwrap();
+    let schema = definitions(false).into_iter().find(|tool| tool["name"] == "ledger_append").unwrap();
     let props = &schema["inputSchema"]["properties"];
     let valid = json!({
         "task_id": "t", "title": "Work", "status": "in_progress", "text": "progress",
@@ -741,7 +741,7 @@ async fn history_mcp_missing_seq_only_suggests_readable_ids_in_this_session() {
 
 #[test]
 fn history_page_schema_and_errors_do_not_fall_back_to_unbounded_reads() {
-    let schema = definitions().into_iter().find(|tool| tool["name"] == "history").unwrap();
+    let schema = definitions(false).into_iter().find(|tool| tool["name"] == "history").unwrap();
     let props = &schema["inputSchema"]["properties"];
     assert!(schema["description"].as_str().unwrap().contains("literal substring"));
     assert_eq!(props["max_bytes"]["maximum"], HISTORY_PAGE_BYTES);
@@ -1076,9 +1076,108 @@ async fn handoff_shows_standing_verbatim_before_next_step_and_omits_it_when_abse
 
 #[test]
 fn standing_block_is_counted_in_first_request_metrics() {
-    let (prompt, metrics) = prepare_prompt_with_standing(["request", "tower", "[]", "", "[]"], "keep X", None, 0);
-    assert!(prompt.contains("keep X"));
+    let (prompt, metrics) = prepare_prompt_with_standing(["request", "tower", "[]", "", "[]"], "keep X", "E1 batch reads", None, 0);
+    assert!(prompt.contains("keep X\n\nE1 batch reads"));
     assert_eq!(metrics.unwrap().text_utf8_bytes, prompt.len() as u64);
+}
+
+#[test]
+fn numbered_experience_replaces_work_style_only_when_enabled() {
+    let (off, on) = (json!(definitions(false)).to_string(), json!(definitions(true)).to_string());
+    assert!(off.contains("work_style") && !off.contains("experience.") && !off.contains("\"experience\""));
+    assert!(on.contains("\"experience\"") && !on.contains("work_style") && on.contains("add to experience what the next window"), "{on}");
+    let base = vec![json!({"name":"run_code"})];
+    let names = |tools: &[Value]| tools.iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let plain = claude_catalog(&base, false, false).unwrap();
+    assert_eq!(names(&plain), ["run_code", "context", "ledger_append", "ledger_read", "history"]);
+    assert!(claude_catalog(&plain, false, false).is_none(), "a fork keeps the exact catalog");
+    let numbered = claude_catalog(&plain, false, true).unwrap();
+    assert_eq!(names(&numbered), names(&plain));
+    assert_eq!(numbered, claude_catalog(&base, false, true).unwrap());
+    assert!(claude_catalog(&numbered, false, true).is_none());
+    assert_eq!(names(&claude_catalog(&numbered, true, true).unwrap()).last().unwrap(), MISTAKE_TOOL);
+}
+
+#[tokio::test]
+async fn numbered_experience_keeps_words_and_changes_only_by_number() {
+    let (_dir, mut turn, reg, finish) = active_window_fixture().await;
+    let entry = |experience: Value| json!({"task_id":"task","title":"Work","status":"in_progress","text":"Ready","next_step":"Verify","experience":experience});
+    let count = |turn: &WindowTurn, kind: &str| turn.store.read_with(|c| Ok(c.query_row(
+        "SELECT COUNT(*) FROM event WHERE type=?1", [kind], |r| r.get::<_, i64>(0))?)).unwrap();
+    // Off: not a field of ledger_append, and nothing is stored.
+    assert!(turn.execute_tool(&reg, "ledger_append", entry(json!({"add":["x"]}))).await.unwrap_err().contains("experience"));
+    turn.numbered_experience = true;
+    let target = "cargo test 要先设 CARGO_TARGET_DIR；否则会全部重编。\n改完再跑。";
+    let first = turn.execute_tool(&reg, "ledger_append", entry(json!({"add":["读 20 个文件约 30KB", target]}))).await.unwrap();
+    assert_eq!(first["experience"], json!({"kept":2,"numbers":[1,2]}));
+    // Correct E1, confirm E2 by the name it is shown under, repeat its words, and name one that does not exist.
+    let second = turn.execute_tool(&reg, "ledger_append", entry(json!({"add":["读 20 个文件约 60KB", target],"drop":[1],"used":["E2",9]}))).await.unwrap();
+    assert_eq!(second["experience"], json!({"kept":2,"numbers":[3,2],"unknown":[9]}));
+    let section = turn.experience().unwrap().section();
+    assert!(section.ends_with(&format!("\nE3 读 20 个文件约 60KB\nE2 {}", target.replace('\n', "\n  "))), "{section}");
+    // Nothing to change, nothing written.
+    let events = count(&turn, experience::EVENT);
+    let idle = turn.execute_tool(&reg, "ledger_append", entry(json!({"add":[" "],"drop":[],"used":[]}))).await.unwrap();
+    assert!(idle.get("experience").is_none());
+    turn.execute_tool(&reg, "ledger_append", entry(Value::Null)).await.unwrap();
+    // A note that is too long refuses the whole call.
+    let ledgers = count(&turn, "context.bridge_ledger");
+    let long = turn.execute_tool(&reg, "ledger_append", entry(json!({"add":["ok", "长".repeat(201)]}))).await.unwrap_err();
+    assert!(long.contains("experience.add[1] is 603 UTF-8 bytes; maximum is 600"), "{long}");
+    let many = turn.execute_tool(&reg, "ledger_append", entry(json!({"add":vec!["y".repeat(600); 11]}))).await.unwrap_err();
+    assert!(many.contains("maximum is 6000 bytes per call"), "{many}");
+    assert!(turn.execute_tool(&reg, "ledger_append", entry(json!({"keep":[1]}))).await.unwrap_err().contains("unknown field"));
+    assert_eq!((count(&turn, experience::EVENT), count(&turn, "context.bridge_ledger")), (events, ledgers));
+    // Notes pushed out of view stay searchable, and using one brings it back.
+    for part in 0..2 {
+        let add: Vec<String> = (0..9).map(|i| format!("filler {part}{i} {}", "z".repeat(580))).collect();
+        turn.execute_tool(&reg, "ledger_append", entry(json!({"add":add}))).await.unwrap();
+    }
+    let section = turn.experience().unwrap().section();
+    // Room left by the long ones goes to a shorter, older note.
+    assert!(section.contains("\nE21 filler 18") && section.contains("\nE3 ") && !section.contains("\nE2 ") && section.contains("(9 more not shown."), "{section}");
+    let found = turn.execute_tool(&reg, "ledger_read", json!({"experience":"重编 cargo_target_dir"})).await.unwrap();
+    assert_eq!(found, json!({"experience":[{"n":2,"text":target}],"matches":1,"kept":20}));
+    assert_eq!(turn.execute_tool(&reg, "ledger_read", json!({"experience":"E3"})).await.unwrap()["experience"][0]["n"], 3);
+    assert_eq!(turn.execute_tool(&reg, "ledger_read", json!({"experience":"nowhere"})).await.unwrap()["matches"], 0);
+    // A dropped number is never given out again.
+    let back = turn.execute_tool(&reg, "ledger_append", entry(json!({"add":["新的一条"],"drop":[21],"used":[2]}))).await.unwrap();
+    assert_eq!(back["experience"]["numbers"], json!([22]));
+    let read = turn.execute_tool(&reg, "ledger_read", json!({"task_id":"","experience":""})).await.unwrap();
+    assert_eq!(read["entries"].as_array().unwrap().len(), 1);
+    assert!(read["experience"].as_str().unwrap().contains("\nE22 新的一条\nE2 cargo test"), "{read}");
+    finish.await;
+}
+
+#[tokio::test]
+async fn numbered_experience_takes_over_a_stored_paragraph_once_and_travels_in_both_handoffs() {
+    ECONOMIC_OVERRIDE.with(|c| c.set(Some(true)));
+    let (_dir, mut turn, reg, finish) = active_window_fixture().await;
+    turn.limit = 256_000;
+    turn.observe(&json!({"native":"old","request":"m","tokens":100_000})).await.unwrap();
+    let mut entry = json!({"task_id":"task","title":"Work","status":"in_progress","text":"Ready","next_step":"Verify","standing":"RULES","work_style":"Batch reads; run tests last."});
+    turn.execute_tool(&reg, "ledger_append", entry.clone()).await.unwrap();
+    turn.numbered_experience = true;
+    entry.as_object_mut().unwrap().remove("work_style");
+    let taken = turn.execute_tool(&reg, "ledger_append", entry.clone()).await.unwrap();
+    assert_eq!(taken["experience"], json!({"kept":1,"numbers":[1]}));
+    assert!(turn.entries(Some("task")).unwrap()[0].get("work_style").is_none());
+    entry["experience"] = json!({"add":["Tests take 160 s."]});
+    turn.execute_tool(&reg, "ledger_append", entry.clone()).await.unwrap();
+    let native = turn.handoff_prompt(&reg, &[]).await.unwrap();
+    let bridge = turn.prepare(&reg, &json!({"native":"old"})).await.unwrap()["prompt"].as_str().unwrap().to_owned();
+    for prompt in [native, bridge] {
+        let at = prompt.find("\nE2 Tests take 160 s.\nE1 Batch reads; run tests last.").expect(&prompt);
+        assert!(prompt.find("RULES").unwrap() < at && at < prompt.find("Task ledger (latest per task)").unwrap());
+        assert_eq!(prompt.matches("Batch reads").count(), 1, "{prompt}");
+    }
+    // Dropped for good, although older entries still hold the paragraph.
+    entry["experience"] = json!({"drop":[1]});
+    turn.execute_tool(&reg, "ledger_append", entry.clone()).await.unwrap();
+    entry.as_object_mut().unwrap().remove("experience");
+    assert!(turn.execute_tool(&reg, "ledger_append", entry).await.unwrap().get("experience").is_none());
+    assert!(!turn.experience().unwrap().section().contains("Batch reads"));
+    finish.await;
 }
 
 #[test]
@@ -1671,7 +1770,7 @@ fn mistake_trial_supports_dispatch_and_team_root_but_not_workers() {
     reg.team_lead = false;
     reg.is_subagent = true;
     assert!(!reg.mistake_trial_allowed(true));
-    assert!(definitions().iter().all(|def| def["name"] != MISTAKE_TOOL));
+    assert!(definitions(false).iter().all(|def| def["name"] != MISTAKE_TOOL));
     assert_eq!(mistake_definition()["name"], MISTAKE_TOOL);
 }
 
@@ -1794,10 +1893,10 @@ async fn automatic_window_mistake_note_persists_ledger_and_exposes_on_agy() {
     assert_eq!(saved, vec![("reasoning".to_owned(), format!("[mistake_note] {note}"))]);
     // Verify extend_automatic includes mistake_note when enabled and excludes when disabled.
     let mut tools_on = Vec::new();
-    extend_automatic(&mut tools_on, "parameters", true, false);
+    extend_automatic(&mut tools_on, "parameters", true, false, false);
     assert!(tools_on.iter().any(|t| t["name"] == MISTAKE_TOOL && t["parameters"]["type"] == "object"));
     let mut tools_off = Vec::new();
-    extend_automatic(&mut tools_off, "parameters", false, false);
+    extend_automatic(&mut tools_off, "parameters", false, false, false);
     assert!(tools_off.iter().all(|t| t["name"] != MISTAKE_TOOL));
     let _ = (base, &mut reg);
     finish.await;
