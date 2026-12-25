@@ -18,7 +18,7 @@ async fn the_printed_link_lets_a_phone_in_and_the_saved_address_keeps_it_in() {
     });
     server.listens_on(entry);
     let log = server.says("/#p=");
-    assert!(log.contains(&format!("Harness LAN entry / 手机入口: http://{entry}")), "{log}");
+    assert!(log.contains(&format!("Harness LAN entry: http://{entry}")), "{log}");
     assert!(!log.contains("#local="), "the log signs in whoever reads it");
 
     let with_key = json!({"code_or_token": server.key(), "label": "phone", "client_kind": "web"}).to_string();

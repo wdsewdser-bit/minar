@@ -206,7 +206,7 @@ impl ChatGptSession {
             }
             let next = accounts.alternate(current, now).cloned().ok_or_else(|| accounts.all_cooling(now))?;
             if current.needs_login.load(Ordering::Acquire) {
-                eprintln!("[chatgpt] 当前账号需要重新登录，已跳过并切换至可用账号");
+                eprintln!("[chatgpt] The current account must log in again; another account is used");
             }
             let index = (accounts.active.as_ref() == Some(&bound.record.key)).then(|| {
                 let mut index = accounts.index();

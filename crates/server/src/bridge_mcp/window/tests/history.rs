@@ -191,7 +191,7 @@ async fn history_mcp_missing_seq_only_suggests_readable_ids_in_this_session() {
 
 #[test]
 fn history_page_schema_and_errors_do_not_fall_back_to_unbounded_reads() {
-    let schema = definitions().into_iter().find(|tool| tool["name"] == "history").unwrap();
+    let schema = definitions(false).into_iter().find(|tool| tool["name"] == "history").unwrap();
     let props = &schema["inputSchema"]["properties"];
     assert!(schema["description"].as_str().unwrap().contains("literal substring"));
     assert_eq!(props["max_bytes"]["maximum"], HISTORY_PAGE_BYTES);

@@ -132,7 +132,7 @@ async fn an_anthropic_service_without_a_model_list_keeps_the_configured_model() 
     assert_eq!(state["available"], true);
     assert_eq!(state["conversation_status"], "unverified");
     assert_eq!(state["models"], json!(["saved-model"]));
-    assert!(state["reason"].as_str().unwrap().contains("模型列表"));
+    assert!(state["reason"].as_str().unwrap().contains("model list was not found"));
     let requests = api.requests().await;
     for (request, path) in requests.iter().zip(["/proxy/anthropic/v1/models", "/v1/models", "/models"]) {
         assert!(request.starts_with(&format!("GET {path} ")), "{request}");
@@ -147,9 +147,9 @@ async fn an_anthropic_model_list_is_read_page_by_page() {
     const SAME_CURSOR: &str = r#"{"data":[{"id":"second"}],"has_more":true,"last_id":"cursor-1"}"#;
     for (second, models, missing) in [
         (("200 OK", SECOND), json!(["first", "second"]), None),
-        (("500 Error", SECOND), json!(["first"]), Some("续页失败")),
-        (("200 OK", WITHOUT_CURSOR), json!(["first", "second"]), Some("缺少分页游标")),
-        (("200 OK", SAME_CURSOR), json!(["first", "second"]), Some("游标重复")),
+        (("500 Error", SECOND), json!(["first"]), Some("the next page could not be loaded")),
+        (("200 OK", WITHOUT_CURSOR), json!(["first", "second"]), Some("the cursor of the next page is missing")),
+        (("200 OK", SAME_CURSOR), json!(["first", "second"]), Some("a repeated cursor")),
     ] {
         let api = ScriptedApi::new(vec![FIRST, second]).await;
         let p = ProviderConfig {
@@ -238,16 +238,16 @@ async fn a_workbuddy_bridge_that_does_not_run_is_named() {
     };
     let status = inspect(&p).await;
     assert_eq!(status["available"], false);
-    assert!(status["reason"].as_str().unwrap().contains("不可用：workbuddy 桥接未启动"));
+    assert!(status["reason"].as_str().unwrap().contains("Not available: the workbuddy bridge is not running"));
 }
 
 #[test]
 fn agy_is_ready_with_a_login_and_a_slow_answer_is_no_missing_login() {
     assert_eq!(agy_login_reason(true, true, false), None);
-    assert!(agy_login_reason(true, false, false).unwrap().contains("凭证不存在"));
+    assert!(agy_login_reason(true, false, false).unwrap().contains("no credentials"));
     let timeout = agy_login_reason(false, true, true).unwrap();
-    assert!(timeout.contains("超时"));
-    assert!(!timeout.contains("登录"));
+    assert!(timeout.contains("timed out"));
+    assert!(!timeout.contains("login"));
 }
 
 #[test]
@@ -347,21 +347,24 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)
 }
 
 #[test]
-fn agy_models_command_failure_returns_chinese_error() {
+fn a_failed_agy_models_command_says_why() {
     let spawn_err = agy_models_from(Err("agy not found".to_owned()));
     let err_msg = spawn_err.unwrap_err();
-    assert!(err_msg.contains("不可用"), "expected Chinese error, got: {err_msg}");
+    assert!(err_msg.contains("not available"), "{err_msg}");
 
     // With and without the note that the program could not be stopped.
-    for reason in [CLI_PROBE_TIMEOUT.to_owned(), format!("{CLI_PROBE_TIMEOUT}；进程树清理未确认")] {
-        assert!(agy_models_from(Err(reason)).unwrap_err().contains("拉取超时"));
+    for reason in [
+        CLI_PROBE_TIMEOUT.to_owned(),
+        format!("{CLI_PROBE_TIMEOUT}; it is not confirmed that all its processes have ended"),
+    ] {
+        assert!(agy_models_from(Err(reason)).unwrap_err().contains("Reading the AGY models timed out"));
     }
 
     let empty_err = agy_models_from(Ok(CliProbeOutput {
         status: std::process::ExitStatus::default(),
         stdout: b"claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n".to_vec(),
     }));
-    assert!(empty_err.unwrap_err().contains("未发现 gemini-4"));
+    assert!(empty_err.unwrap_err().contains("no gemini-4 model"));
 }
 
 #[tokio::test]

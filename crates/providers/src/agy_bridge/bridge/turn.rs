@@ -141,10 +141,10 @@ impl RunningTurn {
         let model = &self.turn.model_id;
         let reset_time = quota.and_then(|quota| quota.bucket_for_model(model).usable_again_at().map(str::to_owned));
         let hint = if limited.had_side_effects && !limited.killed {
-            let tool = limited.last_tool.clone().unwrap_or_else(|| "无".to_owned());
+            let tool = limited.last_tool.clone().unwrap_or_else(|| "none".to_owned());
             self.turn.interrupted(limited.last_tool);
             format!(
-                "；本回合已执行工具步骤（最后活跃工具 {tool}），未自动重放原任务，下一回合将按「上一回合被中断」续接"
+                "; tools had already run in this turn (last: {tool}), so the task is not sent again by itself and the next turn goes on after the interruption"
             )
         } else {
             String::new()
@@ -271,5 +271,5 @@ impl AgyBridge {
 
 /// The program did not do its part in time.
 fn timed_out(what: &str) -> ProviderError {
-    ProviderError::Transport { message: format!("AGY_TIMEOUT: {what}，可重试"), retryable: true }
+    ProviderError::Transport { message: format!("AGY_TIMEOUT: {what}; it can be tried again"), retryable: true }
 }

@@ -79,7 +79,7 @@ pub(in crate::runtime_bridge) fn insert_child_session(
     let created = json!({
         "session_id": sid,
         "parent_session_id": parent,
-        "title": "子代理",
+        "title": "Subagent",
         "baseline_tier": run.tier,
         "active_tier": run.tier,
         "backend": run.provider,
@@ -102,7 +102,7 @@ pub(in crate::runtime_bridge) fn insert_child_session(
         let inserted = tx.execute(
             "INSERT INTO session (id,workspace_id,title,baseline_tier,active_tier,backend_id,model_id,
                 features_json,policy_json,settings_json,current_thinking,state,created_at_ms,updated_at_ms,parent_session_id)
-             SELECT ?1,workspace_id,'子代理',?2,?2,?3,?4,?5,policy_json,?6,?7,'idle',?8,?8,id
+             SELECT ?1,workspace_id,'Subagent',?2,?2,?3,?4,?5,policy_json,?6,?7,'idle',?8,?8,id
              FROM session WHERE id=?9 AND state<>'deleted' AND (parent_session_id IS NULL OR
                 (?10 AND EXISTS(SELECT 1 FROM team_cards WHERE child=?9 AND kind='lead' AND state='running')))",
             (&sid, tier, &provider, &model, &features, &settings, thinking, now, &parent, member),
@@ -222,15 +222,18 @@ pub(in crate::runtime_bridge) fn lookup_resumable_child(
 
 /// An id stands for itself. A name is that of a child with a row, or the one made up for a child without.
 fn child_id(c: &Connection, parent: &str, selector: &str) -> Stored<String> {
+    // How such a name began before 1.0.
+    let now = selector.strip_prefix("旧子代理#").map(|id| format!("old-subagent#{id}"));
+    let selector = now.as_deref().unwrap_or(selector);
     Ok(c.query_row(
         "SELECT COALESCE(
             (SELECT id FROM session WHERE id=?1),
             (SELECT id FROM session WHERE parent_session_id=?2 AND state<>'deleted'
-             AND COALESCE(json_extract(settings_json,'$.subagent_name'), '旧子代理#' || substr(id,-12))=?1 COLLATE NOCASE
+             AND COALESCE(json_extract(settings_json,'$.subagent_name'), 'old-subagent#' || substr(id,-12))=?1 COLLATE NOCASE
              ORDER BY created_at_ms, rowid LIMIT 1),
             (SELECT json_extract(payload_json,'$.child_id') FROM event
              WHERE stream_id=?2 AND type='subagent.started'
-               AND ?1='旧子代理#' || substr(json_extract(payload_json,'$.child_id'),-12)
+               AND ?1='old-subagent#' || substr(json_extract(payload_json,'$.child_id'),-12)
              ORDER BY seq LIMIT 1),
             ?1)",
         (selector, parent),

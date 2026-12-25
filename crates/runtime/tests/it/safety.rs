@@ -141,7 +141,7 @@ async fn bridge_safety_block_switches_to_a_new_window_then_retry_succeeds() {
     assert_eq!(out.assistant_text, "continued");
     assert_eq!(warning_codes_of(&out.events), vec!["SAFETY_BLOCK_RETRY"]);
     assert!(out.events.iter().any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. }
-        if message.contains("（分类：cyber），已切换新窗口后重试（第 1 次）") && message.contains("(category: cyber)"))));
+        if message.contains("(category: cyber); it is tried again in a new window (attempt 1)"))));
     assert_eq!(backend.recorded_requests().len(), 3);
     assert_eq!(tools.executed_calls().len(), 1);
     assert_eq!(out.tool_outputs[0].output, "first result");
@@ -210,7 +210,7 @@ async fn assert_safety_retry_stops_in_new_window(mut blocked: FakeStepScript) {
     assert_eq!(backend.recorded_requests().len(), 2);
     assert_eq!(warning_codes_of(&out.events), vec!["SAFETY_BLOCK_RETRY", "SAFETY_BLOCK_RETRY_EXHAUSTED"]);
     assert!(out.events.iter().any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. }
-        if message.contains("新窗口仍被拦截") && message.contains("，已停止；"))));
+        if message.starts_with("Still blocked in the new window") && message.contains("; stopped."))));
     handle.shutdown().await.unwrap();
 }
 
@@ -266,7 +266,7 @@ async fn safety_block_retries_without_running_blocked_tools_and_the_model_contin
     assert!(outcome
         .events
         .iter()
-        .any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. } if message.contains("第 1 次"))));
+        .any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. } if message.contains("(attempt 1)"))));
     let second = &backend.recorded_requests()[1];
     let blocks: Vec<&harness_types::Block> = second.messages.iter().flat_map(|m| m.blocks.iter()).collect();
     assert!(blocks.iter().any(|b| matches!(b, harness_types::Block::HarnessNote { source, text } if source == "safety_block" && text.contains("report_safety_block"))), "retry notice must reach the model");
@@ -314,7 +314,7 @@ async fn consecutive_safety_blocks_stop_after_the_retry_limit_and_reset_on_a_new
     let codes = warning_codes(&outcome.events);
     assert_eq!(codes.iter().filter(|c| *c == "SAFETY_BLOCK_RETRY").count(), limit);
     assert_eq!(codes.last().map(String::as_str), Some("SAFETY_BLOCK_RETRY_EXHAUSTED"));
-    assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. } if message.contains(&format!("连续被拦截 {} 次，已停止自动重试", limit + 1)))));
+    assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. } if message.contains(&format!("Blocked {} times in a row; it is not tried again", limit + 1)))));
     assert!(tools.executed_calls().is_empty());
     let next = actor.submit_turn(TurnRequest::new("again")).await.unwrap();
     assert_eq!(next.assistant_text, "fresh");
@@ -375,7 +375,7 @@ async fn a_refusal_on_a_client_ends_the_turn_where_the_session_never_changes_its
         assert_eq!(backend.safety_window_arms(), 0, "{channel:?}");
         assert_eq!(warning_codes(&outcome.events), ["SAFETY_BLOCK_RETRY_EXHAUSTED"], "{channel:?}");
         assert!(outcome.events.iter().any(
-            |e| matches!(e, PersistentEvent::ProviderWarning { message, .. } if message.contains("无法切换新窗口"))
+            |e| matches!(e, PersistentEvent::ProviderWarning { message, .. } if message.contains("no new window can be opened"))
         ));
     }
 }
@@ -495,7 +495,7 @@ async fn a_block_that_comes_as_an_error_only_drops_the_step_where_the_actor_owns
         assert_eq!(warning_codes(&out.events), ["SAFETY_BLOCK_RETRY"], "{channel:?}");
         let names_it = out.events.iter().any(|e| {
             matches!(e, PersistentEvent::ProviderWarning { message, .. }
-            if message.contains("（分类：cyber），已丢弃"))
+            if message.contains("(category: cyber); that step was dropped"))
         });
         assert_eq!(names_it, message == SAFEGUARDS, "{channel:?}");
         assert_eq!(backend.safety_window_arms(), 0, "{channel:?} has no native window to leave");

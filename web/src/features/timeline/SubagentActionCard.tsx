@@ -1,6 +1,7 @@
 import { createMemo, Show } from "solid-js";
 import { KeyedFor } from "../../components/KeyedFor.tsx";
 import { Markdown } from "../../components/Markdown.tsx";
+import { serverText } from "../../i18n/serverText.ts";
 import { t } from "../../i18n/translate.ts";
 import { messageLabel, stateLabel } from "../../lib/labels.ts";
 import { asStr } from "../../lib/text.ts";
@@ -100,7 +101,7 @@ export function SubagentActionCard(props: { tool: ToolData; action: string; now:
             {(child) => (
               <div class="subagent-section">
                 <strong>{`${child().name} · ${child().label}`}</strong>
-                <Show when={child().reason}>{(reason) => <p>{reason()}</p>}</Show>
+                <Show when={child().reason}>{(reason) => <p>{serverText(reason())}</p>}</Show>
                 <Show when={child().report}>
                   {(report) => (
                     <details class="nested">

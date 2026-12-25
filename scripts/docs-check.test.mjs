@@ -159,7 +159,8 @@ test("headings, code, tables and code spans are the same in both languages", (t)
 });
 
 test("each page has the labels of the web interface in its own language", (t) => {
-  const texts = 'export const common = {\n  Save: "保存",\n  "Save as {name}": "存为 {name}",\n};\n';
+  const texts =
+    '// {name} stands for a name.\nexport const common = {\n  Save: "保存",\n  "Save as {name}": "存为 {name}",\n};\n';
   const finding = (english, chinese) =>
     changed(t, ["`保存`", english], ["`保存`", chinese], { "web/src/i18n/zh/common.ts": texts });
   assert.deepEqual(finding("`Save`", "`保存`"), []);

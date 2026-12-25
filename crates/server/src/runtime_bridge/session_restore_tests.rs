@@ -106,7 +106,7 @@ async fn a_session_that_cannot_resume_does_not_keep_the_others_parked() {
     .unwrap();
     broken.shutdown().await.unwrap();
 
-    let error = f.service.hot_resume_native(71, None, Some("[部署 71] 已切换到 next。")).await.unwrap_err();
+    let error = f.service.hot_resume_native(71, None, Some("[Deployment 71] Switched to next.")).await.unwrap_err();
     assert!(error.contains(broken_sid.as_str()), "the failing session is named: {error}");
     f.finalized(parked_sid).await;
 }

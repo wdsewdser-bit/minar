@@ -94,7 +94,7 @@ impl SessionToolRunner {
         let given = |key: &str| input[key].as_str().map(str::to_owned);
         let trigger_reason = given("trigger_reason").or_else(|| {
             if request.automatic {
-                return Some("连续工具失败自动触发只读诊断".to_owned());
+                return Some("Several tools failed in a row: a read-only diagnosis was started".to_owned());
             }
             given("rationale").or_else(|| resumed.as_ref().and_then(|child| child.trigger_reason.clone()))
         });

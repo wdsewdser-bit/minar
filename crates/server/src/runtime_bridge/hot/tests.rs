@@ -186,7 +186,7 @@ async fn bound(f: &Fixture) -> (Arc<RuntimeService>, Vec<u8>) {
 /// Send the verdict that lets the parked turns go on.
 async fn resume(f: &Fixture, new: &RuntimeService) -> Hot<()> {
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "finished after the switch".into() }]);
-    new.hot_resume_native(DEPLOY, None, Some("[部署 71] 已切换到 next。")).await
+    new.hot_resume_native(DEPLOY, None, Some("[Deployment 71] Switched to next.")).await
 }
 
 /// The other turn finishes in the new brain, and the lost one leaves a session that still works.
@@ -228,7 +228,7 @@ async fn hot_switch_ends_only_the_turn_whose_response_is_lost() {
     until("the lost turn ends", || !f.events(&lost, "run.finished").is_empty()).await;
     let end = &f.events(&lost, "run.finished")[0];
     assert_eq!(end["status"], "failed");
-    assert!(end["reason"].as_str().unwrap().contains("热切换后没能接上这个回合"), "{end}");
+    assert!(end["reason"].as_str().unwrap().contains("could not be taken over after the hot switch"), "{end}");
     resume(&f, &new).await.unwrap();
     assert_only_one_turn_ended(&f, &new, &kept, &lost).await;
 }
@@ -245,7 +245,7 @@ async fn hot_switch_closes_the_run_that_its_session_refuses() {
 
     let end = &f.events(&refused, "run.finished")[0];
     assert_eq!((&end["status"], &end["retryable"]), (&json!("cancelled"), &json!(true)));
-    assert_eq!(end["reason"], "热切换后无法接管，可重试");
+    assert_eq!(end["reason"], "The turn could not be taken over after the hot switch; it can be tried again");
     let error = resume(&f, &new).await.unwrap_err();
     assert!(error.contains(&refused) && !error.contains(&kept), "only the broken session is named: {error}");
     assert_only_one_turn_ended(&f, &new, &kept, &refused).await;

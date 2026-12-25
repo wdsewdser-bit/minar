@@ -586,7 +586,7 @@ async fn context_and_provider_class_queries() {
     assert_eq!(crate::usage::provider_class("agy"), "agy");
     let gpt = value["quota_buckets"].as_array().unwrap().iter().find(|b| b["provider_id"] == "chatgpt").unwrap();
     assert!(gpt["five_hour"]["used_percent"].is_null());
-    assert_eq!(gpt["unavailable_reason"], "暂无数据");
+    assert_eq!(gpt["unavailable_reason"], "No data yet");
     f.shutdown().await;
 }
 

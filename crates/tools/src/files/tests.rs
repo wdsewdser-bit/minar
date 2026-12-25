@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use harness_types::RejectionCode;
-use serde_json::json;
+use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use super::atomic::{atomic_write_bytes, atomic_write_bytes_cas};
@@ -68,18 +68,34 @@ fn string_edit_contract_failure_overlap_and_mixed_eol() {
     assert!(bad_line.is_err());
     assert_eq!(fs::read(tmp.path().join("m.py")).unwrap(), initial);
 
-    // 2. Two separate strings in one line: both are found, but their line ranges overlap, so the edit is refused.
+    // 2. Two separate strings in one line can change together, in any order and side by side; only edits of the
+    // same text overlap.
     fs::write(tmp.path().join("o.py"), b"x = 1; y = 2\n").unwrap();
-    let (h, r) = resolve_edit_args(
-        tmp.path(),
-        "o.py",
-        json!([{"old": "x = 1", "new": "x = 9"}, {"old": "y = 2", "new": "y = 8"}]),
-        None,
-        true,
-    )
-    .unwrap();
-    let err = prepare_edit(tmp.path(), "o.py", h, &r).unwrap_err();
-    assert!(err.to_string().contains("overlapping"), "{err}");
+    let edit = |edits: Value| {
+        let (h, r) = resolve_edit_args(tmp.path(), "o.py", edits, None, true).unwrap();
+        prepare_edit(tmp.path(), "o.py", h, &r).map(|p| String::from_utf8(p.after_bytes).unwrap())
+    };
+    let swapped = json!([{"old": "y = 2", "new": "y = 8"}, {"old": "x = 1", "new": "x = 9"}]);
+    assert_eq!(edit(swapped).unwrap(), "x = 9; y = 8\n");
+    let side_by_side = json!([{"old": "x = 1;", "new": "x = 9,"}, {"old": " y = 2", "new": ""}]);
+    assert_eq!(edit(side_by_side).unwrap(), "x = 9,\n");
+    for same in [
+        json!([{"old": "x = 1; y", "new": "a"}, {"old": "y = 2", "new": "b"}]),
+        json!([{"old": "x = 1", "new": "a"}, {"old": "x = 1", "new": "b"}]),
+    ] {
+        let err = edit(same).unwrap_err();
+        assert!(err.to_string().contains("overlapping edits: lines [1, 1] and [1, 1]"), "{err}");
+    }
+    // The line ranges of numbered hunks may touch as long as their anchors do not; in a CRLF file a hunk over
+    // several lines counts by its place in the original text too.
+    fs::write(tmp.path().join("w.py"), b"a\r\nb; c\r\nd\r\n").unwrap();
+    let (_, r) = compute_blake3(b"a\r\nb; c\r\nd\r\n");
+    let hunks = vec![
+        EditHunk { start: 1, end: 3, old_anchor: "c\nd".into(), new_text: "C\nD".into() },
+        EditHunk { start: 1, end: 2, old_anchor: "a\nb".into(), new_text: "A\nB".into() },
+    ];
+    let out = prepare_edit(tmp.path(), "w.py", hunks, &r).unwrap().after_bytes;
+    assert_eq!(out, b"A\r\nB; C\r\nD\r\n".to_vec());
 
     // 3. Mixed CRLF and LF: only the match changes, every other byte stays as it is.
     let mixed: &[u8] = b"a\r\nb\nc = 1\r\nd\ne\r\n";
@@ -106,6 +122,20 @@ fn string_edit_contract_failure_overlap_and_mixed_eol() {
     let (h, _) =
         resolve_edit_args(tmp.path(), "z.md", json!([{"old": "第一行。\n", "new": "x\n"}]), None, true).unwrap();
     assert_eq!((h[0].start, h[0].end), (2, 2));
+}
+
+#[test]
+fn crlf_anchor_starting_with_a_newline_replaces_the_whole_line_break() {
+    let tmp = TempDir::new().expect("tempdir");
+    let edit = |before: &[u8], new: &str| {
+        fs::write(tmp.path().join("n.py"), before).unwrap();
+        let (h, r) = resolve_edit_args(tmp.path(), "n.py", json!([{"old": "\nb", "new": new}]), None, true).unwrap();
+        String::from_utf8(prepare_edit(tmp.path(), "n.py", h, &r).unwrap().after_bytes).unwrap()
+    };
+    assert_eq!(edit(b"a\r\nb\r\nc\r\n", "\nB"), "a\r\nB\r\nc\r\n");
+    assert_eq!(edit(b"a\r\nb\r\nc\r\n", " b"), "a b\r\nc\r\n");
+    // Mixed line endings: the break at the match stays as it was.
+    assert_eq!(edit(b"a\r\nb\nc\n", "\nB"), "a\r\nB\nc\n");
 }
 
 #[test]
@@ -254,8 +284,13 @@ fn several_edits_apply_in_any_order_and_only_where_they_fit() {
     };
     // The last anchor ends with the file and stands on another line than the edit says.
     assert_eq!(edit(&[(3, 3, "c", "C\nC2"), (1, 1, "a", "A"), (2, 2, "d", "D")]).unwrap(), "A\nb\nC\nC2\nD");
+    // Both edits name line 2, and neither changes it.
+    assert_eq!(edit(&[(2, 3, "c", "x"), (1, 2, "a", "y")]).unwrap(), "y\nb\nx\nd");
     for (edits, reason) in [
-        (&[(2, 3, "c", "x"), (1, 2, "a", "y")][..], "overlapping edit ranges [1, 2] and [2, 3]"),
+        (
+            &[(2, 3, "b\nc", "x"), (1, 2, "a\nb", "y")][..],
+            "overlapping edits: lines [1, 2] and [2, 3] change the same text",
+        ),
         (&[], "edits must contain at least one edit hunk"),
         (
             &[(9, 9, "c\nz", "x")],

@@ -489,8 +489,7 @@ impl AgyStreamParser {
         if !self.saw_result {
             if is_signed_out(stderr) {
                 out.push(Err(ProviderError::AuthRequired {
-                    message: "AGY 未登录，请在设置里登录 AGY 账号 / AGY is signed out; sign in under Settings"
-                        .to_owned(),
+                    message: "AGY is signed out; sign in under Settings".to_owned(),
                 }));
                 return out;
             }

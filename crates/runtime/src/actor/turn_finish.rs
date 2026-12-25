@@ -288,9 +288,9 @@ where
         };
         if text.is_empty() {
             text = if failed {
-                "（上一回合失败，未完成。）"
+                "(The last turn failed and is not finished.)"
             } else {
-                "（上一回合已被取消，未完成。）"
+                "(The last turn was cancelled and is not finished.)"
             }
             .into();
         } else if api {

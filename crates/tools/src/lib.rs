@@ -125,15 +125,12 @@ fn store_error_text(err: &StoreError) -> String {
     const MIB: u64 = 1024 * 1024;
     match err {
         StoreError::StorageFull { available_bytes, required_bytes } => format!(
-            "文件操作未完成：数据盘空间不足（剩余 {} MB，本次需写入 {} KB，且须保留 {} MB）。重试无效，请先清理磁盘 / File operation incomplete: the data drive is low on space ({} MB free, {} KB to write, {} MB reserve). Retrying will not help until space is freed",
-            available_bytes / MIB,
-            required_bytes.div_ceil(1024),
-            harness_store::blobs::DEFAULT_FAIL_CLOSED_FREE_BYTES / MIB,
+            "The file operation was not finished: the data drive is low on space ({} MB free, {} KB to write, {} MB reserve). Trying again does not help until there is space",
             available_bytes / MIB,
             required_bytes.div_ceil(1024),
             harness_store::blobs::DEFAULT_FAIL_CLOSED_FREE_BYTES / MIB,
         ),
-        _ => "文件操作未完成：本地存储暂时出错，请保留会话并重试；仍失败时查看服务诊断 / File operation incomplete: local storage failed; retain the session and retry, or inspect server diagnostics".to_owned(),
+        _ => "The file operation was not finished: the local storage failed for a moment. Keep the session and try again; if it still fails, look at the diagnostics of the server".to_owned(),
     }
 }
 

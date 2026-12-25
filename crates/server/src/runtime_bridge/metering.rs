@@ -366,7 +366,7 @@ impl RuntimeService {
         match class {
             "agy" => Some(json!({
                 "state": "stopped",
-                "reason": reason("AGY 不支持已验证的无历史续期，已停用保活；禁止向原会话追加保活问答"),
+                "reason": reason("AGY has no proven way to keep the cache warm without adding to the conversation, so keep-alive is off; no questions are added to the session"),
                 "ttl_secs": cache.ttl_secs,
                 "ttl_source": "default",
                 "count": 0,
@@ -374,7 +374,7 @@ impl RuntimeService {
             })),
             "claude-bridge" if self.registry.claude_is_interactive() => Some(json!({
                 "state": "stopped",
-                "reason": reason("交互式 Claude CLI 无可验证的分叉保活，已停用"),
+                "reason": reason("The interactive Claude CLI has no proven keep-alive on a fork, so it is off"),
                 "ttl_secs": cache.ttl_secs,
                 "count": 0
             })),

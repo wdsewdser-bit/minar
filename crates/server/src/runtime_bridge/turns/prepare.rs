@@ -292,9 +292,9 @@ impl Preparation {
         let (direction, confidence, reason) = match decision {
             DecisionResult::Available(decision) => {
                 let reason = match decision.direction.as_deref() {
-                    Some("up") => "持续任务需要更深入推理",
-                    Some("down") => "难任务已结束且后续更简单",
-                    _ => "保持当前，避免短跟进误降",
+                    Some("up") => "The long task needs deeper thinking",
+                    Some("down") => "The hard part is done and the rest is simpler",
+                    _ => "Stays as it is, so that a short follow-up does not lower it",
                 };
                 (decision.direction, decision.confidence, reason.to_owned())
             }

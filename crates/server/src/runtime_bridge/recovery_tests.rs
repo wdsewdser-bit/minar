@@ -133,7 +133,7 @@ async fn cold_start_compensates_an_uncommitted_file_rewind() {
     assert!(err.to_string().contains("process disappeared before compensation"));
     assert!(!root.join("lost.txt").exists());
     // Scoped in-process recovery must not touch intents belonging to live rewind attempts.
-    f.service.recover_interrupted(Some(&sid), "用户停止").unwrap();
+    f.service.recover_interrupted(Some(&sid), "Stopped by the user").unwrap();
     assert!(!root.join("lost.txt").exists());
     f.service.shutdown().await;
     for _ in 0..2 {
@@ -181,7 +181,7 @@ async fn restart_retires_runs_and_permissions_once_and_preserves_completed_runs(
     let finished = f.events(&sid, "run.finished");
     assert_eq!(finished.len(), 2);
     assert_eq!(finished[1]["status"], "cancelled");
-    assert_eq!(finished[1]["reason"], "宿主重启中断，可重试");
+    assert_eq!(finished[1]["reason"], "Interrupted by a restart of the server; it can be tried again");
     f.service
         .store
         .read_with(|c| {
@@ -232,9 +232,9 @@ async fn stop_without_actor_repairs_residual_state_even_when_backend_cannot_be_l
         assert_eq!(reply["status"], "already_terminal");
     }
     assert_eq!(f.events(&sid, "run.finished").len(), 1);
-    assert_eq!(f.events(&sid, "run.finished")[0]["reason"], "用户停止");
+    assert_eq!(f.events(&sid, "run.finished")[0]["reason"], "Stopped by the user");
     assert_eq!(f.events(&sid, "permission.resolved").len(), 1);
-    assert_eq!(f.events(&sid, "permission.resolved")[0]["reason"], "用户停止");
+    assert_eq!(f.events(&sid, "permission.resolved")[0]["reason"], "Stopped by the user");
     assert!(f.service.sessions.lock().unwrap().is_empty());
     let late = f
         .service

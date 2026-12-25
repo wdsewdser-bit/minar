@@ -16,14 +16,6 @@ impl Period {
         }
     }
 
-    /// The name of the quota for the user.
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Week => "周额度",
-            Self::FiveHour => "5 小时额度",
-        }
-    }
-
     /// The name of the quota for the model.
     pub(super) fn name(self) -> &'static str {
         match self {
@@ -51,7 +43,10 @@ pub(super) struct Window {
 impl Window {
     /// The reading for the user.
     pub(super) fn reading(self) -> String {
-        format!("{}已用 {:.1}%", self.period.label(), self.used)
+        match self.period {
+            Period::Week => format!("weekly quota {:.1}% used", self.used),
+            Period::FiveHour => format!("5-hour quota {:.1}% used", self.used),
+        }
     }
 }
 

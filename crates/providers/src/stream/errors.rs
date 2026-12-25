@@ -23,7 +23,7 @@ fn is_context_overflow(text: &str) -> bool {
 
 fn context_overflow(upstream: &str) -> ProviderError {
     ProviderError::Protocol {
-        message: format!("对话内容超出了模型的上下文窗口。请换到新的上下文窗口或新建会话后再试。上游返回：{upstream}"),
+        message: format!("The conversation is longer than the context window of the model. Open a new window or a new session and try again. The provider said: {upstream}"),
     }
 }
 
@@ -124,7 +124,7 @@ pub fn classify_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool
         400 | 413 | 422 if is_max_tokens_rejection(&failure.body) => (
             ProviderError::Protocol {
                 message: format!(
-                    "上游拒绝了请求的输出上限（max_tokens 过大，HTTP {}）。请在 设置 > 可用模型 中为该模型单独设置较小的“输出上限”，或调低全局默认输出上限。上游返回：{summary}",
+                    "The provider refused the output limit of the request (max_tokens too large, HTTP {}). Set a smaller output limit for this model under Settings > Available models, or lower the general one. The provider said: {summary}",
                     failure.status
                 ),
             },

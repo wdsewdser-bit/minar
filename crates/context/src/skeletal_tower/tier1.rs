@@ -245,10 +245,12 @@ fn push_notes(
             .then_with(|| a.content.cmp(&b.content))
     });
     // Label the notes only when one carries standing rules and both still fit.
-    let labelled =
-        notes.iter().find(|(n, _)| n.id.starts_with("bridge-ledger-") && has_standing_rules(&n.content)).is_some_and(
-            |(n, old)| tracker.tokens_if_push(&format!("{STANDING_LABEL}\n{}", format_note_line(n, *old))) <= limit,
-        );
+    let labelled = notes
+        .iter()
+        .find(|(n, old)| !old && n.id.starts_with("bridge-ledger-") && has_standing_rules(&n.content))
+        .is_some_and(|(n, old)| {
+            tracker.tokens_if_push(&format!("{STANDING_LABEL}\n{}", format_note_line(n, *old))) <= limit
+        });
     if labelled {
         tracker.push(STANDING_LABEL.to_owned());
         if let Some(legacy) = &mut legacy {
@@ -267,6 +269,9 @@ fn push_notes(
     }
 }
 
+/// Most files listed that are not pinned. Without a cap the list grew to fill whatever room the notes left.
+const HOT_FILES_SHOWN: usize = 20;
+
 /// Adds the files that are not pinned, last touched first.
 fn push_hot_files(tracker: &mut LineTokenTracker, files: &[HotFileEntry], limit: u64) {
     let mut files: Vec<_> = files.iter().filter(|file| !file.is_pinned).collect();
@@ -276,7 +281,7 @@ fn push_hot_files(tracker: &mut LineTokenTracker, files: &[HotFileEntry], limit:
             .then_with(|| a.path_display.cmp(&b.path_display))
             .then_with(|| a.rev_short.cmp(&b.rev_short))
     });
-    for file in files {
+    for file in files.into_iter().take(HOT_FILES_SHOWN) {
         let line = format_file_line("[HOT]", file);
         if tracker.tokens_if_push(&line) <= limit {
             tracker.push(line);
@@ -522,8 +527,10 @@ fn format_note_line(n: &LedgerNoteEntry, historical: bool) -> String {
     if historical || is_bridge {
         if let Ok(serde_json::Value::Object(mut entry)) = serde_json::from_str(&n.content) {
             if historical {
-                entry.remove("status");
-                entry.remove("next_step");
+                // The task's latest entry carries its current state, rules and experience.
+                for key in ["status", "next_step", "standing", "work_style"] {
+                    entry.remove(key);
+                }
             }
             if is_bridge {
                 entry.retain(|k, v| match v {

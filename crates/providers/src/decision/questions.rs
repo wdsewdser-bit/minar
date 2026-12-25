@@ -174,7 +174,7 @@ impl DecisionBackend {
             DecisionResult::Available(answers) => {
                 match answers["q"]["noul"].as_f64().filter(|v| v.is_finite() && (0.0..=1.0).contains(v)) {
                     Some(p) if answers["q"]["type"] == "noul" => DecisionResult::Available(p),
-                    _ => self.unavailable("决策是否题响应无效"),
+                    _ => self.unavailable("The decision API gave an unusable yes/no answer"),
                 }
             }
             DecisionResult::Unavailable(reason) => DecisionResult::Unavailable(reason),
@@ -188,14 +188,14 @@ impl DecisionBackend {
         criteria: BTreeMap<String, String>,
     ) -> DecisionResult<String> {
         if !(2..=255).contains(&criteria.len()) {
-            return self.unavailable("决策选项数量无效");
+            return self.unavailable("The decision API gave a wrong number of choices");
         }
         match self.request(input, json!({"q":{"type":"choice","instructions":instructions,"criteria":criteria}})).await
         {
             DecisionResult::Available(answers) => {
                 match answers["q"]["choice"].as_str().filter(|s| criteria.contains_key(*s)) {
                     Some(choice) if answers["q"]["type"] == "choice" => DecisionResult::Available(choice.into()),
-                    _ => self.unavailable("决策选择题响应无效"),
+                    _ => self.unavailable("The decision API gave an unusable choice"),
                 }
             }
             DecisionResult::Unavailable(reason) => DecisionResult::Unavailable(reason),
@@ -215,7 +215,7 @@ impl DecisionBackend {
                 let mut scores = BTreeMap::new();
                 for id in instructions.keys() {
                     let Some(score) = normalize_score(&q_obj[id], &answers[id]) else {
-                        return self.unavailable("决策打分题响应无效");
+                        return self.unavailable("The decision API gave an unusable score");
                     };
                     scores.insert(id.clone(), score);
                 }

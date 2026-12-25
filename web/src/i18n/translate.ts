@@ -14,13 +14,10 @@ export const language: Language = LANGUAGES.find((known) => known === saved) ?? 
 export const locale = language === "zh" ? "zh-CN" : "en";
 
 /** Every module with a text waits for this. If the file does not arrive, the page is in English. */
-const texts: Partial<Record<string, string>> =
-  language === "zh"
-    ? await import("./zh.ts").then(
-        (file) => file.zh,
-        () => ({}),
-      )
-    : {};
+const chinese = language === "zh" ? await import("./zh.ts").catch(() => undefined) : undefined;
+const texts: Partial<Record<string, string>> = chinese?.zh ?? {};
+/** The texts of the server and their translation, for serverText.ts. Empty on an English page. */
+export const serverTexts: Record<string, string> = chinese?.server ?? {};
 
 /** The texts of the page. The English one is the key of the translation in zh/. */
 export type Text = keyof typeof zh;

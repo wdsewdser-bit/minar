@@ -49,7 +49,7 @@ where
                 if !expected {
                     turn.events.push(PersistentEvent::ProviderWarning {
                         code: "REWIND_SQUASH_SKIPPED".into(),
-                        message: format!("自动挤压未执行 / Automatic squash skipped: {error}"),
+                        message: format!("The automatic squash was skipped: {error}"),
                     });
                 }
                 self.tx_start_checkpoint = None;

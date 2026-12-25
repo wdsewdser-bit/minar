@@ -1,4 +1,5 @@
 import { createMemo, Match, Show, Switch } from "solid-js";
+import { serverText } from "../../i18n/serverText.ts";
 import { t } from "../../i18n/translate.ts";
 import { toolDisplayName, toolVerb } from "../../lib/toolNames.ts";
 import { AutoTierLine } from "./AutoTierLine.tsx";
@@ -25,7 +26,7 @@ function ToolOutput(props: { tool: ToolData; label: string }) {
     formatToolDisplay(props.tool.display, props.label) ??
     (props.tool.output != null
       ? formatToolOutput(props.tool.output, props.label)
-      : String(props.tool.error ?? t("Waiting for the result of the tool")));
+      : serverText(String(props.tool.error ?? t("Waiting for the result of the tool"))));
   return (
     <Show
       when={awaiting()}

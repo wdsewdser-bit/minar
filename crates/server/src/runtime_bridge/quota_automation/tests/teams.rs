@@ -266,9 +266,10 @@ async fn quota_team_warning_keeps_model_details_out_of_the_banner() {
         auth::now_ms(),
     )
     .unwrap();
-    for (sid, banner) in
-        [(lead, "订阅额度提醒：周额度已用 90.0%。"), (root.as_str(), "订阅额度提醒：一个直属分支的周额度已用 90.0%。")]
-    {
+    for (sid, banner) in [
+        (lead, "Subscription: weekly quota 90.0% used."),
+        (root.as_str(), "Subscription: a direct branch: weekly quota 90.0% used."),
+    ] {
         let warnings = f.events(sid, "provider.warning");
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert_eq!(warnings[0]["code"], "QUOTA_HIGH");

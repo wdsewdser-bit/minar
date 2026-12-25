@@ -34,32 +34,32 @@ pub fn reason_code(raw: &str, action: &str) -> &'static str {
 }
 pub fn label(code: &str) -> &'static str {
     match code {
-        "main_not_dearer" => "主模型不比子代理贵，预取不省钱",
-        "non_positive_net" => "预计省不下钱",
-        "positive_net" => "预计能省钱",
-        "unknown_price" => "缺少价格数据",
-        "locating" => "正在本地定位",
-        "investigating" => "正在只读调查",
-        "precise_local" => "本地精确定位完成",
-        "agent_finished" => "只读调查完成",
-        "ranked_local" => "排名定位完成",
-        "subagent_disabled" => "未启用预取子代理",
-        "no_evidence" => "未注入预取证据",
-        "timeout" => "预取超时，继续主对话",
-        "fallback" => "已回退到主对话",
-        "net_negative_auto_off" => "净收益为负，已自动关闭决策 API",
-        "explicit_skip" => "本回合已跳过预取",
-        "disabled" => "预取未启用",
-        "no_source_workset" => "没有可定位的源码文件",
-        "classifier_failed" => "预取判断不可用",
-        "slice_generation_failed" => "定位生成失败",
-        "source_read_failed" => "源码读取失败",
-        "slice_rejected" => "定位结果校验未通过",
-        "not_needed" => "不需要预取",
-        "evidence_ready" => "预取证据已就绪",
-        "vision_failed" => "图片信息提取失败",
-        "vision_unsupported" => "当前预取模型不支持图片",
-        _ => "已跳过",
+        "main_not_dearer" => "The main model is not dearer than the subagent, so a prefetch saves nothing",
+        "non_positive_net" => "No saving expected",
+        "positive_net" => "A saving is expected",
+        "unknown_price" => "The price is not known",
+        "locating" => "Locating in the local files",
+        "investigating" => "Investigating (read only)",
+        "precise_local" => "Located in the local files",
+        "agent_finished" => "Investigation finished (read only)",
+        "ranked_local" => "Located by rank",
+        "subagent_disabled" => "The prefetch subagent is off",
+        "no_evidence" => "No prefetch evidence was added",
+        "timeout" => "The prefetch timed out; the main conversation goes on",
+        "fallback" => "Back to the main conversation",
+        "net_negative_auto_off" => "It cost more than it saved, so the decision API was switched off",
+        "explicit_skip" => "No prefetch in this turn",
+        "disabled" => "The prefetch is off",
+        "no_source_workset" => "There are no source files to look at",
+        "classifier_failed" => "The prefetch decision is not available",
+        "slice_generation_failed" => "The locations could not be generated",
+        "source_read_failed" => "The source files could not be read",
+        "slice_rejected" => "The locations did not pass the check",
+        "not_needed" => "No prefetch needed",
+        "evidence_ready" => "The prefetch evidence is ready",
+        "vision_failed" => "The image could not be read",
+        "vision_unsupported" => "The prefetch model does not take images",
+        _ => "Skipped",
     }
 }
 pub fn project(kind: &str, data: &mut Value) {
@@ -104,9 +104,9 @@ mod tests {
             "investigating",
         ] {
             assert_eq!(reason_code(code, ""), code);
-            assert_ne!(label(code), "已跳过");
+            assert_ne!(label(code), "Skipped");
         }
-        assert_eq!(label(reason_code("future opaque diagnostic", "")), "已跳过");
+        assert_eq!(label(reason_code("future opaque diagnostic", "")), "Skipped");
     }
     #[test]
     fn progress_is_not_the_result_and_the_final_action_wins() {

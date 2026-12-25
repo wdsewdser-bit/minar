@@ -50,10 +50,13 @@ impl Deployment {
             }
             DeployStatus::CommittedUnconfirmed { reason } => return self.confirm_late(slot, reason).await,
             DeployStatus::Switched => {
-                format!("[部署 {id}] 已切换到 {}。可验证当前服务版本。", self.active.as_ref().unwrap().commit)
+                format!(
+                    "[Deployment {id}] Switched to {}. You can check the version that is running.",
+                    self.active.as_ref().unwrap().commit
+                )
             }
             DeployStatus::NotSwitched { reason } => {
-                format!("[部署 {id}] 未切换：{reason}；当前仍为 {}。", self.old_commit)
+                format!("[Deployment {id}] Not switched: {reason}. Still running {}.", self.old_commit)
             }
             _ => unreachable!(),
         };
@@ -100,7 +103,7 @@ impl Deployment {
         let replies = peer.output.clone();
         eprintln!("Hot deployment {id} committed but unconfirmed: {reason}; no rollback");
         if manager.serving.read().unwrap().pid.is_some() {
-            let line = format!("[部署 {id}] 监听已就绪，恢复确认未到；请核对，不要重复部署。");
+            let line = format!("[Deployment {id}] The new version is listening, but has not confirmed that the sessions were taken over. Check it; do not deploy again.");
             manager.broker.release_all(id, self.deployer.as_deref(), &line, GateDecision::Release).await;
         }
         *slot = self.active.take();
@@ -255,7 +258,7 @@ impl Participants for Deployment {
         if !self.old_known_serving {
             return Err("old brain no longer confirmed serving".into());
         }
-        let line = format!("[部署 {}] 未切换：{}；当前仍为 {}。", self.id, reason, self.old_commit);
+        let line = format!("[Deployment {}] Not switched: {}. Still running {}.", self.id, reason, self.old_commit);
         let old = self.active.as_mut().unwrap();
         old.send(json!({"op":"abort","deploy_id":self.id,"deployer":self.deployer,"line":line})).await?;
         // A slow fence can finish, or fail, after the keeper sent abort. Drain
@@ -303,8 +306,10 @@ impl Participants for Deployment {
         let peer = self.active.as_mut().ok_or("missing serving brain")?;
         let id = self.id;
         let line = match reason {
-            Some(reason) => format!("[部署 {id}] 未切换：{reason}；当前仍为 {}。", self.old_commit),
-            None => format!("[部署 {id}] 已切换到 {}。可验证当前服务版本。", peer.commit),
+            Some(reason) => format!("[Deployment {id}] Not switched: {reason}. Still running {}.", self.old_commit),
+            None => {
+                format!("[Deployment {id}] Switched to {}. You can check the version that is running.", peer.commit)
+            }
         };
         if reason.is_none() {
             if let Some(state) = self.deploy_state.take() {

@@ -1,5 +1,6 @@
 import { createEffect, createSignal, on, Show } from "solid-js";
 import { SettingsRow } from "../../components/SettingsCard.tsx";
+import { serverText } from "../../i18n/serverText.ts";
 import { rich, t } from "../../i18n/translate.ts";
 import { formatTime } from "../../lib/format/time.ts";
 import {
@@ -51,7 +52,7 @@ export function ChatGptLogin(props: AccountCardProps) {
     const status = pool.status();
     if (!status || status.login_state === "idle")
       return status?.logged_in ? t("Logged in to ChatGPT") : t("Not logged in yet");
-    return LOGIN_STATE[status.login_state] ?? status.login_state;
+    return LOGIN_STATE[status.login_state] ?? serverText(status.login_state);
   };
   const add = (method: "browser" | "device") =>
     pool.run(

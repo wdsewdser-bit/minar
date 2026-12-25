@@ -5,7 +5,7 @@ use super::*;
 /// Same words the Claude host gives for `need_ledger` (bridge/claude/window-switch.mjs).
 pub(super) const NEED_LEDGER: &str = "Ledger is stale. Call ledger_append with the latest progress, next_step and edit anchors, then immediately call context(action:new) yourself. Do not leave the switch for the user to confirm.";
 pub(super) const CALL_NEW: &str = "Call context(action:new) yourself; do not leave the switch to the user for confirmation. Call it immediately after writing the ledger.";
-pub(super) const LEDGER_BYTES: usize = 24 * 1024;
+pub(super) const LEDGER_BYTES: usize = 48 * 1024;
 pub(super) const HANDOFF_BYTES: usize = 96 * 1024;
 pub(super) const MESSAGE_BYTES: usize = 16 * 1024;
 pub(super) const HANDOFF_NEXT: &str = "\n\nNow carry out the next authorized unfinished step in the ledger; if none remains, report the result or blocker to the user. Start from the ledger notes and read only the part you are about to change, whole files only when that is not enough. Notes may be stale: check the exact lines before editing; never edit from a note alone.";
@@ -207,11 +207,16 @@ pub(super) fn standing_text(entries: &[Value]) -> String {
 pub(super) fn prepare_prompt(
     sections: [&str; 5],
     standing: &str,
+    experience: &str,
     history: Option<&str>,
     switch_mode: u8,
 ) -> (String, Option<BridgeFirstRequestMetrics>) {
-    let standing_block =
+    let mut standing_block =
         if standing.trim().is_empty() { String::new() } else { format!("\n\n{STANDING_LABEL}\n{standing}") };
+    if !experience.is_empty() {
+        standing_block.push_str("\n\n");
+        standing_block.push_str(experience);
+    }
     let [request, tower, ledger, anchors, actions] = sections;
     // Reserve framing and protected material before optional history.
     let left = HANDOFF_BYTES

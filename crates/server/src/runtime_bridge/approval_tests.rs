@@ -206,9 +206,8 @@ fn permission_preview_shows_the_real_change_and_says_when_it_is_cut() {
     let diff = shown("write", json!({"path":"a.txt","content":"one\nthree\n"}));
     assert!(diff.contains("-two\n") && !diff.contains("+one"), "{diff}");
     assert!(shown("daemon_stop", json!({"id":"dev-server"})).contains("dev-server"));
-    assert!(
-        shown("bash", json!({"cmd":"x".repeat(20_000)})).ends_with("（预览已截断：共 20000 字，只显示前 12000 字）")
-    );
+    assert!(shown("bash", json!({"cmd":"x".repeat(20_000)}))
+        .ends_with("(Preview cut short: 20000 characters, only the first 12000 are shown)"));
     assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), before);
 }
 

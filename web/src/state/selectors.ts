@@ -1,3 +1,4 @@
+import { serverText } from "../i18n/serverText.ts";
 import { t } from "../i18n/translate.ts";
 import { compareSeq } from "../lib/seq.ts";
 import type { NewSession } from "../rpc/methods.ts";
@@ -108,7 +109,7 @@ const isRewindRecoveredWarning = (data: Record<string, unknown>): boolean =>
 const isContextPrefixRebuildWarning = (data: Record<string, unknown>): boolean =>
   data.code === "BACKEND_CONTEXT_RESET" &&
   typeof data.message === "string" &&
-  /闪回不可用或抽骨换窗|New Claude conversation with context prefix/.test(data.message);
+  /^A new Claude session starts with the context so far|闪回不可用或抽骨换窗/.test(data.message);
 
 const backendNoticesCache = createFoldCache<{
   fixed: string[];
@@ -117,16 +118,21 @@ const backendNoticesCache = createFoldCache<{
 }>();
 
 /** Runs cut short by a restart or a crashed session are stored as cancelled, though nobody stopped them. */
-export function wasInterrupted(reason: unknown): boolean {
-  return reason === "宿主重启中断，可重试" || reason === "会话意外中断，可重试";
-}
+const INTERRUPTED = new Set<unknown>([
+  "Interrupted by a restart of the server; it can be tried again",
+  "The session was interrupted unexpectedly; it can be tried again",
+  // Before version 1.0.
+  "宿主重启中断，可重试",
+  "会话意外中断，可重试",
+]);
+export const wasInterrupted = (reason: unknown): boolean => INTERRUPTED.has(reason);
 
 export function eventNoticeMessage(event: DurableEvent): string | null {
   const data = event.data ?? {};
   if (event.type === "context.handoff_advised" && data.source !== "claude_sdk")
     return String(data.message ?? `Context handoff: ${data.level}`);
   if (event.type === "context.bridge_handoff_failed")
-    return t("The new window failed: {error}", { error: String(data.message ?? t("unknown error")) });
+    return t("The new window failed: {error}", { error: serverText(String(data.message ?? t("unknown error"))) });
   if (event.type === "context.bridge_auto_handoff_skipped") return data.message ? String(data.message) : null;
   if (event.type === "context.bridge_handoff_mode" && data.enabled === false)
     return String(data.message ?? t("New windows inside a turn are off"));

@@ -76,7 +76,7 @@ async fn interactive_channel_does_not_resume_an_sdk_native_reference() {
         )
         .await;
     assert!(
-        matches!(second, Err(ProviderError::CapabilityUnsupported{capability}) if capability.contains("另一 Claude 配置目录"))
+        matches!(second, Err(ProviderError::CapabilityUnsupported{capability}) if capability.contains("another Claude profile"))
     );
     assert_eq!(runner.spawn_env.lock().unwrap().len(), 1);
 }

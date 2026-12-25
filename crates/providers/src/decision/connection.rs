@@ -146,7 +146,7 @@ async fn warm_connection(
         cached.clone()
     };
     let Some(client) = client else {
-        warm_audit(&sink, json!({"status":"unavailable"}), Some("决策连接不可用".into()), 0);
+        warm_audit(&sink, json!({"status":"unavailable"}), Some("The decision API cannot be reached".into()), 0);
         return;
     };
     let started = Instant::now();
@@ -161,9 +161,9 @@ async fn warm_connection(
                 &sink,
                 json!({"status":"unavailable"}),
                 Some(if error.is_timeout() {
-                    "预热超时 / warm timeout".into()
+                    "The warm-up timed out".into()
                 } else {
-                    "预热连接失败 / warm connection failed".into()
+                    "The warm-up could not connect".into()
                 }),
                 ms,
             );

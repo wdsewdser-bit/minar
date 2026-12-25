@@ -61,13 +61,13 @@ impl Settings {
                 .chain(self.model_max_idle_keepalives.values().flat_map(|m| m.values()))
                 .any(|n| *n > 10000)
         {
-            return Err("保活次数上限必须在 0~10000 之间 / max_idle_keepalives must be <= 10000");
+            return Err("The limit of keep-alives (max_idle_keepalives) must be between 0 and 10000");
         }
         if self.max_consecutive_failures == 0 || self.max_consecutive_failures > 100 {
-            return Err("连续失败上限必须在 1~100 之间 / max_consecutive_failures must be 1..=100");
+            return Err("The limit of failures in a row (max_consecutive_failures) must be between 1 and 100");
         }
         if self.max_rate_limit_percent > 100 {
-            return Err("额度停止阈值必须在 0~100 之间 / max_rate_limit_percent must be <= 100");
+            return Err("The quota at which keep-alives stop (max_rate_limit_percent) must be between 0 and 100");
         }
         if self
             .providers
@@ -75,7 +75,7 @@ impl Settings {
             .chain(self.models.values().flat_map(|m| m.values()))
             .any(|t| *t != 0 && !(MIN_INTERVAL_SECS + 1..=MAX_TTL_SECS).contains(t))
         {
-            return Err("缓存 TTL 必须为 0 或 31~604800 秒 / Cache TTL must be 0 or 31..=604800 seconds");
+            return Err("The cache TTL must be 0, or between 31 and 604800 seconds");
         }
         if let Some(iv) = self.keepalive_interval_secs {
             check_interval(iv)?;
@@ -83,9 +83,7 @@ impl Settings {
         for (provider, &iv) in &self.provider_keepalive_intervals {
             check_interval(iv)?;
             if self.providers.get(provider).is_some_and(|&ttl| ttl > 0 && iv >= ttl) {
-                return Err(
-                    "供应商保活间隔必须小于对应缓存 TTL / Provider keepalive interval must be less than provider TTL",
-                );
+                return Err("The keep-alive interval of a provider must be shorter than its cache TTL");
             }
         }
         for (provider, models) in &self.model_keepalive_intervals {
@@ -98,9 +96,7 @@ impl Settings {
                     .copied()
                     .or_else(|| self.providers.get(provider).copied());
                 if ttl.is_some_and(|t| t > 0 && iv >= t) {
-                    return Err(
-                        "模型保活间隔必须小于对应缓存 TTL / Model keepalive interval must be less than model TTL",
-                    );
+                    return Err("The keep-alive interval of a model must be shorter than its cache TTL");
                 }
             }
         }
@@ -163,10 +159,10 @@ impl Settings {
 }
 fn check_interval(secs: u64) -> Result<(), &'static str> {
     if secs < MIN_INTERVAL_SECS {
-        return Err("保活间隔下限为 30 秒 / Keepalive interval must be at least 30 seconds");
+        return Err("The keep-alive interval must be at least 30 seconds");
     }
     if secs >= MAX_TTL_SECS {
-        return Err("保活间隔必须小于最大 TTL (604800s) / Keepalive interval must be less than max TTL");
+        return Err("The keep-alive interval must be shorter than the longest TTL (604800 s)");
     }
     Ok(())
 }

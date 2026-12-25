@@ -122,6 +122,10 @@ pub struct HarnessFeatures {
     /// Lets `h.edit` replace a unique string without line numbers and revision. Off by default, for comparisons.
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_edit_by_string")]
     pub edit_by_string: bool,
+    /// Keep window experience as numbered notes, word for word, instead of a work_style paragraph that the model
+    /// rewrites (default off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_numbered_experience")]
+    pub numbered_experience: bool,
     /// Enable Tier 2 compile/typecheck silent preflight (requires enable_silent_preflight, default off).
     #[serde(default)]
     pub enable_tier2_preflight: bool,
@@ -168,6 +172,7 @@ impl HarnessFeatures {
             compact_edit_ack: false,
             object_object_hint: false,
             edit_by_string: false,
+            numbered_experience: false,
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
             handoff_soft_remind_percent: None,
@@ -205,6 +210,7 @@ impl HarnessFeatures {
             compact_edit_ack: false,
             object_object_hint: false,
             edit_by_string: false,
+            numbered_experience: false,
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
             handoff_soft_remind_percent: None,
@@ -242,6 +248,7 @@ impl HarnessFeatures {
             compact_edit_ack: false,
             object_object_hint: false,
             edit_by_string: false,
+            numbered_experience: false,
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
             handoff_soft_remind_percent: None,

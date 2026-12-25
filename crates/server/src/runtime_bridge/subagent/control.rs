@@ -99,10 +99,10 @@ impl Message {
     fn report_unread(&self, store: &Store, registry: &ProviderRegistry, outcome: &Outcome) {
         let why = match outcome {
             Outcome::Told => return,
-            Outcome::Ended => "它先结束了",
+            Outcome::Ended => "it ended first",
             Outcome::Failed(reason) => reason,
         };
-        let summary = format!("子代理 {} 没有收到你的插话：{why}。原文见 result，需要时用 send 重发。", self.name);
+        let summary = format!("Subagent {} did not get your message: {why}. The text is in the result; send it again if it is still needed.", self.name);
         if let Err(error) = self.notify_parent(store, registry, "not_delivered", summary) {
             eprintln!("could not report an unread message to subagent {}: {error}", self.child);
         }

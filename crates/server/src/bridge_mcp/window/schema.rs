@@ -4,16 +4,28 @@ use super::*;
 
 pub(super) const TASK_ID_MAX_BYTES: usize = 100;
 pub(super) const TITLE_MAX_BYTES: usize = 240;
-pub(super) const TEXT_MAX_BYTES: usize = 1_800;
-pub(super) const NEXT_STEP_MAX_BYTES: usize = 1_200;
-pub(super) const STANDING_MAX_BYTES: usize = 3_000;
+// Fixed, not scaled to the window: what must be remembered depends on the task. In real sessions of several days, half of
+// these sizes made the model shorten its notes to fit. Chinese text takes three bytes per character.
+pub(super) const TEXT_MAX_BYTES: usize = 3_600;
+pub(super) const NEXT_STEP_MAX_BYTES: usize = 2_400;
+pub(super) const WORK_STYLE_MAX_BYTES: usize = 3_000;
+pub(super) const STANDING_MAX_BYTES: usize = 6_000;
 /// Shown in the field description and again when a write is refused as too long.
 pub(super) const STANDING_FULL_HINT: &str = "near the limit, do not drop any: merge rules that matter only for one kind of work and have a source into one line saying what to read before that work ('before editing X, read A and B'), with a file path or history [#N] as the source. Keep rules for every step, and rules without a source, in full.";
 pub(super) const ANCHOR_PATH_MAX_BYTES: usize = 350;
 pub(super) const ANCHOR_TEXT_MAX_BYTES: usize = 600;
 
+/// The tools of a window. With `numbered_experience`, numbered notes take the place of the `work_style` paragraph.
+pub(super) fn definitions(numbered_experience: bool) -> Vec<Value> {
+    let mut definitions = base_definitions();
+    if numbered_experience {
+        experience::adapt(&mut definitions);
+    }
+    definitions
+}
+
 /// Every enum names its type as well: some services with an API of the OpenAI kind refuse it otherwise.
-pub(super) fn definitions() -> Vec<Value> {
+fn base_definitions() -> Vec<Value> {
     let def = |name, description, properties, required| {
         json!({"name":name,"description":description,
         "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
@@ -33,7 +45,7 @@ pub(super) fn definitions() -> Vec<Value> {
         ),
         def(
             "ledger_append",
-            "Append a durable task update. in_progress requires next_step; done requires successful tool evidence numbers from [#N]. For a pending edit give workspace-relative anchors (path and unique exact text). To record a settled decision prefix text with 'Decision: '. For a checkpoint in the middle of a window, set add: true and send only what is new. Before a window switch, record in work_style what the next window would otherwise have to relearn; carry forward what still applies. Rules that later work must keep go in standing, not only in work_style: before a switch, check that it holds every lasting rule you read in this window.",
+            "Append a durable task update. in_progress requires next_step; done requires successful tool evidence numbers from [#N]. For a pending edit give workspace-relative anchors (path and unique exact text). To record a settled decision prefix text with 'Decision: '. For a checkpoint in the middle of a window, set add: true and send only what is new. Before a window switch, record in work_style what the next window would otherwise have to relearn; carry forward what still applies. Rules that later work must keep go in standing, not only in work_style: before a switch, check that it holds every lasting rule you read in this window. Size limits are ceilings, not targets: write only what a later window will use.",
             json!({
                 "task_id": byte_string(TASK_ID_MAX_BYTES),
                 "title": byte_string(TITLE_MAX_BYTES),
@@ -42,7 +54,7 @@ pub(super) fn definitions() -> Vec<Value> {
                 "add": {"type":"boolean","description":"true: text, work_style and standing hold only new lines, which are added below what this task already has; do not repeat it. Omit it to replace those fields, for example to condense them or drop outdated lines. Omitted work_style and standing are always kept."},
                 "next_step": byte_string(NEXT_STEP_MAX_BYTES),
                 "continue_after_turn": {"type":"boolean","description":"Only for an unfinished, already authorized next_step: request a fresh window after this turn if context is high. It is honored only when context is already high at call time; otherwise the reply says continue_after_turn_not_armed and no wake will follow, so keep working on next_step in this same turn and do not stop early. Never use when done, blocked or awaiting a decision. Each further wake requires a new checkpoint and concrete progress."},
-                "work_style": {"type":"string","description":format!("Optional notes for the next window, which will not remember this one: reusable experience it would otherwise relearn. Include the working method that worked (what can be batched or run in parallel, what needs ordered execution or its own result) and the observations behind it, such as typical output sizes, pitfalls hit and checks that proved reliable. Record facts and reasons, not a fixed batch size. Also note what upcoming work needs from code and documents already read (key signatures, data shapes, where they are, the gist of finished documents): a new window starts blank and pays for every reread. Keep it brief, without large code excerpts. Maximum {NEXT_STEP_MAX_BYTES} UTF-8 bytes.")},
+                "work_style": {"type":"string","description":format!("Optional notes for the next window, which will not remember this one: reusable experience it would otherwise relearn. Include the working method that worked (what can be batched or run in parallel, what needs ordered execution or its own result) and the observations behind it, such as typical output sizes, pitfalls hit and checks that proved reliable. Record facts and reasons, not a fixed batch size. Also note what upcoming work needs from code and documents already read (key signatures, data shapes, where they are, the gist of finished documents): a new window starts blank and pays for every reread. Keep it brief, without large code excerpts. Maximum {WORK_STYLE_MAX_BYTES} UTF-8 bytes.")},
                 "standing": {"type":"string","description":format!("Optional. In your own words, record the rules that later work must keep and that a fresh window would not know, plus the self-check commands to run at every step. The user's request is carried into fresh windows by itself (whole up to 8 KB), so do not copy its rules here, or write that they always apply, unless it is longer: a later instruction or assigned work item may replace one of them. What gets lost is what you learn on the way: conventions and decisions stated in documents, discussions, tickets, code comments or tool output. Whenever you read one that also binds later work, add it, even if the current step does not touch it: one line each, the concrete rule and its source path. Never write progress. For a long task, start it the first time you record progress. It is carried forward unchanged when you omit it, and shown to you verbatim at the start of every fresh window; writing a new value replaces the old one, so keep every item that still applies and drop what was revoked. Write rules out in full while they fit; {STANDING_FULL_HINT} Maximum {STANDING_MAX_BYTES} UTF-8 bytes.")},
                 "anchors": {"type":"array","items":{"type":"object","properties":{
                     "path": byte_string(ANCHOR_PATH_MAX_BYTES),
@@ -77,11 +89,19 @@ pub(super) fn definitions() -> Vec<Value> {
 }
 
 /// Adds the tools of a window that is opened in this `mode` to a list. A fork begins with the list of its parent, which has
-/// them: with another order or text it would lose the cache that it shares with the parent.
-pub(super) fn extend(tools: &mut Vec<Value>, schema_key: &str, mode: WindowMode, include_mistake: bool) {
-    let inherited = tools.iter().any(|t| t["name"] == "ledger_append");
+/// them: with another order or text it would lose the cache that it shares with the parent. They are replaced only where
+/// the notes of the two are not of the same kind.
+pub(super) fn extend(
+    tools: &mut Vec<Value>,
+    schema_key: &str,
+    mode: WindowMode,
+    include_mistake: bool,
+    numbered_experience: bool,
+) {
+    let inherited = tools.iter().any(|t| t["name"] == "ledger_append")
+        && experience::offered(tools, schema_key) == numbered_experience;
     tools.retain(|t| !t["name"].as_str().is_some_and(|name| if inherited { name == MISTAKE_TOOL } else { tool(name) }));
-    let mut defs = if inherited { Vec::new() } else { definitions() };
+    let mut defs = if inherited { Vec::new() } else { definitions(numbered_experience) };
     if include_mistake {
         defs.push(mistake_definition());
     }

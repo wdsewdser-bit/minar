@@ -11,6 +11,28 @@ fn is_job_notification_message(msg: &Message) -> bool {
         && msg.native_items.iter().any(|item| item.backend == "harness" && item.kind == "job_notification")
 }
 
+/// Keep only the latest background notices: replies and the ledger already state what came of older ones.
+const RECENT_NOTICES: usize = 5;
+
+pub(super) fn without_old_notices(messages: &[Message]) -> Vec<Message> {
+    let mut left = RECENT_NOTICES;
+    let mut kept: Vec<Message> = messages
+        .iter()
+        .rev()
+        .filter(|msg| {
+            if msg.is_pinned || !is_job_notification_message(msg) {
+                return true;
+            }
+            let keep = left > 0;
+            left = left.saturating_sub(1);
+            keep
+        })
+        .cloned()
+        .collect();
+    kept.reverse();
+    kept
+}
+
 /// Keep only what the tower can render: raw tool output has no skeleton, so nothing would ever
 /// evict it and every later snapshot would store it again.
 pub(super) fn stays_in_skeletal_history(msg: &Message) -> bool {
@@ -26,7 +48,7 @@ fn is_active_turn_trigger(msg: &Message) -> bool {
 }
 
 /// Note on a turn trigger kept across an in-turn rollover so the model resumes instead of restarting.
-pub(crate) const RESUMED_TURN_TRIGGER_NOTE: &str = "[Harness 换窗说明] 上面是本回合开始时的请求，不是新消息。前面的窗口已经处理过它并执行了若干步骤（已执行步骤见上下文中的「已执行」列表，最后一步及其结果在下方）。不要从头重做、不要重读已读过的文件，从最后一步之后接着做。";
+pub(crate) const RESUMED_TURN_TRIGGER_NOTE: &str = "[Harness 换窗说明] 上面是本回合开始时的请求，不是新消息。前面的窗口已经处理过它并执行了若干步骤（做过什么见上下文里的任务账本，最后一步及其结果在下方）。不要从头重做、不要重读已读过的文件，从最后一步之后接着做。";
 
 /// Annotate the kept turn trigger when earlier steps of the same turn were dropped from the window.
 fn mark_resumed_turn_trigger(source: &[Message], retained: &mut [Message]) {
@@ -46,7 +68,9 @@ fn mark_resumed_turn_trigger(source: &[Message], retained: &mut [Message]) {
     }
     let trigger_id = source[t_idx].id.clone();
     if let Some(msg) = retained.iter_mut().find(|m| m.id == trigger_id) {
-        let already = msg.blocks.iter().any(|b| matches!(b, Block::Text { text } if text == RESUMED_TURN_TRIGGER_NOTE));
+        // An earlier version worded the note differently.
+        let already =
+            msg.blocks.iter().any(|b| matches!(b, Block::Text { text } if text.starts_with("[Harness 换窗说明]")));
         if !already {
             msg.blocks.push(Block::Text { text: RESUMED_TURN_TRIGGER_NOTE.to_string() });
         }

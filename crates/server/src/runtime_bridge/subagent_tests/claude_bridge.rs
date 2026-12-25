@@ -124,7 +124,10 @@ async function turn(p, env) {
     let fin = f.finalized(&sid).await;
     let text = fin["text"].as_str().unwrap();
     if background {
-        assert!(text.contains("PARENT_GOT:子代理已在后台派发") && text.contains("[subagent_id:"), "{text}");
+        assert!(
+            text.contains("PARENT_GOT:The subagent runs in the background") && text.contains("[subagent_id:"),
+            "{text}"
+        );
         assert!(!text.contains("CLUE_42"), "{text}");
         let report = tokio::time::timeout(Duration::from_secs(30), async {
             loop {

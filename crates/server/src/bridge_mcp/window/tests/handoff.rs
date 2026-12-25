@@ -10,13 +10,13 @@ async fn failed_ledger_vetoes_only_this_batch_but_not_the_hard_limit() {
     let boundary = |native| json!({"op":"prepare","native":native});
     let commit = |native, plan: &Value| json!({"op":"commit","native":native,"token":plan["token"]});
     let good = || json!({"task_id":"t","title":"Work","status":"in_progress","text":"checkpoint","next_step":"verify"});
-    let bad =
-        || json!({"task_id":"t","title":"Work","status":"in_progress","text":"字".repeat(601),"next_step":"retry"});
+    let too_long = "字".repeat(TEXT_MAX_BYTES / 3 + 1);
+    let bad = || json!({"task_id":"t","title":"Work","status":"in_progress","text":too_long,"next_step":"retry"});
     // A fresh durable checkpoint must not mask a failed update, in either tool ordering.
     turn.observe(&json!({"native":"old","request":"m0","tokens":50})).await.unwrap();
     assert_eq!(turn.execute_tool(&reg, "ledger_append", good()).await.unwrap()["recorded"], true);
     let error = turn.execute_tool(&reg, "ledger_append", bad()).await.unwrap_err();
-    assert_eq!(error, "text is 1803 UTF-8 bytes; maximum is 1800 bytes");
+    assert_eq!(error, format!("text is {} UTF-8 bytes; maximum is {TEXT_MAX_BYTES} bytes", TEXT_MAX_BYTES + 3));
     assert_eq!(turn.execute_tool(&reg, "context", request()).await.unwrap_err(), LEDGER_BATCH_FAILED);
     assert_eq!(turn.control(&reg, boundary("old")).await.unwrap()["switch"], false);
 
@@ -201,7 +201,7 @@ fn first_sdk_request_counts_framing_and_ignores_bad_measurements() {
     let user = "继续 🧪\n\nCurrent disk anchors:\nnot a section";
     let tower = "中文";
     let history = "旧对话";
-    let (prompt, metrics) = prepare_prompt([user, tower, "[]", "", "[]"], "", Some(history), 3);
+    let (prompt, metrics) = prepare_prompt([user, tower, "[]", "", "[]"], "", "", Some(history), 3);
     let text = &*HANDOFF_PROMPT;
     let expected = [
         &text.intro,
@@ -259,7 +259,7 @@ fn first_sdk_request_counts_framing_and_ignores_bad_measurements() {
     );
     assert!(confirm_first_sdk_request(metrics, &json!({"text_utf8_bytes":prompt.chars().count(),"image_count":0}))
         .is_none());
-    let (_, ordinary) = prepare_prompt(["", "", "[]", "", "[]"], "", None, 0);
+    let (_, ordinary) = prepare_prompt(["", "", "[]", "", "[]"], "", "", None, 0);
     assert_eq!(ordinary.unwrap().resume_history_bytes, 0);
 }
 

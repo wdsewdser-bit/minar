@@ -54,6 +54,8 @@ enum Gate {
 
 struct Packet {
     standing: String,
+    /// The numbered notes that fit; empty without them.
+    experience: String,
     ledger: String,
     snippets: String,
     actions: Value,
@@ -188,7 +190,7 @@ impl WindowTurn {
         retained: &[(String, Value)],
     ) -> Result<String, String> {
         // Mistake notes already travel in the system memory tower.
-        let Packet { mut standing, ledger, snippets, mut actions } =
+        let Packet { mut standing, experience, ledger, snippets, mut actions } =
             self.packet(reg, &self.run, self.entries(None)?, false).await?;
         // Calls still present as retained messages are not sent twice.
         if let Some(actions) = actions.as_array_mut() {
@@ -216,6 +218,7 @@ impl WindowTurn {
                 &actions.to_string(),
             ],
             &standing,
+            &experience,
             None,
             1,
         )
@@ -475,6 +478,7 @@ impl WindowTurn {
         Ok(prepare_prompt(
             [&request, &tower, &packet.ledger, &packet.snippets, &packet.actions.to_string()],
             &packet.standing,
+            &packet.experience,
             history.as_deref(),
             switch_mode,
         ))
@@ -504,7 +508,8 @@ impl WindowTurn {
             entry.remove("standing");
         }
         let ledger = self.handoff_ledger(entries, include_mistakes)?;
-        Ok(Packet { standing, ledger, snippets, actions })
+        let experience = self.experience()?.section();
+        Ok(Packet { standing, experience, ledger, snippets, actions })
     }
 
     /// The number of the message that the run answers.
@@ -680,7 +685,7 @@ impl WindowTurn {
                 self.state.lock().await.degraded = true;
                 self.event(
                     "context.bridge_handoff_mode",
-                    json!({"enabled":false,"transport":"cli","message":"Claude CLI 降级：本回合未启用回合内换窗。"}),
+                    json!({"enabled":false,"transport":"cli","message":"The Claude CLI cannot open a new window inside this turn."}),
                 )?;
                 Ok(json!({"ok":true}))
             }

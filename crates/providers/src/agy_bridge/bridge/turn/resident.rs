@@ -44,11 +44,11 @@ impl RunningTurn {
             Err(Failure::NotSent(reason)) => {
                 eprintln!("warning: [agy_resident] session={} falling back to -p mode: {reason}", self.turn.session_id);
                 self.events
-                    .warn(format!("AGY_RESIDENT_FALLBACK: 常驻交互模式尚未投递消息（{reason}），回退至 -p 单次模式"));
+                    .warn(format!("AGY_RESIDENT_FALLBACK: the resident mode had not delivered the message yet ({reason}); AGY runs once with -p instead"));
                 return true;
             }
             Err(Failure::NotReplayed(reason)) => self.events.fail(ProviderError::Transport {
-                message: format!("AGY_RESIDENT_NOT_REPLAYED: 常驻回合投递后失败或投递状态不明，未重发（{reason}）"),
+                message: format!("AGY_RESIDENT_NOT_REPLAYED: the resident turn failed after the message was delivered, or its delivery is not known; it is not sent again ({reason})"),
                 retryable: false,
             }),
         }

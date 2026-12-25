@@ -2,8 +2,7 @@
 
 use std::time::Duration;
 
-pub(super) const CLI_PROBE_TIMEOUT: &str =
-    "CLI 检测超时，请检查安装和登录 / CLI check timed out; check installation and login";
+pub(super) const CLI_PROBE_TIMEOUT: &str = "The CLI check timed out; check the installation and the login";
 
 /// The program did not answer in time, which says nothing about its state.
 pub(super) fn timed_out(reason: &str) -> bool {
@@ -23,15 +22,15 @@ pub(super) async fn probe_cli(command: std::process::Command, timeout: Duration)
         harness_tools::run_command_in_job(command, config, &harness_tools::CancelToken::new(), None)
     })
     .await
-    .map_err(|_| "CLI 检测任务失败 / CLI check task failed")?
-    .map_err(|_| "CLI 启动失败 / CLI failed to start")?;
+    .map_err(|_| "The CLI check could not run")?
+    .map_err(|_| "The CLI could not be started")?;
     if outcome.cleanup_incomplete {
         let reason = if outcome.status == harness_tools::ProcessTreeStatus::TimedOut {
             CLI_PROBE_TIMEOUT
         } else {
-            "CLI 检测失败 / CLI check failed"
+            "The CLI check failed"
         };
-        return Err(format!("{reason}；进程树清理未确认 / Process-tree cleanup unconfirmed"));
+        return Err(format!("{reason}; it is not confirmed that all its processes have ended"));
     }
     let status = outcome.exit_status.ok_or(CLI_PROBE_TIMEOUT)?;
     Ok(CliProbeOutput { status, stdout: outcome.stdout.text.into_bytes() })
@@ -56,7 +55,7 @@ pub(super) async fn cli(
     cmd.args(args);
     let out = probe_cli(cmd, timeout).await?;
     if !out.status.success() {
-        return Err(format!("{program} 未登录或命令失败，请运行 {program} auth login / Login or CLI check failed"));
+        return Err(format!("{program} is not logged in, or the command failed; run {program} auth login"));
     }
-    String::from_utf8(out.stdout).map_err(|_| "CLI 输出不是 UTF-8 / Invalid CLI output".into())
+    String::from_utf8(out.stdout).map_err(|_| "The output of the CLI is not UTF-8".into())
 }

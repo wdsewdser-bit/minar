@@ -72,26 +72,27 @@ impl ProviderRegistry {
         }
         if channel == ChannelKind::ChatGpt {
             p.cache_metrics_note = Some(
-                "cache_read 仅在上游返回 cached_tokens 时可验证，未返回则无法验证命中；cache_write 未提供，费用未知"
+                "cache_read can only be checked if the provider returns cached_tokens; without them a hit cannot be confirmed. cache_write is not reported, so its cost is not known"
                     .into(),
             );
         }
         if channel.is_agy() {
             p.enabled = false;
-            p.blocked_reason = Some("AGY 不支持已验证的无历史续期，已停用保活；禁止向原会话追加保活问答".into());
+            p.blocked_reason = Some("AGY has no proven way to keep the cache warm without adding to the conversation, so keep-alive is off; no questions are added to the session".into());
         }
         // The Anthropic protocol has two lifetimes, five minutes and one hour.
         let two_lifetimes = claude || breakpoints.is_some();
         let unsupported = two_lifetimes && !matches!(p.ttl_secs, 0 | 300 | 3600);
         if claude && unsupported {
-            p.blocked_reason = Some("Claude SDK 仅支持 5m/1h 请求 TTL".into());
+            p.blocked_reason = Some("The Claude SDK only takes a TTL of 5m or 1h".into());
         }
         if channel == ChannelKind::ClaudeInteractive {
             p.enabled = false;
-            p.blocked_reason = Some("交互式 Claude CLI 无可验证的分叉保活，已停用".into());
+            p.blocked_reason =
+                Some("The interactive Claude CLI has no proven keep-alive on a fork, so it is off".into());
         }
         if breakpoints.is_some() && unsupported {
-            p.blocked_reason = Some("Anthropic cache_control 仅支持 5m/1h TTL".into());
+            p.blocked_reason = Some("Anthropic cache_control only takes a TTL of 5m or 1h".into());
         }
         // Off disables protection, not the provider's normal prompt cache. Unsupported
         // wire TTLs also retain the real provider default while the keeper stays blocked.

@@ -195,10 +195,13 @@ pub async fn validate_model(
     }
     match crate::runtime_bridge::tool_images::delivery(&service.registry.capability_table(), &entry, channel, &id) {
         ImageDelivery::Everywhere => Ok("sent"),
-        ImageDelivery::ToolResults => {
-            Err(Error::rpc(-32019, "Claude 命令行通道不支持图片，请改用 SDK 通道 / CHANNEL_VISION_UNSUPPORTED"))
+        ImageDelivery::ToolResults => Err(Error::rpc(
+            -32019,
+            "The command line of Claude takes no images; use the SDK channel (CHANNEL_VISION_UNSUPPORTED)",
+        )),
+        ImageDelivery::Nowhere => {
+            Err(Error::rpc(-32019, "The model takes no images; choose another one (MODEL_VISION_UNSUPPORTED)"))
         }
-        ImageDelivery::Nowhere => Err(Error::rpc(-32019, "当前模型不支持看图，请更换模型 / MODEL_VISION_UNSUPPORTED")),
     }
 }
 pub use harness_server_core::text_decode::{decode_text, plain_text};

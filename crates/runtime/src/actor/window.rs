@@ -421,8 +421,8 @@ where
     /// Stores the change of window, and the turn goes on in the new one.
     fn roll_over(&mut self, turn: &mut ActiveTurn, reason: HandoffReason, managed: bool) -> Result<(), RuntimeError> {
         let engine = self.tower_engine.as_mut().expect("measure_boundary found an engine");
-        // The first message of a managed window carries the standing rules.
-        engine.set_omit_standing_notes(managed);
+        // The first message of a managed window carries the task ledger.
+        engine.set_ledger_in_handoff(managed);
         let outcome = crate::rewind::execute_store_api_delegation_handoff(
             &self.store,
             &self.session_id,
@@ -432,7 +432,7 @@ where
             reason,
             self.last_file_change_cut,
         );
-        engine.set_omit_standing_notes(false);
+        engine.set_ledger_in_handoff(false);
         let outcome = outcome?;
         turn.add_stored_events(outcome.persisted_events);
         self.adopt_checkpoint(outcome.sealed_checkpoint);

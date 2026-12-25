@@ -21,11 +21,11 @@ impl BridgeMcpServer {
         let mistake_trial = reg.mistake_trial_allowed(turn.mistake_trial());
         let turn = turn.with_mistake_trial(mistake_trial);
         let (turn, mode) = match features.filter(|features| !features.changes_window_in_turn()) {
-            Some(features) => (turn.with_features(features), WindowMode::BetweenTurns),
+            Some(features) => (turn.with_thresholds(features), WindowMode::BetweenTurns),
             None => (turn.with_in_turn(features, reg.access.is_subagent), WindowMode::Actor),
         };
         if let Some(tools) = schema["tools"].as_array_mut() {
-            extend(tools, "parameters", mode, mistake_trial);
+            extend(tools, "parameters", mode, mistake_trial, turn.numbered_experience);
             reg.api_window = Some(match previous {
                 Some(w) if w.same_api_turn(&turn) => w,
                 Some(w) if w.api_run(turn.run()) => Arc::new(turn.inherit(&w)),
@@ -122,13 +122,14 @@ impl BridgeMcpServer {
         base: &PinnedBridgeCatalog,
         mode: WindowMode,
         mistake_notes: bool,
+        numbered_experience: bool,
     ) -> Option<(PinnedBridgeCatalog, bool)> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
         // The actor of the session opens the window.
         let reg = sessions.get(sid).filter(|reg| reg.automatic_window_access() && reg.actor.is_some())?;
         let mistake_notes = reg.mistake_trial_allowed(mistake_notes);
         let mut tools = base.tools.to_vec();
-        extend(&mut tools, "inputSchema", mode, mistake_notes);
+        extend(&mut tools, "inputSchema", mode, mistake_notes, numbered_experience);
         Some((reg.pin(tools), mistake_notes))
     }
 

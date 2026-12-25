@@ -662,7 +662,7 @@ async fn turn_finished_summarizes_multistep_usage_tool_display_and_excludes_keep
     assert_eq!(meta["rev_short"].as_str().unwrap().len(), 8);
     assert_eq!(meta["blake3"].as_str().unwrap().len(), 64);
     let display = &tool_ev["display"];
-    assert_eq!(display["summary"], "sample.rs · 第 1–2 行");
+    assert_eq!(display["summary"], "sample.rs · lines 1–2");
     assert_eq!(display["kind"], "rust");
     let body = display["body"].as_str().unwrap();
     assert!(body.contains("1: fn alpha() {}"));

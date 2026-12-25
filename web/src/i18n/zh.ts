@@ -20,6 +20,8 @@ import { subagents } from "./zh/subagents.ts";
 import { timeline } from "./zh/timeline.ts";
 import { usage } from "./zh/usage.ts";
 
+export { server } from "./zh/server.ts";
+
 /** The Chinese texts, one file for each part of the page. A text of several parts is in common.ts. */
 export const zh = {
   ...app,

@@ -23,12 +23,12 @@ pub(super) struct ImportedAgyCredential {
 pub(super) fn parse_imported_credentials(raw_json: &str) -> Result<ImportedAgyCredential, AgyAccountError> {
     let trimmed = raw_json.trim().trim_start_matches('\u{feff}');
     if trimmed.is_empty() {
-        return Err(AgyAccountError::InvalidArgument("凭证 JSON 为空".into()));
+        return Err(AgyAccountError::InvalidArgument("The credentials JSON is empty".into()));
     }
     let val: Value = serde_json::from_str(trimmed)
-        .map_err(|e| AgyAccountError::InvalidArgument(format!("凭证 JSON 格式错误: {e}")))?;
+        .map_err(|e| AgyAccountError::InvalidArgument(format!("The credentials are not valid JSON: {e}")))?;
     let Some(obj) = val.as_object() else {
-        return Err(AgyAccountError::InvalidArgument("凭证 JSON 顶层必须是对象".into()));
+        return Err(AgyAccountError::InvalidArgument("The credentials JSON must be an object".into()));
     };
 
     // Support both AGY native StoredToken ({ token: { ... }, auth_method, unified, id_token_email })
@@ -38,7 +38,9 @@ pub(super) fn parse_imported_credentials(raw_json: &str) -> Result<ImportedAgyCr
     let access_token = tok_obj.get("access_token").and_then(Value::as_str).map(str::trim).unwrap_or("").to_owned();
     let refresh_token = tok_obj.get("refresh_token").and_then(Value::as_str).map(str::trim).unwrap_or("").to_owned();
     if refresh_token.is_empty() && access_token.is_empty() {
-        return Err(AgyAccountError::InvalidArgument("凭证 JSON 缺少 refresh_token / access_token".into()));
+        return Err(AgyAccountError::InvalidArgument(
+            "The credentials JSON has no refresh_token / access_token".into(),
+        ));
     }
     let token_type = tok_obj
         .get("token_type")

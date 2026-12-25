@@ -70,7 +70,7 @@ impl WorkflowAutomation {
     pub(crate) fn from_makefun_settings(cfg: &auto_makefun::Settings, owner: Option<String>) -> Self {
         Self {
             id: AUTO_MAKEFUN_ID.to_owned(),
-            name: "定时自动任务".to_owned(),
+            name: "Scheduled task".to_owned(),
             template: "auto_makefun".to_owned(),
             enabled: cfg.enabled,
             schedule: ScheduleSpec::Hourly,

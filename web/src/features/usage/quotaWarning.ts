@@ -1,3 +1,4 @@
+import { serverText } from "../../i18n/serverText.ts";
 import { createFoldCache, foldEvents } from "../../state/foldEvents.ts";
 import type { DurableEvent, QuotaBucketStatus } from "../../types.ts";
 
@@ -111,5 +112,8 @@ export function currentQuotaWarning(
 
 /** What the server arranged. Its message starts with the reading, which the headline already gives. */
 export function quotaWarningPlan(message: string): string {
-  return message.replace(/^订阅额度提醒：/, "").replace(/^(周额度|5 小时额度)已用 [\d.]+%[，。]?/, "");
+  const plan = serverText(message)
+    .replace(/^(?:Subscription: |订阅额度提醒：)/, "")
+    .replace(/^(?:(?:weekly|5-hour) quota [\d.]+% used[;.] ?|(?:周额度|5 小时额度)已用 [\d.]+%[，；。]?)/, "");
+  return plan.charAt(0).toUpperCase() + plan.slice(1);
 }

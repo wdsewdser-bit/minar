@@ -48,7 +48,7 @@ test("away notification evaluates completed, failed, permission and quota events
   assert.equal(permission?.title, "Minar session");
   assert.equal(permission?.body, "Needs your permission: bash");
 
-  const message = "订阅额度提醒：5 小时额度已用 90.1%，已安排收尾，重置后将自动唤醒。";
+  const message = "Subscription: 5-hour quota 90.1% used; the work wraps up now and wakes by itself after the reset.";
   const quota = evaluateAwayNotification({
     event: streamEvent(4, "s1", "provider.warning", { code: "QUOTA_HIGH", message }),
     hidden: true,

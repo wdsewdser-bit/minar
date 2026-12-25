@@ -92,7 +92,10 @@ function planLaunch(options, { leanEnv, env, python }) {
     plan.resumeFile = path.join(projects, cwd.replace(/[^a-zA-Z0-9]/g, "-"), sid + ".jsonl");
     checkTranscript(projects, plan.resumeFile, sid);
     if (!fs.existsSync(plan.resumeFile))
-      throw ptyError("PTY_RESUME_NOT_FOUND", "找不到独立 CLI 配置中的旧会话。请切回原通道或新建 Harness 会话。");
+      throw ptyError(
+        "PTY_RESUME_NOT_FOUND",
+        "The separate configuration of the CLI does not have this session. Switch back to the channel it began on, or start a new session.",
+      );
   }
   return plan;
 }

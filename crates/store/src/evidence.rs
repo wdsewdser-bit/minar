@@ -226,7 +226,8 @@ fn read_evidence_slice_by_handle_in_tx(
     }
 
     // Output that is gone or damaged is an answer the model can act on, not an error.
-    let unavailable = |content_type: String| HandleEvidenceSlice {
+    let unavailable = |content_type: String| {
+        HandleEvidenceSlice {
         handle: handle.to_owned(),
         anchor: req.anchor.as_str().to_owned(),
         slice_start: 0,
@@ -244,7 +245,8 @@ fn read_evidence_slice_by_handle_in_tx(
         clipped: false,
         available: false,
         error_code: Some("EVIDENCE_UNAVAILABLE".to_owned()),
-        message: Some("证据缺失：原始输出 Blob 不存在、已被清理或校验失败，无法从证据存储恢复".to_owned()),
+        message: Some("The evidence is missing: the stored output is not there, was removed or failed its check, and cannot be restored".to_owned()),
+    }
     };
     let Some(record) = get_blob_meta_with_conn(tx, &blob_hash)? else {
         return Ok(unavailable("text/plain; charset=utf-8".to_owned()));

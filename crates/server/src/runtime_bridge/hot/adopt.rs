@@ -47,7 +47,7 @@ enum Resume {
 
 /// A stream that only says why a parked step cannot go on: its turn then ends like any other failed step.
 fn lost_stream(error: &ProviderError) -> ModelStream {
-    let message = format!("热切换后没能接上这个回合，可重试：{error}");
+    let message = format!("This turn could not be taken over after the hot switch; it can be tried again: {error}");
     Box::pin(futures_util::stream::iter([Err(ProviderError::Transport { message, retryable: false })]))
 }
 
@@ -394,7 +394,10 @@ impl RuntimeService {
             (Err(error), supervisor) => {
                 cancel.cancel();
                 record_runtime_error(&self.dispatcher, &sid, Some(&run), "hot.attach", &error.to_string());
-                if let Err(error) = self.recover_interrupted(Some(&sid), "热切换后无法接管，可重试") {
+                if let Err(error) = self.recover_interrupted(
+                    Some(&sid),
+                    "The turn could not be taken over after the hot switch; it can be tried again",
+                ) {
                     eprintln!("could not close the run {run} that its session refused after GO: {error}");
                 }
                 let (reply, refused) = oneshot::channel();

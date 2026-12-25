@@ -34,7 +34,7 @@ export class RpcUnconfirmedError extends Error {
 
 /** The text of a failed call with the method in front, for messages that do not say otherwise what failed. */
 export const rpcErrorText = (err: unknown): string =>
-  err instanceof RpcError ? `${err.method}: ${err.message}` : errorText(err);
+  err instanceof RpcError ? `${err.method}: ${errorText(err)}` : errorText(err);
 
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") {

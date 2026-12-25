@@ -197,7 +197,7 @@ impl DecisionBackend {
         let now = now_ms();
         let states = self.states.lock().expect("key states");
         let key_status:Vec<_>=keys.iter().enumerate().map(|(i,key)|{let fingerprint=blake3::hash(key.as_bytes()).to_hex().to_string();let state=states.get(&fingerprint).cloned().unwrap_or_default();
-            json!({"index":i+1,"suffix":key.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>(),"status":if state.exhausted_until_ms>now{"今日已用完"}else if state.cooldown_until_ms>now{"冷却中"}else{"可用"},"exhausted_until_ms":state.exhausted_until_ms,"cooldown_until_ms":state.cooldown_until_ms})}).collect();
+            json!({"index":i+1,"suffix":key.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>(),"status":if state.exhausted_until_ms>now{"used up for today"}else if state.cooldown_until_ms>now{"cooling down"}else{"available"},"exhausted_until_ms":state.exhausted_until_ms,"cooldown_until_ms":state.cooldown_until_ms})}).collect();
         let saved_keys:Vec<_>=config.api_keys_encrypted.iter().map(|cipher|json!({"key_id":format!("saved:{}",blake3::hash(cipher.as_bytes()).to_hex()),"source":"saved","suffix":key_store::decrypt(cipher).ok().map(|s|s.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>())})).collect();
         let environment_keys: Vec<_> = user_env::key_names(&config.api_key_env)
             .into_iter()
@@ -206,7 +206,7 @@ impl DecisionBackend {
         json!({"saved_keys":saved_keys,"environment_keys":environment_keys,"api_key_env":config.api_key_env,"prefetch_backend":config.prefetch_backend,
             "prefetch_threshold":config.prefetch_threshold,"relevance_threshold":config.relevance_threshold,
             "max_files":config.max_files,"timeout_ms":config.timeout_ms,"prefetch_mode":config.prefetch_mode,"prefetch_subagent_timeout_ms":config.prefetch_subagent_timeout_ms,"prefetch_locate":config.prefetch_locate,"prefetch_next":config.prefetch_next,"auto_tier":config.auto_tier,"auto_tier_mode":config.auto_tier_mode,"auto_tier_shadow":config.auto_tier_shadow,"tier_upgrade_threshold":config.tier_upgrade_threshold,"tier_downgrade_threshold":config.tier_downgrade_threshold,"tier_slump_protection_turns":config.tier_slump_protection_turns,"tier_downgrade_confirmations":config.tier_downgrade_confirmations,"early_stop":config.early_stop,"early_stop_threshold":config.early_stop_threshold,"early_stop_timeout_ms":config.early_stop_timeout_ms,"prefetch_cost_gate":config.prefetch_cost_gate,"prefetch_prices":config.prefetch_prices,"prefetch_auto_off_window":config.prefetch_auto_off_window,"prefetch_auto_off":config.prefetch_auto_off,"configured":configured,"keys":key_status,
-            "reason":self.reason.lock().expect("decision status").clone().or_else(||(!configured).then(||"未配置 key / 决策 API 未配置".into()))})
+            "reason":self.reason.lock().expect("decision status").clone().or_else(||(!configured).then(||"No key: the decision API is not set up".into()))})
     }
 
     pub fn set_key_state_store(&self, states: KeyStates, sink: StateSink) {

@@ -277,7 +277,7 @@ async fn a_child_without_a_session_row_is_found_in_the_events_of_its_parent() {
     }
     let find = |session: &str, selector: &str| sessions::lookup_resumable_child(&f.service.store, session, selector);
 
-    let found = find(&parent, "旧子代理#0123456789ab").unwrap();
+    let found = find(&parent, "old-subagent#0123456789ab").unwrap();
     assert_eq!((found.child_id.as_str(), found.parent_session_id), (child, None));
     assert_eq!((found.provider_id.as_str(), found.model_id.as_str()), ("old-provider", "old-model"));
     assert_eq!((found.tier, found.thinking, found.readonly), (Tier::Low, ThinkingLevel::High, false));
@@ -291,7 +291,7 @@ async fn a_child_without_a_session_row_is_found_in_the_events_of_its_parent() {
     // The tools of the parent see it, the page does not.
     let listed = sessions::list_subagents(&f.service.store, Some(&f.service.registry), &parent, None).unwrap();
     assert_eq!(listed.len(), 1, "{listed:?}");
-    assert_eq!((&listed[0]["name"], &listed[0]["status"]), (&json!("旧子代理#0123456789ab"), &json!("succeeded")));
+    assert_eq!((&listed[0]["name"], &listed[0]["status"]), (&json!("old-subagent#0123456789ab"), &json!("succeeded")));
     assert_eq!(f.service.session_subagents(json!({"session_id": parent})).unwrap()["items"], json!([]));
 }
 

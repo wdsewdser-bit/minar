@@ -261,7 +261,7 @@ impl Channels {
 
 fn cases(mode: ToolSurfaceMode) -> Vec<Case> {
     let plain = HarnessFeatures { tool_surface_mode: mode, ..HarnessFeatures::default() };
-    let switches: [(&'static str, fn(&mut HarnessFeatures)); 11] = [
+    let switches: [(&'static str, fn(&mut HarnessFeatures)); 12] = [
         ("defaults", |_| ()),
         ("browser", |f| f.enable_browser = !f.enable_browser),
         ("verify", |f| f.targeted_verify = true),
@@ -273,6 +273,7 @@ fn cases(mode: ToolSurfaceMode) -> Vec<Case> {
         ("no handoff", |f| f.enable_skeletal_handoff = false),
         ("no handoff in a turn", |f| f.enable_in_turn_handoff = false),
         ("mistake notes", |f| f.enable_mistake_notes = true),
+        ("numbered notes", |f| f.numbered_experience = true),
     ];
     let mut cases = Vec::from(switches.map(|(name, switch)| {
         let mut features = plain.clone();
@@ -290,6 +291,7 @@ async fn compare(mode: ToolSurfaceMode) {
         // New sessions take the switches of the machine.
         let mut switches = json!(case.features);
         switches["enable_mistake_notes"] = json!(case.features.enable_mistake_notes);
+        switches["numbered_experience"] = json!(case.features.numbered_experience);
         let machine = json!({"scope": "machine", "patch": switches});
         let f = &channels.f;
         f.service.features_set(&f.admin, command(&format!("{}-machine", case.name), machine)).await.unwrap();

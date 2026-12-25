@@ -51,7 +51,8 @@ impl SessionToolRunner {
     /// Reads the database and the files of a team card: not on an async worker.
     pub(super) fn route_child(&self, plan: &Plan, background: bool) -> std::result::Result<Route, Halt> {
         let target = self.child_target(plan).map_err(Halt::Failed)?;
-        let registry = self.child_registry().ok_or_else(|| Halt::Failed("子代理后端未配置".into()))?;
+        let registry =
+            self.child_registry().ok_or_else(|| Halt::Failed("No backend is set up for subagents".into()))?;
         let request = &plan.request;
         // A resumed card stays with the provider that holds its conversation.
         let card_provider =

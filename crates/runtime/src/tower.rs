@@ -1,12 +1,13 @@
 //! The context of a session: what a request contains, what is remembered, and the change to a new window.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
+use harness_context::skeletal_tower::LedgerNoteEntry;
 use harness_context::{build_skeletal_tower, effective_context_limit, SkeletalTower, SkeletalTowerInput, TowerBudget};
 use harness_types::{BlobRef, HarnessFeatures, Message};
 
 use self::assemble::EpochPrefixCache;
-use self::retention::stays_in_skeletal_history;
+use self::retention::{stays_in_skeletal_history, without_old_notices};
 
 pub(crate) use self::assemble::hash_features_for_prefix;
 pub use self::config::ContextAssemblyConfig;
@@ -21,6 +22,9 @@ mod pins;
 mod retention;
 mod state;
 
+/// Limit for the recent conversation (what the user and the assistant said) carried across a window switch.
+const CONVERSATION_TOKENS: u64 = 7_000;
+
 /// Coordinator for 15k skeletal tower & byte-stable context assembly.
 #[derive(Clone, Debug)]
 pub struct TowerEngine {
@@ -33,8 +37,8 @@ pub struct TowerEngine {
     /// Standing layers of the current epoch, so that their bytes cannot drift between two turns.
     epoch_prefix: Option<EpochPrefixCache>,
     delegation_tools_schema: Option<serde_json::Value>,
-    /// Set for a handoff whose first message already carries the ledger's standing rules.
-    omit_standing_notes: bool,
+    /// Set for a handoff whose first message carries the latest ledger entry of each task itself.
+    ledger_in_handoff: bool,
     state: TowerStateSnapshot,
 }
 
@@ -57,7 +61,7 @@ impl TowerEngine {
             state,
             epoch_prefix: None,
             delegation_tools_schema: None,
-            omit_standing_notes: false,
+            ledger_in_handoff: false,
         }
     }
 
@@ -147,7 +151,11 @@ impl TowerEngine {
     pub fn tower_budget(&self) -> TowerBudget {
         let effective_limit =
             effective_context_limit(&self.config.limits, self.config.model_window, self.config.max_output_reserve);
-        TowerBudget::for_effective_limit(effective_limit)
+        let mut budget = TowerBudget::for_effective_limit(effective_limit);
+        // Bare tool signposts and full notices no longer take conversation room; keep what they used out of the prompt.
+        budget.tier3_tokens = budget.tier3_tokens.min(CONVERSATION_TOKENS);
+        budget.total_tokens = budget.tier1_tokens + budget.tier2_tokens + budget.tier3_tokens;
+        budget
     }
 
     /// Rebuild and lock Layer 3 skeletal tower text for the current state.
@@ -181,8 +189,31 @@ impl TowerEngine {
         BlobRef::from_bytes(&bytes, "application/json")
     }
 
-    pub(crate) fn set_omit_standing_notes(&mut self, omit: bool) {
-        self.omit_standing_notes = omit;
+    pub(crate) fn set_ledger_in_handoff(&mut self, carried: bool) {
+        self.ledger_in_handoff = carried;
+    }
+
+    /// The handoff message lists the latest entry of each task, so the tower does not repeat it. Turning
+    /// that entry into a tombstone still marks the task's older entries historical: settled decisions stay.
+    fn tower_notes(&self) -> Vec<LedgerNoteEntry> {
+        let mut notes = self.state.notes.clone();
+        if !self.ledger_in_handoff {
+            return notes;
+        }
+        let mut listed = BTreeSet::new();
+        for note in notes.iter_mut().rev() {
+            let Some(task) = note.task_key.clone() else { continue };
+            // An inline progress note older than the task's ledger entry is out of date as well.
+            let covered = if note.id.starts_with("bridge-ledger-") {
+                listed.insert(task)
+            } else {
+                note.kind == "progress" && listed.contains(&task)
+            };
+            if covered && !note.is_pinned {
+                note.status = Some("revoked".into());
+            }
+        }
+        notes
     }
 
     fn build_tower_input(
@@ -191,37 +222,14 @@ impl TowerEngine {
         window_messages: &[Message],
         image_ttl_turns: u64,
     ) -> SkeletalTowerInput {
-        // The handoff message carries the standing rules of open tasks; a finished task keeps its own.
-        // The last note of a task holds its status.
-        let task_status: BTreeMap<_, _> = if self.omit_standing_notes {
-            self.state.notes.iter().map(|note| (note.task_key.as_deref(), note.status.as_deref())).collect()
-        } else {
-            BTreeMap::new()
-        };
         SkeletalTowerInput {
             budget,
             core_ledger_summary: self.state.core_ledger_summary.clone(),
             pinned_items: self.state.pinned_items.clone(),
-            notes: self
-                .state
-                .notes
-                .iter()
-                .cloned()
-                .map(|mut note| {
-                    let status = task_status.get(&note.task_key.as_deref()).copied().flatten();
-                    let open = matches!(status, Some("active" | "blocked"));
-                    if open && note.id.starts_with("bridge-ledger-") {
-                        if let Ok(serde_json::Value::Object(mut entry)) = serde_json::from_str(&note.content) {
-                            entry.remove("standing");
-                            note.content = serde_json::Value::Object(entry).to_string();
-                        }
-                    }
-                    note
-                })
-                .collect(),
+            notes: self.tower_notes(),
             hot_files: self.state.hot_files.clone(),
             chapter_cards: self.state.chapter_cards.clone(),
-            messages: window_messages.to_vec(),
+            messages: without_old_notices(window_messages),
             image_ttl_turns,
         }
     }

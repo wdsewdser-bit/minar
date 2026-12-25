@@ -147,7 +147,7 @@ fn short_name(source: &str) -> String {
     let name = bounded(&words.by_ref().take(5).collect::<Vec<_>>().join("-"), 24);
     let name = name.trim_end_matches('-');
     if name.is_empty() {
-        "子代理".into()
+        "Subagent".into()
     } else {
         name.into()
     }

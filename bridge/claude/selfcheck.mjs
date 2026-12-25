@@ -347,7 +347,10 @@ export async function checkInteractiveCli({
     /* never expose authentication output */
   }
   if (!loggedIn || auth.code !== 0)
-    return failure("PTY_LOGIN_REQUIRED", "请在 PowerShell 登录独立 Claude 配置：" + INTERACTIVE_LOGIN);
+    return failure(
+      "PTY_LOGIN_REQUIRED",
+      `Log in to the separate Claude configuration in PowerShell: ${INTERACTIVE_LOGIN}`,
+    );
   if (!python) return failure("PTY_PYTHON_MISSING", "Interactive Claude CLI requires a native python.exe on PATH");
   return {
     available: true,

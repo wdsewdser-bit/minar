@@ -330,7 +330,7 @@ test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
         const warn = (window: string, resetIn: number) =>
           evaluate(`backend.emit("one", "provider.warning", {
             code: "QUOTA_HIGH", provider_id: "claude-bridge", quota_bucket_id: "claude:weekly",
-            window: "${window}", used_percent: 90.1, reset_at_ms: Date.now() + ${resetIn}, message: "订阅额度提醒：额度已用 90.1%，已安排收尾。",
+            window: "${window}", used_percent: 90.1, reset_at_ms: Date.now() + ${resetIn}, message: "Subscription: 5-hour quota 90.1% used; the work wraps up now and wakes by itself after the reset.",
           }); undefined`);
         /** Texts of the warnings a user sees now: inside the window and not covered by anything. */
         const visible = `[...document.querySelectorAll(".banner")].filter((banner) => {

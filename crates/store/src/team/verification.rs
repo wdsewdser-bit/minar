@@ -291,7 +291,7 @@ pub fn accept(tx: &Transaction<'_>, actor: &str, child: &str, handle: &str) -> R
     if !valid {
         // Returning a normal negative verdict persists the one-time advisory; it is not an approval protocol.
         let reminder = once(tx, child, "accept:judgment")?.then(|| {
-            format!("卡 {child} 的运行已结束，但还没有 {criterion} 通过的证据。请验收后再标已通过；没过就留待验收。")
+            format!("The run of card {child} has ended, but nothing shows yet that {criterion} passed. Check it before you mark it as passed; otherwise leave it open.")
         });
         return Ok(
             json!({"child":child,"accepted":false,"reason":"Cite a readable artifact handle from the current job","reminder":reminder}),
@@ -430,15 +430,15 @@ pub(super) fn settlement_reminders(tx: &Transaction<'_>, job: &str, payload: &mu
     let mut reminders = Vec::new();
     for (recipient, name, key) in waiting {
         if once(tx, &child, &format!("submit:{recipient}"))? {
-            reminders.push(format!("卡 {name} 正等你的 {key}。请贴接口或测试证据；没准备好就明确说阻塞。"));
+            reminders.push(format!("Card {name} is waiting for your {key}. Add the interface or the test evidence; if it is not ready, say clearly that it is blocked."));
         }
     }
     if let Some(cmd) = command.filter(|_| state == "needs_work") {
         if once(tx, &child, "accept:named_test")? {
             reminders.push(if exact {
-                format!("卡 {label} 的运行已结束，但没有当前版本的严格 pytest 回执；须用冻结的测试选项重新验证。")
+                format!("The run of card {label} has ended, but there is no strict pytest receipt for the current version; check it again with the frozen test options.")
             } else {
-                format!("卡 {label} 的运行已结束，但还没有 {cmd} 通过的证据。请验收后再标已通过；没过就留待验收。")
+                format!("The run of card {label} has ended, but nothing shows yet that {cmd} passed. Check it before you mark it as passed; otherwise leave it open.")
             });
         }
     }

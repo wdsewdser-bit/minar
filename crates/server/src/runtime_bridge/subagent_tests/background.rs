@@ -207,7 +207,7 @@ async fn subagent_tool_rejects_empty_task_and_lists_named_children_in_all_states
     provider.push_low(vec![ModelEvent::TextDelta { text: "received success".into() }]);
     finish_success.notify_one();
     let success = f.until("the notice about the child: succeeded", || notice(&f, &sid, "succeeded")).await;
-    assert_eq!(success["notification"]["summary"], format!("子代理 fx-js（fx.js.）成功：{}", "验".repeat(200)));
+    assert_eq!(success["notification"]["summary"], format!("Subagent fx-js (fx.js.) succeeded: {}", "验".repeat(200)));
     provider.push_low(vec![ModelEvent::TextDelta { text: "received stop".into() }]);
     assert_eq!(
         f.service.session_stop_subagent(json!({"session_id":sid,"subagent_id":second})).unwrap()["status"],
@@ -218,7 +218,7 @@ async fn subagent_tool_rejects_empty_task_and_lists_named_children_in_all_states
     assert!(interruption["notification"]["summary"]
         .as_str()
         .unwrap()
-        .starts_with("子代理 fx-js-2（fx.js.）已中断：被中断："));
+        .starts_with("Subagent fx-js-2 (fx.js.) was interrupted: Interrupted: "));
 
     let mut long_task = "查".repeat(45);
     long_task.push_str("。这一句不需要显示");
@@ -239,7 +239,7 @@ async fn subagent_tool_rejects_empty_task_and_lists_named_children_in_all_states
     let failed = f.until("the notice about the child: failed", || notice(&f, &sid, "failed")).await;
     let failed = &failed["notification"];
     assert_eq!(failed["task_summary"], "查".repeat(40));
-    let prefix = format!("子代理 fleet-js（{}）失败：传输错误：", "查".repeat(40));
+    let prefix = format!("Subagent fleet-js ({}) failed: Connection failed: ", "查".repeat(40));
     assert!(failed["summary"].as_str().unwrap().starts_with(&prefix), "{failed}");
     assert!(failed["error"].as_str().unwrap().contains("mid-stream network fixture failure"), "{failed}");
 
@@ -304,7 +304,7 @@ async fn upstream_safeguard_notice_keeps_model_tag_and_original_excerpt_after_th
     let provider_error = terminal["error"].as_str().unwrap();
     assert!(provider_error.contains(&original), "{terminal}");
     let expected_excerpt: String = provider_error.chars().take(160).collect();
-    assert_eq!(failed["summary"], format!("子代理 check-js（Review parser tests）失败：上游安全过滤误报（模型 model-med 拦截，细节标签 reasoning_extraction，与任务内容不一定相关）：{expected_excerpt}"));
+    assert_eq!(failed["summary"], format!("Subagent check-js (Review parser tests) failed: False alarm of the safety filter at the provider (model model-med, label reasoning_extraction; not necessarily about the task): {expected_excerpt}"));
     let requests = provider.take_requests();
     let child_requests: Vec<_> =
         requests.iter().filter(|r| r.session_id.as_str() == failed["child_id"].as_str().unwrap()).collect();
@@ -319,23 +319,23 @@ fn subagent_failure_details_recognize_upstream_markers_and_other_categories() {
     for (raw, label) in [
         (
             "reasoning_extraction",
-            "上游安全过滤误报（模型 Sonnet 拦截，细节标签 reasoning_extraction，与任务内容不一定相关）",
+            "False alarm of the safety filter at the provider (model Sonnet, label reasoning_extraction; not necessarily about the task)",
         ),
-        ("AUP rejection", "上游安全过滤误报（模型 Sonnet 拦截，细节标签 AUP，与任务内容不一定相关）"),
-        ("safeguards flagged", "上游安全过滤误报（模型 Sonnet 拦截，细节标签 未提供，与任务内容不一定相关）"),
+        ("AUP rejection", "False alarm of the safety filter at the provider (model Sonnet, label AUP; not necessarily about the task)"),
+        ("safeguards flagged", "False alarm of the safety filter at the provider (model Sonnet, label none; not necessarily about the task)"),
         (
             "safeguards flagged. Details: `[cyber]`",
-            "上游安全过滤误报（模型 Sonnet 拦截，细节标签 cyber，与任务内容不一定相关）",
+            "False alarm of the safety filter at the provider (model Sonnet, label cyber; not necessarily about the task)",
         ),
-        ("auth required", "被拒"),
-        ("deadline exceeded", "超时"),
-        ("protocol error", "模型报错"),
-        ("cancelled", "被中断"),
-        ("transport error", "传输错误"),
-        ("transport error: connection refused", "传输错误"),
-        ("request refused", "被拒"),
+        ("auth required", "Refused"),
+        ("deadline exceeded", "Timed out"),
+        ("protocol error", "Model error"),
+        ("cancelled", "Interrupted"),
+        ("transport error", "Connection failed"),
+        ("transport error: connection refused", "Connection failed"),
+        ("request refused", "Refused"),
     ] {
-        assert_eq!(failure_reason(raw, Some("Sonnet"), false, false), format!("{label}：{raw}"));
+        assert_eq!(failure_reason(raw, Some("Sonnet"), false, false), format!("{label}: {raw}"));
     }
 }
 
@@ -387,7 +387,7 @@ async fn hot_deploy_parks_background_api_subagent_and_notifies_parent_once_on_ne
     new.hot_bind_manifest(&manifest).await.unwrap();
     new.hot_attach_after_go(&manifest).await.unwrap();
     provider.push_low(vec![ModelEvent::TextDelta { text: "PARENT_SAW_CHILD".into() }]);
-    new.hot_resume_native(61, None, Some("[部署 61] 已切换到 next。")).await.unwrap();
+    new.hot_resume_native(61, None, Some("[Deployment 61] Switched to next.")).await.unwrap();
     let done = f.until("the notice about the child: succeeded", || notice(&f, &sid, "succeeded")).await;
     assert!(done["notification"]["output"].as_str().unwrap().contains("CHILD_DONE_ON_NEW"));
     f.runs_finish(&sid, 2).await;
@@ -445,7 +445,7 @@ async fn hot_deploy_refused_at_commit_keeps_the_other_subagent_on_the_old_versio
     for _ in 0..2 {
         provider.push_low(vec![ModelEvent::TextDelta { text: "parent read the notice".into() }]);
     }
-    old.hot_abort(62, None, "[部署 62] 未切换").await.unwrap();
+    old.hot_abort(62, None, "[Deployment 62] Not switched").await.unwrap();
     // Both children end at about the same time. Then one message tells the parent about both.
     f.until("the input of the parent", || {
         f.events(&sid, "input.enqueued").into_iter().find(|e| e.to_string().contains("KEPT_DONE_ON_OLD"))
@@ -490,7 +490,7 @@ async fn hot_deploy_reports_a_subagent_that_the_new_version_cannot_adopt() {
     new.hot_attach_after_go(&manifest).await.unwrap();
 
     provider.push_low(vec![ModelEvent::TextDelta { text: "parent read the notice".into() }]);
-    new.hot_resume_native(63, None, Some("[部署 63] 已切换到 next。")).await.unwrap();
+    new.hot_resume_native(63, None, Some("[Deployment 63] Switched to next.")).await.unwrap();
     let ended = f.until("the notice about the child: failed", || notice(&f, &sid, "failed")).await;
     assert_eq!(ended["notification"]["child_id"], child.as_str());
     f.runs_finish(&sid, 2).await;
@@ -732,7 +732,7 @@ async fn background_subagent_restart_marks_failure_and_same_id_is_resumable() {
     assert_eq!(card["notification"]["job_id"], child);
     assert_eq!(
         card["notification"]["summary"],
-        "子代理 interrupted-task（interrupted task）已中断：被中断：宿主重启中断了后台子代理；可用名称或 ID 续接。"
+        "Subagent interrupted-task (interrupted task) was interrupted: Interrupted: A restart of the server interrupted the background subagent; resume it by its name or ID."
     );
     assert!(f
         .service

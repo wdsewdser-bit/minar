@@ -104,7 +104,7 @@ async fn inspect_agy(p: &ProviderConfig, discover: bool, result: &mut Value) {
     result["connectivity"] = json!("reachable");
     result["conversation_status"] = json!("ready");
     result["key_set"] = json!(true);
-    result["reason"] = json!("AGY 已安装且登录凭证存在 / Version and credentials present");
+    result["reason"] = json!("AGY is installed and has credentials");
     result["models_source"] = json!("builtin");
     if discover {
         show_agy_models(&p.models, discover_agy_models().await, result);
@@ -130,18 +130,14 @@ pub(super) fn show_agy_models(saved: &[String], discovered: Result<Vec<String>, 
     match discovered {
         Ok(discovered) => {
             let merged = merge_agy_models(saved, &discovered);
-            result["reason"] = json!(format!(
-                "AGY 已安装且登录凭证存在，已同步 {} 个模型 / Version, credentials and {} models present",
-                merged.len(),
-                merged.len()
-            ));
+            result["reason"] = json!(format!("AGY is installed and has credentials; models read: {}", merged.len()));
             result["models"] = json!(merged);
             result["models_source"] = json!("discovered");
             result["models_error"] = Value::Null;
         }
         Err(err) => {
             result["models_error"] = json!(err);
-            result["reason"] = json!(format!("AGY 模型列表刷新失败：{err}"));
+            result["reason"] = json!(format!("The AGY models could not be read again: {err}"));
         }
     }
 }
@@ -161,15 +157,16 @@ async fn inspect_interactive_claude(channel: crate::ClaudeChannel, result: &mut 
         .unwrap_or(Value::Null);
     let available = status["available"] == true;
     result["models"] = json!(&*CLAUDE_FALLBACK);
-    result["models_error"] = json!("交互式 CLI 不支持动态模型发现；显示静态清单，未调用 SDK");
+    result["models_error"] =
+        json!("The interactive CLI cannot list its models; this is a fixed list, the SDK was not called");
     result["available"] = json!(available);
     result["key_set"] = json!(available);
     result["connectivity"] = json!(if available { "reachable" } else { "unchecked" });
     result["conversation_status"] = json!(if available { "ready" } else { "unavailable" });
     result["reason"] = json!(status["reason"].as_str().unwrap_or(if available {
-        "独立 CLI 配置已登录（实验）"
+        "The separate CLI profile is logged in (experimental)"
     } else {
-        "交互式 CLI 自检失败或超时"
+        "The self-check of the interactive CLI failed or timed out"
     }));
 }
 
@@ -182,16 +179,16 @@ async fn inspect_claude(channel: crate::ClaudeChannel, result: &mut Value) {
         }
     };
     if status["loggedIn"] != true {
-        result["reason"] = json!("Claude 未登录，请运行 claude auth login / Claude not logged in");
+        result["reason"] = json!("Claude is not logged in; run claude auth login");
         return;
     }
-    result["account"] = status.get("email").cloned().unwrap_or(json!("Claude 订阅已登录 / Subscription authenticated"));
+    result["account"] = status.get("email").cloned().unwrap_or(json!("Signed in with a Claude subscription"));
     show_claude_models(claude_models(channel).await, result);
     result["available"] = json!(true);
     result["connectivity"] = json!("reachable");
     result["conversation_status"] = json!("ready");
     result["key_set"] = json!(true);
-    result["reason"] = json!("已登录 / Authenticated");
+    result["reason"] = json!("Signed in");
 }
 
 /// Models that are known to work are added to the list of the SDK, and to the built-in one if the SDK has none.
@@ -204,7 +201,7 @@ pub(super) fn show_claude_models(discovered: Result<(Vec<String>, Value), String
         }
         Err(reason) => {
             result["models_source"] = json!("fallback");
-            result["models_error"] = json!(format!("回退列表：{reason}"));
+            result["models_error"] = json!(format!("Fallback list: {reason}"));
             CLAUDE_FALLBACK.iter().map(|model| model.to_string()).collect()
         }
     };
@@ -217,9 +214,9 @@ async fn inspect_api(p: &ProviderConfig, key: Option<String>, result: &mut Value
     result["key_source"] = json!(if p.api_key_env.is_empty() { "direct" } else { "env" });
     let Some(key) = key else {
         result["reason"] = if p.api_key_env.is_empty() {
-            json!("本机密钥未设置或无法读取，请重新填写密钥")
+            json!("The key stored on this computer is missing or cannot be read; enter it again")
         } else {
-            json!(format!("缺密钥：请导入或设置 {} / Missing key environment variable", p.api_key_env))
+            json!(format!("The key is missing: import it, or set {}", p.api_key_env))
         };
         return;
     };
@@ -238,13 +235,13 @@ async fn inspect_api(p: &ProviderConfig, key: Option<String>, result: &mut Value
         Err(e) => {
             result["connectivity"] = json!("unreachable");
             result["reason"] = json!(if p.id == "workbuddy" {
-                "不可用：workbuddy 桥接未启动 / Unavailable: workbuddy bridge is not running"
+                "Not available: the workbuddy bridge is not running"
             } else if e.is_timeout() {
-                "连接超时，请启动本地桥接或检查网络 / Timeout; start local bridge or check network"
+                "The connection timed out; start the local bridge or check the network"
             } else {
-                "连接失败，请启动本地桥接或检查地址 / Connection failed; check bridge and URL"
+                "The connection failed; start the local bridge or check the address"
             });
-            result["models_error"] = json!("未取得模型列表 / Model discovery failed");
+            result["models_error"] = json!("The models could not be read");
             return;
         }
     };
@@ -260,12 +257,14 @@ async fn inspect_api(p: &ProviderConfig, key: Option<String>, result: &mut Value
     } else if p.kind == "anthropic" && status == 404 {
         result["available"] = json!(true);
         result["conversation_status"] = json!("unverified");
-        result["models_error"] = json!("模型列表接口未找到（404），已尝试同一站点根路径的兼容接口");
-        result["reason"] = json!("模型列表接口未找到，无法自动选模；对话权限待首次真实请求验证");
+        result["models_error"] = json!(
+            "The model list was not found (404); the compatible address at the root of the same site was tried too"
+        );
+        result["reason"] = json!("The model list was not found, so no model can be chosen automatically; the first real request shows whether you may chat");
     } else {
         let summary = clip_chars(body.replace(&key, "[REDACTED]").trim(), 400, "...");
         result["reason"] = json!(format!(
-            "连通检测失败（{}），请检查地址、密钥或上游状态 / Check URL, key and upstream",
+            "The connection check failed ({}); check the address, the key or the provider",
             status.as_u16()
         ));
         result["models_error"] = json!(summary);
@@ -281,8 +280,7 @@ async fn inspect_connection(client: &reqwest::Client, base_url: &str, result: &m
             result["connectivity"] = json!("reachable");
             result["available"] = json!(false);
             result["reason"] = json!(format!(
-                "上游服务异常（HTTP {}），请检查地址或上游状态 / Upstream server error ({})",
-                resp.status().as_u16(),
+                "The provider has an error (HTTP {}); check the address or the state of the provider",
                 resp.status().as_u16()
             ));
         }
@@ -291,12 +289,12 @@ async fn inspect_connection(client: &reqwest::Client, base_url: &str, result: &m
             result["available"] = json!(true);
             result["conversation_status"] = json!("unverified");
             result["reason"] = json!(
-                "可连通（已关闭自动获取模型列表），对话权限待首次真实对话验证 / Reachable; model discovery is off"
+                "Reachable (models are not listed automatically); the first real conversation shows whether you may chat"
             );
         }
         Err(_) => {
             result["connectivity"] = json!("unreachable");
-            result["reason"] = json!("连通检测失败，请检查地址或网络 / Connectivity check failed");
+            result["reason"] = json!("The connection check failed; check the address or the network");
         }
     }
 }
@@ -344,18 +342,24 @@ impl ModelList<'_> {
         let mut cursors = std::collections::HashSet::new();
         while self.provider.kind == "anthropic" && page["has_more"] == true {
             let Some(cursor) = page["last_id"].as_str().filter(|id| !id.is_empty()) else {
-                return (models, Some("Anthropic 模型目录不完整：缺少分页游标 / Missing pagination cursor"));
+                return (
+                    models,
+                    Some("The Anthropic model catalogue is incomplete: the cursor of the next page is missing"),
+                );
             };
             if cursors.len() >= 9 || !cursors.insert(cursor.to_owned()) {
                 return (
                     models,
-                    Some("Anthropic 模型目录不完整：已达分页上限或游标重复 / Page limit or repeated cursor"),
+                    Some("The Anthropic model catalogue is incomplete: too many pages, or a repeated cursor"),
                 );
             }
             page = match self.page_after(cursor).await {
                 Ok(next) if next["data"].is_array() => next,
                 _ => {
-                    return (models, Some("Anthropic 模型目录不完整：续页失败 / Could not load next page"));
+                    return (
+                        models,
+                        Some("The Anthropic model catalogue is incomplete: the next page could not be loaded"),
+                    );
                 }
             };
             models.extend(page["data"].as_array().into_iter().flatten().cloned());
@@ -372,7 +376,7 @@ impl ModelList<'_> {
 fn show_api_models(p: &ProviderConfig, key: &str, mut data: Vec<Value>, result: &mut Value) {
     result["available"] = json!(true);
     result["conversation_status"] = json!("unverified");
-    result["reason"] = json!("可连通，对话权限未验证（首次真实对话后更新）/ Reachable; conversation permission unverified until an actual turn");
+    result["reason"] = json!("Reachable; whether you may chat is not known until the first real conversation");
     data.retain(|m| {
         m["id"].as_str().is_some_and(|id| !id.trim().is_empty() && !id.contains(key))
             && !["name", "display_name"].iter().any(|field| m[*field].as_str().is_some_and(|v| v.contains(key)))
@@ -383,8 +387,8 @@ fn show_api_models(p: &ProviderConfig, key: &str, mut data: Vec<Value>, result: 
         result["model_capabilities"] = json!(capabilities);
     }
     if models.is_empty() {
-        result["models_error"] = json!("模型列表为空或格式不支持 / Empty or unsupported model list");
-        result["reason"] = json!("未取得模型列表，无法自动选模；可用已配置模型发起对话验证权限");
+        result["models_error"] = json!("The model list is empty or has an unknown format");
+        result["reason"] = json!("The models could not be read, so none can be chosen automatically; start a conversation with a configured model to see whether you may chat");
     } else {
         result["models"] = json!(p.with_custom_models(&models));
         result["models_source"] = json!("api");

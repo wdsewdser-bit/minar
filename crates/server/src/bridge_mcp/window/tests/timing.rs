@@ -184,7 +184,7 @@ async fn stalled_child_gets_one_ledger_prompt_then_is_interrupted() {
     assert_eq!(turn.control(&reg, prepare.clone()).await.unwrap(), json!({"switch":false,"need_ledger":true}));
     assert!(!turn.budget_exhausted());
     assert_eq!(turn.control(&reg, prepare.clone()).await.unwrap(), json!({"switch":false,"budget_exhausted":true}));
-    assert!(turn.budget_message().contains("连续 2 个窗口"), "{}", turn.budget_message());
+    assert!(turn.budget_message().contains("2 windows in a row"), "{}", turn.budget_message());
     // 有进展的窗口照常换窗 / A progressing window still switches.
     turn.state.lock().await.window.progressed = true;
     assert_eq!(turn.control(&reg, prepare).await.unwrap_err(), "No session actor");

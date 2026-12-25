@@ -23,8 +23,9 @@ pub(super) async fn start(
         step.warn(json!({
             "code": "AGY_ROUTE_SWITCH",
             "direction": "off_to_on",
-            "message": "AGY 路由切换（原生→网关）：切换前的工具与思考历史已转为普通文本上下文 / Switched to AGY gateway; earlier non-Gemini history converted to plain text"
-        })).await;
+            "message": "Switched from the AGY CLI to the AGY gateway: earlier tools and thinking are now plain text"
+        }))
+        .await;
     }
     last_route.persist(step.store(), &sid, "agy_gateway").await;
     eprintln!(

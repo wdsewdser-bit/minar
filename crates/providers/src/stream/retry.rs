@@ -196,30 +196,32 @@ fn reported_http_status(message: &str) -> Option<u16> {
 /// Why the request is sent again, in a few words for the page.
 pub(super) fn retry_reason(err: &ProviderError) -> String {
     let message = match err {
-        ProviderError::RateLimited { message, .. } if message.contains("[BUSY]") => return "本地网关繁忙".to_owned(),
-        ProviderError::RateLimited { .. } => return "触发限流 (429)".to_owned(),
+        ProviderError::RateLimited { message, .. } if message.contains("[BUSY]") => {
+            return "The local gateway is busy".to_owned()
+        }
+        ProviderError::RateLimited { .. } => return "Rate limited (429)".to_owned(),
         ProviderError::Transport { message, .. } => message,
-        ProviderError::Protocol { .. } => return "上游返回异常".to_owned(),
-        _ => return "上游暂时失败".to_owned(),
+        ProviderError::Protocol { .. } => return "The provider sent an unexpected answer".to_owned(),
+        _ => return "The provider failed for a moment".to_owned(),
     };
     let lower = message.to_ascii_lowercase();
     let says = |words: &[&str]| words.iter().any(|word| lower.contains(word));
     if is_header_timeout(err) || says(&["timed out", "timeout"]) {
-        return "上游响应超时".to_owned();
+        return "The provider did not answer in time".to_owned();
     }
     // Only the status itself counts: a request id or a port can contain the same digits.
     match reported_http_status(message) {
-        Some(529) => "上游过载 (529)".to_owned(),
-        Some(502) => "上游网关 502".to_owned(),
-        Some(503) => "上游暂不可用 (503)".to_owned(),
-        Some(504) => "上游网关超时 (504)".to_owned(),
-        Some(500) => "上游内部错误 (500)".to_owned(),
-        Some(status) => format!("上游错误 ({status})"),
-        None if says(&["overloaded"]) => "上游过载".to_owned(),
-        None if says(&["unavailable"]) => "上游暂不可用".to_owned(),
-        None if says(&["deadline_exceeded"]) => "上游网关超时".to_owned(),
-        None if says(&["internal"]) => "上游内部错误".to_owned(),
-        None => "上游连接中断".to_owned(),
+        Some(529) => "The provider is overloaded (529)".to_owned(),
+        Some(502) => "The gateway of the provider failed (502)".to_owned(),
+        Some(503) => "The provider is not available now (503)".to_owned(),
+        Some(504) => "The gateway of the provider timed out (504)".to_owned(),
+        Some(500) => "The provider has an internal error (500)".to_owned(),
+        Some(status) => format!("The provider has an error ({status})"),
+        None if says(&["overloaded"]) => "The provider is overloaded".to_owned(),
+        None if says(&["unavailable"]) => "The provider is not available now".to_owned(),
+        None if says(&["deadline_exceeded"]) => "The gateway of the provider timed out".to_owned(),
+        None if says(&["internal"]) => "The provider has an internal error".to_owned(),
+        None => "The connection to the provider was cut".to_owned(),
     }
 }
 

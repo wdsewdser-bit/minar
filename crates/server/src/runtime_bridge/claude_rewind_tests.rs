@@ -141,7 +141,7 @@ if(r.op==='send_turn'||r.op==='rewind'){
     assert!(!f
         .events(&sid, "provider.warning")
         .iter()
-        .any(|v| v["message"].as_str().is_some_and(|m| m.contains("此前对话历史对该后端不可见"))));
+        .any(|v| v["message"].as_str().is_some_and(|m| m.contains("it cannot see the earlier conversation"))));
     assert!(pending_backend_context(&f.service.store, &sid, "claude-bridge").unwrap().is_none());
     for index in 0..2 {
         f.service.turn_send(&f.admin,command(&format!("after-recovery-{index}"),json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"follow-up without repeating context"}]}))).await.unwrap();

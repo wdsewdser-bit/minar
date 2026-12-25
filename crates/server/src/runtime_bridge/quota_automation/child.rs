@@ -58,7 +58,7 @@ impl RuntimeService {
             let outcome = match tokio::time::timeout(WAITING_REPORT_AFTER, &mut attempt).await {
                 Ok(outcome) => outcome,
                 Err(_) => {
-                    let waiting = Outcome::Failed("它还在执行一个较长的步骤，通知会在这一步之后送达".into());
+                    let waiting = Outcome::Failed("it is in a long step; the notice follows after that step".into());
                     record(&dispatcher, &child, window, waiting).await;
                     attempt.await
                 }
@@ -188,12 +188,12 @@ fn append(
         |r| r.get(0),
     )?;
     let message = match state {
-        "told" => format!("子代理「{name}」已收到额度收尾通知，会提交或记下未完成的工作后结束。"),
+        "told" => format!("Subagent {name} got the quota notice; it saves or notes down its open work and then ends."),
         "overdue" => format!(
-            "子代理「{name}」收到额度收尾通知 {} 分钟后仍在运行。它没有被强制停止，需要时可以手动停止。",
+            "Subagent {name} is still running {} minutes after the quota notice. It was not stopped by force; you can stop it.",
             OVERDUE_MS / 60_000
         ),
-        _ => format!("子代理「{name}」还没有收到额度收尾通知：{}。会自动重试。", reason.unwrap_or("原因未知")),
+        _ => format!("Subagent {name} has not got the quota notice yet: {}. It is tried again by itself.", reason.unwrap_or("reason unknown")),
     };
     let mut payload = warning_payload("QUOTA_CHILD_NOTICE", &child.provider, &child.account, window, &message);
     payload["state"] = json!(state);

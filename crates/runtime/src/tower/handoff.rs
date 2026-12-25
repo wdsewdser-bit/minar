@@ -11,7 +11,7 @@ use harness_context::{
 use harness_types::message::Block;
 use harness_types::{EpochId, HarnessFeatures, Message, MessageId, RequestCapabilities};
 
-use super::retention::{retain_for_api, retain_for_delegation, stays_in_skeletal_history};
+use super::retention::{retain_for_api, retain_for_delegation, stays_in_skeletal_history, without_old_notices};
 use super::state::SkeletalHandoffResult;
 use super::TowerEngine;
 
@@ -82,6 +82,18 @@ impl TowerEngine {
         reason: HandoffReason,
     ) -> SkeletalHandoffResult {
         self.execute_handoff_inner(features, window_messages, reason, false)
+    }
+
+    /// The tower for a bridge handoff message, which has its own ledger section. A preview only: the
+    /// sealed tower still carries the ledger for a later switch to another channel.
+    pub fn preview_bridge_handoff(
+        &self,
+        features: &HarnessFeatures,
+        window_messages: &[Message],
+    ) -> SkeletalHandoffResult {
+        let mut preview = self.clone();
+        preview.ledger_in_handoff = true;
+        preview.execute_handoff(features, window_messages, HandoffReason::UrgeThreshold)
     }
 
     /// On this route retained TaskBriefs are actually sent as live API messages.
@@ -228,8 +240,9 @@ impl TowerEngine {
             }
             tower = build(self, &recent);
         }
-        self.state.recent_skeletal_history =
-            recent.iter().filter(|msg| stays_in_skeletal_history(msg)).cloned().collect();
+        let mut kept = without_old_notices(&recent);
+        kept.retain(stays_in_skeletal_history);
+        self.state.recent_skeletal_history = kept;
         (tower, new_card)
     }
 

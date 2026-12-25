@@ -106,7 +106,10 @@ impl Step {
         };
         let (plan, sid) = (&self.plan, &self.ids.session);
         let mode = if in_turn { WindowMode::Actor } else { WindowMode::BetweenTurns };
-        let pinned = plan.bridge_mcp.pin_window_tools(sid, &catalog, mode, machine_mistake_notes_enabled(store));
+        // As in `WindowTurn::with_thresholds`.
+        let numbered = in_turn && features.is_some_and(|features| features.numbered_experience);
+        let mistake_notes = machine_mistake_notes_enabled(store);
+        let pinned = plan.bridge_mcp.pin_window_tools(sid, &catalog, mode, mistake_notes, numbered);
         let Some((catalog, mistake_notes)) = pinned else {
             let (catalog, line) = self.keep_catalog(catalog).await;
             return (catalog, line, None);
@@ -122,8 +125,11 @@ impl Step {
         )
         .with_mistake_trial(mistake_notes);
         if let Some(features) = features {
-            window =
-                if in_turn { plan.bridge_mcp.window_in_turn(window, features) } else { window.with_features(features) };
+            window = if in_turn {
+                plan.bridge_mcp.window_in_turn(window, features)
+            } else {
+                window.with_thresholds(features)
+            };
         }
         (catalog, line, Some(Arc::new(window)))
     }

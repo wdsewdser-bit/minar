@@ -308,7 +308,7 @@ async fn exercise_persistent_hot_verdict(switched: bool) {
     new.registry.register(provider());
     assert_eq!(f.model.requests.lock().unwrap().len(), 1, "no request until the keeper verdict");
     let line =
-        if switched { "[部署 59] 已切换到 next。" } else { "[部署 59] 未切换：candidate refused。" };
+        if switched { "[Deployment 59] Switched to next." } else { "[Deployment 59] Not switched: candidate refused." };
     new.hot_resume_native(59, Some(&sid), Some(line)).await.unwrap();
     new.hot_resume_native(59, Some(&sid), Some(line)).await.unwrap();
     tokio::time::timeout(Duration::from_secs(30), async {

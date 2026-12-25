@@ -122,9 +122,9 @@ where
         }
         if raw != direction {
             let reason = if protected && raw == "down" {
-                "防滑坡保护期，禁止自动下降"
+                "No automatic step down while the anti-slump protection lasts"
             } else {
-                "置信度不足，保持当前"
+                "Not sure enough: the tier stays"
             };
             advice.reason = reason.into();
         }

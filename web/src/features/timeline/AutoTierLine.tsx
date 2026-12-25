@@ -1,3 +1,4 @@
+import { serverText } from "../../i18n/serverText.ts";
 import { t } from "../../i18n/translate.ts";
 import type { ToolData } from "./toolCalls.ts";
 
@@ -8,7 +9,7 @@ function reason(tool: ToolData): string {
   if (tool.reason === "downgrade_wait_cache_preserved")
     return t("waiting for a second vote for a lower tier, cache kept");
   if (tool.reason === "upgrade_only") return t("only goes up, cache kept");
-  return tool.adopted ? String(advice(tool)?.reason ?? tool.reason) : t("careful, tier kept");
+  return tool.adopted ? serverText(String(advice(tool)?.reason ?? tool.reason)) : t("careful, tier kept");
 }
 
 /** What the automatic choice took for this turn, and why. */

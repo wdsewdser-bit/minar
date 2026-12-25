@@ -37,6 +37,7 @@ const FALSE_BY_OMISSION = [
   "compact_edit_ack",
   "object_object_hint",
   "edit_by_string",
+  "numbered_experience",
 ];
 const isRecord = (v) => v != null && typeof v === "object" && !Array.isArray(v);
 const number = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;

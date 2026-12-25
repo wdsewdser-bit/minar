@@ -59,7 +59,7 @@ fn ledger_latest_ranks_only_latest_state_and_keeps_the_existing_cap() {
 
 #[test]
 fn ledger_schema_advertises_the_validator_utf8_byte_boundaries() {
-    let schema = definitions().into_iter().find(|tool| tool["name"] == "ledger_append").unwrap();
+    let schema = definitions(false).into_iter().find(|tool| tool["name"] == "ledger_append").unwrap();
     let props = &schema["inputSchema"]["properties"];
     let valid = json!({
         "task_id": "t", "title": "Work", "status": "in_progress", "text": "progress",
@@ -68,9 +68,9 @@ fn ledger_schema_advertises_the_validator_utf8_byte_boundaries() {
     for (property, field, limit) in [
         ("/task_id", "/task_id", 100),
         ("/title", "/title", 240),
-        ("/text", "/text", 1800),
-        ("/next_step", "/next_step", 1200),
-        ("/work_style", "/work_style", NEXT_STEP_MAX_BYTES),
+        ("/text", "/text", TEXT_MAX_BYTES),
+        ("/next_step", "/next_step", NEXT_STEP_MAX_BYTES),
+        ("/work_style", "/work_style", WORK_STYLE_MAX_BYTES),
         ("/standing", "/standing", STANDING_MAX_BYTES),
         ("/anchors/items/properties/path", "/anchors/0/path", 350),
         ("/anchors/items/properties/text", "/anchors/0/text", 600),
@@ -212,6 +212,15 @@ async fn checkpoint_can_add_lines_and_omitted_notes_are_kept() {
         .await
         .unwrap_err();
     assert!(err.contains("Nothing was saved") && err.contains("without add"), "{err}");
+    let refused: String = turn
+        .store
+        .read_with(|db| {
+            let sql = "SELECT payload_json FROM event WHERE type='context.bridge_ledger_refused'";
+            Ok(db.query_row(sql, [], |row| row.get(0))?)
+        })
+        .unwrap();
+    let refused: Value = serde_json::from_str(&refused).unwrap();
+    assert_eq!(refused, json!({"task_id":"task","error":err}));
     turn.execute_tool(&reg, "ledger_append", entry(json!({"text":"Decision: use B", "add":true}))).await.unwrap();
     assert_eq!(latest()["text"], "Decision: use B");
     turn.execute_tool(&reg, "ledger_append", entry(json!({"text":"All condensed"}))).await.unwrap();
@@ -250,8 +259,8 @@ async fn handoff_shows_standing_verbatim_before_next_step_and_omits_it_when_abse
 
 #[test]
 fn standing_block_is_counted_in_first_request_metrics() {
-    let (prompt, metrics) = prepare_prompt(["request", "tower", "[]", "", "[]"], "keep X", None, 0);
-    assert!(prompt.contains("keep X"));
+    let (prompt, metrics) = prepare_prompt(["request", "tower", "[]", "", "[]"], "keep X", "E1 batch reads", None, 0);
+    assert!(prompt.contains("keep X\n\nE1 batch reads"));
     assert_eq!(metrics.unwrap().text_utf8_bytes, prompt.len() as u64);
 }
 
@@ -289,7 +298,7 @@ fn handoff_carries_latest_work_style_in_ledger_and_keeps_legacy_entries_valid() 
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["work_style"], value["work_style"]);
     let ledger = serde_json::to_string(&entries).unwrap();
-    let (prompt, metrics) = prepare_prompt(["request", "tower", &ledger, "anchors", "actions"], "", None, 0);
+    let (prompt, metrics) = prepare_prompt(["request", "tower", &ledger, "anchors", "actions"], "", "", None, 0);
     assert!(prompt.contains(value["work_style"].as_str().unwrap()));
     assert!(!prompt.contains("Read each config separately"));
     assert!(prompt.contains("where it still fits the task and the user's instructions"));

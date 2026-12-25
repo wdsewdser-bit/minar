@@ -454,9 +454,9 @@ fn listed_failure(ev: &Value, status: &str) -> Option<String> {
     }
     Some(ev["failure_reason"].as_str().map(str::to_owned).unwrap_or_else(|| {
         let reason = ev["error"].as_str().unwrap_or(if status == "interrupted" {
-            "子代理已停止或宿主已重启，未记录终态"
+            "The subagent was stopped or the server was restarted; no end was recorded"
         } else {
-            "未记录具体错误"
+            "No error was recorded"
         });
         subagent_background::failure_reason(
             reason,
@@ -469,5 +469,5 @@ fn listed_failure(ev: &Value, status: &str) -> Option<String> {
 
 pub(in crate::runtime_bridge) fn legacy_child_name(child_id: &str) -> String {
     let short: String = child_id.chars().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect();
-    format!("旧子代理#{short}")
+    format!("old-subagent#{short}")
 }

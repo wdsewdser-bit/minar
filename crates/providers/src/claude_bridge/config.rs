@@ -235,7 +235,8 @@ pub fn resolve_node_bin(configured: Option<&Path>) -> PathBuf {
     configured.map(Path::to_path_buf).unwrap_or_else(harness_process::node_bin)
 }
 
-pub const CLAUDE_BRIDGE_DEPS_MISSING_HINT: &str = "Claude 桥依赖未安装：在 bridge/claude 下运行 npm ci";
+pub const CLAUDE_BRIDGE_DEPS_MISSING_HINT: &str =
+    "The packages of the Claude bridge are not installed: run npm ci in bridge/claude";
 
 /// Whether `bridge/claude/node_modules` exists.
 pub fn check_bridge_dependencies(bridge_script: Option<&Path>) -> Option<String> {
@@ -413,14 +414,23 @@ pub fn self_check_from_init(result: &Value, enable_thinking_tail_strip: bool) ->
     };
 
     if available && !rewind_available && !warnings.iter().any(|w| w.code == "REWIND_UNAVAILABLE_DEGRADED") {
-        warnings.push(ClaudeSelfCheckWarning { code:"REWIND_UNAVAILABLE_DEGRADED".into(), message:"Claude 闪回自检未通过：自动闪回折叠不可用，已降级为仅换窗；仍可正常对话 / Rewind self-check failed; handoff only, chat remains available".into(), details:json!({"rewind_available":false}) });
+        warnings.push(ClaudeSelfCheckWarning {
+            code: "REWIND_UNAVAILABLE_DEGRADED".into(),
+            message: "The rewind check of Claude failed: no automatic rewind, only new windows; chat still works"
+                .into(),
+            details: json!({"rewind_available":false}),
+        });
     }
     if available
         && enable_thinking_tail_strip
         && !cap_tail_strip
         && !warnings.iter().any(|w| w.code == "TAIL_STRIP_UNAVAILABLE_DEGRADED")
     {
-        warnings.push(ClaudeSelfCheckWarning { code:"TAIL_STRIP_UNAVAILABLE_DEGRADED".into(), message:"Claude 思考尾部剥离自检未通过：已保留原转写，不会声称剥离成功 / Tail-strip self-check failed; transcript retained".into(), details:json!({"can_tail_strip_thinking":false}) });
+        warnings.push(ClaudeSelfCheckWarning {
+            code: "TAIL_STRIP_UNAVAILABLE_DEGRADED".into(),
+            message: "The check for removing trailing thinking failed: the transcript is kept as it is".into(),
+            details: json!({"can_tail_strip_thinking":false}),
+        });
     }
     let mut caps = RequestCapabilities::claude_subscription();
     caps.squash_strategy = SquashStrategy::ResumeSessionAt;

@@ -164,9 +164,56 @@ pub fn has_skeleton(msg: &Message) -> bool {
     skeletonize_message(msg).is_some()
 }
 
+/// A background notice takes one line: which job, how it ended, the first line of its result.
+/// The full text stays in history under the same number.
+fn job_notice_line(msg: &Message) -> Option<String> {
+    let first_line = |text: &str, max: usize| {
+        let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+        let mut out: String = line.chars().take(max).collect();
+        if line.chars().nth(max).is_some() {
+            out.push('…');
+        }
+        out
+    };
+    let payload = msg
+        .native_items
+        .iter()
+        .find(|item| item.backend == "harness" && item.kind == "job_notification")
+        .map(|item| &item.payload)?;
+    let jobs = payload["jobs"].as_array().map_or_else(|| std::slice::from_ref(payload), Vec::as_slice);
+    let line_of = |job: &serde_json::Value| {
+        let text = |key: &str| job[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let summary = text("summary")?;
+        // A script's summary is its raw JSON result; its command says more in one line.
+        let body = match text("command").filter(|_| summary.starts_with('{')) {
+            Some(command) => format!(
+                "{} {}: {}",
+                text("job_kind").unwrap_or("job"),
+                text("status").unwrap_or("finished"),
+                first_line(command, 160)
+            ),
+            None => first_line(summary, 200),
+        };
+        Some(match text("error").filter(|e| !body.contains(e)) {
+            Some(error) => format!("{body} ({})", first_line(error, 120)),
+            None => body,
+        })
+    };
+    let lines: Vec<String> = jobs.iter().filter_map(line_of).collect();
+    if !lines.is_empty() {
+        return Some(lines.join(" · "));
+    }
+    msg.blocks.iter().find_map(|block| match block {
+        Block::Text { text } => Some(first_line(&normalize_newlines(text), 200)).filter(|l| !l.is_empty()),
+        _ => None,
+    })
+}
+
 pub(super) fn skeletonize_message(msg: &Message) -> Option<String> {
     let role_label = match msg.role {
-        Role::User if is_job_notice(msg) => "NOTICE",
+        Role::User if is_job_notice(msg) => {
+            return job_notice_line(msg).map(|line| format!("[#{} NOTICE] {line}", msg.seq));
+        }
         Role::User => "USER",
         Role::Assistant => "ASSISTANT",
         Role::System => "SYSTEM",
@@ -194,15 +241,16 @@ pub(super) fn skeletonize_message(msg: &Message) -> Option<String> {
                 }
             }
             Block::ToolUse { name, rationale, .. } => {
-                // Single-line tool signpost.
-                let rat = rationale
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| format!(" ({})", normalize_newlines(s)))
-                    .unwrap_or_default();
-                parts
-                    .push(format!("[已执行 #{}: {}{} -> 查详情调 h.history({{seq:{}}})]", msg.seq, name, rat, msg.seq));
+                // Single-line tool signpost, only when it says what was done: a bare tool name and number tells nothing.
+                if let Some(rat) = rationale.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    parts.push(format!(
+                        "[已执行 #{}: {} ({}) -> 查详情调 h.history({{seq:{}}})]",
+                        msg.seq,
+                        name,
+                        normalize_newlines(rat),
+                        msg.seq
+                    ));
+                }
             }
             Block::Image { blob, alt_text } => {
                 parts.push(folded_image_text(blob, alt_text.as_deref(), msg.seq));
