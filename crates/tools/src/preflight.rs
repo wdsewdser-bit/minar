@@ -15,17 +15,15 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use harness_types::{Clock, ManualClock, SystemClock};
-
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
-use crate::jobs::{AbortHook, CancelToken};
+use crate::jobs::CancelToken;
 use crate::journal::ChangeOperation;
-use crate::process_tree::{run_command_in_job, ProcessTreeRunConfig, ProcessTreeStatus, DEFAULT_MAX_CAPTURE_BYTES};
+use crate::process_tree::{run_command_in_job, ProcessTreeRunConfig, ProcessTreeStatus};
 
 pub const DEFAULT_SYNTAX_TOOL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -35,7 +33,6 @@ pub(crate) fn has_syntax_check(path: &str) -> bool {
     matches!(extension.as_deref(), Some("json" | "js" | "mjs" | "cjs" | "rs" | "py" | "pyi" | "ts" | "mts" | "cts"))
 }
 
-/// 预检执行状态（与 SQLite file_change.preflight_status 枚举对齐）。
 /// Preflight execution status (aligned with SQLite file_change.preflight_status).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -116,170 +113,56 @@ pub enum SyntaxToolOutcome {
     Unavailable,
 }
 
-/// Injectable native syntax tool runner (allows deterministic mocking of node/rustfmt in tests).
-pub trait SyntaxToolRunner: Send + Sync + 'static {
-    fn check_syntax(&self, workspace_root: &Path, ext_lower: &str, file_path: &Path) -> SyntaxToolOutcome;
-
-    /// Bounded-timeout syntax check enforcing deadline.
-    fn check_syntax_with_timeout(
-        &self,
-        workspace_root: &Path,
-        ext_lower: &str,
-        file_path: &Path,
-        timeout: Duration,
-    ) -> SyntaxToolOutcome {
-        if timeout.is_zero() {
-            return SyntaxToolOutcome::Skipped;
-        }
-        let deadline = Instant::now() + timeout;
-        let outcome = self.check_syntax(workspace_root, ext_lower, file_path);
-        if Instant::now() >= deadline {
-            match outcome {
-                SyntaxToolOutcome::Failed { .. } => outcome,
-                _ => SyntaxToolOutcome::Skipped,
-            }
-        } else {
-            outcome
-        }
-    }
-
-    /// Cancel-aware bounded-timeout syntax check.
-    fn check_syntax_with_cancel(
-        &self,
-        workspace_root: &Path,
-        ext_lower: &str,
-        file_path: &Path,
-        timeout: Duration,
-        cancel: &CancelToken,
-    ) -> SyntaxToolOutcome {
-        if cancel.is_cancelled() || timeout.is_zero() {
-            return SyntaxToolOutcome::Skipped;
-        }
-        self.check_syntax_with_timeout(workspace_root, ext_lower, file_path, timeout)
-    }
+/// One file whose syntax is to be checked.
+pub struct SyntaxCheck<'a> {
+    pub workspace_root: &'a Path,
+    pub file: &'a Path,
+    /// Its extension in lower case.
+    pub ext: &'a str,
+    pub deadline: Instant,
+    pub cancel: &'a CancelToken,
 }
 
-/// Result of bounded-timeout external command execution.
+/// Checks the syntax of one file. Tests replace it to do without node and rustfmt.
+pub trait SyntaxToolRunner: Send + Sync + 'static {
+    fn check_syntax(&self, check: &SyntaxCheck) -> SyntaxToolOutcome;
+}
+
+/// How an external program ended.
 #[derive(Clone, Debug)]
 pub enum CommandExecOutcome {
-    Completed { status: ExitStatus, stderr: String },
-    NotFound,
-    TimedOut,
-    SpawnFailed,
-}
-
-/// Cross-platform bounded-timeout command runner; on Windows runs inside a Job Object
-/// (KILL_ON_JOB_CLOSE) so timeout terminates and reaps the entire process tree (including grandchildren).
-pub fn run_command_with_timeout(cmd: Command, stdin_bytes: Option<&[u8]>, timeout: Duration) -> CommandExecOutcome {
-    run_command_with_timeout_clock(cmd, stdin_bytes, timeout, Arc::new(SystemClock))
-}
-
-/// Execute an external command with an injectable clock timeout.
-pub fn run_command_with_timeout_clock(
-    cmd: Command,
-    stdin_bytes: Option<&[u8]>,
-    timeout: Duration,
-    clock: Arc<dyn Clock>,
-) -> CommandExecOutcome {
-    if timeout.is_zero() {
-        return CommandExecOutcome::TimedOut;
-    }
-    if !clock.is_manual() {
-        return run_command_with_deadline(cmd, stdin_bytes, Instant::now() + timeout);
-    }
-    let cancel = CancelToken::new();
-    let mut hooks = crate::process_tree::ProcessControlHooks::default();
-    hooks.clock = clock;
-    let config = ProcessTreeRunConfig {
-        timeout,
-        deadline: None,
-        max_capture_bytes: DEFAULT_MAX_CAPTURE_BYTES,
-        stdin_bytes: stdin_bytes.map(|b| b.to_vec()),
-        hooks,
-        ..ProcessTreeRunConfig::default()
-    };
-    match run_command_in_job(cmd, config, &cancel, None) {
-        Ok(out) => match out.status {
-            ProcessTreeStatus::Completed => match out.exit_status {
-                Some(status) => CommandExecOutcome::Completed { status, stderr: out.stderr.text },
-                None => CommandExecOutcome::SpawnFailed,
-            },
-            ProcessTreeStatus::TimedOut | ProcessTreeStatus::Cancelled => CommandExecOutcome::TimedOut,
-        },
-        Err(err) if err.kind() == ErrorKind::NotFound => CommandExecOutcome::NotFound,
-        Err(_) => CommandExecOutcome::SpawnFailed,
-    }
-}
-
-enum InternalCommandExecOutcome {
     Completed { status: ExitStatus, stdout: String, stderr: String },
     NotFound,
     TimedOut,
     SpawnFailed,
 }
 
-fn run_command_capture_cancel(
+/// Runs an external program until `deadline`. Its end is also the end of every process that it started.
+pub fn run_command_until(
     cmd: Command,
-    stdin_bytes: Option<&[u8]>,
-    deadline: Instant,
-    cancel: &CancelToken,
-) -> InternalCommandExecOutcome {
-    if cancel.is_cancelled() {
-        return InternalCommandExecOutcome::TimedOut;
-    }
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return InternalCommandExecOutcome::TimedOut;
-    }
-    let config = ProcessTreeRunConfig {
-        timeout: remaining,
-        deadline: Some(deadline),
-        max_capture_bytes: DEFAULT_MAX_CAPTURE_BYTES,
-        stdin_bytes: stdin_bytes.map(|b| b.to_vec()),
-        ..ProcessTreeRunConfig::default()
-    };
-    match run_command_in_job(cmd, config, cancel, None) {
-        Ok(out) => {
-            if cancel.is_cancelled() || (Instant::now() >= deadline && out.status == ProcessTreeStatus::Completed) {
-                // Even if the child exited right around the deadline/cancel, never classify as Completed.
-                return InternalCommandExecOutcome::TimedOut;
-            }
-            match out.status {
-                ProcessTreeStatus::Completed => match out.exit_status {
-                    Some(status) => InternalCommandExecOutcome::Completed {
-                        status,
-                        stdout: out.stdout.text,
-                        stderr: out.stderr.text,
-                    },
-                    None => InternalCommandExecOutcome::SpawnFailed,
-                },
-                ProcessTreeStatus::TimedOut | ProcessTreeStatus::Cancelled => InternalCommandExecOutcome::TimedOut,
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => InternalCommandExecOutcome::NotFound,
-        Err(_) => InternalCommandExecOutcome::SpawnFailed,
-    }
-}
-
-/// Execute an external command bounded by an absolute deadline.
-pub fn run_command_with_deadline(cmd: Command, stdin_bytes: Option<&[u8]>, deadline: Instant) -> CommandExecOutcome {
-    run_command_with_deadline_cancel(cmd, stdin_bytes, deadline, &CancelToken::new())
-}
-
-/// Execute an external command bounded by deadline and cancel token.
-pub fn run_command_with_deadline_cancel(
-    cmd: Command,
-    stdin_bytes: Option<&[u8]>,
+    stdin: Option<&[u8]>,
     deadline: Instant,
     cancel: &CancelToken,
 ) -> CommandExecOutcome {
-    match run_command_capture_cancel(cmd, stdin_bytes, deadline, cancel) {
-        InternalCommandExecOutcome::Completed { status, stderr, .. } => {
-            CommandExecOutcome::Completed { status, stderr }
-        }
-        InternalCommandExecOutcome::NotFound => CommandExecOutcome::NotFound,
-        InternalCommandExecOutcome::TimedOut => CommandExecOutcome::TimedOut,
-        InternalCommandExecOutcome::SpawnFailed => CommandExecOutcome::SpawnFailed,
+    let time_is_up = || cancel.is_cancelled() || Instant::now() >= deadline;
+    if time_is_up() {
+        return CommandExecOutcome::TimedOut;
+    }
+    let config = ProcessTreeRunConfig {
+        timeout: deadline.saturating_duration_since(Instant::now()),
+        deadline: Some(deadline),
+        stdin_bytes: stdin.map(<[u8]>::to_vec),
+        ..ProcessTreeRunConfig::default()
+    };
+    match run_command_in_job(cmd, config, cancel, None) {
+        // A program that ends just as its time is up has no result either.
+        Ok(out) if out.status != ProcessTreeStatus::Completed || time_is_up() => CommandExecOutcome::TimedOut,
+        Ok(out) => match out.exit_status {
+            Some(status) => CommandExecOutcome::Completed { status, stdout: out.stdout.text, stderr: out.stderr.text },
+            None => CommandExecOutcome::SpawnFailed,
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => CommandExecOutcome::NotFound,
+        Err(_) => CommandExecOutcome::SpawnFailed,
     }
 }
 
@@ -322,32 +205,16 @@ pub fn classify_node_output(status_success: bool, stderr: &str) -> SyntaxToolOut
     SyntaxToolOutcome::Skipped
 }
 
-/// Resolve Rust edition from nearest Cargo.toml up to workspace_root (defaulting to "2021").
-pub fn detect_rust_edition(workspace_root: &Path, file_path: &Path) -> String {
-    let mut dir = file_path.parent();
-    while let Some(cur) = dir {
-        let manifest = cur.join("Cargo.toml");
-        if manifest.is_file() {
-            if let Ok(content) = std::fs::read_to_string(&manifest) {
-                if let Some(ed) = parse_edition_from_cargo_toml(&content) {
-                    return ed;
-                }
-            }
-        }
-        if cur == workspace_root {
-            break;
-        }
-        dir = cur.parent();
-    }
-    let root_manifest = workspace_root.join("Cargo.toml");
-    if root_manifest.is_file() {
-        if let Ok(content) = std::fs::read_to_string(root_manifest) {
-            if let Some(ed) = parse_edition_from_cargo_toml(&content) {
-                return ed;
-            }
-        }
-    }
-    "2021".to_owned()
+/// The directories from the one of `file` up to the workspace root. A file elsewhere gets the root last.
+fn dirs_up_to_root<'a>(workspace_root: &'a Path, file: &'a Path) -> impl Iterator<Item = &'a Path> {
+    file.ancestors().skip(1).take_while(move |dir| *dir != workspace_root).chain([workspace_root])
+}
+
+/// The Rust edition of the nearest Cargo.toml that names one, else 2021.
+pub fn detect_rust_edition(workspace_root: &Path, file: &Path) -> String {
+    dirs_up_to_root(workspace_root, file)
+        .find_map(|dir| parse_edition_from_cargo_toml(&std::fs::read_to_string(dir.join("Cargo.toml")).ok()?))
+        .unwrap_or_else(|| "2021".to_owned())
 }
 
 fn parse_edition_from_cargo_toml(content: &str) -> Option<String> {
@@ -374,150 +241,42 @@ pub fn safe_cli_path_arg(path: &Path) -> PathBuf {
     }
 }
 
-/// Runs the syntax tools of the machine: `node --check -- <path>` and `rustfmt --edition <edition>`.
+/// The syntax tools of this machine: `node --check`, `rustfmt`, Python, and the TypeScript parser of Node.
 ///
 /// Only a SyntaxError of node is a failure. A .js file without a `type` in the nearest package.json is parsed as
 /// CommonJS first and then as a module.
 #[derive(Clone, Debug)]
-pub struct SystemSyntaxToolRunner {
-    timeout: Duration,
-}
-
-impl Default for SystemSyntaxToolRunner {
-    fn default() -> Self {
-        Self { timeout: DEFAULT_SYNTAX_TOOL_TIMEOUT }
-    }
-}
+pub struct SystemSyntaxToolRunner;
 
 impl SyntaxToolRunner for SystemSyntaxToolRunner {
-    fn check_syntax(&self, workspace_root: &Path, ext_lower: &str, file_path: &Path) -> SyntaxToolOutcome {
-        self.check_syntax_with_timeout(workspace_root, ext_lower, file_path, self.timeout)
-    }
-
-    fn check_syntax_with_timeout(
-        &self,
-        workspace_root: &Path,
-        ext_lower: &str,
-        file_path: &Path,
-        timeout: Duration,
-    ) -> SyntaxToolOutcome {
-        self.check_syntax_with_cancel(workspace_root, ext_lower, file_path, timeout, &CancelToken::new())
-    }
-
-    fn check_syntax_with_cancel(
-        &self,
-        workspace_root: &Path,
-        ext_lower: &str,
-        file_path: &Path,
-        timeout: Duration,
-        cancel: &CancelToken,
-    ) -> SyntaxToolOutcome {
-        let budget = timeout.min(self.timeout);
-        if budget.is_zero() || cancel.is_cancelled() {
-            return SyntaxToolOutcome::Skipped;
-        }
-        let deadline = Instant::now() + budget;
-        let outcome = match ext_lower {
-            "js" | "mjs" | "cjs" => run_node_check_deadline(file_path, deadline, cancel),
-            "rs" => run_rustfmt_syntax_check_deadline(workspace_root, file_path, deadline, cancel),
-            "py" | "pyi" => run_source_parser(file_path, true, deadline, cancel),
-            "ts" | "mts" | "cts" => run_source_parser(file_path, false, deadline, cancel),
+    fn check_syntax(&self, check: &SyntaxCheck) -> SyntaxToolOutcome {
+        match check.ext {
+            "js" | "mjs" | "cjs" => run_node_check(check),
+            "rs" => run_rustfmt_check(check),
+            "py" | "pyi" => run_source_parser(check, true),
+            "ts" | "mts" | "cts" => run_source_parser(check, false),
             _ => SyntaxToolOutcome::Unavailable,
-        };
-        if cancel.is_cancelled() || Instant::now() >= deadline {
-            match outcome {
-                SyntaxToolOutcome::Failed { .. } => outcome,
-                _ => SyntaxToolOutcome::Skipped,
-            }
-        } else {
-            outcome
         }
     }
 }
 
-/// Runner that always reports Unavailable (useful in tests to verify fallback skipped-on-uncertainty behavior).
-#[derive(Clone, Debug, Default)]
-pub struct UnavailableSyntaxToolRunner;
-
-impl SyntaxToolRunner for UnavailableSyntaxToolRunner {
-    fn check_syntax(&self, _workspace_root: &Path, _ext_lower: &str, _file_path: &Path) -> SyntaxToolOutcome {
-        SyntaxToolOutcome::Unavailable
-    }
-}
-
-fn link_child_cancel(parent: &CancelToken) -> (CancelToken, AbortHook) {
-    let child = CancelToken::new();
-    let child_hook = child.clone();
-    let link = parent.on_cancel(move || child_hook.cancel());
-    (child, link)
-}
-
-fn join_bounded_worker(handle: std::thread::JoinHandle<()>, done_rx: &mpsc::Receiver<()>, grace: Duration) {
-    match done_rx.recv_timeout(grace) {
-        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-            let _ = handle.join();
-        }
-        Err(mpsc::RecvTimeoutError::Timeout) => {}
-    }
-}
-
-fn try_join_finished_worker(handle: std::thread::JoinHandle<()>, done_rx: &mpsc::Receiver<()>) {
-    if matches!(done_rx.try_recv(), Ok(()) | Err(mpsc::TryRecvError::Disconnected)) {
-        let _ = handle.join();
-    }
-}
-
-fn run_with_deadline_cancel<T: Send + 'static>(
-    deadline: Instant,
-    thread_name: &str,
-    parent_cancel: &CancelToken,
-    work: impl FnOnce(CancelToken) -> T + Send + 'static,
-) -> Option<T> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() || parent_cancel.is_cancelled() {
-        return None;
-    }
-    let (worker_cancel, _parent_link) = link_child_cancel(parent_cancel);
-    let (tx, rx) = mpsc::sync_channel::<Option<T>>(2);
-    let (done_tx, done_rx) = mpsc::sync_channel::<()>(0);
-    let cancel_wake_tx = tx.clone();
-    let _wake_guard = worker_cancel.on_cancel(move || {
-        let _ = cancel_wake_tx.try_send(None);
-    });
-    let thread_cancel = worker_cancel.clone();
-    let Ok(handle) = std::thread::Builder::new().name(thread_name.to_owned()).spawn(move || {
-        let _done = done_tx;
-        let res = work(thread_cancel);
-        let _ = tx.try_send(Some(res));
-    }) else {
-        worker_cancel.cancel();
-        return None;
-    };
-    let wait_for = deadline.saturating_duration_since(Instant::now());
-    if wait_for.is_zero() || worker_cancel.is_cancelled() {
-        worker_cancel.cancel();
-        try_join_finished_worker(handle, &done_rx);
-        return None;
-    }
-    match rx.recv_timeout(wait_for) {
-        Ok(Some(res)) if Instant::now() < deadline && !worker_cancel.is_cancelled() => {
-            join_bounded_worker(handle, &done_rx, Duration::from_millis(50));
-            Some(res)
-        }
-        _ => {
-            // Cancel immediately so cooperative worker loops abort and any spawned child process tree
-            // is terminated synchronously via CancelToken abort hooks, without blocking past deadline
-            // on uncooperative custom runners.
-            worker_cancel.cancel();
-            try_join_finished_worker(handle, &done_rx);
-            None
-        }
+/// Runs a syntax tool; `classify` reads whether it succeeded and what it wrote to stderr.
+fn run_syntax_tool(
+    check: &SyntaxCheck,
+    cmd: Command,
+    stdin: Option<&[u8]>,
+    classify: impl Fn(bool, &str) -> SyntaxToolOutcome,
+) -> SyntaxToolOutcome {
+    match run_command_until(cmd, stdin, check.deadline, check.cancel) {
+        CommandExecOutcome::Completed { status, stderr, .. } => classify(status.success(), &stderr),
+        CommandExecOutcome::NotFound => SyntaxToolOutcome::Unavailable,
+        CommandExecOutcome::TimedOut | CommandExecOutcome::SpawnFailed => SyntaxToolOutcome::Skipped,
     }
 }
 
 // Parse source bytes only. No imports of the target, project plugins, emitted
 // files or type checking. An absent/older parser must never report a pass.
-fn run_source_parser(file: &Path, python: bool, deadline: Instant, cancel: &CancelToken) -> SyntaxToolOutcome {
+fn run_source_parser(check: &SyntaxCheck, python: bool) -> SyntaxToolOutcome {
     const PY: &str = r#"
 import sys
 try:
@@ -538,10 +297,7 @@ try {
     process.exitCode = 1;
 }
 "#;
-    if cancel.is_cancelled() || Instant::now() >= deadline {
-        return SyntaxToolOutcome::Skipped;
-    }
-    let Ok(source) = std::fs::read(file) else {
+    let Ok(source) = std::fs::read(check.file) else {
         return SyntaxToolOutcome::Skipped;
     };
     if !python && std::str::from_utf8(&source).is_err() {
@@ -562,21 +318,18 @@ try {
     } else {
         cmd.args(["--no-warnings", "-e", TS]);
     }
-    match run_command_with_deadline_cancel(cmd, Some(&source), deadline, cancel) {
-        CommandExecOutcome::Completed { status, stderr } => {
-            if status.success() {
-                return SyntaxToolOutcome::Passed;
-            }
-            let Some((line, message)) = stderr.lines().find_map(|s| s.strip_prefix("parse:")?.split_once(':')) else {
-                return SyntaxToolOutcome::Skipped;
-            };
-            SyntaxToolOutcome::Failed {
-                line: line.parse::<usize>().ok().filter(|n| *n > 0),
-                message: crate::output_limit::first_chars(message, 512).to_owned(),
-            }
+    run_syntax_tool(check, cmd, Some(&source), |success, stderr| {
+        if success {
+            return SyntaxToolOutcome::Passed;
         }
-        _ => SyntaxToolOutcome::Skipped,
-    }
+        let Some((line, message)) = stderr.lines().find_map(|s| s.strip_prefix("parse:")?.split_once(':')) else {
+            return SyntaxToolOutcome::Skipped;
+        };
+        SyntaxToolOutcome::Failed {
+            line: line.parse::<usize>().ok().filter(|n| *n > 0),
+            message: crate::output_limit::first_chars(message, 512).to_owned(),
+        }
+    })
 }
 
 /// Whether the nearest package.json tells Node how to read its .js files.
@@ -589,7 +342,7 @@ fn declares_module_type(file_path: &Path) -> bool {
         .is_some_and(|package| matches!(package["type"].as_str(), Some("module" | "commonjs")))
 }
 
-fn run_node_check_deadline(file_path: &Path, deadline: Instant, cancel: &CancelToken) -> SyntaxToolOutcome {
+fn run_node_check(check: &SyntaxCheck) -> SyntaxToolOutcome {
     // Without a package type Node has to guess what a .js is, and --check then exits 0 at the first
     // import or export without parsing the rest. Parse those as CommonJS, then as a module.
     const UNTYPED_JS: &str = r#"
@@ -608,62 +361,28 @@ try {
     throw e;
 }
 "#;
-    if cancel.is_cancelled() || Instant::now() >= deadline {
-        return SyntaxToolOutcome::Skipped;
-    }
     let mut cmd = harness_process::command(harness_process::node_bin());
     let mut source = None;
-    if file_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("js")) && !declares_module_type(file_path) {
-        let Ok(bytes) = std::fs::read(file_path) else {
+    if check.ext == "js" && !declares_module_type(check.file) {
+        let Ok(bytes) = std::fs::read(check.file) else {
             return SyntaxToolOutcome::Skipped;
         };
         cmd.args(["--no-warnings", "--experimental-vm-modules", "-e", UNTYPED_JS]);
         source = Some(bytes);
     } else {
-        cmd.arg("--check").arg("--").arg(safe_cli_path_arg(file_path));
+        cmd.arg("--check").arg("--").arg(safe_cli_path_arg(check.file));
     }
-
-    match run_command_with_deadline_cancel(cmd, source.as_deref(), deadline, cancel) {
-        CommandExecOutcome::Completed { status, stderr } => classify_node_output(status.success(), &stderr),
-        CommandExecOutcome::NotFound => SyntaxToolOutcome::Unavailable,
-        CommandExecOutcome::TimedOut | CommandExecOutcome::SpawnFailed => SyntaxToolOutcome::Skipped,
-    }
+    run_syntax_tool(check, cmd, source.as_deref(), classify_node_output)
 }
 
-fn run_rustfmt_syntax_check_deadline(
-    workspace_root: &Path,
-    file_path: &Path,
-    deadline: Instant,
-    cancel: &CancelToken,
-) -> SyntaxToolOutcome {
-    if cancel.is_cancelled() || Instant::now() >= deadline {
-        return SyntaxToolOutcome::Skipped;
-    }
-    let owned_file = file_path.to_path_buf();
-    let owned_root = workspace_root.to_path_buf();
-    let Some((read_res, edition)) = run_with_deadline_cancel(deadline, "preflight-rs-read", cancel, move |_| {
-        let res = std::fs::read(&owned_file);
-        let edition = detect_rust_edition(&owned_root, &owned_file);
-        (res, edition)
-    }) else {
+fn run_rustfmt_check(check: &SyntaxCheck) -> SyntaxToolOutcome {
+    let Ok(source) = std::fs::read(check.file) else {
         return SyntaxToolOutcome::Skipped;
     };
-    let Ok(bytes) = read_res else {
-        return SyntaxToolOutcome::Skipped;
-    };
-    if cancel.is_cancelled() || Instant::now() >= deadline {
-        return SyntaxToolOutcome::Skipped;
-    }
-
-    // Feed source via stdin (never pass file path) so unresolved mod xxx never triggers false failures.
+    // The source goes in through stdin and without its path, so that a `mod` without a file is no error.
     let mut cmd = harness_process::command("rustfmt");
-    cmd.args(["--edition", edition.as_str(), "--emit", "stdout"]);
-
-    match run_command_with_deadline_cancel(cmd, Some(&bytes), deadline, cancel) {
-        CommandExecOutcome::Completed { status, stderr } => classify_rustfmt_output(status.success(), &stderr),
-        CommandExecOutcome::NotFound => SyntaxToolOutcome::Unavailable,
-        CommandExecOutcome::TimedOut | CommandExecOutcome::SpawnFailed => SyntaxToolOutcome::Skipped,
-    }
+    cmd.args(["--edition", &detect_rust_edition(check.workspace_root, check.file), "--emit", "stdout"]);
+    run_syntax_tool(check, cmd, Some(&source), classify_rustfmt_output)
 }
 
 fn parse_node_error_line(stderr: &str) -> Option<usize> {
@@ -687,735 +406,328 @@ fn parse_rustfmt_error_line(stderr: &str) -> Option<usize> {
     None
 }
 
-/// Injectable two-tier preflight checker trait (mockable in tests without invoking cargo).
-pub trait PreflightChecker: Send + Sync + 'static {
-    /// Only independent syntax checks can attribute results to individual
-    /// files. A custom cross-file/compiler gate keeps its aggregate contract.
-    fn reporting_files(
-        &self,
-        _files: Arc<Mutex<HashMap<String, PreflightStatus>>>,
-    ) -> Option<Arc<dyn PreflightChecker>> {
-        None
+/// The status of each file of a batch, by its path as the model wrote it.
+pub type FileResults = Arc<Mutex<HashMap<String, PreflightStatus>>>;
+
+/// What bounds one tier: a deadline, a cancellation, and a place for findings that a timeout must not lose.
+#[derive(Clone)]
+pub struct TierLimit {
+    deadline: Instant,
+    cancel: CancelToken,
+    found: Arc<Mutex<Vec<PreflightDiagnostic>>>,
+}
+
+impl TierLimit {
+    fn new(timeout: Duration) -> Self {
+        Self { deadline: Instant::now() + timeout, cancel: CancelToken::new(), found: Arc::default() }
     }
 
-    /// Tier 1 fast conservative syntax check.
-    fn check_tier1(&self, workspace_root: &Path, touched_files: &[TouchedFile]) -> TierCheckResult;
+    fn is_up(&self) -> bool {
+        self.cancel.is_cancelled() || Instant::now() >= self.deadline
+    }
 
-    /// Bounded-timeout Tier 1 check enforcing deadline.
-    fn check_tier1_with_timeout(
-        &self,
-        workspace_root: &Path,
-        touched_files: &[TouchedFile],
-        timeout: Duration,
-    ) -> TierCheckResult {
-        if touched_files.is_empty() {
-            return TierCheckResult::Passed;
-        }
-        if timeout.is_zero() {
-            return TierCheckResult::TimedOut;
-        }
-        let deadline = Instant::now() + timeout;
-        let result = self.check_tier1(workspace_root, touched_files);
-        if Instant::now() >= deadline {
-            match result {
-                TierCheckResult::Failed { .. } => result,
-                _ => TierCheckResult::TimedOut,
-            }
+    fn report(&self, finding: PreflightDiagnostic) {
+        self.found.lock().expect("preflight findings").push(finding);
+    }
+
+    fn findings(&self) -> Vec<PreflightDiagnostic> {
+        self.found.lock().expect("preflight findings").clone()
+    }
+
+    /// The result of a tier that ends here. What it found counts, even if its time is up.
+    fn result(&self, any_skipped: bool) -> TierCheckResult {
+        let diagnostics = self.findings();
+        if !diagnostics.is_empty() {
+            TierCheckResult::Failed { diagnostics }
+        } else if self.is_up() {
+            TierCheckResult::TimedOut
+        } else if any_skipped {
+            TierCheckResult::Skipped
         } else {
-            result
+            TierCheckResult::Passed
         }
     }
+}
 
-    /// Bounded Tier 1 check with explicit deadline and partial-diagnostics sink so timeouts never discard prior failures.
-    #[doc(hidden)]
-    fn check_tier1_until(
-        &self,
-        workspace_root: &Path,
-        touched_files: &[TouchedFile],
-        deadline: Instant,
-        partial_diagnostics: &Arc<Mutex<Vec<PreflightDiagnostic>>>,
-    ) -> TierCheckResult {
-        if touched_files.is_empty() {
-            return TierCheckResult::Passed;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return TierCheckResult::TimedOut;
-        }
-        let res = self.check_tier1_with_timeout(workspace_root, touched_files, remaining);
-        if let TierCheckResult::Failed { diagnostics } = &res {
-            if let Ok(mut guard) = partial_diagnostics.lock() {
-                if guard.is_empty() {
-                    *guard = diagnostics.clone();
-                }
-            }
-        }
-        res
-    }
-
-    /// Cancel-aware bounded Tier 1 check with partial-diagnostics sink.
-    #[doc(hidden)]
-    fn check_tier1_until_cancel(
-        &self,
-        workspace_root: &Path,
-        touched_files: &[TouchedFile],
-        deadline: Instant,
-        partial_diagnostics: &Arc<Mutex<Vec<PreflightDiagnostic>>>,
-        cancel: &CancelToken,
-    ) -> TierCheckResult {
-        if cancel.is_cancelled() {
-            return TierCheckResult::TimedOut;
-        }
-        self.check_tier1_until(workspace_root, touched_files, deadline, partial_diagnostics)
-    }
-
-    /// Deterministic Tier 1 path for cooperative test runners. Production checkers
-    /// return None and retain the independent wall-clock worker timeout.
-    #[doc(hidden)]
-    fn check_tier1_with_manual_clock(
-        &self,
-        _workspace_root: &Path,
-        _touched_files: &[TouchedFile],
-        _budget: Duration,
-    ) -> Option<TierCheckResult> {
+/// The two tiers of the check. Tests replace it to do without compilers.
+pub trait PreflightChecker: Send + Sync + 'static {
+    /// The checker of one batch: it puts the status of each file into `files`, and has a second tier if `compile` is
+    /// set. None if it cannot tell the files apart; then they all get the status of the batch.
+    fn for_batch(&self, _files: FileResults, _compile: bool) -> Option<Arc<dyn PreflightChecker>> {
         None
     }
 
-    /// Optionally return a reporting checker with explicit Tier 2 compile preflight toggle.
-    fn reporting_files_with_tier2(
-        &self,
-        files: Arc<Mutex<HashMap<String, PreflightStatus>>>,
-        enable_tier2: bool,
-    ) -> Option<Arc<dyn PreflightChecker>> {
-        let _ = enable_tier2;
-        self.reporting_files(files)
-    }
+    /// First tier: the syntax of each file.
+    fn check_tier1(&self, workspace_root: &Path, files: &[TouchedFile], limit: &TierLimit) -> TierCheckResult;
 
-    /// No configured compiler is NotRun, not a configured check that skipped or timed out.
-    /// Existing injected checkers implement check_tier2 and remain enabled by default.
+    /// Whether there is a second tier. Without one its status is NotRun and not Skipped.
     fn has_tier2(&self) -> bool {
         true
     }
 
-    /// Tier 2 compiler/type check with timeout budget.
-    fn check_tier2(&self, workspace_root: &Path, touched_files: &[TouchedFile], timeout: Duration) -> TierCheckResult;
-
-    /// Cancel-aware Tier 2 compiler/type check.
-    #[doc(hidden)]
-    fn check_tier2_with_cancel(
-        &self,
-        workspace_root: &Path,
-        touched_files: &[TouchedFile],
-        timeout: Duration,
-        cancel: &CancelToken,
-    ) -> TierCheckResult {
-        if cancel.is_cancelled() {
-            return TierCheckResult::TimedOut;
-        }
-        self.check_tier2(workspace_root, touched_files, timeout)
-    }
+    /// Second tier: compilers and type checks.
+    fn check_tier2(&self, workspace_root: &Path, files: &[TouchedFile], limit: &TierLimit) -> TierCheckResult;
 }
 
-/// Configurable preflight checker supporting injectable SyntaxToolRunner, total Tier 1 timeout budget,
-/// and opt-in Tier 2 compile checks (`cargo check` / `tsc --noEmit`).
+/// Checks the syntax of each file with a tool, and compiles only if that is switched on.
 #[derive(Clone)]
 pub struct SyntaxPreflightChecker {
     tool_runner: Arc<dyn SyntaxToolRunner>,
-    total_timeout: Duration,
-    manual_clock: Option<Arc<ManualClock>>,
-    file_results: Option<Arc<Mutex<HashMap<String, PreflightStatus>>>>,
-    enable_tier2_compile: bool,
-    tier2_cargo_target_dir: Option<PathBuf>,
+    file_results: Option<FileResults>,
+    compile: bool,
+    /// Where cargo puts its output, if not into the usual directory.
+    cargo_target_dir: Option<PathBuf>,
 }
 
 impl SyntaxPreflightChecker {
-    /// Use with a fake runner that returns promptly and advances time itself.
-    #[doc(hidden)]
-    pub fn with_manual_clock(mut self, clock: Arc<ManualClock>) -> Self {
-        self.manual_clock = Some(clock);
-        self
-    }
-
-    /// Opt in to genuine Tier 2 compile preflight (`cargo check --message-format=short` / `tsc --noEmit`).
-    pub fn with_tier2_compile(mut self, enabled: bool) -> Self {
-        self.enable_tier2_compile = enabled;
-        self
-    }
-
-    /// Override `--target-dir` for Tier 2 `cargo check` (useful for isolating from a shared `CARGO_TARGET_DIR` lock).
-    pub fn with_tier2_cargo_target_dir(mut self, target_dir: PathBuf) -> Self {
-        self.tier2_cargo_target_dir = Some(target_dir);
-        self
-    }
-
     pub fn with_runner(tool_runner: Arc<dyn SyntaxToolRunner>) -> Self {
-        Self {
-            tool_runner,
-            total_timeout: DEFAULT_SYNTAX_TOOL_TIMEOUT,
-            manual_clock: None,
-            file_results: None,
-            enable_tier2_compile: false,
-            tier2_cargo_target_dir: None,
-        }
-    }
-
-    /// Construct a checker with an explicit Tier 1 total timeout budget.
-    pub fn with_timeouts(tool_runner: Arc<dyn SyntaxToolRunner>, total_timeout: Duration) -> Self {
-        Self {
-            tool_runner,
-            total_timeout,
-            manual_clock: None,
-            file_results: None,
-            enable_tier2_compile: false,
-            tier2_cargo_target_dir: None,
-        }
+        Self { tool_runner, file_results: None, compile: false, cargo_target_dir: None }
     }
 }
 
 impl Default for SyntaxPreflightChecker {
     fn default() -> Self {
-        Self {
-            tool_runner: Arc::new(SystemSyntaxToolRunner::default()),
-            total_timeout: DEFAULT_SYNTAX_TOOL_TIMEOUT,
-            manual_clock: None,
-            file_results: None,
-            enable_tier2_compile: false,
-            tier2_cargo_target_dir: None,
-        }
+        Self::with_runner(Arc::new(SystemSyntaxToolRunner))
     }
 }
 
 impl PreflightChecker for SyntaxPreflightChecker {
-    fn reporting_files(
-        &self,
-        files: Arc<Mutex<HashMap<String, PreflightStatus>>>,
-    ) -> Option<Arc<dyn PreflightChecker>> {
-        if self.enable_tier2_compile {
-            return None;
-        }
-        Some(Arc::new(Self { file_results: Some(files), ..self.clone() }))
+    fn for_batch(&self, files: FileResults, compile: bool) -> Option<Arc<dyn PreflightChecker>> {
+        Some(Arc::new(Self { file_results: Some(files), compile: self.compile || compile, ..self.clone() }))
     }
 
-    fn check_tier1_with_manual_clock(
-        &self,
-        workspace_root: &Path,
-        touched_files: &[TouchedFile],
-        budget: Duration,
-    ) -> Option<TierCheckResult> {
-        let clock = self.manual_clock.as_ref()?;
-        let budget = budget.min(self.total_timeout);
-        let start = clock.monotonic_ms();
-        let cancel = CancelToken::new();
-        Some(run_tier1_files_until_deadline(
-            self.tool_runner.as_ref(),
-            workspace_root,
-            touched_files,
-            || {
-                let elapsed = Duration::from_millis(clock.monotonic_ms().saturating_sub(start));
-                budget.saturating_sub(elapsed)
-            },
-            &Arc::new(Mutex::new(Vec::new())),
-            &cancel,
-        ))
-    }
-
-    fn reporting_files_with_tier2(
-        &self,
-        files: Arc<Mutex<HashMap<String, PreflightStatus>>>,
-        enable_tier2: bool,
-    ) -> Option<Arc<dyn PreflightChecker>> {
-        let mut cloned = self.clone();
-        cloned.file_results = Some(files);
-        cloned.enable_tier2_compile = self.enable_tier2_compile || enable_tier2;
-        Some(Arc::new(cloned))
-    }
-
-    fn check_tier1(&self, workspace_root: &Path, touched_files: &[TouchedFile]) -> TierCheckResult {
-        self.check_tier1_with_timeout(workspace_root, touched_files, self.total_timeout)
-    }
-
-    fn check_tier1_with_timeout(
-        &self,
-        workspace_root: &Path,
-        touched_files: &[TouchedFile],
-        timeout: Duration,
-    ) -> TierCheckResult {
-        if touched_files.is_empty() {
-            return TierCheckResult::Passed;
-        }
-        let budget = timeout.min(self.total_timeout);
-        if budget.is_zero() {
-            return TierCheckResult::TimedOut;
-        }
-        if let Some(result) = self.check_tier1_with_manual_clock(workspace_root, touched_files, budget) {
-            return result;
-        }
-        let deadline = Instant::now() + budget;
-        let partial_diagnostics = Arc::new(Mutex::new(Vec::new()));
-        self.check_tier1_until(workspace_root, touched_files, deadline, &partial_diagnostics)
-    }
-
-    fn check_tier1_until(
-        &self,
-        workspace_root: &Path,
-        touched_files: &[TouchedFile],
-        deadline: Instant,
-        partial_diagnostics: &Arc<Mutex<Vec<PreflightDiagnostic>>>,
-    ) -> TierCheckResult {
-        self.check_tier1_until_cancel(workspace_root, touched_files, deadline, partial_diagnostics, &CancelToken::new())
-    }
-
-    fn check_tier1_until_cancel(
-        &self,
-        workspace_root: &Path,
-        touched_files: &[TouchedFile],
-        deadline: Instant,
-        partial_diagnostics: &Arc<Mutex<Vec<PreflightDiagnostic>>>,
-        cancel: &CancelToken,
-    ) -> TierCheckResult {
-        if touched_files.is_empty() {
-            return TierCheckResult::Passed;
-        }
-        let timeout_fallback = || {
-            if let Ok(guard) = partial_diagnostics.lock() {
-                if !guard.is_empty() {
-                    return TierCheckResult::Failed { diagnostics: guard.clone() };
-                }
+    /// A few threads check one file each. The status of a file is noted when its check ends, so files that nobody got
+    /// to in time do not inherit a pass.
+    fn check_tier1(&self, workspace_root: &Path, files: &[TouchedFile], limit: &TierLimit) -> TierCheckResult {
+        const MAX_WORKERS: usize = 4;
+        // A file that was written several times is checked once, with its last content.
+        let last: HashMap<_, _> = files.iter().enumerate().map(|(index, file)| (&file.path_display, index)).collect();
+        let next = AtomicUsize::new(0);
+        let any_skipped = AtomicBool::new(false);
+        let work = || loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(file) = files.get(index) else { break };
+            if limit.is_up() {
+                break;
             }
-            TierCheckResult::TimedOut
+            if last[&file.path_display] != index {
+                continue;
+            }
+            let status = check_file(self.tool_runner.as_ref(), workspace_root, file, limit);
+            if status != PreflightStatus::Failed && limit.is_up() {
+                break;
+            }
+            if status == PreflightStatus::Skipped {
+                any_skipped.store(true, Ordering::Relaxed);
+            }
+            if let Some(results) = &self.file_results {
+                results.lock().expect("preflight files").insert(file.path_display.clone(), status);
+            }
         };
-        if cancel.is_cancelled() {
-            return timeout_fallback();
-        }
-        let effective_deadline = deadline.min(Instant::now() + self.total_timeout);
-        let wait_for = effective_deadline.saturating_duration_since(Instant::now());
-        if wait_for.is_zero() {
-            return timeout_fallback();
-        }
-        let runner = Arc::clone(&self.tool_runner);
-        let owned_root = workspace_root.to_path_buf();
-        let owned_files = touched_files.to_vec();
-        let sink = Arc::clone(partial_diagnostics);
-        let file_results = self.file_results.clone();
-
-        match run_with_deadline_cancel(effective_deadline, "preflight-tier1", cancel, move |worker_cancel| {
-            let remaining = || {
-                if worker_cancel.is_cancelled() {
-                    Duration::ZERO
-                } else {
-                    effective_deadline.saturating_duration_since(Instant::now())
-                }
-            };
-            let check = |files: &[TouchedFile]| {
-                run_tier1_files_until_deadline(runner.as_ref(), &owned_root, files, remaining, &sink, &worker_cancel)
-            };
-            if let Some(results) = file_results {
-                check_independent_files(&owned_files, check, &results, &sink, &worker_cancel)
-            } else {
-                check(&owned_files)
+        let width = std::thread::available_parallelism().map_or(2, usize::from).clamp(2, MAX_WORKERS).min(last.len());
+        std::thread::scope(|scope| {
+            for _ in 1..width {
+                // This thread works through the files too, so a failed spawn only costs time.
+                let _ = std::thread::Builder::new().spawn_scoped(scope, work);
             }
-        }) {
-            Some(res) => {
-                if cancel.is_cancelled() || Instant::now() >= effective_deadline {
-                    match res {
-                        TierCheckResult::Failed { .. } => res,
-                        _ => timeout_fallback(),
-                    }
-                } else {
-                    res
-                }
-            }
-            None => timeout_fallback(),
-        }
+            work();
+        });
+        limit.result(any_skipped.into_inner())
     }
 
     fn has_tier2(&self) -> bool {
-        self.enable_tier2_compile
+        self.compile
     }
 
-    fn check_tier2(&self, workspace_root: &Path, touched_files: &[TouchedFile], timeout: Duration) -> TierCheckResult {
-        self.check_tier2_with_cancel(workspace_root, touched_files, timeout, &CancelToken::new())
+    fn check_tier2(&self, workspace_root: &Path, files: &[TouchedFile], limit: &TierLimit) -> TierCheckResult {
+        compile_touched(workspace_root, files, limit, self.cargo_target_dir.as_deref())
     }
+}
 
-    fn check_tier2_with_cancel(
-        &self,
-        workspace_root: &Path,
-        touched_files: &[TouchedFile],
-        timeout: Duration,
-        cancel: &CancelToken,
-    ) -> TierCheckResult {
-        if !self.enable_tier2_compile {
-            return TierCheckResult::Skipped;
+/// Checks one file and reports what is wrong with it.
+fn check_file(
+    runner: &dyn SyntaxToolRunner,
+    workspace_root: &Path,
+    file: &TouchedFile,
+    limit: &TierLimit,
+) -> PreflightStatus {
+    let path = file.abs_path.as_path();
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if ext.is_empty() || file.operation == ChangeOperation::Delete || !path.exists() {
+        return PreflightStatus::Skipped;
+    }
+    let outcome = if ext == "json" {
+        check_json(path)
+    } else {
+        let check =
+            SyntaxCheck { workspace_root, file: path, ext: &ext, deadline: limit.deadline, cancel: &limit.cancel };
+        match runner.check_syntax(&check) {
+            SyntaxToolOutcome::Unavailable => check_delimiters(path, &ext),
+            outcome => outcome,
         }
-        run_tier2_compile_check(workspace_root, touched_files, timeout, cancel, self.tier2_cargo_target_dir.as_deref())
+    };
+    match outcome {
+        SyntaxToolOutcome::Passed => PreflightStatus::Passed,
+        SyntaxToolOutcome::Skipped | SyntaxToolOutcome::Unavailable => PreflightStatus::Skipped,
+        SyntaxToolOutcome::Failed { line, message } => {
+            limit.report(PreflightDiagnostic { tier: 1, path: Some(file.path_display.clone()), line, message });
+            PreflightStatus::Failed
+        }
     }
 }
 
-/// Default built-in checker delegating Tier 1 to SyntaxPreflightChecker::default();
-/// Tier 2 compile preflight is opt-in via `DefaultPreflightChecker::with_tier2_compile()`.
-#[derive(Clone, Debug, Default)]
-pub struct DefaultPreflightChecker;
+/// Strict JSON, or JSON with comments in the files that may have them. The latter is no verified pass.
+fn check_json(path: &Path) -> SyntaxToolOutcome {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return SyntaxToolOutcome::Skipped;
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let error = match serde_json::from_str::<IgnoredAny>(text) {
+        Ok(_) => return SyntaxToolOutcome::Passed,
+        Err(_) if jsonc_config(path) => match serde_json::from_slice::<IgnoredAny>(&strip_jsonc(text)) {
+            Ok(_) => return SyntaxToolOutcome::Skipped,
+            Err(error) => error,
+        },
+        Err(error) => error,
+    };
+    SyntaxToolOutcome::Failed { line: Some(error.line()), message: format!("invalid JSON: {error}") }
+}
 
-impl DefaultPreflightChecker {
-    /// Construct a checker with genuine opt-in Tier 2 compile preflight enabled (`cargo check` / `tsc --noEmit`).
-    pub fn with_tier2_compile() -> SyntaxPreflightChecker {
-        SyntaxPreflightChecker::default().with_tier2_compile(true)
+/// The check of Rust and JavaScript without their tools.
+fn check_delimiters(path: &Path, ext: &str) -> SyntaxToolOutcome {
+    if !matches!(ext, "rs" | "js" | "mjs" | "cjs") {
+        return SyntaxToolOutcome::Skipped;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return SyntaxToolOutcome::Skipped;
+    };
+    match check_delimiter_balance_conservative(&text, ext == "rs") {
+        LexicalBalance::Clean => SyntaxToolOutcome::Passed,
+        LexicalBalance::Uncertain => SyntaxToolOutcome::Skipped,
+        LexicalBalance::Error { line, message } => SyntaxToolOutcome::Failed { line: Some(line), message },
     }
 }
 
-impl PreflightChecker for DefaultPreflightChecker {
-    fn reporting_files(
-        &self,
-        files: Arc<Mutex<HashMap<String, PreflightStatus>>>,
-    ) -> Option<Arc<dyn PreflightChecker>> {
-        Some(Arc::new(SyntaxPreflightChecker { file_results: Some(files), ..Default::default() }))
-    }
-
-    fn reporting_files_with_tier2(
-        &self,
-        files: Arc<Mutex<HashMap<String, PreflightStatus>>>,
-        enable_tier2: bool,
-    ) -> Option<Arc<dyn PreflightChecker>> {
-        Some(Arc::new(SyntaxPreflightChecker {
-            file_results: Some(files),
-            enable_tier2_compile: enable_tier2,
-            ..Default::default()
-        }))
-    }
-
-    fn check_tier1(&self, workspace_root: &Path, touched_files: &[TouchedFile]) -> TierCheckResult {
-        SyntaxPreflightChecker::default().check_tier1(workspace_root, touched_files)
-    }
-
-    fn check_tier1_with_timeout(
-        &self,
-        workspace_root: &Path,
-        touched_files: &[TouchedFile],
-        timeout: Duration,
-    ) -> TierCheckResult {
-        SyntaxPreflightChecker::default().check_tier1_with_timeout(workspace_root, touched_files, timeout)
-    }
-
-    fn check_tier1_until(
-        &self,
-        workspace_root: &Path,
-        touched_files: &[TouchedFile],
-        deadline: Instant,
-        partial_diagnostics: &Arc<Mutex<Vec<PreflightDiagnostic>>>,
-    ) -> TierCheckResult {
-        SyntaxPreflightChecker::default().check_tier1_until(
-            workspace_root,
-            touched_files,
-            deadline,
-            partial_diagnostics,
-        )
-    }
-
-    fn check_tier1_until_cancel(
-        &self,
-        workspace_root: &Path,
-        touched_files: &[TouchedFile],
-        deadline: Instant,
-        partial_diagnostics: &Arc<Mutex<Vec<PreflightDiagnostic>>>,
-        cancel: &CancelToken,
-    ) -> TierCheckResult {
-        SyntaxPreflightChecker::default().check_tier1_until_cancel(
-            workspace_root,
-            touched_files,
-            deadline,
-            partial_diagnostics,
-            cancel,
-        )
-    }
-
-    fn has_tier2(&self) -> bool {
-        false
-    }
-
-    fn check_tier2(&self, workspace_root: &Path, touched_files: &[TouchedFile], timeout: Duration) -> TierCheckResult {
-        SyntaxPreflightChecker::default().check_tier2(workspace_root, touched_files, timeout)
-    }
-
-    fn check_tier2_with_cancel(
-        &self,
-        workspace_root: &Path,
-        touched_files: &[TouchedFile],
-        timeout: Duration,
-        cancel: &CancelToken,
-    ) -> TierCheckResult {
-        SyntaxPreflightChecker::default().check_tier2_with_cancel(workspace_root, touched_files, timeout, cancel)
-    }
+/// The errors in the output of a compiler. `parse` splits a line into path, line number and message.
+fn compiler_errors(
+    output: &str,
+    parse: impl Fn(&str) -> Option<(Option<&str>, Option<usize>, String)>,
+) -> Vec<PreflightDiagnostic> {
+    const MAX_ERRORS: usize = 50;
+    let diagnostic = |(path, line, message): (Option<&str>, Option<usize>, String)| PreflightDiagnostic {
+        tier: 2,
+        path: path.map(|path| path.trim().replace('\\', "/")).filter(|path| !path.is_empty()),
+        line,
+        message: message.trim().to_owned(),
+    };
+    output.lines().filter_map(|line| parse(line.trim()).map(diagnostic)).take(MAX_ERRORS).collect()
 }
 
-const MAX_TIER2_DIAGNOSTICS: usize = 50;
+/// Splits `path:line:column`.
+fn path_and_line(place: &str) -> Option<(&str, usize)> {
+    let (rest, column) = place.rsplit_once(':')?;
+    let (path, line) = rest.rsplit_once(':')?;
+    column.trim().parse::<usize>().ok()?;
+    Some((path, line.trim().parse().ok()?))
+}
 
-/// Parse `cargo check --message-format=short` diagnostics into structured Tier 2 entries.
+/// Errors of `cargo check --message-format=short`: `path:line:column: error[code]: message`.
 pub fn parse_cargo_short_diagnostics(output: &str) -> Vec<PreflightDiagnostic> {
-    let mut diagnostics = Vec::new();
-    for raw_line in output.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some((loc, rest)) = line.split_once(": error") {
-            if rest.starts_with(':') || rest.starts_with('[') {
-                let parts: Vec<&str> = loc.rsplitn(3, ':').collect();
-                if parts.len() == 3
-                    && parts[0].trim().parse::<usize>().is_ok()
-                    && parts[1].trim().parse::<usize>().is_ok()
-                {
-                    let line_no = parts[1].trim().parse::<usize>().ok();
-                    let path = parts[2].trim().replace('\\', "/");
-                    diagnostics.push(PreflightDiagnostic {
-                        tier: 2,
-                        path: (!path.is_empty()).then_some(path),
-                        line: line_no,
-                        message: format!("error{rest}").trim().to_owned(),
-                    });
-                    if diagnostics.len() >= MAX_TIER2_DIAGNOSTICS {
-                        break;
-                    }
-                    continue;
-                }
+    compiler_errors(output, |line| {
+        if let Some((place, rest)) = line.split_once(": error").filter(|(_, rest)| rest.starts_with([':', '['])) {
+            if let Some((path, number)) = path_and_line(place) {
+                return Some((Some(path), Some(number), format!("error{rest}")));
             }
         }
-        if line.starts_with("error[E") {
-            diagnostics.push(PreflightDiagnostic { tier: 2, path: None, line: None, message: line.to_owned() });
-            if diagnostics.len() >= MAX_TIER2_DIAGNOSTICS {
-                break;
-            }
-        }
-    }
-    diagnostics
+        line.starts_with("error[E").then(|| (None, None, line.to_owned()))
+    })
 }
 
-/// Parse `tsc --noEmit --pretty false` diagnostics into structured Tier 2 entries.
+/// Errors of `tsc --noEmit --pretty false`: `path(line,column): error TS1: message`, or `path:line:column - error …`.
 pub fn parse_tsc_diagnostics(output: &str) -> Vec<PreflightDiagnostic> {
-    let mut diagnostics = Vec::new();
-    for raw_line in output.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        // Format A: path(line,col): error TSxxxx: message
-        if let Some((loc, rest)) = line.split_once("): error TS") {
-            if let Some((path_raw, coords)) = loc.rsplit_once('(') {
-                let line_no = coords.split(',').next().and_then(|s| s.trim().parse::<usize>().ok());
-                let path = path_raw.trim().replace('\\', "/");
-                diagnostics.push(PreflightDiagnostic {
-                    tier: 2,
-                    path: (!path.is_empty()).then_some(path),
-                    line: line_no,
-                    message: format!("error TS{rest}").trim().to_owned(),
-                });
-                if diagnostics.len() >= MAX_TIER2_DIAGNOSTICS {
-                    break;
-                }
-                continue;
+    compiler_errors(output, |line| {
+        if let Some((place, rest)) = line.split_once("): error TS") {
+            if let Some((path, at)) = place.rsplit_once('(') {
+                let number = at.split(',').next().and_then(|number| number.trim().parse().ok());
+                return Some((Some(path), number, format!("error TS{rest}")));
             }
         }
-        // Format B: path:line:col - error TSxxxx: message
-        if let Some((loc, rest)) = line.split_once(" - error TS") {
-            let parts: Vec<&str> = loc.rsplitn(3, ':').collect();
-            if parts.len() == 3 && parts[1].trim().parse::<usize>().is_ok() {
-                let line_no = parts[1].trim().parse::<usize>().ok();
-                let path = parts[2].trim().replace('\\', "/");
-                diagnostics.push(PreflightDiagnostic {
-                    tier: 2,
-                    path: (!path.is_empty()).then_some(path),
-                    line: line_no,
-                    message: format!("error TS{rest}").trim().to_owned(),
-                });
-                if diagnostics.len() >= MAX_TIER2_DIAGNOSTICS {
-                    break;
-                }
-                continue;
+        if let Some((place, rest)) = line.split_once(" - error TS") {
+            if let Some((path, number)) = path_and_line(place) {
+                return Some((Some(path), Some(number), format!("error TS{rest}")));
             }
         }
-        if line.starts_with("error TS") {
-            diagnostics.push(PreflightDiagnostic { tier: 2, path: None, line: None, message: line.to_owned() });
-            if diagnostics.len() >= MAX_TIER2_DIAGNOSTICS {
-                break;
-            }
-        }
-    }
-    diagnostics
-}
-
-fn find_nearest_manifest_dir(workspace_root: &Path, file_path: &Path, manifest_name: &str) -> Option<PathBuf> {
-    let mut cur = file_path.parent();
-    while let Some(dir) = cur {
-        if dir.join(manifest_name).is_file() {
-            return Some(dir.to_path_buf());
-        }
-        if dir == workspace_root {
-            break;
-        }
-        cur = dir.parent();
-    }
-    if workspace_root.join(manifest_name).is_file() {
-        return Some(workspace_root.to_path_buf());
-    }
-    None
+        line.starts_with("error TS").then(|| (None, None, line.to_owned()))
+    })
 }
 
 fn resolve_tsc_program(tsconfig_dir: &Path, workspace_root: &Path) -> PathBuf {
     let names: &[&str] = if cfg!(windows) { &["tsc.cmd", "tsc"] } else { &["tsc"] };
-    for dir in [tsconfig_dir, workspace_root] {
-        for name in names {
-            let local = dir.join("node_modules").join(".bin").join(name);
-            if local.is_file() {
-                return local;
-            }
-        }
-    }
-    PathBuf::from("tsc")
+    [tsconfig_dir, workspace_root]
+        .iter()
+        .flat_map(|dir| names.iter().map(|name| dir.join("node_modules").join(".bin").join(name)))
+        .find(|local| local.is_file())
+        .unwrap_or_else(|| PathBuf::from("tsc"))
 }
 
-fn run_tier2_compile_check(
+/// Compiles the crates and the TypeScript projects that the files belong to.
+fn compile_touched(
     workspace_root: &Path,
-    touched_files: &[TouchedFile],
-    timeout: Duration,
-    cancel: &CancelToken,
+    files: &[TouchedFile],
+    limit: &TierLimit,
     cargo_target_dir: Option<&Path>,
 ) -> TierCheckResult {
-    if touched_files.is_empty() {
-        return TierCheckResult::Passed;
-    }
-    if timeout.is_zero() || cancel.is_cancelled() {
-        return TierCheckResult::TimedOut;
-    }
-    let deadline = Instant::now() + timeout;
-
-    let mut rust_dirs: Vec<PathBuf> = Vec::new();
-    let mut ts_dirs: Vec<PathBuf> = Vec::new();
-    for file in touched_files {
-        let name_lower = file.abs_path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_ascii_lowercase();
-        let ext_lower = file.abs_path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-        if ext_lower == "rs" || name_lower == "cargo.toml" {
-            let dir = if workspace_root.join("Cargo.toml").is_file() {
-                Some(workspace_root.to_path_buf())
-            } else {
-                find_nearest_manifest_dir(workspace_root, &file.abs_path, "Cargo.toml")
-            };
-            if let Some(d) = dir {
-                if !rust_dirs.contains(&d) {
-                    rust_dirs.push(d);
-                }
-            }
+    let mut crates: Vec<&Path> = Vec::new();
+    let mut projects: Vec<&Path> = Vec::new();
+    for file in files {
+        let lower = |part: Option<&std::ffi::OsStr>| part.unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        let (name, ext) = (lower(file.abs_path.file_name()), lower(file.abs_path.extension()));
+        let nearest =
+            |manifest: &str| dirs_up_to_root(workspace_root, &file.abs_path).find(|dir| dir.join(manifest).is_file());
+        if ext == "rs" || name == "cargo.toml" {
+            let whole = workspace_root.join("Cargo.toml").is_file().then_some(workspace_root);
+            crates.extend(whole.or_else(|| nearest("Cargo.toml")));
         }
-        if matches!(ext_lower.as_str(), "ts" | "tsx" | "mts" | "cts") || name_lower == "tsconfig.json" {
-            if let Some(d) = find_nearest_manifest_dir(workspace_root, &file.abs_path, "tsconfig.json") {
-                if !ts_dirs.contains(&d) {
-                    ts_dirs.push(d);
-                }
-            }
+        if matches!(ext.as_str(), "ts" | "tsx" | "mts" | "cts") || name == "tsconfig.json" {
+            projects.extend(nearest("tsconfig.json"));
         }
     }
-
-    if rust_dirs.is_empty() && ts_dirs.is_empty() {
-        return TierCheckResult::Skipped;
-    }
-
-    let mut diagnostics = Vec::new();
-    let mut any_skipped = false;
-
-    for dir in rust_dirs {
-        if cancel.is_cancelled() || Instant::now() >= deadline {
-            return if diagnostics.is_empty() {
-                TierCheckResult::TimedOut
-            } else {
-                TierCheckResult::Failed { diagnostics }
-            };
-        }
+    let mut commands: Vec<(Command, fn(&str) -> Vec<PreflightDiagnostic>)> = Vec::new();
+    for dir in distinct(crates) {
         let mut cmd = harness_process::command("cargo");
-        cmd.args(["check", "--message-format=short", "--color=never"]).current_dir(&dir);
+        cmd.args(["check", "--message-format=short", "--color=never"]).current_dir(dir);
         if let Some(target_dir) = cargo_target_dir {
-            cmd.arg("--target-dir").arg(target_dir);
-            cmd.env("CARGO_TARGET_DIR", target_dir);
+            cmd.arg("--target-dir").arg(target_dir).env("CARGO_TARGET_DIR", target_dir);
         }
-        match run_command_capture_cancel(cmd, None, deadline, cancel) {
-            InternalCommandExecOutcome::Completed { status, stdout, stderr } => {
-                if !status.success() {
-                    let combined = format!("{stdout}\n{stderr}");
-                    let parsed = parse_cargo_short_diagnostics(&combined);
-                    if parsed.is_empty() {
-                        any_skipped = true;
-                    } else {
-                        diagnostics.extend(parsed);
-                    }
-                }
-            }
-            InternalCommandExecOutcome::TimedOut => {
-                return if diagnostics.is_empty() {
-                    TierCheckResult::TimedOut
-                } else {
-                    TierCheckResult::Failed { diagnostics }
-                };
-            }
-            InternalCommandExecOutcome::NotFound | InternalCommandExecOutcome::SpawnFailed => {
-                any_skipped = true;
-            }
-        }
+        commands.push((cmd, parse_cargo_short_diagnostics));
+    }
+    for dir in distinct(projects) {
+        let mut cmd = harness_process::command(resolve_tsc_program(dir, workspace_root));
+        cmd.args(["--noEmit", "--pretty", "false"]).current_dir(dir);
+        commands.push((cmd, parse_tsc_diagnostics));
     }
 
-    for dir in ts_dirs {
-        if cancel.is_cancelled() || Instant::now() >= deadline {
-            return if diagnostics.is_empty() {
-                TierCheckResult::TimedOut
-            } else {
-                TierCheckResult::Failed { diagnostics }
-            };
-        }
-        let tsc = resolve_tsc_program(&dir, workspace_root);
-        let mut cmd = harness_process::command(tsc);
-        cmd.args(["--noEmit", "--pretty", "false"]).current_dir(&dir);
-        match run_command_capture_cancel(cmd, None, deadline, cancel) {
-            InternalCommandExecOutcome::Completed { status, stdout, stderr } => {
-                if !status.success() {
-                    let combined = format!("{stdout}\n{stderr}");
-                    let parsed = parse_tsc_diagnostics(&combined);
-                    if parsed.is_empty() {
-                        any_skipped = true;
-                    } else {
-                        diagnostics.extend(parsed);
-                    }
-                }
+    let mut any_skipped = commands.is_empty();
+    for (cmd, parse) in commands {
+        match run_command_until(cmd, None, limit.deadline, &limit.cancel) {
+            CommandExecOutcome::Completed { status, .. } if status.success() => {}
+            CommandExecOutcome::Completed { stdout, stderr, .. } => {
+                let errors = parse(&format!("{stdout}\n{stderr}"));
+                // A compiler that fails without an error in the code says nothing about the code.
+                any_skipped |= errors.is_empty();
+                errors.into_iter().for_each(|error| limit.report(error));
             }
-            InternalCommandExecOutcome::TimedOut => {
-                return if diagnostics.is_empty() {
-                    TierCheckResult::TimedOut
-                } else {
-                    TierCheckResult::Failed { diagnostics }
-                };
-            }
-            InternalCommandExecOutcome::NotFound | InternalCommandExecOutcome::SpawnFailed => {
-                any_skipped = true;
-            }
+            CommandExecOutcome::TimedOut => break,
+            CommandExecOutcome::NotFound | CommandExecOutcome::SpawnFailed => any_skipped = true,
         }
     }
-
-    if !diagnostics.is_empty() {
-        TierCheckResult::Failed { diagnostics }
-    } else if cancel.is_cancelled() || Instant::now() >= deadline {
-        TierCheckResult::TimedOut
-    } else if any_skipped {
-        TierCheckResult::Skipped
-    } else {
-        TierCheckResult::Passed
-    }
+    limit.result(any_skipped)
 }
 
-/// Execute the two-tier batch preflight gate with explicit Tier 1 and Tier 2 timeout budgets.
-fn record_tier1_diagnostic(
-    diagnostics: &mut Vec<PreflightDiagnostic>,
-    partial_diagnostics: &Arc<Mutex<Vec<PreflightDiagnostic>>>,
-    diag: PreflightDiagnostic,
-) {
-    if let Ok(mut guard) = partial_diagnostics.lock() {
-        guard.push(diag.clone());
-    }
-    diagnostics.push(diag);
+fn distinct(mut dirs: Vec<&Path>) -> Vec<&Path> {
+    dirs.sort_unstable();
+    dirs.dedup();
+    dirs
 }
 
 // A relaxed parse must not turn a broken strict-JSON file (e.g. package.json)
@@ -1459,7 +771,7 @@ pub fn broken_json_since(root: &Path, since: std::time::SystemTime) -> Vec<Prefl
         }
         let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        if let Err(err) = serde_json::from_slice::<serde_json::Value>(&strip_jsonc(text)) {
+        if let Err(err) = serde_json::from_slice::<IgnoredAny>(&strip_jsonc(text)) {
             let path = entry.path().strip_prefix(root).unwrap_or(entry.path());
             found.push(PreflightDiagnostic {
                 tier: 1,
@@ -1528,375 +840,84 @@ fn strip_jsonc(text: &str) -> Vec<u8> {
     out
 }
 
-// A few workers, one deadline, one check of each file's final on-disk state.
-// Publish completed checks as we go: a later timeout cannot erase earlier
-// findings, and unvisited files remain skipped rather than inheriting a pass.
-fn check_independent_files(
-    files: &[TouchedFile],
-    check: impl Fn(&[TouchedFile]) -> TierCheckResult + Sync,
-    results: &Mutex<HashMap<String, PreflightStatus>>,
-    found: &Mutex<Vec<PreflightDiagnostic>>,
-    cancel: &CancelToken,
-) -> TierCheckResult {
-    const MAX_WORKERS: usize = 4;
-    let mut last = HashMap::new();
-    for (index, file) in files.iter().enumerate() {
-        last.insert(file.path_display.as_str(), index);
-    }
-    let next = AtomicUsize::new(0);
-    let skipped = AtomicBool::new(false);
-    let work = || loop {
-        let index = next.fetch_add(1, Ordering::Relaxed);
-        let Some(file) = files.get(index) else { break };
-        if cancel.is_cancelled() {
-            skipped.store(true, Ordering::Relaxed);
-            break;
-        }
-        if last[file.path_display.as_str()] != index {
-            continue;
-        }
-        let status = match check(std::slice::from_ref(file)) {
-            TierCheckResult::Failed { .. } => {
-                // The check has added its finding to `found`, which a timeout reports as it stands.
-                // Files finish in any order, so put it back in theirs.
-                found
-                    .lock()
-                    .expect("preflight diagnostics")
-                    .sort_by_key(|entry| entry.path.as_deref().and_then(|path| last.get(path).copied()));
-                PreflightStatus::Failed
-            }
-            TierCheckResult::Passed => PreflightStatus::Passed,
-            TierCheckResult::Skipped => {
-                skipped.store(true, Ordering::Relaxed);
-                PreflightStatus::Skipped
-            }
-            TierCheckResult::TimedOut => {
-                skipped.store(true, Ordering::Relaxed);
-                next.store(files.len(), Ordering::Relaxed);
-                break;
-            }
-        };
-        results.lock().expect("preflight files").insert(file.path_display.clone(), status);
-    };
-    let width = std::thread::available_parallelism().map_or(2, usize::from).clamp(2, MAX_WORKERS).min(last.len());
-    std::thread::scope(|scope| {
-        for _ in 1..width {
-            // This thread works through the files too, so a failed spawn only costs time.
-            let _ = std::thread::Builder::new().spawn_scoped(scope, work);
-        }
-        work();
-    });
-    let diagnostics = found.lock().expect("preflight diagnostics").clone();
-    if !diagnostics.is_empty() {
-        TierCheckResult::Failed { diagnostics }
-    } else if skipped.into_inner() {
-        TierCheckResult::Skipped
-    } else {
-        TierCheckResult::Passed
-    }
-}
-
-fn run_tier1_files_until_deadline(
-    runner: &dyn SyntaxToolRunner,
-    workspace_root: &Path,
-    touched_files: &[TouchedFile],
-    time_left: impl Fn() -> Duration,
-    partial_diagnostics: &Arc<Mutex<Vec<PreflightDiagnostic>>>,
-    cancel: &CancelToken,
-) -> TierCheckResult {
-    let mut diagnostics = Vec::new();
-    let mut any_skipped = false;
-
-    for file in touched_files {
-        if cancel.is_cancelled() || time_left().is_zero() {
-            return if diagnostics.is_empty() {
-                TierCheckResult::TimedOut
-            } else {
-                TierCheckResult::Failed { diagnostics }
-            };
-        }
-        if matches!(file.operation, ChangeOperation::Delete) || !file.abs_path.exists() {
-            any_skipped = true;
-            continue;
-        }
-        let Some(ext) = file.abs_path.extension().and_then(|e| e.to_str()) else {
-            any_skipped = true;
-            continue;
-        };
-        let ext_lower = ext.to_ascii_lowercase();
-
-        if ext_lower == "json" {
-            let Ok(text) = std::fs::read_to_string(&file.abs_path) else {
-                if cancel.is_cancelled() || time_left().is_zero() {
-                    return if diagnostics.is_empty() {
-                        TierCheckResult::TimedOut
-                    } else {
-                        TierCheckResult::Failed { diagnostics }
-                    };
-                }
-                any_skipped = true;
-                continue;
-            };
-            if cancel.is_cancelled() || time_left().is_zero() {
-                return if diagnostics.is_empty() {
-                    TierCheckResult::TimedOut
-                } else {
-                    TierCheckResult::Failed { diagnostics }
-                };
-            }
-            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-            if let Err(strict_error) = serde_json::from_str::<serde_json::Value>(text) {
-                let error = if jsonc_config(&file.abs_path) {
-                    serde_json::from_slice::<serde_json::Value>(&strip_jsonc(text)).err()
-                } else {
-                    Some(strict_error)
-                };
-                if let Some(err) = error {
-                    record_tier1_diagnostic(
-                        &mut diagnostics,
-                        partial_diagnostics,
-                        PreflightDiagnostic {
-                            tier: 1,
-                            path: Some(file.path_display.clone()),
-                            line: Some(err.line()),
-                            message: format!("invalid JSON: {err}"),
-                        },
-                    );
-                } else {
-                    // A valid relaxed config is not a verified strict-JSON pass.
-                    any_skipped = true;
-                }
-            }
-            if cancel.is_cancelled() || time_left().is_zero() {
-                return if diagnostics.is_empty() {
-                    TierCheckResult::TimedOut
-                } else {
-                    TierCheckResult::Failed { diagnostics }
-                };
-            }
-            continue;
-        }
-
-        let remaining = time_left();
-        if cancel.is_cancelled() || remaining.is_zero() {
-            return if diagnostics.is_empty() {
-                TierCheckResult::TimedOut
-            } else {
-                TierCheckResult::Failed { diagnostics }
-            };
-        }
-
-        let outcome = runner.check_syntax_with_cancel(workspace_root, &ext_lower, &file.abs_path, remaining, cancel);
-        match outcome {
-            SyntaxToolOutcome::Passed => {}
-            SyntaxToolOutcome::Failed { line, message } => {
-                record_tier1_diagnostic(
-                    &mut diagnostics,
-                    partial_diagnostics,
-                    PreflightDiagnostic { tier: 1, path: Some(file.path_display.clone()), line, message },
-                );
-            }
-            SyntaxToolOutcome::Skipped => {
-                any_skipped = true;
-            }
-            SyntaxToolOutcome::Unavailable => {
-                let is_rust = ext_lower == "rs";
-                let is_js = matches!(ext_lower.as_str(), "js" | "mjs" | "cjs");
-                if !is_rust && !is_js {
-                    any_skipped = true;
-                } else if let Ok(text) = std::fs::read_to_string(&file.abs_path) {
-                    if time_left().is_zero() {
-                        return if diagnostics.is_empty() {
-                            TierCheckResult::TimedOut
-                        } else {
-                            TierCheckResult::Failed { diagnostics }
-                        };
-                    }
-                    match check_delimiter_balance_conservative(&text, is_rust, is_js) {
-                        LexicalBalance::Clean => {}
-                        LexicalBalance::Uncertain => {
-                            any_skipped = true;
-                        }
-                        LexicalBalance::Error { line, message } => {
-                            record_tier1_diagnostic(
-                                &mut diagnostics,
-                                partial_diagnostics,
-                                PreflightDiagnostic {
-                                    tier: 1,
-                                    path: Some(file.path_display.clone()),
-                                    line: Some(line),
-                                    message,
-                                },
-                            );
-                        }
-                    }
-                } else {
-                    any_skipped = true;
-                }
-            }
-        }
-
-        if time_left().is_zero() {
-            return if diagnostics.is_empty() {
-                TierCheckResult::TimedOut
-            } else {
-                TierCheckResult::Failed { diagnostics }
-            };
-        }
-    }
-
-    if !diagnostics.is_empty() {
-        TierCheckResult::Failed { diagnostics }
-    } else if time_left().is_zero() {
-        // Always check deadline after the last file returns so overrun never yields Passed.
-        TierCheckResult::TimedOut
-    } else if any_skipped {
-        TierCheckResult::Skipped
-    } else {
-        TierCheckResult::Passed
-    }
-}
-
-/// Thread-isolated bounded preflight gate for Arc<dyn PreflightChecker> (protects against uncooperative checkers).
+/// Checks the files of a batch: their syntax, and then with the compilers if `run_tier2` is set and there are any.
 pub fn run_preflight_gate(
-    checker: Arc<dyn PreflightChecker>,
+    checker: &Arc<dyn PreflightChecker>,
     workspace_root: &Path,
-    touched_files: &[TouchedFile],
+    files: &[TouchedFile],
     tier1_timeout: Duration,
     run_tier2: bool,
     tier2_timeout: Duration,
 ) -> PreflightOutcome {
-    run_preflight_gate_with_cancel(
-        checker,
-        workspace_root,
-        touched_files,
-        tier1_timeout,
-        run_tier2,
-        tier2_timeout,
-        &CancelToken::new(),
-    )
-}
-
-/// Cancel-aware thread-isolated bounded preflight gate for Arc<dyn PreflightChecker>.
-pub fn run_preflight_gate_with_cancel(
-    checker: Arc<dyn PreflightChecker>,
-    workspace_root: &Path,
-    touched_files: &[TouchedFile],
-    tier1_timeout: Duration,
-    run_tier2: bool,
-    tier2_timeout: Duration,
-    cancel: &CancelToken,
-) -> PreflightOutcome {
+    use PreflightStatus::{Failed, NotRun, Passed, Skipped};
     let started = Instant::now();
-    if touched_files.is_empty() {
-        return PreflightOutcome {
-            status: PreflightStatus::NotRun,
-            tier1_status: PreflightStatus::NotRun,
-            tier2_status: PreflightStatus::NotRun,
-            diagnostics: Vec::new(),
-            elapsed_ms: 0,
-            allow_squash: true,
-        };
+    let (mut tier1_status, mut tier2_status, mut diagnostics) = (NotRun, NotRun, Vec::new());
+    if !files.is_empty() {
+        (tier1_status, diagnostics) = run_tier(checker, 1, workspace_root, files, tier1_timeout);
+        if tier1_status != Failed && run_tier2 && checker.has_tier2() {
+            (tier2_status, diagnostics) = run_tier(checker, 2, workspace_root, files, tier2_timeout);
+        }
     }
-
-    let mut diagnostics = Vec::new();
-    let tier1_status = if tier1_timeout.is_zero() || cancel.is_cancelled() {
-        PreflightStatus::Skipped
-    } else {
-        let (res1, prior_failures) = if let Some(result) =
-            checker.check_tier1_with_manual_clock(workspace_root, touched_files, tier1_timeout)
-        {
-            (Some(result), Vec::new())
-        } else {
-            let tier1_deadline = Instant::now() + tier1_timeout;
-            let c1 = Arc::clone(&checker);
-            let root1 = workspace_root.to_path_buf();
-            let files1 = touched_files.to_vec();
-            let partial_diags = Arc::new(Mutex::new(Vec::new()));
-            let sink = Arc::clone(&partial_diags);
-            let res1 = run_with_deadline_cancel(tier1_deadline, "preflight-gate-t1", cancel, move |worker_cancel| {
-                c1.check_tier1_until_cancel(&root1, &files1, tier1_deadline, &sink, &worker_cancel)
-            });
-            let prior_failures = partial_diags.lock().map(|g| g.clone()).unwrap_or_default();
-            (res1, prior_failures)
-        };
-        match res1 {
-            Some(TierCheckResult::Failed { diagnostics: diags }) => {
-                diagnostics.extend(diags);
-                return PreflightOutcome {
-                    status: PreflightStatus::Failed,
-                    tier1_status: PreflightStatus::Failed,
-                    tier2_status: PreflightStatus::NotRun,
-                    diagnostics,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    allow_squash: false,
-                };
-            }
-            _ if !prior_failures.is_empty() => {
-                // Even if Tier 1 timed out on a later file, any already-discovered failure must fail the gate.
-                diagnostics.extend(prior_failures);
-                return PreflightOutcome {
-                    status: PreflightStatus::Failed,
-                    tier1_status: PreflightStatus::Failed,
-                    tier2_status: PreflightStatus::NotRun,
-                    diagnostics,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    allow_squash: false,
-                };
-            }
-            Some(TierCheckResult::Passed) => PreflightStatus::Passed,
-            Some(TierCheckResult::Skipped) | Some(TierCheckResult::TimedOut) | None => PreflightStatus::Skipped,
-        }
-    };
-
-    let tier2_status = if run_tier2 && checker.has_tier2() {
-        if tier2_timeout.is_zero() || cancel.is_cancelled() {
-            PreflightStatus::Skipped
-        } else {
-            let tier2_deadline = Instant::now() + tier2_timeout;
-            let c2 = Arc::clone(&checker);
-            let root2 = workspace_root.to_path_buf();
-            let files2 = touched_files.to_vec();
-            let res2 = run_with_deadline_cancel(tier2_deadline, "preflight-gate-t2", cancel, move |worker_cancel| {
-                c2.check_tier2_with_cancel(&root2, &files2, tier2_timeout, &worker_cancel)
-            });
-            match res2 {
-                Some(TierCheckResult::Passed) => PreflightStatus::Passed,
-                Some(TierCheckResult::Skipped) | Some(TierCheckResult::TimedOut) | None => PreflightStatus::Skipped,
-                Some(TierCheckResult::Failed { diagnostics: diags }) => {
-                    diagnostics.extend(diags);
-                    return PreflightOutcome {
-                        status: PreflightStatus::Failed,
-                        tier1_status,
-                        tier2_status: PreflightStatus::Failed,
-                        diagnostics,
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                        allow_squash: false,
-                    };
-                }
-            }
-        }
-    } else {
-        PreflightStatus::NotRun
-    };
-
-    let overall = if tier1_status == PreflightStatus::Skipped || tier2_status == PreflightStatus::Skipped {
-        PreflightStatus::Skipped
-    } else {
-        PreflightStatus::Passed
-    };
-
-    if overall == PreflightStatus::Skipped {
-        diagnostics.push(PreflightDiagnostic { tier: 0, path: None, line: None, message: "PRECHECK_SKIPPED: syntax/compiler check unavailable, unsupported, or timed out; not a successful validation".into() });
+    let tiers = [tier1_status, tier2_status];
+    let status = [Failed, Skipped, Passed].into_iter().find(|status| tiers.contains(status)).unwrap_or(NotRun);
+    if status == Skipped {
+        diagnostics.push(PreflightDiagnostic {
+            tier: 0,
+            path: None,
+            line: None,
+            message: "PRECHECK_SKIPPED: syntax/compiler check unavailable, unsupported, or timed out; not a successful validation".into(),
+        });
     }
     PreflightOutcome {
-        status: overall,
+        status,
         tier1_status,
         tier2_status,
         diagnostics,
         elapsed_ms: started.elapsed().as_millis() as u64,
-        allow_squash: true,
+        allow_squash: status != Failed,
     }
+}
+
+/// Runs one tier on a thread of its own, so that a check that hangs cannot hold up the batch.
+fn run_tier(
+    checker: &Arc<dyn PreflightChecker>,
+    tier: u8,
+    workspace_root: &Path,
+    files: &[TouchedFile],
+    timeout: Duration,
+) -> (PreflightStatus, Vec<PreflightDiagnostic>) {
+    let limit = TierLimit::new(timeout);
+    let (done, result) = mpsc::channel();
+    let work = {
+        let (checker, limit) = (Arc::clone(checker), limit.clone());
+        let (root, files) = (workspace_root.to_path_buf(), files.to_vec());
+        move || {
+            let _ = done.send(match tier {
+                1 => checker.check_tier1(&root, &files, &limit),
+                _ => checker.check_tier2(&root, &files, &limit),
+            });
+        }
+    };
+    let result = match std::thread::Builder::new().name(format!("preflight-tier{tier}")).spawn(work) {
+        Ok(_) => result.recv_timeout(timeout).unwrap_or(TierCheckResult::TimedOut),
+        Err(_) => TierCheckResult::Skipped,
+    };
+    // Ends the tools of a check that is still running.
+    limit.cancel.cancel();
+    let (status, mut found) = match result {
+        TierCheckResult::Failed { diagnostics } => (PreflightStatus::Failed, diagnostics),
+        TierCheckResult::Passed => (PreflightStatus::Passed, Vec::new()),
+        TierCheckResult::Skipped | TierCheckResult::TimedOut => match limit.findings() {
+            // What a check had found when its time was up fails the batch all the same.
+            found if !found.is_empty() => (PreflightStatus::Failed, found),
+            _ => (PreflightStatus::Skipped, Vec::new()),
+        },
+    };
+    if tier == 1 {
+        // The files finish in any order.
+        found.sort_by_key(|entry| files.iter().rposition(|file| Some(&file.path_display) == entry.path.as_ref()));
+    }
+    (status, found)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1908,7 +929,7 @@ enum LexicalBalance {
 
 /// Conservative lexical delimiter fallback when native tool is unavailable:
 /// yields Uncertain (skipped) on any ambiguous construct (Rust raw strings/single-quote, JS template/regex).
-fn check_delimiter_balance_conservative(src: &str, is_rust: bool, is_js: bool) -> LexicalBalance {
+fn check_delimiter_balance_conservative(src: &str, is_rust: bool) -> LexicalBalance {
     #[derive(Clone, Copy)]
     enum State {
         Normal,
@@ -1942,14 +963,14 @@ fn check_delimiter_balance_conservative(src: &str, is_rust: bool, is_js: bool) -
                     i += 2;
                     continue;
                 }
-                if is_js && b == b'/' {
+                if !is_rust && b == b'/' {
                     return LexicalBalance::Uncertain;
                 }
                 if is_rust && looks_like_rust_raw_string(bytes, i) {
                     return LexicalBalance::Uncertain;
                 }
                 if b == b'\'' {
-                    if is_js {
+                    if !is_rust {
                         state = State::SingleQuote { start_line: line };
                         i += 1;
                         continue;
@@ -2087,14 +1108,13 @@ fn looks_like_rust_raw_string(bytes: &[u8], idx: usize) -> bool {
     }
     p < bytes.len() && bytes[p] == b'"'
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
-    fn preflight_cancellation_kills_subprocess_and_exits_worker_promptly() {
+    fn a_check_that_runs_out_of_time_ends_its_tool_and_its_thread() {
         /// A check that takes far longer than every limit, and says whether it began and whether it still runs.
         #[derive(Clone, Default)]
         struct SlowRunner {
@@ -2111,17 +1131,7 @@ mod tests {
             }
         }
         impl SyntaxToolRunner for SlowRunner {
-            fn check_syntax(&self, _workspace_root: &Path, _ext_lower: &str, _file_path: &Path) -> SyntaxToolOutcome {
-                SyntaxToolOutcome::Skipped
-            }
-            fn check_syntax_with_cancel(
-                &self,
-                _workspace_root: &Path,
-                _ext_lower: &str,
-                _file_path: &Path,
-                timeout: Duration,
-                cancel: &CancelToken,
-            ) -> SyntaxToolOutcome {
+            fn check_syntax(&self, check: &SyntaxCheck) -> SyntaxToolOutcome {
                 struct Running(Arc<AtomicBool>);
                 impl Drop for Running {
                     fn drop(&mut self) {
@@ -2143,7 +1153,7 @@ mod tests {
                     c.arg("30");
                     c
                 };
-                match run_command_with_deadline_cancel(cmd, None, Instant::now() + timeout, cancel) {
+                match run_command_until(cmd, None, check.deadline, check.cancel) {
                     CommandExecOutcome::TimedOut => SyntaxToolOutcome::Skipped,
                     _ => SyntaxToolOutcome::Passed,
                 }
@@ -2156,52 +1166,21 @@ mod tests {
         let touched =
             vec![TouchedFile { path_display: "slow.rs".into(), abs_path: file, operation: ChangeOperation::Create }];
 
-        // Case 1: External CancelToken cancels worker + kills subprocess immediately.
-        let runner = SlowRunner::default();
-        let checker: Arc<dyn PreflightChecker> =
-            Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(runner.clone())));
-        let cancel = CancelToken::new();
-        let (cancel_bg, began) = (cancel.clone(), Arc::clone(&runner.began));
-        let cancelling = std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !began.load(Ordering::Acquire) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
+        // On a busy machine the time can be up before the check begins, which proves nothing: then it gets more.
+        for timeout in [Duration::from_millis(500), Duration::from_secs(5), Duration::from_secs(20)] {
+            let runner = SlowRunner::default();
+            let checker: Arc<dyn PreflightChecker> =
+                Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(runner.clone())));
+            let started = Instant::now();
+            let outcome = run_preflight_gate(&checker, dir.path(), &touched, timeout, false, Duration::ZERO);
+            assert_eq!(outcome.status, PreflightStatus::Skipped);
+            assert!(started.elapsed() < timeout + Duration::from_secs(5), "timeout took {:?}", started.elapsed());
+            if runner.began.load(Ordering::Acquire) {
+                assert!(runner.wait_until_idle(), "the tool and its thread must end with the time of the check");
+                return;
             }
-            cancel_bg.cancel();
-            Instant::now()
-        });
-        let outcome = run_preflight_gate_with_cancel(
-            checker,
-            dir.path(),
-            &touched,
-            Duration::from_secs(10),
-            false,
-            Duration::from_secs(1),
-            &cancel,
-        );
-        assert_eq!(outcome.status, PreflightStatus::Skipped);
-        let cancelled_at = cancelling.join().unwrap();
-        assert!(cancelled_at.elapsed() < Duration::from_secs(3), "cancel took {:?}", cancelled_at.elapsed());
-        assert!(runner.began.load(Ordering::Acquire), "the check must run before it is cancelled");
-        assert!(runner.wait_until_idle(), "worker thread must exit cleanly on cancel");
-
-        // Case 2: Timeout cancels worker + kills subprocess cleanly without leaking threads.
-        // On a busy machine the time can be up before the check begins; then there is nothing to leave behind.
-        let runner2 = SlowRunner::default();
-        let checker2: Arc<dyn PreflightChecker> =
-            Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(runner2.clone())));
-        let started2 = Instant::now();
-        let outcome2 = run_preflight_gate(
-            checker2,
-            dir.path(),
-            &touched,
-            Duration::from_millis(500),
-            false,
-            Duration::from_secs(1),
-        );
-        assert_eq!(outcome2.status, PreflightStatus::Skipped);
-        assert!(started2.elapsed() < Duration::from_secs(5), "timeout took {:?}", started2.elapsed());
-        assert!(runner2.wait_until_idle(), "worker thread must exit cleanly on timeout");
+        }
+        panic!("the check never began");
     }
 
     #[test]
@@ -2250,13 +1229,16 @@ src/util.ts:22:3 - error TS2304: Cannot find name 'missing'.
             operation: ChangeOperation::Create,
         }];
 
-        let checker =
-            DefaultPreflightChecker::with_tier2_compile().with_tier2_cargo_target_dir(dir.path().join("target"));
-        assert!(checker.has_tier2());
+        let checker = SyntaxPreflightChecker {
+            compile: true,
+            cargo_target_dir: Some(dir.path().join("target")),
+            ..Default::default()
+        };
         let checker: Arc<dyn PreflightChecker> = Arc::new(checker);
+        assert!(checker.has_tier2());
         let gate = || {
             let limit = Duration::from_secs(30);
-            run_preflight_gate(Arc::clone(&checker), dir.path(), &touched, limit, true, limit)
+            run_preflight_gate(&checker, dir.path(), &touched, limit, true, limit)
         };
         let ok = gate();
         assert_eq!(ok.tier2_status, PreflightStatus::Passed, "{ok:?}");
@@ -2272,18 +1254,14 @@ src/util.ts:22:3 - error TS2304: Cannot find name 'missing'.
     }
 
     #[test]
-    fn reporting_files_with_tier2_toggles_tier2_on_demand() {
-        let map = || Arc::new(Mutex::new(HashMap::new()));
-        let base = DefaultPreflightChecker;
-        assert!(!base.has_tier2());
-        let with_off = base.reporting_files_with_tier2(map(), false).unwrap();
-        assert!(!with_off.has_tier2());
-        let with_on = base.reporting_files_with_tier2(map(), true).unwrap();
-        assert!(with_on.has_tier2());
-
-        let syntax = SyntaxPreflightChecker::default();
-        assert!(!syntax.has_tier2());
-        let syntax_on = syntax.reporting_files_with_tier2(map(), true).unwrap();
-        assert!(syntax_on.has_tier2());
+    fn the_checker_of_a_batch_compiles_only_if_the_batch_or_the_checker_asks_for_it() {
+        let has_tier2 = |compile: bool, batch: bool| {
+            let checker = SyntaxPreflightChecker { compile, ..Default::default() };
+            assert_eq!(checker.has_tier2(), compile);
+            checker.for_batch(FileResults::default(), batch).unwrap().has_tier2()
+        };
+        assert!(!has_tier2(false, false));
+        assert!(has_tier2(false, true));
+        assert!(has_tier2(true, false));
     }
 }

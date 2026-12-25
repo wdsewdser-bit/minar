@@ -24,8 +24,8 @@ use crate::files::{
 use crate::jobs::JobRegistry;
 use crate::journal::{ChangeJournal, ChangeOperation, RollbackReport};
 use crate::preflight::{
-    run_preflight_gate, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic, PreflightOutcome,
-    PreflightStatus, TouchedFile, DEFAULT_SYNTAX_TOOL_TIMEOUT,
+    run_preflight_gate, FileResults, PreflightChecker, PreflightDiagnostic, PreflightOutcome, PreflightStatus,
+    SyntaxPreflightChecker, TouchedFile, DEFAULT_SYNTAX_TOOL_TIMEOUT,
 };
 use crate::ToolsError;
 
@@ -286,7 +286,7 @@ impl VerificationContext {
 impl ToolGateway {
     /// Create a ToolGateway with the default Tier 1 checker.
     pub fn new(workspace_root: impl Into<PathBuf>, store: Store, features: HarnessFeatures) -> Self {
-        Self::with_checker(workspace_root, store, features, Arc::new(DefaultPreflightChecker))
+        Self::with_checker(workspace_root, store, features, Arc::new(SyntaxPreflightChecker::default()))
     }
 
     /// Create a ToolGateway with an injectable PreflightChecker.
@@ -1407,19 +1407,17 @@ impl ToolGateway {
 
         let run_tier2 =
             batch.options.run_tier2.unwrap_or(batch.options.squash_transaction || self.features.enable_tier2_preflight);
-        let file_results = Arc::new(Mutex::new(std::collections::HashMap::new()));
-        let reporting =
-            self.checker.reporting_files_with_tier2(Arc::clone(&file_results), self.features.enable_tier2_preflight);
-        let tracked = reporting.is_some();
+        let file_results = FileResults::default();
+        let for_batch = self.checker.for_batch(Arc::clone(&file_results), self.features.enable_tier2_preflight);
         let outcome = run_preflight_gate(
-            reporting.unwrap_or_else(|| Arc::clone(&self.checker)),
+            for_batch.as_ref().unwrap_or(&self.checker),
             &self.workspace_root,
             &batch.touched_files,
             batch.options.tier1_timeout,
             run_tier2,
             batch.options.tier2_timeout,
         );
-        let results = tracked.then(|| file_results.lock().expect("preflight files").clone());
+        let results = for_batch.map(|_| file_results.lock().expect("preflight files").clone());
         self.journal.set_preflight_results(batch.batch_id, &batch.entry_indices, &outcome, results.as_ref());
 
         if outcome.status == PreflightStatus::Failed {
