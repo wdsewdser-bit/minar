@@ -139,9 +139,10 @@ impl TurnTools {
             Some((features, tools, mistake_trial))
         });
         let mut window_catalog = None;
+        let line;
         let window = match pinned {
-            Some((features, tools, mistake_trial)) => {
-                let tools = step.keep_catalog(tools).await;
+            Some((features, mut tools, mistake_trial)) => {
+                (tools, line) = step.keep_catalog(tools).await;
                 let turn = WindowTurn::new(
                     tools.id.clone(),
                     sid.clone(),
@@ -166,12 +167,12 @@ impl TurnTools {
             }
             None => {
                 let window;
-                (catalog, window) = step.window_of_client(catalog, by_actor).await;
+                (catalog, line, window) = step.window_of_client(catalog, by_actor).await;
                 window
             }
         };
-        if fork.is_none() {
-            harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
+        if let Some(line) = line.filter(|_| fork.is_none()) {
+            harness_context::set_tool_surface_line(&mut request.system_layers, &line);
         }
         Ok(Self {
             endpoint,

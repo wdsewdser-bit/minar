@@ -11,6 +11,8 @@ pub(in crate::runtime_bridge) struct Execution {
     pub team_lead: bool,
     pub activity: ToolActivity,
     pub claude: Option<ClaudeChild>,
+    /// Its first window begins with the prompt of its parent.
+    pub inherits_prompt: bool,
     pub(super) partial: Mutex<SubagentPartialState>,
     meter: Option<ChildUsageMeter>,
 }
@@ -110,6 +112,7 @@ impl Execution {
             team_lead: recipe.team_lead,
             activity: ToolActivity::default(),
             claude,
+            inherits_prompt: recipe.fork_prefix.is_some(),
             partial: Mutex::new(partial),
             meter,
         }

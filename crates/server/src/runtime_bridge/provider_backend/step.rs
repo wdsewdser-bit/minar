@@ -94,18 +94,25 @@ impl Step {
 
     /// The tools of a turn with those of its window, on a channel whose client runs the loop of its model by itself. With
     /// `in_turn`, the settings of the session, the model may ask for a new window before the turn is over: the actor then
-    /// ends the step of the client. Otherwise the next window begins with the next turn.
+    /// ends the step of the client. Otherwise the next window begins with the next turn. The line is the one of the system
+    /// prompt that names the tools.
     pub(super) async fn window_of_client(
         &self,
         catalog: PinnedBridgeCatalog,
         in_turn: Option<&HarnessFeatures>,
-    ) -> (PinnedBridgeCatalog, Option<Arc<WindowTurn>>) {
-        let Some(store) = self.store() else { return (catalog, None) };
+    ) -> (PinnedBridgeCatalog, Option<String>, Option<Arc<WindowTurn>>) {
+        let Some(store) = self.store() else {
+            let line = harness_context::tool_surface_line(&*catalog.tools);
+            return (catalog, Some(line), None);
+        };
         let (plan, sid) = (&self.plan, &self.ids.session);
         let mode = if in_turn.is_some() { WindowMode::Actor } else { WindowMode::BetweenTurns };
         let pinned = plan.bridge_mcp.pin_window_tools(sid, &catalog, mode, machine_mistake_notes_enabled(store));
-        let Some((catalog, mistake_notes)) = pinned else { return (self.keep_catalog(catalog).await, None) };
-        let catalog = self.keep_catalog(catalog).await;
+        let Some((catalog, mistake_notes)) = pinned else {
+            let (catalog, line) = self.keep_catalog(catalog).await;
+            return (catalog, line, None);
+        };
+        let (catalog, line) = self.keep_catalog(catalog).await;
         let mut window = WindowTurn::automatic(
             catalog.id.clone(),
             sid.clone(),
@@ -118,7 +125,7 @@ impl Step {
         if let Some(features) = in_turn {
             window = plan.bridge_mcp.window_in_turn(window, features);
         }
-        (catalog, Some(Arc::new(window)))
+        (catalog, line, Some(Arc::new(window)))
     }
 
     /// The answer as the actor reads it: who answers comes first and is stored with the message. The live message

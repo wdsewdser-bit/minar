@@ -56,6 +56,8 @@ pub(in crate::runtime_bridge) fn build_writable_subagent_schema(
     let mut schema = tool_surface_for_features(features);
     if let Some(tools) = schema["tools"].as_array_mut() {
         tools.retain(|tool| !matches!(tool["name"].as_str(), Some("subagent" | "effort")));
+        // Last, as it always was for children: an update must not change the list of one that is still at work.
+        tools.sort_by_key(|tool| tool["name"] == "run_code");
         tools.extend(external_mcp_tools.iter().cloned());
     }
     schema

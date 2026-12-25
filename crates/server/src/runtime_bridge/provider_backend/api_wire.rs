@@ -3,7 +3,7 @@
 use super::*;
 use harness_providers::keeper_http::{with_native_stream_context, NativeStreamContext};
 
-/// The tools of a channel whose tool loop runs in the actor. A child keeps the prefix it inherited.
+/// The tools of a channel whose tool loop runs in the actor.
 pub(super) async fn prepare_tools(
     step: &Step,
     request: &mut PreparedRequest,
@@ -29,15 +29,13 @@ pub(super) async fn prepare_tools(
     if step.plan.channel != ChannelKind::AgyGateway {
         join_team(step, request);
     }
-    if step.child.is_none() {
-        let kept = match request.tools_schema["tools"].as_array() {
-            Some(made) => step.keep_tools(made).await,
-            None => None,
-        };
-        if let Some(tools) = kept {
-            request.tools_schema["tools"] = Value::Array(tools);
-        }
-        sync_native_tool_surface(request, stable_prefix);
+    let Some(made) = request.tools_schema["tools"].as_array() else { return };
+    let kept = step.keep_tools(made).await;
+    if let Some(tools) = kept.tools {
+        request.tools_schema["tools"] = Value::Array(tools);
+    }
+    if let Some(line) = kept.line {
+        name_tools(request, stable_prefix, &line);
     }
 }
 
@@ -52,15 +50,14 @@ fn join_team(step: &Step, request: &mut PreparedRequest) {
     crate::bridge_mcp::team::extend_native_schema(&mut request.tools_schema, root, member, lead);
 }
 
-/// Names the tools that were bound after the prompt was assembled (window, jobs, team), as the bridges do.
+/// Names the tools in the prompt, which was assembled before some of them were bound (window, jobs, team).
 /// The stable developer prefix is verified by its content, so it is captured again over the same layers.
-fn sync_native_tool_surface(request: &mut PreparedRequest, stable_prefix: &mut Option<StableDeveloperPrefix>) {
-    let Some(tools) = request.tools_schema["tools"].as_array() else { return };
+fn name_tools(request: &mut PreparedRequest, stable_prefix: &mut Option<StableDeveloperPrefix>, line: &str) {
     let standing = stable_prefix
         .as_ref()
         .and_then(|prefix| prefix.split_verified(&request.system_layers))
         .map(|(standing, _)| standing.len());
-    harness_context::apply_bridge_tool_surface(&mut request.system_layers, tools);
+    harness_context::set_tool_surface_line(&mut request.system_layers, line);
     if let Some(count) = standing {
         *stable_prefix = StableDeveloperPrefix::capture(&request.system_layers[..count]);
     }

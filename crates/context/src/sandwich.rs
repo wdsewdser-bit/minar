@@ -321,26 +321,39 @@ fn build_layer1(core_discipline: &str, features: &HarnessFeatures, tools_schema:
     sections.join("\n\n")
 }
 
+const TOOL_LINE_START: &str = "工具面模式: ";
+
 fn tool_surface_mode_line(mode: &str, names: &[&str]) -> String {
-    format!("工具面模式: {mode} [{}]", names.join(", "))
+    format!("{TOOL_LINE_START}{mode} [{}]", names.join(", "))
 }
 
-/// Overwrite only the wire prompt summary, after the bridge has pinned its actual tools.
-pub fn apply_bridge_tool_surface(system_layers: &mut [String], tools: &[Value]) {
+/// The line of the system prompt that names the tools of a request.
+pub fn tool_surface_line<'a>(tools: impl IntoIterator<Item = &'a Value>) -> String {
+    let names: Vec<_> = tools.into_iter().filter_map(|tool| tool["name"].as_str()).collect();
+    let classic = names.iter().any(|name| matches!(*name, "read" | "bash" | "edit" | "write"));
+    tool_surface_mode_line(if classic { "classic_tools" } else { "compact_2" }, &names)
+}
+
+/// Where the first layer names the tools. The instructions above that line may quote another one.
+fn tool_line_of(layer: &str) -> Option<std::ops::Range<usize>> {
+    let begins_a_line = |at: usize| at == 0 || layer.as_bytes()[at - 1] == b'\n';
+    let (start, _) = layer.rmatch_indices(TOOL_LINE_START).find(|(at, _)| begins_a_line(*at))?;
+    let end = layer[start..].find('\n').map_or(layer.len(), |length| start + length);
+    Some(start..end)
+}
+
+/// Changes the line that names the tools. The first layer is assembled before a channel knows what it offers.
+pub fn set_tool_surface_line(system_layers: &mut [String], line: &str) {
     let Some(layer) = system_layers.first_mut() else { return };
-    let Some((start, line)) =
-        layer.rmatch_indices("工具面模式: ").find(|(i, _)| *i == 0 || layer.as_bytes()[i - 1] == b'\n')
-    else {
-        return;
-    };
-    let end = layer[start + line.len()..].find('\n').map_or(layer.len(), |end| start + line.len() + end);
-    let names: Vec<_> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
-    let mode = if names.iter().any(|n| matches!(*n, "read" | "bash" | "edit" | "write")) {
-        "classic_tools"
-    } else {
-        "compact_2"
-    };
-    layer.replace_range(start..end, &tool_surface_mode_line(mode, &names));
+    if let Some(range) = tool_line_of(layer) {
+        layer.replace_range(range, line);
+    }
+}
+
+/// The line that names the tools in a whole prompt, as a request carried it. The later layers may quote another one.
+pub fn sent_tool_surface_line(prompt: &str) -> Option<&str> {
+    let first_layer = prompt.split("\n[Layer 2: ").next()?;
+    tool_line_of(first_layer).map(|range| &first_layer[range])
 }
 
 fn build_layer2(input: &SandwichInput) -> String {
@@ -489,15 +502,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bridge_tool_surface_reports_only_pinned_tools() {
+    fn the_first_layer_names_the_tools_of_the_request() {
         let mut layers =
             vec!["[Layer 1]\n\n工具面模式: compact_2 [run_code, effort]\n\n[INLINE_NOTES_SPEC]".to_owned()];
         let tools = serde_json::json!([{"name":"read"}, {"name":"run_code"}, {"name":"mcp__fixture__inspect"}]);
-        apply_bridge_tool_surface(&mut layers, tools.as_array().unwrap());
-        assert_eq!(
-            layers[0],
-            "[Layer 1]\n\n工具面模式: classic_tools [read, run_code, mcp__fixture__inspect]\n\n[INLINE_NOTES_SPEC]"
+        let line = tool_surface_line(tools.as_array().unwrap());
+        assert_eq!(line, "工具面模式: classic_tools [read, run_code, mcp__fixture__inspect]");
+        set_tool_surface_line(&mut layers, &line);
+        assert_eq!(layers[0], format!("[Layer 1]\n\n{line}\n\n[INLINE_NOTES_SPEC]"));
+    }
+
+    #[test]
+    fn the_line_of_a_sent_prompt_is_not_one_that_a_text_quotes() {
+        let own = "工具面模式: compact_2 [run_code]";
+        let prompt = format!(
+            "[Layer 1]\n\n工具面模式: from [the instructions]\n\n{own}\n\n[REPORT_SPEC]\n\n\
+             [Layer 2: 项目静态锚点]\n\n工具面模式: from [the project]"
         );
+        assert_eq!(sent_tool_surface_line(&prompt), Some(own));
+        assert_eq!(sent_tool_surface_line("A prompt without the layers of the harness."), None);
     }
 
     #[test]
