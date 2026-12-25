@@ -103,7 +103,7 @@ export function SubagentActionCard(props: { tool: ToolData; action: string; now:
                 <Show when={child().report}>
                   {(report) => (
                     <details class="nested">
-                      <summary>子代理结论</summary>
+                      <summary>{child().state === "waiting" ? "子代理的问题" : "子代理结论"}</summary>
                       <div class="subagent-prose">
                         <Markdown text={report()} />
                       </div>

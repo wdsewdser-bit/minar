@@ -411,6 +411,8 @@ pub fn settle_background_subagent_in_tx(
 ) -> Result<bool, StoreError> {
     let state = match status {
         "succeeded" | "cancelled" => status,
+        // It ended its run to wait for an answer.
+        "waiting" => "succeeded",
         "interrupted" => "uncertain",
         _ => "failed",
     };

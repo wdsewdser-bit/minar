@@ -62,7 +62,8 @@ function EarlierRound(props: { round: ChildSessionViewData; number: number; read
           <span class={"act-dot is-" + stateMark(outcome())} aria-hidden="true" />
           <span class="k">第 {props.number} 轮</span>
           <span class="s">
-            {stateLabel(outcome())} · {childProcessCounts(props.round).count} 次工具
+            {props.round.question ? "以提问结束" : stateLabel(outcome())} · {childProcessCounts(props.round).count}{" "}
+            次工具
           </span>
           <span class="chev" aria-hidden="true" />
         </>
@@ -122,6 +123,14 @@ export function ChildLog(props: {
           <strong class="cs-result-title">{props.running ? "正在输出" : "子代理结论"}</strong>
           <RoundAnswer round={props.data} readMessage={props.readMessage} />
         </section>
+      </Show>
+      <Show when={props.data.question}>
+        {(question) => (
+          <section class="cs-result">
+            <strong class="cs-result-title">子代理的问题</strong>
+            <Markdown text={question()} />
+          </section>
+        )}
       </Show>
       <Show when={props.data.terminalReason}>
         <div class="inline-alert" role="alert">

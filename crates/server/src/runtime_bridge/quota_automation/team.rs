@@ -354,7 +354,7 @@ pub(in crate::runtime_bridge) fn checkpointed(store: &Store, sid: &str) -> Resul
 }
 
 pub(in crate::runtime_bridge) fn settle(store: &Store, sid: &str, status: &str) -> Result<()> {
-    if !matches!(status, "interrupted" | "succeeded") || !is_member(store, sid)? {
+    if !matches!(status, "interrupted" | "succeeded" | "waiting") || !is_member(store, sid)? {
         return Ok(());
     }
     let sid = sid.to_owned();

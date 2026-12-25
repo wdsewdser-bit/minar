@@ -40,7 +40,7 @@ pub fn effort_tool_schema() -> Value {
 pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
     let mut surface = tool_surface(features.tool_surface_mode);
     if !features.enable_subagents {
-        surface["tools"].as_array_mut().unwrap().retain(|t| t["name"] != "subagent");
+        surface["tools"].as_array_mut().unwrap().retain(|t| t["name"] != "subagent" && t["name"] != "ask_parent");
     }
     if features.enable_browser && features.tool_surface_mode == ToolSurfaceMode::ClassicTools {
         surface["tools"].as_array_mut().unwrap().push(crate::browser::tool_schema());
@@ -92,7 +92,10 @@ pub fn run_code_feature_notes(features: &HarnessFeatures) -> String {
 }
 
 pub fn apply_rationale_schema(tool: &mut Value) {
-    if matches!(tool["name"].as_str(), Some("effort" | "report" | "report_blocker" | "report_safety_block")) {
+    if matches!(
+        tool["name"].as_str(),
+        Some("effort" | "report" | "report_blocker" | "report_safety_block" | "ask_parent")
+    ) {
         return;
     }
     let params = &mut tool["parameters"];
@@ -124,7 +127,8 @@ pub fn bridge_tool_definitions(
     tools.retain(|tool| {
         let name = tool["name"].as_str().expect("tool name");
         if readonly {
-            matches!(name, "report_blocker" | "report_safety_block") || readonly_tool_allowed(name, allow_session_logs)
+            matches!(name, "report_blocker" | "report_safety_block" | "ask_parent")
+                || readonly_tool_allowed(name, allow_session_logs)
         } else {
             !matches!(name, "effort" | "history") && !(name == "subagent" && disable_subagent)
         }
@@ -176,7 +180,7 @@ pub fn subagent_tool_schema() -> Value {
         "parameters": {
             "type": "object",
             "properties": {
-                "action": {"type": "string","enum": ["list","wait","send","stop"],"description": "Omit to dispatch or resume. list returns children with status and reports; wait returns selected children when any/all finish or timeout_ms expires (default 30000), without stopping them; send gives running children the message in task at their next step, and resumes a child that has ended with it; stop ends running children and returns what they have so far. list, wait and stop acknowledge returned reports."},
+                "action": {"type": "string","enum": ["list","wait","send","stop"],"description": "Omit to dispatch or resume. list returns children with status and reports; wait returns selected children when any/all finish or timeout_ms expires (default 30000), without stopping them; send gives running children the message in task at their next step, and continues a child that has ended, or waits for your answer (status waiting), with it; stop ends running children and returns what they have so far. list, wait and stop acknowledge returned reports."},
                 "names": {"type": "array","items": {"type": "string"},"description": "Child names or IDs. Required for send and stop. Omit with wait for running children and unread results."},
                 "mode": {"type": "string","enum": ["any","all"],"default": "any"},
                 "name": { "type": "string", "description": "Optional short name for a new child. Defaults to a short name from the first task sentence; duplicates receive a suffix." },
@@ -427,6 +431,23 @@ fn report_blocker_tool_schema() -> Value {
     })
 }
 
+/// A main session lists it too, although only its children can use it: a fork takes over the list byte for byte.
+fn ask_parent_tool_schema() -> Value {
+    json!({
+        "name": "ask_parent",
+        "description": "Subagents only: ask the session that dispatched you, or tell it something it should know before your report. With mode pause (default) your run ends with the question, services you started go on, and the answer arrives as your next message. With mode continue you go on at once, and an answer may arrive as a message. Decide small things yourself.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "text": { "type": "string", "description": "The question or message, with what is needed to answer it: the choices, and which one you would take." },
+                "mode": { "type": "string", "enum": ["pause", "continue"], "default": "pause" }
+            },
+            "required": ["text"],
+            "additionalProperties": false
+        }
+    })
+}
+
 /// The tool surface of a mode, as one JSON document.
 pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
     match mode {
@@ -437,7 +458,8 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
                 effort_tool_schema(),
                 subagent_tool_schema(),
                 report_blocker_tool_schema(),
-                report_safety_block_tool_schema()
+                report_safety_block_tool_schema(),
+                ask_parent_tool_schema()
             ]
         }),
         ToolSurfaceMode::ClassicTools => json!({
@@ -548,7 +570,8 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
                     }
                 },
                 report_blocker_tool_schema(),
-                report_safety_block_tool_schema()
+                report_safety_block_tool_schema(),
+                ask_parent_tool_schema()
             ]
         }),
     }

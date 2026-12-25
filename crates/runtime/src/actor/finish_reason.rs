@@ -14,6 +14,15 @@ pub const RUN_FINISHED_REASON_FAILED: &str = "failed";
 pub const RUN_FINISHED_REASON_BLOCKER_PREFIX: &str = "needs_human: ";
 /// Prefix for a model-confirmed safety block (report_safety_block) in the durable run.finished reason.
 pub const RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX: &str = "safety_block: ";
+/// Prefix for the question of a subagent that waits for the answer of the session that dispatched it.
+pub const RUN_FINISHED_REASON_ASK_PREFIX: &str = "asks_parent: ";
+
+/// Whether the model ended the run itself, through a tool.
+pub fn stopped_by_model(reason: &str) -> bool {
+    [RUN_FINISHED_REASON_BLOCKER_PREFIX, RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX, RUN_FINISHED_REASON_ASK_PREFIX]
+        .iter()
+        .any(|prefix| reason.starts_with(prefix))
+}
 
 /// A failed request whose error text is the provider's safety-classifier block
 /// (Claude Code CLI bridge: "API Error: ... safeguards flagged this message (https://www.anthropic.com/legal/aup)").

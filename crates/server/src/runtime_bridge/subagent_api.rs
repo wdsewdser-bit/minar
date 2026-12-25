@@ -28,6 +28,20 @@ impl Dispatch<'_> {
         self.background.as_ref().and_then(|bg| bg.job.as_ref())
     }
 
+    /// The tools of a child with a context of its own. Nobody answers the questions of one that the server started.
+    pub fn own_tools(
+        &self,
+        settings: ChildSettings,
+        features: &HarnessFeatures,
+        external_mcp_tools: &[Value],
+    ) -> Value {
+        let mut schema = settings.schema_with_mcp(features, external_mcp_tools);
+        if self.plan.request.automatic {
+            schema["tools"].as_array_mut().expect("child tool schema").retain(|tool| tool["name"] != "ask_parent");
+        }
+        schema
+    }
+
     /// The card of the child in its parent, as soon as the child has a name.
     pub fn started_event(&self) -> Value {
         let (plan, route) = (self.plan, &self.route);
@@ -377,11 +391,11 @@ impl SessionToolRunner {
         features: HarnessFeatures,
         team_job: Option<String>,
     ) -> (ActorRecipe, Option<crate::bridge_mcp::PinnedBridgeCatalog>) {
+        let mut tools = dispatch.own_tools(settings, &features, &self.mcp_tools_schema());
         let route = &mut dispatch.route;
         // A closed lead can still read its members' reports on an explicit resume. Only its
         // currently bound team job can admit another member; see dispatch_subagent.
         let team_lead = route.team_kind == Some(TeamKind::Lead);
-        let mut tools = settings.schema_with_mcp(&features, &self.mcp_tools_schema());
         if team_lead {
             let mut dispatch_tool = harness_types::features::subagent_tool_schema();
             harness_types::features::apply_rationale_schema(&mut dispatch_tool);
@@ -534,6 +548,7 @@ impl SessionToolRunner {
             registry.configure_keeper_bash(&runner);
         }
         runner.window_server = Arc::downgrade(&registry.bridge_mcp());
+        runner.parent_registry = Some(Arc::downgrade(&registry));
         settings.apply_runner(&mut runner, self.session_id.clone());
         if team_lead {
             runner.subagent_registry = Some(Arc::downgrade(&registry));

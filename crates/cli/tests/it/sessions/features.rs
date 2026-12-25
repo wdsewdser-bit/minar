@@ -48,8 +48,8 @@ fn every_feature_has_a_test_of_its_behaviour() {
 async fn the_tool_surface_offers_exactly_these_tools() {
     let server = TestServer::start(None).await;
     let classic =
-        "bash browser edit effort glob grep job read report report_blocker report_safety_block subagent write";
-    let compact = "effort job report report_blocker report_safety_block run_code subagent";
+        "ask_parent bash browser edit effort glob grep job read report report_blocker report_safety_block subagent write";
+    let compact = "ask_parent effort job report report_blocker report_safety_block run_code subagent";
     for (mode, expected) in [("classic_tools", classic), ("compact_2", compact)] {
         let mut chat = chat_with(&server, mode, json!({"tool_surface_mode": mode})).await;
         let request = request_of(&server, &mut chat, "tools").await;

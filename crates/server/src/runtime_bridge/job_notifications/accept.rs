@@ -62,9 +62,7 @@ fn render(rows: &[JobNotificationRecord]) -> Result<Notice> {
             .summary
             .clone()
             .unwrap_or_else(|| format!("后台作业 {} 已结束，状态：{}。", payload.job_id, payload.status));
-        let from_child = matches!(completion.kind.as_str(), "job.subagent" | SUBAGENT_MESSAGE_KIND);
-        let result = from_child.then(|| raw["output"].as_str()).flatten();
-        push_completion(&mut prompt, &completion.kind, &payload, &summary, result);
+        push_completion(&mut prompt, &completion.kind, &payload, &summary, &raw);
         summaries.push(summary);
         payloads.push(raw);
     }
@@ -88,13 +86,7 @@ fn render(rows: &[JobNotificationRecord]) -> Result<Notice> {
     Ok(Notice { prompt, summary, payload })
 }
 
-fn push_completion(
-    prompt: &mut String,
-    kind: &str,
-    payload: &JobNotificationPayload,
-    summary: &str,
-    result: Option<&str>,
-) {
+fn push_completion(prompt: &mut String, kind: &str, payload: &JobNotificationPayload, summary: &str, raw: &Value) {
     prompt.push_str("<task-notification>\n");
     let mut field = |tag: &str, value: &str| {
         let value = value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
@@ -116,8 +108,13 @@ fn push_completion(
         field("error", error);
     }
     field("summary", summary);
-    if let Some(result) = result {
-        field("result", result);
+    if matches!(kind, "job.subagent" | SUBAGENT_MESSAGE_KIND) {
+        if let Some(result) = raw["output"].as_str() {
+            field("result", result);
+        }
+        if matches!(payload.status.as_str(), "waiting" | "reported") {
+            field("reply-with", &subagent_background::how_to_reply(raw["name"].as_str().unwrap_or(&payload.job_id)));
+        }
     }
     if kind == "job.bridge" && payload.output_refs.as_ref().is_some_and(|refs| !refs.is_empty()) {
         field("output-access", &format!("job(action: wait, job_id: {}) returns full output", payload.job_id));

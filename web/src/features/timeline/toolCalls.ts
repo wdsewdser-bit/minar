@@ -7,22 +7,16 @@ export type ToolData = Record<string, unknown>;
 export const isToolRunning = (tool: ToolData) => !tool.final && (tool.state ?? "running") === "running";
 export const isToolFailed = (tool: ToolData) => !tool.final && tool.state === "failed";
 
+/** How a subagent can end short of its goal. This says more than the state of the call, which got its result. */
+const UNFINISHED = new Set<unknown>(["failed", "interrupted", "paused", "waiting"]);
+
 export function subagentEventState(previous: ToolData, event: DurableEvent): ToolData {
   if (event.type === "subagent.started") return { name: "subagent", state: "running" };
-  if (event.type === "subagent.completed" || event.type === "subagent.failed") {
-    return {
-      name: "subagent",
-      state:
-        event.data.status === "failed" || event.data.status === "interrupted" || event.data.status === "paused"
-          ? event.data.status
-          : (event.data.state ?? (event.type === "subagent.completed" ? "completed" : "failed")),
-    };
-  }
-  if (
-    event.data.name === "subagent" &&
-    (event.data.status === "failed" || event.data.status === "interrupted" || event.data.status === "paused")
-  ) {
-    return { state: event.data.status };
+  const { name, status, state } = event.data;
+  const ended = event.type === "subagent.completed" || event.type === "subagent.failed";
+  if ((ended || name === "subagent") && UNFINISHED.has(status)) return { name: "subagent", state: status };
+  if (ended) {
+    return { name: "subagent", state: state ?? (event.type === "subagent.completed" ? "completed" : "failed") };
   }
   // The actor may settle the dispatch tool call before or after the child finishes.
   if (previous.background === true && event.data.background !== true) return { state: previous.state };

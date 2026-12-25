@@ -1,10 +1,12 @@
-//! Messages to running children, and stopping them. An AGY child is covered in `agy_tests/children.rs`.
+//! Messages between a session and its children, and stopping them. An AGY child is covered in `agy_tests/children.rs`.
 
 use super::*;
 use crate::runtime_bridge::quota_automation::child::tests::Running;
+use crate::runtime_bridge::subagent::ask::ASKED;
 use crate::runtime_bridge::subagent::control::{FROM_PARENT, SEND_ANSWER_AFTER};
 
 const MESSAGE: &str = "Look at b.rs too";
+const QUESTION: &str = "Is a.rs or b.rs the right one?";
 
 fn send_to(names: &[&str]) -> Value {
     json!({"action":"send", "names":names, "task":MESSAGE})
@@ -28,6 +30,10 @@ fn both_show(f: &Fixture, parent: &str, child: &str, state: &str) -> Value {
 
 fn requests(provider: &RecordingSubagentProvider, sid: &str) -> Vec<PreparedRequest> {
     provider.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str() == sid).cloned().collect()
+}
+
+fn asks(input: Value) -> Vec<ModelEvent> {
+    tool_call_events("ask", "ask_parent", input)
 }
 
 fn says(text: &str) -> Vec<ModelEvent> {
@@ -265,5 +271,125 @@ async fn a_hot_switch_lets_a_child_read_its_message_first() {
     assert_eq!(answer(&sent)["items"][0]["state"], "delivered");
     both_show(&f, &sid, &child, "delivered");
     f.service.hot_abort(64, None, "").await.unwrap();
+    f.shutdown().await;
+}
+
+/// The question ends the run of the child as its report, and the answer goes on in the same conversation.
+#[harness_fixture_test::test]
+async fn a_child_that_asks_waits_for_the_answer_of_its_parent() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    provider.push_med(asks(json!({"text":QUESTION})));
+    let child = dispatch(&f, &sid, "scan").await;
+    let card = f.until("the question", || notice(&f, &sid, "waiting")).await;
+    assert_eq!(card["notification"]["output"], QUESTION, "{card}");
+    run_ends(&f, &child).await;
+    let asked = |request: &PreparedRequest| {
+        let text = format!("{:?}", request.messages);
+        text.contains(QUESTION) && text.contains("<reply-with>")
+    };
+    f.until("the turn of the parent", || requests(&provider, &sid).iter().any(asked)).await;
+    let listed = &f.service.session_subagents(json!({"session_id":sid})).unwrap()["items"][0];
+    let shown = ["status", "state", "resumable"].map(|key| &listed[key]);
+    assert_eq!(json!(shown), json!(["waiting", "waiting", true]), "{listed}");
+    let ended = &f.events(&child, "run.finished")[0];
+    assert_eq!(ended["reason"], format!("asks_parent: {QUESTION}"), "{ended}");
+    assert!(f.events(&child, "error.recorded").is_empty(), "a question is no failure");
+    assert!(f.events(&sid, "subagent.failed").is_empty());
+    assert_eq!(f.events(&sid, "subagent.completed")[0]["status"], "waiting");
+    let state: String = f
+        .service
+        .store
+        .read_with(|db| {
+            Ok(db.query_row("SELECT state FROM job WHERE session_id=?1 AND kind='subagent'", [&sid], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(state, "succeeded");
+
+    provider.push_med(says("It was b.rs."));
+    let sent = f.subagent(&sid, send_to(&["scan"])).await;
+    assert!(!sent.is_error && sent.output.contains(&child), "{}", sent.output);
+    f.until("the report", || f.events(&sid, "subagent.completed").len() == 2).await;
+    let last = requests(&provider, &child).pop().unwrap();
+    assert!(has_tool_result(&last, "ask", ASKED, false), "{:?}", last.messages);
+    assert!(format!("{:?}", last.messages.last()).contains(MESSAGE), "{:?}", last.messages);
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
+async fn a_question_in_the_foreground_is_the_result_of_the_dispatch() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    provider.push_med(asks(json!({"text":QUESTION, "mode":"pause"})));
+    let input = json!({"name":"scan", "task":"scan", "context":"fresh", "background":false});
+    let result = f.subagent(&sid, input).await;
+    assert!(!result.is_error && result.output.contains(QUESTION), "{}", result.output);
+    assert!(result.output.contains("[subagent_question:"), "the parent reads how to answer: {}", result.output);
+    f.shutdown().await;
+}
+
+/// With mode continue the parent reads the message in a turn of its own, while the child goes on.
+#[harness_fixture_test::test]
+async fn a_child_can_tell_its_parent_something_and_go_on() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    provider.push_med(asks(json!({"text":QUESTION, "mode":"continue"})));
+    provider.med_scripts.lock().unwrap().push_back(ScriptAction::Wait(gate.clone(), says("done")));
+    let child = dispatch(&f, &sid, "scan").await;
+    let card = f.until("the message", || notice(&f, &sid, "reported")).await;
+    let about = ["job_kind", "child_id", "output", "origin_run_id"].map(|key| &card["notification"][key]);
+    assert_eq!(json!(about), json!(["subagent_message", child, QUESTION, "test-origin"]), "it belongs to the dispatch");
+    f.until("the next step of the child", || requests(&provider, &child).len() == 2).await;
+    let told = |request: &PreparedRequest| format!("{:?}", request.messages).contains(QUESTION);
+    f.until("the turn of the parent", || requests(&provider, &sid).iter().any(told)).await;
+    assert!(f.events(&sid, "subagent.completed").is_empty(), "the child still works");
+    let [in_parent, in_child] = [&sid, &child].map(|stream| f.events(stream, "subagent.message"));
+    assert_eq!(in_parent, in_child);
+    let shown = ["text", "state", "direction", "child_id", "child_name"].map(|key| &in_parent[0][key]);
+    assert_eq!(json!(shown), json!([QUESTION, "delivered", "to_parent", child, "scan"]));
+    gate.notify_one();
+    f.until("the report", || !f.events(&sid, "subagent.completed").is_empty()).await;
+    f.shutdown().await;
+}
+
+/// A parent that waits for its child reads the message after its own turn, and the message belongs to that turn.
+#[harness_fixture_test::test]
+async fn a_child_in_the_foreground_can_tell_its_parent_something_too() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let go = json!({"name":"scan", "task":"scan", "context":"fresh", "background":false});
+    provider.push_low(tool_call_events("go", "subagent", go));
+    provider.push_low(says("PARENT_DONE"));
+    provider.push_med(asks(json!({"text":QUESTION, "mode":"continue"})));
+    provider.push_med(says("done"));
+    send(&f, &sid, "go-turn").await;
+    let card = f.until("the message", || notice(&f, &sid, "reported")).await;
+    let turn = &f.events(&sid, "run.started")[0]["run_id"];
+    assert_eq!(json!([card["notification"]["output"], card["notification"]["origin_run_id"]]), json!([QUESTION, turn]));
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
+async fn a_child_whose_parent_is_a_child_too_can_only_pause() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let asks = asks(json!({"text":QUESTION, "mode":"continue"}));
+    let (child, gate) = child_in_a_step(&f, &provider, &sid, asks).await;
+    let ids = [f.create(), sid.clone()];
+    let make_it_a_child = "UPDATE session SET parent_session_id=?1 WHERE id=?2";
+    f.service.store.write_with(move |tx, _| Ok(tx.execute(make_it_a_child, ids)?)).unwrap();
+    gate.notify_one();
+    f.until("the next step of the child", || requests(&provider, &child).len() == 2).await;
+    let last = requests(&provider, &child).pop().unwrap();
+    assert!(has_tool_result(&last, "ask", "Use mode pause", true), "{:?}", last.messages);
+    assert!(f.events(&sid, "subagent.message").is_empty());
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
+async fn a_main_session_has_no_parent_to_ask() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    provider.push_low(asks(json!({"text":QUESTION})));
+    provider.push_low(says("I ask the user."));
+    send(&f, &sid, "asks").await;
+    assert_eq!(f.finalized(&sid).await["text"], "I ask the user.");
+    let last = requests(&provider, &sid).pop().unwrap();
+    assert!(has_tool_result(&last, "ask", "ask_parent is for subagents", true), "{:?}", last.messages);
     f.shutdown().await;
 }

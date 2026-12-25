@@ -291,6 +291,7 @@ test("tools/list exposes browser plus classic tools when env vars are set and to
       "glob",
       "report_blocker",
       "report_safety_block",
+      "ask_parent",
       "browser",
       "run_code",
       "report",
