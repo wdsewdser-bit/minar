@@ -413,6 +413,7 @@ impl SessionToolRunner {
             settings,
             window: route.registry.resolve_context_window(&route.provider_id, &route.model_id).tokens,
             fork_prefix,
+            sends_whole_list: true,
             tools,
             team_resume: team_job.is_some() && dispatch.plan.resumes() && resident,
             team_job,

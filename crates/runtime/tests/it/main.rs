@@ -16,6 +16,7 @@ mod cache_keepalive_model;
 mod capability_downgrades;
 mod consult;
 mod early_stop;
+mod fork_prompt;
 mod handoff;
 mod handoff_context_sample;
 mod handoff_retention;

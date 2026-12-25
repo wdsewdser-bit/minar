@@ -111,7 +111,7 @@ impl BridgeMcpServer {
     }
 
     /// Adds the tools of the window to those of a turn whose model calls the tools itself. Returns the new list, and
-    /// whether it offers `mistake_note`. The list of a fork has the window of its parent already and keeps its order.
+    /// whether it offers `mistake_note`.
     pub(crate) fn pin_window_tools(
         &self,
         sid: &str,
@@ -127,12 +127,7 @@ impl BridgeMcpServer {
         })?;
         let mistake_notes = reg.mistake_trial_allowed(mistake_notes);
         let mut tools = base.tools.to_vec();
-        if tools.iter().any(|tool| tool["name"] == "ledger_append") {
-            tools.retain(|tool| tool["name"] != MISTAKE_TOOL);
-            tools.extend(mistake_notes.then(mistake_definition));
-        } else {
-            extend(&mut tools, "inputSchema", mode, mistake_notes);
-        }
+        extend(&mut tools, "inputSchema", mode, mistake_notes);
         Some((reg.pin(tools), mistake_notes))
     }
 

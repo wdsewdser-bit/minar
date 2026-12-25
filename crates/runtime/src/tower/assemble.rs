@@ -86,7 +86,7 @@ impl TowerEngine {
     }
 
     /// Like [`Self::assemble_request_with_mcp`], but takes the window by value because the request keeps it,
-    /// and lets the caller change the tool catalog (`deploy_hot`) before it is measured and hashed.
+    /// and lets the caller change a tool catalog of its own (`deploy_hot`) before it is measured and hashed.
     pub(crate) fn assemble_request_with_mcp_and_tools_patch<F>(
         &mut self,
         features: &HarnessFeatures,
@@ -171,6 +171,14 @@ impl TowerEngine {
             (None, cached) => (cached.map(|p| p.system_layers.clone()), self.delegation_tools_schema.clone()),
         };
         let is_new_prefix = layers.is_none();
+        // A fork sends the list of its parent word for word, or it would not share the cache of the parent. The runner of
+        // the tools refuses a call of one that is for the parent only.
+        let inherited = self.state.inherited_prompt_prefix.is_some();
+        let patch_tools = |schema: &mut serde_json::Value| {
+            if !inherited {
+                patch_tools(schema);
+            }
+        };
 
         let assembled = assemble_sandwich_with_prefix_and_patch(input, layers, schema, patch_tools);
 

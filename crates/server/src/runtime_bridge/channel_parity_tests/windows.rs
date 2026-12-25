@@ -170,3 +170,20 @@ async fn a_child_that_goes_on_after_an_update_keeps_its_tools_and_its_prompt() {
     }
     channels.gateway.abort();
 }
+
+/// Otherwise it would not share the cache of its parent.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_over_an_api_begins_with_the_tools_and_the_prompt_that_its_parent_sent_last() {
+    let channels = Channels::new().await;
+    let f = &channels.f;
+    let parent = channels.open(Responses, "parent", false).await;
+    let made = channels.turn(Responses, &parent).await;
+    f.runs_finish(&parent, 1).await;
+    let older = began_with_an_older_version(f, &parent, &made);
+    assert_eq!(channels.turn(Responses, &parent).await, older);
+    f.runs_finish(&parent, 2).await;
+    let fork = json!({"background": false, "context": "fork", "task": "look", "model": MODEL});
+    let (_, tools, line) = child_answers(f, &parent, fork).await;
+    assert_eq!((tools, line), (older, named_by(f, &parent)));
+    channels.gateway.abort();
+}

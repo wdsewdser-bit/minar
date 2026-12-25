@@ -76,10 +76,12 @@ pub(super) fn definitions() -> Vec<Value> {
     ]
 }
 
-/// Adds the tools of a window that is opened in this `mode` to a list. The list may have older ones of the same names.
+/// Adds the tools of a window that is opened in this `mode` to a list. A fork begins with the list of its parent, which has
+/// them: with another order or text it would lose the cache that it shares with the parent.
 pub(super) fn extend(tools: &mut Vec<Value>, schema_key: &str, mode: WindowMode, include_mistake: bool) {
-    tools.retain(|t| !t["name"].as_str().is_some_and(tool));
-    let mut defs = definitions();
+    let inherited = tools.iter().any(|t| t["name"] == "ledger_append");
+    tools.retain(|t| !t["name"].as_str().is_some_and(|name| if inherited { name == MISTAKE_TOOL } else { tool(name) }));
+    let mut defs = if inherited { Vec::new() } else { definitions() };
     if include_mistake {
         defs.push(mistake_definition());
     }

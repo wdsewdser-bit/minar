@@ -160,7 +160,9 @@ fn build_tower_engine(config: &mut SessionActorConfig, state: TowerStateSnapshot
     if let Some(schema) = config.delegation_tools_schema.take() {
         engine.configure_delegation(schema);
     }
-    if let Some((layers, schema)) = config.initial_prompt_prefix.take() {
+    // After a hot switch the fork may be in a later window, which began with a prompt of its own.
+    let first_window = engine.state().epoch_no == TowerStateSnapshot::default().epoch_no;
+    if let Some((layers, schema)) = config.initial_prompt_prefix.take().filter(|_| first_window) {
         let state = engine.state_mut();
         state.inherited_prompt_prefix = Some((state.epoch_no, layers, schema));
     }
