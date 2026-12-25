@@ -34,7 +34,6 @@ export const app = {
     "连接已断开，正在自动重连；恢复后自动补齐消息",
   "Not signed in. Pair this device first; if it is paired, wait for the connection":
     "尚未登录：先配对；已配对请等待重新连接",
-  "Close this notice": "关闭此提示",
   "Main navigation": "主导航",
   Chat: "对话",
   Inspector: "检查器",
@@ -47,7 +46,6 @@ export const app = {
   "Undoing…": "撤销中…",
   "Undo going back": "撤销回退",
   "Open the subagents ({key})": "打开子代理面板（{key}）",
-  Quota: "额度",
   Global: "全局",
   "Show the disks and the database in the inspector": "点击在右侧检查器查看磁盘与数据库详情",
   "This session has no turn to go back to": "当前会话暂无可回退的用户回合",
@@ -132,7 +130,6 @@ export const app = {
   Idle: "空闲",
   "Running{time}{activity}": "运行中{time}{activity}",
   "{tier} · {model} · effort: {effort}": "{tier} · {model} · 思考：{effort}",
-  Workspace: "工作区",
   "Session ID": "会话 ID",
   "Tier of the session": "基准档位",
   "Tier now": "当前档位",

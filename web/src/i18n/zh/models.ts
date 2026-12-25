@@ -30,7 +30,6 @@ export const models = {
   "The effort of this model cannot be changed": "此模型不支持调节思考强度",
   " (saved: “{level}”, it has no effect here)": "（已保存“{level}”，对此模型不生效）",
   "This model does not support the saved effort “{level}”": "当前保存值“{level}”不在此模型支持范围内",
-  Off: "关闭",
   Low: "低",
   Medium: "中",
   High: "高",

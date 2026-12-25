@@ -93,7 +93,6 @@ export const runs = {
   "of this for 12 hours": "其中 12 小时写入",
   "of this for thinking": "其中思考输出",
   "The usage details have another version or belong to another turn": "用量明细的版本或所属回合不匹配",
-  "Claude subscription": "Claude 订阅",
   "ChatGPT subscription": "ChatGPT 订阅",
   "Billing unknown": "计费口径未知",
   "Waiting for the model": "等待模型响应",

@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 import { formatTokens } from "../../lib/format/tokens.ts";
 import { compareSeq } from "../../lib/seq.ts";
 import { canApplyContextUsage } from "../../state/selectors.ts";
@@ -11,8 +12,15 @@ export interface SessionWindow {
 }
 
 export function windowLabel(window: SessionWindow): string {
-  const n = (window.fromStart ? "" : "至少") + "第 " + window.number + " 窗";
-  return window.number === 1 ? n : n + " · 上次换窗：" + (window.detail || "上下文交接（未记录触发原因）");
+  const n = window.fromStart
+    ? t("This is window {number}", { number: window.number })
+    : t("This is at least window {number}", { number: window.number });
+  return window.number === 1
+    ? n
+    : t("{window} · last new window: {reason}", {
+        window: n,
+        reason: window.detail || t("context handed over, the reason was not recorded"),
+      });
 }
 
 export function selectContextUsage(
@@ -29,9 +37,9 @@ export function selectContextUsage(
 }
 
 function windowSourceLabel(src?: ContextUsage["context_window_source"]): string {
-  if (src === "model") return "（来自：模型设置）";
-  if (src === "provider") return "（来自：供应商设置）";
-  if (src === "global") return "（来自：全局默认）";
+  if (src === "model") return t(" (from the settings of the model)");
+  if (src === "provider") return t(" (from the settings of the provider)");
+  if (src === "global") return t(" (from the general default)");
   return "";
 }
 
@@ -41,21 +49,45 @@ export function contextRingInfo(
   if (!u) return null;
   const winSrc = windowSourceLabel(u.context_window_source);
   const clampNote =
-    u.clamped && u.physical_window != null ? `（受模型上限 ${formatTokens(u.physical_window)} 限制）` : "";
+    u.clamped && u.physical_window != null
+      ? t(" (limited to {limit} by the model)", { limit: formatTokens(u.physical_window) })
+      : "";
   if (u.source === "none" || typeof u.context_tokens !== "number") {
-    const win = u.context_window != null ? `，共 ${formatTokens(u.context_window)}${winSrc}${clampNote}` : "";
-    return { percent: null, label: `上下文窗口：暂无数据${win}`, tone: "unknown" };
+    const win =
+      u.context_window != null
+        ? t(", {total} tokens in all{source}{limit}", {
+            total: formatTokens(u.context_window),
+            source: winSrc,
+            limit: clampNote,
+          })
+        : "";
+    return { percent: null, label: t("Context window: no data yet{size}", { size: win }), tone: "unknown" };
   }
-  const est = u.source === "local_estimated" ? "（本地估算）" : "";
+  const est = u.source === "local_estimated" ? t(" (estimated here)") : "";
   if (u.context_window == null || u.used_percent == null) {
     return {
       percent: null,
-      label: `上下文：已用约 ${formatTokens(u.context_tokens)} token，窗口大小未知${est}`,
+      label: t("Context: about {used} tokens used, size of the window unknown{estimate}", {
+        used: formatTokens(u.context_tokens),
+        estimate: est,
+      }),
       tone: "unknown",
     };
   }
   const used = Math.max(0, u.used_percent);
   const left = Math.max(0, 100 - Math.round(used));
-  const label = `上下文窗口：已用 ${Math.round(used)}%（剩余 ${Math.round(left)}%），已用 ${formatTokens(u.context_tokens)} token，共 ${formatTokens(u.context_window)}${winSrc}${clampNote}${est}${used > 100 ? "；已超出窗口" : ""}`;
+  const label = t(
+    "Context window: {percent}% used ({left}% left), {used} of {total} tokens{source}{limit}{estimate}{over}",
+    {
+      percent: Math.round(used),
+      left: Math.round(left),
+      used: formatTokens(u.context_tokens),
+      total: formatTokens(u.context_window),
+      source: winSrc,
+      limit: clampNote,
+      estimate: est,
+      over: used > 100 ? t("; more than the window holds") : "",
+    },
+  );
   return { percent: Math.min(100, used), label, tone: used >= 90 ? "danger" : used >= 70 ? "warn" : "ok" };
 }

@@ -2,7 +2,6 @@ export const companion = {
   Starting: "正在启动",
   Reasoning: "持续推理中",
   "Asked to stop, waiting for the answer": "已请求停止，等待确认",
-  Done: "已完成",
   "Has stopped": "已确认停止",
   "Did not finish": "未能完成",
   "Result unknown, not sent again": "结果未确认，未重发",

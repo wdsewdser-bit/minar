@@ -22,13 +22,11 @@ export const timeline = {
   "{icon} Pinned": "{icon} 已钉住",
   "This server cannot go back": "当前服务不支持回退",
   "A turn is running. Stop it first": "回合运行中，请先停止",
-  Unpin: "取消钉住",
   "Fork from this point": "从此节点 Fork 分支",
   "Go back to before this turn…": "回退到此轮之前…",
   "Message actions": "消息操作",
   "Tool result": "工具结果",
   "Reading the full text…": "正在读取完整正文…",
-  "You:": "你：",
   "It is not known how this ended. Check the messages first and do not send it again. ":
     "执行结果未确认，请先核对记录，勿重复发送。",
   "The turn failed: ": "本轮失败：",
@@ -105,7 +103,6 @@ export const timeline = {
   "This is a summary. The full output is kept in the log of the tool": "显示摘要，完整输出保存在工具记录中",
   "Sends “{text}” so that the assistant writes on. The draft in the message box stays":
     "发送“{text}”让助手接着写，不影响输入框里的草稿",
-  "Assistant:": "助手：",
   "The earlier turn wrapped up because of the quota": "旧回合已因额度收尾",
   "Tries again at {time}": "{time} 自动重试",
   "Blocked, and the model confirms it: {reason}": "模型确认拦截：{reason}",

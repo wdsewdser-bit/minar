@@ -6,7 +6,6 @@ export const auth = {
   "Access revoked: {id}": "已撤销设备 {id}",
   "The access could not be revoked: {error}": "撤销失败：{error}",
   "Rights: {scopes} · paired: {created} · last used: ": "权限：{scopes} · 创建：{created} · 最近使用：",
-  Revoked: "已撤销",
   "Root device, cannot be revoked": "根设备，不可撤销",
   "Revoking…": "撤销中…",
   "Phones cannot connect yet: access from the local network is off, or the network adapter is not ready. This computer works as usual. Start with --lan the next time, or with --lan-address PRIVATE-IP --save-lan. Use it only in a network or VPN you trust, and never open the port to the internet.":

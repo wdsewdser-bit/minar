@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 import { formatTime } from "../../lib/format/time.ts";
 import type { EvidenceAddress } from "../../rpc/wire.ts";
 import type { LedgerRecord } from "./ledgerView.ts";
@@ -29,17 +30,17 @@ export interface EvidenceView {
 }
 
 function describe(raw: unknown, seq: string): EvidenceView {
-  const invalid = { seq, title: "无法核实这条引用。" };
+  const invalid = { seq, title: t("This reference could not be checked.") };
   if (!raw || typeof raw !== "object") return invalid;
   const value = raw as Record<string, unknown>;
   if (value.seq !== seq) return invalid;
   switch (value.status) {
     case "missing":
-      return { seq, title: "找不到原记录。" };
+      return { seq, title: t("The original entry was not found.") };
     case "evicted":
-      return { seq, title: "已清理原文，无法显示。" };
+      return { seq, title: t("The original text has been cleaned up and cannot be shown.") };
     case "unsupported":
-      return { seq, title: "这条记录没有可安全显示的内容。" };
+      return { seq, title: t("This entry has nothing that can be shown safely.") };
     case "available":
       break;
     default:
@@ -47,22 +48,26 @@ function describe(raw: unknown, seq: string): EvidenceView {
   }
   if (typeof value.at_ms !== "number" || !Number.isFinite(new Date(value.at_ms).getTime())) return invalid;
   const meta = [formatTime(value.at_ms)];
-  if (value.archived === true) meta.push("已折叠或回退");
+  if (value.archived === true) meta.push(t("Folded or taken back"));
   if (value.kind === "tool") {
     const state =
       value.state === "completed"
-        ? "已完成"
+        ? t("Done")
         : value.state === "failed"
-          ? "失败"
+          ? t("Failed")
           : value.state === "cancelled"
-            ? "已取消"
+            ? t("Cancelled")
             : undefined;
     if (!state || typeof value.tool_name !== "string" || !/^[a-zA-Z0-9_.:-]{1,128}$/.test(value.tool_name))
       return invalid;
-    if (value.archived == null) meta.push("归档状态未知");
-    if (value.mutated === true) meta.push("记录有改动或后台任务");
-    meta.push("仅显示回执，不含参数和输出");
-    return { seq, title: "工具回执 · " + value.tool_name + " · " + state, meta: meta.join(" · ") };
+    if (value.archived == null) meta.push(t("not known whether it is archived"));
+    if (value.mutated === true) meta.push(t("it changed something or started a background job"));
+    meta.push(t("only the receipt, without arguments and output"));
+    return {
+      seq,
+      title: t("Tool receipt · {name} · {state}", { name: value.tool_name, state }),
+      meta: meta.join(" · "),
+    };
   }
   if (
     (value.kind !== "user" && value.kind !== "assistant") ||
@@ -73,9 +78,14 @@ function describe(raw: unknown, seq: string): EvidenceView {
   )
     return invalid;
   const source = decimal(value.display_seq);
-  if (value.kind === "user" && source && source !== seq) meta.push("原始输入 #" + source);
-  if (value.truncated === true) meta.push("仅显示开头");
-  return { seq, title: value.kind === "user" ? "用户消息" : "助手回复", text: value.text, meta: meta.join(" · ") };
+  if (value.kind === "user" && source && source !== seq) meta.push(t("original input #{seq}", { seq: source }));
+  if (value.truncated === true) meta.push(t("only the start is shown"));
+  return {
+    seq,
+    title: value.kind === "user" ? t("Message of the user") : t("Reply of the assistant"),
+    text: value.text,
+    meta: meta.join(" · "),
+  };
 }
 
 /** One explicit read per click. Closing, changing notes or switching sessions
@@ -90,12 +100,13 @@ export function evidenceViewer(show: (view?: EvidenceView) => void) {
     async open(read: ReadEvidence, address: EvidenceAddress) {
       const ticket = ++generation;
       const seq = address.seq;
-      show({ seq, title: "正在读取…", loading: true });
+      show({ seq, title: t("Reading…"), loading: true });
       try {
         const raw = await read(address);
         if (ticket === generation) show(describe(raw, seq));
       } catch {
-        if (ticket === generation) show({ seq, title: "读取失败，请检查连接和读取权限。" });
+        if (ticket === generation)
+          show({ seq, title: t("It could not be read. Check the connection and the right to read.") });
       }
     },
   };

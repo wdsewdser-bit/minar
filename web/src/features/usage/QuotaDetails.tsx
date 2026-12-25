@@ -1,4 +1,5 @@
 import { For, Show } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { formatTime } from "../../lib/format/time.ts";
 import { connectionLabel } from "../../lib/labels.ts";
 import type { CacheKeepaliveStatus, CurrentProvider, DurableEvent, QuotaBucketStatus } from "../../types.ts";
@@ -25,10 +26,10 @@ export interface QuotaProps {
 }
 
 export const CLASS_LABELS: Record<string, string> = {
-  "claude-bridge": "Claude 订阅",
-  gpt: "GPT 订阅",
+  "claude-bridge": t("Claude subscription"),
+  gpt: t("GPT subscription"),
   agy: "AGY",
-  custom_api: "自定义 API",
+  custom_api: t("Custom API"),
 };
 
 /** Buckets of the current provider, chosen by id only. */
@@ -44,7 +45,7 @@ function BucketRows(props: { id: string; qb?: QuotaBucketStatus }) {
       fallback={
         <div class="kv">
           <span>{props.qb?.label ?? props.id}</span>
-          <small class="muted">{props.qb ? formatQuotaPool(props.qb) : "暂不可用：尚未取得额度数据"}</small>
+          <small class="muted">{props.qb ? formatQuotaPool(props.qb) : t("Not available: no quota data yet")}</small>
         </div>
       }
     >
@@ -57,7 +58,7 @@ function BucketRows(props: { id: string; qb?: QuotaBucketStatus }) {
             <span class="kv-v">
               <Show
                 when={typeof window.used_percent === "number" && Number.isFinite(window.used_percent)}
-                fallback={<small class="muted">已用额度未知</small>}
+                fallback={<small class="muted">{t("Usage unknown")}</small>}
               >
                 <span class="meter" aria-hidden="true">
                   <i style={{ width: `${Math.min(100, Math.max(0, window.used_percent!))}%` }} />
@@ -65,7 +66,7 @@ function BucketRows(props: { id: string; qb?: QuotaBucketStatus }) {
                 <b>{Math.round(window.used_percent!)}%</b>
               </Show>
               <Show when={window.reset_at_ms != null}>
-                <small class="muted">{formatTime(window.reset_at_ms)} 重置</small>
+                <small class="muted">{t("resets {time}", { time: formatTime(window.reset_at_ms) })}</small>
               </Show>
             </span>
           </div>
@@ -74,8 +75,8 @@ function BucketRows(props: { id: string; qb?: QuotaBucketStatus }) {
       <Show when={props.qb?.stale && props.qb?.observed_at_ms}>
         <div class="kv">
           <small class="muted">
-            更新于 {formatTime(props.qb!.observed_at_ms)}
-            ，可能已过时
+            {t("Updated {time}", { time: formatTime(props.qb!.observed_at_ms) })}
+            {t(", may be out of date")}
           </small>
         </div>
       </Show>
@@ -93,7 +94,7 @@ export function QuotaDetails(props: QuotaProps) {
         when={props.current}
         fallback={
           <>
-            <div class="pop-h">额度</div>
+            <div class="pop-h">{t("Quota")}</div>
             <For each={props.order}>{(id) => <BucketRows id={id} qb={props.buckets[id]} />}</For>
           </>
         }
@@ -101,15 +102,17 @@ export function QuotaDetails(props: QuotaProps) {
         {(cur) => (
           <>
             <div class="pop-h">
-              当前供应商 · {cur().provider_id}
-              <Show when={cur().selection_status === "provider_deleted"}> · 已失效</Show>
+              {t("Current provider · {provider}", { provider: cur().provider_id })}
+              <Show when={cur().selection_status === "provider_deleted"}>{t(" · no longer available")}</Show>
             </div>
             <Show
               when={!cur().cache_only}
               fallback={
                 <div class="kv">
                   <small class="muted">
-                    {CLASS_LABELS[cur().provider_class] ?? "自定义 API"}不提供订阅额度，只显示缓存状态
+                    {t("{name} has no subscription quota, so only the cache is shown", {
+                      name: CLASS_LABELS[cur().provider_class] ?? t("Custom API"),
+                    })}
                   </small>
                 </div>
               }
@@ -118,7 +121,11 @@ export function QuotaDetails(props: QuotaProps) {
                 each={ids() ?? []}
                 fallback={
                   <div class="kv">
-                    <small class="muted">尚未取得 {CLASS_LABELS[cur().provider_class] ?? cur().provider_id} 额度</small>
+                    <small class="muted">
+                      {t("The quota of {name} is not known yet", {
+                        name: CLASS_LABELS[cur().provider_class] ?? cur().provider_id,
+                      })}
+                    </small>
                   </div>
                 }
               >
@@ -128,22 +135,22 @@ export function QuotaDetails(props: QuotaProps) {
             <Show when={props.onRefresh && cur().provider_class === "agy"}>
               <div class="kv">
                 <button type="button" class="btn-link" disabled={props.refreshing} onClick={() => props.onRefresh!()}>
-                  {props.refreshing ? "正在读取…" : "刷新额度"}
+                  {props.refreshing ? t("Reading…") : t("Refresh the quota")}
                 </button>
               </div>
             </Show>
             <Show when={others().length > 0}>
               <details class="quota-all">
-                <summary>查看全部额度</summary>
+                <summary>{t("Show every quota")}</summary>
                 <For each={others()}>{(id) => <BucketRows id={id} qb={props.buckets[id]} />}</For>
               </details>
             </Show>
           </>
         )}
       </Show>
-      <div class="pop-h">缓存</div>
+      <div class="pop-h">{t("Cache")}</div>
       <div class="kv">
-        <span>提示缓存剩余</span>
+        <span>{t("Cache time left")}</span>
         <b
           class={`mono${props.cacheState.tone === "ok" ? " ok-text" : props.cacheState.tone === "warn" ? " warn-text" : " muted"}`}
         >
@@ -160,9 +167,9 @@ export function QuotaDetails(props: QuotaProps) {
           </div>
         )}
       </Show>
-      <div class="pop-h">连接</div>
+      <div class="pop-h">{t("Connection to the server")}</div>
       <div class="kv">
-        <span>服务端</span>
+        <span>{t("Server")}</span>
         <b>
           {connectionLabel(props.connection)}
           <Show when={props.deviceId}>

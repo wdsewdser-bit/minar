@@ -22,7 +22,6 @@ export const subagents = {
   Conversation: "记录",
   "Ledger {n}": "账本 {n}",
   "All subagents": "全部子代理",
-  "Reading…": "正在读取…",
   "The earlier part could not be read to the end ({error}). Below is what arrived. Press “Refresh” to try again.":
     "更早的内容没有读完（{error}）。下面是已读到的部分，点“刷新”重试。",
   "No entries in the ledger.": "暂无账本记录。",

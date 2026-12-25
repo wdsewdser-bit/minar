@@ -1,4 +1,5 @@
 import { createMemo, For, Show } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { isFoldOpen, setFoldOpen } from "../../lib/foldState.ts";
 import { previewCount, segmentText, type TextBlock } from "./ledgerView.ts";
 
@@ -16,7 +17,7 @@ function Block(props: { block: TextBlock }) {
       }
     >
       <p class="lg-decision">
-        <b>决定</b>
+        <b>{t("Decision")}</b>
         {props.block.text}
       </p>
     </Show>
@@ -41,7 +42,7 @@ export function LongText(props: { text: string; foldId: string; limit?: number }
           aria-expanded={expanded()}
           onClick={() => setFoldOpen(props.foldId, !expanded())}
         >
-          {expanded() ? "收起" : `展开全文（${props.text.length} 字）`}
+          {expanded() ? t("Hide") : t("Show all ({n} characters)", { n: props.text.length })}
         </button>
       </Show>
     </div>

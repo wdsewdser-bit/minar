@@ -1,6 +1,7 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { Fold } from "../../components/Fold.tsx";
 import { Icon } from "../../components/Icon.tsx";
+import { count, t } from "../../i18n/translate.ts";
 import type { PinnedItem, SessionView } from "../../types.ts";
 import type { TowerSnapshot } from "./createLedger.ts";
 import { EvidenceReader } from "./Evidence.tsx";
@@ -11,7 +12,11 @@ import { towerDigest } from "./ledgerGroups.ts";
 import { buildLedgerModel, ledgerItems, recordLine } from "./ledgerView.ts";
 import type { NoteActions, PinControl } from "./NoteButtons.tsx";
 
-const KIND_LABELS: Record<string, string> = { message: "消息", file_slice: "文件片段", note: "笔记" };
+const KIND_LABELS: Record<string, string> = {
+  message: t("Chat message"),
+  file_slice: t("Part of a file"),
+  note: t("Note"),
+};
 
 /** Ledger: overview, pins and notes grouped by task; tower internals live in a collapsed technical section. */
 export function LedgerPanel(props: {
@@ -41,13 +46,16 @@ export function LedgerPanel(props: {
   const blocked = () => model().open.filter((card) => card.status === "blocked").length;
   const messageLabel = (id: string) => {
     const message = props.session?.messages.find((m) => m.message_id === id);
-    return message?.text && (message.role === "user" ? "你：" : "助手：") + message.text.replace(/\s+/g, " ").trim();
+    return (
+      message?.text &&
+      (message.role === "user" ? t("You:") : t("Assistant:")) + message.text.replace(/\s+/g, " ").trim()
+    );
   };
   const noteLabel = (id: string) => {
     const { open, closed, loose } = model();
     for (const card of [...open, ...closed]) {
       const record = [card.latest, ...card.history].find((r) => r.noteId === id);
-      if (record) return card.title + "：" + recordLine(record);
+      if (record) return t("{title}: {text}", { title: card.title, text: recordLine(record) });
     }
     const record = loose.find((r) => r.noteId === id);
     return record && recordLine(record);
@@ -63,37 +71,41 @@ export function LedgerPanel(props: {
       <Show
         when={props.session?.claudeInTurnHandoff?.enabled === false ? props.session.claudeInTurnHandoff : undefined}
       >
-        {(mode) => <p class="inline-note">{mode().message ?? "Claude 回合内换窗未启用"}</p>}
+        {(mode) => <p class="inline-note">{mode().message ?? t("New windows inside a Claude turn are off")}</p>}
       </Show>
 
       <section class="lg-overview">
         <div class="sec-head">
-          <h4>概况</h4>
+          <h4>{t("Overview")}</h4>
           <button
             type="button"
             class="btn-ghost btn-sm"
             disabled={!props.session || props.towerBusy}
-            title={!props.session ? "先选择会话" : "读取当前会话的只读快照"}
+            title={!props.session ? t("Choose a session first") : t("Read a snapshot of this session")}
             onClick={props.onRefreshTower}
           >
             <Icon name="refresh" size={14} />
-            {props.towerBusy ? "读取中…" : "刷新"}
+            {props.towerBusy ? t("Reading…") : t("Refresh")}
           </button>
         </div>
-        <Show when={props.session} fallback={<p class="empty-hint">未选择会话</p>}>
+        <Show when={props.session} fallback={<p class="empty-hint">{t("No session chosen")}</p>}>
           <p class="lg-stats">
-            <span class="st-active">进行中 {model().open.length - blocked()}</span>
+            <span class="st-active">{t("{n} in progress", { n: model().open.length - blocked() })}</span>
             <Show when={blocked()}>
-              <span class="st-blocked">受阻 {blocked()}</span>
+              <span class="st-blocked">{t("{n} blocked", { n: blocked() })}</span>
             </Show>
-            <span>已结束 {model().closed.length}</span>
-            <span>记录 {props.session?.ledgerNotes.length ?? 0}</span>
+            <span>{t("{n} finished", { n: model().closed.length })}</span>
+            <span>{count(props.session?.ledgerNotes.length ?? 0, "{n} entry in all", "{n} entries in all")}</span>
           </p>
           <Show
             when={digest().summary}
             fallback={
               <Show when={!current()}>
-                <p class="empty-hint">{props.towerBusy ? "正在读取概况…" : "尚未读取概况，点“刷新”获取。"}</p>
+                <p class="empty-hint">
+                  {props.towerBusy
+                    ? t("Reading the overview…")
+                    : t("The overview has not been read yet. Click Refresh.")}
+                </p>
               </Show>
             }
           >
@@ -105,7 +117,7 @@ export function LedgerPanel(props: {
       <Show when={props.session?.pinnedItems.length}>
         <section class="lg-sec">
           <div class="sec-head">
-            <h4>已钉住</h4>
+            <h4>{t("Pinned")}</h4>
             <span class="count">{props.session?.pinnedItems.length}</span>
           </div>
           <ul class="lg-pins">
@@ -126,7 +138,7 @@ export function LedgerPanel(props: {
                       class="btn-ghost btn-sm"
                       onClick={() => props.onTogglePin(item.target_kind, item.target_id, false)}
                     >
-                      取消钉住
+                      {t("Unpin")}
                     </button>
                   </Show>
                 </li>
@@ -148,12 +160,12 @@ export function LedgerPanel(props: {
           foldPrefix={prefix()}
           pin={pin}
           noteActions={props.noteActions}
-          emptyText="暂无笔记"
+          emptyText={t("No notes yet")}
         />
       </EvidenceReader.Provider>
 
       <Show when={!props.pinUnsupported && props.session && !props.session.pinnedItems.length}>
-        <p class="empty-hint lg-pin-hint">还没有钉住的内容。可在消息的操作菜单里“钉住”。</p>
+        <p class="empty-hint lg-pin-hint">{t("Nothing is pinned yet. The menu of a message has Pin.")}</p>
       </Show>
 
       <Fold
@@ -162,17 +174,21 @@ export function LedgerPanel(props: {
         summary={
           <>
             <span class="chev" aria-hidden="true" />
-            记忆塔 · 技术信息
+            {t("Memory tower · technical details")}
           </>
         }
       >
         <div class="lg-tech-body">
           <Show when={props.session?.claudeInTurnHandoff?.enabled}>
-            <p class="empty-hint">上次 Claude SDK 回合已启用回合内换窗</p>
+            <p class="empty-hint">{t("The last turn of the Claude SDK could start a new window inside the turn")}</p>
           </Show>
           <Show
             when={current()}
-            fallback={<p class="empty-hint">{props.session ? "尚未读取记忆塔快照。" : "未选择会话"}</p>}
+            fallback={
+              <p class="empty-hint">
+                {props.session ? t("The snapshot of the memory tower has not been read yet.") : t("No session chosen")}
+              </p>
+            }
           >
             {(snap) => (
               <>
@@ -185,14 +201,15 @@ export function LedgerPanel(props: {
                   )}
                 </For>
                 <div class="kv">
-                  <span>快照版本</span>
+                  <span>{t("Version of the snapshot")}</span>
                   <b class="mono">#{snap().revision}</b>
                 </div>
                 <button type="button" class="btn-link" aria-expanded={showRaw()} onClick={() => setShowRaw((v) => !v)}>
-                  {showRaw() ? "收起原文" : "查看原文"} <Icon name={showRaw() ? "down" : "chevron"} size={13} />
+                  {showRaw() ? t("Hide the raw text") : t("Show the raw text")}{" "}
+                  <Icon name={showRaw() ? "down" : "chevron"} size={13} />
                 </button>
                 <Show when={showRaw()}>
-                  <section aria-label={`记忆塔只读快照 #${snap().revision}`}>
+                  <section aria-label={t("Snapshot of the memory tower #{revision}", { revision: snap().revision })}>
                     <pre class="raw-snapshot">{snap().text}</pre>
                   </section>
                 </Show>

@@ -60,7 +60,6 @@ export const providers = {
     "支持 CPA 导出的 antigravity-*.json 或 AGY StoredToken JSON，提交后自动调用 agy 校验并落槽。",
   "Credentials (JSON)": "凭证 JSON",
   "Check and import": "校验并导入",
-  "5 hours": "5 小时",
   "{label}: no data yet": "{label}：暂无数据",
   " (resets {time})": "（{time} 重置）",
   "{label}: {percent}% left{reset}": "{label}：剩余 {percent}%{reset}",

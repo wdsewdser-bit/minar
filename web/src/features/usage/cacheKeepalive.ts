@@ -1,3 +1,4 @@
+import { locale, t } from "../../i18n/translate.ts";
 import { formatTime } from "../../lib/format/time.ts";
 import type { CacheKeepaliveConfig } from "../../rpc/wire.ts";
 import type { CacheKeepaliveStatus, DurableEvent } from "../../types.ts";
@@ -27,7 +28,7 @@ export function mergeKeepalive(
   if (json === undefined) return next;
   const overrides: Partial<CacheKeepaliveConfig> = JSON.parse(json);
   if (!overrides || typeof overrides !== "object" || Array.isArray(overrides))
-    throw new Error("覆盖配置应为 JSON 对象");
+    throw new Error(t("The setting must be a JSON object"));
   for (const key of ["providers", "provider_keepalive_intervals", "provider_max_idle_keepalives"] as const) {
     next[key] = applyOverrides(latest[key], before[key], overrides[key]);
   }
@@ -51,7 +52,7 @@ export function thresholdSecs(ttl: number): number {
 }
 
 export function formatDurationLabel(secs: number): string {
-  if (secs === 0) return "关闭";
+  if (secs === 0) return t("Off");
   if (secs % 3600 === 0) return `${secs / 3600}h`;
   if (secs % 60 === 0) return `${secs / 60}m`;
   return `${secs}s`;
@@ -73,16 +74,18 @@ export function parseDurationInput(
   const s = raw.trim();
   if (!s) return { ok: true, value: null };
   const m = /^(\d+)\s*([smhSMH])?$/.exec(s);
-  if (!m) return { ok: false, error: "请输入秒数或带 m/h 后缀（如 5m、1h、300）" };
+  if (!m) return { ok: false, error: t("Enter seconds, or a number with m or h (such as 300, 5m or 1h)") };
   const num = Number(m[1]);
   const unit = (m[2] ?? "s").toLowerCase();
   const secs = unit === "h" ? num * 3600 : unit === "m" ? num * 60 : num;
-  if (!Number.isSafeInteger(secs)) return { ok: false, error: "数值超出安全整数范围" };
+  if (!Number.isSafeInteger(secs)) return { ok: false, error: t("The number is too large") };
   if (secs === 0 && opts.allowZero) return { ok: true, value: 0 };
   if (secs < opts.min || secs > opts.max) {
     return {
       ok: false,
-      error: opts.allowZero ? `需为 0（关闭）或 ${opts.min}~${opts.max} 秒` : `需在 ${opts.min}~${opts.max} 秒之间`,
+      error: opts.allowZero
+        ? t("It must be 0 (off) or {min} to {max} seconds", { min: opts.min, max: opts.max })
+        : t("It must be {min} to {max} seconds", { min: opts.min, max: opts.max }),
     };
   }
   return { ok: true, value: secs };
@@ -93,9 +96,10 @@ export function parseKeepaliveCountInput(
 ): { ok: true; value: number | null } | { ok: false; error: string } {
   const s = raw.trim();
   if (!s) return { ok: true, value: null };
-  if (!/^\d+$/.test(s)) return { ok: false, error: "保活次数需为非负整数（0~10000）" };
+  if (!/^\d+$/.test(s)) return { ok: false, error: t("Enter a whole number from 0 to 10000") };
   const n = Number(s);
-  if (!Number.isSafeInteger(n) || n < 0 || n > 10000) return { ok: false, error: "保活次数需在 0~10000 之间" };
+  if (!Number.isSafeInteger(n) || n < 0 || n > 10000)
+    return { ok: false, error: t("The number must be from 0 to 10000") };
   return { ok: true, value: n };
 }
 
@@ -107,28 +111,36 @@ export function latestCacheKeepaliveText(events: readonly Pick<DurableEvent, "ty
     if (event.type !== "cache.keepalive" || event.data.child_session_id != null) continue;
     const { cache_outcome, status, usage } = event.data;
     if (cache_outcome === undefined) return null;
-    if (status === "failed") return "最近保活探测失败，缓存结果未知";
+    if (status === "failed")
+      return t("The last request to keep the cache warm failed. The state of the cache is unknown.");
     if (status !== "succeeded") return null;
     const fields = usage && typeof usage === "object" ? (usage as Record<string, unknown>) : {};
     const tokens = (key: string) => {
       const value = fields[key];
       return typeof value === "number" && Number.isSafeInteger(value) && value > 0
-        ? value.toLocaleString("zh-CN")
+        ? value.toLocaleString(locale)
         : null;
     };
     const read = tokens("cache_read_tokens");
     const write = fields.cache_write_known === true ? tokens("cache_write_tokens") : null;
     switch (cache_outcome) {
       case "warm_read":
-        return read ? `最近保活：读取了 ${read} 缓存 token` : "最近保活：缓存结果未知";
+        return read
+          ? t("Last request to keep the cache warm: {tokens} tokens read from the cache", { tokens: read })
+          : t("Last request to keep the cache warm: result unknown");
       case "partial_read":
-        return read && write ? `最近保活：读取 ${read}，另写入 ${write} 缓存 token` : "最近保活：缓存结果未知";
+        return read && write
+          ? t("Last request to keep the cache warm: {read} tokens read from the cache, {write} written", {
+              read,
+              write,
+            })
+          : t("Last request to keep the cache warm: result unknown");
       case "cold_write":
         return write && fields.cache_read_tokens === 0
-          ? `最近保活：未读到缓存，写入 ${write} token`
-          : "最近保活：缓存结果未知";
+          ? t("Last request to keep the cache warm: nothing read, {tokens} tokens written", { tokens: write })
+          : t("Last request to keep the cache warm: result unknown");
       case "unknown":
-        return "最近保活：未取得可验证的缓存结果";
+        return t("Last request to keep the cache warm: no result that can be checked");
       default:
         return null;
     }
@@ -137,19 +149,25 @@ export function latestCacheKeepaliveText(events: readonly Pick<DurableEvent, "ty
 }
 
 const reasons: Record<string, string> = {
-  disabled: "已关闭",
-  awaiting_baseline: "等待真实请求建立基线",
-  turn_running: "回合运行中",
-  prefix_too_small: "缓存前缀不足",
-  idle_limit: "已达次数上限",
-  failure_limit: "连续失败或未命中",
-  quota_limit: "额度达到停止阈值",
-  ttl_expired: "缓存已过期",
-  backend_changed: "备用供应商已变化，等待真实请求命中",
-  configuration_changed: "配置变化，等待真实请求命中",
-  ttl_configuration_changed: "TTL 变化，等待真实请求",
-  context_changed: "上下文已变更",
-  model_or_effort_changed: "模型或思考强度已变更",
+  disabled: t("switched off"),
+  awaiting_baseline: t("waiting for a real request to start from"),
+  turn_running: t("a turn is running"),
+  prefix_too_small: t("the part that is cached is too small"),
+  idle_limit: t("the limit of requests is reached"),
+  failure_limit: t("several requests in a row failed or missed the cache"),
+  quota_limit: t("the quota reached the limit for stopping"),
+  ttl_expired: t("the cache expired"),
+  backend_changed: t("the second provider changed, waiting for a real request"),
+  configuration_changed: t("the settings changed, waiting for a real request"),
+  ttl_configuration_changed: t("the TTL changed, waiting for a real request"),
+  context_changed: t("the context changed"),
+  model_or_effort_changed: t("the model or the effort changed"),
+};
+
+const ttlSources: Record<string, string> = {
+  model: t("set for the model"),
+  provider: t("set for the provider"),
+  default: t("the default"),
 };
 
 export function cacheKeepaliveText(
@@ -158,26 +176,32 @@ export function cacheKeepaliveText(
 ): string {
   const ttlNote = s?.ttl_secs ? " · TTL " + s.ttl_secs + "s" : "";
   // During a run real requests refresh the cache.
-  if (ctx.turnRunning || s?.reason === "turn_running") return "回合进行中，缓存由真实请求维持" + ttlNote;
-  if (!s) return "保活：等待状态";
+  if (ctx.turnRunning || s?.reason === "turn_running")
+    return t("A turn is running, its requests keep the cache warm{ttl}", { ttl: ttlNote });
+  if (!s) return t("Keep warm: state not known yet");
   if (s.reason === "awaiting_baseline")
-    return "保活尚未开始：服务重启后还没有完成过真实请求，下一次请求结束后自动建立基线" + ttlNote;
-  const count = "已尝试保活 " + (s.count ?? 0) + "/" + (s.max_idle_keepalives ?? 1) + " 次";
+    return t(
+      "Keeping warm has not started: no real request has finished since the server started. It begins after the next one{ttl}",
+      { ttl: ttlNote },
+    );
+  const count = t("Requests to keep the cache warm: {count} of {max}", {
+    count: s.count ?? 0,
+    max: s.max_idle_keepalives ?? 1,
+  });
   const metrics = s.cache_metrics_note ? " · " + s.cache_metrics_note : "";
+  const source = s.ttl_source ?? "default";
   const ttl = s.ttl_secs
-    ? " · TTL " +
-      s.ttl_secs +
-      "s（" +
-      ({ model: "模型覆盖", provider: "供应商设置", default: "默认值" }[s.ttl_source ?? "default"] ?? s.ttl_source) +
-      "）" +
-      metrics
+    ? t(" · TTL {secs}s ({source}){metrics}", {
+        secs: s.ttl_secs,
+        source: ttlSources[source] ?? source,
+        metrics,
+      })
     : metrics;
-  if (s.reason) return count + " · 已停止：" + (reasons[s.reason] ?? s.reason) + ttl;
-  return (
-    count +
-    (s.background_active ? "（后台任务期间不限次数）" : "") +
-    " · 保活中，下次 " +
-    (s.next_at_ms ? formatTime(s.next_at_ms) : "等待排程") +
-    ttl
-  );
+  if (s.reason) return t("{count} · stopped: {reason}{ttl}", { count, reason: reasons[s.reason] ?? s.reason, ttl });
+  return t("{count}{note} · active, next one: {time}{ttl}", {
+    count,
+    note: s.background_active ? t(" (no limit while a background job runs)") : "",
+    time: s.next_at_ms ? formatTime(s.next_at_ms) : t("not planned yet"),
+    ttl,
+  });
 }

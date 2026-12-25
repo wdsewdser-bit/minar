@@ -1,4 +1,5 @@
 import { Show } from "solid-js";
+import { t } from "../../i18n/translate.ts";
 import { formatTokens } from "../../lib/format/tokens.ts";
 import type { ContextUsage, TurnUsageSummary } from "../../types.ts";
 import { contextRingInfo, type SessionWindow, windowLabel } from "./contextUsage.ts";
@@ -20,18 +21,21 @@ export function ContextMeter(props: {
   const runText = () => {
     const r = props.run;
     if (!r) return "";
-    return (
-      `本次 ↑${formatTokens(r.input_tokens)} ↓${formatTokens(r.output_tokens)}` +
-      (typeof props.costUsd === "number" ? ` · $${props.costUsd.toFixed(props.costUsd < 1 ? 3 : 2)}` : "")
-    );
+    return t("Run ↑{input} ↓{output}{cost}", {
+      input: formatTokens(r.input_tokens),
+      output: formatTokens(r.output_tokens),
+      cost: typeof props.costUsd === "number" ? ` · $${props.costUsd.toFixed(props.costUsd < 1 ? 3 : 2)}` : "",
+    });
   };
   const label = () =>
     [
-      props.window ? windowLabel(props.window) + "。" : "",
+      props.window ? t("{window}. ", { window: windowLabel(props.window) }) : "",
       info()?.label ?? "",
-      typeof props.handoffPercent === "number" ? `；用到约 ${Math.round(props.handoffPercent)}% 时换窗` : "",
-      props.run ? "。本次运行：" + formatTurnUsage(props.run).text : "",
-      typeof props.costUsd === "number" ? `，费用约 $${props.costUsd.toFixed(3)}` : "",
+      typeof props.handoffPercent === "number"
+        ? t("; a new window starts at about {percent}%", { percent: Math.round(props.handoffPercent) })
+        : "",
+      props.run ? t(". This run: {usage}", { usage: formatTurnUsage(props.run).text }) : "",
+      typeof props.costUsd === "number" ? t(", cost about {cost}", { cost: `$${props.costUsd.toFixed(3)}` }) : "",
     ].join("");
   return (
     <Show when={info()}>
@@ -49,7 +53,7 @@ export function ContextMeter(props: {
           <Show when={props.window}>
             {(win) => (
               <span class="ctx-win" classList={{ "is-later": win().number > 1 }}>
-                窗 {win().number}
+                {t("Window {number}", { number: win().number })}
                 {win().fromStart ? "" : "+"}
               </span>
             )}

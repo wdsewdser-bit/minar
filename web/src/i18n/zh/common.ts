@@ -1,4 +1,8 @@
 export const common = {
+  "Close this notice": "关闭此提示",
+  Quota: "额度",
+  Workspace: "工作区",
+  Revoked: "已撤销",
   Settings: "设置",
   "Waiting for approval in all sessions": "跨会话待审批",
   "Scheduled tasks": "定时自动化任务",
@@ -227,4 +231,16 @@ export const common = {
   "Enter the path of the working directory": "请输入工作目录路径",
   "The provider is tried again ({attempt} of {max})":
     "上游重试中（第 {attempt}/{max} 次） / Retrying ({attempt}/{max})",
+  Done: "已完成",
+  "{n} entries": "{n} 条",
+  "Cache time left": "提示缓存剩余",
+  Ready: "就绪",
+  Off: "关闭",
+  "5 hours": "5 小时",
+  "Claude subscription": "Claude 订阅",
+  "Reading…": "正在读取…",
+  Unpin: "取消钉住",
+  "You:": "你：",
+  "Assistant:": "助手：",
+  "{title}: {text}": "{title}：{text}",
 };

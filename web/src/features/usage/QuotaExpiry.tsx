@@ -1,3 +1,4 @@
+import { t } from "../../i18n/translate.ts";
 import { formatTime } from "../../lib/format/time.ts";
 import type { ExpiringQuotaWindow } from "./quota.ts";
 
@@ -7,9 +8,19 @@ export function QuotaExpiry(props: { expiring: ExpiringQuotaWindow; nowMs?: numb
   return (
     <span
       class="quota-expiry"
-      title={`${props.expiring.bucketLabel} · ${props.expiring.windowLabel} 剩余 ${props.expiring.remainingPercent}%，将于 ${clock()} 重置`}
+      title={t("{label} · {window}: {percent}% left, resets {time}", {
+        label: props.expiring.bucketLabel,
+        window: props.expiring.windowLabel,
+        percent: props.expiring.remainingPercent,
+        time: clock(),
+      })}
     >
-      {props.expiring.bucketLabel} · {props.expiring.windowLabel}余 {props.expiring.remainingPercent}% · {clock()} 重置
+      {t("{label} · {window}: {percent}% left · resets {time}", {
+        label: props.expiring.bucketLabel,
+        window: props.expiring.windowLabel,
+        percent: props.expiring.remainingPercent,
+        time: clock(),
+      })}
     </span>
   );
 }

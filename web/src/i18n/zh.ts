@@ -9,6 +9,7 @@ import { companion } from "./zh/companion.ts";
 import { composer } from "./zh/composer.ts";
 import { history } from "./zh/history.ts";
 import { inspector } from "./zh/inspector.ts";
+import { ledger } from "./zh/ledger.ts";
 import { models } from "./zh/models.ts";
 import { providers } from "./zh/providers.ts";
 import { revert } from "./zh/revert.ts";
@@ -16,6 +17,7 @@ import { runs } from "./zh/runs.ts";
 import { sessions } from "./zh/sessions.ts";
 import { subagents } from "./zh/subagents.ts";
 import { timeline } from "./zh/timeline.ts";
+import { usage } from "./zh/usage.ts";
 
 /** The Chinese texts, one file for each part of the page. A text of several parts is in common.ts. */
 export const zh = {
@@ -30,6 +32,7 @@ export const zh = {
   ...composer,
   ...history,
   ...inspector,
+  ...ledger,
   ...models,
   ...providers,
   ...revert,
@@ -37,4 +40,5 @@ export const zh = {
   ...sessions,
   ...subagents,
   ...timeline,
+  ...usage,
 };
