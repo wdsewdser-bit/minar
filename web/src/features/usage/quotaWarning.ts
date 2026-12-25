@@ -1,5 +1,5 @@
 import { createFoldCache, foldEvents } from "../../state/foldEvents.ts";
-import type { CurrentProvider, DurableEvent, QuotaBucketStatus } from "../../types.ts";
+import type { DurableEvent, QuotaBucketStatus } from "../../types.ts";
 
 /** What became of the notice that asks a running subagent to finish its work. */
 export type ChildNoticeState = "told" | "not_reached" | "overdue";
@@ -16,6 +16,8 @@ export interface QuotaWarning {
   id: string;
   atMs: number;
   providerId: string;
+  /** The bucket that holds the current reading. Empty in events from before version 1.0. */
+  bucketId: string;
   window: string;
   usedPercent: number;
   resetAtMs: number;
@@ -39,6 +41,7 @@ function parseQuotaWarning(event: DurableEvent, backend: string | undefined): Qu
     id: event.event_id,
     atMs: event.at_ms,
     providerId,
+    bucketId: String(data.quota_bucket_id ?? ""),
     window: String(data.window ?? ""),
     usedPercent: data.used_percent,
     resetAtMs: data.reset_at_ms,
@@ -49,6 +52,9 @@ function parseQuotaWarning(event: DurableEvent, backend: string | undefined): Qu
     own: !aboutChild && providerId === backend,
   };
 }
+
+const sameWindow = (a: QuotaWarning, b: QuotaWarning) =>
+  a.providerId === b.providerId && a.bucketId === b.bucketId && a.window === b.window;
 
 /** The server reports the session and each of its subagents in separate events, in any order. */
 function joinWarnings(known: QuotaWarning | undefined, next: QuotaWarning): QuotaWarning {
@@ -66,7 +72,7 @@ const warningsCache = createFoldCache<{
   out: QuotaWarning[];
 }>();
 
-/** The latest warning of each provider and window, without those of a provider the session has left. */
+/** The latest warning of each bucket and window, without those of a provider the session has left. */
 export function quotaWarnings(events: DurableEvent[]): QuotaWarning[] {
   return foldEvents(
     warningsCache,
@@ -80,7 +86,7 @@ export function quotaWarnings(events: DurableEvent[]): QuotaWarning[] {
       } else {
         const warning = parseQuotaWarning(event, st.backend);
         if (!warning) return;
-        const known = st.latest.find((w) => w.providerId === warning.providerId && w.window === warning.window);
+        const known = st.latest.find((w) => sameWindow(w, warning));
         st.latest = [...st.latest.filter((w) => w !== known), joinWarnings(known, warning)];
       }
       // Kept in `latest`: the server warns once per window, so the warning has to come back with the provider.
@@ -92,13 +98,10 @@ export function quotaWarnings(events: DurableEvent[]): QuotaWarning[] {
 /** What a warning says now, or null when it no longer applies. */
 export function currentQuotaWarning(
   warning: QuotaWarning,
-  now: { buckets: Record<string, QuotaBucketStatus>; current: CurrentProvider | null; nowMs: number },
+  now: { buckets: Record<string, QuotaBucketStatus>; nowMs: number },
 ): { label: string; usedPercent: number } | null {
   if (warning.resetAtMs <= now.nowMs) return null;
-  const ids = now.current?.provider_id === warning.providerId ? now.current.quota_bucket_ids : [];
-  const bucket =
-    ids.map((id) => now.buckets[id]).find(Boolean) ??
-    Object.values(now.buckets).find((b) => b.provider_id === warning.providerId);
+  const bucket: QuotaBucketStatus | undefined = now.buckets[warning.bucketId];
   const reading = bucket?.[READING_FIELD[warning.window]];
   const used = (reading?.observed_at_ms ?? 0) > warning.atMs ? reading?.used_percent : undefined;
   // Usage only grows inside a window. A clearly lower reading is another account, or a window that was reset early.
