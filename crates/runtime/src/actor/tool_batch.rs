@@ -178,8 +178,7 @@ where
         if let Some(streak) = turn.tool_failure_streak.as_mut() {
             streak.reset_after_diagnosis();
         }
-        let text = format!("Tool-failure diagnosis (not a user instruction): {hint}");
-        self.push_note(&mut turn, "tool_loop_diagnosis", text);
+        self.push_note(&mut turn, "tool_loop_diagnosis", diagnosis_note(&hint));
         self.continue_after_tools(turn).await;
     }
 

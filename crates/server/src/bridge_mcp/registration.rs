@@ -42,6 +42,7 @@ impl BridgeMcpServer {
                 activity: ToolActivity::default(),
                 turn_jobs: None,
                 completed: Default::default(),
+                failures: Default::default(),
                 hot_calls: Default::default(),
             },
         );

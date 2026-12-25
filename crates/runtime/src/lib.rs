@@ -81,4 +81,5 @@ pub use slump_guard::{SlumpEscalation, SlumpGuard, SlumpSignal, DEFAULT_SLUMP_TH
 pub use tier_router::{
     OverrideOutcome, ResolvedModelTarget, RoutingMode, TierRevertOutcome, TierRouter, TierRouterConfig,
 };
+pub use tool_loop::ToolFailureStreak;
 pub use tower::{ContextAssemblyConfig, SkeletalHandoffResult, TowerEngine, TowerStateSnapshot};

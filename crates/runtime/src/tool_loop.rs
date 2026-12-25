@@ -3,6 +3,9 @@
 //! The same call or the same error `TOOL_LOOP_NUDGE_AT` times in a row: the model is told so. `TOOL_LOOP_FAILURE_LIMIT` times:
 //! someone looks at the failures and gives a hint. After `TOOL_LOOP_MAX_DIAGNOSES` hints the run ends. A call that works
 //! ends the count.
+//!
+//! The actor counts the calls that it runs itself. Clients that run their own tool loop (Claude Code, the command line
+//! of AGY) call the loopback server, and that asks [`ToolFailureStreak::advise`].
 
 use crate::actor::ToolExecResult;
 use serde::{Deserialize, Serialize};
@@ -14,6 +17,8 @@ pub(crate) const TOOL_LOOP_MAX_DIAGNOSES: usize = 3;
 pub(crate) const TOOL_LOOP_RECENT_FAILURES: usize = 5;
 pub(crate) const TOOL_LOOP_NUDGE: &str = "This tool call keeps failing with the same result. Do not retry it unchanged: change the arguments or switch to a different approach.";
 pub(crate) const TOOL_LOOP_DEFAULT_HINT: &str = "Repeated tool failures: read the error text carefully and change the arguments or approach instead of retrying unchanged.";
+/// The source of the note that ends the run of a client.
+pub(crate) const TOOL_LOOP_STOP: &str = "tool_loop";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct FailedCallRecord {
@@ -23,7 +28,7 @@ pub(crate) struct FailedCallRecord {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct ToolFailureStreak {
+pub struct ToolFailureStreak {
     pub(crate) name: String,
     pub(crate) input: Value,
     pub(crate) output: String,
@@ -111,6 +116,21 @@ impl ToolFailureStreak {
         action
     }
 
+    /// Counts a call of a client and adds to its result what the model has to know. The call is not over yet, so no
+    /// model can judge the failures as the actor has it done: the client gets the general hint instead.
+    pub fn advise(streak: &mut Option<Self>, name: &str, input: &Value, result: &mut ToolExecResult) {
+        let note = match Self::observe(streak, name, input, result) {
+            StreakAction::Continue => return,
+            StreakAction::Nudge => ("tool_loop_nudge", TOOL_LOOP_NUDGE.to_owned()),
+            StreakAction::Diagnose => {
+                streak.as_mut().expect("the streak at its limit").reset_after_diagnosis();
+                ("tool_loop_diagnosis", diagnosis_note(TOOL_LOOP_DEFAULT_HINT))
+            }
+            StreakAction::Stop(reason) => (TOOL_LOOP_STOP, reason),
+        };
+        result.harness_notes.push((note.0.to_owned(), note.1));
+    }
+
     /// After a "progressing" verdict: restart the repeat counters, keep the ceiling counters.
     pub(crate) fn reset_after_diagnosis(&mut self) {
         self.same_call = 0;
@@ -131,6 +151,10 @@ impl ToolFailureStreak {
         }
         prompt
     }
+}
+
+pub(crate) fn diagnosis_note(hint: &str) -> String {
+    format!("Tool-failure diagnosis (not a user instruction): {hint}")
 }
 
 /// (is_loop, one-sentence hint/reason). Unparseable text counts as "progressing".

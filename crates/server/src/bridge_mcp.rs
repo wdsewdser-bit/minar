@@ -101,6 +101,8 @@ struct SessionMcpRegistration {
     activity: ToolActivity,
     turn_jobs: Option<Arc<jobs::TurnJobs>>,
     completed: Arc<Mutex<Vec<(CallId, String, ToolExecResult)>>>,
+    /// The failed calls in a row of the run. The client loops by itself, so the actor cannot count them.
+    failures: Arc<Mutex<Option<harness_runtime::ToolFailureStreak>>>,
     hot_calls: Arc<Mutex<hot::Calls>>,
 }
 

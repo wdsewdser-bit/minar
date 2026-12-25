@@ -19,6 +19,7 @@ impl BridgeMcpServer {
             }
             reg.scoped_token = token;
             reg.completed = Default::default();
+            reg.failures = Default::default();
             reg.hot_calls = Default::default();
             reg.turn_cancel = Arc::new(Mutex::new(cancel));
             reg.turn_jobs = Some(Arc::new(jobs.with_keeper_bash(reg.access.keeper_bash_enabled)));

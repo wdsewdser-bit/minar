@@ -76,7 +76,8 @@ use crate::tier_router::{
     OverrideOutcome, ResolvedModelTarget, RoutingMode, TierRevertOutcome, TierRouter, TierRouterConfig, TierRouterError,
 };
 use crate::tool_loop::{
-    parse_tool_loop_diagnosis, StreakAction, ToolFailureStreak, TOOL_LOOP_DEFAULT_HINT, TOOL_LOOP_NUDGE,
+    diagnosis_note, parse_tool_loop_diagnosis, StreakAction, ToolFailureStreak, TOOL_LOOP_DEFAULT_HINT,
+    TOOL_LOOP_NUDGE, TOOL_LOOP_STOP,
 };
 use crate::tower::{ContextAssemblyConfig, SkeletalHandoffResult, TowerEngine, TowerStateSnapshot};
 

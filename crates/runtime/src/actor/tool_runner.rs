@@ -67,24 +67,20 @@ impl ToolExecResult {
             .find_map(|(source, text)| (!self.is_error && source == "report_blocker").then_some(text.as_str()))
     }
 
-    /// A successful result that ends the run: (tool name, text, durable run.finished reason).
+    /// A result that ends the run: (source of the note, text, durable run.finished reason). The tools that end a run
+    /// do it only when they succeed; the end of a tool loop follows from a failure.
     pub fn reported_stop(&self) -> Option<ReportedStop> {
-        self.harness_notes.iter().find_map(|(source, text)| {
-            if self.is_error {
-                return None;
+        self.harness_notes.iter().find_map(|(source, text)| match source.as_str() {
+            TOOL_LOOP_STOP => Some((TOOL_LOOP_STOP, text.clone(), text.clone())),
+            _ if self.is_error => None,
+            "report_blocker" => {
+                Some(("report_blocker", text.clone(), format!("{RUN_FINISHED_REASON_BLOCKER_PREFIX}{text}")))
             }
-            match source.as_str() {
-                "report_blocker" => {
-                    Some(("report_blocker", text.clone(), format!("{RUN_FINISHED_REASON_BLOCKER_PREFIX}{text}")))
-                }
-                "report_safety_block" => Some((
-                    "report_safety_block",
-                    text.clone(),
-                    format!("{RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX}{text}"),
-                )),
-                "ask_parent" => Some(("ask_parent", text.clone(), format!("{RUN_FINISHED_REASON_ASK_PREFIX}{text}"))),
-                _ => None,
+            "report_safety_block" => {
+                Some(("report_safety_block", text.clone(), format!("{RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX}{text}")))
             }
+            "ask_parent" => Some(("ask_parent", text.clone(), format!("{RUN_FINISHED_REASON_ASK_PREFIX}{text}"))),
+            _ => None,
         })
     }
 
