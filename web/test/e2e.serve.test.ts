@@ -1051,9 +1051,13 @@ test("W12 e2e: persistent run_code h.read and vm.createContext isolation via har
 
   const run1Res = capturedToolMessages.find((m) => m.tool_call_id === "call_w12_run_1");
   assert.ok(run1Res, "expected tool result for call_w12_run_1");
-  const parsed1 = JSON.parse(String(run1Res.content));
-  assert.equal(parsed1.ok, true);
-  assert.equal(parsed1.value, "W12_REAL_RUN_CODE_CONTENT_9021\n");
+  // A clean run reaches the model as plain text: the returned value after this label, then any hint.
+  const returned = (content: unknown) => {
+    const text = String(content);
+    assert.ok(text.startsWith("[run_code] return: "), text);
+    return text.slice("[run_code] return: ".length).split("\n[harness_hint:")[0];
+  };
+  assert.equal(returned(run1Res.content).trimEnd(), "W12_REAL_RUN_CODE_CONTENT_9021");
 
   await client.mutate("turn.send", {
     session_id: targetSessionId,
@@ -1068,8 +1072,7 @@ test("W12 e2e: persistent run_code h.read and vm.createContext isolation via har
 
   const run2Res = capturedToolMessages.find((m) => m.tool_call_id === "call_w12_run_2");
   assert.ok(run2Res, "expected tool result for call_w12_run_2");
-  const parsed2 = JSON.parse(String(run2Res.content));
-  assert.equal(parsed2.ok, true);
-  assert.equal(parsed2.value.globalType, "undefined");
-  assert.equal(parsed2.value.bareType, "undefined");
+  const parsed2 = JSON.parse(returned(run2Res.content));
+  assert.equal(parsed2.globalType, "undefined");
+  assert.equal(parsed2.bareType, "undefined");
 });
