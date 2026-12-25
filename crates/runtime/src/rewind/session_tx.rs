@@ -214,6 +214,57 @@ impl SessionTx<'_, '_> {
         Ok(())
     }
 
+    /// Deletes a note and tells every reader of the events that it no longer counts. Returns the note as the events
+    /// leave it, or `None` where the session has no such note.
+    pub(super) fn delete_note(&mut self, note_id: &str) -> Result<Option<LedgerNoteEntry>, StoreError> {
+        let note = self
+            .tx
+            .query_row(
+                "DELETE FROM ledger_note WHERE session_id=?1 AND id=?2
+                 RETURNING id, kind, task_key, content, evidence_seq",
+                (self.session_id.as_str(), note_id),
+                |row| {
+                    Ok(LedgerNoteEntry {
+                        id: row.get(0)?,
+                        kind: row.get(1)?,
+                        task_key: row.get(2)?,
+                        status: Some("revoked".to_owned()),
+                        content: row.get(3)?,
+                        evidence_seq: row.get(4)?,
+                        is_pinned: false,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(note) = note.clone() {
+            self.append(PersistentEvent::NoteRecorded {
+                note_id: NoteId(note.id),
+                session_id: self.session_id.clone(),
+                kind: note.kind,
+                task_key: note.task_key,
+                status: note.status,
+                content: note.content,
+                evidence_seq: note.evidence_seq,
+                evidence_status: None,
+                is_pinned: note.is_pinned,
+                source: NoteSource::UserRpc,
+            })?;
+        }
+        Ok(note)
+    }
+
+    /// Pins or unpins the stored note. The caller appends the event.
+    pub(super) fn pin_note(&mut self, note_id: &str, pinned: bool) -> Result<(), StoreError> {
+        let changed = self.tx.execute(
+            "UPDATE ledger_note SET is_pinned = ?1, updated_at_ms = ?2 WHERE session_id = ?3 AND id = ?4",
+            (pinned, self.at_ms, self.session_id.as_str(), note_id),
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound { entity: "ledger_note", id: note_id.to_owned() });
+        }
+        Ok(())
+    }
+
     /// Seals a checkpoint. The position of the entry is the position of its event, so it is filled in here.
     pub(super) fn seal_checkpoint(
         &mut self,

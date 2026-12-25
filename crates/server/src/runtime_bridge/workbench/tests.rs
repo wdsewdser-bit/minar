@@ -100,17 +100,19 @@ async fn wired_ledger_pin_fork_history_and_host_ops() {
             .unwrap();
     assert!(h_read["excerpt"].as_str().unwrap().contains("alpha-unique-needle"));
 
-    let h_led_get =
-        ledger_tool_from_store(&f.service.store, &f.service.dispatcher, &sid, &json!({ "action": "get" }), true)
-            .unwrap();
+    let h_led_get = ledger_tool(&f.service.store, &f.service.dispatcher, &sid, None, &json!({ "action": "get" }), true)
+        .await
+        .unwrap();
     assert_eq!(h_led_get["notes"].as_array().unwrap().len(), 1);
-    let h_led_ro_err = ledger_tool_from_store(
+    let h_led_ro_err = ledger_tool(
         &f.service.store,
         &f.service.dispatcher,
         &sid,
+        None,
         &json!({ "action": "upsert", "content": "nope" }),
         true,
-    );
+    )
+    .await;
     assert!(matches!(h_led_ro_err, Err(ToolsError::PermissionDenied(_))));
 
     // 3. session.fork preserves active messages + ledger notes and leaves parent untouched.
@@ -485,10 +487,11 @@ async fn ledger_update_partial_upsert_preserves_fields_and_parses_string_evidenc
     assert_eq!(toggled["note"]["is_pinned"], true);
 
     // Shared h.ledger tool helper also preserves omitted fields and accepts string evidence_seq.
-    let tool_updated = ledger_tool_from_store(
+    let tool_updated = ledger_tool(
         &f.service.store,
         &f.service.dispatcher,
         &sid,
+        None,
         &json!({
             "action": "upsert",
             "note_id": note_id,
@@ -497,6 +500,7 @@ async fn ledger_update_partial_upsert_preserves_fields_and_parses_string_evidenc
         }),
         false,
     )
+    .await
     .unwrap();
     assert_eq!(tool_updated["note"]["status"], "blocked");
     assert_eq!(tool_updated["note"]["content"], "Never break wire compatibility");
@@ -522,4 +526,62 @@ async fn ledger_update_partial_upsert_preserves_fields_and_parses_string_evidenc
         )
         .await;
     assert!(bad_seq.is_err());
+}
+
+/// Runs a script in the running session and returns its value.
+async fn script(f: &Fixture, sid: &str, code: &str) -> Value {
+    let runner = f.service.sessions.lock().unwrap()[sid].session_tool_runner.clone();
+    let call = json!({ "code": code, "timeout_ms": 60_000 });
+    let result = runner.execute(CallId::new("script"), "run_code".into(), call, CancellationToken::new()).await;
+    assert!(!result.is_error, "{}", result.output);
+    serde_json::from_str::<Value>(&result.output).unwrap()["value"].take()
+}
+
+/// The note as the running session holds it, from which the next window of the model is written.
+async fn live_note(f: &Fixture, sid: &str, note_id: &str) -> LedgerNoteEntry {
+    let context = f.service.live_handle(sid).expect("a running session").context_snapshot().await.unwrap();
+    context.tower_state.notes.into_iter().find(|note| note.id == note_id).expect("the note in the running session")
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_that_a_script_changes_changes_in_the_running_session() {
+    let f = Fixture::new();
+    let sid = f.create();
+    f.service.ensure_session(&sid).unwrap();
+
+    let written = script(
+        &f,
+        &sid,
+        "return await h.ledger({ action: 'upsert', note_id: 'n1', kind: 'decision', content: 'use WAL' })",
+    )
+    .await;
+    assert_eq!(written["note"]["content"], "use WAL");
+    assert_eq!(live_note(&f, &sid, "n1").await.content, "use WAL");
+
+    script(&f, &sid, "return await h.ledger({ action: 'pin', note_id: 'n1' })").await;
+    assert!(live_note(&f, &sid, "n1").await.is_pinned);
+
+    let deleted = script(&f, &sid, "return await h.ledger({ action: 'delete', note_id: 'n1' })").await;
+    assert_eq!(deleted["deleted"], true);
+    // A revoked note does not go into a new window.
+    let note = live_note(&f, &sid, "n1").await;
+    assert_eq!((note.status.as_deref(), note.is_pinned), (Some("revoked"), false));
+    assert_eq!(f.service.ledger_get(json!({ "session_id": sid })).unwrap()["notes"], json!([]));
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_that_the_user_deletes_leaves_the_running_session() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let note = json!({ "session_id": sid, "note_id": "n1", "content": "use WAL", "is_pinned": true });
+    f.service.ledger_update(&f.admin, cmd("add", note)).await.unwrap();
+    assert!(live_note(&f, &sid, "n1").await.is_pinned);
+
+    let delete = json!({ "session_id": sid, "action": "delete", "note_id": "n1" });
+    assert_eq!(f.service.ledger_update(&f.admin, cmd("delete", delete)).await.unwrap()["deleted"], true);
+    let note = live_note(&f, &sid, "n1").await;
+    assert_eq!((note.status.as_deref(), note.is_pinned), (Some("revoked"), false));
+
+    let again = json!({ "session_id": sid, "action": "delete", "note_id": "n1" });
+    assert_eq!(f.service.ledger_update(&f.admin, cmd("again", again)).await.unwrap()["deleted"], false);
 }

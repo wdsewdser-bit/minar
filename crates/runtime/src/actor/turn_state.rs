@@ -641,6 +641,9 @@ pub(super) fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
         ActorCommand::RecordNote { reply, .. } => {
             let _ = reply.send(Err(error));
         }
+        ActorCommand::DeleteNote { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
         ActorCommand::ContextSnapshot { reply } => {
             let _ = reply.send(Err(error));
         }

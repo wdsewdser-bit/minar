@@ -65,11 +65,11 @@ use crate::cache_guard::{
 use crate::early_stop::{EarlyStopContext, EarlyStopDecision, CONTINUE_NOTE};
 use crate::policy::{evaluate_idle_squash_policy, IdleSquashContext, SquashDecision, SquashSkipReason};
 use crate::rewind::{
-    apply_checkpoint_sealed, execute_store_pin_toggle, execute_store_record_note, execute_store_revert,
-    execute_store_rewind_squash, execute_store_skeletal_handoff, execute_store_upsert_hot_files, next_uid,
-    persist_turn_commit_with_notifications, query_tx_writes_and_preflight, CheckpointEntry, ContextRevertMode,
-    NotificationTurnCommit, PinToggleOutcome, ReconstructedSessionContext, RevertOutcome, RevertRequest, RevertTarget,
-    StoreRewindSquashRequest, StoreTurnCommitRequest,
+    apply_checkpoint_sealed, execute_store_delete_note, execute_store_pin_toggle, execute_store_record_note,
+    execute_store_revert, execute_store_rewind_squash, execute_store_skeletal_handoff, execute_store_upsert_hot_files,
+    next_uid, persist_turn_commit_with_notifications, query_tx_writes_and_preflight, CheckpointEntry,
+    ContextRevertMode, NotificationTurnCommit, PinToggleOutcome, ReconstructedSessionContext, RevertOutcome,
+    RevertRequest, RevertTarget, StoreRewindSquashRequest, StoreTurnCommitRequest,
 };
 use crate::slump_guard::{SlumpEscalation, SlumpGuard, SlumpSignal};
 use crate::tier_router::{
