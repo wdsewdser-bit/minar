@@ -75,12 +75,12 @@ pub struct Subscription {
     pub(super) live_deltas: bool,
     pub(super) timeline_v1: bool,
     pub(super) baseline_resumable: bool,
-    /// 子会话视图：跳过不显示的类型，工具输出按需取 / Child view: skip unrendered types, defer tool content.
+    /// The view of a subagent: event types that it does not draw are left out, tool output is read on demand.
     pub(super) child_view: bool,
     pub(super) baseline_parts: Option<BaselineParts>,
     pub(super) live_bases: BTreeMap<String, LiveBase>,
     pub(super) pending: Option<Pending>,
-    /// 回放期间复用的会话序号集合，追上后丢弃 / Session seqs reused while replaying, dropped once caught up.
+    /// Read once per replay, and dropped when it has caught up.
     pub(super) note_seqs: Option<NoteSeqs>,
     pub metrics: ReplayMetrics,
 }
@@ -91,13 +91,12 @@ pub struct Replay {
     pub subscription: Subscription,
 }
 
-/// 实际解码/读取计数与峰值预算，用于有界性回归 / Actual decode/read counts and peak budgets for boundedness regression.
+/// What a subscription has read and sent, for the tests that prove its limits.
 #[derive(Default, Debug)]
 pub struct ReplayMetrics {
     pub rows_read: u64,
-    /// 各次查询 LIMIT 之和：语句要排序，选出多少行就投影多少行。远大于 rows_read 说明每页都在白扫。
-    /// Sum of the LIMITs asked of the statement, which sorts and so projects every row it selects.
-    /// Far above rows_read means each page scans rows it throws away.
+    /// The sum of the limits of all statements. A statement builds every row that it selects, so a number far above
+    /// `rows_read` means that the pages build rows and throw them away.
     pub rows_requested: u64,
     pub decoded_bytes: u64,
     pub peak_page_bytes: usize,
@@ -105,117 +104,105 @@ pub struct ReplayMetrics {
 }
 
 impl Subscription {
+    /// Follows `sessions` and nothing else, with whole events and whole live blocks.
+    pub(super) fn new(sessions: BTreeSet<String>, key: String) -> Self {
+        Self {
+            sessions,
+            global: false,
+            manage: false,
+            key,
+            through: 0,
+            live_deltas: false,
+            timeline_v1: false,
+            baseline_resumable: false,
+            child_view: false,
+            baseline_parts: None,
+            live_bases: BTreeMap::new(),
+            pending: None,
+            note_seqs: None,
+            metrics: ReplayMetrics::default(),
+        }
+    }
+
     pub fn replay_pending(&self) -> bool {
         self.pending.is_some()
     }
 }
 
+impl Pending {
+    /// The events after `after`, up to the cut.
+    pub(super) fn new(mode: Mode, after: u64, cut: u64) -> Self {
+        Self {
+            cut,
+            after,
+            mode,
+            exact_page: false,
+            window: None,
+            events_done: after >= cut,
+            live: VecDeque::new(),
+            part: 0,
+            empty_baseline: false,
+            continued_baseline: false,
+        }
+    }
+}
+
+/// Names what a subscription asked for. A cursor is only good for the same subscription of the same device.
+fn subscription_key(
+    device: &Device,
+    sessions: &BTreeSet<String>,
+    global: bool,
+    options: &SubscribeOptions,
+) -> Result<String> {
+    let form = u8::from(options.timeline_v1) | u8::from(options.compact_baseline) << 1;
+    let parts = json!([sessions, global, [1, form], device.id, device.auth_revision]);
+    Ok(blake3::hash(serde_json::to_string(&parts)?.as_bytes()).to_hex().to_string())
+}
+
 impl Dispatcher {
     pub fn begin(&self, device: &Device, request: Subscribe, options: SubscribeOptions) -> Result<Replay> {
-        let SubscribeOptions { live_deltas, timeline_v1, compact_baseline, baseline_resume } = options;
         device.require(DeviceScope::Read)?;
         if request.session_ids.len() > 500 || request.session_ids.iter().any(|s| s.is_empty() || s == "global") {
             return Err(Error::invalid());
         }
         let sessions: BTreeSet<String> = request.session_ids.into_iter().collect();
-        let key = blake3::hash(
-            serde_json::to_string(&json!([
-                sessions,
-                request.include_global,
-                [1, (if timeline_v1 { 1 } else { 0 }) | (if compact_baseline { 2 } else { 0 })],
-                device.id,
-                device.auth_revision
-            ]))?
-            .as_bytes(),
-        )
-        .to_hex()
-        .to_string();
-        let baseline_resumable = baseline_resume.is_some();
-        let continuation = baseline_resume.and_then(|resume| resume.checkpoint);
+        let key = subscription_key(device, &sessions, request.include_global, &options)?;
         let mut subscription = Subscription {
-            sessions,
             global: request.include_global,
             manage: device.scopes.contains(&DeviceScope::Manage),
-            key: key.clone(),
-            through: 0,
-            live_deltas,
-            timeline_v1,
-            baseline_resumable,
-            child_view: false,
-            baseline_parts: (compact_baseline && request.mode == "baseline").then(BaselineParts::default),
-            live_bases: BTreeMap::new(),
-            pending: None,
-            note_seqs: None,
-            metrics: ReplayMetrics::default(),
+            live_deltas: options.live_deltas,
+            timeline_v1: options.timeline_v1,
+            baseline_resumable: options.baseline_resume.is_some(),
+            baseline_parts: (options.compact_baseline && request.mode == "baseline").then(BaselineParts::default),
+            ..Subscription::new(sessions, key.clone())
         };
-        // A new subscription always takes a fresh durable cut (outside Dispatcher::state lock).
-        let (h, floor) = self.cut(true)?;
-        // 先验证切点/游标，验证通过前不读取任何事件正文 / Validate cut/cursor before reading any event bodies.
-        let (mode, after) = match request.mode.as_str() {
-            "baseline" => {
-                if request.cursor.is_some() {
-                    return Err(Error::invalid());
-                }
-                let after = if let Some(cp) = &continuation {
-                    let proof = blake3::Hash::from_hex(&cp.proof).map_err(|_| Error::invalid())?;
-                    if self.sign_baseline(&key, cp) != proof || cp.cut > h {
-                        return Err(Error::rpc(-32011, "RESET_REQUIRED"));
-                    }
-                    if cp.after < floor.saturating_sub(1) {
-                        return Err(Error::rpc(-32012, "CURSOR_EXPIRED"));
-                    }
-                    cp.after
-                } else {
-                    0
-                };
-                (Mode::Baseline, after)
+        let checkpoint = options.baseline_resume.and_then(|resume| resume.checkpoint);
+        // Check the position before any event is read, against a cut of its own.
+        let (head, floor) = self.cut(true)?;
+        let (mode, after) = match (request.mode.as_str(), request.cursor, &checkpoint) {
+            ("baseline", None, None) => (Mode::Baseline, 0),
+            ("baseline", None, Some(checkpoint)) => {
+                (Mode::Baseline, self.position_of_checkpoint(&key, checkpoint, head, floor)?)
             }
-            "resume" => {
-                if continuation.is_some() {
-                    return Err(Error::invalid());
-                }
-                let c = request.cursor.ok_or_else(Error::invalid)?;
-                if c.subscription_key != key || c.log_epoch != self.log_epoch {
-                    return Err(Error::rpc(-32011, "RESET_REQUIRED"));
-                }
-                let n = decimal(&c.gseq)?;
-                if n > h {
-                    return Err(Error::rpc(-32013, "CURSOR_AHEAD"));
-                }
-                if n < floor.saturating_sub(1) {
-                    return Err(Error::rpc(-32012, "CURSOR_EXPIRED"));
-                }
-                (Mode::Resume, n)
-            }
+            ("resume", Some(cursor), None) => (Mode::Resume, self.position_of_cursor(&key, &cursor, head, floor)?),
             _ => return Err(Error::invalid()),
         };
-        let window = if let Some(cp) = &continuation {
-            cp.window
-        } else if timeline_v1 && mode == Mode::Baseline && subscription.sessions.len() == 1 {
-            let session = subscription.sessions.first().expect("one session");
-            self.store.read_with(|c| part_packing::recent_window(c, session, h, true, RECENT_TURNS))?
-        } else {
-            None
-        };
         subscription.through = after;
-        // Retain the durable cut, but refresh ephemeral live snapshots on a new socket.
-        let live = {
-            let state = self.state.lock().expect("dispatcher");
-            Self::freeze_live(&state, &subscription, false)?
-        };
-        let cut = continuation.as_ref().map_or(h, |cp| cp.cut);
-        subscription.pending = Some(Pending {
-            cut,
-            after,
-            mode,
-            exact_page: false,
-            window,
-            events_done: after == cut,
-            live,
-            part: continuation.as_ref().map_or(0, |cp| cp.next_part),
-            empty_baseline: mode == Mode::Baseline,
-            continued_baseline: continuation.is_some(),
-        });
+        let mut pending = Pending::new(mode, after, checkpoint.as_ref().map_or(head, |checkpoint| checkpoint.cut));
+        pending.empty_baseline = mode == Mode::Baseline;
+        if let Some(checkpoint) = &checkpoint {
+            pending.window = checkpoint.window;
+            pending.part = checkpoint.next_part;
+            pending.continued_baseline = true;
+        } else if options.timeline_v1 && mode == Mode::Baseline && subscription.sessions.len() == 1 {
+            let session = subscription.sessions.first().expect("one session");
+            pending.window =
+                self.store.read_with(|c| part_packing::recent_window(c, session, head, true, RECENT_TURNS))?;
+        }
+        // The cut of a checkpoint stays, but a new connection starts with the live blocks of now.
+        pending.live = Self::freeze_live(&self.state.lock().expect("dispatcher"), &subscription, false)?;
+        let cut = pending.cut;
+        subscription.pending = Some(pending);
         let notifications = self.advance(&mut subscription)?;
         Ok(Replay {
             acceptance: json!({"subscription_key":key,"mode":request.mode,"cut_gseq":cut.to_string()}),
@@ -224,8 +211,47 @@ impl Dispatcher {
         })
     }
 
-    pub(super) fn sign_baseline(&self, subscription_key: &str, cp: &BaselineCheckpoint) -> blake3::Hash {
-        let data = json!([subscription_key, cp.cut, cp.after, cp.next_part, cp.window]).to_string();
+    fn position_of_cursor(&self, key: &str, cursor: &Cursor, head: u64, floor: u64) -> Result<u64> {
+        if cursor.subscription_key != key || cursor.log_epoch != self.log_epoch {
+            return Err(Error::rpc(-32011, "RESET_REQUIRED"));
+        }
+        let after = decimal(&cursor.gseq)?;
+        if after > head {
+            return Err(Error::rpc(-32013, "CURSOR_AHEAD"));
+        }
+        if after < floor.saturating_sub(1) {
+            return Err(Error::rpc(-32012, "CURSOR_EXPIRED"));
+        }
+        Ok(after)
+    }
+
+    fn position_of_checkpoint(&self, key: &str, checkpoint: &BaselineCheckpoint, head: u64, floor: u64) -> Result<u64> {
+        let proof = blake3::Hash::from_hex(&checkpoint.proof).map_err(|_| Error::invalid())?;
+        if self.sign_baseline(key, checkpoint) != proof || checkpoint.cut > head {
+            return Err(Error::rpc(-32011, "RESET_REQUIRED"));
+        }
+        if checkpoint.after < floor.saturating_sub(1) {
+            return Err(Error::rpc(-32012, "CURSOR_EXPIRED"));
+        }
+        Ok(checkpoint.after)
+    }
+
+    /// The position after the chunk that is about to be sent. The client sends it back as it is: a string, because a
+    /// number in JavaScript cannot hold every event number.
+    pub(super) fn checkpoint(&self, key: &str, pending: &Pending) -> Result<String> {
+        let mut checkpoint = BaselineCheckpoint {
+            cut: pending.cut,
+            after: pending.after,
+            next_part: pending.part + 1,
+            window: pending.window,
+            proof: String::new(),
+        };
+        checkpoint.proof = self.sign_baseline(key, &checkpoint).to_hex().to_string();
+        Ok(serde_json::to_string(&checkpoint)?)
+    }
+
+    fn sign_baseline(&self, key: &str, cp: &BaselineCheckpoint) -> blake3::Hash {
+        let data = json!([key, cp.cut, cp.after, cp.next_part, cp.window]).to_string();
         blake3::keyed_hash(&self.baseline_signing_key, data.as_bytes())
     }
 }
