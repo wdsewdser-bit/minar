@@ -25,7 +25,7 @@ pub(super) async fn start(
         }
         _ => provider.prepare_with_capability_table(request, &plan.cap_table)?,
     };
-    let prompt = wire_system_prompt(&wire.payload);
+    let prompt = harness_providers::wire_system_prompt(&wire.payload);
     crate::cache_keepalive::set_wire_ttl(&plan.entry.kind, &mut wire.payload, plan.keeper_policy.ttl_secs);
     if wire.payload.get("max_output_tokens").is_some() {
         wire.payload["store"] = json!(false);

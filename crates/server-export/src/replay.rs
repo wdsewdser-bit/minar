@@ -66,6 +66,34 @@ pub struct BaselineResume {
     pub checkpoint: Option<BaselineCheckpoint>,
 }
 
+/// What the client of a subscription understands beyond whole events and whole live blocks.
+#[derive(Default)]
+pub struct SubscribeOptions {
+    /// A live block that grows is sent as its new end.
+    pub live_deltas: bool,
+    /// The baseline of a single session starts at its last turns; older ones are read as history.
+    pub timeline_v1: bool,
+    /// The stream parts of a finished message are joined in a baseline.
+    pub compact_baseline: bool,
+    /// The client can go on with a baseline that was cut off.
+    pub baseline_resume: Option<BaselineResume>,
+}
+
+/// Which events of a session [`Dispatcher::history_page`] reads, and in which form.
+#[derive(Clone, Copy, Default)]
+pub struct HistoryRequest<'a> {
+    pub session: &'a str,
+    /// Session numbers, both exclusive.
+    pub after: u64,
+    pub before: Option<u64>,
+    pub limit: usize,
+    pub timeline_v1: bool,
+    /// Start at the last turns before `before` instead of at `after`.
+    pub recent: bool,
+    /// The view of a subagent's session: event types it does not draw are left out, tool output is read on demand.
+    pub child_view: bool,
+}
+
 // Only a frozen page needs to retain a whole block. After it is sent, the
 // revision and two UTF-8 byte boundaries are sufficient for append deltas.
 struct LiveBase {
@@ -128,9 +156,27 @@ struct ContentCursor {
     text: String,
 }
 
+/// How far the event log went when it was read last, for everybody who polls.
+struct Cut {
+    generation: u64,
+    read_at: std::time::Instant,
+    high: u64,
+    floor: u64,
+}
+
 struct State {
     live: BTreeMap<String, Arc<LiveFrame>>,
-    cut: Option<(u64, std::time::Instant, u64, u64)>,
+    cut: Option<Cut>,
+}
+
+impl State {
+    /// A slow reader can arrive after a faster one that read later. With its older cut the next poll of the others would
+    /// find them ahead of the log, and they would have to load everything again.
+    fn remember_cut(&mut self, cut: Cut) {
+        if self.cut.as_ref().is_none_or(|known| known.high <= cut.high) {
+            self.cut = Some(cut);
+        }
+    }
 }
 #[derive(Clone)]
 pub struct Dispatcher {
@@ -418,11 +464,7 @@ impl Dispatcher {
 
     // Only the bridge calls this with append-only, consecutive turn state.
     // A reader still holding a frozen page gets its own immutable revision.
-    pub fn append_live(&self, session: &str, id: &str, rev: u64, text: &str, reasoning: &str) -> Result<()> {
-        self.append_live_with_meta(session, id, rev, text, reasoning, None, None)
-    }
-
-    pub fn append_live_with_meta(
+    pub fn append_live(
         &self,
         session: &str,
         id: &str,
@@ -568,13 +610,11 @@ impl Dispatcher {
     fn cut(&self, force_fresh: bool) -> Result<(u64, u64)> {
         let generation = self.store.write_generation();
         let active: Vec<_> = {
-            let mut state = self.state.lock().expect("dispatcher");
-            if force_fresh {
-                state.cut = None;
-            } else if let Some((version, at, high, floor)) = state.cut {
+            let state = self.state.lock().expect("dispatcher");
+            if let Some(cut) = state.cut.as_ref().filter(|_| !force_fresh) {
                 // Also refresh occasionally for writers on independent connections.
-                if version == generation && at.elapsed() < std::time::Duration::from_secs(2) {
-                    return Ok((high, floor));
+                if cut.generation == generation && cut.read_at.elapsed() < std::time::Duration::from_secs(2) {
+                    return Ok((cut.high, cut.floor));
                 }
             }
             state.live.values().map(|b| (b.session_id.clone(), b.message_id.clone())).collect()
@@ -603,7 +643,7 @@ impl Dispatcher {
         for id in retired {
             state.live.remove(&id);
         }
-        state.cut = Some((generation, std::time::Instant::now(), h, floor));
+        state.remember_cut(Cut { generation, read_at: std::time::Instant::now(), high: h, floor });
         Ok((h, floor))
     }
     fn freeze_live(state: &State, subscription: &Subscription, changed: bool) -> Result<VecDeque<Arc<LiveFrame>>> {
@@ -621,23 +661,8 @@ impl Dispatcher {
         }
         Ok(out)
     }
-    pub fn begin(&self, device: &Device, request: Subscribe) -> Result<Replay> {
-        self.begin_with_live_deltas(device, request, false)
-    }
-
-    pub fn begin_with_live_deltas(&self, device: &Device, request: Subscribe, live_deltas: bool) -> Result<Replay> {
-        self.begin_with_timeline(device, request, live_deltas, false, false, None)
-    }
-
-    pub fn begin_with_timeline(
-        &self,
-        device: &Device,
-        request: Subscribe,
-        live_deltas: bool,
-        timeline_v1: bool,
-        compact_baseline: bool,
-        baseline_resume: Option<BaselineResume>,
-    ) -> Result<Replay> {
+    pub fn begin(&self, device: &Device, request: Subscribe, options: SubscribeOptions) -> Result<Replay> {
+        let SubscribeOptions { live_deltas, timeline_v1, compact_baseline, baseline_resume } = options;
         device.require(DeviceScope::Read)?;
         if request.session_ids.len() > 500 || request.session_ids.iter().any(|s| s.is_empty() || s == "global") {
             return Err(Error::invalid());
@@ -1058,21 +1083,9 @@ impl Dispatcher {
         Ok(json!({"text": &text[offset..end], "next_offset": (end < text.len()).then_some(end)}))
     }
 
-    pub fn history_page(&self, session: &str, after: u64, before: Option<u64>, limit: usize) -> Result<Value> {
-        self.history_page_with_window(session, after, before, limit, false, false, false)
-    }
-
     /// A read-only timeline page with the same byte budget and projections as baseline replay.
-    pub fn history_page_with_window(
-        &self,
-        session: &str,
-        after: u64,
-        before: Option<u64>,
-        limit: usize,
-        timeline_v1: bool,
-        recent: bool,
-        child_view: bool,
-    ) -> Result<Value> {
+    pub fn history_page(&self, request: HistoryRequest<'_>) -> Result<Value> {
+        let HistoryRequest { session, after, before, limit, timeline_v1, recent, child_view } = request;
         let (through, after, cut, earlier) = self
             .store
             .read_with(|c| {
@@ -1437,5 +1450,20 @@ impl Dispatcher {
             });
         }
         self.advance(sub)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_older_cut_does_not_replace_a_newer_one() {
+        let cut = |high| Cut { generation: 1, read_at: std::time::Instant::now(), high, floor: 0 };
+        let mut state = State { live: BTreeMap::new(), cut: None };
+        for (arrives, known) in [(7, 7), (5, 7), (7, 7), (9, 9)] {
+            state.remember_cut(cut(arrives));
+            assert_eq!(state.cut.as_ref().unwrap().high, known);
+        }
     }
 }

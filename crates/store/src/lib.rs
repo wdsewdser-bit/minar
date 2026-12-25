@@ -32,6 +32,7 @@ use thiserror::Error;
 pub use blobs::{is_bare_blake3_hex, is_valid_disk_blob, BlobRecord, BlobStorageKind, INLINE_BLOB_THRESHOLD};
 pub use cached_sql::CachedSql;
 pub use commands::{AppendEventRequest, AppendEventResult, CommandOutcome, IdempotentCommand};
+pub use disk_space::{volume_space, VolumeSpace};
 pub use event_links::{link_event_blob_in_tx, link_event_blobs_in_tx};
 pub use evidence::{
     EvidenceAnchor, EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice,

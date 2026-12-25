@@ -86,6 +86,7 @@ pub(crate) struct NativeBaseline {
     wire: WireRequest,
 }
 
+#[derive(Default)]
 pub(crate) struct State {
     pub(crate) hot_probes: crate::HotWriteGate,
     pub parents: Mutex<HashMap<String, ParentTurnSnapshot>>,
@@ -100,7 +101,6 @@ pub(crate) struct State {
     pub status: Mutex<HashMap<String, Value>>,
     pub subagents: Mutex<HashMap<String, usize>>,
     pub active_subagents: Mutex<HashSet<String>>,
-    pub claude_verified: std::sync::atomic::AtomicBool,
 }
 impl State {
     pub(crate) fn remember_native(&self, sid: String, registration: Arc<ProviderRegistration>, wire: WireRequest) {
@@ -117,27 +117,6 @@ impl State {
     }
 }
 
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            hot_probes: Default::default(),
-            settings: Default::default(),
-            native: Default::default(),
-            status: Default::default(),
-            subagents: Default::default(),
-            active_subagents: Default::default(),
-            parents: Default::default(),
-            children: Default::default(),
-            child_parents: Default::default(),
-            child_notices: Default::default(),
-            child_tasks: Default::default(),
-            child_task_gens: Default::default(),
-            // Haiku 5.5 acceptance 2026-11-17: original unchanged, read=43873/write=0,
-            // next real read=43877. No private interface or original-session writes.
-            claude_verified: std::sync::atomic::AtomicBool::new(true),
-        }
-    }
-}
 /// Rewrite only Anthropic wire cache markers, never nested application data.
 pub(crate) fn set_wire_ttl(kind: &str, payload: &mut Value, ttl: u64) {
     if kind != "anthropic" || !matches!(ttl, 300 | 3600) {
@@ -855,11 +834,6 @@ impl ProviderRegistry {
             p.blocked_reason = Some("Claude SDK 仅支持 5m/1h 请求 TTL".into());
         }
         if kind.starts_with("claude")
-            && !self.cache_keepalive.claude_verified.load(std::sync::atomic::Ordering::Acquire)
-        {
-            p.blocked_reason = Some("Claude 分叉保活尚未通过三项真实验收".into());
-        }
-        if kind.starts_with("claude")
             && self
                 .claude_bridge()
                 .is_some_and(|bridge| bridge.channel() == harness_providers::ClaudeChannel::InteractiveCli)
@@ -898,8 +872,14 @@ impl ProviderRegistry {
         }
         p
     }
+    /// The view of a finished child shows why its keeper stopped. That answer goes when there are too many of them.
     pub(crate) fn keeper_status(&self, session: &SessionId, status: Value) {
-        self.cache_keepalive.status.lock().expect("cache status").insert(session.as_str().into(), status);
+        const KEPT: usize = 1_000;
+        let mut states = self.cache_keepalive.status.lock().expect("cache status");
+        if states.len() >= KEPT {
+            states.retain(|_, state| state["state"] != "stopped");
+        }
+        states.insert(session.as_str().into(), status);
     }
     /// 订阅通道且会话有待唤醒 quota_wait 时，返回距唤醒（重置+90s）的秒数；按量通道恒为 None。
     /// Seconds until the session's pending subscription quota wake; always None for metered API providers.

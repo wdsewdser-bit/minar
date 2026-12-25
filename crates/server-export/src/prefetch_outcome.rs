@@ -289,21 +289,6 @@ pub enum Verdict {
     Miss,
 }
 
-impl Verdict {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::CoveredUsed => "covered_used",
-            Self::Unused => "unused",
-            Self::RedundantRead => "redundant_read",
-            Self::Miss => "miss",
-        }
-    }
-
-    pub fn is_covered(self) -> bool {
-        matches!(self, Self::CoveredUsed)
-    }
-}
-
 /// 一个被预取文件的切片、实际读取、判定与证据 / Slices, reads, verdict and evidence.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct FileOutcome {
@@ -375,14 +360,8 @@ pub struct OutcomeReport {
 }
 
 impl OutcomeReport {
-    /// 事件载荷；runtime_bridge 在回合结束写入 event 表。
-    /// Event payload written to the event table at turn end by runtime_bridge.
-    pub fn payload(&self, input_id: &str, run_id: &str, turn_status: &str) -> Value {
-        self.payload_with_meta(input_id, run_id, turn_status, None)
-    }
-
-    /// 带预取模式和子代理元数据（耗时、token、超时标记）的事件载荷。
-    pub fn payload_with_meta(
+    /// The event that the end of a turn stores. `meta` says how the prefetch itself went: its mode, time and tokens.
+    pub fn payload(
         &self,
         input_id: &str,
         run_id: &str,
@@ -962,7 +941,7 @@ mod tests {
         assert_eq!(report.files[0].verdict, Verdict::Miss);
         assert_eq!(report.files[0].whole_file_reads, 1);
         assert_eq!(report.whole_file_reads, 1);
-        let payload = report.payload("inp_1", "run_1", "succeeded");
+        let payload = report.payload("inp_1", "run_1", "succeeded", None);
         assert_eq!(payload["schema_version"], 2);
         assert_eq!(payload["whole_file_reads"], 1);
         assert!(payload["notes"][0].as_str().unwrap().contains("whole_file_read"));
@@ -1061,7 +1040,7 @@ mod tests {
         assert_eq!(report.counts.covered, 1);
         assert_eq!(report.counts.covered_used, 1);
         assert_eq!(report.counts.unused, 1);
-        let payload = report.payload("inp_9", "run_9", "succeeded");
+        let payload = report.payload("inp_9", "run_9", "succeeded", None);
         assert_eq!(payload["schema_version"], 2);
         assert_eq!(payload["counts"]["covered"], 1);
         assert_eq!(payload["counts"]["covered_used"], 1);

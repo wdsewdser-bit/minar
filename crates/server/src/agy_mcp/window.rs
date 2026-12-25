@@ -858,7 +858,8 @@ pub(crate) struct WindowTurn {
     child: bool,
     budget_exhausted: std::sync::atomic::AtomicBool,
     exhausted_rollovers: AtomicU64,
-    state: tokio::sync::Mutex<State>,
+    /// Shared by the controllers of one turn: a tool call may still use the old one when a new one takes over.
+    state: Arc<tokio::sync::Mutex<State>>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -941,7 +942,7 @@ impl WindowTurn {
             child: saved.child,
             budget_exhausted: saved.budget_exhausted.into(),
             exhausted_rollovers: saved.exhausted_rollovers.into(),
-            state: tokio::sync::Mutex::new(saved.state),
+            state: Arc::new(tokio::sync::Mutex::new(saved.state)),
         }
     }
 }
@@ -1019,7 +1020,7 @@ impl WindowTurn {
             child: false,
             budget_exhausted: false.into(),
             exhausted_rollovers: 0.into(),
-            state: tokio::sync::Mutex::new(state),
+            state: Arc::new(tokio::sync::Mutex::new(state)),
         }
     }
 
@@ -1096,7 +1097,7 @@ impl WindowTurn {
             rollover_budget: None,
             budget_exhausted: false.into(),
             exhausted_rollovers: 0.into(),
-            state: tokio::sync::Mutex::new(State { window, ..State::default() }),
+            state: Arc::new(tokio::sync::Mutex::new(State { window, ..State::default() })),
         })
     }
 
@@ -1115,16 +1116,19 @@ impl WindowTurn {
         if let Ok(Some(native)) = self.store.read_with(|c| Ok(c.query_row(
             "SELECT json_extract(payload_json,'$.new_native_session') FROM event WHERE stream_id=?1 AND run_id=?2 AND type=?3 ORDER BY seq DESC LIMIT 1",
             (&self.session,&self.run,API_WINDOW), |r| r.get::<_, String>(0)).ok())) {
-            self.state.get_mut().window.native = native;
+            self.own_state().window.native = native;
         }
         self
     }
 
-    /// Keep counters when the controller is rebuilt within one run (for example a new model limit).
+    /// The state of a controller that nobody else uses yet.
+    fn own_state(&mut self) -> &mut State {
+        Arc::get_mut(&mut self.state).expect("a new controller shares its state with nobody").get_mut()
+    }
+
+    /// Keeps the counters when the controller is rebuilt within one turn, for example for a new limit of the model.
     pub(super) fn inherit(mut self, previous: &Self) -> Self {
-        if let Ok(state) = previous.state.try_lock() {
-            *self.state.get_mut() = state.clone();
-        }
+        self.state = Arc::clone(&previous.state);
         self
     }
 
@@ -1307,7 +1311,7 @@ impl WindowTurn {
         if budget.is_some() {
             // A provider step can be relaunched within the same actor turn. Only
             // durable commits count; a rejected candidate consumes no budget.
-            self.state.get_mut().rollovers = self
+            self.own_state().rollovers = self
                 .store
                 .read_with(|c| {
                     Ok(c.query_row(
@@ -1506,6 +1510,15 @@ impl WindowTurn {
         Ok(wake)
     }
 
+    /// Where a window belongs. The page shows the advice of an API window. The one of a Claude window is for the model.
+    fn source(&self) -> &'static str {
+        if self.in_turn {
+            "api"
+        } else {
+            "claude_sdk"
+        }
+    }
+
     fn event(&self, kind: &str, value: Value) -> Result<u64, String> {
         commit_event(&self.dispatcher, &self.session, kind, Some(&self.run), value, None, auth::now_ms())
             .map_err(|e| e.to_string())
@@ -1638,7 +1651,7 @@ impl WindowTurn {
             if model_requested {
                 let _ = self.event(
                     "context.handoff_rejected",
-                    json!({"source":"claude_sdk","reason":"cooldown",
+                    json!({"source":self.source(),"reason":"cooldown",
                     "native":window.native,"current_usage_tokens":window.tokens,
                     "remaining_tokens":tokens,"remaining_requests":requests}),
                 );
@@ -1675,7 +1688,7 @@ impl WindowTurn {
         let message = format!("Cost checkpoint: {} input tokens. If substantial work remains and this is a safe boundary, consider context(action:new) to reduce repeated input. Keep this window if close to done or exact context matters.", window.tokens);
         self.event(
             "context.handoff_advised",
-            json!({"level":"cost","source":"claude_sdk","native":window.native,
+            json!({"level":"cost","source":self.source(),"native":window.native,
             "current_usage_tokens":window.tokens,"effective_limit":self.limit,"message":message}),
         )
         .ok()?;
@@ -1785,11 +1798,10 @@ impl WindowTurn {
         } else if level > window.notified {
             if level == 3 {
                 let message = reminder(level, window.tokens, self.limit, true);
-                let source = if self.in_turn { "api" } else { "claude_sdk" };
                 if self
                     .event(
                         "context.handoff_advised",
-                        json!({"level":"force","source":source,"native":window.native,
+                        json!({"level":"force","source":self.source(),"native":window.native,
                     "current_usage_tokens":window.tokens,"effective_limit":self.limit,"message":message}),
                     )
                     .is_ok()

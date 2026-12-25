@@ -73,62 +73,6 @@ fn eligible_provider(row: &MsgRow) -> Option<String> {
     (!is_claude(p)).then(|| p.to_owned())
 }
 
-/// Extract only the system/developer text actually present on a prepared API wire payload.
-pub fn wire_system_prompt(payload: &Value) -> Option<String> {
-    let mut parts = Vec::new();
-    let mut add = |text: &str| {
-        if !text.is_empty() {
-            parts.push(text.to_owned());
-        }
-    };
-    if let Some(messages) = payload["messages"].as_array() {
-        for m in messages.iter().filter(|m| m["role"] == "system" || m["role"] == "developer") {
-            if let Some(text) = m["content"].as_str() {
-                add(text);
-            } else if let Some(blocks) = m["content"].as_array() {
-                for b in blocks {
-                    if let Some(text) = b["text"].as_str() {
-                        add(text);
-                    }
-                }
-            }
-        }
-    }
-    if let Some(blocks) = payload["system"].as_array() {
-        for b in blocks {
-            if let Some(text) = b["text"].as_str() {
-                add(text);
-            }
-        }
-    } else if let Some(text) = payload["system"].as_str() {
-        add(text);
-    }
-    if let Some(blocks) = payload.pointer("/systemInstruction/parts").and_then(Value::as_array) {
-        for b in blocks {
-            if let Some(text) = b["text"].as_str() {
-                add(text);
-            }
-        }
-    }
-    if let Some(input) = payload["input"].as_array() {
-        for m in input.iter().filter(|m| m["role"] == "system" || m["role"] == "developer") {
-            if let Some(text) = m["content"].as_str() {
-                add(text);
-            } else if let Some(blocks) = m["content"].as_array() {
-                for b in blocks {
-                    if let Some(text) = b["text"].as_str() {
-                        add(text);
-                    }
-                }
-            }
-        }
-    }
-    if let Some(text) = payload["instructions"].as_str() {
-        add(text);
-    }
-    (!parts.is_empty()).then(|| parts.join("\n\n"))
-}
-
 pub fn iso(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
     let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
@@ -1043,7 +987,7 @@ mod tests {
         let (_tmp, store, _dispatcher) = export_fixture();
         let sid = "parent";
         let run = "parent-run";
-        let prompt = wire_system_prompt(&json!({"system":[{"type":"text","text":"follow real rules"}]})).unwrap();
+        let prompt = "follow real rules";
         append_test_event(
             &store,
             sid,
@@ -1052,11 +996,10 @@ mod tests {
             json!({"backend":"test","model":"one","tier":"low"}),
             1_600_000_000_000,
         );
-        record_test_system_prompt(&store, sid, run, "step-1", &prompt);
+        record_test_system_prompt(&store, sid, run, "step-1", prompt);
         metered_reply(&store, sid, run, "step-1", 7, "first");
-        record_test_system_prompt(&store, sid, run, "step-2", &prompt);
-        let second = wire_system_prompt(&json!({"instructions":"new instructions"})).unwrap();
-        record_test_system_prompt(&store, sid, run, "step-3", &second);
+        record_test_system_prompt(&store, sid, run, "step-2", prompt);
+        record_test_system_prompt(&store, sid, run, "step-3", "new instructions");
         metered_reply(&store, sid, run, "step-2", 8, "second");
         let doc = store
             .read_with(|db| {
@@ -1076,9 +1019,9 @@ mod tests {
             steps.iter().map(|s| s["source"].as_str().unwrap()).collect::<Vec<_>>(),
             ["system", "agent", "system", "agent"]
         );
-        assert!(crate::makefun_deliver::carries_system_prompt(doc.to_string().as_bytes()));
+        assert!(crate::makefun::deliver::carries_system_prompt(doc.to_string().as_bytes()));
         let old = input();
-        assert!(!crate::makefun_deliver::carries_system_prompt(build_atif(&old).unwrap().to_string().as_bytes()));
+        assert!(!crate::makefun::deliver::carries_system_prompt(build_atif(&old).unwrap().to_string().as_bytes()));
     }
 
     #[test]

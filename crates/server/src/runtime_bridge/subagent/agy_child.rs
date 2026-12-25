@@ -19,11 +19,13 @@ impl SessionToolRunner {
             }
             Err(error) => return api::Report::error(error),
         }
+        let mcp = registry.agy_mcp();
+        if let Err(error) = mcp.register_session(child_id, self.workspace_root.clone(), Arc::new(runner)) {
+            return api::Report::error(error.to_string());
+        }
         let run_id = format!("{child_id}-run-{}", dispatch.run_seq);
         self.record_agy_start(&dispatch, &run_id);
 
-        let mcp = registry.agy_mcp();
-        mcp.register_session(child_id, self.workspace_root.clone(), Arc::new(runner));
         let vision = registry.get_provider(&dispatch.route.provider_id).is_some_and(|entry| {
             let through_gateway = entry.kind == "agy" && registry.session_agy_gateway_enabled(&self.session_id);
             let model = &dispatch.route.model_id;
