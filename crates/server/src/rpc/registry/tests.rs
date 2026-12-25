@@ -13,7 +13,7 @@ async fn a_server_without_a_runtime_offers_only_what_it_can_answer() {
     for method in rest.filter(|name| *name != "initialize") {
         let error = dispatch(&server, &admin, method, json!({})).await.unwrap_err();
         // The client reads both: this code with another message is an ordinary error.
-        assert_eq!((error.code, error.message.as_ref()), (-32007, "CAPABILITY_UNSUPPORTED"), "{method}");
+        assert_eq!((error.code, error.message), (-32007, "CAPABILITY_UNSUPPORTED"), "{method}");
         refused += 1;
     }
     assert!(refused > 50, "{refused}");
