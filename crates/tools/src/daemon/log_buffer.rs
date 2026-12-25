@@ -246,3 +246,40 @@ pub(super) fn copy_to_ring(pipe: &mut dyn Read, stream: LogStream, ring: &LogRin
     }
     finish_log_bytes(&mut pending, stream, ring, max_line_bytes);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is kept of this output when a line may have `max_line_bytes`.
+    fn kept(output: &[u8], capacity: usize, max_line_bytes: usize) -> LogRingBuffer {
+        let ring = LogRingBuffer::new(capacity).unwrap();
+        copy_to_ring(&mut &output[..], LogStream::Stdout, &ring, max_line_bytes);
+        ring
+    }
+
+    #[test]
+    fn the_last_lines_are_kept_and_the_others_counted() {
+        let output: String = (1..=45).map(|n| format!("line {n}\r\n")).collect();
+        let (lines, total, dropped, truncated) = kept(output.as_bytes(), 10, 1000).tail(Some(50));
+        assert_eq!((lines.len(), total, dropped, truncated), (10, 45, 35, true));
+        assert_eq!((lines[0].text.as_str(), lines[9].text.as_str()), ("line 36", "line 45"));
+        assert!(LogRingBuffer::new(0).is_err());
+    }
+
+    #[test]
+    fn a_long_line_is_split_between_characters() {
+        let max = DEFAULT_DAEMON_MAX_LINE_BYTES;
+        // Characters of 1 to 4 bytes over the border, with an end of the line and without.
+        for text in ["x", "é", "中", "🚀"].map(|c| "a".repeat(max - 1) + c + "TAIL") {
+            for output in [text.clone(), format!("{text}\n")] {
+                let (lines, ..) = kept(output.as_bytes(), 10, max).tail(None);
+                assert!(lines.len() == 2 && lines.iter().all(|line| !line.lossy && line.text.len() <= max));
+                assert_eq!(lines.iter().map(|line| line.text.as_str()).collect::<String>(), text);
+            }
+        }
+        // A byte that is no character must not stop the splitting.
+        assert_eq!(utf8_safe_split_index(b"bbb\xffz", 4), 4);
+        assert_eq!(utf8_safe_split_index(&[0x80; 9], 4), 4);
+    }
+}
