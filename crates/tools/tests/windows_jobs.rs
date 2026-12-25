@@ -1200,6 +1200,7 @@ fn r1_item7_bash_truncated_flags_and_store_metadata() {
     assert!(!clean.stdout_truncated);
     assert!(!clean.stderr_truncated);
     assert!(!clean.output.contains("truncated"));
+    assert!(clean.output_ref.is_some() && clean.output_meta_ref.is_none(), "a clean run needs no metadata");
 }
 
 #[test]

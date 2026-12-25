@@ -527,21 +527,22 @@ fn render_bash(
                 output_ref = Some(blob);
             }
         }
-        let meta = json!({
-            "job_id": job_id.as_str(),
-            "output_ref": output_ref,
-            "max_capture_bytes": max_capture_bytes,
-            "stdout_truncated": outcome.stdout_truncated,
-            "stderr_truncated": outcome.stderr_truncated,
-            "stdout_lossy": outcome.stdout.lossy,
-            "stderr_lossy": outcome.stderr.lossy,
-            "cleanup_incomplete": outcome.cleanup_incomplete,
-            "warnings": warnings,
-        });
-        if let Ok(meta_bytes) = serde_json::to_vec(&meta) {
-            if let Ok(blob) = st.put_blob(&meta_bytes, "application/json") {
-                output_meta_ref = Some(blob);
-            }
+        // Only an output that is not the whole truth needs an explanation beside it.
+        let incomplete =
+            !warnings.is_empty() || outcome.stdout.lossy || outcome.stderr.lossy || outcome.cleanup_incomplete;
+        if incomplete {
+            let meta = json!({
+                "job_id": job_id.as_str(),
+                "output_ref": output_ref,
+                "max_capture_bytes": max_capture_bytes,
+                "stdout_truncated": outcome.stdout_truncated,
+                "stderr_truncated": outcome.stderr_truncated,
+                "stdout_lossy": outcome.stdout.lossy,
+                "stderr_lossy": outcome.stderr.lossy,
+                "cleanup_incomplete": outcome.cleanup_incomplete,
+                "warnings": warnings,
+            });
+            output_meta_ref = st.put_blob(meta.to_string().as_bytes(), "application/json").ok();
         }
     }
 
