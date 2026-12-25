@@ -25,11 +25,9 @@ struct Files {
 
 impl Files {
     fn of_the_user() -> Result<Self, KeyStoreError> {
-        // Those of a test are beside the test program, never with those of the user.
         #[cfg(any(test, feature = "test-support"))]
-        if std::env::var_os("HARNESS_HOME").is_none() {
-            let program = std::env::current_exe().map_err(|e| KeyStoreError(e.to_string()))?;
-            return Ok(Self { folder: program.with_file_name("test-credentials") });
+        if let Some(home) = crate::test_home() {
+            return Ok(Self { folder: home.join("credentials") });
         }
         let home = harness_process::harness_home()
             .ok_or_else(|| KeyStoreError("no home folder is known: set HOME or HARNESS_HOME".into()))?;
