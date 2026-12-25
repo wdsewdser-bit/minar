@@ -39,6 +39,19 @@ fn a_job_names_its_call_once_it_runs_in_the_background() {
     assert_eq!(told(true), [json!(["running", null]), json!(["running", "call"]), json!(["succeeded", "call"])]);
 }
 
+/// This is what the end of a session does.
+#[test]
+fn all_jobs_that_still_run_are_cancelled_together() {
+    let registry = JobRegistry::new(None);
+    let tokens = [CancelToken::new(), CancelToken::new(), CancelToken::new()];
+    let [done, ..] =
+        tokens.each_ref().map(|token| registry.register_foreground_job(JobKind::Exec, "work", token.clone()));
+    registry.finish_job(&done, JobState::Succeeded, None, vec![], None);
+    registry.cancel_all();
+    assert!(!registry.cancel(&done), "nothing is left of it to cancel");
+    assert_eq!(tokens.map(|token| token.is_cancelled()), [false, true, true]);
+}
+
 #[test]
 fn durable_job_releases_large_text_but_wait_can_reload_it() {
     let temp = tempfile::tempdir().unwrap();

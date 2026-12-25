@@ -336,10 +336,12 @@ fn keeper_run_code_restores_beside_live_batch_and_shares_write_lease() {
 #[test]
 fn hot_run_code_handoff_requires_an_empty_non_squash_batch() {
     let fx = TestFixture::new();
+    fx.seed_file("src/file", b"a file has no children");
     let store = fx.open_store();
     let mut old = ToolGateway::new(&fx.workspace_root, store.clone(), HarnessFeatures::default());
     let empty = old.begin_batch(BatchOptions { squash_transaction: false, ..BatchOptions::with_two_tier() }).unwrap();
-    assert_eq!(old.hot_empty_batch(), Some(empty));
+    old.write("src/file/child.rs", "x", WriteOptions::default()).unwrap_err();
+    assert_eq!(old.hot_empty_batch(), Some(empty), "a write that failed leaves nothing to settle");
     old.write("src/new.rs", "fn example() {}\n", WriteOptions::default()).unwrap();
     assert_eq!(old.hot_empty_batch(), None, "even a completed write is pending batch settlement");
     old.rollback_batch().unwrap();

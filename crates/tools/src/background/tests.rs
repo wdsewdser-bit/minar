@@ -275,6 +275,9 @@ fn a_service_outlives_its_manager_belongs_to_its_session_and_starts_once() {
     let owner = BackgroundOwner { policy: BackgroundOnSessionEnd::Stop, ..all.data.owner("own") };
     owner.close().unwrap();
     assert!(is_process_alive(pid));
+    // Two servers on one data directory know of each other's services only by the registry.
+    let again = owner.start_daemon(name, "exit 1", &options(true), runs_a_minute());
+    assert!(matches!(again, Err(ToolsError::DaemonAlreadyRunning { .. })), "{again:?}");
 
     let stranger = all.manager(Some("other"));
     assert!(stranger.list().is_empty());

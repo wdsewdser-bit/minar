@@ -69,7 +69,7 @@ impl SyntaxToolRunner for Answer {
 }
 
 /// Correct, but with brackets, quotes or modules that a simple reader stumbles over.
-const CORRECT: [(&str, &str); 10] = [
+const CORRECT: [(&str, &str); 11] = [
     (
         "lifetime.rs",
         "pub struct Holder<'x>(&'x str);\nimpl<'x> Holder<'x> {\n    pub fn get<'a>(&'a self) -> &'a str { \"ok\" }\n}\n",
@@ -81,6 +81,7 @@ const CORRECT: [(&str, &str); 10] = [
     ("comments.js", "f(1); // ( isn't closed\n/* [ /* ( */\n"),
     ("string.js", "const a = 'it\\'s (', b = \"say \\\"[\";\n"),
     ("template.js", "const s = `unclosed ( in template 1`;\n"),
+    ("regex.js", "const open = /[(\"]/.test('(');\n"),
     ("src/lib.rs", "pub mod missing_sub;\npub fn ok() {}\n"),
     ("src/gen.rs", "pub fn g() { let _ = gen { yield 1; }; }\n"),
 ];

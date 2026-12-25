@@ -258,10 +258,12 @@ mod tests {
         let max = DEFAULT_DAEMON_MAX_LINE_BYTES;
         // Characters of 1 to 4 bytes over the border, with an end of the line and without.
         for text in ["x", "é", "中", "🚀"].map(|c| "a".repeat(max - 1) + c + "TAIL") {
-            for output in [text.clone(), format!("{text}\n")] {
-                let (lines, ..) = kept(output.as_bytes(), 10, max).tail(None);
-                assert!(lines.len() == 2 && lines.iter().all(|line| !line.lossy && line.text.len() <= max));
-                assert_eq!(lines.iter().map(|line| line.text.as_str()).collect::<String>(), text);
+            // After a short line the border is no longer at the end of a read, and the long line arrives with its end.
+            for (before, after) in [("", ""), ("", "\n"), ("short\n", "\n")] {
+                let (lines, ..) = kept(format!("{before}{text}{after}").as_bytes(), 10, max).tail(None);
+                let long = &lines[before.lines().count()..];
+                assert!(long.len() == 2 && long.iter().all(|line| !line.lossy && line.text.len() <= max));
+                assert_eq!(long.iter().map(|line| line.text.as_str()).collect::<String>(), text);
             }
         }
         // A byte that is no character must not stop the splitting.

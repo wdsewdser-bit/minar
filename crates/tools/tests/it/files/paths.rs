@@ -66,7 +66,12 @@ fn a_relative_path_is_followed_step_by_step_and_never_out_of_the_workspace() {
 fn a_path_outside_the_workspace_is_refused_with_the_root_and_a_hint() {
     let fx = TestFixture::new();
     let gw = fx.gateway();
-    for bad in ["../outside.txt", "/tmp/claude-0/x/scratchpad/a.txt"] {
+    fx.seed_file("a.txt", b"text");
+    // Whether a share leads into the workspace is not even asked: that is a login at a server that only the path names.
+    // A path by its device is refused by the same rule, and needs no server to show it.
+    let device = format!(r"\\.\{}\a.txt", fx.workspace_root.display());
+    let by_device = cfg!(windows).then_some(device.as_str());
+    for bad in ["../outside.txt", "/tmp/claude-0/x/scratchpad/a.txt"].into_iter().chain(by_device) {
         let err = gw.read(bad, ReadOptions::default()).expect_err("escape must fail");
         assert!(matches!(err, ToolsError::PathEscape { .. }), "{bad}");
         let msg = err.to_string();

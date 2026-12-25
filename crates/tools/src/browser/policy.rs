@@ -252,6 +252,12 @@ mod tests {
             {"action":"click","element":"e1"},
         ]});
         assert_eq!(requested_domains(&args, None).unwrap(), ["example.test"]);
+        for steps in [json!([]), json!(vec![json!({"action":"snapshot"}); 65])] {
+            assert_eq!(
+                requested_domains(&json!({ "steps": steps }), None).unwrap_err(),
+                "browser requires 1..64 steps"
+            );
+        }
     }
 
     #[test]
