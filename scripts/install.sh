@@ -244,8 +244,10 @@ uninstall() {
     launchctl bootout "gui/$(id -u)/dev.minar.server" || true
     rm -f "$AGENT"
   fi
-  users=$(users_of "$ROOT/versions/*")
-  [ -z "$users" ] || fail "Minar still runs (process $users): stop it first"
+  for old in "$ROOT"/versions/*; do
+    users=$(users_of "$old")
+    [ -z "$users" ] || fail "Minar ${old##*/} still runs (process $users): stop it first"
+  done
   for name in harness minar; do if ours "$BIN/$name"; then rm -f "$BIN/$name"; fi; done
   rm -rf "$ROOT/versions" "$ROOT/packages" "$ROOT/current"
   rmdir "$ROOT" 2>/dev/null || true
