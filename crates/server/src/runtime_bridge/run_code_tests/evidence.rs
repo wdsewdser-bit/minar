@@ -57,10 +57,7 @@ async fn session_run_code_host_evidence_slice_enforces_session_ownership_bounds_
             "run_code".into(),
             json!({
                 "code": r#"
-                    const b = await h.bash(
-                        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Write('汉字边界测试-' + ('Z' * 9000))",
-                        { shell: "power_shell" }
-                    );
+                    const b = await h.bash("node -e \"process.stdout.write('汉字边界测试-' + 'Z'.repeat(9000))\"");
                     // "汉" is 0..3, "字" is 3..6. limit=5 snaps back to 3 ("汉").
                     const utf8Slice = await h.evidence_slice({ ref: b.output_ref, offset: 0, limit: 5 });
                     const clippedSlice = await h.evidence_slice({ ref: b.output_ref.blake3, offset: 0, limit: 12000 });

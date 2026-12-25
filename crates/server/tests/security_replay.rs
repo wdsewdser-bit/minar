@@ -2455,14 +2455,15 @@ async fn websocket_frame_limits_secret_handshake_and_send_not_exec() {
         call(&mut ws, "send", "turn.send", json!({"features":{"enable_rationale":false}})).await["error"]["code"],
         -32007
     );
-    // 恰好一 MiB 的合法帧可解析；超一字节拒绝 / Exactly one MiB parses; one byte over is refused.
+    // Exactly one MiB is parsed. One byte more ends the connection, perhaps while the frame is still being sent.
     let base = json!({"jsonrpc":"2.0","id":"limit","method":"unknown","params":{"pad":""}}).to_string();
     let exact = base.replacen("\"pad\":\"\"", &format!("\"pad\":\"{}\"", "x".repeat(1024 * 1024 - base.len())), 1);
     assert_eq!(exact.len(), 1024 * 1024);
     ws.send(Message::text(exact)).await.unwrap();
     assert_eq!(recv(&mut ws).await["error"]["code"], -32601);
-    ws.send(Message::Binary(vec![0; 1024 * 1024 + 1].into())).await.unwrap();
-    let _ = tokio::time::timeout(Duration::from_secs(30), ws.next()).await.unwrap();
+    let _ = ws.send(Message::Binary(vec![0; 1024 * 1024 + 1].into())).await;
+    let answer = tokio::time::timeout(Duration::from_secs(30), ws.next()).await.unwrap();
+    assert!(!matches!(answer, Some(Ok(Message::Text(_) | Message::Binary(_)))), "{answer:?}");
     drop(ws);
     running.stop().await;
 }
