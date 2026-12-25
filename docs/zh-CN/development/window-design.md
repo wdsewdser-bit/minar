@@ -1,4 +1,4 @@
-<!-- source: docs/development/window-design.md d33ce038dd31 -->
+<!-- source: docs/development/window-design.md 28f6f3a9eb79 -->
 
 [English](../../development/window-design.md)
 
