@@ -1,4 +1,4 @@
-<!-- source: docs/development/claude-bridge-protocol.md e14076b3afa6 -->
+<!-- source: docs/development/claude-bridge-protocol.md a8a727bb4ee2 -->
 
 [English](../../development/claude-bridge-protocol.md)
 
@@ -99,8 +99,8 @@
 | 操作 | 允许的状态 | 参数 | 结果 |
 |---|---|---|---|
 | `ping` | 任何状态 | | `pong`、`protocol_version`、`state`、`ts` |
-| `initialize`、`start` | `Closed` | `cwd`、`model`、`system_prompt`、`mcp_servers`、`mcp_config_path`、`session_id`、`transcript_path`、`backup_dir`、`env`、`cli_executable`、`enable_thinking_tail_strip`；都可以不写 | `protocol_version`、`state`、`session_id`、`preferred_transport`、`capabilities`、`selfcheck`、`baseline` |
-| `status`、`capabilities` | 任何状态 | | `state`、`session_id`、`turn_id`、`preferred_transport`、`capabilities`、`selfcheck`、`pending`、`last_turn_summary`、`hot_replace_ready` |
+| `initialize` | `Closed` | `cwd`、`model`、`system_prompt`、`mcp_servers`、`mcp_config_path`、`session_id`、`transcript_path`、`env`、`cli_executable`、`enable_thinking_tail_strip`；都可以不写 | `protocol_version`、`state`、`session_id`、`preferred_transport`、`capabilities`、`selfcheck`、`baseline` |
+| `status` | 任何状态 | | `state`、`session_id`、`turn_id`、`preferred_transport`、`capabilities`、`selfcheck`、`pending`、`last_turn_summary`、`hot_replace_ready` |
 | `send_turn` | `Idle` | 见下文 | `accepted`、`turn_id`、`transport`、`rewind_used`。立刻返回；回答以事件的形式到来 |
 | `rewind` | `Idle` | 和 `send_turn` 一样 | 同上，但 Claude 从最后一个安全点继续 |
 | `steer` | `Requesting`、`Gated` | `content` | `queued`、`transport`、`turn_id` |
@@ -109,9 +109,9 @@
 | `cache_baseline` | `Idle` | `transcript_path` | 以后再次发送同样的开头所需要的内容，或者 `null` |
 | `restore_cache_baseline` | `Idle`，第一轮之前 | `transcript_path`、`recipe`、`mcp_script` | `restored` |
 | `cache_keepalive` | `Idle` | `timeout_ms`（60000） | `usage`、`cost_usd`、`model_usage`、`output_truncated`、`max_output_tokens` |
-| `strip_tail` | `Idle` | `transcript_path`、`session_id`、`backup_dir`、`dry_run` | `changed`、`filePath`、`backupPath`、`strippedBlocks`、`droppedEntries`、`restored` |
+| `strip_tail` | `Idle` | `transcript_path`、`session_id`、`protected_uuids`、`drain_timeout_ms`（2500） | `changed`、`filePath`、`backupPath`、`strippedBlocks`、`droppedEntries`、`restored` |
 | `hot_arm`、`hot_park_wait`、`hot_park_stream`、`hot_fence`、`hot_release`、`hot_terminate` | 一轮进行中 | `deploy_id` 等 | 热更新时使用：让消息在安全点停下，好让新服务接手 |
-| `shutdown`、`stop` | 任何状态 | `reason` | `state`。随后程序结束 |
+| `shutdown` | 任何状态 | `reason` | `state`。随后程序结束 |
 
 `send_turn` 的参数：
 
@@ -119,9 +119,9 @@
 |---|---|
 | `prompt` | 消息，必填 |
 | `session_id`、`transcript_path` | 要继续的 Claude 对话，以及它的文件 |
-| `resume_session_at`、`resume_drops_turn` | 先回到这一条 |
+| `resume_session_at` | 先回到这一条 |
 | `model`、`effort`、`max_thinking_tokens`、`system_prompt`、`env` | 这一轮的设置 |
-| `mcp_servers`、`mcp_config_path`、`allowed_tools` | Claude 可以用的工具 |
+| `mcp_servers`、`mcp_config_path` | Claude 可以用的工具 |
 | `transport` | `sdk` 或 `cli`。不写表示用自检选出的那一个 |
 | `streaming_input` | 让输入一直开着，这样 `steer` 才能加入消息 |
 | `context_handoff`、`input_boundary_endpoint`、`team_updates_endpoint`、`team_resume`、`team_root` | 本机地址和标记，用来在一轮进行中换窗和送达消息 |
@@ -135,7 +135,7 @@
 |---|---|
 | `state_changed` | `from`、`to`、`reason` |
 | `turn_started` | `turn_id`、`transport`、`model`、`rewind_used`、`resume_session_at` |
-| `stream_message` | Claude 发来的一条消息：`system`、`assistant`、`user`、`rate_limit_event`、`control_response` 或 `result` |
+| `stream_message` | Claude 发来的一条消息：`system`、`assistant`、`user`、`stream_event`、`control_response` 或 `result`。服务不读的 `stream_event` 不发送，除非已经有十秒没有发送过别的消息 |
 | `window_handoff` | `session_id`、`previous_session_id`。Claude 在新的对话里继续同一轮 |
 | `window_usage` | `usage`、`rejected_candidate`。这一轮进行中结束的窗口，或者被丢弃的一次尝试，用了多少 token。只用于计数。最后的 `result` 里，`harness_window_result_usage` 是最后一个窗口的用量，`usage` 是总和 |
 | `quota` | 订阅额度 |
@@ -173,7 +173,7 @@ Claude 把以前回答里的思考留在对话文件里，之后的每个请求�
 
 - 只有处于 `Idle`、会话的 CLI 进程已经退出、并且没有未完成的工具调用时才允许。否则桥接程序回答 `STRIP_FORBIDDEN_IN_STATE`。
 - 绝不能和 Claude 写文件同时进行。锁文件只能让这个桥接程序自己的几次删除排队；往文件里追加内容的 CLI 不持有这把锁，所以它挡不住别的程序。
-- 桥接程序先做备份，再在旧文件旁边写一个新文件，然后把两者对调。之后它把结果读回来检查：每一行都必须是有效的 JSON，各条之间的链必须完整，除了思考块什么都不能少。只要有一项不满足，它就恢复备份，并发送 `TAIL_STRIP_VERIFICATION_FAILED_RESTORED`。
+- 桥接程序先在主目录的 `tmp/claude-transcripts` 里做备份，再在旧文件旁边写一个新文件，然后把两者对调。之后它把结果读回来检查：每一行都必须是有效的 JSON，各条之间的链必须完整，除了思考块什么都不能少。只要有一项不满足，它就恢复备份，并发送 `TAIL_STRIP_VERIFICATION_FAILED_RESTORED`。
 
 只有供应商仍然认得对话的开头，删除才划算。所以桥接程序比较两个请求：删除之前的最后一个，和删除之后的第一个。如果第二个从缓存里读到的明显更少，比预期少 740 个 token 以上，就算一次未命中。
 
@@ -189,7 +189,7 @@ Claude 把以前回答里的思考留在对话文件里，之后的每个请求�
 | 类别 | 代码 |
 |---|---|
 | 请求 | `INVALID_JSON`、`INVALID_REQUEST`、`INVALID_ARGUMENT`、`UNKNOWN_OP`、`PROTOCOL_MISMATCH`、`INTERNAL_ERROR` |
-| 状态 | `INVALID_STATE_TRANSITION`、`READER_ALREADY_ACTIVE`、`INVALID_STATE_FOR_STEER`、`INVALID_STATE_FOR_INTERRUPT`、`NO_ACTIVE_INPUT_STREAM`、`NO_ACTIVE_STREAM_TO_INTERRUPT`、`HANDOFF_IN_PROGRESS`、`SESSION_NOT_ACTIVE`、`SESSION_STOPPED` |
+| 状态 | `INVALID_STATE_TRANSITION`、`READER_ALREADY_ACTIVE`、`INVALID_STATE_FOR_STEER`、`INVALID_STATE_FOR_INTERRUPT`、`NO_ACTIVE_INPUT_STREAM`、`NO_ACTIVE_STREAM_TO_INTERRUPT`、`HANDOFF_IN_PROGRESS`、`SESSION_STOPPED` |
 | 启动和回退 | `INITIALIZE_FAILED`、`NO_TRANSPORT_AVAILABLE`、`UNSAFE_EXECUTABLE`、`REWIND_UNAVAILABLE`、`UNSAFE_REWIND_ANCHOR` |
 | 一轮 | `TURN_EXECUTION_FAILED`、`SDK_EOF_WITHOUT_RESULT`、`CLI_EOF_WITHOUT_RESULT`、`CLI_EXITED_NONZERO`、`CONTROL_REQUEST_REJECTED`、`CONTROL_REQUEST_TIMEOUT`、`CHILD_FORCE_KILL_UNCONFIRMED` |
 | 换窗 | `AUTO_HANDOFF_UNAVAILABLE`、`AUTO_HANDOFF_SKIPPED`、`AUTO_HANDOFF_FAILED`、`SAFETY_HANDOFF_UNAVAILABLE`、`SAFETY_HANDOFF_FAILED`、`HANDOFF_PREFIX_TOO_LARGE`、`HANDOFF_COMMIT_UNCERTAIN` |
@@ -202,6 +202,6 @@ Claude 把以前回答里的思考留在对话文件里，之后的每个请求�
 
 | 类别 | 代码 |
 |---|---|
-| 自检 | `SDK_UNAVAILABLE_OR_NO_REWIND`、`CLI_UNAVAILABLE_OR_NO_REWIND`：运行 Claude 的两种方式里，有一种用不了，或者不能回退。`REWIND_UNAVAILABLE_DEGRADED`：两种都不行。`TAIL_STRIP_SELFCHECK_FAILED`、`INTERACTIVE_CLI_DEGRADED` |
+| 自检 | `NODE_TOO_OLD`：这个版本的 Node.js 运行不了 Claude。`SDK_UNAVAILABLE_OR_NO_REWIND`、`CLI_UNAVAILABLE_OR_NO_REWIND`：运行 Claude 的两种方式里，有一种用不了，或者不能回退。`REWIND_UNAVAILABLE_DEGRADED`：两种都不行。`TAIL_STRIP_SELFCHECK_FAILED`、`INTERACTIVE_CLI_DEGRADED` |
 | 一轮 | `CLI_NON_JSON_STDOUT`、`BATCH_TRANSCRIPT_UNCONFIRMED`、`IN_TURN_HANDOFF_UNAVAILABLE`、`INTERRUPT_CONTROL_REJECTED`、`INTERRUPT_CONTROL_TIMEOUT`、`CHILD_KILL_TIMEOUT_FORCE_TREE`、`ULTRA_OFFER_FAILED`、`ULTRA_SENT_UNCONFIRMED` |
 | Tail strip | `TAIL_STRIP_CACHE_MISS_DEGRADED`、`TAIL_STRIP_RESTORED`、`TAIL_STRIP_VERIFICATION_FAILED_RESTORED`、`TAIL_STRIP_RESTORE_SKIPPED_CONCURRENT_APPEND`、`TAIL_STRIP_CONCURRENT_MODIFICATION` |

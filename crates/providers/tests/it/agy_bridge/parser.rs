@@ -9,7 +9,7 @@ use crate::support::turn_events::usage;
 
 #[test]
 fn recorded_turns_give_text_thinking_and_the_usage_of_both_buckets() {
-    let lean = read_fixture("sanitized/01-lean.jsonl");
+    let lean = read_fixture("answer.jsonl");
     let mut parser = AgyStreamParser::new("gemini-4-hydrogen-low", "1.5.9", None);
     let mut events = Vec::new();
     for line in lean.lines() {
@@ -39,7 +39,7 @@ fn recorded_turns_give_text_thinking_and_the_usage_of_both_buckets() {
     )));
 
     // Argon model maps to agy:argon
-    let think = read_fixture("sanitized/01-think-t1.jsonl");
+    let think = read_fixture("answer-after-thinking.jsonl");
     let mut argon_parser = AgyStreamParser::new("gemini-4-argon-medium", "1.5.9", None);
     let mut argon_events = Vec::new();
     for line in think.lines() {
@@ -58,8 +58,8 @@ fn recorded_turns_give_text_thinking_and_the_usage_of_both_buckets() {
 
 #[test]
 fn maps_call_id_and_restores_call_mcp_tool_for_harness_and_other_servers() {
-    // 1. Real w14d/q4-mcp-skip fixture (ServerName: "ptc")
-    let q4 = read_fixture("w14d/q4-mcp-skip.jsonl");
+    // 1. A recorded call (ServerName: "ptc")
+    let q4 = read_fixture("mcp-call.jsonl");
     let mut parser = AgyStreamParser::new("gemini-4-hydrogen-low", "1.5.9", None);
     let mut events = Vec::new();
     for line in q4.lines() {
@@ -116,7 +116,7 @@ fn maps_call_id_and_restores_call_mcp_tool_for_harness_and_other_servers() {
 
 #[test]
 fn reports_denied_actions_and_tolerates_unknown_events() {
-    for rel in ["w14c/p2-cmd-default.jsonl", "w14c/p3-deny.jsonl", "w14d/q3-mcp-noskip.jsonl"] {
+    for rel in ["command-denied.jsonl", "command-denied-with-error.jsonl", "mcp-call-denied.jsonl"] {
         let raw = read_fixture(rel);
         let mut parser = AgyStreamParser::new("gemini-4-hydrogen-low", "1.5.9", None);
         let mut events = Vec::new();
@@ -192,7 +192,7 @@ fn detects_schema_drift_with_2kb_sample_and_agy_version() {
 
 #[test]
 fn parses_usage_fixture_into_gemini_and_argon_buckets() {
-    let raw = read_fixture("w14p/usage.json");
+    let raw = read_fixture("usage.json");
     let snap = parse_agy_usage_json(&raw).expect("parse usage.json");
     assert_eq!(snap.gemini.bucket_id.as_str(), "agy:gemini");
     let g_5h = snap.gemini.five_hour.as_ref().expect("gemini 5h");

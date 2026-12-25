@@ -1,0 +1,379 @@
+// A turn that may change its context window: it goes on in a new conversation and stays one turn for the host.
+
+import { BridgeError } from "./errors.mjs";
+import { addUsage, declineReason, handoffPrompt, requestSample, transcriptTokens, WindowRejected } from "./handoff.mjs";
+
+const COMMIT_ATTEMPTS = 3;
+const GO_ON_IN_OLD_WINDOW =
+  "Harness could not open a new context window. Continue the previous task in this window from the completed tool results. Do not repeat those calls.";
+// The server gives the other channels the same words; a test there compares them with this file.
+const NEED_LEDGER =
+  "Ledger is stale. Call ledger_append with the latest progress, next_step and edit anchors, then immediately call context(action:new) yourself. Do not leave the switch for the user to confirm.";
+
+const batchContext = (additionalContext) => ({
+  hookSpecificOutput: { hookEventName: "PostToolBatch", additionalContext },
+});
+
+export class WindowedTurn {
+  #session;
+  #p;
+  #window;
+  #isCurrent;
+  #runSegment;
+  #next;
+  #candidate = null; // the plan of a window that the host has not activated yet
+  #usage = { split: false, before: null }; // of the windows that this turn has left
+
+  constructor(session, p, { window, isCurrent, runSegment }) {
+    this.#session = session;
+    this.#p = p;
+    this.#window = window;
+    this.#isCurrent = isCurrent;
+    this.#runSegment = runSegment;
+    this.#next = { ...p, mcpServers: window.servers };
+  }
+
+  #active() {
+    const turn = this.#session.activeTurn;
+    return this.#isCurrent() && turn && !turn.interrupted;
+  }
+
+  async run() {
+    await this.#window.call("enabled").catch(() => {});
+    if (this.#active()) await this.#chooseFirstWindow();
+    while (this.#active()) {
+      const control = new WindowControl(this.#session, {
+        window: this.#window,
+        candidate: this.#candidate,
+        systemPrompt: this.#next.systemPrompt,
+        usage: this.#usage,
+        active: () => this.#active(),
+      });
+      try {
+        await this.#runSegment(this.#next, control);
+        await control.observed;
+      } catch (error) {
+        control.failed = error;
+        if (control.committed || !this.#active()) throw error;
+      } finally {
+        control.letToolsRun(false);
+      }
+      if (!control.committed && control.candidateUsage && this.#isCurrent()) {
+        // The rejected window has already asked the model once. That request is paid too.
+        addToSplit(this.#usage, control.candidateUsage);
+        this.#session.emit("window_usage", { usage: control.candidateUsage, rejected_candidate: true });
+      }
+      if (!this.#active()) return;
+      if (!control.committed) await this.#returnToOldWindow(control);
+      else if (control.proposal) this.#startIn(control.proposal);
+      else return;
+    }
+  }
+
+  #startIn(candidate) {
+    const prompt =
+      candidate.include_images === false ? candidate.prompt : handoffPrompt(candidate.prompt, this.#p.prompt);
+    this.#candidate = candidate;
+    this.#session.activeTurn.windowTransition = true;
+    this.#next = {
+      ...this.#p,
+      mcpServers: this.#window.servers,
+      sessionId: null,
+      resumeSessionAt: null,
+      prompt,
+      streamingInput: true,
+    };
+  }
+
+  /** The window of the last turn, unless the host wants the turn to start in a new one. */
+  async #chooseFirstWindow() {
+    const { sessionId, resumeSessionAt, contextHandoff } = this.#p;
+    if (contextHandoff.after_turn) {
+      const plan = await this.#window.call("prepare_auto");
+      this.#mustSwitch(
+        { ...plan, automatic: true },
+        "AUTO_HANDOFF_SKIPPED",
+        "Automatic context handoff is no longer safe; the old window was not resumed.",
+      );
+    } else if (contextHandoff.safety_switch && sessionId) {
+      // The provider's safety check refused the content of the old window. It would refuse it again.
+      const plan = await this.#window.call("prepare_safety", { native: sessionId });
+      this.#mustSwitch(
+        { ...plan, safety: true },
+        "SAFETY_HANDOFF_UNAVAILABLE",
+        "Could not open a new window after a safety block; the old window was not resumed.",
+      );
+    } else if (contextHandoff.on_resume && sessionId && !resumeSessionAt) {
+      await this.#switchFullWindow();
+    }
+  }
+
+  #mustSwitch(plan, code, message) {
+    if (!this.#active()) return;
+    if (!plan.switch) throw declinedSwitch(code, message, plan);
+    this.#startIn(plan);
+  }
+
+  /** A child whose window is already past the limit changes it before its first request. */
+  async #switchFullWindow() {
+    const native = this.#p.sessionId;
+    const { cwd, env, transcriptPath, transcriptResolver } = this.#session;
+    let tokens = this.#p.contextHandoff.resume_input_tokens;
+    if (!Number.isSafeInteger(tokens) || tokens < 0) {
+      // The host has no size for old conversations. The transcript has it.
+      const own = native === this.#session.sessionId && transcriptPath?.endsWith(native + ".jsonl");
+      const file = transcriptResolver?.(native, cwd) ?? (own ? transcriptPath : null);
+      tokens = await transcriptTokens(native, { ...env, ...this.#p.env }, cwd, file);
+    }
+    if (!this.#active()) return;
+    const plan = await this.#window.call("prepare_resume", { native, tokens }).catch(async (error) => {
+      await this.#window.call("failed", { message: error.message, continuing_old_window: true }).catch(() => {});
+      return null;
+    });
+    if (plan?.switch && this.#active()) this.#startIn({ ...plan, resume: true });
+  }
+
+  /** The candidate never became the window. Throws where the old window must not go on. */
+  async #returnToOldWindow({ failed, ambiguous }) {
+    const { automatic, safety, resume, old } = this.#candidate;
+    const reason = failed?.message || "Candidate did not report a native model request";
+    const tooLarge = failed?.code === "HANDOFF_PREFIX_TOO_LARGE";
+    await this.#window
+      .call("failed", {
+        message: reason,
+        code: failed?.code,
+        continuing_old_window: !automatic && !safety && !ambiguous && !tooLarge,
+      })
+      .catch(() => {});
+    if (tooLarge) throw failed;
+    if (ambiguous) throw new BridgeError("HANDOFF_COMMIT_UNCERTAIN", reason);
+    if (safety) throw new BridgeError("SAFETY_HANDOFF_FAILED", reason);
+    if (automatic) throw new BridgeError("AUTO_HANDOFF_FAILED", reason);
+    this.#next = { ...this.#p, mcpServers: this.#window.servers };
+    // Before the first request of a resumed child the old window has not seen the new prompt yet: it gets that.
+    if (!resume) Object.assign(this.#next, { sessionId: old, resumeSessionAt: null, prompt: GO_ON_IN_OLD_WINDOW });
+    this.#candidate = null;
+    this.#session.activeTurn.windowTransition = false;
+  }
+}
+
+/** What the window controller of the host has to do with one segment of the turn. */
+class WindowControl {
+  #session;
+  #window;
+  #plan;
+  #systemPrompt;
+  #usage;
+  #active;
+  #ready;
+  #seen = new Set();
+  #request = null; // the last request of the model
+  #firstRequest;
+  letToolsRun = () => {};
+  committed;
+  ambiguous = false; // the host may have activated the window, but its answer was lost
+  failed = null;
+  candidateUsage = null;
+  proposal = null; // the window to go on in after this segment
+  budgetExhausted = false;
+  observed = Promise.resolve(); // everything the host was told so far
+  // Tools of a candidate must not run before the host has activated its window.
+  hooks = { PreToolUse: [{ timeout: 100, onFailure: "block", hooks: [() => this.#beforeTool()] }] };
+
+  constructor(session, { window, candidate, systemPrompt, usage, active }) {
+    this.#session = session;
+    this.#window = window;
+    this.#plan = candidate;
+    this.#systemPrompt = systemPrompt;
+    this.#usage = usage;
+    this.#active = active;
+    this.committed = !candidate;
+    this.#ready = candidate ? new Promise((resolve) => (this.letToolsRun = resolve)) : Promise.resolve(true);
+  }
+
+  get candidate() {
+    return Boolean(this.#plan);
+  }
+
+  captureFirstRequest(prompt, teamBytes) {
+    if (!this.#plan) return;
+    this.#firstRequest = firstRequestSize(prompt, teamBytes);
+    if (this.#firstRequest && teamBytes) this.#firstRequest.team_bytes = teamBytes;
+  }
+
+  async #beforeTool() {
+    if ((await this.#ready) && this.#active()) {
+      await this.observed;
+      return {};
+    }
+    return {
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "deny",
+        permissionDecisionReason: "Candidate context has not been activated",
+      },
+    };
+  }
+
+  /** Asks the host after every batch of tool calls whether the turn should go on in a new window. */
+  async afterBatch(input) {
+    const steered = () => this.#session.activeTurn.windowSteered;
+    if (!this.#active() || steered() || !this.#request || input.session_id !== this.#request.native) return {};
+    await this.observed;
+    try {
+      const plan = await this.#window.call("prepare", { native: this.#request.native });
+      const open = this.#active() && !steered();
+      if (plan.budget_exhausted && open) {
+        this.budgetExhausted = true;
+        return { continue: false, stopReason: "Harness delegation rollover budget exhausted" };
+      }
+      if (plan.switch && open) {
+        this.proposal = { ...plan, old: this.#request.native };
+        this.#session.activeTurn.windowTransition = true;
+        return { continue: false, stopReason: "Harness context handoff at a completed tool batch" };
+      }
+      if (plan.switch) {
+        await this.#window.call("failed", {
+          message: "A steer or cancellation arrived before the boundary",
+          continuing_old_window: this.#active(),
+        });
+      }
+      const rejected = plan.ledger_rejected || plan.switch_rejected;
+      if (rejected) return batchContext(rejected);
+      if (plan.need_ledger) return batchContext(NEED_LEDGER);
+    } catch (error) {
+      await this.#window.call("failed", { message: error.message, continuing_old_window: true }).catch(() => {});
+    }
+    return {};
+  }
+
+  /** Returns whether the message belongs to the turn. */
+  async frame(msg, confirmTeamOffer) {
+    if (!this.committed && !(await this.#activate(msg, confirmTeamOffer))) return false;
+    this.#tellHost(requestSample(msg));
+    this.letToolsRun(true);
+    return msg.type !== "result" || this.#onResult(msg);
+  }
+
+  #tellHost(sample) {
+    if (!sample || this.#seen.has(sample.request)) return;
+    this.#seen.add(sample.request);
+    this.#request = sample;
+    this.observed = this.observed.then(() => this.#window.call("observe", sample)).catch(() => {});
+  }
+
+  /** The first answer of the model in the new window makes it the window of the turn. */
+  async #activate(msg, confirmTeamOffer) {
+    const sample = requestSample(msg);
+    if (sample) this.candidateUsage = msg.message?.usage ?? msg.event?.message?.usage;
+    if (!sample || !this.#active()) {
+      if (msg.type === "result")
+        this.failed = new Error(msg.result || msg.errors?.join("; ") || "Candidate ended before a model response");
+      return false;
+    }
+    if (sample.tokens >= this.#plan.limit_tokens) {
+      throw new BridgeError(
+        "HANDOFF_PREFIX_TOO_LARGE",
+        `The first request in the candidate context already uses ${sample.tokens} / ${this.#plan.limit_tokens} input tokens. Shorten the continuation context before retrying.`,
+      );
+    }
+    await this.#commit(sample.native);
+    if (!this.committed) {
+      this.letToolsRun(false);
+      throw this.failed;
+    }
+    // Before any tool of the new window runs: its next batch may already offer the next updates.
+    await confirmTeamOffer?.();
+    const turn = this.#session.activeTurn;
+    turn?.beginNativeWindow();
+    if (turn) turn.windowTransition = false;
+    this.#session.emit("window_handoff", { session_id: sample.native, previous_session_id: this.#plan.old });
+    return true;
+  }
+
+  async #commit(native) {
+    for (let attempt = 0; attempt < COMMIT_ATTEMPTS && !this.committed; attempt++) {
+      try {
+        const reply = await this.#window.call("commit", {
+          native,
+          token: this.#plan.token,
+          system_prompt: this.#systemPrompt ?? null,
+          first_sdk_request: this.#firstRequest,
+        });
+        if (!reply.committed) throw new Error("Missing commit acknowledgment");
+        this.committed = true;
+        this.ambiguous = false;
+      } catch (error) {
+        this.failed = error;
+        this.ambiguous = !(error instanceof WindowRejected);
+        if (!this.ambiguous) return;
+      }
+    }
+  }
+
+  async #onResult(msg) {
+    if (this.proposal && !msg.is_error && msg.stop_reason === "tool_use") {
+      addToSplit(this.#usage, msg.usage);
+      this.#session.emit("window_usage", { usage: msg.usage ?? null });
+      return false; // This result ends the window, not the turn.
+    }
+    if (this.proposal) {
+      const message = "Claude did not stop successfully at the tool boundary";
+      await this.#window.call("failed", { message, continuing_old_window: false }).catch(() => {});
+      this.proposal = null;
+    }
+    await this.observed;
+    const normal =
+      msg.is_error === false &&
+      (["end_turn", "stop", "stop_sequence"].includes(msg.stop_reason) ||
+        (msg.stop_reason == null && msg.subtype === "success"));
+    await this.#window.call("complete", { normal }).catch(() => {});
+    if (this.#usage.split) {
+      // The result has the sum of all windows. The host also gets the last one, to tell a report from a lower bound.
+      msg.harness_window_result_usage = msg.usage ?? null;
+      if (this.#usage.before && msg.usage) msg.usage = addUsage(this.#usage.before, msg.usage);
+    }
+    return true;
+  }
+}
+
+function addToSplit(usage, more) {
+  usage.split = true;
+  usage.before = addUsage(usage.before, more);
+}
+
+/**
+ * The host takes every "429" in this message for a rate limit, and a random id can contain it. Ids stay in the details.
+ */
+function declinedSwitch(code, message, plan) {
+  const reason = declineReason(plan);
+  const shown = reason?.replace(/-?[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/gi, "") ?? "not reported by the Harness";
+  return new BridgeError(code, `${message} Reason: ${shown}.`, { reason });
+}
+
+/** Of the prompt that opens a window. The steers that follow it are not part of the first request. */
+function firstRequestSize(prompt, teamBytes) {
+  try {
+    if (typeof prompt === "string") return { text_utf8_bytes: Buffer.byteLength(prompt), image_count: 0 };
+    if (!Array.isArray(prompt)) return undefined;
+    let bytes = 0;
+    let images = 0;
+    let referenceBytes = 0;
+    for (const [i, block] of prompt.entries()) {
+      if (block?.type === "text" && typeof block.text === "string") {
+        const size = Buffer.byteLength(block.text);
+        bytes += size;
+        // Where the images came from stands between the first text and the updates of the team at the end.
+        if (i > 0 && !(teamBytes && i === prompt.length - 1)) referenceBytes += size;
+      } else if (block?.type === "image") images++;
+      else return undefined;
+    }
+    return {
+      text_utf8_bytes: bytes,
+      image_count: images,
+      ...(referenceBytes ? { image_reference_bytes: referenceBytes } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}

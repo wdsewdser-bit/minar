@@ -70,7 +70,7 @@ Starts the server on `127.0.0.1:8787` and opens the web interface in your defaul
 | `--web-dist DIR` | found automatically | Folder of the web build |
 | `--lan` | off | Also listen on the private network addresses of this computer, or only on the stored ones if there are any |
 | `--lan-address IP` | | Listen on this private IPv4 address. Can be repeated, up to 8 addresses |
-| `--save-lan` | off | Store the addresses of this start in `config.json`. Later starts then listen on them without an option. To change them, name the new ones with `--lan-address` |
+| `--save-lan` | off | Store the addresses of this start in `config.json`. Later starts then listen on them without an option. Use it again when they have changed: it looks for the addresses again, unless `--lan-address` names them |
 | `--host HOST` | | Accept this extra host name in requests. Can be repeated |
 | `--origin ORIGIN` | | Accept requests from this extra web origin. Can be repeated |
 | `--keeper-ipc ENDPOINT` | | Connect to a keeper. Set by the deployment scripts |

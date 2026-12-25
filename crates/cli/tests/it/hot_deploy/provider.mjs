@@ -10,7 +10,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { json as readJson } from "node:stream/consumers";
 import { setTimeout as sleep } from "node:timers/promises";
-import { listen } from "../../../../../bridge/claude/test/listen.mjs";
+import { listen } from "../../../../../bridge/test/listen.mjs";
 
 const [scriptName, directory, newRelease] = process.argv.slice(2);
 const KEY = "sk-ant-minar-synthetic-not-a-secret";

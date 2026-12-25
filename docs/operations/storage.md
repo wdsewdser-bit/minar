@@ -10,6 +10,7 @@ What Minar keeps on disk, what it deletes by itself, and how to free space.
 | `data/blobs` | Larger contents, for example previous versions of files and long outputs | With the last session that uses them |
 | `data/attachments` | Files you attached | With the session. Files that were never sent: after 24 hours |
 | `data/backups` | The copy of the database from before the last update that changed its structure | When the next one is made. You can delete it once the new version works |
+| `tmp/claude-transcripts` | Copies of Claude conversations from before [old thinking was removed](../development/claude-bridge-protocol.md#removing-old-thinking) | When the next turn of the conversation has worked. Copies left behind: after a week |
 | `logs` | Output of the server | Never. Delete old files yourself |
 | `releases`, `backups` | Only for the Windows deployment | See [Old versions](#old-versions) and [Backups](backup.md#copies-made-before-an-update) |
 
@@ -48,8 +49,9 @@ harness ops clean --keep 3 --yes
 The second command only shows what would be deleted. `--keep` is the number of newest versions that stay, 2 by default. The running version, the version
 before it and everything the keeper still refers to are never deleted.
 
-`.\scripts\disk-check.ps1` shows the free space and the size of the build, release and temporary directories. `-Clean -WhatIf` shows what a larger clean-up
-would remove, and `-Clean` does it: temporary build data, old versions, and everything in the temporary directory.
+`.\scripts\disk-check.ps1` shows the free space, and with `-Report` also the size of the build, release and temporary directories.
+`-Clean -WhatIf` shows what a larger clean-up would remove, and `-Clean` does it: temporary build data, old versions, and everything in the temporary
+directory.
 
 > `-Clean` empties the temporary directory completely. Never set `HARNESS_TMP_ROOT` to a folder that contains files you need.
 

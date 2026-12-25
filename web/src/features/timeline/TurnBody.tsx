@@ -87,6 +87,9 @@ export function TurnBody(props: {
   const settled = (callId: string) => !!props.idle || !!props.runEnded?.(callId);
   const inBackground = (callId: string) => !!props.inBackground?.(callId);
   const streaming = (id: string) => running() && id === keys().at(-1);
+  /** What the model counts while it thinks. It belongs to the last thought, or to a line of its own until a text comes. */
+  const thinkingTokens = () => (running() ? props.pending?.thinkingTokens : undefined);
+  const thoughtIsLast = () => segments().get(keys().at(-1) ?? "")?.kind === "reasoning";
   return (
     <>
       <ToolActivity events={preparation()} onSkipPrefetch={props.onSkipPrefetch} />
@@ -160,6 +163,7 @@ export function TurnBody(props: {
                         <Thinking
                           reasoning={thought().text}
                           live={streaming(id)}
+                          tokens={streaming(id) ? thinkingTokens() : undefined}
                           foldId={id}
                           scrollPositions={props.thinkingScroll}
                           layoutOrder={keys()}
@@ -171,6 +175,9 @@ export function TurnBody(props: {
               </Show>
             )}
           </For>
+          <Show when={!thoughtIsLast()}>
+            <Thinking live tokens={thinkingTokens()} />
+          </Show>
         </article>
       </Show>
       <TurnNotes events={events()} notices={props.notices} nextTryMs={props.nextTryMs} />

@@ -1,4 +1,4 @@
-<!-- source: docs/development/testing.md 8a0e1abf387f -->
+<!-- source: docs/development/testing.md e1a539392c9a -->
 
 [English](../../development/testing.md)
 
@@ -25,7 +25,7 @@
 | `web` | 在 `web` 里：`npm run typecheck` 和 `npm test` |
 | `bridge` | `node --test "bridge/**/*.test.mjs"` |
 | `runners`、`sidecars` | `node --test "runners/**/*.test.mjs" "sidecars/**/*.test.mjs"` |
-| `scripts` | `node --test "scripts/**/*.test.mjs"`，以及用 Python 3 运行 `scripts/test-*.py` 这些文件 |
+| `scripts` | `node --test "scripts/**/*.test.mjs"` |
 | 任何 JavaScript、TypeScript、CSS 或 JSON | `npm run lint` |
 | 文档 | `node scripts/docs-check.mjs` |
 
@@ -100,7 +100,7 @@ cargo test --locked -p harness-cli --test it -- --ignored hot_deploy:: --test-th
 | `harness-cli` 里的 `hot_deploy::`：服务把工作交给新版本 | Node.js、`bridge/claude` 的软件包，其中一个测试还需要 Chrome 或 Edge | 无 |
 | `harness-cli` 里的 `live::` | 已登录的 Claude Code、已登录的 `agy`，或者一个提供 Responses 接口的服务 | 这个账号的额度 |
 | `harness-cli` 里的 `lan::` | 一个私有网络；防火墙可能会询问 | 无 |
-| `bridge/claude` 里的 `test/live_smoke.test.mjs`，加上 `HARNESS_LIVE_SMOKE=1` | 已登录的 Claude Code | 你的 Claude 订阅 |
+| `bridge/claude` 里的 `test/live-smoke.test.mjs`，加上 `HARNESS_LIVE_SMOKE=1` | 已登录的 Claude Code | 你的 Claude 订阅 |
 
 ## CI 运行什么
 

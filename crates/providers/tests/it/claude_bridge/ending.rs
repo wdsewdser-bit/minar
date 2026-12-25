@@ -258,8 +258,10 @@ async fn every_failed_turn_exit_cancels_host_tool_token() {
             }
         })));
         let mut cfg = bridge_config();
-        if mode == "timeout" {
-            cfg.turn_timeout = std::time::Duration::from_millis(30);
+        match mode {
+            "timeout" => cfg.turn_timeout = std::time::Duration::from_millis(30),
+            "fault_without_error" => cfg.rpc_timeout = std::time::Duration::from_millis(30),
+            _ => {}
         }
         let bridge = ClaudeBridge::with_runner(cfg, runner);
         let slot = Arc::new(Mutex::new(None));
@@ -420,7 +422,6 @@ async fn second_cancel_kills_a_bridge_that_does_not_answer_the_interrupt() {
         _ => accept(req, emit),
     })));
     let mut cfg = bridge_config();
-    cfg.rpc_timeout = std::time::Duration::from_secs(30);
     cfg.shutdown_timeout = std::time::Duration::from_secs(30);
     let bridge = ClaudeBridge::with_runner(cfg, runner.clone());
     let (session, run, cancel) = ("deaf", "run", CancellationToken::new());
@@ -508,9 +509,7 @@ async fn dropped_startup_rpc_future_releases_channel_and_kills_accepted_query() 
             }
         }
     })));
-    let mut cfg = bridge_config();
-    cfg.rpc_timeout = std::time::Duration::from_secs(30);
-    let bridge = ClaudeBridge::with_runner(cfg, runner.clone());
+    let bridge = ClaudeBridge::with_runner(bridge_config(), runner.clone());
     let token = Arc::new(Mutex::new(None));
     let mut start = bridge.run_turn_with_options(
         "drop-start",
@@ -599,7 +598,10 @@ async fn a_faulted_or_cancelled_turn_does_not_wait_for_a_running_tool() {
                 }
             }
         }));
-        let bridge = ClaudeBridge::with_runner(bridge_config(), Arc::new(runner));
+        // The error that says why never comes, so the faulted turn waits for this limit.
+        let limit = std::time::Duration::from_secs(1);
+        let config = ClaudeBridgeConfig { rpc_timeout: limit, ..bridge_config() };
+        let bridge = ClaudeBridge::with_runner(config, Arc::new(runner));
         let activity = harness_providers::tool_activity::ToolActivity::default();
         let _tool = activity.start();
         let mut options = ClaudeTurnOptions::default();

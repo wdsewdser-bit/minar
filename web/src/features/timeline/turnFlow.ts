@@ -72,7 +72,7 @@ function extractReportText(d: Record<string, unknown>): string {
   return "";
 }
 
-type LiveTail = { messageId: string; text: string; reasoning: string };
+type LiveTail = { messageId: string; text: string; reasoning: string; thinkingTokens?: number };
 
 // Once a turn has durable parts the aggregate live card is hidden. Keep its
 // not-yet-committed suffix visible without inserting provisional cursor rows.
@@ -84,7 +84,9 @@ export function pendingTurnTails(projection: SessionTimelineProjection, blocks: 
     const separator = offset.text && offset.textStep !== offset.step && block.text[offset.text] === "\n" ? 1 : 0;
     const text = block.text.slice(offset.text + separator);
     const reasoning = block.reasoning?.slice(offset.reasoning) ?? "";
-    if (text || reasoning) tails.set(offset.anchor, { messageId: block.message_id, text, reasoning });
+    const thinkingTokens = block.thinking_tokens;
+    if (text || reasoning || thinkingTokens)
+      tails.set(offset.anchor, { messageId: block.message_id, text, reasoning, thinkingTokens });
   }
   return tails;
 }

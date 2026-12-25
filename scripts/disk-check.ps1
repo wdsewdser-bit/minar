@@ -30,6 +30,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'deploy/lib/common.ps1')
 
 if (!$HarnessHome) { $HarnessHome = Join-Path $env:USERPROFILE '.harness' }
 if (!$ReleasesDir) { $ReleasesDir = Join-Path $HarnessHome 'releases' }
@@ -60,13 +61,6 @@ function Get-DirectorySizeBytes([string]$Path) {
     return $total
 }
 
-function Format-Bytes([long]$Bytes) {
-    if ($Bytes -ge 1GB) { return ('{0:N2} GB' -f ($Bytes / 1GB)) }
-    if ($Bytes -ge 1MB) { return ('{0:N2} MB' -f ($Bytes / 1MB)) }
-    if ($Bytes -ge 1KB) { return ('{0:N2} KB' -f ($Bytes / 1KB)) }
-    return "$Bytes B"
-}
-
 function Report-Root([string]$RootPath) {
     if (!(Test-Path -LiteralPath $RootPath)) {
         Write-Host "[$RootPath] (not found)"
@@ -75,7 +69,7 @@ function Report-Root([string]$RootPath) {
     $subDirs = @(Get-ChildItem -LiteralPath $RootPath -Directory -Force -ErrorAction SilentlyContinue)
     $rows = foreach ($d in $subDirs) {
         $sz = Get-DirectorySizeBytes $d.FullName
-        [pscustomobject]@{ Name = $d.Name; Bytes = $sz; Size = (Format-Bytes $sz) }
+        [pscustomobject]@{ Name = $d.Name; Bytes = $sz; Size = (FormatByteSize $sz) }
     }
     $rootFilesSize = [long]0
     foreach ($f in (Get-ChildItem -LiteralPath $RootPath -File -Force -ErrorAction SilentlyContinue)) {
@@ -84,7 +78,7 @@ function Report-Root([string]$RootPath) {
     $subTotal = [long]0
     foreach ($r in $rows) { $subTotal += $r.Bytes }
     $total = $subTotal + $rootFilesSize
-    Write-Host "[$RootPath] Total: $(Format-Bytes $total) ($($subDirs.Count) subdirs)"
+    Write-Host "[$RootPath] Total: $(FormatByteSize $total) ($($subDirs.Count) subdirs)"
     foreach ($r in ($rows | Sort-Object Bytes -Descending)) {
         Write-Host ("  {0,-44} {1,12}" -f $r.Name, $r.Size)
     }
@@ -251,7 +245,7 @@ Write-Host "=== Clean Mode (Port $Port protected) ==="
 foreach ($profile in @('debug', 'release')) {
     $incPath = Join-Path (Join-Path $TargetDir $profile) 'incremental'
     if (Test-Path -LiteralPath $incPath) {
-        $sz = Format-Bytes (Get-DirectorySizeBytes $incPath)
+        $sz = FormatByteSize (Get-DirectorySizeBytes $incPath)
         if ($PSCmdlet.ShouldProcess($incPath, "Remove $profile incremental cache ($sz)")) {
             try { Remove-Item -LiteralPath $incPath -Recurse -Force -ErrorAction Stop } catch { Write-Warning "Skip (cannot remove): $($incPath) - $($_.Exception.Message)" }
         }
@@ -261,7 +255,7 @@ foreach ($profile in @('debug', 'release')) {
 # 2. TmpDir: all items inside
 if (Test-Path -LiteralPath $TmpDir) {
     foreach ($item in @(Get-ChildItem -LiteralPath $TmpDir -Force)) {
-        $sz = if ($item.PSIsContainer) { Format-Bytes (Get-DirectorySizeBytes $item.FullName) } else { Format-Bytes $item.Length }
+        $sz = if ($item.PSIsContainer) { FormatByteSize (Get-DirectorySizeBytes $item.FullName) } else { FormatByteSize $item.Length }
         if ($PSCmdlet.ShouldProcess($item.FullName, "Remove temporary item ($sz)")) {
             try { Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop } catch { Write-Warning "Skip (cannot remove): $($item.FullName) - $($_.Exception.Message)" }
         }

@@ -29,7 +29,6 @@ import {
 
 const env = process.env,
   root = import.meta.dirname;
-const managed = process.argv.includes("--harness-managed");
 const state = path.resolve(env.AGY_GW_STATE ?? path.join(root, ".runtime"));
 const accountsRoot = path.resolve(env.AGY_GW_ACCOUNTS_ROOT ?? path.join(os.homedir(), ".harness", "agy-accounts"));
 fs.mkdirSync(state, { recursive: true });
@@ -43,14 +42,10 @@ const ports = [
   env.AGY_GW_PROXY_PORT ?? 18877,
   env.AGY_GW_UPSTREAM_PORT ?? env.AGY_GW_FORWARD_PORT ?? 18878,
 ].map(Number);
-if (
-  ports.some((n) => !Number.isInteger(n) || n < 1024 || n > 65535 || [8766, 18766, 18767, 8787, 8788].includes(n)) ||
-  new Set(ports).size !== 3
-)
-  throw Error("Invalid or reserved port configuration");
+if (ports.some((n) => !Number.isInteger(n) || n < 1024 || n > 65535) || new Set(ports).size !== 3)
+  throw Error("Invalid port configuration");
 let [port, proxyPort, forwardPort] = ports;
-let agy = resolveDefaultAgyBin(env);
-let forwarded = env.AGY_GW_FORWARD_EXE ?? path.join(state, process.platform === "win32" ? "upstream.exe" : "upstream");
+let agy; // Found at the start.
 const key = fs.readFileSync(env.AGY_GW_TLS_KEY ?? path.join(state, "tls", "leaf.key"));
 const cert = fs.readFileSync(env.AGY_GW_TLS_CERT ?? path.join(state, "tls", "leaf.crt"));
 const hosts = new Set(["daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com"]);
@@ -59,8 +54,6 @@ const jobs = new Map(),
   children = new Set(),
   sockets = new Set();
 const id = () => crypto.randomBytes(18).toString("hex");
-const stopKey = id(),
-  control = path.join(state, "control.json");
 const plainEnv = { ...env };
 for (const k of Object.keys(plainEnv)) if (/^(https?_proxy|all_proxy|no_proxy)$/i.test(k)) delete plainEnv[k];
 if (process.platform === "win32") {
@@ -361,16 +354,6 @@ const service = http.createServer(async (req, res) => {
       send(res, 200, { ok: !stopping, pid: process.pid });
       return;
     }
-    if (
-      !managed &&
-      req.method === "POST" &&
-      pathname === "/_shutdown" &&
-      req.headers.authorization === "Bearer " + stopKey
-    ) {
-      send(res, 200, { ok: true });
-      void shutdown();
-      return;
-    }
     const m = /^\/v1beta\/models\/([a-z0-9-]+):(generateContent|streamGenerateContent)$/.exec(pathname);
     if (!m || req.method !== "POST")
       throw new GatewayError("NOT_FOUND", 404, "Use the Gemini generateContent endpoint");
@@ -506,7 +489,7 @@ service.on("connection", conn);
 function shutdown() {
   if (shutdownTask) return shutdownTask;
   stopping = true;
-  if (managed) process.stdin.destroy();
+  process.stdin.destroy();
   service.close();
   proxy.close();
   agent.destroy();
@@ -520,14 +503,7 @@ function shutdown() {
     kill(proc);
     return closed;
   });
-  shutdownTask = (async () => {
-    await Promise.race([Promise.allSettled(pending), new Promise((ok) => setTimeout(ok, 4500).unref())]);
-    if (!managed) {
-      try {
-        if (JSON.parse(fs.readFileSync(control, "utf8")).token === stopKey) fs.unlinkSync(control);
-      } catch {}
-    }
-  })();
+  shutdownTask = Promise.race([Promise.allSettled(pending), new Promise((ok) => setTimeout(ok, 4500).unref())]);
   return shutdownTask;
 }
 
@@ -580,31 +556,22 @@ const open = () =>
   });
 for (const sig of ["SIGINT", "SIGTERM"]) process.on(sig, () => void shutdown());
 try {
-  if (managed) {
-    // The parent holds this pipe; EOF only shuts down this instance. No shared control
-    // file is created, so a force-killed managed instance doesn't block future starts.
-    process.stdin.once("end", () => void shutdown());
-    process.stdin.once("error", () => void shutdown());
-    process.stdin.resume();
-    agy = requireExe(agy, "AGY_GW_BIN");
-    forwarded = env.AGY_GW_FORWARD_EXE
-      ? requireExe(forwarded, "AGY_GW_FORWARD_EXE")
-      : await cachedUpstream(state, upstreamDir, buildUpstream);
-  } else {
-    // Exclusive state prevents two manual starters from replacing each other's control token.
-    fs.writeFileSync(control, JSON.stringify({ pid: process.pid, port, token: stopKey }), { flag: "wx", mode: 0o600 });
-  }
-  if (managed) {
-    // Only this process uses these two ports, so a managed instance moves off a taken one instead of
-    // failing the turn that waits for it. A manual start keeps the explicit error below.
-    if (await open()) forwardPort = 0;
-    forwardPort = await freeLoopbackPort(forwardPort, [port, proxyPort]);
-    proxyPort = await freeLoopbackPort(proxyPort, [port, forwardPort]);
-  }
+  // The parent holds this pipe: the gateway ends with it.
+  process.stdin.once("end", () => void shutdown());
+  process.stdin.once("error", () => void shutdown());
+  process.stdin.resume();
+  agy = requireExe(resolveDefaultAgyBin(env), "AGY_GW_BIN");
+  const forwarder = env.AGY_GW_FORWARD_EXE
+    ? requireExe(env.AGY_GW_FORWARD_EXE, "AGY_GW_FORWARD_EXE")
+    : await cachedUpstream(state, upstreamDir, buildUpstream);
+  // Only this process uses these two ports, so it moves off a taken one instead of failing the turn that waits for it.
+  if (await open()) forwardPort = 0;
+  forwardPort = await freeLoopbackPort(forwardPort, [port, proxyPort]);
+  proxyPort = await freeLoopbackPort(proxyPort, [port, forwardPort]);
   if (await open()) throw Error("Go forwarder port already in use: " + forwardPort);
   if (!stopping) {
     const go = track(
-      spawn(forwarded, ["-listen", HOST + ":" + forwardPort], {
+      spawn(forwarder, ["-listen", HOST + ":" + forwardPort], {
         cwd: state,
         env: plainEnv,
         stdio: ["ignore", "ignore", "inherit"],

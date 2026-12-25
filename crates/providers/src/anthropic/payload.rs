@@ -114,13 +114,13 @@ fn apply_anthropic_thinking_config(
         }
     };
     let level = table.claude_level(provider_id, "anthropic", model_id, req.thinking);
-    // Newer models hide what they think unless they are asked for a summary.
+    // Newer models hide what they think unless they are asked for a part of it.
     let thinking = match mode {
         AnthropicThinkingMode::None => return Ok(()),
         _ if level == ThinkingLevel::Off => json!({ "type": off_type(mode) }),
         AnthropicThinkingMode::Adaptive { .. } => {
             payload.insert("output_config".to_owned(), json!({ "effort": level.as_str() }));
-            json!({ "type": "adaptive", "display": "summarized" })
+            json!({ "type": "adaptive", "display": display(model_id) })
         }
         AnthropicThinkingMode::Budgeted { allow_disabled } => {
             // The budget is a part of the output limit, and the smallest one is 1024.
@@ -141,6 +141,34 @@ fn apply_anthropic_thinking_config(
     };
     payload.insert("thinking".to_owned(), thinking);
     Ok(())
+}
+
+/// These models send the summary of a thought only when it is over. Titles come while they think.
+fn display(model_id: &str) -> &'static str {
+    let titles = ["claude-opus-5-6", "claude-sonnet-5-6"].iter().any(|id| model_id.starts_with(id));
+    if titles {
+        "titles"
+    } else {
+        "summarized"
+    }
+}
+
+pub(super) fn asks_for_titles(body: &Value) -> bool {
+    body["thinking"]["display"] == "titles"
+}
+
+/// Turns a request for titles into one for summaries, and tells whether it was one.
+pub(super) fn ask_for_summaries(body: &mut Value) -> bool {
+    let titles = asks_for_titles(body);
+    if titles {
+        body["thinking"]["display"] = json!("summarized");
+    }
+    titles
+}
+
+/// Titles are a beta that some organizations and platforms do not have. What they answer names no fixed reason.
+pub(super) fn may_refuse_titles(error: &ProviderError) -> bool {
+    matches!(error, ProviderError::Protocol { message } if message.starts_with("HTTP 400"))
 }
 
 fn off_type(mode: AnthropicThinkingMode) -> &'static str {

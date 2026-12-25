@@ -93,7 +93,7 @@ pub(crate) async fn entry(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         }
         ["protocol"] => println!("{}", harness_server::runtime_bridge::HOT_HANDOFF_VERSION),
         ["--help"] | [] => println!("{HELP}"),
-        _ => return Err(HELP.into()),
+        _ => return Err(crate::Usage(HELP.into()).into()),
     }
     Ok(())
 }

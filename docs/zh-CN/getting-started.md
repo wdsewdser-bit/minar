@@ -1,4 +1,4 @@
-<!-- source: docs/getting-started.md 09ae9c49aa95 -->
+<!-- source: docs/getting-started.md 1629d72cd14b -->
 
 [English](../getting-started.md)
 
@@ -139,7 +139,7 @@ Minar 工作时你也可以写消息：`排队` 会等当前工具做完再送�
 2. 在电脑上打开设置里的 `设备与配对`，选择 `生成配对码`。
 3. 用手机扫描二维码。手机和电脑必须在同一个网络或 VPN 里。
 
-如果路由器以后给电脑换了地址，请指定一次：`harness serve --lan-address 192.168.1.20 --save-lan`。
+如果路由器以后给电脑换了地址，请再运行一次 `harness serve --lan --save-lan`，它会重新查找地址。
 
 配对码只能用一次，两分钟内有效。之后手机可以读、写和审批；设置、账号和删除会话只能在电脑上做。配对过的设备可以在同一页移除。绝不要把互联网上的端口转发到 Minar，请先读[安全](../../SECURITY.zh-CN.md)。
 

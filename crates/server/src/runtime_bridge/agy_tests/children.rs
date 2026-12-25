@@ -661,7 +661,7 @@ async fn direct_agy_subagent_usage_uses_rate_limit_summary_without_retry() {
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_agy_subagent_usage_replays_lean_fixture() {
-    let fixture = include_str!("../../../../../bridge/agy/fixtures/sanitized/01-lean.jsonl");
+    let fixture = include_str!("../../../../providers/tests/fixtures/agy/answer.jsonl");
     assert_direct_agy_subagent_usage(
         fixture.lines().map(str::to_owned).collect(),
         true,
@@ -674,7 +674,7 @@ async fn direct_agy_subagent_usage_replays_lean_fixture() {
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_agy_subagent_usage_replays_write_fixture() {
-    let fixture = include_str!("../../../../../bridge/agy/fixtures/w14c/p2-write-default.jsonl");
+    let fixture = include_str!("../../../../providers/tests/fixtures/agy/write-file.jsonl");
     assert_direct_agy_subagent_usage(
         fixture.lines().map(str::to_owned).collect(),
         true,
