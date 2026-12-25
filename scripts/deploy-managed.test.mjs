@@ -145,7 +145,7 @@ test("-Force takes over a stuck hot deployment or a dead release listener; a hea
     JSON.stringify({ commit: "b".repeat(40), hot_protocol: 1 }),
   );
   const result = shell(
-    String.raw`
+    `
     $epoch=[datetime]::new(1970,1,1,0,0,0,[DateTimeKind]::Utc)
     $keeper=[pscustomobject]@{id=101;ticks=$epoch.Ticks;exe=(Join-Path $HarnessHome 'keeper/harness.exe');endpoint='test-endpoint'}
     $state=[pscustomobject]@{current=(NewReleaseDescriptor ('a'*40) (Join-Path $HarnessHome 'a'));previous=$null;keeper=$keeper}

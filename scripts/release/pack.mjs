@@ -33,7 +33,10 @@ export function withImports(root, scripts) {
   const files = new Set();
   const add = (file) => {
     if (files.has(file) || file === MANIFEST) return;
-    if (file.endsWith("/")) return readdirSync(join(root, file)).forEach((name) => add(file + name));
+    if (file.endsWith("/")) {
+      for (const name of readdirSync(join(root, file))) add(file + name);
+      return;
+    }
     const text = readFileSync(join(root, file), "utf8");
     files.add(file);
     if (!file.endsWith(".mjs")) return;

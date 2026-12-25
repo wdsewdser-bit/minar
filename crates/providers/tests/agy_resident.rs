@@ -19,7 +19,7 @@ use harness_providers::agy_bridge::{
     AgyMcpSessionEnv, AgyTurnOptions, ResidentStdin, SpawnedAgyResident, SpawnedAgyTurn,
 };
 use harness_providers::BackendStream;
-use harness_types::{BackendEvent, ModelEvent, ProviderError};
+use harness_types::{BackendEvent, ProviderError};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio::time::sleep;
@@ -841,6 +841,8 @@ async fn start_live(
 #[tokio::test]
 #[ignore = "paid AGY live acceptance"]
 async fn live_resident_stream_acceptance() {
+    use harness_types::ModelEvent;
+
     let cwd = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let live = Arc::new(Live::default());
     let b = AgyBridge::with_runner(AgyBridgeConfig { auto_register_mcp: false, ..Default::default() }, live.clone());

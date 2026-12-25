@@ -47,6 +47,7 @@ test("every way to load a file is followed, and a missing file stops the packing
     "a/parts/two.js": "",
     "b/side.mjs": "",
     "b/broken.mjs": 'import "./gone.mjs";',
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: the source of a module
     "b/computed.mjs": "new URL(`./${name}.js`, import.meta.url);",
   });
   assert.deepEqual(withImports(root, ["a/main.mjs"]), [
