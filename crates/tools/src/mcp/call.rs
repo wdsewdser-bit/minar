@@ -2,17 +2,23 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use harness_store::Store;
 use serde_json::{json, Value};
-use tokio::sync::Notify;
 
-use super::config::DEFAULT_MCP_TIMEOUT_SECS;
-use super::connection::{CallFailure, LiveStdioConnection};
+use super::connection::{CallFailure, LiveStdioConnection, CALL_CANCELLED};
 use super::host::{McpHost, ServerSlot};
 use super::result::{decode_mcp_call_result, McpCallOutput};
 use crate::jobs::CancelToken;
+
+/// What a call finds at the place of its server.
+enum Found {
+    Live(Arc<LiveStdioConnection>),
+    Connecting,
+    /// The connection is gone; or it was never made, for this reason.
+    Lost(Option<String>),
+}
 
 impl McpHost {
     /// Calls a tool. A connection that was lost before the call is made again once. One that breaks during the call is not:
@@ -26,79 +32,43 @@ impl McpHost {
         cancel: CancelToken,
     ) -> Result<McpCallOutput, String> {
         if cancel.is_cancelled() {
-            return Err("CANCELLED: MCP tool call cancelled".to_owned());
+            return Err(CALL_CANCELLED.to_owned());
         }
+        let params = json!({ "name": tool, "arguments": arguments });
         let mut conn = self.connection_for_tool(server, tool, &cancel).await?;
-        let mut timeout = Duration::from_secs(conn.config.timeout_secs.max(1));
-        let (id, rx) = match conn
-            .send_request_rx_async(
-                "tools/call",
-                json!({
-                    "name": tool,
-                    "arguments": arguments.clone(),
-                }),
-                timeout,
-                &cancel,
-            )
-            .await
-        {
-            Ok(pair) => pair,
-            Err(_) if !conn.is_alive() && !cancel.is_cancelled() => {
-                // Connection died before the request could be dispatched; serialize one reconnect attempt.
-                conn = self.connection_for_tool(server, tool, &cancel).await?;
-                timeout = Duration::from_secs(conn.config.timeout_secs.max(1));
-                conn.send_request_rx_async(
-                    "tools/call",
-                    json!({
-                        "name": tool,
-                        "arguments": arguments,
-                    }),
-                    timeout,
-                    &cancel,
-                )
-                .await?
-            }
-            Err(err) => return Err(err),
+        let mut sent = conn.request("tools/call", &params, &cancel).await;
+        if sent.is_err() && !conn.is_alive() && !cancel.is_cancelled() {
+            // It died before the request could go out.
+            conn = self.connection_for_tool(server, tool, &cancel).await?;
+            sent = conn.request("tools/call", &params, &cancel).await;
+        }
+        let (id, reply) = sent?;
+        let give_up = |reason: &str| {
+            conn.forget(id);
+            let _ = conn.notify("notifications/cancelled", Some(&json!({ "requestId": id, "reason": reason })));
         };
-
-        let notify = Arc::new(Notify::new());
-        let notify_hook = Arc::clone(&notify);
-        let _guard = cancel.on_cancel(move || notify_hook.notify_one());
-
-        let result_val = tokio::select! {
-            _ = async {
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if cancel.is_cancelled() { return; }
-                notified.await;
-            } => {
-                conn.pending.lock().expect("pending").remove(&id);
-                let _ = conn.try_send_notification("notifications/cancelled", Some(json!({ "requestId": id, "reason": "cancelled" })));
-                return Err("CANCELLED: MCP tool call cancelled".to_owned());
+        let timeout = conn.config.timeout();
+        let lost = tokio::select! {
+            _ = cancel.cancelled() => {
+                give_up("cancelled");
+                return Err(CALL_CANCELLED.to_owned());
             }
             _ = tokio::time::sleep(timeout) => {
-                conn.pending.lock().expect("pending").remove(&id);
-                let _ = conn.try_send_notification("notifications/cancelled", Some(json!({ "requestId": id, "reason": "timeout" })));
-                return Err(format!("MCP tool '{server}/{tool}' timed out after {}s; outcome unknown, not retried", timeout.as_secs()));
+                give_up("timeout");
+                let seconds = timeout.as_secs();
+                return Err(format!(
+                    "MCP tool '{server}/{tool}' timed out after {seconds}s; outcome unknown, not retried"
+                ));
             }
-            res = rx => {
-                match res {
-                    Ok(Ok(v)) => v,
-                    Ok(Err(CallFailure::Rpc(err))) => return Err(err.format()),
-                    lost => {
-                        let _ = self.rebuild_snapshot();
-                        let reason = match lost {
-                            Ok(Err(CallFailure::Disconnected(reason))) => reason,
-                            _ => "channel closed".to_owned(),
-                        };
-                        return Err(format!("MCP server '{server}' disconnected during tool call: {}", conn.explain(&reason)));
-                    }
-                }
-            }
+            reply = reply => match reply {
+                Ok(Ok(result)) => return Ok(decode_mcp_call_result(server, tool, result, store)),
+                Ok(Err(CallFailure::Rpc(text))) => return Err(text),
+                Ok(Err(CallFailure::Disconnected(reason))) => reason,
+                Err(_) => "channel closed".to_owned(),
+            },
         };
-
-        Ok(decode_mcp_call_result(server, tool, result_val, store))
+        self.rebuild_snapshot();
+        Err(format!("MCP server '{server}' disconnected during tool call: {}", conn.explain(&lost)))
     }
 
     /// A tool that is not listed can still be called by name, so the list is checked again here, with the configuration
@@ -109,7 +79,7 @@ impl McpHost {
         tool: &str,
         cancel: &CancelToken,
     ) -> Result<Arc<LiveStdioConnection>, String> {
-        let conn = self.get_connected_or_reconnect(server, cancel).await?;
+        let conn = self.live_connection(server, cancel).await?;
         if !conn.config.allows_tool(tool) {
             return Err(format!(
                 "PERMISSION_DENIED: MCP tool '{tool}' is not enabled in the settings of server '{server}'"
@@ -118,115 +88,61 @@ impl McpHost {
         Ok(conn)
     }
 
-    async fn get_connected_or_reconnect(
-        &self,
-        server: &str,
-        cancel: &CancelToken,
-    ) -> Result<Arc<LiveStdioConnection>, String> {
-        let fast = {
-            let slots = self.inner.slots.lock().expect("mcp_slots");
-            match slots.get(server) {
-                Some(ServerSlot::Connected(conn)) if conn.is_alive() => Ok(Some(Arc::clone(conn))),
-                Some(ServerSlot::Connected(_)) | Some(ServerSlot::Error(_)) | Some(ServerSlot::Connecting(_)) => {
-                    Ok(None)
-                }
-                Some(ServerSlot::Disabled) => Err(format!("MCP server '{server}' is disabled")),
-                None => Err(format!("MCP server '{server}' is not configured")),
-            }
-        }?;
-        if let Some(conn) = fast {
+    fn find(&self, server: &str) -> Result<Found, String> {
+        match self.inner.slots.lock().expect("mcp_slots").get(server) {
+            Some(ServerSlot::Connected(conn)) if conn.is_alive() => Ok(Found::Live(Arc::clone(conn))),
+            Some(ServerSlot::Connected(_)) => Ok(Found::Lost(None)),
+            Some(ServerSlot::Error(reason)) => Ok(Found::Lost(Some(reason.clone()))),
+            Some(ServerSlot::Connecting(_)) => Ok(Found::Connecting),
+            Some(ServerSlot::Disabled) => Err(format!("MCP server '{server}' is disabled")),
+            None => Err(format!("MCP server '{server}' is not configured")),
+        }
+    }
+
+    /// The connection of a server; waits for one that is being made, and makes a lost one again.
+    async fn live_connection(&self, server: &str, cancel: &CancelToken) -> Result<Arc<LiveStdioConnection>, String> {
+        if let Found::Live(conn) = self.find(server)? {
             return Ok(conn);
         }
-
-        let cancel_notify = Arc::new(Notify::new());
-        let cancel_hook = Arc::clone(&cancel_notify);
-        let _cancel_guard = cancel.on_cancel(move || cancel_hook.notify_waiters());
-        let wait_cancel = || {
-            let notify = Arc::clone(&cancel_notify);
-            let token = cancel.clone();
-            async move {
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if token.is_cancelled() {
-                    return;
-                }
-                notified.await;
-            }
-        };
-
-        // Serialize concurrent reconnects per server without blocking Tokio worker threads.
+        // Calls to one server take turns here, so only the first makes a new connection.
         let lock = self.server_reconnect_lock(server);
-        let _reconnect_guard = tokio::select! {
+        let _turn = tokio::select! {
             guard = lock.lock() => guard,
-            _ = wait_cancel() => return Err("CANCELLED: MCP tool call cancelled".to_owned()),
+            _ = cancel.cancelled() => return Err(CALL_CANCELLED.to_owned()),
         };
-
-        let wait_timeout = {
-            let cfg = self.inner.config.lock().expect("mcp_config");
-            let secs = cfg.servers.get(server).map(|s| s.timeout_secs.max(1)).unwrap_or(DEFAULT_MCP_TIMEOUT_SECS);
-            Duration::from_secs(secs.saturating_add(5))
-        };
-        let wait_deadline = Instant::now() + wait_timeout;
-
+        let patience = self.config().servers.get(server).map(|cfg| cfg.timeout()).unwrap_or_default();
+        let deadline = tokio::time::Instant::now() + patience + Duration::from_secs(5);
         loop {
-            let notified = self.inner.slot_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
-            let state = {
-                let slots = self.inner.slots.lock().expect("mcp_slots");
-                match slots.get(server) {
-                    Some(ServerSlot::Connected(conn)) if conn.is_alive() => {
-                        return Ok(Arc::clone(conn));
-                    }
-                    Some(ServerSlot::Disabled) => {
-                        return Err(format!("MCP server '{server}' is disabled"));
-                    }
-                    None => {
-                        return Err(format!("MCP server '{server}' is not configured"));
-                    }
-                    Some(ServerSlot::Connecting(_)) => true,
-                    Some(ServerSlot::Connected(_)) | Some(ServerSlot::Error(_)) => false,
+            let changed = self.inner.slot_notify.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            match self.find(server)? {
+                Found::Live(conn) => return Ok(conn),
+                Found::Lost(_) => break,
+                Found::Connecting if self.inner.shutting_down.load(Ordering::Acquire) => {
+                    return Err("MCP host is shutting down".to_owned());
                 }
-            };
-            if !state {
-                break;
-            }
-            if self.inner.shutting_down.load(Ordering::Acquire) {
-                return Err("MCP host is shutting down".to_owned());
-            }
-            let remaining = wait_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(format!("MCP server '{server}' connect timed out"));
+                Found::Connecting => {}
             }
             tokio::select! {
-                _ = notified => {}
-                _ = wait_cancel() => return Err("CANCELLED: MCP tool call cancelled".to_owned()),
-                _ = tokio::time::sleep(remaining) => {
+                _ = changed => {}
+                _ = cancel.cancelled() => return Err(CALL_CANCELLED.to_owned()),
+                _ = tokio::time::sleep_until(deadline) => {
                     return Err(format!("MCP server '{server}' connect timed out"));
                 }
             }
         }
 
-        let host = self.clone();
-        let srv = server.to_owned();
-        let reconnect_task = tokio::task::spawn_blocking(move || host.reconnect_if_dead_sync(&srv));
+        let (host, name) = (self.clone(), server.to_owned());
+        let reconnect = tokio::task::spawn_blocking(move || host.reconnect_if_dead_sync(&name));
         tokio::select! {
-            res = reconnect_task => {
-                res.map_err(|e| format!("MCP reconnect task failed: {e}"))??;
-            }
-            _ = wait_cancel() => {
-                return Err("CANCELLED: MCP tool call cancelled".to_owned());
-            }
+            done = reconnect => done.map_err(|e| format!("MCP reconnect task failed: {e}"))??,
+            _ = cancel.cancelled() => return Err(CALL_CANCELLED.to_owned()),
         }
-
-        let slots = self.inner.slots.lock().expect("mcp_slots");
-        match slots.get(server) {
-            Some(ServerSlot::Connected(conn)) if conn.is_alive() => Ok(Arc::clone(conn)),
-            Some(ServerSlot::Error(err)) => Err(format!("MCP server '{server}' unavailable: {err}")),
-            Some(ServerSlot::Disabled) => Err(format!("MCP server '{server}' is disabled")),
-            _ => Err(format!("MCP server '{server}' disconnected")),
+        match self.find(server)? {
+            Found::Live(conn) => Ok(conn),
+            Found::Lost(Some(reason)) => Err(format!("MCP server '{server}' unavailable: {reason}")),
+            Found::Lost(None) | Found::Connecting => Err(format!("MCP server '{server}' disconnected")),
         }
     }
 }

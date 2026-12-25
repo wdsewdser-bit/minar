@@ -107,6 +107,15 @@ impl CancelToken {
         !res.timed_out() || self.is_cancelled()
     }
 
+    /// Completes when the token is cancelled. The wait can be given up at any time.
+    pub async fn cancelled(&self) {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let hook = Arc::clone(&notify);
+        // The permit of `notify_one` stays until somebody asks, so a cancel in between is not lost.
+        let _guard = self.on_cancel(move || hook.notify_one());
+        notify.notified().await;
+    }
+
     /// Register an abort hook; if already cancelled, runs immediately and returns None.
     pub fn register_abort_hook(&self, hook: impl FnOnce() + Send + 'static) -> Option<u64> {
         let mut guard = self.inner.waiters.lock().unwrap_or_else(|e| e.into_inner());

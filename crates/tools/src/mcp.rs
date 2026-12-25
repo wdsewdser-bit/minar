@@ -134,10 +134,8 @@ impl McpServerRuntimeStatus {
         };
         match slot {
             Some(ServerSlot::Connected(conn)) => {
-                let error = (!conn.is_alive()).then(|| {
-                    let reason = conn.disconnect_reason.lock().expect("disconnect_reason").clone();
-                    reason.unwrap_or_else(|| "process exited".to_owned())
-                });
+                let end_reason = || conn.wire.end_reason().unwrap_or_else(|| "process exited".to_owned());
+                let error = (!conn.is_alive()).then(end_reason);
                 Self {
                     state: match error {
                         None => McpConnectionState::Connected,
