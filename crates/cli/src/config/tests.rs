@@ -226,3 +226,31 @@ fn a_lan_address_must_be_private_and_not_loopback() {
     let enabled = LanConfig { enabled: true, addresses: vec!["10.0.0.5".into()] };
     assert_eq!(resolve_lan_addresses(&enabled, false, &[]).unwrap(), vec![Ipv4Addr::new(10, 0, 0, 5)]);
 }
+
+/// The settings page builds a provider in the same way when it saves one.
+#[test]
+fn the_extra_fields_of_a_provider_in_the_file_reach_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+    let kinds = ["anthropic", "responses", "chat_completions", "deepseek"];
+    let provider = |kind| {
+        // Every system has this variable. Nothing is sent, so any text will do as the key.
+        serde_json::from_value(json!({
+            "id": kind, "kind": kind, "base_url": "https://api.example.com", "api_key_env": "PATH",
+            "models": ["m"], "extra_body": {"service_tier": "flex"},
+        }))
+        .unwrap()
+    };
+    let config = AppConfig { providers: kinds.map(provider).to_vec(), ..AppConfig::default() };
+    let registry = config.build_registry(Dispatcher::new(store).unwrap());
+    for kind in kinds {
+        let request = serde_json::from_value(json!({
+            "session_id": "s", "run_id": "r", "step_id": "t", "provider_id": kind, "model_id": "m", "tier": "high",
+            "thinking": "off", "quota_bucket_id": "", "system_layers": [], "messages": [], "tools_schema": [],
+            "max_output_tokens": 1000,
+        }))
+        .unwrap();
+        let provider = registry.get_provider(kind).unwrap().provider.expect(kind);
+        assert_eq!(provider.prepare(request).unwrap().payload["service_tier"], "flex", "{kind}");
+    }
+}
