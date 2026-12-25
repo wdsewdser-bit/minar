@@ -1,0 +1,360 @@
+.sheet-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  min-height: 52px;
+  padding: 6px var(--s5);
+  border-bottom: 1px solid var(--line);
+  width: 100%;
+  text-align: left;
+  font-size: var(--fs-ui);
+}
+
+.sheet-row.stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--s1);
+  padding-top: var(--s2);
+  padding-bottom: var(--s2);
+}
+
+.sheet-row.link:hover {
+  background: var(--hover);
+}
+
+.sheet-k {
+  color: var(--sub);
+  flex: none;
+}
+
+.sheet-v {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  justify-content: flex-end;
+}
+
+.sheet-row.stack .sheet-v {
+  margin-left: 0;
+  justify-content: flex-start;
+}
+
+.wrap-v {
+  flex-wrap: wrap;
+}
+
+/* Attachments: the drafts stand above the field, the button at its bottom left. Theme variables only, so nothing stays white on dark. */
+.composer {
+  position: relative;
+  border-radius: var(--r3);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  box-shadow: var(--shadow), var(--inset-shine);
+  transition:
+    border-color 0.16s,
+    box-shadow 0.16s;
+}
+
+.composer:focus-within {
+  border-color: var(--ac-border);
+  box-shadow:
+    0 0 0 3px var(--ac-soft),
+    var(--shadow);
+}
+
+.composer textarea {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  resize: none;
+  padding: 12px 16px 4px;
+  min-height: 48px;
+  max-height: 240px;
+  /* iOS zooms into inputs below 16px. */
+  font: 16px / 1.5 var(--font);
+  color: var(--text);
+}
+
+.composer textarea::placeholder {
+  color: var(--mute);
+}
+
+.composer-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1);
+  padding: 4px 8px 8px;
+  min-width: 0;
+}
+
+/* Left controls never get crushed; the action group wraps instead. */
+.bar-left {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 0 auto;
+}
+
+.composer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  margin-left: auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ultra-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ultra-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: var(--r1);
+  color: var(--sub);
+  font-size: var(--fs-sm);
+}
+
+.ultra-toggle:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.ultra-toggle[aria-pressed="true"] {
+  background: var(--ac-soft);
+  color: var(--ac-text);
+  font-weight: 600;
+}
+
+.ultra-mark {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.composer-go {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  margin-left: 4px;
+}
+
+.send-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: var(--text);
+  color: var(--bg);
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+
+.send-btn.is-sending {
+  width: auto;
+  padding: 0 12px;
+  border-radius: var(--r-pill);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+}
+
+.send-btn:hover:not(:disabled) {
+  filter: brightness(0.9);
+}
+
+.send-btn:disabled {
+  background: var(--line-strong);
+  opacity: 1;
+  color: var(--mute);
+}
+
+.stop-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--r3);
+  border: 1px solid var(--line-strong);
+  color: var(--sub);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+  flex: none;
+}
+
+.stop-btn:disabled {
+  opacity: 0.5;
+}
+
+/* While running: an outlined pill; only the square is red. */
+.stop-btn.active {
+  color: var(--text);
+  opacity: 1;
+}
+
+.stop-btn.active .icon {
+  color: var(--danger);
+  fill: currentColor;
+}
+
+.stop-btn.active:hover:not(:disabled) {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.stop-btn.compact {
+  height: 30px;
+}
+
+.status-link {
+  flex: none;
+  color: inherit;
+  border-bottom: 1px dotted var(--line-strong);
+  line-height: 1.5;
+}
+
+.status-link:hover,
+.status-link[aria-pressed="true"] {
+  color: var(--text);
+  border-bottom-color: var(--sub);
+}
+
+@media (max-width: 767px) {
+  /* One row on phones: only the model label gives way; the bar wraps below 340px. */
+  .composer-bar {
+    align-items: center;
+    padding: 2px 4px 6px;
+    gap: 2px;
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .stop-btn {
+    height: 44px;
+    padding: 0 12px;
+  }
+
+  .stop-btn:not(.active) .stop-text {
+    display: none;
+  }
+
+  .stop-btn:not(.active) {
+    width: 44px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .sheet-row .stop-btn .stop-text {
+    display: inline;
+  }
+
+  .sheet-row .stop-btn {
+    width: auto;
+    padding: 0 14px;
+  }
+
+  .bar-left {
+    flex: none;
+    gap: 2px;
+  }
+
+  .composer-actions {
+    flex: 1 1 0;
+    flex-wrap: nowrap;
+    gap: 2px;
+    justify-content: flex-end;
+    margin-left: 0;
+    min-width: 0;
+  }
+
+  .send-btn {
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+  }
+
+  .stop-btn.active {
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    justify-content: center;
+    border-radius: 50%;
+  }
+
+  .stop-btn.active .stop-text {
+    display: none;
+  }
+
+  .composer-go {
+    gap: 8px;
+    margin-left: 2px;
+  }
+
+  .ultra-toggle {
+    height: 36px;
+  }
+
+  .ultra-controls {
+    flex: none;
+  }
+
+  .ultra-toggle {
+    padding: 0 7px;
+  }
+
+  /* While a turn runs the pill drops to its icon and Ultra to its word. */
+  .composer-bar.has-stop .mt-pill > :not(.icon) {
+    display: none;
+  }
+
+  .composer-bar.has-stop .ultra-mark {
+    display: none;
+  }
+
+  .composer-bar .segmented.mini button {
+    min-height: 32px;
+    padding: 0 7px;
+  }
+}
+
+/* Only a zoomed page or a very old phone is this narrow: the buttons take a line of their own. */
+@media (max-width: 339px) {
+  .composer-actions {
+    flex-basis: 100%;
+  }
+}
+
+.session-constraint-text {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+}
+
+.composer > .approvals:not(:empty) {
+  background: linear-gradient(180deg, var(--attn-soft), color-mix(in srgb, var(--attn-soft) 30%, var(--surface)));
+  border-bottom: 1px solid var(--attn-line);
+  border-radius: calc(var(--r3) - 1px) calc(var(--r3) - 1px) 0 0;
+}

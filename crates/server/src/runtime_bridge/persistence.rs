@@ -1,45 +1,78 @@
 //! Durable runtime events, idempotent commands, and RPC error mapping.
 
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use harness_store::event_log::{append_projected_in_tx, NewEvent};
+use harness_store::StoreError;
+use rusqlite::{OptionalExtension, Transaction};
 
-macro_rules! query_dedupe_in_tx {
-    ($tx:expr, $cmd:expr) => {{
-        let cmd: &IdempotentCommand = $cmd;
-        let mut q =
-            $tx.prepare("SELECT accepted_result_json FROM command_dedupe WHERE device_id=?1 AND command_id=?2")?;
-        let mut rows = q.query((cmd.device_id.as_str(), cmd.command_id.as_str()))?;
-        let out: std::result::Result<Option<Value>, harness_store::StoreError> = if let Some(r) = rows.next()? {
-            let s: String = r.get(0)?;
-            let val: Value = serde_json::from_str(&s)?;
-            Ok(Some(val))
-        } else {
-            Ok(None)
-        };
-        out
-    }};
+/// The reply an earlier run of `cmd` got, read inside the write that would run it again.
+pub(super) fn query_dedupe_in_tx(
+    tx: &Transaction<'_>,
+    cmd: &IdempotentCommand,
+) -> std::result::Result<Option<Value>, StoreError> {
+    let reply: Option<String> = tx
+        .query_row(
+            "SELECT accepted_result_json FROM command_dedupe WHERE device_id=?1 AND command_id=?2",
+            (cmd.device_id.as_str(), cmd.command_id.as_str()),
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(reply.as_deref().map(serde_json::from_str).transpose()?)
 }
 
-macro_rules! insert_dedupe_in_tx {
-    ($tx:expr, $cmd:expr, $gseq:expr, $accepted_result_json:expr) => {{
-        let cmd: &IdempotentCommand = $cmd;
-        let gseq_u64: u64 = $gseq;
-        let acc_str: &str = $accepted_result_json;
-        $tx.execute(
-            "INSERT OR IGNORE INTO command_dedupe (
-                device_id, command_id, method, params_hash, accepted_result_json, accepted_gseq, created_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            (
-                cmd.device_id.as_str(),
-                cmd.command_id.as_str(),
-                &cmd.method,
-                &cmd.params_hash,
-                acc_str,
-                gseq_u64 as i64,
-                cmd.created_at_ms,
-            ),
-        )
-    }};
+/// Keep the reply of `cmd` for a repeat of it. `gseq` is the event that the command wrote.
+pub(super) fn insert_dedupe_in_tx(
+    tx: &Transaction<'_>,
+    cmd: &IdempotentCommand,
+    gseq: u64,
+    accepted: &str,
+) -> std::result::Result<usize, StoreError> {
+    Ok(tx.execute(
+        "INSERT OR IGNORE INTO command_dedupe (
+            device_id, command_id, method, params_hash, accepted_result_json, accepted_gseq, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        (
+            cmd.device_id.as_str(),
+            cmd.command_id.as_str(),
+            &cmd.method,
+            &cmd.params_hash,
+            accepted,
+            gseq as i64,
+            cmd.created_at_ms,
+        ),
+    )?)
+}
+
+/// Keeps the reply of a command whose work is done, for a repeat of the command, and returns it.
+pub(super) fn accept(dispatcher: &Dispatcher, cmd: &IdempotentCommand, reply: Value) -> Result<Value> {
+    let cmd = cmd.clone();
+    dispatcher
+        .commit(move |store| store.write_with(move |tx, _| accept_in_tx(tx, &cmd, |_| Ok(reply))).map_err(Error::from))
+}
+
+/// Runs the write of a command that adds no event. A repeat of the command writes nothing and gets the first reply.
+pub(super) fn accept_in_tx(
+    tx: &Transaction<'_>,
+    cmd: &IdempotentCommand,
+    write: impl FnOnce(&Transaction<'_>) -> std::result::Result<Value, StoreError>,
+) -> std::result::Result<Value, StoreError> {
+    if let Some(reply) = query_dedupe_in_tx(tx, cmd)? {
+        return Ok(reply);
+    }
+    let reply = write(tx)?;
+    insert_dedupe_only_in_tx(tx, cmd, &reply.to_string())?;
+    Ok(reply)
+}
+
+/// Like `insert_dedupe_in_tx`, for a command that wrote no event: it refers to the newest event of all streams.
+pub(super) fn insert_dedupe_only_in_tx(
+    tx: &Transaction<'_>,
+    cmd: &IdempotentCommand,
+    accepted: &str,
+) -> std::result::Result<usize, StoreError> {
+    let newest: u64 =
+        tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)", [], |row| row.get(0))?;
+    insert_dedupe_in_tx(tx, cmd, newest, accepted)
 }
 
 pub(super) fn record_runtime_error(
@@ -50,7 +83,7 @@ pub(super) fn record_runtime_error(
     error: &str,
 ) {
     eprintln!("runtime {phase} failed for {session_id}: {error}");
-    if let Err(e) = append_internal_event(
+    if let Err(e) = commit_event(
         dispatcher,
         session_id,
         "error.recorded",
@@ -63,7 +96,7 @@ pub(super) fn record_runtime_error(
     }
 }
 
-/// 运行时错误映射保留协议错误类别 / Preserve protocol rejection classes.
+/// Preserve protocol rejection classes.
 pub(super) fn runtime_rpc_error(e: RuntimeError) -> Error {
     match e {
         RuntimeError::NotFound(_) => Error::not_found(),
@@ -110,8 +143,8 @@ pub(super) async fn lookup_dedupe_async(store: &Store, cmd: &IdempotentCommand) 
     crate::blocking(move || lookup_dedupe(&store, &cmd)).await
 }
 
-// Best-effort events must still leave a diagnostic when persistence fails.
-pub(crate) fn append_observed_event(
+/// Write an event that nothing depends on: a failure is recorded, not returned.
+pub(crate) fn observe_event(
     dispatcher: &Dispatcher,
     stream_id: &str,
     event_type: &str,
@@ -120,12 +153,13 @@ pub(crate) fn append_observed_event(
     event_id: Option<String>,
     at_ms: i64,
 ) {
-    if let Err(e) = append_internal_event(dispatcher, stream_id, event_type, run_id, payload, event_id, at_ms) {
+    if let Err(e) = commit_event(dispatcher, stream_id, event_type, run_id, payload, event_id, at_ms) {
         record_runtime_error(dispatcher, stream_id, run_id, event_type, &e.to_string());
     }
 }
 
-pub(crate) fn append_internal_event(
+/// Write an event: durable when it returns, or an error.
+pub(crate) fn commit_event(
     dispatcher: &Dispatcher,
     stream_id: &str,
     event_type: &str,
@@ -134,27 +168,8 @@ pub(crate) fn append_internal_event(
     event_id: Option<String>,
     at_ms: i64,
 ) -> Result<u64> {
-    append_event(dispatcher, stream_id, event_type, run_id, payload, event_id, at_ms, None)
-}
-
-// The stream can be dropped while the blocking job is queued. Check inside the
-// writer transaction so a cancelled job cannot append past later terminal writes.
-pub(super) fn append_stream_event(
-    dispatcher: &Dispatcher,
-    sid: &str,
-    kind: &str,
-    run: &str,
-    payload: Value,
-    at_ms: i64,
-    stream_open: &Arc<AtomicBool>,
-) -> bool {
-    match append_event(dispatcher, sid, kind, Some(run), payload, None, at_ms, Some(stream_open)) {
-        Ok(seq) => seq != 0,
-        Err(error) => {
-            record_runtime_error(dispatcher, sid, Some(run), kind, &error.to_string());
-            false
-        }
-    }
+    let event = PreparedEvent::new(stream_id, event_type, run_id, payload, event_id, at_ms)?;
+    dispatcher.commit(|store| store.write_with(move |tx, _| event.apply(tx)).map_err(Error::from))
 }
 
 #[derive(Clone)]
@@ -165,7 +180,6 @@ struct PreparedEvent {
     etype: String,
     rid: Option<String>,
     payload: Value,
-    payload_str: String,
 }
 
 impl PreparedEvent {
@@ -187,96 +201,128 @@ impl PreparedEvent {
             sid: stream_id.to_owned(),
             etype: event_type.to_owned(),
             rid: run_id.map(str::to_owned),
-            payload_str: serde_json::to_string(&payload)?,
             payload,
         })
     }
 
-    fn insert(&self, tx: &rusqlite::Transaction<'_>) -> std::result::Result<i64, harness_store::StoreError> {
-        let Self { evt_id, sid, etype, rid, payload, payload_str, at_ms } = self;
-        let current_seq: i64 = tx.query_row("SELECT last_seq FROM stream WHERE id = ?1", [sid], |r| r.get(0))?;
-        let next_seq = current_seq + 1;
-        tx.execute("UPDATE stream SET last_seq = ?1 WHERE id = ?2", (next_seq, sid))?;
-        tx.execute(
-            "INSERT INTO event (
-                event_id, stream_id, seq, type, event_version, at_ms,
-                operation_id, run_id, payload_json
-             ) VALUES (?1, ?2, ?3, ?4, 1, ?5, NULL, ?6, ?7)",
-            (evt_id, sid, next_seq, etype, at_ms, rid, payload_str),
-        )?;
-
-        harness_store::link_event_blobs_in_tx(tx, evt_id, payload)?;
-        if etype == "message.part" {
-            if let Some(run) = rid.as_deref() {
-                harness_store::part_compaction::mark_pending(tx, sid, run)?;
-            }
+    /// Insert the event together with the session state that follows from it.
+    fn apply(&self, tx: &Transaction<'_>) -> std::result::Result<u64, StoreError> {
+        let Self { evt_id, sid, etype, rid, payload, at_ms } = self;
+        let event = NewEvent {
+            event_id: evt_id,
+            stream_id: sid,
+            kind: etype,
+            at_ms: *at_ms,
+            operation_id: None,
+            run_id: rid.as_deref(),
+            payload,
+        };
+        let seq = append_projected_in_tx(tx, &event)?.seq;
+        if etype == "run.started" {
+            tx.execute("UPDATE session SET state='running',active_tier=COALESCE(?3,active_tier),updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,sid,payload["tier"].as_str()))?;
+        } else if etype == "run.finished" {
+            tx.execute("UPDATE session SET active_tier=baseline_tier,state=CASE WHEN EXISTS(SELECT 1 FROM event e WHERE e.stream_id=?2 AND e.type='run.started' AND NOT EXISTS(SELECT 1 FROM event f WHERE f.stream_id=e.stream_id AND f.run_id=e.run_id AND f.type='run.finished')) THEN 'running' ELSE 'idle' END,updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,sid))?;
         }
-        if let Err(e) = harness_store::metering::project_event_in_tx(tx, sid, etype, rid.as_deref(), payload, *at_ms) {
-            eprintln!("metering {etype} transaction failed for {sid}: {e}");
-            return Err(e);
-        }
-        Ok(next_seq)
+        Ok(seq)
     }
 }
 
-// Keep the original rows, timestamps, seq/gseq and pending-compaction marks.
-// Only the SQLite commit is shared. No stream ownership is held by the writer.
-pub(super) fn queue_message_part(
+/// A read that may wait for a connection or the disk, off the worker thread.
+pub(super) async fn read_off_worker<T: Send + 'static>(
+    store: &Store,
+    read: impl FnOnce(&rusqlite::Connection) -> std::result::Result<T, StoreError> + Send + 'static,
+) -> Result<T> {
+    let store = store.clone();
+    crate::blocking(move || Ok(store.read_with(read)?)).await
+}
+
+/// Queue an event of a running turn without waiting for its commit. It keeps its place among the other writes of
+/// the turn, whatever happens to the stream it came from. `done` runs on the writer thread and must not use the store.
+pub(super) fn queue_event(
+    dispatcher: &Dispatcher,
+    sid: &str,
+    kind: &str,
+    run: &str,
+    payload: Value,
+    done: impl FnOnce(std::result::Result<(), StoreError>) + Send + 'static,
+) -> Result<()> {
+    let event = PreparedEvent::new(sid, kind, Some(run), payload, None, auth::now_ms())?;
+    dispatcher.enqueue_stream_part(move |tx| event.apply(tx).map(|_| ()), done)
+}
+
+/// Wait off the worker thread until all queued events are committed. This also ends the writer's batch window early.
+pub(super) async fn flush_queued_events(dispatcher: &Dispatcher) -> Result<()> {
+    let dispatcher = dispatcher.clone();
+    crate::blocking(move || dispatcher.flush_stream_parts()).await
+}
+
+/// `commit_event` for a running turn: durable when it returns, and the worker stays free meanwhile.
+pub(super) async fn commit_stream_event(
+    dispatcher: &Dispatcher,
+    sid: &str,
+    kind: &str,
+    run: &str,
+    payload: Value,
+) -> Result<()> {
+    let (done, committed) = oneshot::channel();
+    queue_event(dispatcher, sid, kind, run, payload, move |result| {
+        let _ = done.send(result);
+    })?;
+    let _ = flush_queued_events(dispatcher).await;
+    Ok(committed.await.unwrap_or(Err(StoreError::ChannelClosed))?)
+}
+
+/// `observe_event` for a running turn: in order with its other writes, and the worker stays free.
+pub(super) async fn observe_stream_event(
+    dispatcher: &Dispatcher,
+    sid: &str,
+    kind: &'static str,
+    run: &str,
+    payload: Value,
+) {
+    if let Err(error) = commit_stream_event(dispatcher, sid, kind, run, payload).await {
+        record_stream_error(dispatcher, sid, run, kind, error.to_string()).await;
+    }
+}
+
+/// `record_runtime_error` off the worker thread.
+pub(super) async fn record_stream_error(
     dispatcher: &Dispatcher,
     sid: &str,
     run: &str,
-    payload: Value,
-    failure: Arc<Mutex<Option<String>>>,
-) -> Result<()> {
-    let event = PreparedEvent::new(sid, "message.part", Some(run), payload, None, auth::now_ms())?;
-    dispatcher.enqueue_stream_part(
-        move |tx| event.insert(tx).map(|_| ()),
-        move |result| {
-            if let Err(error) = result {
-                failure.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| error.to_string());
-            }
-        },
-    )
+    phase: &'static str,
+    error: String,
+) {
+    let (dispatcher, sid, run) = (dispatcher.clone(), sid.to_owned(), run.to_owned());
+    let recorded = crate::blocking(move || {
+        record_runtime_error(&dispatcher, &sid, Some(&run), phase, &error);
+        Ok(())
+    });
+    let _ = recorded.await;
 }
 
-fn append_event(
-    dispatcher: &Dispatcher,
-    stream_id: &str,
-    event_type: &str,
-    run_id: Option<&str>,
-    payload: Value,
-    event_id: Option<String>,
-    at_ms: i64,
-    stream_open: Option<&Arc<AtomicBool>>,
-) -> Result<u64> {
-    let event = PreparedEvent::new(stream_id, event_type, run_id, payload, event_id, at_ms)?;
-    let stream_open = stream_open.cloned();
-    dispatcher.commit(|store| {
-        store.write_with(move |tx, _| {
-            if stream_open.as_ref().is_some_and(|open| !open.load(Ordering::Acquire)) {
-                return Ok(0);
-            }
-            let next_seq = event.insert(tx)?;
-            let PreparedEvent { sid, etype, payload_str, .. } = event;
-            if etype == "run.started" {
-                tx.execute("UPDATE session SET state='running',active_tier=COALESCE(json_extract(?3,'$.tier'),active_tier),updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,&sid,&payload_str))?;
-            } else if etype == "run.finished" {
-                tx.execute("UPDATE session SET active_tier=baseline_tier,state=CASE WHEN EXISTS(SELECT 1 FROM event e WHERE e.stream_id=?2 AND e.type='run.started' AND NOT EXISTS(SELECT 1 FROM event f WHERE f.stream_id=e.stream_id AND f.run_id=e.run_id AND f.type='run.finished')) THEN 'running' ELSE 'idle' END,updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,&sid))?;
-            }
-            Ok(next_seq as u64)
-        })
-        .map_err(Error::from)
-    })
+/// Queue SQL behind everything already handed to the writer, and wait for its commit off the worker thread.
+/// It keeps its place even when the caller is dropped: a cancelled turn never writes after its own end.
+pub(super) async fn write_in_order(
+    store: &Store,
+    op: impl Fn(&Transaction<'_>) -> std::result::Result<(), StoreError> + Send + 'static,
+) -> std::result::Result<(), StoreError> {
+    let (done, committed) = oneshot::channel();
+    store.enqueue_stream_write(op, move |result| {
+        let _ = done.send(result);
+    })?;
+    let store = store.clone();
+    let _ = tokio::task::spawn_blocking(move || store.flush_stream_parts()).await;
+    committed.await.unwrap_or(Err(StoreError::ChannelClosed))
 }
 
 /// One write per page, so other sessions' writes go in between instead of waiting for a whole long turn.
-pub(super) fn compact_turn_parts(dispatcher: &Dispatcher, sid: &str, run: &str) -> Result<()> {
+pub(super) fn pack_turn_parts(dispatcher: &Dispatcher, sid: &str, run: &str) -> Result<()> {
     dispatcher.commit(|store| {
         let mut after = Some(0);
         while let Some(from) = after {
             let (sid, run) = (sid.to_owned(), run.to_owned());
-            after =
-                store.write_with(move |tx, _| harness_store::part_compaction::compact_pending(tx, &sid, &run, from))?;
+            after = store.write_with(move |tx, _| harness_store::part_packing::pack_pending(tx, &sid, &run, from))?;
         }
         Ok(())
     })
@@ -284,16 +330,16 @@ pub(super) fn compact_turn_parts(dispatcher: &Dispatcher, sid: &str, run: &str) 
 
 /// Persist an ordinary run terminal event. Notification turns commit in the actor.
 /// The terminal goes first: folding can take a while, and a failure there only leaves the retry mark.
-pub(super) fn append_finished_event(
+pub(super) fn commit_run_finished(
     dispatcher: &Dispatcher,
     sid: &str,
     run: &str,
     payload: Value,
     at_ms: i64,
 ) -> Result<()> {
-    append_internal_event(dispatcher, sid, "run.finished", Some(run), payload, None, at_ms)?;
-    if let Err(error) = compact_turn_parts(dispatcher, sid, run) {
-        eprintln!("part compaction failed for {sid}/{run}; will retry at startup: {error}");
+    commit_event(dispatcher, sid, "run.finished", Some(run), payload, None, at_ms)?;
+    if let Err(error) = pack_turn_parts(dispatcher, sid, run) {
+        eprintln!("part packing failed for {sid}/{run}; will retry at startup: {error}");
     }
     Ok(())
 }
@@ -308,7 +354,7 @@ pub(super) fn persist_terminal(
         return Ok(());
     };
     let payload = serde_json::to_value(event)?["data"].take();
-    append_finished_event(dispatcher, sid, run, payload, auth::now_ms())
+    commit_run_finished(dispatcher, sid, run, payload, auth::now_ms())
 }
 
 pub(super) fn commit_persistent_event(
@@ -321,7 +367,7 @@ pub(super) fn commit_persistent_event(
     let event_type = val.get("type").and_then(Value::as_str).unwrap_or("unknown");
     let payload = val.get("data").cloned().unwrap_or_else(|| json!({}));
     let at = auth::now_ms();
-    append_internal_event(dispatcher, session_id, event_type, run_id, payload, None, at)?;
+    commit_event(dispatcher, session_id, event_type, run_id, payload, None, at)?;
     Ok(())
 }
 
@@ -338,7 +384,7 @@ pub(super) fn parse_idempotent_command(device: &Device, method: &str, params: &V
         return Err(Error::rpc(-32010, "COMMAND_EXPIRED"));
     }
     let expected_seq = params.get("expected_seq").and_then(Value::as_str).map(decimal).transpose()?;
-    // command 的时间戳是重试元数据，不属于业务参数 / Retry timestamps are not business parameters.
+    // The timestamp of a command is retry metadata, not a business parameter.
     let mut business_params = params.clone();
     if let Some(object) = business_params.as_object_mut() {
         object.remove("command");
@@ -353,5 +399,3 @@ pub(super) fn parse_idempotent_command(device: &Device, method: &str, params: &V
         created_at_ms: at,
     })
 }
-
-pub(super) use {insert_dedupe_in_tx, query_dedupe_in_tx};

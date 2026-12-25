@@ -1,0 +1,632 @@
+{
+  "active_tool_loop": {
+    "body": {
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "input": [
+        {
+          "content": [
+            {
+              "text": "Fix the build.",
+              "type": "input_text"
+            }
+          ],
+          "role": "user",
+          "type": "message"
+        },
+        {
+          "encrypted_content": "enc",
+          "id": "rs_2",
+          "summary": [
+            {
+              "text": "plan",
+              "type": "summary_text"
+            }
+          ],
+          "type": "reasoning"
+        },
+        {
+          "content": [
+            {
+              "text": "Reading two files.",
+              "type": "output_text"
+            }
+          ],
+          "role": "assistant",
+          "type": "message"
+        },
+        {
+          "arguments": "{\"limit\":20,\"path\":\"src/main.rs\"}",
+          "call_id": "call_2a",
+          "name": "read_file",
+          "type": "function_call"
+        },
+        {
+          "arguments": "{\"path\":\"missing.rs\"}",
+          "call_id": "call_2b",
+          "name": "read_file",
+          "type": "function_call"
+        },
+        {
+          "call_id": "call_2a",
+          "output": [
+            {
+              "text": "fn main() {}\n",
+              "type": "input_text"
+            },
+            {
+              "image_url": "data:image/png;base64,AQID",
+              "type": "input_image"
+            }
+          ],
+          "type": "function_call_output"
+        },
+        {
+          "call_id": "call_2b",
+          "output": "{\"error\":\"NOT_FOUND\"}",
+          "type": "function_call_output"
+        }
+      ],
+      "instructions": "Rules.\n\nProject.\n\nHandoff.",
+      "max_output_tokens": 32000,
+      "model": "gpt-6-astra",
+      "prompt_cache_key": "minar-20972630e1f614a83f2ad4dd273f7707",
+      "reasoning": {
+        "effort": "high",
+        "summary": "auto"
+      },
+      "stream": true,
+      "tools": [
+        {
+          "description": "Read a file.",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "limit": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Report progress.",
+          "name": "report",
+          "parameters": {
+            "properties": {},
+            "type": "object"
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "body_blake3": "14c04b48b85f0b323c371299d03e7d0b339f8706e051a8f0a8dfee9aa7ec6d0b",
+    "bytes": 1367,
+    "headers": [
+      "content-type: application/json",
+      "authorization: Bearer <key>"
+    ],
+    "url": "https://api.openai.com/v1/responses"
+  },
+  "finished_turn_then_question": {
+    "body": {
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "input": [
+        {
+          "content": [
+            {
+              "text": "Fix the build.",
+              "type": "input_text"
+            }
+          ],
+          "role": "user",
+          "type": "message"
+        },
+        {
+          "content": [
+            {
+              "text": "Reading two files.",
+              "type": "output_text"
+            }
+          ],
+          "role": "assistant",
+          "type": "message"
+        },
+        {
+          "arguments": "{\"limit\":20,\"path\":\"src/main.rs\"}",
+          "call_id": "call_2a",
+          "name": "read_file",
+          "type": "function_call"
+        },
+        {
+          "arguments": "{\"path\":\"missing.rs\"}",
+          "call_id": "call_2b",
+          "name": "read_file",
+          "type": "function_call"
+        },
+        {
+          "call_id": "call_2a",
+          "output": "fn main() {}\n",
+          "type": "function_call_output"
+        },
+        {
+          "call_id": "call_2b",
+          "output": "{\"error\":\"NOT_FOUND\"}",
+          "type": "function_call_output"
+        },
+        {
+          "content": [
+            {
+              "text": "Done.",
+              "type": "output_text"
+            }
+          ],
+          "role": "assistant",
+          "type": "message"
+        },
+        {
+          "content": [
+            {
+              "text": "Thanks. What next?",
+              "type": "input_text"
+            }
+          ],
+          "role": "user",
+          "type": "message"
+        }
+      ],
+      "instructions": "Rules.\n\nProject.\n\nHandoff.",
+      "max_output_tokens": 32000,
+      "model": "gpt-6-astra",
+      "prompt_cache_key": "minar-20972630e1f614a83f2ad4dd273f7707",
+      "reasoning": {
+        "effort": "high",
+        "summary": "auto"
+      },
+      "stream": true,
+      "tools": [
+        {
+          "description": "Read a file.",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "limit": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Report progress.",
+          "name": "report",
+          "parameters": {
+            "properties": {},
+            "type": "object"
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "body_blake3": "9d608947b9d0a9b49268dc792634b7eb0688007404950532b63cb37ad108f674",
+    "bytes": 1346,
+    "headers": [
+      "content-type: application/json",
+      "authorization: Bearer <key>"
+    ],
+    "url": "https://api.openai.com/v1/responses"
+  },
+  "first_turn_with_image": {
+    "body": {
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "input": [
+        {
+          "content": [
+            {
+              "text": "Look at this.",
+              "type": "input_text"
+            },
+            {
+              "image_url": "data:image/png;base64,AQID",
+              "type": "input_image"
+            }
+          ],
+          "role": "user",
+          "type": "message"
+        }
+      ],
+      "instructions": "Rules.\n\nProject.\n\nHandoff.",
+      "max_output_tokens": 32000,
+      "model": "gpt-6-astra",
+      "prompt_cache_key": "minar-20972630e1f614a83f2ad4dd273f7707",
+      "reasoning": {
+        "effort": "high",
+        "summary": "auto"
+      },
+      "stream": true,
+      "tools": [
+        {
+          "description": "Read a file.",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "limit": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Report progress.",
+          "name": "report",
+          "parameters": {
+            "properties": {},
+            "type": "object"
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "body_blake3": "0c706fbb0056aebcbb478f99812117debb042faaf839c1ade45cb0340bb19a12",
+    "bytes": 736,
+    "headers": [
+      "content-type: application/json",
+      "authorization: Bearer <key>"
+    ],
+    "url": "https://api.openai.com/v1/responses"
+  },
+  "history_without_native_items": {
+    "body": {
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "input": [
+        {
+          "content": [
+            {
+              "text": "Fix the build.",
+              "type": "input_text"
+            }
+          ],
+          "role": "user",
+          "type": "message"
+        },
+        {
+          "content": [
+            {
+              "text": "Reading two files.",
+              "type": "output_text"
+            }
+          ],
+          "role": "assistant",
+          "type": "message"
+        },
+        {
+          "arguments": "{\"limit\":20,\"path\":\"src/main.rs\"}",
+          "call_id": "call_2a",
+          "name": "read_file",
+          "type": "function_call"
+        },
+        {
+          "arguments": "{\"path\":\"missing.rs\"}",
+          "call_id": "call_2b",
+          "name": "read_file",
+          "type": "function_call"
+        },
+        {
+          "call_id": "call_2a",
+          "output": "fn main() {}\n",
+          "type": "function_call_output"
+        },
+        {
+          "call_id": "call_2b",
+          "output": "{\"error\":\"NOT_FOUND\"}",
+          "type": "function_call_output"
+        },
+        {
+          "content": [
+            {
+              "text": "Done.",
+              "type": "output_text"
+            }
+          ],
+          "role": "assistant",
+          "type": "message"
+        },
+        {
+          "content": [
+            {
+              "text": "Again.",
+              "type": "input_text"
+            }
+          ],
+          "role": "user",
+          "type": "message"
+        }
+      ],
+      "instructions": "Rules.\n\nProject.\n\nHandoff.",
+      "max_output_tokens": 32000,
+      "model": "gpt-6-astra",
+      "prompt_cache_key": "minar-20972630e1f614a83f2ad4dd273f7707",
+      "reasoning": {
+        "effort": "high",
+        "summary": "auto"
+      },
+      "stream": true,
+      "tools": [
+        {
+          "description": "Read a file.",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "limit": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Report progress.",
+          "name": "report",
+          "parameters": {
+            "properties": {},
+            "type": "object"
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "body_blake3": "d525b569e2e48f042ea4c2964a4331685b7dd9b8d7764a1fc22d809fb5c92b15",
+    "bytes": 1334,
+    "headers": [
+      "content-type: application/json",
+      "authorization: Bearer <key>"
+    ],
+    "url": "https://api.openai.com/v1/responses"
+  },
+  "squash_prefetch_and_notes": {
+    "body": {
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "input": [
+        {
+          "content": [
+            {
+              "text": "[prefetch src/lib.rs:3..4 @ abcd1234]\n3: a\n4: b",
+              "type": "input_text"
+            },
+            {
+              "text": "Continue.",
+              "type": "input_text"
+            },
+            {
+              "text": "<harness_note source=\"clock\">\nIt is noon.\n</harness_note>",
+              "type": "input_text"
+            }
+          ],
+          "role": "user",
+          "type": "message"
+        }
+      ],
+      "instructions": "Rules.\n\nProject.\n\nHandoff.\n\nSummary of 40 messages.\n\nExtra system text.",
+      "max_output_tokens": 32000,
+      "model": "gpt-6-astra",
+      "prompt_cache_key": "minar-20972630e1f614a83f2ad4dd273f7707",
+      "reasoning": {
+        "effort": "high",
+        "summary": "auto"
+      },
+      "stream": true,
+      "tools": [
+        {
+          "description": "Read a file.",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "limit": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Report progress.",
+          "name": "report",
+          "parameters": {
+            "properties": {},
+            "type": "object"
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "body_blake3": "69e61787ed6bf6e9a892be770867fffa814e9dd8f7bd0beebe79c69500da34d4",
+    "bytes": 891,
+    "headers": [
+      "content-type: application/json",
+      "authorization: Bearer <key>"
+    ],
+    "url": "https://api.openai.com/v1/responses"
+  },
+  "text_between_calls_and_results": {
+    "body": {
+      "include": [
+        "reasoning.encrypted_content"
+      ],
+      "input": [
+        {
+          "content": [
+            {
+              "text": "Fix the build.",
+              "type": "input_text"
+            }
+          ],
+          "role": "user",
+          "type": "message"
+        },
+        {
+          "content": [
+            {
+              "text": "First the source.",
+              "type": "output_text"
+            }
+          ],
+          "role": "assistant",
+          "type": "message"
+        },
+        {
+          "arguments": "{\"path\":\"src/main.rs\"}",
+          "call_id": "call_1",
+          "name": "read_file",
+          "type": "function_call"
+        },
+        {
+          "content": [
+            {
+              "text": "Then the tests.",
+              "type": "output_text"
+            }
+          ],
+          "role": "assistant",
+          "type": "message"
+        },
+        {
+          "arguments": "{\"path\":\"tests/it.rs\"}",
+          "call_id": "call_2",
+          "name": "read_file",
+          "type": "function_call"
+        },
+        {
+          "content": [
+            {
+              "text": "Summary of 2 messages.",
+              "type": "input_text"
+            }
+          ],
+          "role": "user",
+          "type": "message"
+        },
+        {
+          "call_id": "call_1",
+          "output": "fn main() {}\n",
+          "type": "function_call_output"
+        },
+        {
+          "content": [
+            {
+              "text": "The tests come next.",
+              "type": "input_text"
+            }
+          ],
+          "role": "user",
+          "type": "message"
+        },
+        {
+          "call_id": "call_2",
+          "output": "mod it;\n",
+          "type": "function_call_output"
+        },
+        {
+          "content": [
+            {
+              "text": "Go on.",
+              "type": "input_text"
+            }
+          ],
+          "role": "user",
+          "type": "message"
+        }
+      ],
+      "instructions": "Rules.\n\nProject.\n\nHandoff.",
+      "max_output_tokens": 32000,
+      "model": "gpt-6-astra",
+      "prompt_cache_key": "minar-20972630e1f614a83f2ad4dd273f7707",
+      "reasoning": {
+        "effort": "high",
+        "summary": "auto"
+      },
+      "stream": true,
+      "tools": [
+        {
+          "description": "Read a file.",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "limit": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "type": "function"
+        },
+        {
+          "description": "Report progress.",
+          "name": "report",
+          "parameters": {
+            "properties": {},
+            "type": "object"
+          },
+          "type": "function"
+        }
+      ]
+    },
+    "body_blake3": "184befd711c358fdf6cb0927c4aa303959ac00f4ca299d59f6df28958dd2b020",
+    "bytes": 1507,
+    "headers": [
+      "content-type: application/json",
+      "authorization: Bearer <key>"
+    ],
+    "url": "https://api.openai.com/v1/responses"
+  }
+}

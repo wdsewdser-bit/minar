@@ -1,0 +1,198 @@
+name: Release
+
+# A tag like v1.2.3 builds the archives, tries them and puts them into a draft of a release.
+# A pull request that changes the packaging, and a run by hand, stop before the draft.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/actions/rust/action.yml
+      - scripts/install.*
+      - scripts/release/**
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '24'
+
+jobs:
+  common:
+    name: Web interface and licences
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag, version and change logs agree
+        if: github.ref_type == 'tag'
+        run: node scripts/release/notes.mjs "$GITHUB_REF_NAME"
+      - uses: ./.github/actions/rust
+        with:
+          cache: 'false'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - run: npm ci && npm run build
+        working-directory: web
+      - run: node scripts/release/licenses.mjs THIRD-PARTY-LICENSES.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: common
+          retention-days: 5
+          path: |
+            web/dist
+            THIRD-PARTY-LICENSES.txt
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: common
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # These images have the oldest glibc that Node.js runs with. A newer one would lock out older systems.
+          - platform: linux-x64
+            os: ubuntu-latest
+            image: quay.io/pypa/manylinux_2_28_x86_64
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux_2_28_aarch64
+          - platform: macos-arm64
+            os: macos-latest
+          - platform: macos-x64
+            os: macos-15-intel
+          # With the C runtime inside: Windows does not come with it.
+          - platform: windows-x64
+            os: windows-latest
+            rustflags: -C target-feature=+crt-static
+            suffix: .exe
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/rust
+        with:
+          cache: 'false'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - run: cargo build --locked --profile dist -p harness-cli
+        env:
+          HARNESS_BUILD_COMMIT_OVERRIDE: ${{ github.sha }}
+          RUSTFLAGS: ${{ matrix.rustflags }}
+      # Removing the symbols breaks the signature of the linker, and Apple silicon runs nothing without one.
+      - run: codesign --force --sign - target/dist/harness
+        if: runner.os == 'macOS'
+      - uses: actions/download-artifact@v8
+        with:
+          name: common
+      - run: >-
+          node scripts/release/pack.mjs --platform ${{ matrix.platform }} --exe target/dist/harness${{ matrix.suffix }}
+          --licenses THIRD-PARTY-LICENSES.txt --out archive
+      - uses: actions/upload-artifact@v7
+        with:
+          name: archive-${{ matrix.platform }}
+          retention-days: 5
+          compression-level: 0
+          path: archive
+
+  # On a fresh machine, which has neither the repository nor what the build installed.
+  try:
+    name: Try (${{ matrix.platform }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-latest
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+          - platform: macos-arm64
+            os: macos-latest
+          - platform: macos-x64
+            os: macos-15-intel
+          - platform: windows-x64
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: archive-${{ matrix.platform }}
+      - name: Install, use, install again and remove
+        if: runner.os != 'Windows'
+        run: |
+          sh scripts/install.sh --archive minar-*.tar.gz
+          node scripts/release/smoke.mjs ~/.local/share/minar/current/harness ~/.local/bin/minar
+          sh scripts/install.sh --archive minar-*.tar.gz
+          ~/.local/bin/minar --version
+          sh scripts/install.sh --uninstall
+          test ! -e ~/.local/share/minar
+          test ! -L ~/.local/bin/minar
+      - name: Install, use, install again and remove
+        if: runner.os == 'Windows'
+        # The PowerShell that is part of Windows.
+        shell: powershell
+        run: |
+          $installed = "$env:LOCALAPPDATA\Programs\Minar"
+          .\scripts\install.ps1 -Archive (Get-Item minar-*.zip)
+          node scripts/release/smoke.mjs "$installed\current\harness.exe" "$installed\current\minar.exe"
+          if ($LASTEXITCODE) { exit 1 }
+          .\scripts\install.ps1 -Archive (Get-Item minar-*.zip)
+          minar --version
+          if ([Environment]::GetEnvironmentVariable('Path', 'User') -notlike '*\Minar\current') { throw 'PATH' }
+          .\scripts\install.ps1 -Uninstall
+          if (Test-Path $installed) { throw 'files are left' }
+          if ([Environment]::GetEnvironmentVariable('Path', 'User') -like '*Minar*') { throw 'PATH is left' }
+
+  publish:
+    name: Draft of the release
+    if: github.event_name == 'push'
+    needs: try
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      attestations: write
+      contents: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: CI has passed for this commit
+        run: |
+          passed=$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --status success --json databaseId --jq length)
+          test "$passed" -gt 0
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: files
+      - run: |
+          cp scripts/install.sh scripts/install.ps1 files
+          cd files
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-checksums: files/SHA256SUMS
+      - run: |
+          node scripts/release/notes.mjs "$GITHUB_REF_NAME" > notes.md
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Minar ${GITHUB_REF_NAME#v}" \
+            --notes-file notes.md files/*

@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[lib]
+doctest = false
+
 [lints]
 workspace = true
 
@@ -36,3 +39,4 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Globali
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

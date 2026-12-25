@@ -1,0 +1,106 @@
+//! Memory and order of finished jobs.
+
+use super::*;
+
+#[test]
+fn durable_job_releases_large_text_but_wait_can_reload_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(harness_store::StoreConfig::new(temp.path())).unwrap();
+    store.write_with(|tx, _| {
+            tx.execute_batch("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES('work','.','.',0);
+                INSERT INTO stream(id,kind) VALUES('jobs','session');
+                INSERT INTO session(id,workspace_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
+                    VALUES('jobs','work','Jobs','test','m','{}','{}','{}','idle',0,0);
+                INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms)
+                    VALUES('test','jobs',1,'med','test','m','medium','succeeded','{}','{}',0);")?;
+        Ok(())
+    }).unwrap();
+    let registry = JobRegistry::new(Some(store));
+    registry.attach_session(SessionId::new("jobs"), None);
+    let execution = JobExecution::default();
+    let slot = Arc::new(tokio::sync::Mutex::new(()));
+    let _foreground = execution.hold_slot(slot.clone().try_lock_owned().unwrap());
+    let token = CancelToken::new().with_job_execution(execution);
+    let outer = registry.register_bridge_job(JobKind::RunCode, "script".into(), token.clone(), "test");
+    let inner = registry.register_foreground_job(JobKind::Exec, "nested", token.nested());
+    assert!(registry.blocks_handoff() && slot.try_lock().is_err());
+    assert!(registry.handoff_block_reason().unwrap().contains(outer.as_str()));
+    assert!(registry.promote(&outer).unwrap());
+    assert!(!registry.blocks_handoff() && slot.try_lock().is_ok());
+    assert!(registry.handoff_block_reason().is_none());
+    assert!(registry.cancel(&outer));
+    assert!(registry.blocks_handoff());
+    assert!(registry.handoff_block_reason().unwrap().contains("cancelling"));
+    registry.finish_job(&inner, JobState::Cancelled, None, vec![], None);
+    registry.finish_job(&outer, JobState::Cancelled, None, vec![], None);
+    assert!(!registry.blocks_handoff());
+    assert!(registry.handoff_block_reason().is_none());
+    let id = registry.register_bridge_job(JobKind::RunCode, "large output".into(), CancelToken::new(), "test");
+    assert!(registry.promote(&id).unwrap());
+    let output = "中".repeat(60_000);
+    registry.finish_job_with_result(&id, JobState::Succeeded, None, vec![], None, Some(output.clone()), 0);
+    {
+        let entries = registry.jobs.lock().unwrap();
+        let entry = &entries[id.as_str()];
+        assert!(entry.result.is_none());
+        assert!(entry.result_ref.is_some());
+    }
+    assert_eq!(registry.result(&id).unwrap().1.as_deref(), Some(output.as_str()));
+
+    // A hard deadline can win even while the worker has not yet reported a
+    // terminal result (for example while a child process tree is cleaning up).
+    let execution = JobExecution::default();
+    let cancel = CancelToken::new().with_job_execution(execution);
+    let raced = registry.register_bridge_job(JobKind::RunCode, "hard deadline".into(), cancel.clone(), "test");
+    let running = cancel.start_job_execution(Instant::now());
+    assert!(!registry.promote(&raced).unwrap());
+    drop(running);
+    registry.finish_job(&raced, JobState::TimedOut, None, vec![], None);
+    assert!(!registry.promote(&raced).unwrap());
+    assert!(registry.get(&raced).is_none());
+
+    // Promotion wins before successful completion; a later foreground interrupt
+    // or a repeated terminal callback must not alter that result.
+    let cancel = CancelToken::new();
+    let raced = registry.register_bridge_job(JobKind::RunCode, "promote first".into(), cancel.clone(), "test");
+    assert!(registry.promote(&raced).unwrap());
+    registry.cancel_if_foreground(&raced);
+    assert!(!cancel.is_cancelled());
+    registry.finish_job(&raced, JobState::Succeeded, None, vec![], None);
+    registry.finish_job(&raced, JobState::Cancelled, None, vec![], None);
+    assert_eq!(registry.get(&raced).unwrap().state, JobState::Succeeded);
+}
+
+#[test]
+fn terminal_lru_evicts_all_finished_jobs_while_preserving_running_and_mru() {
+    let registry = JobRegistry::new(None);
+    let running_fg = registry.register_foreground_job(JobKind::Exec, "running-fg", CancelToken::new());
+    let running_bg = registry.register_job(JobKind::Exec, "running-bg", CancelToken::new());
+
+    let mut finished = Vec::new();
+    for i in 0..(TERMINAL_BRIDGE_CACHE_LIMIT + 30) {
+        let id = if i % 2 == 0 {
+            registry.register_foreground_job(JobKind::Exec, format!("fg-{i}"), CancelToken::new())
+        } else {
+            registry.register_job(JobKind::Exec, format!("bg-{i}"), CancelToken::new())
+        };
+        registry.finish_job(&id, JobState::Succeeded, Some(0), vec![], None);
+        // Touch job #0 right before the limit overflows so it moves to MRU and survives eviction.
+        if i == TERMINAL_BRIDGE_CACHE_LIMIT - 1 {
+            assert!(registry.get(&finished[0]).is_some());
+        }
+        finished.push(id);
+    }
+
+    assert_eq!(
+        registry.list().len(),
+        TERMINAL_BRIDGE_CACHE_LIMIT + 2,
+        "all terminal jobs must be bounded by LRU limit while active running jobs remain"
+    );
+    assert!(registry.get(&running_fg).is_some());
+    assert!(registry.get(&running_bg).is_some());
+    assert!(registry.get(&finished[0]).is_some(), "recently accessed job #0 should survive LRU eviction");
+    assert!(registry.get(&finished[1]).is_none(), "oldest untouched job #1 must be evicted");
+    assert!(registry.get(&finished[2]).is_none(), "oldest untouched job #2 must be evicted");
+    assert!(registry.get(finished.last().unwrap()).is_some(), "newest finished job must remain");
+}

@@ -1,0 +1,235 @@
+//! What a step has to know before it starts: its route, its model and the limits of that model.
+
+use super::*;
+use crate::agy_mcp::window::{AutoHandoff, AUTO_WAKE_KIND};
+use rusqlite::OptionalExtension;
+
+/// The registry as this step sees it. It is read once: a setting that changes later is for the next step.
+pub(super) struct StepPlan {
+    pub(super) entry: ProviderEntry,
+    /// Proves to the cache keeper that this very adapter prepared a request.
+    pub(super) cache_registration: Arc<crate::cache_keepalive::ProviderRegistration>,
+    /// The model id on the wire, which can carry the thinking level.
+    pub(super) expanded_model: String,
+    pub(super) window: context_usage::ResolvedContextWindow,
+    pub(super) cap_table: harness_providers::CapabilityTable,
+    pub(super) keeper_policy: harness_runtime::cache_keepalive::Policy,
+    pub(super) claude_supports_effort: bool,
+    pub(super) persistent: bool,
+    /// Why the configured fallback answers instead of the main provider of the tier.
+    pub(super) fallback_reason: Option<String>,
+    /// This turn exists to open the next window of the session.
+    pub(super) auto_handoff: Option<AutoHandoff>,
+    /// The safety classifier blocked the last window: this request must open a new one.
+    pub(super) safety_switch: bool,
+    pub(super) store: Option<Store>,
+    pub(super) dispatcher: Dispatcher,
+    pub(super) live_states: Arc<Mutex<HashMap<String, Arc<Mutex<TurnLiveState>>>>>,
+    pub(super) agy_mcp: Arc<crate::agy_mcp::AgyMcpServer>,
+    pub(super) catalog: Arc<crate::provider_catalog::Catalog>,
+    pub(super) keeper: Arc<crate::cache_keepalive::State>,
+    pub(super) keeper_http: Option<Arc<dyn harness_providers::keeper_http::KeeperHttpClient>>,
+    pub(super) native_streams: Arc<harness_providers::keeper_http::NativeStreamTracker>,
+    pub(super) claude_bridge: Option<Arc<ClaudeBridge>>,
+    pub(super) agy_bridge: Option<Arc<AgyBridge>>,
+    pub(super) agy_gateway: Option<Arc<harness_providers::GeminiNativeProvider>>,
+}
+
+impl StepPlan {
+    /// Settles the route of `request`, which can become the fallback route. An error means that the step must not start.
+    pub(super) fn resolve(
+        registry: &ProviderRegistry,
+        request: &mut PreparedRequest,
+        api_child: bool,
+    ) -> StepResult<Self> {
+        let persistent = request.thinking == ThinkingLevel::Persistent;
+        if persistent
+            && (api_child
+                || request.provider_id.as_str() != "chatgpt"
+                || request.model_id != harness_providers::chatgpt::persistent::MODEL)
+        {
+            return Err(ProviderError::CapabilityUnsupported {
+                capability: "Persistent requires a root GPT-6.3 Astra ChatGPT subscription session".into(),
+            });
+        }
+        if registry.provider_deleted(request.provider_id.as_str()) {
+            return Err(ProviderError::Transport {
+                message: "供应商已删除，请重新选择 / PROVIDER_DELETED_RESELECT".into(),
+                retryable: false,
+            });
+        }
+        if request.provider_id.as_str() == "chatgpt" {
+            withdraw_stale_wraps(registry, request, persistent);
+        }
+        let quota_notice = delivers_quota_notice(registry, request)?;
+        let auto_handoff = requested_handoff(request, api_child)?;
+        let fallback_reason = if persistent || api_child || quota_notice || auto_handoff.is_some() {
+            None
+        } else {
+            take_fallback(registry, request)?
+        };
+
+        let safety_switch =
+            registry.safety_window_switch.lock().expect("safety_window_switch").remove(request.session_id.as_str());
+        let (entry, cache_registration) =
+            registry.provider_registration(request.provider_id.as_str()).ok_or_else(|| {
+                ProviderError::CapabilityUnsupported {
+                    capability: format!("provider:{}", request.provider_id.as_str()),
+                }
+            })?;
+        let capabilities = registry.capabilities();
+        let window = capabilities.resolve_context_window(&entry.id, &request.model_id);
+        let cap_table = capabilities.table;
+        let expanded_model = cap_table.expand_model(&entry.id, &entry.kind, &request.model_id, request.thinking);
+        Ok(Self {
+            keeper_policy: registry.keeper_policy_with(&cap_table, request),
+            claude_supports_effort: claude_supports_effort(registry, &entry, &expanded_model),
+            // Its first use after a change of the address builds the gateway, so no other channel asks for it.
+            agy_gateway: is_agy_kind(&entry.kind).then(|| registry.agy_gateway()),
+            entry,
+            cache_registration,
+            expanded_model,
+            window,
+            cap_table,
+            persistent,
+            fallback_reason,
+            auto_handoff,
+            safety_switch,
+            store: registry.store(),
+            dispatcher: registry.dispatcher.clone(),
+            live_states: Arc::clone(&registry.run_live_states),
+            agy_mcp: Arc::clone(&registry.agy_mcp),
+            catalog: Arc::clone(&registry.catalog),
+            keeper: Arc::clone(&registry.cache_keepalive),
+            keeper_http: registry.keeper_http(),
+            native_streams: Arc::clone(&registry.native_stream_tracker),
+            claude_bridge: registry.claude_bridge(),
+            agy_bridge: registry.agy_bridge(),
+        })
+    }
+}
+
+/// A wrap may already be in the history when the pool changes accounts. Its order to stop is replaced in this
+/// request only: the stored history and what the user wrote stay as they are.
+fn withdraw_stale_wraps(registry: &ProviderRegistry, request: &mut PreparedRequest, persistent: bool) {
+    let has_other_account = |payload: &Value| {
+        !persistent
+            && quota_automation::QuotaAccount::of_notice(payload)
+                .is_some_and(|account| quota_automation::has_quota_alternate(registry, "chatgpt", &account))
+    };
+    for message in request.messages.iter_mut().filter(|message| message.role == Role::User) {
+        let before = message.native_items.len();
+        message.native_items.retain(|item| {
+            item.kind != "job_notification"
+                || item.payload["kind"] != "quota.wrap"
+                || !(quota_automation::stale_chatgpt_wrap(registry, &item.payload) || has_other_account(&item.payload))
+        });
+        if message.native_items.len() < before {
+            message.blocks = vec![Block::Text {
+                text: "[Harness] The notice to wrap up for the quota of the old ChatGPT account is withdrawn: another account has taken over or is available. Go on with the task from where it is now. There is no need to wait for the reset of the old account.".to_owned(),
+            }];
+        }
+    }
+}
+
+/// The notification of the last user message that `matches`.
+fn last_notification(request: &PreparedRequest, matches: impl Fn(&Value) -> bool) -> Option<&Value> {
+    let last = request.messages.iter().rev().find(|message| message.role == Role::User)?;
+    let item = last.native_items.iter().find(|item| item.kind == "job_notification" && matches(&item.payload["kind"]));
+    item.map(|item| &item.payload)
+}
+
+/// Whether this step carries a notice about a quota. One for another account or route is an error.
+fn delivers_quota_notice(registry: &ProviderRegistry, request: &PreparedRequest) -> StepResult<bool> {
+    let notice = last_notification(request, |kind| kind.as_str().is_some_and(|kind| kind.starts_with("quota.")));
+    if notice.is_some_and(|payload| {
+        !quota_automation::route_matches(registry, payload)
+            || (payload["kind"] != "quota.resume" && payload["provider_id"] != request.provider_id.as_str())
+    }) {
+        return Err(ProviderError::AuthRequired {
+            message: "未投递额度通知：订阅账号或会话路由已变化".into()
+        });
+    }
+    Ok(notice.is_some())
+}
+
+/// The handoff this turn was woken for. Its route must still be the route of the session.
+fn requested_handoff(request: &PreparedRequest, api_child: bool) -> StepResult<Option<AutoHandoff>> {
+    let Some(payload) = last_notification(request, |kind| kind == AUTO_WAKE_KIND) else {
+        return Ok(None);
+    };
+    serde_json::from_value::<AutoHandoff>(payload.clone())
+        .ok()
+        .filter(|wake| {
+            !api_child && wake.provider_id == request.provider_id.as_str() && wake.model_id == request.model_id
+        })
+        .map(Some)
+        .ok_or_else(|| ProviderError::Protocol { message: "Automatic handoff route changed".into() })
+}
+
+/// While the main provider of a tier is down, its configured fallback answers. Returns what to tell the user.
+fn take_fallback(registry: &ProviderRegistry, request: &mut PreparedRequest) -> StepResult<Option<String>> {
+    if !registry.catalog_definitely_unavailable(request.provider_id.as_str()) {
+        return Ok(None);
+    }
+    let Some(store) = registry.store() else {
+        return Ok(None);
+    };
+    // A pinned model may be the main model of a tier too. Only tier routing agrees to a fallback; a selection that
+    // cannot be read counts as pinned.
+    let explicit = store
+        .read_with(|c| {
+            Ok(c.query_row(
+                "SELECT json_extract(settings_json,'$.explicit_model') IS NOT NULL FROM session WHERE id=?1",
+                [request.session_id.as_str()],
+                |r| r.get::<_, bool>(0),
+            )?)
+        })
+        .unwrap_or(true);
+    if explicit {
+        let message = format!(
+            "显式指定的模型 {}/{} 不可用，请检查供应商状态或重新选择模型",
+            request.provider_id, request.model_id
+        );
+        return Err(ProviderError::Transport { message, retryable: false });
+    }
+    let route: Option<(String, String, String, String, String)> = store
+        .read_with(|c| {
+            Ok(c.query_row(
+                "SELECT primary_provider_id,primary_model_id,fallback_provider_id,fallback_model_id,fallback_thinking FROM tier_binding WHERE tier=?1 AND ((scope='machine' AND owner_id='default') OR (scope='project' AND owner_id=(SELECT workspace_id FROM session WHERE id=?2))) AND fallback_provider_id IS NOT NULL ORDER BY CASE scope WHEN 'project' THEN 0 ELSE 1 END LIMIT 1",
+                (tier_to_str(request.tier), request.session_id.as_str()),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?)
+        })
+        .ok()
+        .flatten();
+    let Some((primary, model, provider, alternative, thinking)) = route else {
+        return Ok(None);
+    };
+    if primary != request.provider_id.as_str()
+        || model != request.model_id
+        || registry.catalog_available(&provider) != Some(true)
+    {
+        return Ok(None);
+    }
+    let reason = format!("主供应商 {primary} 检测不可用，本回合由备用 {provider} / {alternative} 回答 / Primary unavailable; using configured fallback");
+    request.provider_id = ProviderId::new(provider);
+    request.model_id = alternative;
+    if let Ok(level) = parse_thinking(&thinking) {
+        request.thinking = level;
+    }
+    Ok(Some(reason))
+}
+
+/// Whether the Claude model takes an effort level: what the account reported, else what is known about the model.
+fn claude_supports_effort(registry: &ProviderRegistry, entry: &ProviderEntry, model: &str) -> bool {
+    if !is_claude_kind(&entry.kind) {
+        return false;
+    }
+    match registry.thinking_capability(&entry.id, model) {
+        Some(capability) => capability["supports_effort"] == true,
+        None => harness_providers::auto_effort::map_effort(&entry.kind, model, ThinkingLevel::High)
+            .is_some_and(|level| level != ThinkingLevel::Off),
+    }
+}

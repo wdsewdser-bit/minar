@@ -1,14 +1,14 @@
 //! Session-owned uploads. No caller-controlled filesystem paths; blob identity is authoritative.
 use crate::{session_cleanup::delete_unreferenced_blob_in_tx, Store, StoreError};
-use harness_types::events::BlobRef;
+use harness_types::message::BlobRef;
 use rusqlite::{OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_FILE_BYTES: usize = 20 * 1024 * 1024;
-pub const MAX_SESSION_USER_ATTACHMENTS: i64 = 200;
-pub const MAX_SESSION_USER_ATTACHMENT_BYTES: i64 = 200 * 1024 * 1024;
+const MAX_SESSION_USER_ATTACHMENTS: i64 = 200;
+const MAX_SESSION_USER_ATTACHMENT_BYTES: i64 = 200 * 1024 * 1024;
 pub const UNCLAIMED_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

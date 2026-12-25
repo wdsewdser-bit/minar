@@ -1,4 +1,5 @@
-import { PRESET_FEATURES } from "../settingsCore.ts";
+import { compareSeq } from "../lib/seq.ts";
+import type { NewSession } from "../rpc/methods.ts";
 import type {
   AppState,
   ContextUsage,
@@ -9,7 +10,8 @@ import type {
   Tier,
   UsageResult,
 } from "../types.ts";
-import { compareDecimal, createWeakAppendCache, runWeakAppendCache } from "./cache.ts";
+import { PRESET_FEATURES } from "./features.ts";
+import { createFoldCache, foldEvents } from "./foldEvents.ts";
 
 // Only transient banners are bounded; never evict durable notification turns or approvals.
 export const NOTICE_LIMIT = 5;
@@ -28,7 +30,7 @@ export function safetyBlockReason(reason: unknown): string | undefined {
   return typeof reason === "string" && reason.startsWith(prefix) ? reason.slice(prefix.length) || undefined : undefined;
 }
 
-/** 自动重试提示 / Automatic safety-retry warnings shown in the turn, not in the alert bar. */
+/** Automatic safety-retry warnings shown in the turn, not in the alert bar. */
 export const SAFETY_RETRY_CODES: ReadonlySet<string> = new Set(["SAFETY_BLOCK_RETRY", "SAFETY_BLOCK_RETRY_EXHAUSTED"]);
 
 export function isMethodUnsupported(
@@ -41,17 +43,17 @@ export function isMethodUnsupported(
   return false;
 }
 
-const backgroundJobsCache = createWeakAppendCache<{
+const backgroundJobsCache = createFoldCache<{
   jobs: Map<string, Record<string, unknown>>;
   out: Record<string, unknown>[];
 }>();
 
 /** The background panel merges partial job transitions in durable order. */
 export function backgroundJobsFromEvents(events: DurableEvent[]): Record<string, unknown>[] {
-  return runWeakAppendCache(
+  return foldEvents(
     backgroundJobsCache,
-    events,
     4,
+    events,
     () => ({ jobs: new Map(), out: [] }),
     (st, { type, data }) => {
       if (type === "job.changed" && data.background === true && typeof data.job_id === "string") {
@@ -85,7 +87,7 @@ export function canApplyContextUsage(current: ContextUsage | null | undefined, i
   return isReportedContextUsage(incoming) && incoming.context_tokens! >= current.context_tokens!;
 }
 
-/** 正常流程的进度提示，不算告警 / Normal-flow progress codes; not warnings. */
+/** Normal-flow progress codes; not warnings. */
 export const INFO_PROVIDER_CODES: ReadonlySet<string> = new Set([
   "AGY_HANDOFF_REBUILD",
   "AGY_ROUTE_SWITCH",
@@ -107,13 +109,13 @@ const isContextPrefixRebuildWarning = (data: Record<string, unknown>): boolean =
   typeof data.message === "string" &&
   /闪回不可用或抽骨换窗|New Claude conversation with context prefix/.test(data.message);
 
-const backendNoticesCache = createWeakAppendCache<{
+const backendNoticesCache = createFoldCache<{
   fixed: string[];
   pendingAutoHandoff: DurableEvent | undefined;
   out: string[];
 }>();
 
-/** 被服务重启或会话异常退出打断的回合：状态记的是 cancelled，但不是用户自己停的 / Runs cut short by a restart or a crashed session are stored as cancelled, though nobody stopped them. */
+/** Runs cut short by a restart or a crashed session are stored as cancelled, though nobody stopped them. */
 export function wasInterrupted(reason: unknown): boolean {
   return reason === "宿主重启中断，可重试" || reason === "会话意外中断，可重试";
 }
@@ -147,12 +149,15 @@ export function eventNoticeMessage(event: DurableEvent): string | null {
   return null;
 }
 
-/** 后端告警和失败必须在线/重放一致可见；正常流程提示不进告警条。 */
+/**
+ * Warnings and failures of the backend look the same live and after a replay; routine notices never become
+ * warnings.
+ */
 export function backendNotices(events: DurableEvent[]): string[] {
-  return runWeakAppendCache(
+  return foldEvents(
     backendNoticesCache,
-    events,
     4,
+    events,
     () => ({ fixed: [], pendingAutoHandoff: undefined, out: [] }),
     (st, event) => {
       let dirty = false;
@@ -186,14 +191,14 @@ export function backendNotices(events: DurableEvent[]): string[] {
 export function latestLiveBlockSeq(blocks: readonly SessionLiveBlock[]): string | undefined {
   let best: string | undefined;
   for (const b of blocks) {
-    if (b.lastEventSeq && (!best || compareDecimal(b.lastEventSeq, best) > 0)) {
+    if (b.lastEventSeq && (!best || compareSeq(b.lastEventSeq, best) > 0)) {
       best = b.lastEventSeq;
     }
   }
   return best;
 }
 
-/** 活动回合的阶段说明，并入“正在思考”状态行；回合结束或恢复输出即消失。 */
+/** What the running turn is doing, for the thinking line; gone when the turn ends or writes again. */
 export function runPhaseLabel(
   events: DurableEvent[],
   activeRunId: string | null,
@@ -208,8 +213,7 @@ export function runPhaseLabel(
     if (
       event.type === "message.part" ||
       event.type === "tool.state" ||
-      ((event.type === "message.started" || event.type === "message.finalized") &&
-        String(event.data?.role ?? "assistant") !== "user")
+      (event.type === "message.finalized" && String(event.data?.role ?? "assistant") !== "user")
     ) {
       return null;
     }
@@ -233,7 +237,7 @@ export function runPhaseLabel(
         return hasLiveBlocks ? null : "已切换 AGY 路由并重建上下文 / Switched AGY route";
       }
       if (event.data?.code === "PROVIDER_RETRYING") {
-        if (latestLiveEventSeq && compareDecimal(latestLiveEventSeq, event.seq) >= 0) {
+        if (latestLiveEventSeq && compareSeq(latestLiveEventSeq, event.seq) >= 0) {
           return null;
         }
         const msg = typeof event.data?.message === "string" ? event.data.message.trim() : "";
@@ -251,8 +255,8 @@ export function createEmptySession(sessionId: string, title?: string): SessionVi
   return {
     session_id: sessionId,
     title: title ?? "",
-    baseline_tier: "med",
-    active_tier: "med",
+    baselineTier: "med",
+    activeTier: "med",
     events: [],
     seenGseqs: {},
     seenEventIds: {},
@@ -277,7 +281,7 @@ export function sortSessions(sessions: SessionView[]): SessionView[] {
   return [...sessions].sort((a, b) => {
     const timeDiff = (sessionSortAtMs(b) ?? 0) - (sessionSortAtMs(a) ?? 0);
     if (timeDiff !== 0) return timeDiff;
-    const gseqDiff = compareDecimal(b.lastEventGseq ?? "0", a.lastEventGseq ?? "0");
+    const gseqDiff = compareSeq(b.lastEventGseq, a.lastEventGseq);
     if (gseqDiff !== 0) return gseqDiff;
     return b.session_id.localeCompare(a.session_id);
   });
@@ -314,7 +318,7 @@ export function buildCreateSessionParams(opts: {
   defaultTitle: string;
   baselineTier: Tier;
   ultra?: boolean;
-}): { ok: true; params: Record<string, unknown> } | { ok: false; error: string } {
+}): { ok: true; params: NewSession } | { ok: false; error: string } {
   const title = opts.title.trim() || opts.defaultTitle;
   const route = opts.ultra ? { ultra: true } : { baseline_tier: opts.baselineTier };
   if (opts.mode === "custom") {
@@ -355,7 +359,7 @@ export function createDefaultQuotaBuckets(): Record<string, QuotaBucketStatus> {
     },
     "claude:weekly": {
       quota_bucket_id: "claude:weekly",
-      provider_id: "claude",
+      provider_id: "claude-bridge",
       label: "Claude",
       windows: [],
     },

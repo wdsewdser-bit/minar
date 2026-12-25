@@ -1,0 +1,811 @@
+{
+  "active_tool_loop": {
+    "body": {
+      "max_tokens": 32000,
+      "messages": [
+        {
+          "content": [
+            {
+              "text": "Fix the build.",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "signature": "sig",
+              "thinking": "think 2",
+              "type": "thinking"
+            },
+            {
+              "data": "opaque",
+              "type": "redacted_thinking"
+            },
+            {
+              "text": "Reading two files.",
+              "type": "text"
+            },
+            {
+              "id": "call_2a",
+              "input": {
+                "limit": 20,
+                "path": "src/main.rs"
+              },
+              "name": "read_file",
+              "type": "tool_use"
+            },
+            {
+              "id": "call_2b",
+              "input": {
+                "path": "missing.rs"
+              },
+              "name": "read_file",
+              "type": "tool_use"
+            }
+          ],
+          "role": "assistant"
+        },
+        {
+          "content": [
+            {
+              "content": [
+                {
+                  "text": "fn main() {}\n",
+                  "type": "text"
+                },
+                {
+                  "source": {
+                    "data": "AQID",
+                    "media_type": "image/png",
+                    "type": "base64"
+                  },
+                  "type": "image"
+                }
+              ],
+              "is_error": false,
+              "tool_use_id": "call_2a",
+              "type": "tool_result"
+            },
+            {
+              "cache_control": {
+                "type": "ephemeral"
+              },
+              "content": "{\"error\":\"NOT_FOUND\"}",
+              "is_error": true,
+              "tool_use_id": "call_2b",
+              "type": "tool_result"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "model": "claude-opus-5-6",
+      "output_config": {
+        "effort": "high"
+      },
+      "stream": true,
+      "system": [
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "text": "Rules.",
+          "type": "text"
+        },
+        {
+          "text": "Project.",
+          "type": "text"
+        },
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "text": "Handoff.",
+          "type": "text"
+        }
+      ],
+      "thinking": {
+        "display": "summarized",
+        "type": "adaptive"
+      },
+      "tools": [
+        {
+          "description": "Read a file.",
+          "input_schema": {
+            "properties": {
+              "limit": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "name": "read_file"
+        },
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "description": "Report progress.",
+          "input_schema": {
+            "properties": {},
+            "type": "object"
+          },
+          "name": "report"
+        }
+      ]
+    },
+    "body_blake3": "f80368f427316bcbae56efdbeeeb08144c54a79de19de3a29e1f0398d65ab6f0",
+    "bytes": 1457,
+    "headers": [
+      "content-type: application/json",
+      "x-api-key: <key>",
+      "anthropic-version: 2023-06-01"
+    ],
+    "url": "https://api.anthropic.com/v1/messages"
+  },
+  "finished_turn_then_question": {
+    "body": {
+      "max_tokens": 32000,
+      "messages": [
+        {
+          "content": [
+            {
+              "text": "Fix the build.",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "signature": "sig",
+              "thinking": "think 2",
+              "type": "thinking"
+            },
+            {
+              "data": "opaque",
+              "type": "redacted_thinking"
+            },
+            {
+              "text": "Reading two files.",
+              "type": "text"
+            },
+            {
+              "id": "call_2a",
+              "input": {
+                "limit": 20,
+                "path": "src/main.rs"
+              },
+              "name": "read_file",
+              "type": "tool_use"
+            },
+            {
+              "id": "call_2b",
+              "input": {
+                "path": "missing.rs"
+              },
+              "name": "read_file",
+              "type": "tool_use"
+            }
+          ],
+          "role": "assistant"
+        },
+        {
+          "content": [
+            {
+              "content": "fn main() {}\n",
+              "is_error": false,
+              "tool_use_id": "call_2a",
+              "type": "tool_result"
+            },
+            {
+              "content": "{\"error\":\"NOT_FOUND\"}",
+              "is_error": true,
+              "tool_use_id": "call_2b",
+              "type": "tool_result"
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "signature": "sig",
+              "thinking": "think 4",
+              "type": "thinking"
+            },
+            {
+              "data": "opaque",
+              "type": "redacted_thinking"
+            },
+            {
+              "text": "Done.",
+              "type": "text"
+            }
+          ],
+          "role": "assistant"
+        },
+        {
+          "content": [
+            {
+              "cache_control": {
+                "type": "ephemeral"
+              },
+              "text": "Thanks. What next?",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "model": "claude-opus-5-6",
+      "output_config": {
+        "effort": "high"
+      },
+      "stream": true,
+      "system": [
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "text": "Rules.",
+          "type": "text"
+        },
+        {
+          "text": "Project.",
+          "type": "text"
+        },
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "text": "Handoff.",
+          "type": "text"
+        }
+      ],
+      "thinking": {
+        "display": "summarized",
+        "type": "adaptive"
+      },
+      "tools": [
+        {
+          "description": "Read a file.",
+          "input_schema": {
+            "properties": {
+              "limit": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "name": "read_file"
+        },
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "description": "Report progress.",
+          "input_schema": {
+            "properties": {},
+            "type": "object"
+          },
+          "name": "report"
+        }
+      ]
+    },
+    "body_blake3": "b13a7db17c33fff90f7bf3981cb0448ff4b4e8a81820c088861a644d1732b00f",
+    "bytes": 1589,
+    "headers": [
+      "content-type: application/json",
+      "x-api-key: <key>",
+      "anthropic-version: 2023-06-01"
+    ],
+    "url": "https://api.anthropic.com/v1/messages"
+  },
+  "first_turn_with_image": {
+    "body": {
+      "max_tokens": 32000,
+      "messages": [
+        {
+          "content": [
+            {
+              "text": "Look at this.",
+              "type": "text"
+            },
+            {
+              "cache_control": {
+                "type": "ephemeral"
+              },
+              "source": {
+                "data": "AQID",
+                "media_type": "image/png",
+                "type": "base64"
+              },
+              "type": "image"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "model": "claude-opus-5-6",
+      "output_config": {
+        "effort": "high"
+      },
+      "stream": true,
+      "system": [
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "text": "Rules.",
+          "type": "text"
+        },
+        {
+          "text": "Project.",
+          "type": "text"
+        },
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "text": "Handoff.",
+          "type": "text"
+        }
+      ],
+      "thinking": {
+        "display": "summarized",
+        "type": "adaptive"
+      },
+      "tools": [
+        {
+          "description": "Read a file.",
+          "input_schema": {
+            "properties": {
+              "limit": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "name": "read_file"
+        },
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "description": "Report progress.",
+          "input_schema": {
+            "properties": {},
+            "type": "object"
+          },
+          "name": "report"
+        }
+      ]
+    },
+    "body_blake3": "fb1ed4c131007e15101c1eb4eaca68ee6cc83d12dff1aed4c6f95fe9da0d9a63",
+    "bytes": 850,
+    "headers": [
+      "content-type: application/json",
+      "x-api-key: <key>",
+      "anthropic-version: 2023-06-01"
+    ],
+    "url": "https://api.anthropic.com/v1/messages"
+  },
+  "history_without_native_items": {
+    "body": {
+      "max_tokens": 32000,
+      "messages": [
+        {
+          "content": [
+            {
+              "text": "Fix the build.",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "text": "Reading two files.",
+              "type": "text"
+            },
+            {
+              "id": "call_2a",
+              "input": {
+                "limit": 20,
+                "path": "src/main.rs"
+              },
+              "name": "read_file",
+              "type": "tool_use"
+            },
+            {
+              "id": "call_2b",
+              "input": {
+                "path": "missing.rs"
+              },
+              "name": "read_file",
+              "type": "tool_use"
+            }
+          ],
+          "role": "assistant"
+        },
+        {
+          "content": [
+            {
+              "content": "fn main() {}\n",
+              "is_error": false,
+              "tool_use_id": "call_2a",
+              "type": "tool_result"
+            },
+            {
+              "content": "{\"error\":\"NOT_FOUND\"}",
+              "is_error": true,
+              "tool_use_id": "call_2b",
+              "type": "tool_result"
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "text": "Done.",
+              "type": "text"
+            }
+          ],
+          "role": "assistant"
+        },
+        {
+          "content": [
+            {
+              "cache_control": {
+                "type": "ephemeral"
+              },
+              "text": "Again.",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "model": "claude-opus-5-6",
+      "output_config": {
+        "effort": "high"
+      },
+      "stream": true,
+      "system": [
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "text": "Rules.",
+          "type": "text"
+        },
+        {
+          "text": "Project.",
+          "type": "text"
+        },
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "text": "Handoff.",
+          "type": "text"
+        }
+      ],
+      "thinking": {
+        "display": "summarized",
+        "type": "adaptive"
+      },
+      "tools": [
+        {
+          "description": "Read a file.",
+          "input_schema": {
+            "properties": {
+              "limit": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "name": "read_file"
+        },
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "description": "Report progress.",
+          "input_schema": {
+            "properties": {},
+            "type": "object"
+          },
+          "name": "report"
+        }
+      ]
+    },
+    "body_blake3": "4436597f9f4c5a84e4a983f0714b9196e2af2605549ea23b7b975cb6727b24f5",
+    "bytes": 1369,
+    "headers": [
+      "content-type: application/json",
+      "x-api-key: <key>",
+      "anthropic-version: 2023-06-01"
+    ],
+    "url": "https://api.anthropic.com/v1/messages"
+  },
+  "squash_prefetch_and_notes": {
+    "body": {
+      "max_tokens": 32000,
+      "messages": [
+        {
+          "content": [
+            {
+              "text": "[prefetch src/lib.rs:3..4 @ abcd1234]\n3: a\n4: b",
+              "type": "text"
+            },
+            {
+              "text": "Continue.",
+              "type": "text"
+            },
+            {
+              "cache_control": {
+                "type": "ephemeral"
+              },
+              "text": "<harness_note source=\"clock\">\nIt is noon.\n</harness_note>",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "model": "claude-opus-5-6",
+      "output_config": {
+        "effort": "high"
+      },
+      "stream": true,
+      "system": [
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "text": "Rules.",
+          "type": "text"
+        },
+        {
+          "text": "Project.",
+          "type": "text"
+        },
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "text": "Handoff.",
+          "type": "text"
+        },
+        {
+          "text": "Summary of 40 messages.",
+          "type": "text"
+        },
+        {
+          "text": "Extra system text.",
+          "type": "text"
+        }
+      ],
+      "thinking": {
+        "display": "summarized",
+        "type": "adaptive"
+      },
+      "tools": [
+        {
+          "description": "Read a file.",
+          "input_schema": {
+            "properties": {
+              "limit": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "name": "read_file"
+        },
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "description": "Report progress.",
+          "input_schema": {
+            "properties": {},
+            "type": "object"
+          },
+          "name": "report"
+        }
+      ]
+    },
+    "body_blake3": "a0091d14b54479a559a20b36a64ce3f444b5d4f8aa10294224ac463fb2de0e0e",
+    "bytes": 1018,
+    "headers": [
+      "content-type: application/json",
+      "x-api-key: <key>",
+      "anthropic-version: 2023-06-01"
+    ],
+    "url": "https://api.anthropic.com/v1/messages"
+  },
+  "text_between_calls_and_results": {
+    "body": {
+      "max_tokens": 32000,
+      "messages": [
+        {
+          "content": [
+            {
+              "text": "Fix the build.",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        {
+          "content": [
+            {
+              "text": "First the source.",
+              "type": "text"
+            },
+            {
+              "id": "call_1",
+              "input": {
+                "path": "src/main.rs"
+              },
+              "name": "read_file",
+              "type": "tool_use"
+            },
+            {
+              "text": "Then the tests.",
+              "type": "text"
+            },
+            {
+              "id": "call_2",
+              "input": {
+                "path": "tests/it.rs"
+              },
+              "name": "read_file",
+              "type": "tool_use"
+            }
+          ],
+          "role": "assistant"
+        },
+        {
+          "content": [
+            {
+              "text": "Summary of 2 messages.",
+              "type": "text"
+            },
+            {
+              "content": "fn main() {}\n",
+              "is_error": false,
+              "tool_use_id": "call_1",
+              "type": "tool_result"
+            },
+            {
+              "text": "The tests come next.",
+              "type": "text"
+            },
+            {
+              "content": "mod it;\n",
+              "is_error": false,
+              "tool_use_id": "call_2",
+              "type": "tool_result"
+            },
+            {
+              "cache_control": {
+                "type": "ephemeral"
+              },
+              "text": "Go on.",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        }
+      ],
+      "model": "claude-opus-5-6",
+      "output_config": {
+        "effort": "high"
+      },
+      "stream": true,
+      "system": [
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "text": "Rules.",
+          "type": "text"
+        },
+        {
+          "text": "Project.",
+          "type": "text"
+        },
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "text": "Handoff.",
+          "type": "text"
+        }
+      ],
+      "thinking": {
+        "display": "summarized",
+        "type": "adaptive"
+      },
+      "tools": [
+        {
+          "description": "Read a file.",
+          "input_schema": {
+            "properties": {
+              "limit": {
+                "type": "integer"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ],
+            "type": "object"
+          },
+          "name": "read_file"
+        },
+        {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "description": "Report progress.",
+          "input_schema": {
+            "properties": {},
+            "type": "object"
+          },
+          "name": "report"
+        }
+      ]
+    },
+    "body_blake3": "a09e0acd34993dd862406d5546d244625d2abed81d625da8eee628340fd056d8",
+    "bytes": 1382,
+    "headers": [
+      "content-type: application/json",
+      "x-api-key: <key>",
+      "anthropic-version: 2023-06-01"
+    ],
+    "url": "https://api.anthropic.com/v1/messages"
+  }
+}

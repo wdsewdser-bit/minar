@@ -4,9 +4,10 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{Store, StoreError};
+use crate::event_log::{append_in_tx, NewEvent};
+use crate::{meta, Store, StoreError};
 
-/// 持久化后台作业通知记录 / Persistent background job notification row.
+/// Persistent background job notification row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobNotificationRecord {
     pub id: String,
@@ -35,6 +36,54 @@ pub fn job_wake_pause_quota_owned(conn: &rusqlite::Connection, sid: &str) -> Res
 /// Pause check for quota automation: a quota-owned pause does not block quota recovery.
 pub fn job_wakes_paused_for_quota(conn: &rusqlite::Connection, sid: &str) -> Result<bool, StoreError> {
     Ok(job_wakes_paused(conn, sid)? && !job_wake_pause_quota_owned(conn, sid)?)
+}
+
+/// How long a session rests after its first failed wake, after the second one in a row and so on. After the last rest it
+/// waits for the user.
+const WAKE_RETRY_DELAYS_SECS: [i64; 8] = [30, 120, 300, 900, 1800, 1800, 1800, 1800];
+
+/// How long nothing may wake a session after a wake that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakePause {
+    UntilUser,
+    /// The trouble can pass by itself: the session is woken again at this time.
+    Until(i64),
+}
+
+fn wake_failures_key(sid: &str) -> String {
+    format!("job_wake_failures:{sid}")
+}
+
+/// The pause after one more wake that failed for a reason that can pass.
+pub fn next_wake_pause(conn: &rusqlite::Connection, sid: &str, now_ms: i64) -> Result<WakePause, StoreError> {
+    let failures = meta::get::<usize>(conn, &wake_failures_key(sid))?.unwrap_or(0);
+    let delay = WAKE_RETRY_DELAYS_SECS.get(failures);
+    Ok(delay.map_or(WakePause::UntilUser, |secs| WakePause::Until(now_ms + secs * 1000)))
+}
+
+pub fn pause_wakes_in_tx(tx: &Transaction<'_>, sid: &str, pause: WakePause) -> Result<(), StoreError> {
+    let key = format!("job_wake_paused:{sid}");
+    let WakePause::Until(at_ms) = pause else { return meta::set(tx, &key, &true) };
+    let failures = meta::get::<usize>(tx, &wake_failures_key(sid))?.unwrap_or(0);
+    meta::set(tx, &wake_failures_key(sid), &(failures + 1))?;
+    meta::set(tx, &key, &json!({ "retry_at_ms": at_ms }))
+}
+
+/// A turn worked: the next failed wake is the first one again.
+pub fn forget_wake_failures_in_tx(tx: &Transaction<'_>, sid: &str) -> Result<(), StoreError> {
+    meta::delete(tx, &wake_failures_key(sid)).map(drop)
+}
+
+/// When a paused session is woken again. None if it is not paused or waits for the user or for its quota.
+pub fn wake_retry_at(conn: &rusqlite::Connection, sid: &str) -> Result<Option<i64>, StoreError> {
+    let sql = "SELECT json_extract(value_json,'$.retry_at_ms') FROM meta WHERE key='job_wake_paused:'||?1";
+    Ok(conn.query_row(sql, [sid], |r| r.get(0)).optional()?.flatten())
+}
+
+/// Ends a pause whose time is over. Returns whether it did.
+pub fn end_due_wake_pause_in_tx(tx: &Transaction<'_>, sid: &str, now_ms: i64) -> Result<bool, StoreError> {
+    let sql = "DELETE FROM meta WHERE key='job_wake_paused:'||?1 AND json_extract(value_json,'$.retry_at_ms')<=?2";
+    Ok(tx.execute(sql, (sid, now_ms))? != 0)
 }
 
 pub fn pending_receipt_indices(
@@ -142,7 +191,7 @@ pub fn fence_stopped_job_wakes_in_tx(
     Ok(())
 }
 
-/// 在给定写事务内幂等写入通知（按主键 id 去重）/ Enqueue notification in tx, deduplicated by id.
+/// Enqueue notification in tx, deduplicated by id.
 pub fn enqueue_job_notification_in_tx(
     tx: &Transaction<'_>,
     id: &str,
@@ -169,7 +218,7 @@ pub fn enqueue_job_notification_in_tx(
     Ok(changed > 0)
 }
 
-/// 在给定写事务内原子标记通知已送达 / Mark notification delivered atomically within tx.
+/// Mark notification delivered atomically within tx.
 pub fn mark_job_notification_delivered_in_tx(
     tx: &Transaction<'_>,
     id: &str,
@@ -393,21 +442,23 @@ pub fn settle_background_subagent_in_tx(
     event["background"] = json!(true);
     event["child_id"] = json!(job.child);
     event["child_session"] = json!(true);
-    let seq: i64 =
-        tx.query_row("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1 RETURNING last_seq", [&job.parent], |r| {
-            r.get(0)
-        })?;
-    tx.execute(
-        "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
-        VALUES (?1,?2,?3,?4,1,?5,?6,?7)",
-        (format!("evt_subagent_{}", job.id), &job.parent, seq, event_type, now, &job.origin_run, event.to_string()),
+    append_in_tx(
+        tx,
+        &NewEvent {
+            event_id: &format!("evt_subagent_{}", job.id),
+            stream_id: &job.parent,
+            kind: event_type,
+            at_ms: now,
+            operation_id: None,
+            run_id: Some(&job.origin_run),
+            payload: &event,
+        },
     )?;
     crate::metering::project_event_in_tx(tx, &job.parent, event_type, Some(&job.origin_run), &event, now)?;
     Ok(true)
 }
 
 impl Store {
-    /// 写入待送达作业通知，若 id 已存在则返回 false（去重）。
     /// Persist a pending job notification; returns false if id already exists.
     pub fn enqueue_job_notification(
         &self,
@@ -424,7 +475,6 @@ impl Store {
         self.write_with(move |tx, _| enqueue_job_notification_in_tx(tx, &id, &session_id, &kind, &payload, created_at))
     }
 
-    /// 列出尚未送达的通知（按 created_at 升序）。
     /// List undelivered job notifications ordered by creation timestamp.
     pub fn list_undelivered_job_notifications(
         &self,
@@ -438,16 +488,7 @@ impl Store {
                  WHERE delivered_at IS NULL AND (?1 IS NULL OR session_id = ?1)
                  ORDER BY created_at ASC, rowid ASC",
             )?;
-            let rows = stmt.query_map([&sid], |row| {
-                Ok(JobNotificationRecord {
-                    id: row.get(0)?,
-                    session_id: row.get(1)?,
-                    kind: row.get(2)?,
-                    payload: row.get(3)?,
-                    created_at: row.get(4)?,
-                    delivered_at: row.get(5)?,
-                })
-            })?;
+            let rows = stmt.query_map([&sid], notification_record)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
         })
     }
@@ -495,7 +536,7 @@ impl Store {
         })
     }
 
-    /// 按主键查询单条通知记录 / Fetch a single job notification record by id.
+    /// Fetch a single job notification record by id.
     pub fn get_job_notification(&self, id: &str) -> Result<Option<JobNotificationRecord>, StoreError> {
         let id = id.to_owned();
         self.read_with(move |conn| {
@@ -504,16 +545,7 @@ impl Store {
                  FROM job_notification
                  WHERE id = ?1",
                 [&id],
-                |row| {
-                    Ok(JobNotificationRecord {
-                        id: row.get(0)?,
-                        session_id: row.get(1)?,
-                        kind: row.get(2)?,
-                        payload: row.get(3)?,
-                        created_at: row.get(4)?,
-                        delivered_at: row.get(5)?,
-                    })
-                },
+                notification_record,
             )
             .optional()
             .map_err(StoreError::from)
@@ -574,4 +606,34 @@ mod resume_tests {
             db.query_row("SELECT delivered_at FROM job_notification WHERE id='res'", [], |r| r.get(0)).unwrap();
         assert_eq!(at, Some(20));
     }
+}
+
+#[test]
+fn a_failed_wake_rests_longer_each_time_and_then_waits_for_the_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(crate::StoreConfig::new(dir.path())).unwrap();
+    store
+        .write_with(|tx, _| {
+            let mut rests = Vec::new();
+            while let WakePause::Until(at_ms) = next_wake_pause(tx, "s", 1_000)? {
+                pause_wakes_in_tx(tx, "s", WakePause::Until(at_ms))?;
+                assert_eq!(wake_retry_at(tx, "s")?, Some(at_ms));
+                assert!(!end_due_wake_pause_in_tx(tx, "s", at_ms - 1)? && job_wakes_paused(tx, "s")?);
+                assert!(end_due_wake_pause_in_tx(tx, "s", at_ms)? && !job_wakes_paused(tx, "s")?);
+                rests.push((at_ms - 1_000) / 1_000);
+            }
+            assert_eq!(rests, WAKE_RETRY_DELAYS_SECS);
+
+            // Neither the user's pause nor the one of the quota ends by itself.
+            pause_wakes_in_tx(tx, "s", WakePause::UntilUser)?;
+            assert_eq!(wake_retry_at(tx, "s")?, None);
+            assert!(!end_due_wake_pause_in_tx(tx, "s", i64::MAX)?);
+            meta::set(tx, "job_wake_paused:s", "quota")?;
+            assert!(!end_due_wake_pause_in_tx(tx, "s", i64::MAX)? && job_wake_pause_quota_owned(tx, "s")?);
+
+            forget_wake_failures_in_tx(tx, "s")?;
+            assert_eq!(next_wake_pause(tx, "s", 0)?, WakePause::Until(30_000));
+            Ok(())
+        })
+        .unwrap();
 }

@@ -39,7 +39,6 @@ pub const TOKEN_DOMAIN: &[u8] = b"harness.device-token.v1\0";
 const PAIR_DOMAIN: &[u8] = b"harness.pair-code.v1\0";
 /// auth.key 对应的根设备 id / Root device id bound to auth.key.
 pub const LOCAL_ADMIN_ID: &str = "local-admin";
-pub const COOKIE_NAME: &str = "harness_session_8787";
 pub fn cookie_name(headers: &HeaderMap) -> Result<String> {
     let host = single(headers, "host")?.unwrap_or("127.0.0.1:8787");
     let authority: axum::http::uri::Authority = host.parse().map_err(|_| Error::forbidden())?;
@@ -313,6 +312,17 @@ fn reject_root_revoke(id: &str) -> Result<()> {
     } else {
         Ok(())
     }
+}
+
+/// Where a pairing request comes from. The listener decides it; a header, which a client can forge, only narrows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairSource {
+    /// The listener of the local network: pair codes only.
+    Lan,
+    /// The loopback listener, but no page of this computer (a native client, a tunnel): pair codes only.
+    Loopback,
+    /// A page of this computer: the master key works too.
+    LocalPage,
 }
 
 // Bound short-code checks without keeping credentials or an unbounded client
@@ -590,10 +600,7 @@ impl Auth {
             guard.remove(device_id);
         }
     }
-    pub fn revoke(&self, actor: &Device, id: &str, at: i64) -> Result<()> {
-        self.revoke_recorded(actor, id, at, None)
-    }
-    pub fn revoke_recorded(&self, actor: &Device, id: &str, at: i64, command: Option<RecordedCommand>) -> Result<()> {
+    pub fn revoke(&self, actor: &Device, id: &str, at: i64, command: Option<RecordedCommand>) -> Result<()> {
         actor.require(DeviceScope::Manage)?;
         self.current(actor, at)?;
         reject_root_revoke(id)?;
@@ -628,32 +635,8 @@ impl Auth {
         }
         Ok(())
     }
-    pub fn create_pair(&self, actor: &Device, scopes: Vec<DeviceScope>, ttl: i64, at: i64) -> Result<(String, i64)> {
-        self.create_pair_recorded(actor, scopes, ttl, at, None)
-    }
-    /// 手输短码配对（手机输入或扫码）/ Short typed code pairing for phones.
-    pub fn create_pair_short(
-        &self,
-        actor: &Device,
-        scopes: Vec<DeviceScope>,
-        ttl: i64,
-        at: i64,
-    ) -> Result<(String, i64)> {
-        let code = format_pair_code(&random_pair_code()?);
-        self.create_pair_code_recorded(actor, scopes, ttl, at, code, None)
-    }
-    pub fn create_pair_recorded(
-        &self,
-        actor: &Device,
-        scopes: Vec<DeviceScope>,
-        ttl: i64,
-        at: i64,
-        command: Option<RecordedCommand>,
-    ) -> Result<(String, i64)> {
-        let code = random_secret()?;
-        self.create_pair_code_recorded(actor, scopes, ttl, at, code, command)
-    }
-    pub fn create_pair_short_recorded(
+    /// A code that pairs one device, short enough to type on a phone, and when it expires.
+    pub fn create_pair(
         &self,
         actor: &Device,
         scopes: Vec<DeviceScope>,
@@ -662,17 +645,6 @@ impl Auth {
         command: Option<RecordedCommand>,
     ) -> Result<(String, i64)> {
         let code = format_pair_code(&random_pair_code()?);
-        self.create_pair_code_recorded(actor, scopes, ttl, at, code, command)
-    }
-    fn create_pair_code_recorded(
-        &self,
-        actor: &Device,
-        scopes: Vec<DeviceScope>,
-        ttl: i64,
-        at: i64,
-        code: String,
-        command: Option<RecordedCommand>,
-    ) -> Result<(String, i64)> {
         actor.require(DeviceScope::Manage)?;
         self.current(actor, at)?;
         if scopes.is_empty() || scopes.iter().any(|s| !actor.scopes.contains(s)) || !(1..=300).contains(&ttl) {
@@ -701,25 +673,13 @@ impl Auth {
         }
         Ok((code, expires))
     }
-    /// `loopback` 必须来自真实回环链路，不能只看可伪造的 Origin 头 / `loopback` must come from the real ingress, never a client header.
+    /// Turn a pair code, or the master key of a page on this computer, into a device and its token.
     pub fn consume(
         &self,
         secret: &str,
         label: &str,
         kind: &str,
-        loopback: bool,
-        at: i64,
-    ) -> Result<(PairGrant, String)> {
-        self.consume_at_ingress(secret, label, kind, loopback, loopback, at)
-    }
-    /// `loopback_ingress` 只按真实入口选择短码限流预算 / `loopback_ingress` picks the short-code budget from the real ingress only.
-    pub fn consume_at_ingress(
-        &self,
-        secret: &str,
-        label: &str,
-        kind: &str,
-        loopback: bool,
-        loopback_ingress: bool,
+        source: PairSource,
         at: i64,
     ) -> Result<(PairGrant, String)> {
         let short = canonical_pair_code(secret).is_some();
@@ -730,11 +690,12 @@ impl Auth {
         {
             return Err(Error::invalid());
         }
-        if short && !self.pair_attempts.lock().map_err(|_| Error::internal())?[usize::from(loopback_ingress)].admit(at)
-        {
+        let budget = usize::from(source != PairSource::Lan);
+        if short && !self.pair_attempts.lock().map_err(|_| Error::internal())?[budget].admit(at) {
             return Err(Error::rpc(-32001, "PAIR_CODE_RATE_LIMITED"));
         }
-        if !loopback && !short && self.by_token(secret, at).is_ok_and(|d| d.id == LOCAL_ADMIN_ID) {
+        let local_page = source == PairSource::LocalPage;
+        if !local_page && !short && self.by_token(secret, at).is_ok_and(|d| d.id == LOCAL_ADMIN_ID) {
             return Err(Error::rpc(-32001, "MASTER_KEY_LOOPBACK_ONLY"));
         }
         let code_hash = pair_hash(secret);
@@ -756,8 +717,8 @@ impl Auth {
             let is_pair=scopes.is_some();
             let scopes=match scopes {Some(s)=>s,None=> {
                 let valid: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id='local-admin' AND token_hash=?1 AND revoked_at_ms IS NULL)",[master_hash],|r|r.get(0))?;
-                // 主密钥只在真实回环链路上生效；局域网请求即使伪造回环 Origin 也拿不到管理员 / Master key only on a real loopback ingress.
-                if short || !loopback || !valid {return Ok(None);} serde_json::to_string(&ALL_SCOPES)?
+                // A request over the network never becomes an administrator, whatever Origin it claims.
+                if short || !local_page || !valid {return Ok(None);} serde_json::to_string(&ALL_SCOPES)?
             }};
             tx.execute("INSERT INTO device(id,label,client_kind,token_hash,scopes_json,created_at_ms,last_seen_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?6)",(&id2,label,kind,token_hash,&scopes,at))?;
             if is_pair {tx.execute("UPDATE pair_code SET consumed_at_ms=?2,consumed_by_device_id=?3 WHERE code_hash=?1",(code_hash,at,&id2))?;}
@@ -893,22 +854,5 @@ fn secure_path(path: &Path, directory: bool) -> Result<()> {
     }
 }
 
-#[test]
-fn pairing_window_is_bounded_and_reopens_without_timers() {
-    let mut attempts = PairAttempts::default();
-    for now in 0..12 {
-        assert!(attempts.admit(now));
-    }
-    assert!(!attempts.admit(59_999));
-    assert!(attempts.admit(60_000));
-    assert!(!attempts.admit(60_000));
-    assert!(attempts.admit(60_001));
-    assert_eq!(attempts.0.len(), 12);
-}
-
-#[test]
-fn typed_pair_codes_map_confusable_letters_to_digits() {
-    assert_eq!(canonical_pair_code("IOAO-BLCO").as_deref(), Some("10A0B1C0"));
-    assert_eq!(canonical_pair_code("ioao blco").as_deref(), Some("10A0B1C0"));
-    assert_eq!(canonical_pair_code("UUUU-UUUU"), None);
-}
+#[cfg(test)]
+mod tests;

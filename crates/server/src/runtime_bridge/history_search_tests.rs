@@ -1,5 +1,5 @@
 //! Real RPC dispatch and persisted transcript; the provider is a local scripted fixture.
-use super::w11_review_tests::{command, Fixture};
+use super::test_support::{command, Fixture};
 use super::*;
 use crate::{auth::Allowlist, rpc::dispatch, Server};
 use harness_types::DeviceScope::{Read, Send};
@@ -27,13 +27,7 @@ pub(super) async fn send(f: &Fixture, sid: &str, key: &str, text: &str, reply: &
         params["attachments"] = json!([file.id]);
     }
     f.service.turn_send(&f.admin, command(key, params)).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while f.events(sid, "run.finished").len() <= before {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.runs_finish(sid, before + 1).await;
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

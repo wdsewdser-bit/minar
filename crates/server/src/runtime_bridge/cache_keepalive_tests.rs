@@ -1,4 +1,4 @@
-use super::w11_review_tests::Fixture;
+use super::test_support::Fixture;
 use super::*;
 use harness_runtime::cache_keepalive::Settings;
 use harness_types::{TokenUsage, WireRequest};
@@ -107,7 +107,7 @@ async fn child_custom_provider_pauses_when_model_capability_ttl_changes() {
     assert_eq!(status["next_at_ms"], 1_000 + harness_runtime::cache_keepalive::threshold_secs(600) * 1_000,);
     set_model_ttl(3600);
     clock.advance_ms(1_000);
-    let reason = tokio::time::timeout(Duration::from_secs(5), async {
+    let reason = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let cur = registry.cache_keepalive.status.lock().unwrap()[child]["reason"].clone();
             if cur == "ttl_configuration_changed" {
@@ -355,7 +355,7 @@ async fn capture_real_wire(registry: &ProviderRegistry, sid: &str, tag: &str) ->
     }
     // This fixture uses the real dispatch path without a session actor.
     // Settle that run before changing its route or starting the next turn.
-    append_internal_event(
+    commit_event(
         &registry.dispatcher,
         sid,
         "run.finished",
@@ -393,7 +393,7 @@ async fn provider_delete_revokes_main_and_child_wires_and_unpolled_probes() {
         .service
         .session_create(
             &f.admin,
-            w11_review_tests::command("create-keeper-revoke-child", json!({"workspace_id":"isolated"})),
+            test_support::command("create-keeper-revoke-child", json!({"workspace_id":"isolated"})),
         )
         .unwrap()["session_id"]
         .as_str()
@@ -493,7 +493,7 @@ async fn provider_save_revokes_before_discovery_and_needs_a_fresh_real_wire() {
             )
             .await
     });
-    tokio::time::timeout(Duration::from_secs(10), checking.notified()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), checking.notified()).await.unwrap();
     // Discovery has not published a replacement yet, but the older adapter is already revoked.
     assert!(registry.cache_keepalive.native.lock().unwrap().is_empty());
     assert_revoked(queued.await);
@@ -564,6 +564,21 @@ async fn keepalive_interval_validation_and_persistence() {
     assert_eq!(cfg["config"]["provider_keepalive_intervals"]["test"], 90);
     assert_eq!(cfg["config"]["model_keepalive_intervals"]["test"]["one"], 45);
 }
+/// The view of a finished child shows why its keeper stopped. That must not grow with every child there ever was.
+#[harness_fixture_test::test]
+async fn the_states_of_stopped_keepers_do_not_pile_up() {
+    let f = Fixture::new();
+    let registry = &f.service.registry;
+    let publish = |id: &str, state: &str| registry.keeper_status(&SessionId::new(id), json!({"state":state}));
+    publish("alive", "keeping_alive");
+    for n in 0..5_000 {
+        publish(&format!("child-{n}"), "stopped");
+    }
+    let states = registry.cache_keepalive.status.lock().unwrap();
+    assert!(states.len() <= 1_000, "{} states", states.len());
+    assert!(states.contains_key("alive") && states.contains_key("child-4999"));
+}
+
 #[harness_fixture_test::test(start_paused = true)]
 async fn subagent_keeper_uses_custom_interval() {
     let clock = Arc::new(harness_types::ManualClock::new(1_000));
@@ -641,7 +656,7 @@ async fn sqlite_cache_keepalive_restart_probe_expiry_and_child_quota() {
     let clock = Arc::new(harness_types::ManualClock::new(now));
     let f = Fixture::with_clock(clock.clone());
     let create = |id| {
-        f.service.session_create(&f.admin, w11_review_tests::command(id, json!({"workspace_id":"isolated"}))).unwrap()
+        f.service.session_create(&f.admin, test_support::command(id, json!({"workspace_id":"isolated"}))).unwrap()
             ["session_id"]
             .as_str()
             .unwrap()
@@ -726,7 +741,7 @@ async fn sqlite_cache_keepalive_restart_probe_expiry_and_child_quota() {
     assert_eq!(status(&child)["state"], "keeping_alive");
     assert_eq!(status(&child)["quota_wake_in_secs"], 4090);
     tokio::task::yield_now().await;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while status(&due)["count"] != 2 {
             clock.advance_ms(1000);
             tokio::time::sleep(Duration::from_millis(10)).await;

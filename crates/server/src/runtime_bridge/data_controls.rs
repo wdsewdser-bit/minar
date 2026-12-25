@@ -172,13 +172,11 @@ impl RuntimeService {
             }
             Ok(())
         })?;
-        self.refresh_catalog_sessions().await?;
+        self.refresh_catalog_sessions().await;
         let enabled_now = self.registry.model_enabled(provider, &model);
-        let table = self.registry.capability_table();
-        let kind = self.registry.get_provider(provider).map(|e| e.kind).unwrap_or_default();
-        let cap = table.resolve(provider, &kind, &model).cloned();
-        let resolved = self.registry.resolve_context_window(provider, &model);
-        let cw_override = self.registry.model_context_window_override(provider, &model);
+        let capabilities = self.registry.capabilities();
+        let cap = capabilities.table.resolve(provider, capabilities.kind(provider), &model);
+        let resolved = capabilities.resolve_context_window(provider, &model);
         Ok(json!({
             "provider_id": provider,
             "model_id": model,
@@ -186,11 +184,10 @@ impl RuntimeService {
             "capability": cap,
             "context_window": resolved.tokens,
             "context_window_source": resolved.source.as_str(),
-            "context_window_override": cw_override,
-            "max_output_tokens": cap.as_ref().map(|c| c.max_output_tokens),
-            "max_output_override": self.registry.model_max_output_override(provider, &model),
-            "max_output_source": if self.registry.model_max_output_override(provider, &model).is_some() { "override" }
-                else if table.max_output_is_default(provider, &model) { "default" } else { "known" }
+            "context_window_override": capabilities.model_context_window_override(provider, &model),
+            "max_output_tokens": cap.map(|c| c.max_output_tokens),
+            "max_output_override": capabilities.model_max_output_override(provider, &model),
+            "max_output_source": capabilities.max_output_source(provider, &model),
         }))
     }
     pub async fn provider_set_context_window(&self, device: &Device, params: Value) -> Result<Value> {

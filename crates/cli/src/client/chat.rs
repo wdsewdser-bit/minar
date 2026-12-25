@@ -1,5 +1,19 @@
 //! Full-duplex view of the same session as the web UI, including a chunked baseline.
-use super::*;
+use super::{
+    approval::{approval_command, approval_prompt, reply},
+    clean,
+    ctrl_c::CtrlC,
+    input::Input,
+    live_blocks::LiveBlocks,
+    messages::full_message,
+    one_line,
+    rpc::Rpc,
+    run::Output,
+    settings, string, Error, Result,
+};
+use serde_json::{json, Value};
+use std::collections::{HashSet, VecDeque};
+use std::io::Write;
 #[derive(Default)]
 struct View {
     output: Output,
@@ -102,19 +116,20 @@ pub(super) async fn chat(rpc: &mut Rpc, input: &mut Input, sid: &str) -> Result<
     rpc.call("event.subscribe", json!({"session_ids":[sid],"include_global":false,"mode":"baseline"})).await?;
     let mut view = View::default();
     let mut baseline = true;
+    let mut ctrl_c = CtrlC::listen()?;
     let mut interrupted = false;
     let mut pending_input: Option<String> = None;
     eprintln!("Loading history; live changes from every client will follow. /help for commands, /exit quits.");
     loop {
         tokio::select! {
             biased;
-            _ = tokio::signal::ctrl_c() => {
+            () = ctrl_c.pressed() => {
                 if interrupted { return Err(Error::interrupted()); }
                 interrupted=true;
                 if let Some(run)=&view.output.run {
                     tokio::select! {
                         result=rpc.mutate("turn.interrupt",json!({"session_id":sid,"run_id":run})) => { result?; },
-                        _=tokio::signal::ctrl_c() => return Err(Error::interrupted()),
+                        () = ctrl_c.pressed() => return Err(Error::interrupted()),
                     }
                     eprintln!("Stopping turn; Ctrl+C again exits.");
                 } else { eprintln!("Ctrl+C again exits (queued input will be stopped when it starts)."); }
@@ -239,7 +254,7 @@ async fn handle_local_command(rpc: &mut Rpc, cmd: LocalCommand<'_>) {
         LocalCommand::Help => {
             println!("Chat commands:");
             println!("  /help                 Show this help");
-            println!("  /settings [section]   Show read-only settings ({})", settings::SECTION_NAMES.join(", "));
+            println!("  /settings [section]   Show read-only settings ({})", settings::section_names());
             println!("  /exit                 Quit chat");
             println!("  /approve <choice>     Approve once / always / reject when prompted");
             println!("  Ctrl+C                Stop current turn; press again to exit");
@@ -253,7 +268,7 @@ async fn handle_local_command(rpc: &mut Rpc, cmd: LocalCommand<'_>) {
                         eprintln!(
                             "Unknown settings section '{}'. Available: {}",
                             clean(name),
-                            settings::SECTION_NAMES.join(", ")
+                            settings::section_names()
                         );
                         return;
                     }

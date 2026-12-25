@@ -7,17 +7,15 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use harness_store::{EvidenceHandleMeta, Store};
 use harness_types::BlobRef;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::files::{compute_blake3, is_reparse_or_symlink, resolve_workspace_path};
+use crate::files::{compute_blake3, resolve_workspace_path};
 use crate::targeted_verify::{
     exact_node_parts, BaselineChanges, ExactVerification, VerifyTargetsOptions, VerifyTargetsResult, MAX_EXACT_TARGETS,
-    TARGETED_VERIFY_SCOPE, TARGETED_VERIFY_SCOPE_NOTE,
 };
 use crate::ToolsError;
 
@@ -27,10 +25,11 @@ const MAX_DECLARED_FILES: usize = 64;
 const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SCOPE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ARTIFACT_BYTES: usize = 256 * 1024;
+/// What a proof covers, for the model.
 const SCOPE_NOTE: &str = "Bound: declared files, exact pytest nodes and workspace ancestor pytest configuration; not the full suite, dependencies or environment.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileVersionStamp {
+pub(crate) struct FileVersionStamp {
     pub path: String,
     pub blake3: String,
     pub rev_short: String,
@@ -38,11 +37,8 @@ pub struct FileVersionStamp {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PatchVerifyBinding {
+pub(crate) struct PatchVerifyBinding {
     pub status: String,
-    pub scope: String,
-    pub is_full_suite: bool,
-    pub full_suite_verified: bool,
     pub scope_note: String,
     pub targets: Vec<String>,
     pub passed_targets: Vec<String>,
@@ -59,32 +55,22 @@ pub struct PatchVerifyBinding {
 
 impl From<&VerifyTargetsResult> for PatchVerifyBinding {
     fn from(res: &VerifyTargetsResult) -> Self {
-        let is_full = res.is_full_suite && res.scope == "full";
-        let scope = if res.scope.trim().is_empty() { TARGETED_VERIFY_SCOPE.to_owned() } else { res.scope.clone() };
-        let scope_note = if res.scope_note.trim().is_empty() || !is_full {
-            TARGETED_VERIFY_SCOPE_NOTE.to_owned()
-        } else {
-            res.scope_note.clone()
-        };
         Self {
             status: res.status.clone(),
-            scope,
-            is_full_suite: is_full,
-            full_suite_verified: is_full && res.status == "passed",
-            scope_note,
+            scope_note: SCOPE_NOTE.to_owned(),
             targets: res.targets.clone(),
             passed_targets: res.passed_targets.clone(),
             failed_targets: res.failed_targets.clone(),
             exact: res.exact.clone(),
             new_failures: res.new_failures.clone(),
             baseline_changes: res.baseline_changes.clone(),
-            evidence_ref: res.evidence_ref.clone().or_else(|| res.output_ref.clone()),
+            evidence_ref: res.output_ref.clone(),
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PatchProof {
+pub(crate) struct PatchProof {
     pub patch_id: String,
     pub receipt_id: String,
     pub file_versions: Vec<FileVersionStamp>,
@@ -102,7 +88,7 @@ pub struct PatchProof {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StaleFileInfo {
+pub(crate) struct StaleFileInfo {
     pub path: String,
     pub expected_blake3: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,22 +97,19 @@ pub struct StaleFileInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PatchProofCheckResult {
+pub(crate) struct PatchProofCheckResult {
     pub patch_id: String,
     pub valid: bool,
     pub version_matches: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stale_files: Vec<StaleFileInfo>,
-    pub scope: String,
-    pub is_full_suite: bool,
-    pub full_suite_verified: bool,
     pub scope_note: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invalidated_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct CreatePatchProofOptions {
+pub(crate) struct CreatePatchProofOptions {
     pub paths: Vec<String>,
     #[serde(default)]
     pub diff_summary: Option<String>,
@@ -135,7 +118,7 @@ pub struct CreatePatchProofOptions {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct VerifyPatchProofOptions {
+pub(crate) struct VerifyPatchProofOptions {
     pub patch_id: String,
 }
 
@@ -155,10 +138,6 @@ struct VerificationReceipt {
     verify: PatchVerifyBinding,
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
-}
-
 fn relative_path(raw: &str) -> Result<&Path, ToolsError> {
     let path = Path::new(raw);
     if raw.trim().is_empty() || path.components().any(|p| matches!(p, Component::RootDir | Component::Prefix(_))) {
@@ -172,7 +151,7 @@ fn relative_path(raw: &str) -> Result<&Path, ToolsError> {
 fn file_version(root: &Path, input: &str, budget: &mut usize) -> Result<FileVersionStamp, ToolsError> {
     let wp = resolve_workspace_path(root, input)?;
     let meta = fs::symlink_metadata(&wp.abs)?;
-    if !meta.is_file() || is_reparse_or_symlink(&meta) {
+    if !meta.is_file() || meta.is_symlink() {
         return Err(ToolsError::InvalidArgument(format!("proof path {} is not a regular file", wp.display)));
     }
     let cap = MAX_FILE_BYTES.min(*budget);
@@ -416,10 +395,7 @@ pub(crate) fn record_verification_receipt(
     inputs: Vec<VersionedInput>,
     result: &VerifyTargetsResult,
 ) -> Result<String, ToolsError> {
-    let mut verify = PatchVerifyBinding::from(result);
-    verify.scope_note.push(' ');
-    verify.scope_note.push_str(SCOPE_NOTE);
-    let receipt = VerificationReceipt { inputs, verify };
+    let receipt = VerificationReceipt { inputs, verify: result.into() };
     Ok(issue_artifact(store, session_id, VERIFY_RECEIPT_SOURCE, &receipt)?.0)
 }
 
@@ -437,7 +413,7 @@ pub fn verification_receipt_is_current(
     Ok(receipt_passed(&receipt.verify) && stale_inputs(root, &receipt.inputs).is_empty())
 }
 
-pub fn create_patch_proof(
+pub(crate) fn create_patch_proof(
     workspace_root: &Path,
     opts: CreatePatchProofOptions,
     last_receipt_id: Option<&str>,
@@ -492,7 +468,7 @@ pub fn create_patch_proof(
         unverified_items,
         proof_ref: None,
         valid,
-        created_at_ms: now_ms(),
+        created_at_ms: harness_types::clock::now_ms() as u64,
     };
     let (id, blob) = issue_artifact(store, session_id, PATCH_PROOF_SOURCE, &proof)?;
     proof.patch_id = id;
@@ -501,7 +477,7 @@ pub fn create_patch_proof(
     Ok(proof)
 }
 
-pub fn verify_patch_proof(
+pub(crate) fn verify_patch_proof(
     workspace_root: &Path,
     patch_id: &str,
     session_id: &str,
@@ -526,20 +502,17 @@ pub fn verify_patch_proof(
         valid: version_matches && verify_passed,
         version_matches,
         stale_files,
-        scope: verify.scope,
-        is_full_suite: false,
-        full_suite_verified: false,
-        scope_note: format!("{} {SCOPE_NOTE}", TARGETED_VERIFY_SCOPE_NOTE),
+        scope_note: SCOPE_NOTE.to_owned(),
         invalidated_reason,
     })
 }
 
-pub enum PatchProofAction {
+pub(crate) enum PatchProofAction {
     Create(CreatePatchProofOptions),
     Verify(VerifyPatchProofOptions),
 }
 
-pub fn parse_patch_proof_args(args: &Value) -> Result<PatchProofAction, ToolsError> {
+pub(crate) fn parse_patch_proof_args(args: &Value) -> Result<PatchProofAction, ToolsError> {
     let Some(obj) = args.as_object() else {
         return Err(ToolsError::InvalidArgument("patch_proof requires an object argument".to_owned()));
     };

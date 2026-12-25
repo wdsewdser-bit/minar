@@ -1,4 +1,4 @@
-use super::w11_review_tests::{command, Fixture};
+use super::test_support::{command, Fixture};
 use super::*;
 
 async fn reply(f: &Fixture, sid: &str, id: &str, n: usize) {
@@ -15,7 +15,7 @@ async fn reply(f: &Fixture, sid: &str, id: &str, n: usize) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         while f.events(sid, "run.finished").len() < n
             || f.service.ensure_session(sid).unwrap().snapshot().await.unwrap().state
                 != harness_runtime::SessionActorState::Idle

@@ -1,5 +1,3 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::StoreError;
@@ -53,7 +51,6 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 35, sql: include_str!("../migrations/0035_perf_indexes.sql") },
 ];
 
-/// 校验和先把 CRLF 归一为 LF，Windows 下 autocrlf 检出的副本与 LF 版本哈希一致；LF 输入的哈希不变，旧库兼容。
 /// Normalizes CRLF to LF before hashing so autocrlf checkouts match the LF hash; LF input hashes unchanged (old DBs stay valid).
 pub fn sql_checksum(sql: &str) -> String {
     let normalized = sql.replace("\r\n", "\n");
@@ -164,7 +161,7 @@ pub fn apply_migrations_with(conn: &mut Connection, migrations: &[Migration]) ->
             }
             tx.execute(
                 "INSERT INTO schema_migration (version, checksum, applied_at_ms) VALUES (?1, ?2, ?3)",
-                params![m.version, expected, now_unix_ms()],
+                params![m.version, expected, harness_types::clock::now_ms()],
             )?;
             tx.commit()?;
             Ok(())
@@ -179,10 +176,6 @@ pub fn apply_migrations_with(conn: &mut Connection, migrations: &[Migration]) ->
     }
 
     Ok(())
-}
-
-fn now_unix_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 #[cfg(test)]

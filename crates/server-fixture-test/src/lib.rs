@@ -45,7 +45,7 @@ pub fn test(options: TokenStream, input: TokenStream) -> TokenStream {
         #[test]
         #(#attrs)*
         #vis #sig {
-            crate::runtime_bridge::w11_review_tests::run_fixture_test(
+            crate::runtime_bridge::test_support::run_fixture_test(
                 #multi, #workers, #paused, async #block
             )
         }

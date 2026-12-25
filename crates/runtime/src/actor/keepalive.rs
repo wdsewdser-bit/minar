@@ -13,11 +13,24 @@ where
             probe.invalidated = true;
         }
         self.backend.cache_keepalive_invalidate(&self.session_id);
-        // 还没有任何真实请求时没有旧基线可作废；暂停会让首回合的冷写入也建不起基线。
         // With no request yet there is nothing stale; pausing would reject the first cold write as a baseline.
         if self.cache_request.is_some() {
             self.cache_keeper.pause(reason);
         }
+    }
+
+    /// Runs a change of the router. Model settings are sent to every open session, and most of them change nothing for
+    /// this one. The cached prefix is lost only when the next request goes to another provider, model or thinking level
+    /// than before.
+    pub(super) fn retarget<R>(&mut self, change: impl FnOnce(&mut TierRouter) -> R) -> R {
+        let before = self.tier_router.active().clone();
+        let result = change(&mut self.tier_router);
+        let now = self.tier_router.active();
+        if now.provider_id != before.provider_id || now.model_id != before.model_id || now.thinking != before.thinking {
+            self.invalidate_cache("configuration_changed");
+            self.publish_cache_status(self.active_turn.is_some());
+        }
+        result
     }
 
     pub(super) fn commit_pending_cache_request(&mut self) {
@@ -49,17 +62,23 @@ where
         let Some((request, _)) = self.cache_request.as_mut() else {
             return;
         };
-        if let Some(provider) = identity.payload["provider_id"].as_str() {
-            if provider != request.provider_id.as_str() {
+        let payload = &identity.payload;
+        let provider = payload["provider_id"].as_str().filter(|provider| *provider != request.provider_id.as_str());
+        let model = payload["model_id"].as_str().filter(|model| *model != request.model_id);
+        let thinking = serde_json::from_value(payload["thinking"].clone()).ok().filter(|t| *t != request.thinking);
+        if provider.is_some() || model.is_some() || thinking.is_some() {
+            // The running step shares this request, so a change copies the prompt once.
+            let request = Arc::make_mut(request);
+            if let Some(provider) = provider {
                 self.cache_keeper.pause("backend_changed");
                 request.provider_id = ProviderId::new(provider);
             }
-        }
-        if let Some(model) = identity.payload["model_id"].as_str() {
-            request.model_id = model.into();
-        }
-        if let Ok(thinking) = serde_json::from_value(identity.payload["thinking"].clone()) {
-            request.thinking = thinking;
+            if let Some(model) = model {
+                request.model_id = model.into();
+            }
+            if let Some(thinking) = thinking {
+                request.thinking = thinking;
+            }
         }
         self.cache_policy = self.backend.cache_keepalive_policy(request);
     }
@@ -104,63 +123,11 @@ where
         let Some(p) = self.backend.cache_keepalive_policy(req) else {
             return;
         };
-        let reason = self.cache_keeper.reason_with(&p, running, self.backend.cache_keepalive_quota(req), |t| {
-            crate::clock_util::elapsed(self.clock.as_ref(), t)
-        });
-        let elapsed = |t| crate::clock_util::elapsed(self.clock.as_ref(), t).as_millis() as i64;
-        let now_ms = self.clock.now_ms();
-        let ttl_ms = (p.ttl_secs as i64).saturating_mul(1000);
-        let started_wall_ms = self.cache_keeper.started.map(|t| now_ms.saturating_sub(elapsed(t)));
-        let last_activity_ms = started_wall_ms.or(self.last_cache_activity_ms);
-        let raw_expires_at_ms = (ttl_ms > 0).then(|| started_wall_ms.map(|at| at.saturating_add(ttl_ms))).flatten();
-        // While a turn is actively running, never expose an already-expired pre-turn timestamp
-        // as `expires_at_ms` / `remaining_ms = 0`; report `null` until the active turn's first
-        // real usage refreshes the baseline.
-        let expires_at_ms = match raw_expires_at_ms {
-            Some(exp) if running && exp <= now_ms => None,
-            other => other,
-        };
-        let remaining_ms = expires_at_ms.map(|exp| (exp - now_ms).max(0));
-        let cache_status = if running {
-            "active_turn"
-        } else {
-            match remaining_ms {
-                Some(ms) if ms > 0 => "warm",
-                Some(_) => "expired",
-                None => "unknown",
-            }
-        };
-        let interval = p.effective_interval_secs();
-        let next = self
-            .cache_keeper
-            .next_probe_in_ms(&p, |t| crate::clock_util::elapsed(self.clock.as_ref(), t))
-            .map(|ms| now_ms.saturating_add(i64::try_from(ms).unwrap_or(i64::MAX)));
-        self.backend.cache_keepalive_status(
-            &self.session_id,
-            serde_json::json!({
-                "expires_at_ms": expires_at_ms,
-                "remaining_ms": remaining_ms,
-                "last_activity_ms": last_activity_ms,
-                "ttl_ms": ttl_ms,
-                "ttl_secs": p.ttl_secs,
-                "ttl_source": p.ttl_source,
-                "interval_secs": interval,
-                "interval_source": p.interval_source,
-                "cache_metrics_note": p.cache_metrics_note,
-                "count": self.cache_keeper.count,
-                "failures": self.cache_keeper.failures,
-                "max_idle_keepalives": p.max_idle,
-                "max_idle_source": p.max_idle_source,
-                "background_active": self.cache_keeper.background_active,
-                "reason": reason,
-                "quota_wake_in_secs": self.cache_keeper.quota_wake_in_secs,
-                "next_at_ms": if reason.is_none() { next } else { None },
-                "state": if reason.is_none() { "keeping_alive" } else { "stopped" },
-                "turn_running": running,
-                "cache_status": cache_status,
-            }),
-        );
+        let quota = self.backend.cache_keepalive_quota(req);
+        let status = self.cache_keeper.status(self.clock.as_ref(), &p, running, quota, self.last_cache_activity_ms);
+        self.backend.cache_keepalive_status(&self.session_id, status);
     }
+
     /// The actor still receives user input, job notifications, control commands and
     /// in-flight probe completions directly. Only the idle keeper timer is coalesced.
     pub(super) fn idle_cache_deadline(&self, last_tick: tokio::time::Instant) -> Option<tokio::time::Instant> {
@@ -222,7 +189,7 @@ where
                 started: crate::clock_util::now(self.clock.as_ref()),
                 claude: self.backend.tier_cache_provider_kind(&req.provider_id).starts_with("claude"),
                 invalidated: false,
-                result: self.backend.cache_keepalive(req.clone(), cancel.clone()),
+                result: self.backend.cache_keepalive(PreparedRequest::clone(req), cancel.clone()),
                 cancel,
             });
         } else {

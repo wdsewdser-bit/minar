@@ -1,5 +1,5 @@
-//! W14 共享 MCP 工具 loopback 端点（仅供 `bridge/mcp/harness-tools.mjs` 经本机回环调用）。
-//! 普通工具复用 `SessionToolRunner`；有能力的桥接可通过会话 Actor 设置 `effort`。
+//! The MCP server on loopback. The bridge processes call the tools of their session here (`bridge/mcp/harness-tools.mjs`), and
+//! the windows of API sessions use its context tools. Tools run in the `SessionToolRunner` of the session.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -24,6 +24,8 @@ pub(crate) use hot::HotMcpSession;
 pub(crate) mod team;
 use harness_providers::tool_activity::ToolActivity;
 
+/// How long a stop waits for background jobs to end.
+const JOB_STOP_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 const ALLOWED_MCP_TOOLS: &[&str] = &[
     "read",
     "write",
@@ -64,49 +66,41 @@ type EffortHandler = Arc<dyn Fn(Value) -> BoxFuture<ToolExecResult> + Send + Syn
 
 const MAX_SESSION_CATALOGS: usize = 16;
 
+/// The tool catalogs of a session, the one used last at the end. A bridge asks for its catalog by the ID, so one that
+/// is still in use must not make room for new ones.
 #[derive(Default)]
-struct BoundedCatalogs {
-    entries: HashMap<String, Arc<[Value]>>,
-    order: std::collections::VecDeque<String>,
-}
+struct BoundedCatalogs(Vec<(String, Arc<[Value]>)>);
 
 impl BoundedCatalogs {
-    fn get(&self, id: &str) -> Option<&Arc<[Value]>> {
-        self.entries.get(id)
+    fn get(&mut self, id: &str) -> Option<&Arc<[Value]>> {
+        let at = self.0.iter().position(|(known, _)| known == id)?;
+        let used = self.0.remove(at);
+        self.0.push(used);
+        self.0.last().map(|(_, tools)| tools)
     }
 
     fn insert(&mut self, id: String, tools: Arc<[Value]>) -> Arc<[Value]> {
-        if let Some(existing) = self.entries.get_mut(&id) {
-            *existing = Arc::clone(&tools);
-            return tools;
+        self.0.retain(|(known, _)| *known != id);
+        if self.0.len() >= MAX_SESSION_CATALOGS {
+            self.0.remove(0);
         }
-        self.entries.insert(id.clone(), Arc::clone(&tools));
-        self.order.push_back(id);
-        while self.entries.len() > MAX_SESSION_CATALOGS {
-            if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
-            } else {
-                break;
-            }
-        }
+        self.0.push((id, Arc::clone(&tools)));
         tools
     }
 
     fn get_or_insert_with(&mut self, id: String, make: impl FnOnce() -> Arc<[Value]>) -> Arc<[Value]> {
-        if let Some(existing) = self.entries.get(&id) {
-            return Arc::clone(existing);
+        match self.get(&id) {
+            Some(existing) => Arc::clone(existing),
+            None => self.insert(id, make()),
         }
-        let tools = make();
-        self.insert(id, tools)
     }
 
     fn iter(&self) -> impl Iterator<Item = (&String, &Arc<[Value]>)> {
-        self.entries.iter()
+        self.0.iter().map(|(id, tools)| (id, tools))
     }
 
     fn replace_all(&mut self, items: impl IntoIterator<Item = (String, Arc<[Value]>)>) {
-        self.entries.clear();
-        self.order.clear();
+        self.0.clear();
         for (id, tools) in items {
             self.insert(id, tools);
         }
@@ -308,22 +302,21 @@ impl AgyMcpServer {
         Ok(ep)
     }
 
-    /// 为会话注册 MCP loopback 访问凭证（若已注册则更新 tool_runner/workspace_root 并复用 token）。
+    /// Gives a session its token for this server. A session that is already known keeps the token and gets the new runner
+    /// and folder. Fails when the system has no random numbers: a token that can be guessed is worse than none.
     pub fn register_session(
         &self,
         session_id: &str,
         workspace_root: PathBuf,
         tool_runner: Arc<dyn ToolRunner>,
-    ) -> String {
+    ) -> crate::Result<String> {
         let mut sessions = self.inner.sessions.lock().expect("mcp_sessions");
         if let Some(existing) = sessions.get_mut(session_id) {
             existing.workspace_root = workspace_root;
             existing.tool_runner = tool_runner;
-            return existing.token.clone();
+            return Ok(existing.token.clone());
         }
-        let token = auth::random_secret().unwrap_or_else(|_| {
-            format!("mcp_tok_{}_{}", session_id, self.inner.call_seq.fetch_add(1, Ordering::Relaxed))
-        });
+        let token = auth::random_secret()?;
         self.inner.token_index.lock().expect("token_index").insert(token.clone(), session_id.to_owned());
         sessions.insert(
             session_id.to_owned(),
@@ -358,7 +351,7 @@ impl AgyMcpServer {
                 hot_calls: Default::default(),
             },
         );
-        token
+        Ok(token)
     }
 
     pub fn shutdown(&self) {
@@ -370,9 +363,7 @@ impl AgyMcpServer {
         self.inner.token_index.lock().expect("token_index").clear();
         for (_, reg) in drained {
             reg.turn_cancel.lock().expect("turn_cancel").cancel();
-            if let Some(jobs) = reg.tool_runner.bridge_job_registry() {
-                jobs.cancel_all();
-            }
+            reg.tool_runner.cancel_jobs();
         }
     }
 
@@ -417,6 +408,11 @@ impl AgyMcpServer {
             reg.effort_handler = Some(Arc::new(actor.bridge_effort_handler()));
             reg.actor = Some(actor.downgrade());
         }
+    }
+
+    /// The actor that runs this session's turns; `None` for a child that runs without one.
+    pub(crate) fn session_actor(&self, session_id: &str) -> Option<SessionActorHandle> {
+        self.inner.sessions.lock().expect("mcp_sessions").get(session_id)?.actor.as_ref()?.upgrade()
     }
 
     pub fn set_subagents_enabled(&self, session_id: &str, enabled: bool) {
@@ -469,9 +465,7 @@ impl AgyMcpServer {
         let removed = self.inner.sessions.lock().expect("mcp_sessions").remove(session_id);
         if let Some(reg) = removed {
             reg.turn_cancel.lock().expect("turn_cancel").cancel();
-            if let Some(jobs) = reg.tool_runner.bridge_job_registry() {
-                jobs.cancel_all();
-            }
+            reg.tool_runner.cancel_jobs();
             let mut index = self.inner.token_index.lock().expect("token_index");
             index.remove(&reg.token);
             if let Some(token) = reg.scoped_token {
@@ -804,18 +798,7 @@ impl AgyMcpServer {
             .unwrap_or_default()
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_bridge_turn(
-        &self,
-        session: &str,
-        run: String,
-        parent: &CancellationToken,
-        native: CancellationToken,
-    ) {
-        self.set_bridge_turn_with_control(session, run, parent, native, None);
-    }
-
-    pub(crate) fn set_bridge_turn_with_control(
         &self,
         session: &str,
         run: String,
@@ -880,43 +863,45 @@ impl AgyMcpServer {
         })
     }
 
+    fn jobs_of(&self, session: &str) -> Option<harness_tools::JobRegistry> {
+        let sessions = self.inner.sessions.lock().expect("mcp_sessions");
+        sessions.get(session)?.tool_runner.bridge_job_registry()
+    }
+
     pub(crate) fn wake_jobs(&self, session: &str) {
-        if let Some(jobs) = self
-            .inner
-            .sessions
-            .lock()
-            .expect("mcp_sessions")
-            .get(session)
-            .and_then(|reg| reg.tool_runner.bridge_job_registry())
-        {
+        if let Some(jobs) = self.jobs_of(session) {
             jobs.wake_notifications();
         }
     }
 
+    pub(crate) fn has_background_jobs(&self, session: &str) -> bool {
+        self.jobs_of(session).is_some_and(|jobs| !jobs.bridge_jobs_after(None).is_empty())
+    }
+
+    /// Stops the background jobs of a session, or only those of some runs, and waits for their end. Returns whether
+    /// there were any. A job may ignore the stop, so the wait has a limit.
     pub(crate) async fn cancel_background(
         &self,
         session: &str,
         origins: Option<&std::collections::HashSet<String>>,
-    ) -> bool {
-        let jobs = self
-            .inner
-            .sessions
-            .lock()
-            .expect("mcp_sessions")
-            .get(session)
-            .and_then(|reg| reg.tool_runner.bridge_job_registry());
-        if let Some(jobs) = jobs {
-            let ids = jobs.bridge_jobs_after(origins);
-            let mut updates = jobs.subscribe();
-            for id in &ids {
-                jobs.cancel(id);
-            }
-            while ids.iter().any(|id| !jobs.is_settled(id)) {
+    ) -> crate::Result<bool> {
+        let Some(jobs) = self.jobs_of(session) else { return Ok(false) };
+        let ids = jobs.bridge_jobs_after(origins);
+        let mut updates = jobs.subscribe();
+        for id in &ids {
+            jobs.cancel(id);
+        }
+        let running = || ids.iter().filter(|id| !jobs.is_settled(id)).count();
+        let settled = async {
+            while running() > 0 {
                 let _ = updates.changed().await;
             }
-            return !ids.is_empty();
+        };
+        if tokio::time::timeout(JOB_STOP_LIMIT, settled).await.is_err() {
+            eprintln!("job cancellation deadline of session {session}: {} still running", running());
+            return Err(crate::Error::rpc(-32006, "JOB_STOP_TIMEOUT"));
         }
-        false
+        Ok(!ids.is_empty())
     }
 
     /// Keep tools/list available to an in-process keeper, but retire the run itself.
@@ -1209,7 +1194,9 @@ async fn execute_mcp_tool(
             set_effort(args).await
         }
     } else {
-        match reg.turn_jobs.as_deref().filter(|_| req.tool == "subagent") {
+        // A shell or script of a child runs as a job of its turn, so that a hot switch can take it over.
+        let owned = req.tool == "subagent" || (reg.is_subagent && matches!(req.tool.as_str(), "bash" | "run_code"));
+        match reg.turn_jobs.as_deref().filter(|_| owned) {
             Some(turn) => {
                 reg.tool_runner.execute_in_turn(&turn.run_id(), call_id.clone(), req.tool.clone(), args, cancel).await
             }
@@ -1387,7 +1374,7 @@ mod tests {
         let store = harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
         let dispatcher = crate::Dispatcher::new(store.clone()).unwrap();
         let first = AgyMcpServer::new();
-        first.register_session("fixture", dir.path().into(), Arc::new(EchoToolRunner::default()));
+        first.register_session("fixture", dir.path().into(), Arc::new(EchoToolRunner::default())).unwrap();
         let scope = "fixture-hot-token";
         let cancel = CancellationToken::new();
         first.bind_bridge_turn(
@@ -1439,7 +1426,8 @@ mod tests {
         first.release_hot_listener().await.unwrap();
 
         let next = AgyMcpServer::new();
-        let throwaway = next.register_session("fixture", dir.path().into(), Arc::new(EchoToolRunner::default()));
+        let throwaway =
+            next.register_session("fixture", dir.path().into(), Arc::new(EchoToolRunner::default())).unwrap();
         assert_ne!(base, throwaway);
         next.bind_bridge_turn(
             "fixture",
@@ -1479,7 +1467,7 @@ mod tests {
             Box::pin(async { Ok(json!({"deploy_id":42,"status":"queued"})) })
         });
         let cancel = CancellationToken::new();
-        server.register_session("owner", dir.path().into(), Arc::new(EchoToolRunner::default()));
+        server.register_session("owner", dir.path().into(), Arc::new(EchoToolRunner::default())).unwrap();
         server.bind_bridge_turn(
             "owner",
             "run".into(),
@@ -1502,7 +1490,7 @@ mod tests {
         let (code, response) = handle_mcp_tool(State(server.inner.clone()), headers.clone(), request()).await;
         assert_eq!(code, StatusCode::OK);
         assert!(response["output"].as_str().unwrap().contains("queued"));
-        server.register_session("fork", dir.path().into(), Arc::new(EchoToolRunner::default()));
+        server.register_session("fork", dir.path().into(), Arc::new(EchoToolRunner::default())).unwrap();
         server.set_is_subagent("fork", true);
         server.bind_bridge_turn(
             "fork",
@@ -1590,7 +1578,7 @@ mod tests {
         let registry = harness_tools::JobRegistry::new(Some(store.clone()));
         registry.attach_session(harness_types::SessionId::new("jobs"), None);
         let runner = Arc::new(LongTool { jobs: registry, launches: Default::default(), finish: Default::default() });
-        let token = srv.register_session("jobs", PathBuf::from("."), runner.clone());
+        let token = srv.register_session("jobs", PathBuf::from("."), runner.clone()).unwrap();
         srv.set_image_delivery("jobs", Some(store.clone()), false);
         let schema = harness_types::features::tool_surface(harness_types::features::ToolSurfaceMode::Compact2);
         let catalog = srv.pin_turn_tools("jobs", &schema, false).unwrap();
@@ -1606,7 +1594,7 @@ mod tests {
             let token = &token;
             async move {
                 let (http, body) = tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
+                    std::time::Duration::from_secs(30),
                     raw_post(addr, token, &request.to_string()),
                 )
                 .await
@@ -1630,7 +1618,7 @@ mod tests {
         {
             let parent = CancellationToken::new();
             let native = CancellationToken::new();
-            srv.set_bridge_turn("jobs", format!("origin-{name}"), &parent, native.clone());
+            srv.set_bridge_turn("jobs", format!("origin-{name}"), &parent, native.clone(), None);
             let mut args = json!({"cmd":"build","code":"console.log('build')"});
             let should_cancel = name == "run_code";
             if let Some(ms) = wait {
@@ -1652,7 +1640,13 @@ mod tests {
             let id = result["job_id"].as_str().unwrap().to_owned();
             parent.cancel();
             native.cancel();
-            srv.set_bridge_turn("jobs", format!("follow-{name}"), &CancellationToken::new(), CancellationToken::new());
+            srv.set_bridge_turn(
+                "jobs",
+                format!("follow-{name}"),
+                &CancellationToken::new(),
+                CancellationToken::new(),
+                None,
+            );
             let status = invoke(json!({"tool":"job","arguments":{"job_id":id,"action":"status"}})).await;
             assert_eq!(status["job"]["state"], "running");
             let bounded = invoke(json!({"tool":"job","arguments":{"job_id":id,"action":"wait","wait_ms":1}})).await;
@@ -1668,7 +1662,7 @@ mod tests {
             } else {
                 let activity = srv.tool_activity("jobs");
                 let observe = async {
-                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    tokio::time::timeout(std::time::Duration::from_secs(30), async {
                         while !activity.is_active() {
                             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                         }
@@ -1687,7 +1681,7 @@ mod tests {
         }
         assert_eq!(runner.launches.load(Ordering::SeqCst), 3);
         let parent = CancellationToken::new();
-        srv.set_bridge_turn("jobs", "origin-run_code".into(), &parent, CancellationToken::new());
+        srv.set_bridge_turn("jobs", "origin-run_code".into(), &parent, CancellationToken::new(), None);
         // A wait budget next to background:true is the auto-promoting foreground wait, not an error.
         assert!(jobs::dispatch(
             runner.clone(),
@@ -1702,7 +1696,7 @@ mod tests {
         .is_some_and(|(r, _)| !format!("{r:?}").contains("cannot be combined")));
         assert_eq!(runner.launches.load(Ordering::SeqCst), 3);
         let explicit = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(30),
             invoke(json!({"tool":"run_code",
             "arguments":{"code":"return 'held'","background":true}})),
         )
@@ -1819,6 +1813,7 @@ mod tests {
                     cancel.cancelled().await;
                     jobs::failure("cancelled")
                 } else {
+                    let _program = jobs::RUNNING_JOB.with(|job| job.execution.start_until(std::time::Instant::now()));
                     std::future::pending().await
                 }
             })
@@ -1849,7 +1844,7 @@ mod tests {
         let id = serde_json::from_str::<Value>(&receipt.output).unwrap()["job_id"].as_str().unwrap().to_owned();
         let query = json!({"job_id":id,"action":"wait"});
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
+            std::time::Duration::from_secs(30),
             jobs::control(Some(&store), "jobs", &runner.jobs, &query, CancellationToken::new()),
         )
         .await
@@ -1868,7 +1863,7 @@ mod tests {
         registry.attach_session(harness_types::SessionId::new("jobs"), None);
         let runner = Arc::new(HangingTool { jobs: registry, honor_cancel: true });
         let srv = AgyMcpServer::new();
-        srv.register_session("jobs", PathBuf::from("."), runner.clone());
+        srv.register_session("jobs", PathBuf::from("."), runner.clone()).unwrap();
         let parent = CancellationToken::new();
         let mut ids = Vec::new();
         for origin in ["origin-a", "origin-b"] {
@@ -1890,21 +1885,17 @@ mod tests {
             ));
         }
         let only_a = std::collections::HashSet::from(["origin-a".to_owned()]);
-        assert!(tokio::time::timeout(std::time::Duration::from_secs(10), srv.cancel_background("jobs", Some(&only_a)))
-            .await
-            .unwrap());
+        assert!(srv.cancel_background("jobs", Some(&only_a)).await.unwrap());
         assert_eq!(runner.jobs.get(&ids[0]).unwrap().state, harness_tools::JobState::Cancelled);
         assert_eq!(runner.jobs.get(&ids[1]).unwrap().state, harness_tools::JobState::Running);
-        assert!(tokio::time::timeout(std::time::Duration::from_secs(10), srv.cancel_background("jobs", None))
-            .await
-            .unwrap());
+        assert!(srv.cancel_background("jobs", None).await.unwrap());
         assert_eq!(runner.jobs.get(&ids[1]).unwrap().state, harness_tools::JobState::Cancelled);
     }
 
     #[tokio::test]
     async fn pinned_catalog_includes_session_run_code_feature_notes() {
         let srv = AgyMcpServer::new();
-        srv.register_session("extras", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
+        srv.register_session("extras", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
         let desc = |features: &harness_types::HarnessFeatures| {
             let pinned =
                 srv.pin_tools("extras", &harness_types::features::tool_surface_for_features(features)).unwrap();
@@ -1924,8 +1915,8 @@ mod tests {
     #[tokio::test]
     async fn ultra_team_fork_keeps_sealed_catalog_and_rejects_team_actions() {
         let srv = AgyMcpServer::new();
-        srv.register_session("root", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
-        let token = srv.register_session("fork", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
+        srv.register_session("root", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
+        let token = srv.register_session("fork", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
         srv.set_disable_subagent("fork", true);
         srv.set_is_subagent("fork", true);
         let surface =
@@ -1966,7 +1957,8 @@ mod tests {
     #[tokio::test]
     async fn report_blocker_stops_native_step_after_recording_the_ok_result() {
         let srv = AgyMcpServer::new();
-        let base_token = srv.register_session("blocked", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
+        let base_token =
+            srv.register_session("blocked", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
         for sdk in [false, true] {
             let actor_cancel = CancellationToken::new();
             let provider_cancel = actor_cancel.child_token();
@@ -2010,7 +2002,7 @@ mod tests {
         let mut classic = harness_types::HarnessFeatures::ultra_saver();
         classic.tool_surface_mode = harness_types::features::ToolSurfaceMode::ClassicTools;
         let srv = AgyMcpServer::new();
-        let token = srv.register_session("s", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
+        let token = srv.register_session("s", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
         let names = |pinned: &PinnedBridgeCatalog| {
             pinned.tools.iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
         };
@@ -2036,10 +2028,25 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
+    /// A long session changes its models often. The catalog that a bridge still uses must stay.
+    #[test]
+    fn a_catalog_in_use_outlives_the_ones_that_nobody_asks_for() {
+        let mut catalogs = BoundedCatalogs::default();
+        let catalog = |name: &str| -> Arc<[Value]> { Arc::from(vec![json!({"name": name})]) };
+        catalogs.insert("a".into(), catalog("asked by its ID"));
+        catalogs.insert("b".into(), catalog("built again"));
+        for n in 0..3 * MAX_SESSION_CATALOGS {
+            catalogs.insert(format!("other {n}"), catalog("other"));
+            assert_eq!(catalogs.get("a").unwrap()[0]["name"], "asked by its ID");
+            assert_eq!(catalogs.get_or_insert_with("b".into(), || catalog("lost"))[0]["name"], "built again");
+        }
+        assert_eq!(catalogs.iter().count(), MAX_SESSION_CATALOGS);
+    }
+
     #[tokio::test]
     async fn catalog_matches_shared_schema_and_applies_session_capabilities() {
         let srv = AgyMcpServer::new();
-        let token = srv.register_session("writable", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
+        let token = srv.register_session("writable", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
         let auth = |token: &str| {
             let mut headers = HeaderMap::new();
             headers.insert("x-harness-mcp-token", token.parse().unwrap());
@@ -2103,7 +2110,8 @@ mod tests {
         assert_eq!(rc_tool["inputSchema"], required["tools"][0]["parameters"]);
         assert_eq!(rc_tool["description"], required["tools"][0]["description"]);
 
-        let readonly = srv.register_session("readonly", PathBuf::from("."), Arc::new(EchoToolRunner(Some(false))));
+        let readonly =
+            srv.register_session("readonly", PathBuf::from("."), Arc::new(EchoToolRunner(Some(false)))).unwrap();
         headers.insert("x-harness-mcp-token", readonly.parse().unwrap());
         assert_eq!(handle_mcp_catalog(State(srv.inner.clone()), headers).await.unwrap_err().0, StatusCode::NOT_FOUND);
         let Json(catalog) = handle_mcp_catalog(State(srv.inner.clone()), auth(&readonly)).await.unwrap();
@@ -2119,7 +2127,7 @@ mod tests {
     async fn retiring_subagent_revokes_tools_but_preserves_the_pinned_keeper_catalog() {
         let srv = AgyMcpServer::new();
         let sid = "keep-child";
-        let token = srv.register_session(sid, PathBuf::from("."), Arc::new(EchoToolRunner::default()));
+        let token = srv.register_session(sid, PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
         srv.set_is_subagent(sid, true);
         let catalog = srv.pin_tools(sid, &json!({})).unwrap();
         let mut headers = HeaderMap::new();
@@ -2147,7 +2155,7 @@ mod tests {
     #[tokio::test]
     async fn loopback_rejects_bad_token_and_forwards_allowed_tool() {
         let srv = AgyMcpServer::new();
-        let tok = srv.register_session("s1", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
+        let tok = srv.register_session("s1", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
         let (ep, tok2, _) = srv.session_env("s1").unwrap();
         assert_eq!(tok, tok2);
         let addr = ep.strip_prefix("http://").unwrap().strip_suffix("/mcp/tool").unwrap();

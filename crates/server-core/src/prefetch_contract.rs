@@ -18,7 +18,7 @@ pub fn reason_code(raw: &str, action: &str) -> &'static str {
         "net_negative_auto_off" => "net_negative_auto_off",
         s if s.starts_with("rule:net_negative_auto_off") => "net_negative_auto_off",
         s if s.contains("skip_prefetch") => "explicit_skip",
-        s if s == "prefetch disabled" => "disabled",
+        "prefetch disabled" => "disabled",
         s if s.starts_with("rule:no_source_workset") => "no_source_workset",
         s if s.contains("deadline exceeded") => "timeout",
         s if s.contains("classifier request or response failed") => "classifier_failed",
@@ -90,7 +90,7 @@ pub fn project(kind: &str, data: &mut Value) {
 mod tests {
     use super::*;
     #[test]
-    fn ui2_prefetch_reasons_have_labels_and_unknown_is_safe() {
+    fn every_prefetch_reason_has_a_label_and_an_unknown_one_is_safe() {
         for code in [
             "main_not_dearer",
             "non_positive_net",
@@ -109,7 +109,7 @@ mod tests {
         assert_eq!(label(reason_code("future opaque diagnostic", "")), "已跳过");
     }
     #[test]
-    fn ui2_progress_is_not_authoritative_and_final_action_wins() {
+    fn progress_is_not_the_result_and_the_final_action_wins() {
         let mut p = json!({"state":"skipped","reason":"main_not_dearer"});
         project("prefetch.progress", &mut p);
         assert_eq!(p["authoritative"], false);

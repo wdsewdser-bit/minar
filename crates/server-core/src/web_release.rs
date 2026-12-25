@@ -17,19 +17,21 @@ impl WebOverlay {
         Ok(Self { id, root })
     }
 
-    pub async fn current_dist(&self) -> Option<PathBuf> {
-        let pointer = tokio::fs::read_to_string(self.root.join("current")).await.ok()?;
+    /// The build that the overlay points to. Reads files: only on a blocking thread.
+    pub fn current_dist(&self) -> Option<PathBuf> {
+        let pointer = std::fs::read_to_string(self.root.join("current")).ok()?;
         let commit = pointer.trim();
         if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         let dist = self.root.join("builds").join(commit);
-        tokio::fs::metadata(dist.join("index.html")).await.ok()?.is_file().then_some(dist)
+        dist.join("index.html").is_file().then_some(dist)
     }
 }
 
-pub async fn build_commit(dist: &Path) -> Option<String> {
-    let marker = tokio::fs::read(dist.join("build-info.json")).await.ok()?;
+/// The commit that a build was made from. Reads a file: only on a blocking thread.
+pub fn build_commit(dist: &Path) -> Option<String> {
+    let marker = std::fs::read(dist.join("build-info.json")).ok()?;
     let parsed: serde_json::Value = serde_json::from_slice(&marker).ok()?;
     Some(parsed["web_commit"].as_str()?.to_owned())
 }

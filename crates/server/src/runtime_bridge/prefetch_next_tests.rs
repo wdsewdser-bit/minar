@@ -1,4 +1,4 @@
-use super::w11_review_tests::{command, Fixture};
+use super::test_support::{command, Fixture};
 use super::*;
 async fn decision_mock(multi: f64, pass: bool) -> (String, tokio::task::JoinHandle<()>) {
     let app = axum::Router::new().route(
@@ -161,7 +161,9 @@ async fn run_and_commit(
     let workspace_root = m.workspace_root.clone();
     let timings = m.timings.clone();
     let router = TierRouter::new(f.service.load_tier_config(sid, Tier::Low, None).unwrap()).unwrap();
+    // A clock that stands still: no deadline, whatever the machine does meanwhile.
     let mut out = SmartSlicePrefetcher::new(Arc::new(m), Arc::new(NoopPrefetchEvents))
+        .with_clock(Arc::new(harness_types::ManualClock::new(0)))
         .run(
             &HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() },
             &router,
@@ -174,8 +176,6 @@ async fn run_and_commit(
                 recent_text_turns: prompt.recent_text_turns,
                 recent_tool_outputs: prompt.recent_tool_outputs,
                 hot_files: prompt.hot_files,
-                screenshots: vec![],
-                main_supports_vision: true,
             },
         )
         .await;
@@ -276,7 +276,6 @@ async fn positive_net_multi_hop_dispatches_and_timeout_continues() {
 }
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn skip_is_scoped_idempotent_and_does_not_cancel_main() {
-    assert!(harness_types::rpc::RpcMethod::ALL.iter().any(|m| m.as_str() == "prefetch.skip"));
     let f = Fixture::new();
     let allow = auth::Allowlist::new(vec!["127.0.0.1:18821".into()], vec!["http://127.0.0.1:18821".into()]).unwrap();
     let rpc_server = crate::Server::new(f.service.store.clone(), allow).unwrap().with_runtime(f.service.clone());

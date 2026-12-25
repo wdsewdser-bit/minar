@@ -1,5 +1,4 @@
-//! PKCE S256 与一次性 state 校验；不打开浏览器、不执行真实登录。
-//! PKCE S256 and single-use state validation; never opens a browser or performs a real login.
+//! PKCE S256 and a one-time state check. Opens no browser and performs no login itself.
 use super::auth::AuthError;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use reqwest::Url;
@@ -36,7 +35,7 @@ impl OAuthConfig {
         Ok(())
     }
 }
-/// verifier/code 故意不实现 Debug/Serialize。/ Deliberately no Debug/Serialize for verifier/code.
+/// Deliberately no Debug or Serialize for verifier and code.
 pub struct CodeExchange {
     pub code: String,
     pub verifier: String,
@@ -68,7 +67,7 @@ impl AuthorizationAttempt {
             .append_pair("code_challenge_method", "S256");
         Ok((Self { config, state, verifier, created: Instant::now() }, url.into()))
     }
-    /// 消耗 attempt，任何失败都不能重放。/ Consumes the attempt, preventing replay even after failure.
+    /// Consumes the attempt, so that it cannot be replayed even after a failure.
     pub fn finish(self, callback: &str) -> Result<CodeExchange, AuthError> {
         if self.created.elapsed() >= Duration::from_secs(300) {
             return Err(AuthError::ExpiredAttempt);

@@ -1,4 +1,4 @@
-//! Shared RPC/HTTP error types, ingress classification, hot-deploy admission gate, and host paths.
+//! Shared RPC/HTTP error types, ingress classification, and the hot-deploy admission gate.
 
 use axum::{
     http::{header, StatusCode},
@@ -7,18 +7,7 @@ use axum::{
 };
 use serde::Serialize;
 use serde_json::json;
-use std::{fmt, path::PathBuf, sync::Arc};
-
-/// Shared Harness home for the server and its local CLI, independent of --data.
-pub fn harness_home() -> std::io::Result<PathBuf> {
-    if let Some(home) = std::env::var_os("HARNESS_HOME") {
-        return Ok(home.into());
-    }
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(|home| PathBuf::from(home).join(".harness"))
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "Home unavailable; set HARNESS_HOME"))
-}
+use std::{fmt, sync::Arc};
 
 static BACKEND_BUILD_COMMIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 

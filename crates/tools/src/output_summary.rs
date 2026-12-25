@@ -5,28 +5,30 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-/// 单条失败错误片段的最大字符数上限 / Maximum character count per failure snippet.
-pub const MAX_FAILURE_SNIPPET_CHARS: usize = 240;
+use crate::output_limit::first_chars;
 
-/// 摘要中最多列出的详细失败项条数 / Maximum number of failure items rendered in detail.
-pub const MAX_FAILURE_ITEMS: usize = 25;
+/// Maximum character count per failure snippet.
+pub(crate) const MAX_FAILURE_SNIPPET_CHARS: usize = 240;
 
-/// 单条失败测试或编译诊断的短错误片段 / Bounded error snippet for a single failed test or compiler diagnostic.
+/// Maximum number of failure items rendered in detail.
+pub(crate) const MAX_FAILURE_ITEMS: usize = 25;
+
+/// Bounded error snippet for a single failed test or compiler diagnostic.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailureSnippet {
-    /// 归一化后的测试 ID 或诊断位置 / Normalized test ID or diagnostic location.
+    /// Normalized test ID or diagnostic location.
     pub id: String,
-    /// 归一化后的文件路径（反斜杠已转为正斜杠）/ Normalized file path ('\\' -> '/').
+    /// Normalized file path ('\\' -> '/').
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// 报错行号（若能提取）/ 1-based line number if available.
+    /// 1-based line number if available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<usize>,
-    /// 受长度上限约束的短错误片段 / Short error snippet bounded by MAX_FAILURE_SNIPPET_CHARS.
+    /// Short error snippet bounded by MAX_FAILURE_SNIPPET_CHARS.
     pub snippet: String,
 }
 
-/// 通过/失败/跳过/错误计数汇总 / Pass, fail, skip, and error counts.
+/// Pass, fail, skip, and error counts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SummaryCounts {
     pub passed: usize,
@@ -35,9 +37,8 @@ pub struct SummaryCounts {
     pub errors: usize,
 }
 
-/// 路径归一化：将反斜杠转为正斜杠、剥离 rootdir 前缀与前导 "./"。
 /// Normalize paths in test IDs and locations: convert '\\' to '/', strip optional rootdir prefix and leading "./".
-pub fn normalize_summary_path(raw: &str, rootdir: Option<&str>) -> String {
+pub(crate) fn normalize_summary_path(raw: &str, rootdir: Option<&str>) -> String {
     let mut s = raw.trim().replace('\\', "/");
     if let Some(root) = rootdir {
         let mut r = root.trim().replace('\\', "/");
@@ -58,19 +59,13 @@ pub fn normalize_summary_path(raw: &str, rootdir: Option<&str>) -> String {
     s
 }
 
-pub fn clamp_snippet_chars(raw: &str, max_chars: usize) -> String {
-    let normalized =
-        raw.replace('\\', "/").lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | ");
-    let count = normalized.chars().count();
-    if count <= max_chars {
-        normalized
-    } else if max_chars <= 3 {
-        normalized.chars().take(max_chars).collect()
-    } else {
-        let mut out: String = normalized.chars().take(max_chars - 3).collect();
-        out.push_str("...");
-        out
+/// Puts an error on one line of at most MAX_FAILURE_SNIPPET_CHARS characters.
+fn clamp_snippet(raw: &str) -> String {
+    let line = raw.replace('\\', "/").lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | ");
+    if line.chars().nth(MAX_FAILURE_SNIPPET_CHARS).is_none() {
+        return line;
     }
+    format!("{}...", first_chars(&line, MAX_FAILURE_SNIPPET_CHARS - 3))
 }
 
 pub(crate) fn strip_ansi(text: &str) -> String {
@@ -195,16 +190,14 @@ pub(crate) fn parse_pytest_with_exact_evidence(
     static FILE_LINE_RE: OnceLock<Regex> = OnceLock::new();
     static COLLECTED_RE: OnceLock<Regex> = OnceLock::new();
 
+    // The parameters of a test may hold spaces: test_a.py::test_b[x - y]
+    const ID: &str = r"(\S+?\.py(?:::[^\s\[]+)+(?:\[.*?\])?)";
+    const STATUS: &str = "(PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)";
     let verbose_re = VERBOSE_TEST_RE.get_or_init(|| {
-        Regex::new(
-            r"^(\S+?\.py(?:::\S+)+)\s+(PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)(?:\s+\(.*\))?(?:\s+\[\s*\d+%\])?\s*$",
-        )
-        .expect("verbose_re")
+        Regex::new(&format!(r"^{ID}\s+{STATUS}(?:\s+\(.*\))?(?:\s+\[\s*\d+%\])?\s*$")).expect("verbose_re")
     });
-    let verbose_prefix_re = VERBOSE_PREFIX_RE.get_or_init(|| {
-        Regex::new(r"^(PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)\s+(\S+?\.py(?:::\S+)+)(?:\s+-\s+(.*))?$")
-            .expect("verbose_prefix_re")
-    });
+    let verbose_prefix_re = VERBOSE_PREFIX_RE
+        .get_or_init(|| Regex::new(&format!(r"^{STATUS}\s+{ID}(?:\s+-\s+(.*))?$")).expect("verbose_prefix_re"));
     let block_header_re =
         BLOCK_HEADER_RE.get_or_init(|| Regex::new(r"^_{3,}\s+(.+?)\s+_{3,}$").expect("block_header_re"));
     let file_line_re = FILE_LINE_RE
@@ -502,7 +495,7 @@ pub(crate) fn parse_pytest_with_exact_evidence(
             blk.title.clone()
         };
 
-        let snippet = clamp_snippet_chars(&raw_snippet, MAX_FAILURE_SNIPPET_CHARS);
+        let snippet = clamp_snippet(&raw_snippet);
         // Pytest's traceback locations are relative to the invocation cwd,
         // not necessarily its discovery rootdir. Preserve absolute locations
         // before rootdir normalization; do not change IDs or baseline matching.
@@ -528,15 +521,16 @@ pub(crate) fn parse_pytest_with_exact_evidence(
             existing.id = norm_id.clone();
             if existing.snippet.is_empty() {
                 if let Some(r) = reason {
-                    existing.snippet = clamp_snippet_chars(&r, MAX_FAILURE_SNIPPET_CHARS);
+                    existing.snippet = clamp_snippet(&r);
                 }
             }
         } else {
             let path = norm_id.split("::").next().filter(|p| p.ends_with(".py")).map(str::to_owned);
-            let snippet = clamp_snippet_chars(
-                reason.as_deref().unwrap_or(if is_err { "collection/setup error" } else { "test failed" }),
-                MAX_FAILURE_SNIPPET_CHARS,
-            );
+            let snippet = clamp_snippet(reason.as_deref().unwrap_or(if is_err {
+                "collection/setup error"
+            } else {
+                "test failed"
+            }));
             failures.push(FailureSnippet { id: norm_id, path, line: None, snippet });
         }
     }
@@ -613,5 +607,30 @@ fn resolve_block_test_id(
         format!("{lp}::{colon_title}")
     } else {
         normalize_summary_path(&colon_title, rootdir)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pytest_id_may_hold_spaces_and_dashes_in_its_parameters() {
+        let text = "\
+============================= test session starts =============================
+collected 3 items
+
+test_a.py::test_y[a b] PASSED                                            [ 33%]
+test_a.py::test_y[a - b] FAILED                                          [ 66%]
+test_a.py::TestK::test_z[x] SKIPPED (no [gpu] here)                      [100%]
+
+=========================== short test summary info ===========================
+FAILED test_a.py::test_y[a - b] - assert [1] == [2]
+==================== 1 failed, 1 passed, 1 skipped in 0.12s ====================
+";
+        let parsed = parse_pytest_detailed(text, Some(1), false).unwrap();
+        assert_eq!(parsed.passed_tests, ["test_a.py::test_y[a b]"]);
+        assert_eq!(parsed.failed_tests, ["test_a.py::test_y[a - b]"]);
+        assert_eq!(parsed.skipped_tests, ["test_a.py::TestK::test_z[x]"]);
     }
 }

@@ -1,4 +1,7 @@
+use super::provider_registry::CapabilitySnapshot;
+use super::stored_settings::stored_setting;
 use super::*;
+use harness_types::is_agy_kind;
 
 pub(crate) const MIN_CONTEXT_WINDOW_TOKENS: u64 = 1_000;
 pub(crate) const MAX_CONTEXT_WINDOW_TOKENS: u64 = 10_000_000;
@@ -48,157 +51,76 @@ pub(crate) struct ResolvedContextWindow {
     pub(crate) clamped: bool,
 }
 
+impl From<ResolvedContextWindow> for StepWindow {
+    fn from(window: ResolvedContextWindow) -> Self {
+        Self {
+            tokens: Some(window.tokens),
+            source: Some(window.source.as_str().to_owned()),
+            physical: window.physical_window,
+            clamped: window.clamped,
+        }
+    }
+}
+
+/// How full the window is: the payload of a `context.usage` event, and what the web UI shows.
+/// Without a token count nothing was measured yet.
+pub(super) fn usage_sample(
+    provider: &str,
+    model: &str,
+    window: &StepWindow,
+    tokens: Option<u64>,
+    source: &str,
+) -> Value {
+    let size = window.tokens.filter(|size| *size > 0);
+    let used_percent = tokens.zip(size).map(|(used, size)| used as f64 / size as f64 * 100.0);
+    json!({
+        "context_tokens": tokens,
+        "context_window": window.tokens,
+        "context_window_source": window.source,
+        "physical_window": window.physical,
+        "clamped": window.clamped,
+        "used_percent": used_percent,
+        "source": source,
+        "provider_id": provider,
+        "model_id": model,
+        "observed_at_ms": auth::now_ms()
+    })
+}
+
 impl ProviderRegistry {
-    /// 未知模型的全局默认输出上限（meta 表，缺省 131072）/ Global fallback output cap for models without known capability data.
+    /// Output cap for models without known capability data (meta table, 131072 by default).
     pub(crate) fn global_default_max_output_tokens(&self) -> u64 {
         self.store()
-            .and_then(|s| {
-                s.read_with(|c| {
-                    Ok(c.query_row("SELECT value_json FROM meta WHERE key='default_max_output_tokens'", [], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .ok())
-                })
-                .ok()
-                .flatten()
-            })
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|v| v.as_u64())
+            .and_then(|store| stored_setting(&store, "default_max_output_tokens"))
             .filter(|n| (MIN_OUTPUT_TOKENS..=MAX_OUTPUT_TOKENS).contains(n))
             .unwrap_or(harness_providers::DEFAULT_UNKNOWN_MAX_OUTPUT_TOKENS)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn set_global_default_max_output_tokens(&self, tokens: Option<u64>) -> Result<u64> {
-        let store = self.store().ok_or_else(Error::internal)?;
-        match tokens {
-            Some(n) => {
-                let valid = validate_output_tokens(n)?;
-                store.write_with(move |tx, _| {
-                    tx.execute(
-                        "INSERT INTO meta(key,value_json) VALUES('default_max_output_tokens',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-                        [valid.to_string()],
-                    )?;
-                    Ok(())
-                })?;
-                Ok(valid)
-            }
-            None => {
-                store.write_with(|tx, _| {
-                    tx.execute("DELETE FROM meta WHERE key='default_max_output_tokens'", [])?;
-                    Ok(())
-                })?;
-                Ok(harness_providers::DEFAULT_UNKNOWN_MAX_OUTPUT_TOKENS)
-            }
-        }
-    }
-
-    /// 用户给某模型单独设置的输出上限（meta 优先于配置文件）/ Per-model output cap set by the user (meta beats config file).
-    pub(crate) fn model_max_output_override(&self, provider: &str, model: &str) -> Option<u64> {
-        if provider.is_empty() || model.is_empty() {
-            return None;
-        }
-        let table = self.capability_table();
-        let kind = self.list_entries().into_iter().find(|p| p.id == provider).map(|p| p.kind).unwrap_or_default();
-        let canonical = table.resolve(provider, &kind, model).map(|e| e.model_id.as_str()).unwrap_or(model);
-        self.model_max_output_override_for_canonical(provider, model, canonical)
-    }
-
-    pub(crate) fn model_max_output_override_for_canonical(
-        &self,
-        provider: &str,
-        model: &str,
-        canonical: &str,
-    ) -> Option<u64> {
-        if provider.is_empty() || model.is_empty() {
-            return None;
-        }
-        let pick = |map: &BTreeMap<String, BTreeMap<String, harness_providers::ModelCapabilityOverride>>| {
-            map.get(provider).and_then(|m| {
-                m.get(model)
-                    .and_then(|o| o.max_output_tokens)
-                    .or_else(|| m.get(canonical).and_then(|o| o.max_output_tokens))
-                    .filter(|n| *n > 0)
-            })
-        };
-        pick(&self.meta_model_overrides())
-            .or_else(|| pick(&self.config_model_overrides.lock().expect("config_model_overrides")))
     }
 
     pub(crate) fn global_context_window(&self) -> u64 {
         let configured = self
             .store()
-            .and_then(|s| {
-                s.read_with(|c| {
-                    Ok(c.query_row("SELECT value_json FROM meta WHERE key='global_context_window'", [], |r| {
-                        r.get::<_, String>(0)
-                    })
-                    .ok())
-                })
-                .ok()
-                .flatten()
-            })
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|v| v.as_u64())
+            .and_then(|store| stored_setting(&store, "global_context_window"))
             .filter(|n| (MIN_CONTEXT_WINDOW_TOKENS..=MAX_CONTEXT_WINDOW_TOKENS).contains(n));
         configured.unwrap_or_else(|| harness_types::features::ContextLimits::default().limit_tokens)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn set_global_context_window(&self, window: Option<u64>) -> Result<u64> {
-        let store = self.store().ok_or_else(Error::internal)?;
-        match window {
-            Some(tokens) => {
-                let valid = validate_context_window(tokens)?;
-                store.write_with(move |tx, _| {
-                    tx.execute(
-                        "INSERT INTO meta(key,value_json) VALUES('global_context_window',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-                        [valid.to_string()],
-                    )?;
-                    Ok(())
-                })?;
-                Ok(valid)
-            }
-            None => {
-                store.write_with(|tx, _| {
-                    tx.execute("DELETE FROM meta WHERE key='global_context_window'", [])?;
-                    Ok(())
-                })?;
-                Ok(harness_types::features::ContextLimits::default().limit_tokens)
-            }
-        }
     }
 
     pub(crate) fn provider_context_window_override(&self, provider: &str) -> Option<u64> {
         if provider.is_empty() {
             return None;
         }
-        let stored = self.store().and_then(|s| {
-            s.read_with(|c| {
-                Ok(c.query_row(
-                    "SELECT value_json FROM meta WHERE key=?1",
-                    [format!("provider_context_window:{provider}")],
-                    |r| r.get::<_, String>(0),
-                )
-                .ok())
-            })
-            .ok()
-            .flatten()
-        });
-        if let Some(raw) = stored {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                if val.is_null() {
-                    return None;
-                }
-                if let Some(n) =
-                    val.as_u64().filter(|n| (MIN_CONTEXT_WINDOW_TOKENS..=MAX_CONTEXT_WINDOW_TOKENS).contains(n))
-                {
-                    return Some(n);
-                }
+        let stored: Option<Value> =
+            self.store().and_then(|store| stored_setting(&store, &format!("provider_context_window:{provider}")));
+        if let Some(value) = stored {
+            // A stored null says that this provider has no window of its own, not even a built-in one.
+            if value.is_null() {
+                return None;
+            }
+            let tokens = value.as_u64().filter(|n| (MIN_CONTEXT_WINDOW_TOKENS..=MAX_CONTEXT_WINDOW_TOKENS).contains(n));
+            if tokens.is_some() {
+                return tokens;
             }
         }
-        let is_agy = provider == "agy"
-            || self.list_entries().into_iter().find(|p| p.id == provider).is_some_and(|p| p.kind == "agy");
+        let is_agy = provider == "agy" || self.get_provider(provider).is_some_and(|p| is_agy_kind(&p.kind));
         if is_agy {
             Some(AGY_DEFAULT_CONTEXT_WINDOW_TOKENS)
         } else {
@@ -206,78 +128,8 @@ impl ProviderRegistry {
         }
     }
 
-    pub(crate) fn model_context_window_override(&self, provider: &str, model: &str) -> Option<u64> {
-        if provider.is_empty() || model.is_empty() {
-            return None;
-        }
-        let table = self.capability_table();
-        let kind = self.list_entries().into_iter().find(|p| p.id == provider).map(|p| p.kind).unwrap_or_default();
-        let canonical = table.resolve(provider, &kind, model).map(|e| e.model_id.as_str()).unwrap_or(model);
-        let meta = self.meta_model_overrides();
-        if let Some(map) = meta.get(provider) {
-            if let Some(w) = map
-                .get(model)
-                .and_then(|o| o.context_window)
-                .or_else(|| map.get(canonical).and_then(|o| o.context_window))
-                .filter(|n| *n > 0)
-            {
-                return Some(w);
-            }
-        }
-        let cfg = self.config_model_overrides.lock().expect("config_model_overrides").clone();
-        if let Some(map) = cfg.get(provider) {
-            if let Some(w) = map
-                .get(model)
-                .and_then(|o| o.context_window)
-                .or_else(|| map.get(canonical).and_then(|o| o.context_window))
-                .filter(|n| *n > 0)
-            {
-                return Some(w);
-            }
-        }
-        if kind == "agy" {
-            if let Some(agy) = self.agy_bridge() {
-                if let Some(w) = agy
-                    .config()
-                    .context_windows
-                    .get(model)
-                    .or_else(|| agy.config().context_windows.get(canonical))
-                    .copied()
-                    .filter(|n| *n > 0)
-                {
-                    return Some(w);
-                }
-            }
-        }
-        // 动态目录报的 context_window 是物理窗口，只在 physical_context_window 里用于截断，不算用户设置；
-        // 否则 Claude 目录报 1M 会绕过全局 256k 默认。
-        // Dynamic catalog windows are physical limits (clamp only), never a user override.
-        None
-    }
-
-    pub(crate) fn physical_context_window(&self, provider: &str, model: &str) -> Option<u64> {
-        if provider.is_empty() || model.is_empty() {
-            return None;
-        }
-        let kind = self.list_entries().into_iter().find(|p| p.id == provider).map(|p| p.kind).unwrap_or_default();
-        self.physical_capability_table().context_window_for(provider, &kind, model).filter(|&w| w > 0)
-    }
-
-    /// 唯一的三级上下文窗口解析函数：先按 模型 > 供应商 > 全局 解析设置值，再与已知物理上限取较小值。
     pub(crate) fn resolve_context_window(&self, provider: &str, model: &str) -> ResolvedContextWindow {
-        let (configured, source) = if let Some(tokens) = self.model_context_window_override(provider, model) {
-            (tokens, ContextWindowSource::Model)
-        } else if let Some(tokens) = self.provider_context_window_override(provider) {
-            (tokens, ContextWindowSource::Provider)
-        } else {
-            (self.global_context_window(), ContextWindowSource::Global)
-        };
-        let physical_window = self.physical_context_window(provider, model);
-        let (tokens, clamped) = match physical_window {
-            Some(phys) if configured > phys => (phys, true),
-            _ => (configured, false),
-        };
-        ResolvedContextWindow { tokens, source, physical_window, clamped }
+        self.capabilities().resolve_context_window(provider, model)
     }
 
     pub(crate) fn model_window(&self, provider: &str, model: &str) -> Option<u64> {
@@ -285,41 +137,50 @@ impl ProviderRegistry {
     }
 
     pub(crate) fn context_usage_value(&self, provider: &str, model: &str, tokens: u64, source: &str) -> Value {
-        let resolved = self.resolve_context_window(provider, model);
-        let window = resolved.tokens;
-        json!({
-            "context_tokens": tokens,
-            "context_window": window,
-            "context_window_source": resolved.source.as_str(),
-            "physical_window": resolved.physical_window,
-            "clamped": resolved.clamped,
-            "used_percent": if window > 0 { Some(tokens as f64 / window as f64 * 100.0) } else { None },
-            "source": source,
-            "provider_id": provider,
-            "model_id": model,
-            "observed_at_ms": auth::now_ms()
-        })
+        let window = self.resolve_context_window(provider, model).into();
+        usage_sample(provider, model, &window, Some(tokens), source)
     }
 
     pub(crate) fn empty_context_usage_value(&self, provider: &str, model: &str) -> Value {
-        let resolved = self.resolve_context_window(provider, model);
-        json!({
-            "context_tokens": Value::Null,
-            "context_window": resolved.tokens,
-            "context_window_source": resolved.source.as_str(),
-            "physical_window": resolved.physical_window,
-            "clamped": resolved.clamped,
-            "used_percent": Value::Null,
-            "source": "none",
-            "provider_id": provider,
-            "model_id": model,
-            "observed_at_ms": auth::now_ms()
-        })
+        let window = self.resolve_context_window(provider, model).into();
+        usage_sample(provider, model, &window, None, "none")
     }
 }
 
-/// 本地估算某个窗口下一次请求的体积：消息块加上系统提示与工具定义的开销。开销取本会话
-/// 同一模型第一条实报与当时窗口估算之差；没有实报时只能算消息本身。
+impl CapabilitySnapshot<'_> {
+    /// The window that the user set for one model. What a model list reports is a physical limit, never a setting:
+    /// a list that says 1M must not lift the global default.
+    pub(crate) fn model_context_window_override(&self, provider: &str, model: &str) -> Option<u64> {
+        self.override_of(provider, model, |patch| patch.context_window).or_else(|| {
+            let agy = self.registry.agy_bridge().filter(|_| is_agy_kind(self.kind(provider)))?;
+            let windows = &agy.config().context_windows;
+            windows.get(model).or_else(|| windows.get(self.canonical(provider, model))).copied().filter(|n| *n > 0)
+        })
+    }
+
+    fn physical_context_window(&self, provider: &str, model: &str) -> Option<u64> {
+        if provider.is_empty() || model.is_empty() {
+            return None;
+        }
+        self.physical.context_window_for(provider, self.kind(provider), model).filter(|&w| w > 0)
+    }
+
+    /// The one place that decides how much context a model gets: the setting of the model, else of the provider,
+    /// else the global one, and never more than the model can take.
+    pub(crate) fn resolve_context_window(&self, provider: &str, model: &str) -> ResolvedContextWindow {
+        let (configured, source) = if let Some(tokens) = self.model_context_window_override(provider, model) {
+            (tokens, ContextWindowSource::Model)
+        } else if let Some(tokens) = self.registry.provider_context_window_override(provider) {
+            (tokens, ContextWindowSource::Provider)
+        } else {
+            (self.registry.global_context_window(), ContextWindowSource::Global)
+        };
+        let physical_window = self.physical_context_window(provider, model);
+        let tokens = physical_window.map_or(configured, |physical| configured.min(physical));
+        ResolvedContextWindow { tokens, source, physical_window, clamped: tokens < configured }
+    }
+}
+
 /// Estimate the next request for a window: message blocks plus system/tool overhead,
 /// calibrated from this session's first reported sample for the same model.
 pub(super) fn local_context_estimate(
@@ -358,7 +219,7 @@ pub(super) fn local_context_estimate(
     Ok(overhead + window_estimate(window))
 }
 
-/// 历史思考不随下一次请求发送，不计入 / Historical reasoning is not resent.
+/// Historical reasoning is not resent.
 fn window_estimate(window: &[Message]) -> u64 {
     window
         .iter()

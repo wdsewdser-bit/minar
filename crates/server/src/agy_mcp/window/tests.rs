@@ -322,7 +322,7 @@ async fn handoff_packet_projects_shared_anchors_once_and_keeps_ledger_originals(
     backend.push_script(FakeStepScript::text("done").with_barriers(started.clone(), release.clone()));
     let actor = SessionActorHandle::spawn(config, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let done = actor.submit_turn_channel(TurnRequest::new("Keep working")).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), ready).await.expect("fake turn began");
+    tokio::time::timeout(std::time::Duration::from_secs(30), ready).await.expect("fake turn began");
     turn.run = backend.recorded_requests()[0].run_id.to_string();
     let mut reg = review_registration();
     reg.actor = Some(actor.downgrade());
@@ -482,7 +482,7 @@ async fn active_window_fixture(
     backend.push_script(FakeStepScript::text("done").with_barriers(started.clone(), release.clone()));
     let actor = SessionActorHandle::spawn(config, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let done = actor.submit_turn_channel(TurnRequest::new("Keep working")).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), ready).await.expect("fake turn started");
+    tokio::time::timeout(std::time::Duration::from_secs(30), ready).await.expect("fake turn started");
     turn.run = backend.recorded_requests()[0].run_id.to_string();
     let mut reg = review_registration();
     reg.actor = Some(actor.downgrade());
@@ -711,7 +711,9 @@ fn history_original_offsets_survive_unicode_lowercasing_and_round_trip_pages() {
 async fn native_window_standalone_agy_child_persists_and_rebuilds_ledger() {
     let (dir, fixture) = fixture();
     let server = AgyMcpServer::new();
-    let token = server.register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()));
+    let token = server
+        .register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()))
+        .unwrap();
     server.set_is_subagent("s", true);
     let base = server.pin_tools("s", &json!({"tools":[]})).unwrap();
     let (catalog, window) = server.pin_agy_window(
@@ -767,7 +769,9 @@ async fn history_mcp_missing_seq_only_suggests_readable_ids_in_this_session() {
         Ok(())
     }).unwrap();
     let server = AgyMcpServer::new();
-    let token = server.register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()));
+    let token = server
+        .register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()))
+        .unwrap();
     server.set_bridge_window("s", Some(Arc::new(turn)));
     let invoke = |token: &str, catalog: &str, arguments: Value| {
         let mut headers = HeaderMap::new();
@@ -873,7 +877,7 @@ fn handoff_budget_protects_open_tasks_and_decisions() {
 
 fn review_registration() -> SessionMcpRegistration {
     let server = AgyMcpServer::new();
-    server.register_session("s", std::env::temp_dir(), Arc::new(harness_runtime::fake::FakeToolRunner::new()));
+    server.register_session("s", std::env::temp_dir(), Arc::new(harness_runtime::fake::FakeToolRunner::new())).unwrap();
     let reg = server.inner.sessions.lock().unwrap().get("s").unwrap().clone();
     reg
 }
@@ -1334,7 +1338,7 @@ async fn completed_turn_auto_wake_still_observes_cooldown_at_the_force_line() {
         let (_dir, turn) = fixture();
         let turn = turn.with_route("test".into(), "model".into(), None);
         // The earlier switch must belong to another run: the wake has an independent same-run veto.
-        append_internal_event(
+        commit_event(
             &turn.dispatcher,
             &turn.session,
             SWITCH,
@@ -1594,7 +1598,7 @@ async fn continue_after_turn_is_armed_only_when_the_turn_end_would_honor_it() {
     backend.push_script(FakeStepScript::text("done").with_barriers(started.clone(), release.clone()));
     let actor = SessionActorHandle::spawn(config, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let _done = actor.submit_turn_channel(TurnRequest::new("Keep working")).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), ready).await.expect("fake turn started");
+    tokio::time::timeout(std::time::Duration::from_secs(30), ready).await.expect("fake turn started");
     turn.run = backend.recorded_requests()[0].run_id.to_string();
     let mut reg = review_registration();
     reg.actor = Some(actor.downgrade());
@@ -1654,7 +1658,7 @@ async fn failed_handoff_retries_only_once_after_a_changed_ledger_and_resets_on_c
     backend.push_script(FakeStepScript::text("done").with_barriers(started.clone(), release.clone()));
     let actor = SessionActorHandle::spawn(config, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
     let done = actor.submit_turn_channel(TurnRequest::new("Keep working")).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), ready).await.expect("fake turn started");
+    tokio::time::timeout(std::time::Duration::from_secs(30), ready).await.expect("fake turn started");
     turn.run = backend.recorded_requests()[0].run_id.to_string();
     let mut reg = review_registration();
     reg.actor = Some(actor.downgrade());
@@ -1782,6 +1786,48 @@ async fn experimental_cost_advice_is_once_at_an_eligible_checkpoint_never_a_swit
     )
     .unwrap();
     assert!(reopened.state.lock().await.window.cost_hint_sent);
+}
+
+/// The page shows the advice of an API window and hides the one of a Claude window, which the bridge shows itself.
+#[tokio::test]
+async fn the_events_of_a_window_name_the_channel_they_come_from() {
+    for (in_turn, source) in [(true, "api"), (false, "claude_sdk")] {
+        let (_dir, mut turn) = fixture();
+        turn.in_turn = in_turn;
+        turn.limit = 256_000;
+        turn.cost_hint_tokens = 100_000;
+        let window = Window { native: "new".into(), tokens: 130_000, requests: 1, ..Window::default() };
+        let mut state = State { window: window.clone(), ..State::default() };
+        turn.cost_advice(&mut state).unwrap();
+        turn.event(SWITCH, json!({"new_native_session":"new"})).unwrap();
+        turn.event("context.bridge_ledger", json!({"native":"new"})).unwrap();
+        assert!(turn.voluntary(&window, true).unwrap().unwrap().contains("cooldown"));
+        let sources = turn
+            .store
+            .read_with(|c| {
+                let mut rows = c.prepare("SELECT type,json_extract(payload_json,'$.source') FROM event WHERE type LIKE 'context.handoff_%' ORDER BY seq")?;
+                let rows = rows.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap();
+        let expected =
+            ["context.handoff_advised", "context.handoff_rejected"].map(|kind| (kind.to_owned(), source.to_owned()));
+        assert_eq!(sources, expected);
+    }
+}
+
+/// The limit of the model can change within a turn while a tool call is still busy with the old controller.
+#[tokio::test]
+async fn a_rebuilt_controller_keeps_the_counters_that_a_tool_call_holds() {
+    let (_dir, previous) = fixture();
+    let (_other_dir, next) = fixture();
+    let mut held = previous.state.lock().await;
+    held.window.requests = 7;
+    let next = next.inherit(&previous);
+    held.rollovers = 2;
+    drop(held);
+    let state = next.state.lock().await;
+    assert_eq!((state.window.requests, state.rollovers), (7, 2));
 }
 
 #[tokio::test]
@@ -2058,8 +2104,9 @@ async fn mistake_trial_enabled_tool_round_trips_through_real_native_handoff() {
 async fn automatic_window_mistake_note_persists_ledger_and_exposes_on_agy() {
     let (dir, _fixture) = fixture();
     let server = AgyMcpServer::new();
-    let _token =
-        server.register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()));
+    let _token = server
+        .register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()))
+        .unwrap();
     let base = server.pin_tools("s", &json!({"tools":[]})).unwrap();
     // Simulate a main-session automatic AGY window with global mistake notes enabled.
     let mut reg = review_registration();

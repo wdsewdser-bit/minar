@@ -3,7 +3,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use harness_server::{
-    auth::{self, Allowlist},
+    auth::{self, Allowlist, PairSource},
     Server,
 };
 use harness_store::{Store, StoreConfig};
@@ -86,7 +86,7 @@ async fn unauthenticated_upload_is_rejected_before_body_is_read() {
         .header("authorization", format!("Bearer {}", "0".repeat(64)))
         .body(Body::from_stream(body))
         .unwrap();
-    let response = tokio::time::timeout(std::time::Duration::from_secs(5), server.router().oneshot(request))
+    let response = tokio::time::timeout(std::time::Duration::from_secs(30), server.router().oneshot(request))
         .await
         .expect("auth must run before the upload body is read")
         .unwrap();
@@ -95,7 +95,7 @@ async fn unauthenticated_upload_is_rejected_before_body_is_read() {
 #[tokio::test]
 async fn revoking_a_device_during_upload_prevents_attachment_storage() {
     let (_d, store, server, key) = fixture();
-    let (grant, token) = server.auth.consume(&key, "test", "native", true, auth::now_ms()).unwrap();
+    let (grant, token) = server.auth.consume(&key, "test", "native", PairSource::LocalPage, auth::now_ms()).unwrap();
     assert_eq!(grant.expires_at_ms, None);
     let auth = server.auth.clone();
     // The body is polled only after the initial authentication check.

@@ -21,9 +21,15 @@ pub(crate) fn woken_when_done(id: &str) -> bool {
     !id.contains("-subagent-")
 }
 pub(super) const HOT_UPDATE_REASON: &str = "The wait ended early because the service is hot-updating. The job is still running and was not cancelled; call wait again to keep waiting.";
-const BACKGROUND_DEFAULT_MS: u64 = 2 * 60 * 60 * 1000;
+pub(crate) const BACKGROUND_DEFAULT_MS: u64 = 2 * 60 * 60 * 1000;
 const BACKGROUND_MAX_MS: u64 = 24 * 60 * 60 * 1000;
 
+/// How long a script may take to begin.
+pub(crate) fn run_code_start_limit() -> Duration {
+    harness_tools::run_code::RunCodeConfig::default().startup_timeout
+}
+
+/// The time of a script that has begun. The runner's own limit acts first.
 pub(crate) fn run_code_lifetime(timeout_ms: u64) -> Duration {
     Duration::from_millis(timeout_ms) + 2 * harness_tools::run_code::RunCodeConfig::default().extra_grace_timeout
 }
@@ -345,6 +351,81 @@ pub(crate) async fn control_keyed_in_turn(
     }
 }
 
+/// Runs a call as the job it was admitted as, and settles the job with the result. `publish` gets the result before
+/// that, so whoever looks finds the job or its result. A cancelled turn stops the job as long as it is in the foreground.
+pub(crate) fn spawn_worker(
+    jobs: JobRegistry,
+    context: RunningJob,
+    token: CancellationToken,
+    [native_cancel, origin_cancel]: [CancellationToken; 2],
+    watchdog: Option<Duration>,
+    execution: impl std::future::Future<Output = ToolExecResult> + Send + 'static,
+    publish: impl FnOnce(&ToolExecResult) + Send + 'static,
+) -> tokio::task::JoinHandle<ToolExecResult> {
+    let id = context.id.clone();
+    let (full_output, exec_status) = (context.full_output.clone(), context.exec_status.clone());
+    let program = context.execution.clone();
+    let queued = std::time::Instant::now();
+    tokio::spawn(async move {
+        let mut execution = tokio::spawn(RUNNING_JOB.scope(context, execution));
+        let expired = async {
+            let Some(limit) = watchdog else { return std::future::pending::<()>().await };
+            while !program.has_begun() && queued.elapsed() < run_code_start_limit() {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            wait_run_code_watchdog(&jobs, &id, limit).await;
+        };
+        let joined = tokio::select! {
+            biased;
+            result = &mut execution => result,
+            _ = expired => {
+                let message = if program.has_begun() {
+                    format!("TIMEOUT: background run_code exceeded its {}ms lifetime limit and was terminated",
+                        watchdog.map_or(0, |limit| limit.as_millis()))
+                } else {
+                    harness_tools::run_code::runner_not_started(queued.elapsed()).to_string()
+                };
+                token.cancel();
+                if tokio::time::timeout(Duration::from_secs(5), &mut execution).await.is_err() { execution.abort(); }
+                let result = failure(&message);
+                publish(&result);
+                jobs.finish_job_with_result(&id, JobState::TimedOut, None, Vec::new(),
+                    Some(json!({"reason": message})), Some(message), 0);
+                return result;
+            }
+            _ = native_cancel.cancelled() => { jobs.cancel_if_foreground(&id); execution.await },
+            _ = origin_cancel.cancelled() => { jobs.cancel_if_foreground(&id); execution.await },
+        };
+        let result = joined.unwrap_or_else(|_| failure("Tool worker failed"));
+        use harness_tools::ExecStatus;
+        let (state, exit) = match *exec_status.lock().unwrap() {
+            Some((status, exit)) => (
+                match status {
+                    ExecStatus::Succeeded => JobState::Succeeded,
+                    ExecStatus::Failed => JobState::Failed,
+                    ExecStatus::TimedOut => JobState::TimedOut,
+                    ExecStatus::Cancelled => JobState::Cancelled,
+                },
+                exit,
+            ),
+            None => (
+                if token.is_cancelled() {
+                    JobState::Cancelled
+                } else if result.is_error {
+                    JobState::Failed
+                } else {
+                    JobState::Succeeded
+                },
+                None,
+            ),
+        };
+        let output = full_output.lock().unwrap().take().unwrap_or_else(|| result.output.clone());
+        publish(&result);
+        jobs.finish_job_with_result(&id, state, exit, Vec::new(), None, Some(output), result.applied_file_changes);
+        result
+    })
+}
+
 /// Returns (result, handled_as_job). A finished automatic candidate is still a normal tool result.
 pub(crate) async fn dispatch(
     runner: Arc<dyn ToolRunner>,
@@ -467,73 +548,20 @@ pub(crate) async fn dispatch(
     let name = name.to_owned();
     let mut args = args.clone();
     args["timeout_ms"] = json!(timeout.unwrap_or(BACKGROUND_DEFAULT_MS));
-    let native_cancel = cancel.clone();
-    let origin_cancel = turn.parent.clone();
-    // Total-lifetime watchdog for a detached run_code: its own timeout plus twice the runner's
-    // outer grace. It covers time spent queued or stuck where the runner's deadline never starts.
+    // The watchdog of a detached run_code: its own timeout plus twice the runner's outer grace, counted from the
+    // moment the program begins. A program that never begins has the start limit on top.
     let watchdog =
         (name == "run_code").then(|| run_code_lifetime(args["timeout_ms"].as_u64().unwrap_or(BACKGROUND_DEFAULT_MS)));
-    let worker_id = id.clone();
-    let worker_jobs = jobs.clone();
-    let mut worker = tokio::spawn(async move {
-        let worker_token = token.clone();
-        let mut execution = tokio::spawn(
-            RUNNING_JOB.scope(context, async move { runner.execute(call_id, name, args, worker_token).await }),
-        );
-        let expired = async {
-            let Some(limit) = watchdog else { return std::future::pending::<()>().await };
-            wait_run_code_watchdog(&worker_jobs, &worker_id, limit).await;
-        };
-        let joined = tokio::select! {
-            biased;
-            result = &mut execution => result,
-            _ = expired => {
-                let message = format!("TIMEOUT: background {} exceeded its {}ms lifetime limit and was terminated",
-                    "run_code", watchdog.map_or(0, |limit| limit.as_millis()));
-                token.cancel();
-                if tokio::time::timeout(Duration::from_secs(5), &mut execution).await.is_err() { execution.abort(); }
-                worker_jobs.finish_job_with_result(&worker_id, JobState::TimedOut, None, Vec::new(),
-                    Some(json!({"reason": message})), Some(message.clone()), 0);
-                return failure(&message);
-            }
-            _ = native_cancel.cancelled() => { worker_jobs.cancel_if_foreground(&worker_id); execution.await },
-            _ = origin_cancel.cancelled() => { worker_jobs.cancel_if_foreground(&worker_id); execution.await },
-        };
-        let result = joined.unwrap_or_else(|_| failure("Tool worker failed"));
-        use harness_tools::ExecStatus;
-        let (state, exit) = match *exec_status.lock().unwrap() {
-            Some((status, exit)) => (
-                match status {
-                    ExecStatus::Succeeded => JobState::Succeeded,
-                    ExecStatus::Failed => JobState::Failed,
-                    ExecStatus::TimedOut => JobState::TimedOut,
-                    ExecStatus::Cancelled => JobState::Cancelled,
-                },
-                exit,
-            ),
-            None => (
-                if token.is_cancelled() {
-                    JobState::Cancelled
-                } else if result.is_error {
-                    JobState::Failed
-                } else {
-                    JobState::Succeeded
-                },
-                None,
-            ),
-        };
-        let output = full_output.lock().unwrap().take().unwrap_or_else(|| result.output.clone());
-        worker_jobs.finish_job_with_result(
-            &worker_id,
-            state,
-            exit,
-            Vec::new(),
-            None,
-            Some(output),
-            result.applied_file_changes,
-        );
-        result
-    });
+    let worker_token = token.clone();
+    let mut worker = spawn_worker(
+        jobs.clone(),
+        context,
+        token,
+        [cancel.clone(), turn.parent.clone()],
+        watchdog,
+        async move { runner.execute(call_id, name, args, worker_token).await },
+        |_| {},
+    );
     let mut reason = "explicit";
     if !explicit_bg {
         // 插话到来时，工具可能正卡在一次审批或写入上，那一刻转不了后台。过一会儿再试，

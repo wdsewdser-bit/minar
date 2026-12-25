@@ -1,0 +1,22 @@
+// The globals of the script.
+globalThis.AbortSignal = GuestAbortSignal;
+globalThis.AbortController = GuestAbortController;
+globalThis.Buffer = GuestBuffer;
+globalThis.path = guestPath;
+globalThis.crypto = guestCrypto;
+globalThis.URL = GuestURL;
+globalThis.URLSearchParams = GuestURLSearchParams;
+globalThis.TextEncoder = GuestTextEncoder;
+globalThis.TextDecoder = GuestTextDecoder;
+globalThis.structuredClone = guestStructuredClone;
+globalThis.atob = guestAtob;
+globalThis.btoa = guestBtoa;
+globalThis.console = capturedConsole;
+globalThis.h = h;
+globalThis.setTimeout = wrappedSetTimeout;
+globalThis.clearTimeout = wrappedClearTimeout;
+globalThis.setInterval = wrappedSetInterval;
+globalThis.clearInterval = wrappedClearInterval;
+globalThis.setImmediate = wrappedSetImmediate;
+globalThis.clearImmediate = wrappedClearImmediate;
+globalThis.queueMicrotask = wrappedQueueMicrotask;

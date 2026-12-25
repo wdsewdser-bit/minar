@@ -1,27 +1,20 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 
-use futures_core::Stream;
-use harness_types::{BackendEvent, ProviderError, RequestCapabilities, ThinkingLevel};
+use harness_types::{RequestCapabilities, ThinkingLevel};
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use serde_json::json;
 use serde_json::Value;
-use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
-use super::config::*;
-use super::process::*;
 use super::protocol::ClaudeStreamParser;
-pub(super) struct PendingRewind {
-    pub(super) native_session_id: String,
-    pub(super) resume_session_at: String,
-    pub(super) system_squash: Option<String>,
-}
+use super::{BridgeProcessClient, TailStripGuard};
+use crate::bridge_turn::TurnControl;
+use crate::{ClaudeChannel, ClaudeSelfCheckReport, ClaudeSelfCheckWarning, SpawnedClaudeBridge};
+
+#[cfg(test)]
+use serde_json::json;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ClaudeCacheBaseline {
@@ -79,15 +72,14 @@ pub(super) struct ClaudeSessionState {
     pub(super) safe_rewind_anchors: Vec<String>,
     pub(super) last_safe_rewind_anchor: Option<String>,
     pub(super) last_assistant_uuid: Option<String>,
-    pub(super) pending_rewind: Option<PendingRewind>,
     pub(super) start_gate: Arc<tokio::sync::Mutex<()>>,
-    pub(super) pending_warnings: Vec<ClaudeSelfCheckWarning>,
-    pub(super) emitted_startup_warnings: bool,
+    /// What the self-check of a new process found, for the first turn that runs in it.
+    pub(super) startup_warnings: Vec<ClaudeSelfCheckWarning>,
     pub(super) process: Option<Arc<BridgeProcessClient>>,
     pub(super) process_channel: ClaudeChannel,
     // Set only on adoption; never pushed into a hot handoff manifest.
     pub(super) adopted_bridge: Option<AdoptedBridge>,
-    pub(super) process_selfcheck: Option<ClaudeSelfCheckReport>,
+    pub(super) process_self_check: Option<ClaudeSelfCheckReport>,
     pub(super) mcp_config_file: Option<PathBuf>,
 }
 
@@ -189,31 +181,50 @@ fn adopted_legacy_bridge_requires_terminal_sdk_work() {
 }
 
 impl ClaudeSessionState {
-    pub(super) fn cleanup_process_and_files(&mut self) {
+    /// Stops the process, waits until its tree is gone and removes its temporary files.
+    pub(super) async fn cleanup_process_and_files(&mut self) {
+        if let Some(cleanup) = self.take_cleanup() {
+            let _ = tokio::task::spawn_blocking(cleanup).await;
+        }
+    }
+
+    /// Forgets the process and hands back the work that stops it. The work blocks for up to two seconds.
+    pub(super) fn take_cleanup(&mut self) -> Option<impl FnOnce() + Send + 'static> {
         self.adopted_bridge = None;
-        // Only the live observation cache is reset; a reserved transcript anchor survives.
         self.safe_rewind_anchors.clear();
         self.last_safe_rewind_anchor = None;
-        if let Some(proc_client) = self.process.take() {
-            if proc_client.detached.load(Ordering::Acquire) {
-                // The running SDK still references this file. Its adopter becomes the cleanup owner.
-                self.mcp_config_file.take();
-                return;
+        let process = self.process.take();
+        let mcp_config = self.mcp_config_file.take();
+        if process.as_ref().is_some_and(|client| client.detached.load(Ordering::Acquire)) {
+            // The running SDK still references this file. Its adopter becomes the cleanup owner.
+            return None;
+        }
+        if let Some(client) = &process {
+            client.closed.store(true, Ordering::Release);
+        }
+        let running = process.as_ref().map(|client| client.kills.begin());
+        (process.is_some() || mcp_config.is_some()).then_some(move || {
+            if let Some(client) = process {
+                client.kill_blocking();
             }
-            proc_client.kill();
-        }
-        if let Some(p) = self.mcp_config_file.take() {
-            let _ = std::fs::remove_file(p);
-        }
+            drop(running);
+            if let Some(path) = mcp_config {
+                let _ = std::fs::remove_file(path);
+            }
+        })
     }
 }
 
 impl Drop for ClaudeSessionState {
     fn drop(&mut self) {
-        self.cleanup_process_and_files();
+        // Usually runs on an async worker, which must not wait for the process tree.
+        if let Some(cleanup) = self.take_cleanup() {
+            std::thread::spawn(cleanup);
+        }
     }
 }
 
+/// A running turn as one release hands it to the next at a deploy. The names in JSON must not change.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ClaudeRunningBatch {
     pub session_id: String,
@@ -223,7 +234,8 @@ pub struct ClaudeRunningBatch {
     pub(super) system_layers: Vec<String>,
     pub(super) workspace_root: String,
     pub(super) thinking: ThinkingLevel,
-    pub(super) selfcheck: ClaudeSelfCheckReport,
+    #[serde(rename = "selfcheck")]
+    pub(super) self_check: ClaudeSelfCheckReport,
     pub(super) safe_rewind_anchors: Vec<String>,
     pub(super) last_safe_rewind_anchor: Option<String>,
     pub(super) last_assistant_uuid: Option<String>,
@@ -248,27 +260,10 @@ impl ClaudeRunningBatch {
 }
 
 #[derive(Clone)]
-pub(super) struct ActiveClaudeTurnControl {
+pub(super) struct ActiveClaudeTurn {
+    pub(super) control: TurnControl,
+    /// The deploy that parked the turn, if one did.
     pub(super) parked: Arc<tokio::sync::watch::Sender<Option<u64>>>,
-    pub(super) run_id: String,
-    pub(super) cancel_tx: mpsc::UnboundedSender<()>,
-    pub(super) cancel_started: Arc<AtomicBool>,
-    /// Closes when the turn task exits, after the result frame or process cleanup.
-    pub(super) settled: tokio::sync::watch::Receiver<()>,
-    pub(super) done: Arc<Notify>,
-    pub(super) finished: Arc<AtomicBool>,
-    pub(super) process: Option<Arc<BridgeProcessClient>>,
+    pub(super) process: Arc<BridgeProcessClient>,
     pub(super) tool_cancel: CancellationToken,
-}
-
-pub(super) struct ChannelBackendStream {
-    pub(super) rx: mpsc::UnboundedReceiver<Result<BackendEvent, ProviderError>>,
-}
-
-impl Stream for ChannelBackendStream {
-    type Item = Result<BackendEvent, ProviderError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx)
-    }
 }

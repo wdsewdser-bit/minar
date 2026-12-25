@@ -63,14 +63,18 @@ Install the packages once with `npm ci` in `web`. These commands run in the same
 | `npm run typecheck` | Checks the types |
 | `npm run build` | Builds the page into `web/dist` |
 | `npm test` | Runs all tests |
+| `npm run test:offline` | Runs the tests that need neither a browser nor a server |
+| `npm run test:browser` | Runs the tests in a real browser |
+| `npm run test:server` | Runs the tests against a real server |
 
 Two groups of tests need more than Node.js:
 
-- `*.browser.test.ts` open Chrome, Edge or Chromium. They are skipped if none is installed. `HARNESS_REPLAY_BROWSER` names the program to use.
-- `e2e.serve.test.ts` starts a real server. Build it first with `cargo build -p harness-cli`. `HARNESS_TEST_BIN` names another program. Without a server
+- `test:browser` opens Chrome, Edge or Chromium and runs the modules in `test/browser` there. It is skipped if no browser is installed.
+  `HARNESS_REPLAY_BROWSER` names the program to use. One module alone: `node --test test/browser/name.ts`.
+- `test:server` starts a real server. Build it first with `cargo build -p harness-cli`. `HARNESS_TEST_BIN` names another program. Without a server
   program these tests fail.
 
-To run a single file: `node --test test/name.test.ts`.
+The other folders of `test` have the names of the folders in `src`. To run a single file: `node --test test/state/recovery.test.ts`.
 
 ## Node.js programs and scripts
 
@@ -86,15 +90,14 @@ Some tests need a signed-in account, a second device or a prepared computer. The
 They run only if you ask for them:
 
 ```
-cargo test --locked -p harness-cli --test hot_deploy_e2e -- --ignored
+cargo test --locked -p harness-cli --test it -- --ignored hot_deploy::
 ```
 
 | Test | Needs | Uses up |
 |---|---|---|
-| `hot_deploy_e2e` in `harness-cli` | Windows, Node.js 24, the packages of `bridge/claude`, Chrome or Edge | Nothing |
-| `claude_live` in `harness-cli` | A signed-in Claude Code | Your Claude subscription |
-| `agy_live` in `harness-cli` | A signed-in `agy` | Your AGY quota |
-| `lan_link` in `harness-cli` | A private network, for one test also a phone | Nothing |
+| `hot_deploy::` in `harness-cli` | Node.js 24, the packages of `bridge/claude`, for one test Chrome or Edge | Nothing |
+| `live::` in `harness-cli` | A signed-in Claude Code, a signed-in `agy`, or a server with the Responses interface | The quota of this account |
+| `lan::` in `harness-cli` | A private network | Nothing |
 | `test/live_smoke.test.mjs` in `bridge/claude`, with `HARNESS_LIVE_SMOKE=1` | A signed-in Claude Code | Your Claude subscription |
 
 ## What CI runs

@@ -91,7 +91,7 @@ flowchart TB
 
 ### 2.2 非 Rust 子系统
 
-- **Web（Minar Studio v2）**（`web/src/`）：SolidJS + TypeScript 模块化前端（拆分 `hooks/`、`settings/`、`rpc/`、`state/`、`styles/studio-v2.css`、`styles/settings-v2.css` 与 `systemHealth.ts`），内置 Obsidian/Charcoal/Ivory 三主题（`ThemeSwitcher.tsx`）、6 标签工作台检查器（`WorkbenchInspector.tsx`：Diff / Context / Jobs / Agents / Ledger / Automations）、`Ctrl+K` 全局命令面板（`CommandPalette.tsx`）、Session Fork、分类重构设置页与实时主机健康遥测。构建产物由服务端提供；开发时可通过 Vite 连接本机服务。
+- **Web（Minar Studio v2）**（`web/src/`）：SolidJS + TypeScript 前端，按主题分目录：`app/` 组装页面，`features/<主题>/` 放各功能的组件、逻辑与样式，`components/` 是通用控件，`lib/` 是纯工具，`rpc/` 负责连接，`state/` 是会话状态，`styles/` 是共用样式；引用只能从上层指向下层（`app` → `features` → `components`/`rpc`/`state` → `lib`），内置 Obsidian/Charcoal/Ivory 三主题（`components/ThemeSwitcher.tsx`）、6 标签工作台检查器（`features/inspector/`：Diff / Context / Jobs / Agents / Ledger / Automations）、`Ctrl+K` 全局命令面板（`app/CommandPalette.tsx`）、Session Fork、分类重构设置页与实时主机健康遥测。构建产物由服务端提供；开发时可通过 Vite 连接本机服务。
 - **脚本执行器**（`runners/run-code/runner.mjs`、`sandbox_worker.mjs`、`sandbox_bootstrap.mjs`）：维护预热的 Node.js `worker_threads` 沙箱，超时或取消时立即 `worker.terminate()` 并替换新 worker；通过 JSON 行调用宿主（含 `h.history`、`h.ledger` 等回调），工作区权限和副作用控制仍由宿主负责。
 - **Claude 与 AGY**（`bridge/claude/`、`bridge/agy/`）：桥接的协议和工具能力取决于通道；Claude 详见 [私有 JSON 行协议](./bridge/claude/PROTOCOL.md)。
 - **MCP 代理**（`bridge/mcp/harness-tools.mjs`）：把桥接进程的 stdio MCP 调用转到经令牌鉴权的本机 HTTP 入口，并在 stdin EOF / stdout EPIPE 时正确中止在途调用。
@@ -104,7 +104,7 @@ flowchart TB
 以下为 `turn.send` 触发一次完整回合的典型路径（核心实现位于 `crates/server/src/runtime_bridge/turns.rs` 与 `crates/runtime/src/actor/`：`handle.rs`、`turn_lifecycle.rs`、`stream_runner.rs`、`turn_finish.rs`、`keepalive.rs`）：
 
 1. **接入与幂等去重**：客户端通过 WebSocket `/rpc` 发送 `turn.send`。`RuntimeService::turn_send` 检查设备权限、会话回退锁（`reject_while_rewinding`）及 `command_dedupe` 幂等表，解析附件（`crates/server/src/attachments.rs`）并校验目标模型是否可用及是否支持视觉输入。
-2. **可选前置预取（`enable_prefetch`）**：若未跳过预取且开关开启，`crates/runtime/src/prefetch.rs` 在严格预算（快速通道 300ms，常规总预算 10s；Gemini agent 模式为子代理超时（默认 30s）加 5s 余量，最低 10s，默认共 35s；最多 16 个切片）内执行只读源码切片预取（`prefetch_locate.rs` / `prefetch_precise.rs`），生成 `prefetch.completed` 事件，不修改主路由器状态。
+2. **可选前置预取（`enable_prefetch`）**：若未跳过预取且开关开启，`crates/runtime/src/prefetch.rs` 在严格预算（总共 10s；Gemini agent 模式为子代理超时（默认 30s）加 5s 余量，最低 10s，默认共 35s；最多 16 个切片）内执行只读源码切片预取（`prefetch_locate.rs` / `prefetch_precise.rs`），生成 `prefetch.completed` 事件，不修改主路由器状态。
 3. **入队与 Actor 调度**：`input.enqueued` 持久化并广播，输入进入会话级 `SessionActorHandle`（`crates/runtime/src/actor/handle.rs`）。若当前已有回合在运行，支持 `queue` 排队或打断/转向（视后端能力而定）。
 4. **模型路由与上下文拼装**：
    - `TierRouter`（`crates/runtime/src/tier_router.rs`）根据会话基准档位及本次 `tier_override` / `model_override` / `thinking_override` 解析目标模型与思考强度；若启用 `auto_tier`，可参考决策 API（`crates/providers/src/decision.rs`）建议。
@@ -124,7 +124,7 @@ flowchart TB
 
 ## 4. 持久事件与存储
 
-会话列表将用户发言与一般活动分开记录。服务端提供 `last_user_at_ms`，Web 侧栏按它排序和分组，缺失时回退到活动时间。`web/src/renderWindow.ts` 为远离视口的消息保留高度占位，末尾流式内容保持挂载。定位历史消息时先同步挂载目标再滚动；消息操作区和侧栏元信息不再随每个增量整体重建。
+会话列表将用户发言与一般活动分开记录。服务端提供 `last_user_at_ms`，Web 侧栏按它排序和分组，缺失时回退到活动时间。`web/src/features/timeline/renderWindow.ts` 为远离视口的消息保留高度占位，末尾流式内容保持挂载。定位历史消息时先同步挂载目标再滚动；消息操作区和侧栏元信息不再随每个增量整体重建。
 
 `crates/store/src/` 管理持久化。默认数据库位于实例主目录的 data 子目录，可用 `--data-dir` 指定其他位置。生产 data 联接只改变实际落盘位置，不把数据放进发布产物。
 
@@ -209,7 +209,7 @@ flowchart TB
 ## 9. 子代理、Ultra 团队与定时自动化
 
 - **子代理**：`crates/server/src/runtime_bridge/subagent.rs` 创建受控子会话，收集输出、工具摘要与用量；超时可回收部分结果。`enable_subagents` 默认启用；关闭后不暴露子代理和团队工具，并在宿主限制调用，但不关闭普通后台作业。
-- **Ultra**：主会话、组长、一次性成员、常驻成员与审核角色可各用不同默认档位。团队卡片、定向通知和成员回执把协作状态送到主线与 Web 看板；常驻成员可在原会话继续。见 `crates/server/src/agy_mcp/team.rs`、`crates/server/src/runtime_bridge/team_receipts.rs`、`web/src/SubagentPanel.tsx`。
+- **Ultra**：主会话、组长、一次性成员、常驻成员与审核角色可各用不同默认档位。团队卡片、定向通知和成员回执把协作状态送到主线与 Web 看板；常驻成员可在原会话继续。见 `crates/server/src/agy_mcp/team.rs`、`crates/server/src/runtime_bridge/team_receipts.rs`、`web/src/features/subagents/TeamCards.tsx`。
 - **通用定时自动化引擎**：`crates/server/src/runtime_bridge/automation.rs` 提供 `WorkflowAutomation` 调度器、`ChildRouteOverride`（子代理路由/槽位覆盖）与 `TurnLifecycleHook`（回合完成标记归档与投递钩子），支持 `hourly`、`interval`、`cron` 与 `manual` 触发方式，可按任务设置并发上限、工作区路径、提示词模板及主/子代理模型与思考强度覆盖，经 `automation.list` / `automation.save` / `automation.delete` / `automation.run` 管理。
 
 ---
