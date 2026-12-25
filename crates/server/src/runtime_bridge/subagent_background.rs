@@ -7,8 +7,9 @@ pub(super) fn failure_reason(raw: &str, model: Option<&str>, timed_out: bool, in
     let lower = raw.to_ascii_lowercase();
     let has = |markers: &[&str]| markers.iter().any(|marker| lower.contains(marker));
     let excerpt = raw.chars().take(160).collect::<String>().replace(['\r', '\n', '\t'], " ");
-    let aup = lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "aup");
-    if !interrupted && !timed_out && (aup || has(&["safeguards flagged", "reasoning_extraction"])) {
+    let refused = harness_types::StopClass::is_safety_error(raw) || has(&["reasoning_extraction"]);
+    if !interrupted && !timed_out && refused {
+        let aup = lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "aup");
         let tag = if lower.contains("reasoning_extraction") {
             "reasoning_extraction"
         } else {

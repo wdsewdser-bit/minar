@@ -205,17 +205,8 @@ impl RuntimeBackend for SessionBackend {
             self.registry.invalidate_keeper(session.as_str());
         }
     }
-    fn arm_safety_window_switch(&self, session: &SessionId) -> bool {
-        if self.api_child.as_ref().is_some_and(|child| child.claude.is_none())
-            || self
-                .registry
-                .claude_bridge()
-                .is_none_or(|bridge| bridge.channel() == harness_providers::ClaudeChannel::InteractiveCli)
-        {
-            return false;
-        }
+    fn arm_safety_window_switch(&self, session: &SessionId) {
         self.registry.safety_window_switch.lock().expect("safety_window_switch").insert(session.as_str().to_owned());
-        true
     }
     fn early_stop_enabled(&self) -> bool {
         self.api_child.is_none() && self.registry.decision.config().early_stop

@@ -44,7 +44,7 @@ impl Step {
             step.place_inputs(dispatch, request);
         }
         if !step.plan.channel.is_claude() {
-            if step.plan.auto_handoff.is_some() || step.plan.safety_switch {
+            if step.plan.auto_handoff.is_some() {
                 return Err(ProviderError::Protocol { message: "Automatic handoff requires Claude SDK".into() });
             }
             step.plan.bridge_mcp.update_access(&step.ids.session, |access| {

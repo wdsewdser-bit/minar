@@ -113,11 +113,8 @@ pub trait RuntimeBackend: Send + Sync + 'static {
         _decision: &harness_types::auto_tier::TierDecision,
     ) {
     }
-    /// Arm a one-shot switch to a fresh native window for the next request of this session (safety block).
-    /// Returns false when the host cannot switch windows for this route.
-    fn arm_safety_window_switch(&self, _session: &SessionId) -> bool {
-        false
-    }
+    /// The next request of this session must open a new native window: the safety classifier refused the present one.
+    fn arm_safety_window_switch(&self, _session: &SessionId) {}
     fn early_stop_enabled(&self) -> bool {
         false
     }

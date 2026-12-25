@@ -120,7 +120,8 @@ where
         }
     }
 
-    async fn on_step_failed(&mut self, mut turn: ActiveTurn, StepFailure { error, text, .. }: StepFailure) {
+    async fn on_step_failed(&mut self, mut turn: ActiveTurn, failure: StepFailure) {
+        let StepFailure { error, text, reasoning_text, .. } = failure;
         // The provider keeps the cache of the last request that worked.
         self.pending_cache_request = None;
         let (ran_tools, stop) = self.absorb_native_tools(&mut turn).await;
@@ -134,8 +135,8 @@ where
             return;
         }
         let message = error.to_string();
-        if is_safety_block_error(&message) {
-            if self.safety_retry_or_stop(&mut turn, true) {
+        if StopClass::is_safety_error(&message) {
+            if self.safety_retry_or_stop(&mut turn, &text, &reasoning_text) {
                 self.go_on(turn).await;
                 return;
             }

@@ -46,6 +46,17 @@ impl StopClass {
         }
     }
 
+    /// Whether the text of a failed request says that a safety filter refused it. There is no common code for that: Claude
+    /// names its safeguards or its usage policy (AUP), Azure its content management policy, and OpenAI says that it
+    /// flagged the request.
+    pub fn is_safety_error(message: &str) -> bool {
+        const MARKERS: [&str; 3] =
+            ["safeguards flagged", "content management policy", "flagged as potentially violating"];
+        let text = message.to_ascii_lowercase();
+        MARKERS.iter().any(|marker| text.contains(marker))
+            || text.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "aup")
+    }
+
     /// The word `ModelEvent::Finished` carries, the same for every provider.
     pub fn finish_reason(self, calls_tools: bool) -> &'static str {
         match self {
@@ -82,6 +93,24 @@ mod tests {
             for word in words {
                 assert_eq!(StopClass::of(word), class, "{word}");
             }
+        }
+    }
+
+    #[test]
+    fn the_text_of_an_error_says_whether_a_safety_filter_refused_the_request() {
+        for refused in [
+            "API Error: Opus 5.5's safeguards flagged this message (https://www.anthropic.com/legal/aup).",
+            "Claude Code is unable to respond to this request, which appears to violate our Usage Policy (https://www.anthropic.com/legal/aup).",
+            "blocked: AUP",
+            "HTTP 400: The response was filtered due to the prompt triggering Azure OpenAI's content management policy.",
+            "HTTP 400: Your request was flagged as potentially violating our usage policy.",
+        ] {
+            assert!(StopClass::is_safety_error(refused), "{refused}");
+        }
+        for other in
+            ["HTTP 429: rate limit", "context length exceeded", "connection reset by peer", "startup failed", ""]
+        {
+            assert!(!StopClass::is_safety_error(other), "{other}");
         }
     }
 

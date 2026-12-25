@@ -7,7 +7,7 @@ use harness_runtime::{SessionActorConfig, SessionActorHandle, ToolExecResult, Tu
 use harness_types::events::{PersistentEvent, RunStatus};
 use harness_types::features::ContextLimits;
 use harness_types::{
-    CallId, HarnessFeatures, ModelEvent, ProviderError, RequestCapabilities, SessionId, Tier, WorkspaceId,
+    CallId, ChannelKind, HarnessFeatures, ModelEvent, ProviderError, RequestCapabilities, SessionId, Tier, WorkspaceId,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -49,11 +49,19 @@ async fn simulate_bridge_switch(handle: &SessionActorHandle, run: &str, old: &st
         .unwrap();
 }
 
+/// A session on the Claude SDK that can move to a new window inside a turn.
 async fn safety_handoff_fixture(
     sid: &str,
     scripts: Vec<FakeStepScript>,
 ) -> (TempDir, Arc<FakeBackend>, Arc<FakeToolRunner>, SessionActorHandle) {
-    use crate::fake::FakeBackend;
+    fixture_on(ChannelKind::ClaudeSdk, sid, scripts)
+}
+
+fn fixture_on(
+    channel: ChannelKind,
+    sid: &str,
+    scripts: Vec<FakeStepScript>,
+) -> (TempDir, Arc<FakeBackend>, Arc<FakeToolRunner>, SessionActorHandle) {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("workspace");
     fs::create_dir_all(&root).unwrap();
@@ -62,7 +70,7 @@ async fn safety_handoff_fixture(
     let store = open_store_with_session(tmp.path(), &root, &sid, &wid);
     let mut caps = RequestCapabilities::claude_subscription();
     caps.rewind_available = true;
-    let backend = Arc::new(FakeBackend::new(caps));
+    let backend = Arc::new(FakeBackend::new(caps).with_channel(channel));
     backend.push_scripts(scripts);
     let mut cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), one_provider_router(&sid))
         .with_store(store)
@@ -335,7 +343,7 @@ async fn safety_block_after_tool_is_not_replayed() {
 #[tokio::test]
 async fn bridge_safeguards_error_without_window_support_stops_with_reason() {
     // Vanilla features have no in-turn window switch: retrying in the same native window cannot help, so stop.
-    let backend = Arc::new(FakeBackend::default());
+    let backend = Arc::new(FakeBackend::default().with_channel(ChannelKind::ClaudeSdk));
     backend.push_scripts([bridge_safeguards_error(), FakeStepScript::text("must not run")]);
     let actor =
         spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), Arc::new(FakeToolRunner::new()));
@@ -386,4 +394,74 @@ async fn api_refusal_retry_drops_the_blocked_step_from_the_next_request() {
     for word in ["thinking", "reasoning", "思考", "推理", "转写", "会话记录", "transcript"] {
         assert!(!notes[0].contains(word), "notice must not contain {word}");
     }
+}
+
+/// The filter refuses a step after the model has said something, and the request fails.
+fn blocked_after(text: &str, message: &str) -> FakeStepScript {
+    FakeStepScript::from_events(vec![
+        Ok(ModelEvent::TextDelta { text: text.into() }),
+        Err(ProviderError::Transport { message: message.into(), retryable: false }),
+    ])
+}
+
+#[tokio::test]
+async fn a_block_that_comes_as_an_error_only_drops_the_step_where_the_actor_owns_the_window() {
+    const FILTERED: &str =
+        "HTTP 400: The response was filtered due to the prompt triggering Azure OpenAI's content management policy.";
+    const FLAGGED: &str =
+        "HTTP 400: Your request was flagged as potentially violating our usage policy (code: invalid_prompt)";
+    const SAFEGUARDS: &str = "API Error: the safeguards flagged this message (https://www.anthropic.com/legal/aup).";
+    for (channel, message) in [
+        (ChannelKind::Anthropic, SAFEGUARDS),
+        (ChannelKind::Responses, FLAGGED),
+        (ChannelKind::Chat, FILTERED),
+        (ChannelKind::ChatGpt, FLAGGED),
+        (ChannelKind::AgyGateway, SAFEGUARDS),
+    ] {
+        let (_tmp, backend, tools, handle) = fixture_on(
+            channel,
+            "safety-api",
+            vec![
+                FakeStepScript::tool_calls(vec![(CallId::new("first"), "read".into(), json!({"path":"x"}))]),
+                blocked_after("PARTIAL-BLOCKED-TEXT", message),
+                FakeStepScript::text("continued"),
+            ],
+        );
+        tools.push_results([ToolExecResult::ok_readonly("first result")]);
+        let out = handle.submit_turn(TurnRequest::new("do it")).await.unwrap();
+        assert_eq!(out.status, RunStatus::Succeeded, "{channel:?}");
+        assert_eq!(out.assistant_text, "continued", "{channel:?}");
+        assert_eq!(warning_codes(&out.events), ["SAFETY_BLOCK_RETRY"], "{channel:?}");
+        assert_eq!(backend.safety_window_arms(), 0, "{channel:?} has no native window to leave");
+        assert_eq!(tools.executed_calls().len(), 1, "{channel:?}");
+        let requests = backend.recorded_requests();
+        assert_eq!(requests.len(), 3, "{channel:?}");
+        let sent = format!("{:?}", requests[2].messages);
+        assert!(sent.contains("first result") && sent.contains("that step was discarded"), "{channel:?}: {sent}");
+        assert!(!sent.contains("PARTIAL-BLOCKED-TEXT"), "{channel:?}: {sent}");
+        handle.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_in_a_window_of_the_claude_sdk_moves_to_a_new_window_also_when_it_comes_as_an_answer() {
+    use tokio::sync::Notify;
+    let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (_tmp, backend, _tools, handle) = safety_handoff_fixture(
+        "safety-answer",
+        vec![
+            refusal_script("PARTIAL-BLOCKED-TEXT", "refusal", None),
+            FakeStepScript::text("continued").with_barriers(started.clone(), release.clone()),
+        ],
+    )
+    .await;
+    let listener = started.notified();
+    let turn = handle.submit_turn_channel(TurnRequest::new("do it")).await.unwrap();
+    listener.await;
+    assert_eq!(backend.safety_window_arms(), 1, "the refused answer stays in the native window");
+    simulate_bridge_switch(&handle, "safety-answer-run-1", "old-native", "new-native").await;
+    release.notify_one();
+    let out = turn.await.unwrap().unwrap();
+    assert_eq!((out.status, out.assistant_text.as_str()), (RunStatus::Succeeded, "continued"));
+    handle.shutdown().await.unwrap();
 }

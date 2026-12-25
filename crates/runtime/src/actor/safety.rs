@@ -1,6 +1,7 @@
 //! What happens when the provider's safety classifier blocks a reply.
 
 use super::*;
+use harness_types::WindowMode;
 
 pub(super) const SAFETY_RETRY_CODE: &str = "SAFETY_BLOCK_RETRY";
 pub(super) const SAFETY_RETRY_EXHAUSTED_CODE: &str = "SAFETY_BLOCK_RETRY_EXHAUSTED";
@@ -12,12 +13,11 @@ where
     B: RuntimeBackend,
     T: ToolRunner,
 {
-    /// Prepare a safety retry. The caller must discard the blocked output before launching the next step.
-    /// `bridge_error`: the block surfaced as a transport error of the Claude bridge, whose classifier judges the whole
-    /// native window, so the retry first moves to a fresh native window (the manual window-switch path).
-    /// Otherwise (API refusal / content_filter) the blocked step is simply dropped from the next request.
-    /// Continue the current turn, never restart it: completed tools stay in the API history or bridge ledger.
-    pub(super) fn safety_retry_or_stop(&mut self, turn: &mut ActiveTurn, bridge_error: bool) -> bool {
+    /// Prepares another try after a refused step, which said `text` and `reasoning`. Returns false when the turn must
+    /// end. The classifier judges the whole window: where the actor owns it, the next request leaves the refused step
+    /// out, but a native conversation keeps it, so the next try needs a new one. The turn goes on and never starts
+    /// again: what its tools did stays in the history or in the ledger of the bridge.
+    pub(super) fn safety_retry_or_stop(&mut self, turn: &mut ActiveTurn, text: &str, reasoning: &str) -> bool {
         if self.safety_window_switched {
             turn.warn(SAFETY_RETRY_EXHAUSTED_CODE, "新窗口仍被拦截，已停止；建议检查任务内容或开新会话 / Still blocked in the new window; stopped. Review the task or start a new session".into());
             return false;
@@ -26,34 +26,43 @@ where
             turn.warn("SAFETY_BLOCK_STOPPED", "回复被拦截，未自动重试。".into());
             return false;
         }
-        if turn.safety_retries < MAX_SAFETY_RETRIES {
-            let k = turn.safety_retries + 1;
-            if bridge_error {
-                let can_switch = self.features.enable_claude_in_turn_handoff
-                    && self.features.enable_skeletal_handoff
-                    && self.tower_engine.is_some();
-                if !can_switch || !self.backend.arm_safety_window_switch(&self.session_id) {
-                    turn.warn(SAFETY_RETRY_EXHAUSTED_CODE, "回复被安全分类器拦截，且当前无法切换新窗口，已停止自动重试 / Reply blocked by the safety classifier and a new window is unavailable; automatic retry stopped".into());
-                    return false;
-                }
-                self.safety_switch_pending = true;
-            }
-            turn.safety_retries = k;
-            self.safety_retry_count = k;
-            let (notice, message) = if bridge_error {
-                (SAFETY_BLOCK_NOTICE_WINDOW, format!("回复被安全分类器拦截，已切换新窗口后重试（第 {k} 次） / Reply blocked by the safety classifier; retrying in a new window (attempt {k})"))
-            } else {
-                (SAFETY_BLOCK_NOTICE_API, format!("回复被安全分类器拦截，已丢弃被拦步骤并重试（第 {k} 次） / Reply blocked by the safety classifier; blocked step dropped, retrying (attempt {k})"))
-            };
-            self.push_note(turn, "safety_block", notice.into());
-            turn.warn(SAFETY_RETRY_CODE, message);
-            return true;
+        let k = turn.safety_retries + 1;
+        if turn.safety_retries >= MAX_SAFETY_RETRIES {
+            turn.warn(
+                SAFETY_RETRY_EXHAUSTED_CODE,
+                format!("连续被拦截 {k} 次，已停止自动重试 / Blocked {k} times in a row; automatic retry stopped"),
+            );
+            return false;
         }
-        let n = turn.safety_retries + 1;
-        turn.warn(
-            SAFETY_RETRY_EXHAUSTED_CODE,
-            format!("连续被拦截 {n} 次，已停止自动重试 / Blocked {n} times in a row; automatic retry stopped"),
-        );
-        false
+        let window_mode = self
+            .backend
+            .channel(&self.session_id, &turn.step_provider_id)
+            .map_or(WindowMode::Actor, ChannelKind::window_mode);
+        let (notice, message) = match window_mode {
+            WindowMode::Actor => {
+                self.backend.discard_step_output(&turn.run_id, text, reasoning);
+                (SAFETY_BLOCK_NOTICE_API, format!("回复被安全分类器拦截，已丢弃被拦步骤并重试（第 {k} 次） / Reply blocked by the safety classifier; blocked step dropped, retrying (attempt {k})"))
+            }
+            WindowMode::ClaudeSdk if self.can_switch_native_window() => {
+                self.backend.arm_safety_window_switch(&self.session_id);
+                self.safety_switch_pending = true;
+                (SAFETY_BLOCK_NOTICE_WINDOW, format!("回复被安全分类器拦截，已切换新窗口后重试（第 {k} 次） / Reply blocked by the safety classifier; retrying in a new window (attempt {k})"))
+            }
+            WindowMode::ClaudeSdk | WindowMode::BetweenTurns => {
+                turn.warn(SAFETY_RETRY_EXHAUSTED_CODE, "回复被安全分类器拦截，且当前无法切换新窗口，已停止自动重试 / Reply blocked by the safety classifier and a new window is unavailable; automatic retry stopped".into());
+                return false;
+            }
+        };
+        turn.safety_retries = k;
+        self.safety_retry_count = k;
+        self.push_note(turn, "safety_block", notice.into());
+        turn.warn(SAFETY_RETRY_CODE, message);
+        true
+    }
+
+    fn can_switch_native_window(&self) -> bool {
+        self.features.enable_claude_in_turn_handoff
+            && self.features.enable_skeletal_handoff
+            && self.tower_engine.is_some()
     }
 }
