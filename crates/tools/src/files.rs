@@ -29,22 +29,31 @@ fn check_cancelled(cancel: Option<&CancelToken>, context: &str) -> Result<(), To
 
 #[cfg(test)]
 thread_local! {
-    pub(crate) static TEST_CANCEL_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> =
-        const { std::cell::RefCell::new(None) };
+    static FILE_STEP_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Calls `hook` with every step that a file operation of this thread reaches, until the guard is dropped.
 #[cfg(test)]
-fn fire_test_cancel_hook(stage: &str) {
-    TEST_CANCEL_HOOK.with(|slot| {
-        if let Some(cb) = slot.borrow_mut().as_mut() {
-            cb(stage);
+pub(crate) fn on_file_step(hook: impl FnMut(&str) + 'static) -> impl Drop {
+    struct Unhook;
+    impl Drop for Unhook {
+        fn drop(&mut self) {
+            FILE_STEP_HOOK.set(None);
+        }
+    }
+    FILE_STEP_HOOK.set(Some(Box::new(hook)));
+    Unhook
+}
+
+/// Names a step of a file operation, so that a test can act exactly there.
+fn file_step(_step: &str) {
+    #[cfg(test)]
+    FILE_STEP_HOOK.with_borrow_mut(|hook| {
+        if let Some(hook) = hook {
+            hook(_step);
         }
     });
 }
-
-#[cfg(not(test))]
-#[inline]
-fn fire_test_cancel_hook(_stage: &str) {}
 
 static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 type PathWriteLocks = Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>;
@@ -558,7 +567,7 @@ pub fn read_file_with_cancel(
         raw.clear();
         if !opts.outline_only && total_lines >= end {
             stopped_at_end = true;
-            fire_test_cancel_hook("read_line_parse_stopped");
+            file_step("read_line_parse_stopped");
             break;
         }
     }
@@ -805,7 +814,7 @@ pub fn grep_workspace_with_cancel(
     let mut skipped = Vec::new();
 
     for (rel_display, abs_path) in files {
-        fire_test_cancel_hook("grep_file");
+        file_step("grep_file");
         check_cancelled(cancel, "grep cancelled during file scan")?;
         if glob_pat.as_ref().is_some_and(|g| !glob_matches(g, &rel_display)) {
             continue;
@@ -906,7 +915,7 @@ pub fn grep_workspace_with_cancel(
             }
             if !found.is_empty() {
                 // Only compute BLAKE3 on files that actually produced at least one match.
-                fire_test_cancel_hook("grep_blake3_hash");
+                file_step("grep_blake3_hash");
                 use std::io::Seek;
                 let mut file = reader.into_inner();
                 if file.rewind().is_err() {
@@ -1022,7 +1031,7 @@ fn collect_files_with_cancel(
         });
 
     for entry_res in builder.build() {
-        fire_test_cancel_hook("walk_entry");
+        file_step("walk_entry");
         check_cancelled(cancel, "workspace walk cancelled")?;
         let Ok(entry) = entry_res else {
             continue;
@@ -1042,7 +1051,7 @@ fn collect_files_with_cancel(
                 continue;
             }
         }
-        fire_test_cancel_hook("walk_stat_and_canon");
+        file_step("walk_stat_and_canon");
         let Ok(entry_meta) = fs::symlink_metadata(path) else {
             continue;
         };
@@ -1604,7 +1613,7 @@ fn atomic_write_bytes_inner(
     #[cfg(unix)]
     if let (true, Some(expected)) = (verify_cas, expected_before_blake3) {
         if blake3::hash(bytes).to_hex().as_str() == expected {
-            fire_test_cancel_hook("before_atomic_path_lock");
+            file_step("before_atomic_path_lock");
             let lock = file_write_lock(abs_path)?;
             let _path_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             check_atomic_replacement(abs_path, expected)?;
@@ -1642,7 +1651,7 @@ fn atomic_write_bytes_inner(
         drop(f);
 
         // Different gateways share the check-and-rename critical section for this path.
-        fire_test_cancel_hook("before_atomic_path_lock");
+        file_step("before_atomic_path_lock");
         let lock = file_write_lock(abs_path)?;
         let _path_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         // 在 rename 前最后一刻无条件复核目标与写前快照一致，关闭 prepare I/O 窗口期的 TOCTOU 竞态。
@@ -1679,7 +1688,7 @@ fn atomic_write_bytes_inner(
             }
             drop(f);
         }
-        fire_test_cancel_hook("before_atomic_rename");
+        file_step("before_atomic_rename");
         harness_process::retry_while_held(|| fs::rename(&tmp_path, abs_path)).map_err(|err| {
             // A failed rename leaves the file that the check above has seen. Anything else is not known to be safe.
             if !verify_cas || has_content(abs_path, expected_before_blake3) {
@@ -1713,13 +1722,11 @@ fn atomic_writes_to_one_path_serialize_revision_check_and_rename() {
         let path = path.clone();
         let rev = rev.clone();
         std::thread::spawn(move || {
-            TEST_CANCEL_HOOK.with(|slot| {
-                *slot.borrow_mut() = Some(Box::new(move |stage| {
-                    if stage == "before_atomic_rename" {
-                        held.send(()).unwrap();
-                        let _ = resume.recv_timeout(Duration::from_secs(10));
-                    }
-                }))
+            let _hook = on_file_step(move |step| {
+                if step == "before_atomic_rename" {
+                    held.send(()).unwrap();
+                    let _ = resume.recv_timeout(Duration::from_secs(10));
+                }
             });
             atomic_write_bytes_cas(&path, Some(&rev), b"first")
         })
@@ -1729,15 +1736,13 @@ fn atomic_writes_to_one_path_serialize_revision_check_and_rename() {
     let (compared, comparing) = mpsc::channel();
     let alias = dir.path().join(".").join("shared.txt");
     let second = std::thread::spawn(move || {
-        TEST_CANCEL_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |stage| {
-                if stage == "before_atomic_path_lock" {
-                    attempt.send(()).unwrap();
-                }
-                if stage == "before_atomic_rename" {
-                    compared.send(()).unwrap();
-                }
-            }))
+        let _hook = on_file_step(move |step| {
+            if step == "before_atomic_path_lock" {
+                attempt.send(()).unwrap();
+            }
+            if step == "before_atomic_rename" {
+                compared.send(()).unwrap();
+            }
         });
         atomic_write_bytes_cas(&alias, Some(&rev), b"second")
     });
@@ -1777,16 +1782,13 @@ fn unchanged_unix_write_rechecks_revision_without_staging_a_file() {
     fs::write(&path, b"original").unwrap();
     let expected = compute_blake3(b"original").0;
     let target = path.clone();
-    TEST_CANCEL_HOOK.with(|slot| {
-        *slot.borrow_mut() = Some(Box::new(move |stage| {
-            if stage == "before_atomic_path_lock" {
-                assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
-                fs::write(&target, b"external").unwrap();
-            }
-        }));
+    let _hook = on_file_step(move |step| {
+        if step == "before_atomic_path_lock" {
+            assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
+            fs::write(&target, b"external").unwrap();
+        }
     });
     let result = atomic_write_bytes_cas(&path, Some(&expected), b"original");
-    TEST_CANCEL_HOOK.with(|slot| *slot.borrow_mut() = None);
     assert_eq!(result.unwrap_err().rejection_code(), Some(RejectionCode::StaleRevision));
     assert_eq!(fs::read(&path).unwrap(), b"external");
 }
@@ -1800,20 +1802,17 @@ fn unix_replacement_stages_private_file_contents_with_private_permissions() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     let expected = compute_blake3(b"original").0;
     let root = dir.path().to_owned();
-    TEST_CANCEL_HOOK.with(|slot| {
-        *slot.borrow_mut() = Some(Box::new(move |stage| {
-            if stage == "before_atomic_path_lock" {
-                let temp = fs::read_dir(&root)
-                    .unwrap()
-                    .map(|entry| entry.unwrap())
-                    .find(|entry| entry.file_name().to_string_lossy().starts_with(".harness-tmp-"))
-                    .expect("find staged replacement");
-                assert_eq!(temp.metadata().unwrap().permissions().mode() & 0o077, 0);
-            }
-        }));
+    let _hook = on_file_step(move |step| {
+        if step == "before_atomic_path_lock" {
+            let temp = fs::read_dir(&root)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .find(|entry| entry.file_name().to_string_lossy().starts_with(".harness-tmp-"))
+                .expect("find staged replacement");
+            assert_eq!(temp.metadata().unwrap().permissions().mode() & 0o077, 0);
+        }
     });
     let result = atomic_write_bytes_cas(&path, Some(&expected), b"changed");
-    TEST_CANCEL_HOOK.with(|slot| *slot.borrow_mut() = None);
     result.unwrap();
     assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o7777, 0o600);
 }
@@ -1829,11 +1828,11 @@ pub fn atomic_remove_file(abs_path: &Path) -> Result<(), ToolsError> {
 
 /// Remove a regular non-symlink file under `file_write_lock` with pre-delete BLAKE3 CAS verification.
 pub(crate) fn atomic_remove_file_cas(abs_path: &Path, expected_before_blake3: &str) -> Result<(), ToolsError> {
-    fire_test_cancel_hook("before_atomic_path_lock");
+    file_step("before_atomic_path_lock");
     let lock = file_write_lock(abs_path)?;
     let _path_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     check_atomic_replacement(abs_path, expected_before_blake3)?;
-    fire_test_cancel_hook("before_atomic_remove");
+    file_step("before_atomic_remove");
     match harness_process::retry_while_held(|| fs::remove_file(abs_path)) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Err(ToolsError::rejected(
@@ -2269,15 +2268,6 @@ mod tests {
     use std::sync::Arc;
     use tempfile::TempDir;
 
-    struct HookReset;
-    impl Drop for HookReset {
-        fn drop(&mut self) {
-            TEST_CANCEL_HOOK.with(|slot| {
-                *slot.borrow_mut() = None;
-            });
-        }
-    }
-
     #[test]
     fn glob_aborts_early_when_cancelled_mid_walk() {
         let tmp = TempDir::new().expect("tempdir");
@@ -2291,14 +2281,11 @@ mod tests {
         let tok_clone = token.clone();
         let visited = Arc::new(AtomicUsize::new(0));
         let visited_clone = Arc::clone(&visited);
-        TEST_CANCEL_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |stage| {
-                if stage == "walk_entry" && visited_clone.fetch_add(1, AtomicOrdering::SeqCst) == 3 {
-                    tok_clone.cancel();
-                }
-            }));
+        let _hook = on_file_step(move |step| {
+            if step == "walk_entry" && visited_clone.fetch_add(1, AtomicOrdering::SeqCst) == 3 {
+                tok_clone.cancel();
+            }
         });
-        let _reset = HookReset;
 
         let err = glob_workspace_with_cancel(tmp.path(), "**/*.rs", GlobOptions::default(), Some(&token))
             .expect_err("mid-walk cancellation must abort glob");
@@ -2349,14 +2336,11 @@ mod tests {
             let tok_clone = token.clone();
             let walk_hits = Arc::new(AtomicUsize::new(0));
             let walk_clone = Arc::clone(&walk_hits);
-            TEST_CANCEL_HOOK.with(|slot| {
-                *slot.borrow_mut() = Some(Box::new(move |stage| {
-                    if stage == "walk_entry" && walk_clone.fetch_add(1, AtomicOrdering::SeqCst) == 3 {
-                        tok_clone.cancel();
-                    }
-                }));
+            let _hook = on_file_step(move |step| {
+                if step == "walk_entry" && walk_clone.fetch_add(1, AtomicOrdering::SeqCst) == 3 {
+                    tok_clone.cancel();
+                }
             });
-            let _reset = HookReset;
 
             let err = grep_workspace_with_cancel(tmp.path(), "needle", GrepOptions::default(), Some(&token))
                 .expect_err("mid-walk cancellation must abort grep");
@@ -2370,14 +2354,11 @@ mod tests {
             let tok_clone = token.clone();
             let scanned = Arc::new(AtomicUsize::new(0));
             let scanned_clone = Arc::clone(&scanned);
-            TEST_CANCEL_HOOK.with(|slot| {
-                *slot.borrow_mut() = Some(Box::new(move |stage| {
-                    if stage == "grep_file" && scanned_clone.fetch_add(1, AtomicOrdering::SeqCst) == 2 {
-                        tok_clone.cancel();
-                    }
-                }));
+            let _hook = on_file_step(move |step| {
+                if step == "grep_file" && scanned_clone.fetch_add(1, AtomicOrdering::SeqCst) == 2 {
+                    tok_clone.cancel();
+                }
             });
-            let _reset = HookReset;
 
             let err = grep_workspace_with_cancel(tmp.path(), "needle", GrepOptions::default(), Some(&token))
                 .expect_err("mid-scan cancellation must abort grep");
@@ -2781,14 +2762,11 @@ mod tests {
 
         let stat_hits = Arc::new(AtomicUsize::new(0));
         let stat_clone = Arc::clone(&stat_hits);
-        TEST_CANCEL_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |stage| {
-                if stage == "walk_stat_and_canon" {
-                    stat_clone.fetch_add(1, AtomicOrdering::SeqCst);
-                }
-            }));
+        let _hook = on_file_step(move |step| {
+            if step == "walk_stat_and_canon" {
+                stat_clone.fetch_add(1, AtomicOrdering::SeqCst);
+            }
         });
-        let _reset = HookReset;
 
         let res = glob_workspace(tmp.path(), "**/*.rs", GlobOptions::default()).unwrap();
         assert_eq!(res.files, vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()]);
@@ -2824,14 +2802,11 @@ mod tests {
 
         let hash_hits = Arc::new(AtomicUsize::new(0));
         let hash_clone = Arc::clone(&hash_hits);
-        TEST_CANCEL_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |stage| {
-                if stage == "grep_blake3_hash" {
-                    hash_clone.fetch_add(1, AtomicOrdering::SeqCst);
-                }
-            }));
+        let _hook = on_file_step(move |step| {
+            if step == "grep_blake3_hash" {
+                hash_clone.fetch_add(1, AtomicOrdering::SeqCst);
+            }
         });
-        let _reset = HookReset;
 
         let res = grep_workspace(tmp.path(), "UNIQUE_MATCH_NEEDLE", GrepOptions::default()).unwrap();
         assert_eq!(res.returned_count, 1);
@@ -2867,14 +2842,11 @@ mod tests {
 
         let parse_stopped = Arc::new(AtomicUsize::new(0));
         let p_clone = Arc::clone(&parse_stopped);
-        TEST_CANCEL_HOOK.with(|slot| {
-            *slot.borrow_mut() = Some(Box::new(move |stage| {
-                if stage == "read_line_parse_stopped" {
-                    p_clone.fetch_add(1, AtomicOrdering::SeqCst);
-                }
-            }));
+        let _hook = on_file_step(move |step| {
+            if step == "read_line_parse_stopped" {
+                p_clone.fetch_add(1, AtomicOrdering::SeqCst);
+            }
         });
-        let _reset = HookReset;
 
         let hashed = read_file_with_cancel(
             tmp.path(),
