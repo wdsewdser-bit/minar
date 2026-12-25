@@ -122,6 +122,56 @@ mod tests {
         assert_eq!(fs::read_to_string(folder.path().join("inside")).unwrap(), "text");
     }
 
+    /// The access list of a file or folder as text: "P" if it takes nothing from the folder above, then a group in
+    /// brackets for each entry.
+    #[cfg(windows)]
+    fn access_list(path: &Path) -> String {
+        use std::{os::windows::ffi::OsStrExt, ptr::null_mut};
+        use windows_sys::Win32::{
+            Foundation::LocalFree,
+            Security::{
+                Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW, GetFileSecurityW,
+                DACL_SECURITY_INFORMATION,
+            },
+        };
+        let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let (mut size, mut text) = (0, null_mut());
+        // SAFETY: the buffer has the size the system asked for. The text ends with a zero and is freed once, after it
+        // was copied.
+        unsafe {
+            GetFileSecurityW(path.as_ptr(), DACL_SECURITY_INFORMATION, null_mut(), 0, &mut size);
+            let mut data = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
+            let data = data.as_mut_ptr().cast();
+            assert_ne!(GetFileSecurityW(path.as_ptr(), DACL_SECURITY_INFORMATION, data, size, &mut size), 0);
+            let parts = DACL_SECURITY_INFORMATION;
+            assert_ne!(ConvertSecurityDescriptorToStringSecurityDescriptorW(data, 1, parts, &mut text, null_mut()), 0);
+            let length = (0..).take_while(|at| *text.add(*at) != 0).count();
+            let list = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
+            LocalFree(text.cast());
+            list
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn others_have_no_rights() {
+        let folder = tempfile::tempdir().unwrap();
+        let (file, later) = (folder.path().join("secret"), folder.path().join("later"));
+        fs::write(&file, "").unwrap();
+        for (path, access, entry) in [
+            (&*file, Access::Read, "D:P(A;;FR;;;"),
+            (&*file, Access::Full, "D:P(A;;FA;;;"),
+            (folder.path(), Access::Full, "D:P(A;OICI;FA;;;"),
+        ] {
+            restrict_to_user(path, access).unwrap();
+            let list = access_list(path);
+            assert!(list.starts_with(entry) && list.matches('(').count() == 1, "{list}");
+        }
+        fs::write(&later, "").unwrap();
+        let list = access_list(&later);
+        assert!(list.contains(";FA;;;") && list.matches('(').count() == 1, "{list}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn others_have_no_rights() {
