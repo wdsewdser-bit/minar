@@ -66,8 +66,11 @@ test("a call with live logs sends each line while it runs, long ones cut", async
   assert.deepEqual(live.logs, quiet.logs);
 });
 
-test("large multibyte return is explicitly truncated before host transit", async (t) => {
+test("a script returns null for what JSON cannot say, and a note for more than fits", async (t) => {
   const runner = await startRunner(t);
+  for (const nothing of ["", "undefined", "() => 1", 'Symbol("s")']) {
+    assert.equal((await runner.run(`return ${nothing};`)).value, null, nothing);
+  }
   const { value } = await runner.run("return '中'.repeat(100000);");
   assert.equal(value.truncated, true);
   assert.equal(value.original_bytes, 300002);
@@ -125,6 +128,10 @@ test("an error names the line of the script, without the frames of the runner", 
 
   const refused = await runner.fails("NOT_FOUND", 'const path = "a.txt";\nawait h.read(path);');
   assert.equal(refused.error.stack, "at run_code.mjs:2:9");
+
+  // This one closes the function that the runner puts around it.
+  const outside = await runner.fails("Error", '}); throw new Error("out"); (async () => {');
+  assert.equal(outside.error.message, "out");
 
   // A printed error keeps its text as well, even where that looks like a frame.
   const printed = await runner.run('console.log(new Error("boom\\n    at home"));');

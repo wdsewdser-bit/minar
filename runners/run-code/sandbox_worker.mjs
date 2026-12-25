@@ -116,7 +116,6 @@ function completeDrain(state) {
 
 /** The script has returned or thrown. Tool calls under way go on to their end; nothing new starts. */
 function onScriptSettled(state, returned, value) {
-  if (state.phase !== "running") return;
   state.phase = "draining";
   const waitingTimers = state.timers.size;
   clearTimers(state);
@@ -139,12 +138,8 @@ function buildSandbox(state) {
     name: `run_code:${state.callId}`,
     codeGeneration: { strings: true, wasm: false },
   });
-  Object.defineProperty(context, "__harnessBridge", {
-    value: createBridge(state),
-    configurable: true,
-    enumerable: false,
-    writable: true,
-  });
+  // The first file of guest/ takes it out again.
+  context.__harnessBridge = createBridge(state);
   state.promiseProto = vm.runInContext("Promise.prototype", context);
   SANDBOX_BOOTSTRAP_SCRIPT.runInContext(context);
   return context;
@@ -175,12 +170,12 @@ function handleExec({ call_id: callId, code, timeout_ms: timeoutMs, dropped }) {
   }
 
   let promise;
+  state.isLoose = true;
   try {
-    state.isLoose = true;
     promise = script.runInContext(context, { timeout: timeoutMs });
   } catch (err) {
-    const error = serializeError(err, state.wrapperEnd);
-    fail(state, err?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT" ? { ...error, code: "TIMEOUT" } : error);
+    // After a loop without an `await` the timer is due as well, and ends the call.
+    if (err?.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") fail(state, serializeError(err, state.wrapperEnd));
     return;
   }
   promise.then(
@@ -218,11 +213,11 @@ function handleRpcResult(msg) {
   }
 }
 
-// Never let a dangling promise crash the warm worker; completeDrain reports those of the running script.
+// Never let a dangling promise crash the warm worker; completeDrain reports those of the running script. One of another
+// script comes from what that has left behind.
 process.on("unhandledRejection", (reason, promise) => {
-  const call = activeCall;
-  if (call && Object.getPrototypeOf(promise) === call.promiseProto) {
-    call.unhandled.set(promise, serializeError(reason, call.wrapperEnd));
+  if (activeCall && Object.prototype.isPrototypeOf.call(activeCall.promiseProto, promise)) {
+    activeCall.unhandled.set(promise, serializeError(reason, activeCall.wrapperEnd));
   }
 });
 

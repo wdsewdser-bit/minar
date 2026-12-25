@@ -14,7 +14,6 @@ function repeatsContent({ content, numbered_content: numbered, start_line: start
 function combineStreams(stdout, stderr) {
   const out = stdout.replace(/[\r\n]+$/, "");
   const err = stderr.replace(/[\r\n]+$/, "");
-  if (out.length === 0 && err.length === 0) return "";
   if (err.length === 0) return out;
   if (out.length === 0) return err;
   return out + "\n" + err;

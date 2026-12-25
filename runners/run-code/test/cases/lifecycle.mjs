@@ -54,24 +54,18 @@ test("a worker that breaks down fails its call only: the next one gets a new wor
   assert.equal((await runner.run("return")).value, 3);
 });
 
-test("calls share one warm worker until one of them is cut short", async (t) => {
+test("calls share one warm worker until one of them runs out of time", async (t) => {
   const runner = await startRunner(t, () => "text");
   // The id of a host call names the worker that made it: req_<worker>_<call>.
-  const workerOf = async (callId, code, timeoutMs) => {
-    await runner.exec(callId, code, timeoutMs);
-    return runner.rpcCalls.at(-1).req_id.split("_")[1];
-  };
-  const first = await workerOf("first", 'await h.read("a.txt");');
-  assert.equal(await workerOf("second", 'await h.read("a.txt");'), first);
-  assert.equal(await workerOf("endless", 'await h.read("a.txt"); while (true) {}', 200), first);
-  assert.notEqual(await workerOf("after", 'await h.read("a.txt");'), first);
-});
-
-test("a timeout ends a script that hangs and one that loops", async (t) => {
-  const runner = await startRunner(t);
-  await runner.fails("TIMEOUT", "await new Promise(() => {});", 60);
-  await runner.fails("TIMEOUT", "while (true) {}", 60);
-  assert.equal((await runner.run("return 'still-alive';")).value, "still-alive");
+  const worker = () => runner.rpcCalls.at(-1).req_id.split("_")[1];
+  await runner.run('await h.read("a.txt");');
+  for (const endless of ["while (true) {}", "await read; while (true) {}", "await new Promise(() => {});"]) {
+    const warm = worker();
+    const { error } = await runner.fails("TIMEOUT", `const read = h.read("a.txt"); ${endless}`, 150);
+    assert.deepEqual([error.message, worker()], ["run_code exceeded timeout of 150ms", warm], endless);
+    await runner.run('await h.read("a.txt");');
+    assert.notEqual(worker(), warm, endless);
+  }
 });
 
 test("the time limit of a call ends with the call", async (t) => {
@@ -81,38 +75,31 @@ test("the time limit of a call ends with the call", async (t) => {
   assert.equal(value, 2);
 });
 
-test("an endless loop after an await ends with its timeout or a cancel, and the runner stays", async (t) => {
-  const spinning = Promise.withResolvers();
-  const runner = await startRunner(t, ({ args }) => {
-    if (args.path === "spin-cancel.txt") spinning.resolve();
-    return { path: args.path, content: "ok" };
-  });
+test("a cancel ends a script that loops for ever, and keeps its logs", async (t) => {
+  let looping;
+  const runner = await startRunner(t, () => looping.resolve());
   const { pid } = await runner.ready();
-
-  const afterPromise = await runner.fails(
-    "TIMEOUT",
-    'console.log("before-spin"); await Promise.resolve(); while (true) {}',
-    1000,
-  );
-  assert.deepEqual(afterPromise.logs, ["before-spin"]);
-  assert.equal(runner.child.pid, pid);
-
-  for (const [wordy, dropped] of [
-    ['console.log("a".repeat(300_000));', [0, 0]],
-    ['for (let i = 0; i < 501; i++) console.log(i); console.error("last");', [2, 1]],
+  for (const [log, lines, dropped] of [
+    ['console.log("before");', 1, []],
+    ['console.log("a".repeat(300_000));', 1, [true, 0, 0]],
+    ['for (let i = 0; i < 501; i++) console.log(i); console.error("last");', 500, [true, 2, 1]],
   ]) {
-    const cut = await runner.fails("TIMEOUT", `await h.read("spin.txt"); ${wordy} while (true) {}`, 80);
-    assert.deepEqual([cut.logs_truncated, cut.dropped_log_calls, cut.dropped_error_calls], [true, ...dropped], wordy);
+    looping = Promise.withResolvers();
+    const call = runner.exec(log, `await 0; ${log} h.read("a.txt"); while (true) {}`);
+    await looping.promise;
+    const start = Date.now();
+    runner.cancel(log);
+    const { error, logs, logs_truncated: truncated, dropped_log_calls: all, dropped_error_calls: errors } = await call;
+    assert.ok(Date.now() - start < 2000, "a cancel does not wait for the script");
+    assert.deepEqual([error.code, logs.length], ["CANCELLED", lines], log);
+    assert.deepEqual(
+      [truncated, all, errors].filter((count) => count !== undefined),
+      dropped,
+      log,
+    );
   }
-
-  const cancelled = runner.exec("spin-cancel", 'await h.read("spin-cancel.txt"); while (true) {}');
-  await spinning.promise;
-  await sleep(15);
-  const start = Date.now();
-  runner.cancel("spin-cancel");
-  assert.equal((await cancelled).error.code, "CANCELLED");
-  assert.ok(Date.now() - start < 2000, "a cancel does not wait for the script");
   assert.equal((await runner.run("return 'healthy';")).value, "healthy");
+  assert.equal(runner.child.pid, pid);
 });
 
 test("cancel ends the call, and its timers reach no tool any more", async (t) => {
@@ -126,7 +113,6 @@ test("cancel ends the call, and its timers reach no tool any more", async (t) =>
     `
       let aborted = false;
       h.signal.addEventListener("abort", () => { aborted = true; });
-      for (let i = 0; i < 502; i++) console.log(i);
       setTimeout(() => h.read("after-cancel.txt"), 30);
       try {
         await h.bash("long");
@@ -139,8 +125,8 @@ test("cancel ends the call, and its timers reach no tool any more", async (t) =>
   await started.promise;
   const calls = runner.rpcCalls.length;
   runner.cancel("cancelled", "turn cancelled");
-  const { ok, error, logs, dropped_log_calls: dropped } = await call;
-  assert.deepEqual([ok, error.code, logs.length, dropped], [false, "CANCELLED", 500, 2]);
+  const { ok, error } = await call;
+  assert.deepEqual([ok, error.code], [false, "CANCELLED"]);
   await sleep(80);
   assert.equal(runner.rpcCalls.length, calls);
 });
@@ -182,6 +168,17 @@ test("callbacks that come after the end of a call reach no tool", async (t) => {
   const calls = runner.rpcCalls.length;
   await sleep(120);
   assert.equal(runner.rpcCalls.length, calls, JSON.stringify(runner.rpcCalls));
+
+  // The engine keeps this wait, not the runner: it ends during the next call.
+  await runner.run(`
+    Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250).value.then(() => {
+      console.log("late-log");
+      h.read("late-wait.txt");
+      throw new Error("late failure");
+    });
+  `);
+  const next = await runner.run("await new Promise((resolve) => setTimeout(resolve, 400));");
+  assert.deepEqual([next.logs, runner.rpcCalls.length], [[], calls]);
 });
 
 test("timers that never ran are reported when the script has no other output", async (t) => {
@@ -265,6 +262,12 @@ test("a failed or never issued h.* call is reported even when the script did not
   );
   assert.match(failed.error.message, /anchor not found[\s\S]*await/);
   assert.equal(failed.error.detail.path, "a.txt");
+
+  // So does a promise of the script itself, whatever its class.
+  for (const own of ["Promise", "(class extends Promise {})"]) {
+    const lost = await runner.fails("Error", `${own}.reject(new Error("lost")); return "done";`);
+    assert.match(lost.error.message, /^lost\n[\s\S]*await/, own);
+  }
 
   // The edit is attempted only after the script has returned. It gets no answer, or this loop would never end.
   const issued = runner.rpcCalls.length;
