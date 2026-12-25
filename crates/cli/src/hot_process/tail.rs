@@ -5,7 +5,6 @@ use std::{
     collections::VecDeque,
     io::{self, Read},
     sync::{Arc, Condvar, Mutex},
-    time::Duration,
 };
 
 pub(super) const LOG_LIMIT: usize = 8 * 1024 * 1024;
@@ -84,7 +83,7 @@ pub(super) fn drain_background(mut read: impl FnMut(&mut [u8]) -> io::Result<Opt
             match read(&mut buf) {
                 Ok(Some(0)) | Err(_) => break,
                 Ok(Some(n)) => writer.0.lock().unwrap().append(&buf[..n]),
-                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
             }
         }
         writer.0.lock().unwrap().eof = true;

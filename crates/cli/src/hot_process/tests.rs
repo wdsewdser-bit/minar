@@ -2,7 +2,6 @@ use super::{
     tail::{ByteTail, LOG_LIMIT, READ_LIMIT},
     *,
 };
-use harness_process::keeper::ShellBackground;
 
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
@@ -31,7 +30,10 @@ fn keeper_releases_completed_shell_but_not_its_registered_group() {
             env: vec![],
             output: ProcessOutput::Job {
                 timeout_ms: 5000,
-                background: Some(ShellBackground { root: owner.root.clone(), session: owner.session.clone() }),
+                background: Some(harness_process::keeper::ShellBackground {
+                    root: owner.root.clone(),
+                    session: owner.session.clone(),
+                }),
             },
         })
         .unwrap();

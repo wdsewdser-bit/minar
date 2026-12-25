@@ -1,0 +1,33 @@
+name: Rust
+description: Installs the pinned Rust release, makes it the default and restores the build cache.
+
+inputs:
+  toolchain:
+    description: The release to install. The default is the one that builds and checks Minar.
+    default: 1.98.1
+  components:
+    description: What to add to rustc, cargo and the standard library, separated by commas.
+    default: ''
+  target:
+    description: A target other than the system itself.
+    default: ''
+  cache:
+    description: Use 'false' for a build that must not contain anything from an earlier one.
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        TOOLCHAIN: ${{ inputs.toolchain }}
+        COMPONENTS: ${{ inputs.components }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update \
+          ${COMPONENTS:+--component "$COMPONENTS"} ${TARGET:+--target "$TARGET"}
+        rustup default "$TOOLCHAIN"
+    - if: inputs.cache == 'true'
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        cache-on-failure: true
