@@ -1,14 +1,14 @@
 // Opt-in real Windows build/deploy/rollback test. Keeps all artifacts; never targets 8787.
-// node scripts/test/deploy.integration.mjs <commit-A> <commit-B> <absolute-test-root>
+// node scripts/test/deploy.integration.mjs <commit-A> <commit-B> <absolute-test-root> [<commit-C>]
+// A and B have the same database migrations. C has a new one: it adds the backup before a migration to the test.
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const [a, b, rootArg] = process.argv.slice(2);
-assert.match(a ?? "", /^[a-f0-9]{7,40}$/i);
-assert.match(b ?? "", /^[a-f0-9]{7,40}$/i);
+const [a, b, rootArg, c] = process.argv.slice(2);
+for (const commit of [a ?? "", b ?? "", ...(c ? [c] : [])]) assert.match(commit, /^[a-f0-9]{7,40}$/i);
 assert.ok(rootArg && path.isAbsolute(rootArg), "Supply an absolute isolated test root");
 const root = path.resolve(rootArg),
   home = path.join(root, "home"),
@@ -47,7 +47,6 @@ const productionBefore = production();
 summary.productionBefore = JSON.parse(productionBefore);
 async function deploy(commit, extras = [], expected = 0, selectedHome = home) {
   // -SkipCliInstall: the CLI install target is always the user's ~/.harness/bin, not -HarnessHome.
-  // -Keep: every successful switch below must still have its backup at the final check.
   const args = [
     "-NoProfile",
     "-NonInteractive",
@@ -68,8 +67,6 @@ async function deploy(commit, extras = [], expected = 0, selectedHome = home) {
     "-LanAddress",
     "none",
     "-SkipCliInstall",
-    "-Keep",
-    "10",
     ...extras,
   ];
   const output = [];
@@ -99,6 +96,20 @@ async function deploy(commit, extras = [], expected = 0, selectedHome = home) {
 function state() {
   return JSON.parse(readFileSync(statePath, "utf8"));
 }
+function history() {
+  const text = readFileSync(path.join(home, "deploy-history.jsonl"), "utf8");
+  return text
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+}
+function migrations(commit) {
+  const folder = `${commit}:crates/store/migrations`;
+  const args = ["-C", path.dirname(script), "ls-tree", "--full-tree", "--name-only", folder];
+  const names = execFileSync("git", args, { encoding: "utf8" });
+  assert.match(names, /^0001_/);
+  return names;
+}
 async function health(commit) {
   const r = await fetch("http://127.0.0.1:18899/healthz");
   assert.equal(r.status, 200);
@@ -106,6 +117,8 @@ async function health(commit) {
   assert.ok(body.backend_commit.startsWith(commit), JSON.stringify(body));
 }
 try {
+  assert.equal(migrations(a), migrations(b), "A and B need the same migrations: no rollback crosses a new one");
+  if (c) assert.notEqual(migrations(c), migrations(b), "C needs a new migration");
   // Dry-run must not create any artifact in a brand-new alternate root.
   const dryHome = path.join(root, "dry-home");
   await deploy(a, ["-DryRun"], 0, dryHome);
@@ -119,24 +132,13 @@ try {
   assert.ok(state().current.commit.startsWith(a));
   await health(a);
   const marker = path.join(home, "data", "deployment-test-marker.txt");
-  writeFileSync(marker, "isolated deployment backup proof");
+  writeFileSync(marker, "written before the upgrade");
   const authBefore = readFileSync(path.join(home, "auth.key"));
   await deploy(b);
-  const upgradeBackup = JSON.parse(
-    readFileSync(path.join(home, "deploy-history.jsonl"), "utf8").trim().split("\n").at(-1),
-  ).backup;
-  const snapshot = path.join(upgradeBackup, "pre-stop");
-  assert.equal(
-    readFileSync(path.join(snapshot, "data", "deployment-test-marker.txt"), "utf8"),
-    "isolated deployment backup proof",
-  );
-  assert.deepEqual(readFileSync(path.join(snapshot, "auth.key")), authBefore);
-  assert.ok(existsSync(path.join(snapshot, "config.json")));
-  assert.ok(existsSync(path.join(snapshot, "data", "database.sqlite")));
-  assert.match(
-    readFileSync(path.join(home, "deploy-history.jsonl"), "utf8").trim().split("\n").at(-1),
-    /"stop_to_health_ms":[0-9]+/,
-  );
+  assert.equal(readFileSync(marker, "utf8"), "written before the upgrade");
+  assert.deepEqual(readFileSync(path.join(home, "auth.key")), authBefore);
+  assert.equal(history().at(-1).backup, null, "no new migration, no copy of the database");
+  assert.ok(Number.isInteger(history().at(-1).stop_to_health_ms));
   await health(b);
   const back = await deploy(a, ["-Rollback"]);
   assert.match(back, /rollback-ok/);
@@ -154,13 +156,20 @@ try {
   const recovered = state();
   recovered.previous = saved.previous;
   writeFileSync(statePath, JSON.stringify(recovered));
-  const rows = readFileSync(path.join(home, "deploy-history.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  if (c) {
+    await deploy(c);
+    await health(c);
+    const { backup } = history().at(-1);
+    assert.ok(existsSync(path.join(backup, "pre-stop", "data", "database.sqlite")));
+    assert.ok(existsSync(path.join(backup, "PRE_MIGRATION")), "later deployments must not delete this backup");
+    const refused = await deploy(a, ["-Rollback"], 1);
+    assert.match(refused, /Rollback target refused read-only preflight; no process stopped/);
+    await health(c);
+  }
+  const rows = history();
   assert.ok(rows.some((r) => r.result === "deploy-ok"));
   assert.ok(rows.some((r) => r.result === "rollback-ok"));
   assert.ok(rows.some((r) => r.result === "auto-rollback-ok"));
-  for (const row of rows.filter((r) => r.result === "deploy-ok" || r.result === "rollback-ok")) {
-    assert.ok(existsSync(path.join(row.backup, "pre-stop")));
-  }
   summary.results = rows.map((r) => ({ commit: r.commit, result: r.result, backup: r.backup }));
   summary.productionUnchanged = production() === productionBefore;
   summary.logFiles = readdirSync(path.join(home, "logs"));
