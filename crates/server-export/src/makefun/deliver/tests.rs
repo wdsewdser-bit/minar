@@ -11,7 +11,7 @@ fn session_thinking_level_is_declared_as_effort_unless_placeholder() {
     }
 }
 
-/// 最小的合法 Claude jsonl：一条用户输入加一条 assistant 消息。
+/// The smallest valid transcript of Claude: one input of the user and one assistant message.
 const VALID_JSONL: &str = concat!(
     r#"{"type":"user","uuid":"u","sessionId":"s","timestamp":"2026-12-15T05:00:01.000Z","message":{"role":"user","content":"hi"}}"#,
     "\n",
@@ -133,12 +133,12 @@ fn explicit_sessions_are_passed_with_no_discover_and_counted() {
             && !bundle.contains(".jsonl")
             && bundle.contains("--mcp harness=stdio:node /x/harness-tools.mjs")
     );
-    // 导出文件在临时目录，用完删除，且不进日志。
+    // Exported files are in a temporary directory, removed after use, and not in the log.
     let log0 = std::fs::read_to_string(v["log"].as_str().unwrap()).unwrap();
     assert!(!log0.contains("\"{}\""));
     let log = std::fs::read_to_string(v["log"].as_str().unwrap()).unwrap();
     assert!(log.contains("未包含"));
-    // 没有任何会话文件：不跑 bundle，按会话类失败处理。
+    // Without any session file bundle does not run: that counts as a failure of the session records.
     fx.cfg.sessions = Some(SessionPlan::default());
     let v = call(&fx, "check");
     assert_eq!(v["session_notice"], SESSION_MSG);
@@ -187,7 +187,7 @@ fn family_and_claude_uuid_lookup() {
     }
     let plan = plan_sessions(&db, dir.path(), "root", Some(dir.path()), None);
     assert_eq!(plan.atif.len(), 2);
-    assert_eq!(plan.skipped.len(), 2); // kid 文件缺失 + codex-kid 非 Claude
+    assert_eq!(plan.skipped.len(), 2); // the file of kid is missing, codex-kid is not Claude
     assert_eq!(plan.effort.as_deref(), Some("high"));
     assert!(plan.skipped.iter().any(|s| s.contains("codex-kid") && s.contains("未包含")));
 }
@@ -232,7 +232,7 @@ fn author_families_are_included_and_other_dirs_are_not() {
     assert!(!names.iter().any(|n| n.starts_with("minar-c")));
     assert!(plan.family_notes.iter().any(|n| n.contains("a1") && n.contains("2 个仓库文件")));
     assert!(plan.family_notes.iter().any(|n| n.contains("b 写过 1 个仓库文件")));
-    // 不给 repo 时只带调用者自己的家族。
+    // Without a repository only the family of the caller is included.
     let solo = plan_sessions(&db, dir.path(), "b", Some(dir.path()), None);
     assert_eq!(solo.atif.len(), 1);
 }
@@ -265,11 +265,11 @@ fn every_claude_window_of_a_session_is_exported_once() {
             .replace(r#""id":"m""#, &format!(r#""id":"m{n}""#))
             .replace("T05:00", &format!("T05:{min:02}"))
     };
-    std::fs::write(proj.join("eeee-0.jsonl"), turn("0", 0)).unwrap(); // 只有封存锚点记录过它
+    std::fs::write(proj.join("eeee-0.jsonl"), turn("0", 0)).unwrap(); // only the sealed anchor knows it
     std::fs::write(proj.join("aaaa-1.jsonl"), turn("1", 1)).unwrap();
     std::fs::write(proj.join("bbbb-2.jsonl"), turn("2", 2)).unwrap();
-    std::fs::write(proj.join("cccc-3.jsonl"), turn("2", 2) + &turn("3", 3)).unwrap(); // 分叉：抄了上一窗口的历史
-    std::fs::write(proj.join("dddd-4.jsonl"), turn("4", 4).replace("hi", "quotes line-0")).unwrap(); // 别的会话，正文提到锚点
+    std::fs::write(proj.join("cccc-3.jsonl"), turn("2", 2) + &turn("3", 3)).unwrap(); // a fork: copies the history of the window before
+    std::fs::write(proj.join("dddd-4.jsonl"), turn("4", 4).replace("hi", "quotes line-0")).unwrap(); // another session whose text quotes the anchor
     let plan = plan_sessions(&db, dir.path(), "s", Some(dir.path()), None);
     let ids: Vec<Vec<String>> = plan
         .atif
@@ -289,7 +289,7 @@ fn every_claude_window_of_a_session_is_exported_once() {
     let names: std::collections::HashSet<&String> = plan.atif.iter().map(|(n, _)| n).collect();
     assert_eq!(names.len(), 4);
     assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
-    // 旧窗口的文件丢了要如实记下，不静默漏掉。
+    // A file of an old window that is gone is noted, never left out in silence.
     std::fs::remove_file(proj.join("aaaa-1.jsonl")).unwrap();
     let plan = plan_sessions(&db, dir.path(), "s", Some(dir.path()), None);
     assert_eq!(plan.atif.len(), 3);
@@ -384,7 +384,7 @@ fn classify_keeps_pure_share_failure_as_session_only() {
 #[test]
 fn classify_names_unminified_vendored_library() {
     let report = |reason: &str| json!({ "checks": [{ "check": "thinking_reproduces", "status": "fail", "reason": reason, "fix": "INTERNAL" }] });
-    // 真实失败原因：three.js 源码把占比拉低到 11.8%。
+    // A real reason: the source of three.js lowers the share to 11.8%.
     let real = "the agent's own writing accounts for 5464 of 46161 counted lines (11.8%: 5464 authored, 0 copied, 0 pasted, 1 read, 40696 absent; left out: 1086 kit starter lines and 1 kit starter file as handed out), under the 30% required; 40690 of 46155 counted lines of text files are unwritten (88.1%: 40690 absent, 0 read in files an import command brought in), over the 40% allowed (10 or more unwritten lines), most in game/vendor/three/three.core.js (30883 absent), game/vendor/three/three.module.js (9660 absent), game/fonts/LilitaOne-OFL.txt (74 absent) and game/fonts/BarlowCondensed-OFL.txt (73 absent)";
     let c = classify_checks(&report(real));
     assert!(!c.session_failed);
@@ -397,12 +397,12 @@ fn classify_names_unminified_vendored_library() {
     );
     assert!(!fix.contains("LilitaOne") && !fix.contains("INTERNAL"), "{fix}");
 
-    // 去掉库行数后仍不达标：两种提示都要给。
+    // Still too low without the lines of the library: both hints are given.
     let c = classify_checks(&report(&real.replace("accounts for 5464 of", "accounts for 546 of")));
     assert!(c.session_failed);
     assert_eq!(c.work.len(), 1);
 
-    // 压缩版、自己的代码、不安全路径都不算未压缩的库。
+    // Minified files, own code and unsafe paths are no libraries that should be minified.
     for path in ["game/vendor/three/three.core.min.js", "game/src/three.core.js", "game/vendor/../x.js"] {
         let c = classify_checks(&report(
             &real
@@ -479,12 +479,12 @@ fn missing_beacon_root_is_built_on_delivery_branch_and_reused() {
     assert_eq!(v["ok"], true, "{v}");
     let d1 = v["commit"].as_str().unwrap().to_owned();
     assert_ne!(d1, head);
-    // 当前分支、HEAD 不动；交付提交在 makefun/delivery 上，根是 beacon。
+    // The current branch and HEAD stay; the commit to hand in is on makefun/delivery, and its root is the beacon.
     assert_eq!(gitout(&fx.repo, &["rev-parse", "HEAD"]), head);
     assert_eq!(gitout(&fx.repo, &["rev-parse", "--abbrev-ref", "HEAD"]), branch);
     assert_eq!(gitout(&fx.repo, &["rev-parse", "makefun/delivery"]), d1);
     assert!(beacon_root_of(&fx.repo, &d1).is_some());
-    // 除 freshness.json 外内容逐字节相同。
+    // Except freshness.json every byte is the same.
     let diff = gitout(&fx.repo, &["diff", "--name-status", &head, &d1]);
     assert_eq!(diff, "A\t.makefun/freshness.json");
     assert_eq!(gitout(&fx.repo, &["log", "-1", "--format=%an", &d1]), "agent");
@@ -494,7 +494,7 @@ fn missing_beacon_root_is_built_on_delivery_branch_and_reused() {
         .unwrap()
         .contains("created"));
     let beacon1 = beacon_root_of(&fx.repo, &d1).unwrap();
-    // 新提交：沿用同一个 beacon，只重放新提交。
+    // A new commit: the same beacon, only the new commit is replayed.
     commit_file(&fx.repo, "b.txt", "b\n");
     let v = call(&fx, "check");
     let d2 = v["commit"].as_str().unwrap().to_owned();
@@ -508,7 +508,7 @@ fn missing_beacon_root_is_built_on_delivery_branch_and_reused() {
 #[test]
 fn head_with_beacon_root_is_delivered_as_is() {
     let fx = fixture(ok_report(), |_| {});
-    // 把 fixture 的普通根换成 beacon 根。
+    // Replaces the plain root of the fixture by a beacon root.
     sh(&fx.repo, &["checkout", "-q", "--orphan", "bc"]);
     sh(&fx.repo, &["rm", "-rfq", "."]);
     std::fs::create_dir_all(fx.repo.join(".makefun")).unwrap();
@@ -525,7 +525,7 @@ fn head_with_beacon_root_is_delivered_as_is() {
     assert!(gitout(&fx.repo, &["branch", "--list", "makefun/delivery"]).is_empty());
 }
 
-/// 手动：MAKEFUN_REAL_REPO / MAKEFUN_REAL_KIT / MAKEFUN_REAL_SLUG / MAKEFUN_REAL_KEYPAIR 指向真实副本，只跑 beacon 构建器。
+/// By hand: MAKEFUN_REAL_REPO, MAKEFUN_REAL_KIT, MAKEFUN_REAL_SLUG and MAKEFUN_REAL_KEYPAIR name real copies; runs only the beacon builder.
 #[test]
 #[ignore]
 fn real_beacon_build() {
@@ -575,15 +575,15 @@ fn check_mode_hides_session_fix_and_keeps_work_fix_and_cleans_secret_file() {
     assert_eq!(v["session_notice"], SESSION_MSG);
     assert!(!text.contains("SESSION-FIX-TEXT") && !text.contains("SECRET-TRANSCRIPT-TEXT"));
     assert!(!text.contains("thinking_policy") && !text.contains("transcripts_present"));
-    // 脱敏文件：内容齐全，用完删除。
+    // The file of secrets: complete, and removed after use.
     let seen = std::fs::read_to_string(fx.kit.join("seen-secrets.txt")).unwrap();
     assert!(seen.contains("sk-provider-secret-value") && seen.contains("[11,22,33,44,55,66,77,88,99]"));
     let secret_path = std::fs::read_to_string(fx.kit.join("seen-path.txt")).unwrap();
     assert!(!Path::new(secret_path.trim()).exists());
-    // 完整输出在日志里，日志中密钥已打码。
+    // The whole output is in the log, with the secrets masked.
     let log = std::fs::read_to_string(v["log"].as_str().unwrap()).unwrap();
     assert!(log.contains("SESSION-FIX-TEXT") && log.contains("SECRET-TRANSCRIPT-TEXT"));
-    // check 模式不提交。
+    // A check does not submit.
     let calls = std::fs::read_to_string(fx.kit.join("calls.log")).unwrap();
     assert!(calls.contains("bundle") && calls.contains("check") && !calls.contains("submit"));
 }
@@ -630,7 +630,7 @@ fn timeout_kills_the_subprocess_and_fails() {
     assert_eq!(v["ok"], false);
     assert!(v["error"].as_str().unwrap().contains("超时"));
 }
-/// 手动跑：对真实 kit 的 check --json 输出做分类，只打印 id:status 与分类。
+/// By hand: classifies the output of check --json of the real kit; prints only id:status and the class.
 #[test]
 #[ignore]
 fn real_report_classification() {
@@ -647,19 +647,19 @@ fn real_report_classification() {
     );
 }
 
-/// 手动跑：MAKEFUN_REAL_REPO=<repo> cargo test real_kit_check -- --ignored --nocapture（只 check，绝不提交）。
+/// By hand: MAKEFUN_REAL_REPO=<repo> cargo test real_kit_check -- --ignored --nocapture (only checks, never submits).
 #[test]
 #[ignore]
 fn real_kit_check() {
     let Ok(repo) = std::env::var("MAKEFUN_REAL_REPO") else { return };
     let slug = std::env::var("MAKEFUN_REAL_SLUG").unwrap();
-    // 测试进程没有注入构建版本；给出线上正在跑的那个提交，否则 kit 会拒绝 "unknown"。
+    // The test process has no build version: give it the commit that runs in production, or the kit refuses "unknown".
     if let Ok(commit) = std::env::var("MAKEFUN_REAL_COMMIT") {
         harness_server_core::error::set_backend_build_commit(Box::leak(commit.into_boxed_str()));
     }
     let mut cfg = DeliverConfig::production(Path::new(&repo), Vec::new());
     if let Ok(db) = std::env::var("MAKEFUN_REAL_DB") {
-        // 以真实 Minar 会话身份：MAKEFUN_REAL_DB=<harness sqlite>，MAKEFUN_REAL_SESSION=<session id>
+        // As a real Minar session: MAKEFUN_REAL_DB=<harness sqlite>, MAKEFUN_REAL_SESSION=<session id>.
         let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         // The live server writes the same WAL database; wait instead of reading a busy error as None.
         conn.busy_timeout(Duration::from_secs(10)).unwrap();

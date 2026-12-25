@@ -1,6 +1,6 @@
-//! Minar 会话 -> ATIF-v1.8 轨迹：让 make.fun kit 认得 Minar 自己记录的回合（尤其是中途换了通道、没有 Claude SDK jsonl 的那段）。
 //! Minar sessions -> ATIF-v1.8 trajectories that the make.fun kit can read (turns on channels with no Claude SDK jsonl).
-//! 只导出已保存的内容：思考取 Minar 里存的 reasoning 块，工具参数原样；不读任何 Claude 会话文件。
+//! Only what is stored is exported: thinking comes from the reasoning blocks that Minar keeps, tool arguments as they are; no transcript
+//! of Claude is read.
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use rusqlite::Connection;
@@ -15,19 +15,19 @@ pub struct MsgRow {
     pub body: Value,
 }
 
-/// 一个会话导出所需的全部数据（已从库里取出）。
+/// Everything the export of one session needs, read from the store.
 pub struct ExportInput {
     pub session_id: String,
     pub parent_session_id: Option<String>,
     pub cwd: String,
     pub rows: Vec<MsgRow>,
     pub call_ms: HashMap<String, i64>,
-    /// 工具调用结束时间（tool.state 的最后一次变化）。
+    /// When a tool call ended: the last change of its tool.state.
     pub call_end_ms: HashMap<String, i64>,
-    /// 非 Claude 通道的逐请求用量（usage 表，按完成时间排序）。
+    /// Usage per request on the channels other than Claude (table usage), in the order of completion.
     pub usage: Vec<UsageRow>,
     pub system_prompts: Vec<SystemPromptRow>,
-    /// Minar 记录的、已生效的文件改动（file.change applied 事件及其写入后的内容）。
+    /// A file change that took effect: a file.change event in phase applied, with the content it wrote.
     pub changes: Vec<ChangeRow>,
 }
 
@@ -61,7 +61,7 @@ fn id_time_ms(id: &str) -> Option<i64> {
     }
     let ns = u64::from_str_radix(hex, 16).ok()?;
     let ms = i64::try_from(ns / 1_000_000).ok()?;
-    // 只接受 2020 年之后、2100 年之前的值，避免把别的编号当成时间。
+    // Only values between 2020 and 2100: another number must not be taken for a time.
     (1_577_836_800_000..4_102_444_800_000).contains(&ms).then_some(ms)
 }
 
@@ -373,7 +373,7 @@ fn tool_call(block: &Value) -> Value {
     })
 }
 
-/// 已生效（phase='applied'）的文件改动及写入后的全文；只取落在给定运行窗口内的。
+/// The file changes that took effect (phase applied), with the full text they wrote; only those inside the given run windows.
 pub fn load_changes(
     db: &Connection,
     root_dir: &std::path::Path,
@@ -560,14 +560,13 @@ fn synthesize_inflight(
     Ok(())
 }
 
-/// 某会话在 Claude 通道（backend 以 claude 开头）的运行窗口。
+/// When the session ran on the Claude channel (a backend that starts with claude).
 pub fn claude_windows(db: &Connection, session_id: &str) -> rusqlite::Result<Vec<(i64, i64)>> {
     let mut q = db.prepare("SELECT started_at_ms, COALESCE(ended_at_ms, 9000000000000000) FROM run WHERE session_id=?1 AND backend_id LIKE 'claude%' ORDER BY started_at_ms")?;
     let rows = q.query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
     Ok(rows)
 }
 
-/// 从库里取出一个会话的导出数据：只取非 Claude 通道运行窗口里的消息。
 /// Pull one session's export data: only messages inside non-Claude run windows.
 pub fn fetch_input(
     db: &Connection,
@@ -603,7 +602,7 @@ pub fn fetch_input(
             }
             let Ok(Some(bytes)) = harness_store::blobs::get_blob_with_conn(db, root_dir, &hash) else { continue };
             let Ok(body) = serde_json::from_slice::<Value>(&bytes) else { continue };
-            // 消息落库常成批同一毫秒，改用消息 id 里的创建时间（纳秒）作为它的真实时间。
+            // Messages are often stored in batches within one millisecond: the time in the message id (nanoseconds) is the real one.
             let at_ms = id_time_ms(body["id"].as_str().unwrap_or("")).unwrap_or(at_ms);
             rows.push(MsgRow { role, at_ms, body });
             row_seqs.push(seq);

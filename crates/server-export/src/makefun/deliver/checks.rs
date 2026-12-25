@@ -10,7 +10,6 @@ pub(super) fn parse_json(text: &str) -> Option<Value> {
     serde_json::from_str(text.get(a..=b)?).ok()
 }
 
-/// 会话记录类检查项：模型不能看到修复说明。
 /// Transcript-class checks: their fix text never reaches the model.
 pub(super) fn is_session_check(id: &str) -> bool {
     let id = id.to_ascii_lowercase();
@@ -24,7 +23,8 @@ pub(super) struct Classified {
     pub session_failed: bool,
 }
 
-/// 从 thinking_reproduces 的失败原因里安全提取“入口文件”相对路径（严格字符白名单，不透传原始文本）。
+/// The relative path of the entry file, taken from the reason of a failed thinking_reproduces: a strict set of characters, never the
+/// original text.
 fn extract_entrypoint_path<'a>(reason: &'a str, suffix: &str) -> Option<&'a str> {
     let prefix = "the entrypoint ";
     let mut rest = reason;
@@ -45,9 +45,9 @@ fn extract_entrypoint_path<'a>(reason: &'a str, suffix: &str) -> Option<&'a str>
     None
 }
 
-/// thinking_reproduces 既检查整体会话原创占比，也检查作品入口文件是否修改过 starter。
-/// 若失败原因包含明确的作品入口问题，构造一条受控的作品侧修复项返回模型（绝不透传 kit 原始 fix/reason）；
-/// 返回 (work_item, also_session_failed)：仅当同时存在整体原创率不足或未写入超标时才置 session_failed。
+/// thinking_reproduces checks the share of own code in the whole session, and also whether the entry file of the work differs from the starter.
+/// When the reason names a clear problem of the entry file, the model gets an item of work in our words, never the fix or reason of the kit.
+/// Returns (work_item, also_session_failed): session_failed only when the share of own code or of unwritten code fails too.
 fn classify_reproduces_work_issue(reason: &str) -> Option<(Value, bool)> {
     let also_session = reason.contains(", under the ") || reason.contains(", over the ");
     if let Some(path) = extract_entrypoint_path(reason, " is not counted (kit)")
@@ -96,8 +96,8 @@ fn classify_reproduces_work_issue(reason: &str) -> Option<(Value, bool)> {
     None
 }
 
-/// 失败原因里点名的、放在第三方目录下却不是压缩版的库文件及其未写入行数。
-/// 只取安全路径；其余原文一概不透传。
+/// The library files that the reason names: in a third-party directory but not minified, with the number of their unwritten lines.
+/// Only safe paths are taken; nothing else of the original text is passed on.
 fn unminified_vendor_files(reason: &str) -> Vec<(&str, u64)> {
     let Some(i) = reason.find("most in ") else { return Vec::new() };
     let mut found = Vec::new();
@@ -119,7 +119,8 @@ fn unminified_vendor_files(reason: &str) -> Vec<(&str, u64)> {
     found
 }
 
-/// 去掉这些库文件的行数后，原创占比和未写入占比是否都达标。解析不出数字时按不达标处理。
+/// Whether the shares of own and of unwritten code pass once the lines of these libraries are left out. A number that cannot be read counts
+/// as a failure.
 fn share_passes_without(reason: &str, vendor_lines: u64) -> bool {
     let percent = |prefix: &str| -> Option<f64> { reason.split_once(prefix)?.1.split_once('%')?.0.parse().ok() };
     let share_ok = || -> Option<bool> {
@@ -140,7 +141,7 @@ fn share_passes_without(reason: &str, vendor_lines: u64) -> bool {
     share_ok() == Some(true) && unwritten_ok() == Some(true)
 }
 
-/// 未压缩的第三方库会被计入行数。返回 (修复项, 换成压缩版后占比是否仍不达标)。
+/// A library that is not minified counts as lines of the work. Returns (item to fix, whether the shares still fail with minified files).
 fn vendored_library_issue(reason: &str) -> Option<(Value, bool)> {
     let files = unminified_vendor_files(reason);
     if files.is_empty() {
@@ -172,7 +173,7 @@ pub(super) fn classify_checks(report: &Value) -> Classified {
             let entry = classify_reproduces_work_issue(reason);
             let vendor = vendored_library_issue(reason);
             if entry.is_some() || vendor.is_some() {
-                // 库行数能解释占比不足时，这是作品侧可修的问题，不算会话记录失败。
+                // The lines of libraries explain the low share: the work can fix that, it is no failure of the session records.
                 session_failed |= match (&entry, &vendor) {
                     (_, Some((_, still_short))) => *still_short,
                     (Some((_, also_session)), None) => *also_session,

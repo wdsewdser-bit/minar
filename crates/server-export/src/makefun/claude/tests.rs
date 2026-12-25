@@ -4,7 +4,7 @@ fn lines() -> Vec<Value> {
     vec![
         json!({"type":"queue-operation","timestamp":"2026-12-15T05:00:00.000Z"}),
         json!({"type":"user","uuid":"u1","sessionId":"sess-1","timestamp":"2026-12-15T05:00:01.000Z","message":{"role":"user","content":"hello there"}}),
-        // 同一条 assistant 消息拆成 3 行（thinking / text / tool_use），message.id 相同
+        // One assistant message in three lines (thinking, text, tool_use) with the same message.id.
         json!({"type":"assistant","uuid":"a1a","sessionId":"sess-1","timestamp":"2026-12-15T05:00:02.000Z","effort":"high","message":{"id":"msg_1","model":"claude-x","usage":{"input_tokens":5,"cache_read_input_tokens":100,"cache_creation_input_tokens":10,"output_tokens":7},"content":[{"type":"thinking","thinking":"plan it","signature":"sig"}]}}),
         json!({"type":"assistant","uuid":"a1b","sessionId":"sess-1","timestamp":"2026-12-15T05:00:02.500Z","message":{"id":"msg_1","model":"claude-x","usage":{"input_tokens":5,"cache_read_input_tokens":100,"cache_creation_input_tokens":10,"output_tokens":9},"content":[{"type":"text","text":"on it"}]}}),
         json!({"type":"assistant","uuid":"a1c","sessionId":"sess-1","timestamp":"2026-12-15T05:00:03.000Z","message":{"id":"msg_1","model":"claude-x","usage":{"input_tokens":5,"cache_read_input_tokens":100,"cache_creation_input_tokens":10,"output_tokens":9},"content":[{"type":"tool_use","id":"toolu_1","name":"mcp__harness__run_code","input":{"code":"h.write('a.js','x')","rationale":"r"}}]}}),
@@ -28,7 +28,7 @@ fn change(at: &str, id: &str) -> ChangeRow {
 fn step_counts_match_the_jsonl_messages_and_inputs_are_verbatim() {
     let (doc, stats) = parse_lines(lines().into_iter(), "ses_x", Some("root"), "D:/w", &[]).unwrap();
     let steps = doc["steps"].as_array().unwrap();
-    // jsonl：2 条 assistant 消息（按 message.id 合并 4 行）+ 2 条用户输入（tool_result 不算）
+    // Two assistant messages (four lines, joined by message.id) and two inputs of the user (a tool_result is none).
     assert_eq!((stats.assistant, stats.user), (2, 2));
     assert_eq!(steps.len(), 4);
     assert_eq!(doc["session_id"], "sess-1");
@@ -45,7 +45,7 @@ fn step_counts_match_the_jsonl_messages_and_inputs_are_verbatim() {
     assert_eq!(call["arguments"], json!({"code":"h.write('a.js','x')","rationale":"r"}));
     assert_eq!(a["observation"]["results"][0]["content"], "ok\n\n[image]");
     assert_eq!(a["observation"]["results"][0]["extra"]["timestamp"], "2026-12-15T05:00:10.000Z");
-    // redacted thinking：没有文本，用 kit 支持的 other 块标出
+    // Redacted thinking has no text: it becomes a block of type other, which the kit accepts.
     assert!(steps[2].get("reasoning_content").is_none());
     assert_eq!(steps[2]["extra"]["makefun"]["blocks"][0]["kind"], "redacted_thinking");
     assert_eq!(steps[3]["extra"]["injected"], true);
@@ -73,13 +73,13 @@ fn derived_writes_attach_only_to_the_single_owning_run_code_call() {
     let outside = change("2026-12-15T05:30:00.000Z", "c2");
     let (doc, stats) = parse_lines(lines().into_iter(), "ses_x", None, "D:/w", &[owned, outside]).unwrap();
     assert_eq!((stats.derived, stats.dropped_changes), (1, 1));
-    assert_eq!(doc["steps"].as_array().unwrap().len(), 4); // 不增加 step
+    assert_eq!(doc["steps"].as_array().unwrap().len(), 4); // no extra step
     let calls = doc["steps"][1]["tool_calls"].as_array().unwrap();
     let w: Vec<&Value> = calls.iter().filter(|c| c["function_name"] == "write").collect();
     assert_eq!(w.len(), 1);
     assert_eq!(w[0]["extra"]["derived_from"], "minar file.change event");
     assert_eq!(w[0]["extra"]["parent_call_id"], "toolu_1");
-    // 其它步骤里没有 write
+    // No write in any other step.
     assert!(doc["steps"]
         .as_array()
         .unwrap()
@@ -91,7 +91,7 @@ fn derived_writes_attach_only_to_the_single_owning_run_code_call() {
 #[test]
 fn ambiguous_windows_are_dropped_and_non_run_code_calls_never_own_writes() {
     let mut ls = lines();
-    // 第二个 run_code 调用，窗口与第一个重叠
+    // A second run_code call that overlaps with the first.
     ls.insert(5, json!({"type":"assistant","uuid":"a9","sessionId":"sess-1","timestamp":"2026-12-15T05:00:04.000Z","message":{"id":"msg_9","model":"claude-x","usage":{"input_tokens":1,"output_tokens":1},"content":[{"type":"tool_use","id":"toolu_9","name":"mcp__harness__run_code","input":{}}]}}));
     ls.insert(6, json!({"type":"user","uuid":"u9","sessionId":"sess-1","timestamp":"2026-12-15T05:00:09.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_9","content":"x"}]}}));
     let (_, stats) =

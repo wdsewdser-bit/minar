@@ -64,7 +64,7 @@ fn atif_structure_matches_what_the_kit_reads() {
     assert!(!v["agent"]["version"].as_str().unwrap().is_empty());
     assert_eq!(v["agent"]["extra"]["model_providers"], "chatgpt,ds");
     let steps = v["steps"].as_array().unwrap();
-    assert_eq!(steps.len(), 3); // user, chatgpt agent, ds agent（claude 与合成消息不导出，也不增加任何额外 step）
+    assert_eq!(steps.len(), 3); // user, chatgpt agent, ds agent: the turn of Claude and the synthetic message add no step
     for (i, s) in steps.iter().enumerate() {
         assert_eq!(s["step_id"], i + 1);
         assert!(["user", "agent"].contains(&s["source"].as_str().unwrap()));
@@ -74,7 +74,7 @@ fn atif_structure_matches_what_the_kit_reads() {
     assert_eq!(a["model_name"], "gpt-x");
     assert_eq!(a["extra"]["model_provider"], "chatgpt");
     assert_eq!(a["reasoning_content"], "think it over");
-    assert_eq!(a["timestamp"], "1970-01-01T00:16:40.400Z"); // 取请求完成时间
+    assert_eq!(a["timestamp"], "1970-01-01T00:16:40.400Z"); // when the request completed
     assert_eq!(a["metrics"]["prompt_tokens"], 100);
     assert_eq!(a["metrics"]["completion_tokens"], 10);
     assert_eq!(steps[2]["metrics"]["completion_tokens"], 3);
@@ -89,7 +89,7 @@ fn atif_structure_matches_what_the_kit_reads() {
     assert_eq!(a["observation"]["results"][0]["source_call_id"], "call_1");
     assert_eq!(steps[2]["model_name"], "deepseek-flash");
     assert_eq!(v["extra"]["makefun"]["parent_session_id"], "root");
-    // 时间戳不倒退
+    // Timestamps never go back.
     let ts: Vec<&str> = steps.iter().map(|s| s["timestamp"].as_str().unwrap()).collect();
     assert!(ts.windows(2).all(|w| w[0] <= w[1]));
 }
@@ -121,7 +121,7 @@ fn every_step_maps_to_a_real_request_or_user_input() {
             other => panic!("unexpected step source {other}"),
         }
     }
-    // 派生写入只出现在发起它的 run_code 调用所在的步骤里，且标注来源。
+    // A derived write appears only in the step of the run_code call that made it, and names its source.
     for s in steps {
         for c in s["tool_calls"].as_array().into_iter().flatten().filter(|c| c["function_name"] == "write") {
             assert_eq!(c["extra"]["derived_from"], "minar file.change event");
@@ -138,7 +138,7 @@ fn every_step_maps_to_a_real_request_or_user_input() {
 #[test]
 fn derived_write_is_dropped_when_no_single_call_owns_it() {
     let mut i = input();
-    i.changes[0].at_ms = 5_000_000; // 不在任何调用的执行窗口内
+    i.changes[0].at_ms = 5_000_000; // while no call ran
     let v = build_atif(&i).unwrap();
     assert!(v["steps"].as_array().unwrap().iter().all(|s| s["tool_calls"]
         .as_array()
@@ -151,7 +151,7 @@ fn derived_write_is_dropped_when_no_single_call_owns_it() {
     i.rows.push(MsgRow { role: "assistant".into(), at_ms: 1_000_950, body: json!({"id":"m9","source":{"kind":"model","provider_id":"chatgpt","model_id":"gpt-x"},"blocks":[{"type":"tool_use","call_id":"call_2","name":"run_code","input":{}}]}) });
     i.usage.insert(1, UsageRow { at_ms: 1_000_950, provider: "chatgpt".into(), prompt: 5, completion: 2, cached: 0 });
     let v = build_atif(&i).unwrap();
-    // 窗口内有两个 run_code 调用：归属不唯一，不导出。
+    // Two run_code calls ran at that time: the owner is not certain, so the change is left out.
     assert!(v["steps"].as_array().unwrap().iter().all(|s| s["tool_calls"]
         .as_array()
         .into_iter()

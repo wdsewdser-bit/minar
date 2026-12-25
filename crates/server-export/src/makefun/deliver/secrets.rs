@@ -2,7 +2,6 @@
 
 use super::*;
 
-/// 临时目录守卫：Drop 时连同 secret 文件和 bundle 一起删除。
 /// Temp dir guard: removed on drop, secret file and bundle included.
 pub(super) struct TempDir(pub(super) PathBuf);
 
@@ -19,8 +18,8 @@ pub(super) fn unique_temp_dir() -> std::io::Result<TempDir> {
     Ok(TempDir(dir))
 }
 
-/// 一行一个值（kit 的 --redact-secret-file 格式）：去重，丢掉过短值，值内换行拆成多行。
-/// One value per line (the kit's --redact-secret-file format).
+/// One value per line (the format of the kit's --redact-secret-file): no duplicates, no very short values, a value with line breaks becomes
+/// several lines.
 pub(super) fn assemble_secret_lines(keypair_text: Option<&str>, extra: &[String]) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut push = |s: &str| {

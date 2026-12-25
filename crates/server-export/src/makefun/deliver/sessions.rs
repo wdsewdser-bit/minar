@@ -3,23 +3,22 @@
 use super::*;
 use crate::makefun::{atif, claude};
 
-/// 由后端确定的会话清单：调用会话所在的整个会话家族里，能定位到 Claude 会话文件的那些。
 /// Backend-determined sessions: the caller's whole family, those with a locatable Claude session file.
 #[derive(Default, Debug)]
 pub struct SessionPlan {
-    /// Minar 导出的 ATIF 轨迹（文件名, JSON 文本）：Claude 通道的回合由 jsonl 解析而来，其余通道的回合取自事件库；运行时写进临时目录，用完删除。
+    /// The trajectories Minar exports (file name, JSON text): turns of the Claude channel come from its transcripts, the others from the event
+    /// store. They are written to a temporary directory and removed afterwards.
     pub atif: Vec<(String, String)>,
     pub skipped: Vec<String>,
     pub effort: Option<String>,
-    /// 每个被纳入的会话家族及原因（写入日志）。
+    /// Each session family that is included, and why (for the log).
     pub family_notes: Vec<String>,
-    /// bundle 的 --mcp 值：Minar 实际用来启动 "harness" MCP 服务器的命令（与 claude bridge 拼装的一致）。
+    /// The value for --mcp of bundle: the command with which Minar starts the MCP server "harness", as the Claude bridge puts it together.
     pub mcp_server: Option<String>,
 }
 
 const CLAUDE_BACKEND_KINDS: [&str; 2] = ["claude-bridge", "claude"];
 
-/// 家族 = 根会话下 parent_session_id 递归得到的全部会话（含根）。只查库，不碰文件内容。
 /// Family = root plus every descendant via parent_session_id. Store lookups only.
 pub(super) fn family_ids(db: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<Vec<String>> {
     let mut root = session_id.to_owned();
@@ -38,7 +37,7 @@ pub(super) fn family_ids(db: &rusqlite::Connection, session_id: &str) -> rusqlit
     Ok(ids)
 }
 
-/// Minar 存的 Claude SDK session uuid（provider_resume 元数据里的 native_ref）。
+/// The session uuid of the Claude SDK that Minar stored (native_ref in the provider_resume metadata).
 pub(super) fn claude_uuid(db: &rusqlite::Connection, session_id: &str) -> Option<String> {
     for kind in CLAUDE_BACKEND_KINDS {
         let raw: Option<String> = db
@@ -60,9 +59,8 @@ pub(super) fn claude_uuid(db: &rusqlite::Connection, session_id: &str) -> Option
     None
 }
 
-/// 一个 Minar 会话先后用过的全部 Claude SDK session uuid（旧 -> 新）。每次换窗 SDK 都会新开一个 jsonl，
-/// provider_resume 只留最新的一个；旧的记在 context.* 事件里。
-/// Every Claude SDK session uuid a Minar session has used, oldest first: each window switch opens a new jsonl.
+/// Every Claude SDK session uuid a Minar session has used, oldest first: each window switch opens a new jsonl. provider_resume keeps only
+/// the newest, the older ones are in the context.* events.
 pub(super) fn claude_uuids(db: &rusqlite::Connection, session_id: &str) -> Vec<String> {
     let recorded = || -> rusqlite::Result<Vec<Option<String>>> {
         let mut q = db.prepare(
@@ -87,7 +85,6 @@ pub(super) fn claude_uuids(db: &rusqlite::Connection, session_id: &str) -> Vec<S
     out
 }
 
-/// 没留下 context.* 事件的窗口：用 Minar 封存的检查点锚点（该会话自己的 assistant 行 uuid）在同一项目目录里认出它的 jsonl。
 /// Windows that left no context.* event: find their jsonl by the assistant line uuids Minar sealed for this very session.
 fn files_by_sealed_anchor(db: &rusqlite::Connection, session_id: &str, known: &[PathBuf]) -> Vec<PathBuf> {
     let anchors = || -> rusqlite::Result<Vec<String>> {
@@ -99,7 +96,7 @@ fn files_by_sealed_anchor(db: &rusqlite::Connection, session_id: &str, known: &[
         Ok(rows)
     };
     let mut missing = anchors().unwrap_or_default();
-    // 锚点必须是某一行自己的 uuid；正文里引用到同一串字符不算。
+    // The anchor must be the uuid of a line itself: the same characters quoted in a text do not count.
     let mut owns_any = |file: &Path| {
         let text = std::fs::read_to_string(file).unwrap_or_default();
         let before = missing.len();
@@ -133,18 +130,17 @@ fn files_by_sealed_anchor(db: &rusqlite::Connection, session_id: &str, known: &[
     found
 }
 
-/// ~/.claude/projects/*/<uuid>.jsonl：只看文件是否存在。
+/// ~/.claude/projects/*/<uuid>.jsonl; only looks whether the file exists.
 pub(super) fn locate_session_file(projects: &Path, uuid: &str) -> Option<PathBuf> {
     let name = format!("{uuid}.jsonl");
     std::fs::read_dir(projects).ok()?.flatten().map(|e| e.path().join(&name)).find(|p| p.is_file())
 }
 
-/// 规范化路径用于比较：统一分隔符、去掉尾部斜杠、忽略大小写。
+/// A path in a form that can be compared: one kind of separator, no slash at the end, lower case.
 pub(super) fn norm_path(p: &str) -> String {
     p.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase()
 }
 
-/// 真实写过 repo 目录下文件的会话：type='file.change' 且 phase='applied' 的事件，按会话统计不同文件数。
 /// Sessions that really wrote files under the repo: applied file.change events, distinct files per session.
 pub(super) fn repo_authors(db: &rusqlite::Connection, repo: &Path) -> rusqlite::Result<Vec<(String, usize)>> {
     let prefix = format!("{}/", norm_path(&repo.to_string_lossy()));
@@ -212,7 +208,7 @@ pub(super) fn repo_authors(db: &rusqlite::Connection, repo: &Path) -> rusqlite::
     Ok(by.into_iter().map(|(s, set)| (s, set.len())).collect())
 }
 
-/// 调用者的家族，加上所有真实写过 repo 的会话所在的家族（按根会话去重）。
+/// The family of the caller, and the families of all sessions that really wrote in the repository, each once by its root session.
 pub(super) fn families_to_include(
     db: &rusqlite::Connection,
     session_id: &str,
@@ -224,7 +220,7 @@ pub(super) fn families_to_include(
     let Some(repo) = repo else { return (ids, notes) };
     for (author, files) in repo_authors(db, repo).unwrap_or_default() {
         if ids.contains(&author) {
-            // 已被调用者的家族或前面纳入的家族覆盖；只有调用者家族里的作者才记到调用者那一行。
+            // Already covered by the family of the caller or by one before; only an author in the family of the caller goes into the line of the caller.
             if caller_ids.contains(&author) {
                 if let Some(n) = notes.first_mut() {
                     n.push_str(&format!("；{author} 写过 {files} 个仓库文件"));
@@ -267,7 +263,8 @@ pub fn plan_sessions(
     plan.family_notes = notes;
     let projects = claude_dir.map(|d| d.join("projects"));
     for id in ids {
-        // Claude 通道的回合走 Claude 的 jsonl（只定位路径）；其余通道的回合由 Minar 导出 ATIF。两者时间段不重叠。
+        // Turns of the Claude channel come from its jsonl (only located here), turns of other channels from the export of Minar. The two never
+        // cover the same time.
         let mut included = false;
         let prefix = repo.map(|r| format!("{}/", norm_path(&r.to_string_lossy())));
         let keep_repo = |changes: &mut Vec<atif::ChangeRow>| {
@@ -287,7 +284,7 @@ pub fn plan_sessions(
             extra.append(&mut files);
             let files = extra;
             if !files.is_empty() {
-                // Claude 通道的回合：解析 jsonl（只用代码，不输出内容），把 Minar 的文件改动挂到发起它的 run_code 调用上。
+                // Turns of the Claude channel: the jsonl is read by code only, and the file changes of Minar go to the run_code call that made them.
                 let (parent, cwd): (Option<String>, String) = db
                     .query_row("SELECT s.parent_session_id, COALESCE(w.path_display,'') FROM session s LEFT JOIN workspace w ON w.id=s.workspace_id WHERE s.id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))
                     .unwrap_or((None, String::new()));
@@ -302,7 +299,7 @@ pub fn plan_sessions(
                     else {
                         continue;
                     };
-                    // 最新窗口沿用原文件名，更早的窗口按先后编号。
+                    // The newest window keeps the plain file name, older ones are numbered in their order.
                     let name = if n + 1 == files.len() {
                         format!("minar-{id}.claude.atif.json")
                     } else {
@@ -323,7 +320,7 @@ pub fn plan_sessions(
             }
         }
         let atif = atif::fetch_input(db, root_dir, &id).ok().flatten().and_then(|mut i| {
-            // 只保留作品仓库里的文件改动，仓库外的临时文件不进记录。
+            // Only file changes in the repository of the work: temporary files elsewhere do not go into the record.
             if let Some(repo) = repo {
                 let prefix = format!(
                     "{}/",
@@ -344,8 +341,10 @@ pub fn plan_sessions(
     plan
 }
 
-/// bundle 的指令文件声明：Minar 的 Claude 通道只加载 project 级设置（cwd 里的 CLAUDE.md 等），不读用户级配置。
-/// 工作区里有 CLAUDE.md / AGENTS.md 就逐个 --context 带上；没有任何指令文件才声明 --instructions none；有 .claude 目录则不替模型下结论。
+/// How bundle declares instruction files: the Claude channel of Minar loads only project settings (CLAUDE.md and the like in cwd), never the
+/// configuration of the user.
+/// Each CLAUDE.md or AGENTS.md of the workspace is passed with --context; only without any instruction file --instructions none is declared;
+/// with a .claude directory nothing is claimed.
 pub(super) const SYSTEM_PROMPT_GAP: &str =
     "the Minar harness does not record the assembled system prompt in its session log";
 

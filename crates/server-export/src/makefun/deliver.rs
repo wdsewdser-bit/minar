@@ -1,7 +1,6 @@
-//! h.makefun_deliver：一次调用完成 make.fun 出件（脱敏、打包、检查、可选提交）。
 //! h.makefun_deliver: one call to deliver a make.fun entry (redact, bundle, check, optionally submit).
-//! 模型不读会话记录；kit 的原始输出只进日志文件，返回给模型的结果只含结论和作品类修复说明。
-//! The model never reads transcripts; raw kit output goes to a log file only.
+//! The model never reads transcripts: raw output of the kit goes to a log file only, and the answer holds the conclusion and what to fix in
+//! the work.
 use harness_tools::ToolsError;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -39,7 +38,7 @@ pub fn record_failure(store: &harness_store::Store, reason: &str) {
 }
 
 pub struct DeliverConfig {
-    /// None = 交给 kit 自动发现（仅测试用）；生产总是 Some。
+    /// None: the kit finds them by itself (tests only); production always passes Some.
     pub sessions: Option<SessionPlan>,
     pub keypair: PathBuf,
     pub log_dir: PathBuf,
@@ -49,7 +48,8 @@ pub struct DeliverConfig {
 }
 
 impl DeliverConfig {
-    /// 生产配置：.auto 目录取 MAKEFUN_AUTO_DIR，否则仓库祖先里含 keypair 的 `.auto`，否则 `<harness_home>/makefun/.auto`。
+    /// Production: the .auto directory is MAKEFUN_AUTO_DIR, else the `.auto` with a keypair in a parent of the repository, else
+    /// `<harness_home>/makefun/.auto`.
     pub fn production(repo: &Path, secrets: Vec<String>) -> Self {
         let auto = find_auto_dir(repo);
         Self {

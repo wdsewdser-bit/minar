@@ -31,7 +31,6 @@ pub(super) fn git_env(repo: &Path, args: &[&str], env: &[(&str, &str)]) -> Resul
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// 返回 rev 历史里的根提交，如果它是 beacon 根（树里只有 .makefun/freshness.json）。
 /// The root commit of rev's history if it is a beacon root (tree holds only .makefun/freshness.json).
 pub(super) fn beacon_root_of(repo: &Path, rev: &str) -> Option<String> {
     let roots = git(repo, &["rev-list", "--max-parents=0", rev]).ok()?;
@@ -46,8 +45,10 @@ pub(super) fn beacon_root_of(repo: &Path, rev: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// 保证交付的提交建在 beacon 根上；没有就用 kit 的 init 造一个，把 HEAD 历史按树原样重放到 makefun/delivery 分支（只加 .makefun/freshness.json）。
-/// 全程只用底层命令和临时索引文件，不碰当前分支、索引和工作区。返回 (交付提交, 日志说明)。
+/// Makes sure that the commit to hand in stands on a beacon root. Without one, init of the kit makes it, and the history of HEAD is replayed
+/// tree by tree onto the branch makefun/delivery; only .makefun/freshness.json is added.
+/// Only plumbing commands and a temporary index file are used: the current branch, the index and the working tree stay as they are.
+/// Returns (commit to hand in, note for the log).
 pub(super) fn ensure_beacon_delivery(
     repo: &Path,
     head: &str,
@@ -89,7 +90,8 @@ pub(super) fn ensure_beacon_delivery(
             if out.code != Some(0) {
                 return Err(format!("kit init 失败：{}{}", out.stdout.trim(), out.stderr.trim()));
             }
-            // init 先提交 beacon 根，再在其上提交 LICENSE：只取第一个根提交当 beacon，LICENSE 提交丢弃（作品历史自带 LICENSE）。
+            // init commits the beacon root first and LICENSE on top of it. Only the first root commit is the beacon; the LICENSE commit is dropped,
+            // because the history of the work has its own.
             git(repo, &["fetch", "-q", &tmp.0.to_string_lossy(), "HEAD"])?;
             let sha =
                 git(&tmp.0, &["rev-list", "--max-parents=0", "HEAD"])?.lines().next().unwrap_or("").trim().to_owned();
