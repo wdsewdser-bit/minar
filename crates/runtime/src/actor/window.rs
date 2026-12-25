@@ -356,7 +356,6 @@ where
             input_tokens: boundary.input_tokens,
             forced,
             hard,
-            has_steer: false,
             blocked: spent.then(|| "the rollover budget is used up or recent windows recorded no progress".into()),
         })
     }

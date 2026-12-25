@@ -1178,7 +1178,6 @@ impl WindowTurn {
             let reason = boundary
                 .blocked
                 .clone()
-                .or_else(|| boundary.has_steer.then(|| "a new user instruction is pending".to_owned()))
                 .or_else(|| unsafe_boundary_reason(reg))
                 .or_else(|| self.voluntary(&state.window, true).unwrap_or_else(Some));
             match reason {
@@ -2533,12 +2532,6 @@ impl WindowTurn {
         }
         let actor = reg.actor.as_ref().and_then(|actor| actor.upgrade()).ok_or("No session actor")?;
         let preview = actor.bridge_handoff(self.run.clone(), None, None).await.map_err(|e| e.to_string())?;
-        if preview["has_steer"] == true {
-            if explicit {
-                return self.reject_at_boundary(old, "a new user instruction is pending");
-            }
-            return Ok(json!({"switch":false}));
-        }
         let entries = self.entries(None)?;
         if economic
             && !entries
