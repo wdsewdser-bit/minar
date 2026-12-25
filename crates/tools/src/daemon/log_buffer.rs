@@ -205,11 +205,19 @@ pub(super) fn finish_log_bytes(pending: &mut Vec<u8>, stream: LogStream, ring: &
     pending.clear();
 }
 
+/// A log file that has grown to this size is cut back to its end.
+const FILE_LIMIT: u64 = 8 * 1024 * 1024;
+/// The end of a log file: what is kept of a large one and what is shown.
+const TAIL_BYTES: u64 = 128 * 1024;
+
+pub(super) fn keep_log_small(path: &std::path::Path) {
+    let _ = crate::process_guard::trim_log_tail(path, FILE_LIMIT, TAIL_BYTES as usize);
+}
+
 /// Puts the end of a log file into `ring` and tells whether the file begins earlier. Only this much is read, even when a
 /// service has written a large log on its own.
 pub(super) fn read_log_tail(path: &std::path::Path, ring: &LogRingBuffer) -> std::io::Result<bool> {
     use std::io::{Seek, SeekFrom};
-    const TAIL_BYTES: u64 = 128 * 1024;
     let mut file = std::fs::File::open(path)?;
     let start = file.metadata()?.len().saturating_sub(TAIL_BYTES);
     file.seek(SeekFrom::Start(start))?;

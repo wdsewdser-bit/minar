@@ -389,7 +389,6 @@ impl ToolGateway {
         Ok((ws_id, sess_id))
     }
 
-    /// Return workspace root path.
     /// Clone before waiting on browser I/O; callers must release the gateway mutex.
     pub fn browser(&self) -> crate::browser::BrowserSession {
         self.browser.clone()
@@ -486,7 +485,6 @@ impl ToolGateway {
     }
 
     /// h.verify_targets: a limited check of the given targets after a write, with the runner of h.bash and the write lease.
-    /// h.verify_targets: controlled post-write targeted pytest verification.
     pub fn verify_targets(
         &mut self,
         mut opts: crate::targeted_verify::VerifyTargetsOptions,
@@ -692,7 +690,6 @@ impl ToolGateway {
                 shell: a.shell,
                 pipefail: a.pipefail,
                 cancel,
-                cleanup_timeout: Some(Duration::from_secs(2)),
                 ..Default::default()
             },
         ))
@@ -969,7 +966,6 @@ impl ToolGateway {
     }
 
     /// h.read: lines of a file, or its outline, with the revision.
-    /// h.read: read file slice or outline with BLAKE3 digest and rev_short.
     pub fn read(&self, path: &str, opts: ReadOptions) -> Result<ReadResult, ToolsError> {
         self.read_with_cancel(path, opts, None)
     }
@@ -994,7 +990,6 @@ impl ToolGateway {
     }
 
     /// h.grep: a regex search in the workspace (path, glob, context_lines, max_matches).
-    /// h.grep: search workspace files with regex, optional path/glob filter, and context lines.
     pub fn grep(&self, pattern: &str, opts: GrepOptions) -> Result<GrepResult, ToolsError> {
         self.grep_with_cancel(pattern, opts, None)
     }
@@ -1040,7 +1035,6 @@ impl ToolGateway {
     }
 
     /// h.write: creates or replaces a whole file in the same two phases; an existing file needs its revision or force.
-    /// h.write: two-phase full-file write/create with expected_rev CAS protection.
     pub fn write(&mut self, path: &str, content: &str, opts: WriteOptions) -> Result<FileMutationResult, ToolsError> {
         let lock = self.write_lock();
         let _guard = write_lease(&lock, "cannot apply h.write", json!({ "path": path }))?;
@@ -1187,7 +1181,6 @@ impl ToolGateway {
     }
 
     /// h.apply_patch: checks the whole patch in memory first and writes only if every file passes.
-    /// h.apply_patch: parse and validate the whole patch in memory, then write file by file through write/delete.
     pub fn apply_patch(&mut self, patch: &str) -> Result<Vec<FileMutationResult>, ToolsError> {
         self.apply_patch_with_options(patch, false)
     }
@@ -1319,7 +1312,6 @@ impl ToolGateway {
         Ok(results)
     }
 
-    /// Begin a file-mutation batch (preflight is deferred until commit_batch).
     /// Caller holds the gateway mutex throughout. Never mix a standalone edit
     /// into the suspended script's journal or commit its pending changes.
     pub fn standalone<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
@@ -1673,7 +1665,7 @@ impl ToolGateway {
                 )?;
                 let mut value = serde_json::to_value(res)?;
                 if !a.force {
-                    let cap = 32 * 1024;
+                    let cap = crate::model_view::MAX_BYTES;
                     for key in ["content", "numbered_content"] {
                         if let Some(text) =
                             value[key].as_str().filter(|s| s.len() > cap && s.chars().nth(cap).is_some())

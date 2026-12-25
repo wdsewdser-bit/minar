@@ -36,8 +36,8 @@ pub fn project_tool_result<'a>(tool_name: &str, raw_value: &'a Value) -> Cow<'a,
     ))
 }
 
-/// Most text a direct read or grep sends to the model.
-const MAX_BYTES: usize = 32 * 1024;
+/// Most text of one read or grep, for the model as well as for a script that does not ask for more.
+pub(crate) const MAX_BYTES: usize = 32 * 1024;
 
 /// Limit only text sent to the model for a direct read. The full gateway
 /// result, audit and JS helper stay lossless. A caller may explicitly request
@@ -939,7 +939,7 @@ mod run_code_text_tests {
     #[test]
     fn a_skipped_check_is_named_only_for_files_that_can_be_checked() {
         let text = |status: &str, changes: Value| {
-            let preflight = json!({"status":status,"tier1_status":status,"tier2_status":"not_run","elapsed_ms":3,"allow_squash":true});
+            let preflight = json!({"status":status,"tier1_status":status,"tier2_status":"not_run","duration_ms":3,"allow_squash":true});
             view(json!({"ok":true,"value":null,"preflight":preflight,"applied_changes":changes})).unwrap()
         };
         let note = "[run_code] preflight: skipped, the syntax of these files was not checked\n";

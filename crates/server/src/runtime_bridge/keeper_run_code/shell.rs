@@ -47,7 +47,6 @@ impl KeeperCallback<'_> {
                 timeout_ms: Some(
                     a.timeout_ms.unwrap_or(self.cfg.timeout_ms).min(self.guest.remaining().as_millis().max(1) as u64),
                 ),
-                cleanup_timeout: Some(Duration::from_secs(2)),
                 ..Default::default()
             },
             &self.cfg.features,

@@ -95,7 +95,8 @@ pub struct PreflightOutcome {
     pub tier2_status: PreflightStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<PreflightDiagnostic>,
-    pub elapsed_ms: u64,
+    #[serde(alias = "elapsed_ms")]
+    pub duration_ms: u64,
     /// Whether Rewind-Squash is allowed.
     pub allow_squash: bool,
 }
@@ -873,7 +874,7 @@ pub fn run_preflight_gate(
         tier1_status,
         tier2_status,
         diagnostics,
-        elapsed_ms: started.elapsed().as_millis() as u64,
+        duration_ms: started.elapsed().as_millis() as u64,
         allow_squash: status != Failed,
     }
 }

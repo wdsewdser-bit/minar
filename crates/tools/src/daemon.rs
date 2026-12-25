@@ -27,7 +27,7 @@ mod runtime;
 
 use keeper::KeeperDaemons;
 pub use keeper::{DaemonHandoff, KeeperDaemonJobs};
-use log_buffer::{copy_to_ring, feed_log_bytes, finish_log_bytes, read_log_tail, RingBufferInner};
+use log_buffer::{copy_to_ring, feed_log_bytes, finish_log_bytes, keep_log_small, read_log_tail, RingBufferInner};
 pub use log_buffer::{
     utf8_safe_split_index, LogLine, LogRingBuffer, LogStream, DEFAULT_DAEMON_LOG_LINES, DEFAULT_DAEMON_LOG_TAIL,
     DEFAULT_DAEMON_MAX_LINE_BYTES,
@@ -289,7 +289,7 @@ impl DaemonManager {
                         break;
                     }
                     if current.state != DaemonState::Running {
-                        let _ = crate::process_guard::trim_log_tail(&log, 8 * 1024 * 1024, 128 * 1024);
+                        keep_log_small(&log);
                         shared.emit_daemon_changed(&current);
                         break;
                     }
@@ -297,7 +297,7 @@ impl DaemonManager {
                 }
                 drop(shared);
                 if let Some(log) = &path {
-                    let _ = crate::process_guard::trim_log_tail(log, 8 * 1024 * 1024, 128 * 1024);
+                    keep_log_small(log);
                 }
                 refresh = (refresh + 1) % 20;
                 std::thread::sleep(Duration::from_millis(250));
