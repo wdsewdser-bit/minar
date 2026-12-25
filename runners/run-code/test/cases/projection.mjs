@@ -196,4 +196,7 @@ test("a read leaves out an outline that repeats the lines, and the long form of 
   assert.deepEqual(kept(symbols), ["content"]);
   assert.deepEqual(kept({ ...symbols, outline: symbols.outline.slice(1) }), ["content", "outline"]);
   assert.deepEqual(kept({ blake3: "0".repeat(64) }), ["blake3"]);
+  // The outline of an empty file, and a result whose text the script took out.
+  assert.deepEqual(kept({ content: "", numbered_content: "", start_line: 1, end_line: 0 }), ["content"]);
+  assert.deepEqual(kept({ content: undefined }), ["content"]);
 });

@@ -64,7 +64,12 @@ export class RunnerHarness {
 
   waitFor(key) {
     return new Promise((resolve, reject) => {
-      this.waiters.set(key, { resolve, reject });
+      const late = setTimeout(() => this.giveUp(`no ${key} within a minute, stderr=${this.stderr}`), 60_000);
+      const settle = (end) => (value) => {
+        clearTimeout(late);
+        end(value);
+      };
+      this.waiters.set(key, { resolve: settle(resolve), reject: settle(reject) });
     });
   }
 
