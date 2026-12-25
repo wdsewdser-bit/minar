@@ -26,8 +26,8 @@ Two lines decide when it happens:
 
 | Line | Claude | Other channels | What happens there |
 |---|---|---|---|
-| `换窗软提醒阈值（%）` (soft) | 75 % | 65 % | The assistant is asked to write down its progress and to change windows at the next good moment |
-| `自动换窗阈值（%）` (upper) | 90 % | 75 % | Minar changes the window at the next safe point. While Claude is working on a turn, it asks Claude to do so, and does it itself only when the window is full |
+| `换窗软提醒阈值（%）` (soft) | 75% | 65% | The assistant is asked to write down its progress and to change windows at the next good moment |
+| `自动换窗阈值（%）` (upper) | 90% | 75% | Minar changes the window at the next safe point. While Claude is working on a turn, it asks Claude to do so, and does it itself only when the window is full |
 
 You can change both [in the settings](configuration.md#feature-switches). Lower values make each step cheaper, but the assistant has to look up details
 more often. The tab `上下文` of the inspector (`Ctrl+J`) shows how full the window is.
@@ -119,7 +119,7 @@ Minar sends nothing when
 - a turn is running, because its requests keep the cache alive
 - less than 1,024 tokens are cached
 - three requests in a row failed or found no cache
-- 90 % of a subscription limit is used
+- 90% of a subscription limit is used
 - the cache has already expired. The next message builds it again.
 
 A session that waits for a subscription limit to reset is kept alive until it continues, even if that takes more requests than the maximum.

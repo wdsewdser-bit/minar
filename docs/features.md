@@ -148,12 +148,12 @@ An automation starts a session with a fixed prompt: every full hour (`每小时�
 
 For the subscriptions of Claude and ChatGPT. It is on by default; the settings are under `自动化`, `额度收尾与自动唤醒`.
 
-- When 90 % of the five-hour quota is used, Minar lets the assistant finish its current step and pauses the session. It continues by itself 90 seconds
-  after the quota resets.
-- When 90 % of the weekly quota is used, Minar asks for a handoff, so that the work can go on elsewhere.
+- When 90% of the five-hour quota is used, Minar lets the assistant finish its current step and pauses the session. It continues by itself 90 seconds after
+  the quota resets.
+- When 90% of the weekly quota is used, Minar asks for a handoff, so that the work can go on elsewhere.
 - Running subagents are told too: they save or write down what is unfinished and end. When one still works after five minutes, the page says so. Minar does
   not stop it by force.
-- `额度使用阈值（%）` changes the 90 %.
+- `额度使用阈值（%）` changes the 90%.
 - `订阅额度用尽时使用积分` lets Minar use paid credits when all accounts are used up. Off by default.
 
 A session that is paused like this needs nothing from you: do not send the task again.

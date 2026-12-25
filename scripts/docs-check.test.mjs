@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
-import { anchors, check, parse, stamp } from "./docs-check.mjs";
+import { fileURLToPath } from "node:url";
+import { anchors, check, filesOf, parse, stamp } from "./docs-check.mjs";
 
 const ENGLISH_GUIDE = [
   "# Guide",
@@ -157,10 +158,14 @@ test("headings, code, tables and code spans are the same in both languages", (t)
   assert.deepEqual(finding(["# 指南", "# 指南 `main`"]), ["docs/zh-CN/guide.md:5: `main` is not in docs/guide.md"]);
 });
 
-test("the texts of a diagram may be translated, its arrows may not differ", (t) => {
-  const diagram = (code) => ["`保存`", "`保存`\n\n```mermaid\n" + code + "\n```\n"];
-  assert.deepEqual(changed(t, diagram('A["Page"] -->|asks| B'), diagram('A["网页"] -->|询问| B')), []);
-  assert.match(changed(t, diagram('A["Page"] --> B'), diagram('B["网页"] --> A')).join(), /code block 1 does not fit/);
+test("the texts of a diagram and the words of a formula may be translated, the signs may not differ", (t) => {
+  const block = (language, code) => ["`保存`", "`保存`\n\n```" + language + "\n" + code + "\n```\n"];
+  const finding = (language, english, chinese) => changed(t, block(language, english), block(language, chinese));
+  assert.deepEqual(finding("mermaid", 'A["Page"] -->|asks| B', 'A["网页"] -->|询问| B'), []);
+  assert.match(finding("mermaid", 'A["Page"] --> B', 'B["网页"] --> A').join(), /code block 1 does not fit/);
+  assert.deepEqual(finding("text", "cost = 2 × (price of one + N)", "费用 = 2 × (单价 + N)"), []);
+  assert.match(finding("text", "cost = 2 × N", "费用 = 3 × N").join(), /code block 1 does not fit/);
+  assert.match(finding("text", "cost = 2 × N", "费用 = 2 × M").join(), /code block 1 does not fit/);
 });
 
 test("a page has one language", (t) => {
@@ -258,4 +263,9 @@ test("the change logs say something about the version of the program", (t) => {
   }).findings();
   assert.ok(findings.includes("CHANGELOG.zh-CN.md:1: there is no text below ## 1.0.0"));
   assert.ok(!findings.some((finding) => finding.startsWith("CHANGELOG.md")));
+});
+
+test("the documentation of this repository is right", () => {
+  const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  assert.deepEqual(check(repository, filesOf(repository)), []);
 });

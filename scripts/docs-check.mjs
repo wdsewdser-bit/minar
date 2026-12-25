@@ -183,11 +183,16 @@ const numbers = (text) => (text.match(/\d+(?:[.,:]\d+)*/g) ?? []).sort().join(" 
 /** A line of code without its comment, which may be translated. */
 const withoutComment = (line) => line.replace(/(^|\s)(#|\/\/)\s.*$/, "").trim();
 
-/** The code of a block without what may be translated: comments, and the texts of a diagram. */
-function untranslated({ language, code }) {
-  const strip = language === "mermaid" ? (line) => line.replace(/"[^"]*"|\|[^|]*\|/g, "").trim() : withoutComment;
-  return code.map(strip).filter(Boolean).join("\n");
-}
+const TRANSLATED = {
+  mermaid: (line) => line.replace(/"[^"]*"|\|[^|]*\|/g, "").trim(),
+  text: (line) => line.replace(/\p{L}{2,}|\s/gu, ""),
+};
+/** The code of a block without what may be translated: comments, the texts of a diagram, the words of a formula. */
+const untranslated = ({ language, code }) =>
+  code
+    .map(TRANSLATED[language] ?? withoutComment)
+    .filter(Boolean)
+    .join("\n");
 
 /** Both pages have the same headings, code, tables and code spans in the same order. */
 function checkShape(repository, report) {
