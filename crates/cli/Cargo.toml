@@ -47,6 +47,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage
 
 [dev-dependencies]
 flate2.workspace = true
+harness-providers = { workspace = true, features = ["test-support"] }
 harness-store = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-util.workspace = true

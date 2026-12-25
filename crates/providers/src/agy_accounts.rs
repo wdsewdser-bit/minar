@@ -49,6 +49,10 @@ fn random_hex(bytes: usize) -> String {
 
 /// The account folders of this Harness instance. The gateway is started with the same folder.
 pub fn default_agy_accounts_root() -> PathBuf {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(home) = crate::test_home() {
+        return home.join("agy-accounts");
+    }
     accounts_root_in(|name| std::env::var_os(name))
 }
 
