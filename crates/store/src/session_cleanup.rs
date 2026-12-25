@@ -66,8 +66,9 @@ impl Store {
 
 /// Keys of `meta` rows that belong to one session have the form `<prefix>:<session id>`.
 /// Whoever adds such a key adds its prefix here: deleting a session must leave nothing of it behind.
-const SESSION_META_PREFIXES: [&str; 24] = [
+const SESSION_META_PREFIXES: [&str; 25] = [
     "agy_route",
+    "agy_tool_surface",
     "auto_selection",
     "auto_slump_protection",
     "cache_activity",

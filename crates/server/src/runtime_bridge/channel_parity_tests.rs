@@ -100,12 +100,6 @@ const ALLOWED: &[Allowed] = &[
         reason: "the Claude SDK has the ledger only while it may switch its window inside a turn",
     },
     Allowed {
-        channels: &[AgyCli],
-        when: Case::switches_inside_a_turn,
-        differences: &["context: /properties/action/enum differs", "context: description differs"],
-        reason: "the command line of AGY cannot switch its window inside a turn",
-    },
-    Allowed {
         channels: &[ClaudeInteractive],
         when: Case::switches_inside_a_turn,
         differences: &[
