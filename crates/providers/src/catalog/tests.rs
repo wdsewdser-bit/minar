@@ -352,6 +352,11 @@ fn agy_models_command_failure_returns_chinese_error() {
     let err_msg = spawn_err.unwrap_err();
     assert!(err_msg.contains("不可用"), "expected Chinese error, got: {err_msg}");
 
+    // With and without the note that the program could not be stopped.
+    for reason in [CLI_PROBE_TIMEOUT.to_owned(), format!("{CLI_PROBE_TIMEOUT}；进程树清理未确认")] {
+        assert!(agy_models_from(Err(reason)).unwrap_err().contains("拉取超时"));
+    }
+
     let empty_err = agy_models_from(Ok(CliProbeOutput {
         status: std::process::ExitStatus::default(),
         stdout: b"claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n".to_vec(),

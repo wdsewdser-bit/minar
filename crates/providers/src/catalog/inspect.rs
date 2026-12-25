@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use super::agy_models::{agy_credentials_exist, agy_login_reason, discover_agy_models, merge_agy_models};
 use super::claude_models::{claude_models, claude_models_command, merge_claude_models};
-use super::cli_probe::{cli, probe_cli, CliProbeOutput};
+use super::cli_probe::{cli, probe_cli, timed_out, CliProbeOutput};
 use super::config::ProviderConfig;
 use crate::CLAUDE_FALLBACK;
 
@@ -87,12 +87,12 @@ fn not_asked(p: &ProviderConfig, now_ms: i64) -> Value {
 
 async fn inspect_agy(p: &ProviderConfig, discover: bool, result: &mut Value) {
     let version = agy_version().await;
-    let timed_out = is_timeout(&version);
+    let no_answer = version.as_ref().is_err_and(|reason| timed_out(reason));
     let version_ok = version.is_ok_and(|o| o.status.success());
-    if let Some(reason) = agy_login_reason(version_ok, agy_credentials_exist(), timed_out) {
+    if let Some(reason) = agy_login_reason(version_ok, agy_credentials_exist(), no_answer) {
         result["reason"] = json!(reason);
         // A timed-out probe is inconclusive, not a confirmed outage.
-        if timed_out {
+        if no_answer {
             result["transient"] = json!(true);
         }
         if discover {
@@ -118,15 +118,11 @@ async fn agy_version() -> Result<CliProbeOutput, String> {
         command
     };
     let version = probe_cli(command(), Duration::from_secs(5)).await;
-    if is_timeout(&version) {
+    if version.as_ref().is_err_and(|reason| timed_out(reason)) {
         // Startup/hot-switch load can stall a cold CLI start; retry once with a longer budget.
         return probe_cli(command(), Duration::from_secs(20)).await;
     }
     version
-}
-
-fn is_timeout(probe: &Result<CliProbeOutput, String>) -> bool {
-    probe.as_ref().err().is_some_and(|e| e.contains("超时"))
 }
 
 /// A list that cannot be read keeps the saved models.
