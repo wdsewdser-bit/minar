@@ -29,7 +29,7 @@ class GuestAbortSignal {
     }
   }
   dispatchEvent(event) {
-    if (!event || event.type !== "abort") return true;
+    if (event?.type !== "abort") return true;
     if (typeof this.onabort === "function") {
       try {
         this.onabort(event);

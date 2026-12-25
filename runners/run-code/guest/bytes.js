@@ -1,7 +1,7 @@
 // Answers of the host as values of the sandbox, and bytes as base64: the bridge carries only text.
 function throwHostMappedError(info) {
-  const msg = info && info.message ? info.message : "host operation failed";
-  const name = info && info.name ? info.name : "Error";
+  const msg = info?.message || "host operation failed";
+  const name = info?.name || "Error";
   let err;
   if (name === "TypeError") err = new _TypeError(msg);
   else if (name === "RangeError") err = new _RangeError(msg);
@@ -12,7 +12,7 @@ function throwHostMappedError(info) {
     err = new _Error(msg);
     err.name = name;
   }
-  if (info && info.code !== undefined) {
+  if (info?.code !== undefined) {
     err.code = info.code;
   }
   throw err;
@@ -20,7 +20,7 @@ function throwHostMappedError(info) {
 
 function unwrapBridgeJson(rawJson) {
   const parsed = _JSON_parse(rawJson);
-  if (!parsed || !parsed.ok) {
+  if (!parsed?.ok) {
     throwHostMappedError(parsed);
   }
   return parsed;

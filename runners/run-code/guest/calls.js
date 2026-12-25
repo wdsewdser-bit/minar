@@ -10,7 +10,7 @@ function invokeHost(tool, payload) {
     return _Promise.reject(
       makeCodedError(
         "INVALID_ARGUMENT",
-        "tool arguments are not JSON-serializable: " + (serErr && serErr.message ? serErr.message : _String(serErr)),
+        "tool arguments are not JSON-serializable: " + (serErr?.message || _String(serErr)),
       ),
     );
   }

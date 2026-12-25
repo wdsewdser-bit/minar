@@ -50,16 +50,16 @@ class GuestTextDecoder {
   }
 }
 
-function guestAtob(data) {
-  if (arguments.length === 0) {
+function guestAtob(...args) {
+  if (args.length === 0) {
     throw new _TypeError("Failed to execute 'atob': 1 argument required, but only 0 present.");
   }
-  return unwrapBridgeJson(bridge("atob", _String(data))).value;
+  return unwrapBridgeJson(bridge("atob", _String(args[0]))).value;
 }
 
-function guestBtoa(data) {
-  if (arguments.length === 0) {
+function guestBtoa(...args) {
+  if (args.length === 0) {
     throw new _TypeError("Failed to execute 'btoa': 1 argument required, but only 0 present.");
   }
-  return unwrapBridgeJson(bridge("btoa", _String(data))).value;
+  return unwrapBridgeJson(bridge("btoa", _String(args[0]))).value;
 }

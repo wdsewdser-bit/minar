@@ -149,7 +149,7 @@ const guestCrypto = {
     }
     return typedArray;
   },
-  subtle: (function () {
+  subtle: (() => {
     const SUBTLE_ALGS = {
       "SHA-1": "sha1",
       "SHA-256": "sha256",

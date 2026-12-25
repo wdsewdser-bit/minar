@@ -25,7 +25,7 @@ function formatArg(val) {
     return val.stack ? bridge("errorText", val.stack, val.message) : val.message || _String(val);
   }
   try {
-    const s = _JSON_stringify(val, function (_key, v) {
+    const s = _JSON_stringify(val, (_key, v) => {
       if (v !== null && typeof v === "object") {
         const omit = bridge("omitToolKeys", v);
         if (omit) return cloneOmit(v, _JSON_parse(omit));

@@ -1,18 +1,12 @@
 // Buffer.
 class GuestBuffer extends _Uint8Array {
-  constructor(arg1, arg2, arg3) {
-    if (typeof arg1 === "string") {
-      const res = unwrapBridgeJson(bridge("bufFromString", arg1, arg2 === undefined ? "utf8" : _String(arg2)));
+  constructor(...args) {
+    if (typeof args[0] === "string") {
+      const res = unwrapBridgeJson(bridge("bufFromString", args[0], args[1] === undefined ? "utf8" : _String(args[1])));
       const u8 = base64ToBytes(res.b64);
       super(u8.buffer, u8.byteOffset, u8.byteLength);
-    } else if (arguments.length === 0) {
-      super(0);
-    } else if (arguments.length === 1) {
-      super(arg1);
-    } else if (arguments.length === 2) {
-      super(arg1, arg2);
     } else {
-      super(arg1, arg2, arg3);
+      super(...args);
     }
   }
 
@@ -281,7 +275,7 @@ class GuestBuffer extends _Uint8Array {
       return super.indexOf(value & 0xff, start);
     }
     const needle = typeof value === "string" ? GuestBuffer.from(value, encoding) : viewToBytes(value);
-    if (needle.length === 0) return start <= this.length ? start : this.length;
+    if (needle.length === 0) return _Math_min(start, this.length);
     outer: for (let i = start; i <= this.length - needle.length; i++) {
       for (let j = 0; j < needle.length; j++) {
         if (this[i + j] !== needle[j]) continue outer;

@@ -97,7 +97,7 @@ function guestStructuredClone(value, options) {
       return val;
     }
     if (_ArrayBuffer.isView(val)) {
-      if (val.buffer && val.buffer.detached) {
+      if (val.buffer?.detached) {
         throw makeDataCloneError("An ArrayBuffer is detached and could not be cloned.");
       }
       const clonedBuf = clone(val.buffer);
@@ -137,13 +137,17 @@ function guestStructuredClone(value, options) {
     if (val instanceof _Map) {
       const m = new _Map();
       seen.set(val, m);
-      val.forEach((v, k) => m.set(clone(k), clone(v)));
+      val.forEach((v, k) => {
+        m.set(clone(k), clone(v));
+      });
       return m;
     }
     if (val instanceof _Set) {
       const s = new _Set();
       seen.set(val, s);
-      val.forEach((v) => s.add(clone(v)));
+      val.forEach((v) => {
+        s.add(clone(v));
+      });
       return s;
     }
     if (_Array_isArray(val)) {
