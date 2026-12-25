@@ -339,7 +339,7 @@ impl State {
                         if !reasoning.is_empty() {
                             reasoning.push('\n');
                         }
-                        reasoning.push_str("（思考内容过长，仅显示开头）");
+                        reasoning.push_str("(long reasoning, only its start is shown)");
                     }
                     let preview_text = s(d, "text");
                     let keep_streamed_text = d["content_deferred"] == true

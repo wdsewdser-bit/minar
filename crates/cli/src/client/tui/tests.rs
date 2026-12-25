@@ -494,7 +494,7 @@ async fn reasoning_deferred_hydrates_full_text_and_falls_back_to_preview_notice(
     assert_eq!(
         row2.reasoning,
         "思考开头预览
-（思考内容过长，仅显示开头）"
+(long reasoning, only its start is shown)"
     );
 
     drop(driver);

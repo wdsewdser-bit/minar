@@ -174,7 +174,7 @@ async fn hot_supervisor_restarts_exited_brain_outside_switch() {
     .await
     .unwrap();
     let before = manager.status()["brain_pid"].clone();
-    manager.supervise();
+    tokio::spawn(manager.clone().supervise());
     manager.active.lock().await.as_mut().unwrap().reap().await.unwrap();
     timeout(Duration::from_secs(30), async {
         loop {
@@ -189,6 +189,21 @@ async fn hot_supervisor_restarts_exited_brain_outside_switch() {
     .await
     .unwrap();
     manager.active.lock().await.as_mut().unwrap().reap().await.unwrap();
+}
+
+#[tokio::test]
+async fn hot_supervisor_gives_up_when_no_brain_is_left() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = stage(tmp.path(), "old", &"a".repeat(40), &fixture_node());
+    fs::write(tmp.path().join("scenario"), "restart").unwrap();
+    let launch = Launch::new("fixture", &[]).unwrap();
+    let (book, bridges, processes) = (Arc::default(), BridgeBroker::default(), ProcessBroker::default());
+    let manager = Manager::start(launch, &old, book, bridges, processes).await.unwrap();
+    // The end of its control channel is enough for the brain to stop.
+    manager.stop().await;
+    assert!(manager.active.lock().await.is_none());
+    let reason = timeout(Duration::from_secs(30), manager.clone().supervise()).await.unwrap();
+    assert!(reason.contains("cold deployment required"), "{reason}");
 }
 
 #[tokio::test]
@@ -261,7 +276,7 @@ async fn hot_late_confirmation_allows_next_deployment() {
     let limits = &mut Arc::get_mut(&mut manager).unwrap().cutover_timeouts;
     limits.confirmation = Duration::from_millis(100);
     limits.grace = Duration::from_millis(100);
-    manager.supervise();
+    tokio::spawn(manager.clone().supervise());
     manager.queue(&new, None).await.unwrap();
     timeout(Duration::from_secs(30), async {
         let mut late = false;
@@ -283,7 +298,7 @@ async fn hot_late_confirmation_allows_next_deployment() {
     .unwrap();
 }
 
-#[path = "../tests/support/free_port.rs"]
+#[path = "../../tests/support/free_port.rs"]
 mod free_port;
 
 /// Nothing listens: connections are refused, like a brain that never bound its port.
@@ -663,7 +678,7 @@ async fn hot_supervisor_abandons_a_release_that_keeps_failing_for_the_previous_o
     )
     .await
     .unwrap();
-    manager.supervise();
+    tokio::spawn(manager.clone().supervise());
     // A healthy hot switch to "new" (it only crashes when cold-started), so "old" becomes previous.
     manager.queue(&new, None).await.unwrap();
     timeout(Duration::from_secs(30), async {

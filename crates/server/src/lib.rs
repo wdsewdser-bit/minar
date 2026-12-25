@@ -456,6 +456,7 @@ async fn healthz(State(server): State<Server>) -> Json<Value> {
     let mut body = json!({
         "ok": true,
         "protocol_major": 1,
+        "version": env!("CARGO_PKG_VERSION"),
         "backend_commit": backend_build_commit(),
     });
     if let Some(dist) = server.serving_web_dist().await {

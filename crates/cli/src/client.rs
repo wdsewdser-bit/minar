@@ -72,7 +72,7 @@ pub async fn entry(command: Option<String>, args: Vec<String>) -> i32 {
         windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
     }
     if command.as_deref().is_some_and(|s| matches!(s, "--version" | "-V")) {
-        println!("harness {}", env!("CARGO_PKG_VERSION"));
+        println!("harness {} ({})", env!("CARGO_PKG_VERSION"), harness_server::backend_build_commit());
         return 0;
     }
     if command.as_deref().is_some_and(|s| matches!(s, "--help" | "-h" | "help"))

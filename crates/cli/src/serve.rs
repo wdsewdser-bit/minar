@@ -1,6 +1,6 @@
 //! `harness serve`: what was asked for, how the server is put together, and its end.
 
-use crate::{hot, hot_http, hot_managed, hot_process, CliResult, Usage};
+use crate::{hot, hot_brain, hot_http, hot_process, CliResult, Usage};
 use harness_cli::{
     browser,
     config::{resolve_lan_addresses, AppConfig},
@@ -31,7 +31,7 @@ pub(crate) struct Brain {
     pub(crate) mode: String,
     pub(crate) endpoint: String,
     pub(crate) release: PathBuf,
-    pub(crate) commands: hot_managed::Commands,
+    pub(crate) commands: hot_brain::Commands,
 }
 
 impl Brain {
@@ -44,12 +44,12 @@ impl Brain {
             _ => return Err("unknown brain mode".into()),
         }
         hot::preflight(&self.release, data, config)?;
-        hot_managed::frame(json!({"ok":true,"phase":"prepared"}))?;
+        hot_brain::frame(json!({"ok":true,"phase":"prepared"}))?;
         while let Some(command) = self.commands.recv().await {
             let manifest = command["manifest"].as_str().ok_or("missing handoff manifest")?.as_bytes();
             match command["op"].as_str() {
                 Some("validate") => {
-                    hot_managed::frame(hot_managed::reply(RuntimeService::hot_validate_manifest(manifest)))?;
+                    hot_brain::frame(hot_brain::reply(RuntimeService::hot_validate_manifest(manifest)))?;
                 }
                 Some("attach") => {
                     RuntimeService::hot_validate_manifest(manifest)?;
@@ -219,16 +219,8 @@ pub(crate) async fn serve(args: Vec<String>, mut brain: Option<Brain>) -> CliRes
     let sockets: Vec<SocketAddr> = lan_addresses.iter().map(|ip| lan::socket_for(*ip, port)).collect();
     if let Some(brain) = brain {
         let commands = brain.commands;
-        return Box::pin(hot_managed::serve_brain(
-            server,
-            runtime_for_shutdown,
-            store,
-            port,
-            sockets,
-            handoff,
-            commands,
-        ))
-        .await;
+        return Box::pin(hot_brain::serve_brain(server, runtime_for_shutdown, store, port, sockets, handoff, commands))
+            .await;
     }
     let (auth, no_open) = (server.auth.clone(), options.no_open);
     let ready = move || {
@@ -239,7 +231,7 @@ pub(crate) async fn serve(args: Vec<String>, mut brain: Option<Brain>) -> CliRes
     };
     let served = server
         .serve_lan_ready(port, sockets, ready, async {
-            let _ = tokio::signal::ctrl_c().await;
+            let _ = crate::shutdown::requested().await;
         })
         .await;
     // Ctrl+C or a failed listener: end the sessions of both bridges with their child processes.
