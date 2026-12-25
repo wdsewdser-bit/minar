@@ -69,13 +69,17 @@ impl SyntaxToolRunner for Answer {
 }
 
 /// Correct, but with brackets, quotes or modules that a simple reader stumbles over.
-const CORRECT: [(&str, &str); 6] = [
+const CORRECT: [(&str, &str); 10] = [
     (
         "lifetime.rs",
         "pub struct Holder<'x>(&'x str);\nimpl<'x> Holder<'x> {\n    pub fn get<'a>(&'a self) -> &'a str { \"ok\" }\n}\n",
     ),
     ("raw_string.rs", r##"pub fn raw() { let _s = r#"("#; }"##),
-    ("string.js", "const s = 'hello (world';\n"),
+    ("raw_bytes.rs", r##"pub fn raw() { let _s = br"("; }"##),
+    ("quoted_bracket.rs", "pub fn open() -> char { '{' }\n"),
+    ("comments.rs", "pub fn f() {} // ( isn't closed\n/* [ /* { */ ( */\npub fn g() -> &'static str { \"\\\"(\" }\n"),
+    ("comments.js", "f(1); // ( isn't closed\n/* [ /* ( */\n"),
+    ("string.js", "const a = 'it\\'s (', b = \"say \\\"[\";\n"),
     ("template.js", "const s = `unclosed ( in template 1`;\n"),
     ("src/lib.rs", "pub mod missing_sub;\npub fn ok() {}\n"),
     ("src/gen.rs", "pub fn g() { let _ = gen { yield 1; }; }\n"),
@@ -112,9 +116,25 @@ fn without_a_tool_only_a_certain_error_counts() {
         assert!(found.allow_squash);
     }
 
-    let broken = check("broken.rs", "fn f() { let _s = \"abc\\\n\"; let _broken = [; }\n");
-    assert_eq!(broken.tier1_status, PreflightStatus::Failed);
-    assert_eq!(broken.diagnostics[0].line, Some(2));
+    for (path, text, line, message) in [
+        (
+            "continued.rs",
+            "fn f() { let _s = \"abc\\\n\"; let _broken = [; }\n",
+            2,
+            "mismatched closing '}' (expected match for '[' from line 2)",
+        ),
+        ("closed.rs", "fn f() {}\n)\n", 2, "unmatched closing delimiter ')'"),
+        ("open.js", "f(\n[\n(\n)\n", 2, "unclosed opening delimiter '['"),
+        ("comment.rs", "fn f() {}\n/* /* */\n", 2, "unclosed block comment"),
+        ("string.rs", "fn f() {\n\"(\\\"); }\n", 2, "unclosed string literal"),
+        ("string.js", "let a = 'b\\\n';\nlet s = '(\\');\n", 3, "unclosed string literal"),
+    ] {
+        let broken = check(path, text);
+        assert_eq!(broken.tier1_status, PreflightStatus::Failed, "{path}");
+        assert!(!broken.allow_squash, "{path}");
+        let found = &broken.diagnostics[0];
+        assert_eq!((found.line, found.message.as_str()), (Some(line), message), "{path}");
+    }
 }
 
 #[test]
