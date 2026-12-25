@@ -430,9 +430,7 @@ impl BackendStreamAdapter {
             };
             match event {
                 // The CLI already ran its MCP tools through SessionToolRunner. The actor must not run them again.
-                BackendEvent::Model(ModelEvent::ToolCall { .. })
-                | BackendEvent::StateChanged { .. }
-                | BackendEvent::AgyUsage { .. } => {}
+                BackendEvent::Model(ModelEvent::ToolCall { .. }) | BackendEvent::StateChanged { .. } => {}
                 BackendEvent::Model(event) => {
                     if let Some(item) = self.on_model_event(event).await {
                         return Some(item);

@@ -9,7 +9,7 @@ use tokio::time::{sleep, sleep_until, timeout, Instant};
 
 use super::super::super::encode_stdin_user_message;
 use super::super::super::process::{AgyProcess, Exit, Output};
-use super::super::super::protocol::ThinkingPoll;
+use super::super::super::protocol::{turn_usage, ThinkingPoll};
 use super::{timed_out, RateLimited, RunningTurn};
 use crate::AgyStreamParser;
 
@@ -33,7 +33,7 @@ impl RunningTurn {
             let delay = config.rate_limit_initial_backoff.saturating_mul(1 << retries.min(6));
             retries += 1;
             if self.signals.is_stopping() || self.stopped_within(sleep(delay)).await.is_none() {
-                self.events.send_all(limited.usage.map(Ok));
+                self.events.send_all(limited.usage.map(turn_usage));
                 return self.events.fail(ProviderError::Cancelled);
             }
         }
@@ -52,7 +52,6 @@ impl RunningTurn {
         let turn = &self.turn;
         let mut parser = AgyStreamParser::new(&turn.model_id, &self.launch.version, turn.config.brain_dir.clone());
         parser.conversation_id = conversation;
-        parser.scoped_usage = turn.scoped_usage;
         parser.skip_old_thinking().await;
         let tools_before = self.tool_generation();
         let process = match self.start_process(args).await {
@@ -125,7 +124,7 @@ impl Attempt<'_> {
                 message,
                 had_side_effects: self.parser.had_tool_step || self.run.tool_generation() != tools_before,
                 last_tool: self.parser.last_active_tool.clone(),
-                usage: self.parser.rate_limited_summary.take().map(|usage| self.parser.usage_event(usage, true)),
+                usage: self.parser.rate_limited_summary.take(),
                 killed,
             });
         }
@@ -226,7 +225,7 @@ impl Attempt<'_> {
         } else if let Some(message) = self.parser.rate_limited_message.take() {
             self.rate_limit = Some(message);
         } else {
-            if events.iter().any(|event| matches!(event, Ok(BackendEvent::Model(_) | BackendEvent::AgyUsage { .. }))) {
+            if events.iter().any(|event| matches!(event, Ok(BackendEvent::Model(_)))) {
                 self.rate_limit = None;
             }
             self.run.events.send_all(events);

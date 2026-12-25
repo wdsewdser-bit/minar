@@ -269,10 +269,6 @@ pub enum BackendCommand {
         run_id: RunId,
         step_id: StepId,
     },
-    Steer {
-        run_id: RunId,
-        text: String,
-    },
     RewindTo {
         checkpoint_id: CheckpointId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -364,21 +360,9 @@ pub enum ModelEvent {
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum BackendEvent {
     Model(ModelEvent),
-    /// In-process usage for the direct AGY subagent stream only.
-    #[serde(skip)]
-    AgyUsage {
-        usage: TokenUsage,
-        turn_total: bool,
-    },
-    CheckpointCaptured {
-        backend_checkpoint_ref: String,
-    },
-    StateChanged {
-        state: String,
-    },
-    Warning {
-        message: String,
-    },
+    CheckpointCaptured { backend_checkpoint_ref: String },
+    StateChanged { state: String },
+    Warning { message: String },
 }
 
 /// Provider and backend boundary error.
