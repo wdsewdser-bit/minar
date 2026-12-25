@@ -126,7 +126,7 @@ impl RuntimeService {
             selection.baseline_tier = tier;
         }
         if let Some(Some(thinking)) = patch.thinking {
-            selection.baseline_effort = thinking;
+            selection.baseline_thinking = thinking;
         }
         if patch.baseline_tier.is_some() || matches!(patch.thinking, Some(Some(_))) {
             selection.tier_auto = false;

@@ -77,10 +77,10 @@ where
         self.settle_direction(&mut advice, protected);
         let active = self.tier_router.active();
         let effort = advice
-            .suggested_effort
+            .suggested_thinking
             .and_then(|effort| self.backend.map_auto_effort(&active.provider_id, &active.model_id, effort));
         let tier = advice.suggested.unwrap_or(advice.baseline_tier);
-        let selector = pinned_choice(advice.mode, tier, Some(effort.unwrap_or(advice.baseline_effort)));
+        let selector = pinned_choice(advice.mode, tier, Some(effort.unwrap_or(advice.baseline_thinking)));
         let preview = self.tier_router.preview_override(&selector, caps, self.estimated_window_tokens).ok();
         let breaks_cache = preview.as_ref().is_none_or(|p| {
             self.tier_router.cache_guard().is_downgraded(&active.provider_id, &active.model_id)
@@ -110,7 +110,7 @@ where
         let Some(raw) = advice.direction.clone() else {
             if protected {
                 advice.baseline_tier = advice.baseline_tier.max(active.tier);
-                advice.baseline_effort = advice.baseline_effort.max(active.thinking);
+                advice.baseline_thinking = advice.baseline_thinking.max(active.thinking);
             }
             return;
         };
@@ -118,7 +118,7 @@ where
         let direction = accepted_direction(&raw, advice.confidence, up, down, protected);
         match advice.mode {
             AutoTierMode::Tier => advice.suggested = Some(relative_tier(active.tier, direction)),
-            AutoTierMode::Effort => advice.suggested_effort = Some(relative_effort(active.thinking, direction)),
+            AutoTierMode::Effort => advice.suggested_thinking = Some(relative_effort(active.thinking, direction)),
         }
         if raw != direction {
             let reason = if protected && raw == "down" {
