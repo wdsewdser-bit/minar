@@ -182,6 +182,10 @@ fn args(profile: &Path, headed: bool) -> Vec<String> {
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-background-mode",
+            // No task asked for components and preinstalled extensions. With a new profile the browser fetches them at
+            // once, and it leaves the packages in the temp directory when it is ended meanwhile.
+            "--disable-component-update",
+            "--disable-default-apps",
             "--disable-features=msEdgeSidebarV2",
             "--window-size=1280,900",
         ]
