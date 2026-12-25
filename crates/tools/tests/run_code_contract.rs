@@ -555,7 +555,7 @@ fn unix_bash_auto_captures_output_and_times_out_background_child() {
     assert_eq!(out.value["ok"]["output"], "stdout\nstderr");
     assert_eq!(out.value["slow"]["status"], "timed_out");
     assert_eq!(out.value["slow"]["stdout"], "child-ready\n");
-    std::thread::sleep(Duration::from_secs(2));
+    thread::sleep(Duration::from_secs(2));
     assert!(!ws.join("escaped.txt").exists());
 }
 

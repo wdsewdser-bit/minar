@@ -6,7 +6,6 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use harness_types::ProviderError;
 
@@ -254,7 +253,7 @@ impl SystemClaudeBridgeRunner {
             if let Some(job) = &job {
                 // The reaper thread usually owns `Child`; confirm exit through the job.
                 let _ = job.terminate(1);
-                if !job.wait_until_empty(Duration::from_secs(2)) {
+                if !job.wait_until_empty(std::time::Duration::from_secs(2)) {
                     eprintln!("[claude-bridge {pid}] job still has processes after terminate");
                 }
             } else {

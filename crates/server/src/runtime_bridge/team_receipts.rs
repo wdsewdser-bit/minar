@@ -293,8 +293,8 @@ fi
         let receipt_job = ReceiptJob { store: store.clone(), child: child.into(), job: id.into() };
         let mut features = HarnessFeatures::vanilla_classic();
         features.targeted_verify = true;
-        let mut gw = harness_tools::ToolGateway::new(&root, store.clone(), features);
-        gw.attach_session(harness_types::WorkspaceId::new("isolated"), harness_types::SessionId::new(child));
+        let mut gw = ToolGateway::new(&root, store.clone(), features);
+        gw.attach_session(WorkspaceId::new("isolated"), SessionId::new(child));
         gw.set_pytest_bin(Some("./strict-pytest-fixture".into()));
         let frozen =
             json!({"require_exact":true,"cwd":".","targets":["test_owner.py::test_value"],"proof_paths":["impl.py"]});
@@ -330,7 +330,7 @@ fi
         assert!(run(&frozen).unwrap_err().to_string().contains("Frozen pytest fixture changed"));
         std::fs::write(root.join("pytest.ini"), "[pytest]\n").unwrap();
         assert_eq!(run(&frozen).unwrap().0["status"], "passed");
-        let shell = harness_tools::ToolGateway::new(&root, store.clone(), HarnessFeatures::vanilla_classic());
+        let shell = ToolGateway::new(&root, store.clone(), HarnessFeatures::vanilla_classic());
         for (cmd, still_current) in [("echo hello", true), ("echo note > more.txt", false)] {
             let execute = shell.prepare_bash_call(json!({"cmd":cmd}), None).unwrap();
             bash(Some(&receipt_job), &root, &json!({"cmd":cmd}), execute).unwrap();
