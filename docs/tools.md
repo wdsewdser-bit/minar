@@ -114,4 +114,20 @@ go. This is faster and cheaper, because the model does not have to be asked agai
 The program has no access of its own to files, commands or the network. It can only use the tools on this page, and every step needs the same permission as
 a single call.
 
+These names show up in such a program:
+
+| Name | What it does |
+|---|---|
+| `h.read`, `h.read_many` | Read a file, or several at once |
+| `h.grep`, `h.glob` | Search text, find files by name |
+| `h.edit`, `h.write`, `h.apply_patch` | Change files |
+| `h.bash`, `h.sh` | Run a command; `h.sh` returns less |
+| `h.daemon_start`, `h.daemon_logs`, `h.daemon_stop` | Start, watch and stop a background service |
+| `h.browser`, `h.image_gen` | Use the browser, create an image |
+| `h.verify_targets` | Run chosen tests |
+| `h.history`, `h.ledger` | Look up earlier parts of the session, read or change the ledger |
+| `h.subagent_wait` | Wait for subagents |
+
+The description that the model gets is in `crates/types/src/run_code_desc.md`.
+
 If you prefer single calls, choose `classic_tools` as `工具面模式` in the [settings](configuration.md#feature-switches).
