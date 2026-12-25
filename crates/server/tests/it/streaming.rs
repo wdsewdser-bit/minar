@@ -195,7 +195,7 @@ fn seven_streams_on_large_histories_read_only_their_new_events() {
         let msgs = server.dispatcher.poll(&mut sub).unwrap();
         assert!(!msgs.is_empty());
     }
-    let streamed = sub.metrics.rows_read;
+    let (streamed, asked_for) = (sub.metrics.rows_read, sub.metrics.rows_requested);
     assert_eq!(streamed - caught_up, 70, "a poll reads the new events, not the history before them");
 
     // The WebSocket polls on every tick, also when nothing happens.
@@ -203,7 +203,7 @@ fn seven_streams_on_large_histories_read_only_their_new_events() {
         let msgs = server.dispatcher.poll(&mut sub).unwrap();
         assert!(msgs.is_empty());
     }
-    assert_eq!(sub.metrics.rows_read, streamed, "an idle poll reads no events");
+    assert_eq!(sub.metrics.rows_requested, asked_for, "an idle poll sends no query for events");
 
     let ctx = harness_runtime::reconstruct_session_context_from_events(&store, &sessions[0]).unwrap();
     assert_eq!(ctx.completed_turns, 1);
