@@ -1,7 +1,7 @@
 import { Show } from "solid-js";
+import { serverText } from "../../i18n/serverText.ts";
 import { rich, t } from "../../i18n/translate.ts";
 import { formatElapsed } from "../../lib/format/time.ts";
-import { oneLanguage } from "../../lib/text.ts";
 import { formatThinkingTokensHint, THINKING } from "../runs/runStatus.ts";
 
 export interface RunWait {
@@ -23,7 +23,7 @@ export function RunStatus(props: { waiting: RunWait | null; idleNote?: string | 
             <span role="status" class="run-activity">
               {w().activity ?? THINKING}
               {formatThinkingTokensHint(w().activity ?? THINKING, w().thinkingTokens)}
-              {w().phase ? ` · ${oneLanguage(w().phase!)}` : ""}
+              {w().phase ? ` · ${serverText(w().phase!)}` : ""}
             </span>
             <span class="run-elapsed">
               {t("The turn has been running for {time}", { time: formatElapsed(w().seconds) })}

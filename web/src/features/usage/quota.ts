@@ -1,3 +1,4 @@
+import { serverText } from "../../i18n/serverText.ts";
 import { count, t } from "../../i18n/translate.ts";
 import type { CurrentProvider, QuotaBucketStatus, QuotaWindow } from "../../types.ts";
 
@@ -36,7 +37,7 @@ export function formatQuotaPool(qb: QuotaBucketStatus): string {
   const first = qb.windows[0];
   if (!first || first.used_percent === undefined)
     return t("The quota is not known (you can still chat): {reason}", {
-      reason: qb.unavailable_reason ?? t("no quota data yet"),
+      reason: serverText(qb.unavailable_reason ?? t("no quota data yet")),
     });
   return `${Math.round(first.used_percent)}%`;
 }

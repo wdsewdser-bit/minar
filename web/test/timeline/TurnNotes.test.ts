@@ -96,7 +96,7 @@ test("a warning stands above the steps of its turn, a failure below", () => {
   const events: DurableEvent[] = [
     runEvent(1, "input.enqueued", { input_id: "i1", message_id: "u1", role: "user", text: "开始长任务" }, ""),
     runEvent(2, "run.started", { input_ids: ["i1"] }, "r1"),
-    runEvent(3, "provider.warning", { code: "QUOTA_HIGH", message: "订阅额度提醒：5 小时额度已用 90%" }, "r1"),
+    runEvent(3, "provider.warning", { code: "QUOTA_HIGH", message: "Subscription: 5-hour quota 90.0% used." }, "r1"),
     runEvent(4, "message.part", { message_id: "a1", kind: "text", text: "正在持续输出正文内容" }, "r1"),
     runEvent(5, "run.finished", { status: "failed", reason: "upstream timeout at end" }, "r1"),
   ];
@@ -105,7 +105,7 @@ test("a warning stands above the steps of its turn, a failure below", () => {
       session: sessionWith(events, [{ message_id: "u1", role: "user", text: "开始长任务", created_at_ms: 100 }]),
     }),
   );
-  const iWarn = html.indexOf("订阅额度提醒：5 小时额度已用 90%");
+  const iWarn = html.indexOf("Subscription: 5-hour quota 90.0% used.");
   const iFlow = html.indexOf("正在持续输出正文内容");
   const iFail = html.indexOf("upstream timeout at end");
   assert.ok(
@@ -191,12 +191,18 @@ test("safety retries and a confirmed block are notes in the timeline", () => {
     nextEvent("message.finalized", { message_id: "u1", role: "user", text: "Do it" }, "r1"),
     nextEvent(
       "provider.warning",
-      { code: "SAFETY_BLOCK_RETRY", message: "回复被安全分类器拦截，正在自动重试（第 1 次） / Reply blocked" },
+      {
+        code: "SAFETY_BLOCK_RETRY",
+        message: "The reply was blocked by the safety classifier; that step was dropped and is tried again (attempt 1)",
+      },
       "r1",
     ),
     nextEvent(
       "provider.warning",
-      { code: "SAFETY_BLOCK_RETRY", message: "回复被安全分类器拦截，正在自动重试（第 2 次） / Reply blocked" },
+      {
+        code: "SAFETY_BLOCK_RETRY",
+        message: "The reply was blocked by the safety classifier; it is tried again in a new window (attempt 2)",
+      },
       "r1",
     ),
     nextEvent("run.finished", { status: "failed", reason: "safety_block: 请求涉及窃取凭据。" }, "r1"),
@@ -219,8 +225,8 @@ test("safety retries and a confirmed block are notes in the timeline", () => {
       onFeedback() {},
     }),
   );
-  assert.match(html, /回复被安全分类器拦截，正在自动重试（第 1 次）/);
-  assert.match(html, /回复被安全分类器拦截，正在自动重试（第 2 次）/);
+  assert.match(html, /that step was dropped and is tried again \(attempt 1\)/);
+  assert.match(html, /it is tried again in a new window \(attempt 2\)/);
   assert.match(html, /class="inline-note" role="status">Blocked, and the model confirms it: 请求涉及窃取凭据。/);
   assert.doesNotMatch(
     html,
@@ -236,7 +242,7 @@ test("safety retries that are used up show that the turn stopped", () => {
     nextEvent("message.finalized", { message_id: "u1", role: "user", text: "Do it" }, "r1"),
     nextEvent(
       "provider.warning",
-      { code: "SAFETY_BLOCK_RETRY_EXHAUSTED", message: "连续被拦截 4 次，已停止自动重试 / Blocked 4 times" },
+      { code: "SAFETY_BLOCK_RETRY_EXHAUSTED", message: "Blocked 4 times in a row; it is not tried again by itself" },
       "r1",
     ),
     nextEvent("run.finished", { status: "succeeded", reason: "succeeded" }, "r1"),
@@ -259,8 +265,7 @@ test("safety retries that are used up show that the turn stopped", () => {
       onFeedback() {},
     }),
   );
-  assert.match(html, /连续被拦截 4 次，已停止自动重试/);
-  assert.doesNotMatch(html, /Blocked 4 times/);
+  assert.match(html, /Blocked 4 times in a row; it is not tried again by itself/);
 });
 
 test("a report that failed says when it is tried again, until the next run starts", () => {

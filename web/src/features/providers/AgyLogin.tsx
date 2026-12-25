@@ -1,5 +1,6 @@
 import { createSignal, For, Show } from "solid-js";
 import { SettingsRow } from "../../components/SettingsCard.tsx";
+import { serverText } from "../../i18n/serverText.ts";
 import { rich, t } from "../../i18n/translate.ts";
 import {
   type AccountCardProps,
@@ -38,7 +39,9 @@ export function AgyLogin(props: AccountCardProps) {
   const loginState = () => pool.status()?.login_state ?? "idle";
   const state = () => {
     if (loginState() !== "idle")
-      return LOGIN_STATE[loginState()] ?? (loginState().replace(/^failed:\s*/, "") || t("The AGY login failed"));
+      return (
+        LOGIN_STATE[loginState()] ?? (serverText(loginState()).replace(/^failed:\s*/, "") || t("The AGY login failed"))
+      );
     return pool.status()?.accounts.length
       ? ""
       : t(

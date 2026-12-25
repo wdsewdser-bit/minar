@@ -145,7 +145,7 @@ impl ProviderPrefetchModel {
                 CallId::new(format!("prefetch-agent-{}", auth::random_secret().unwrap_or_else(|_| "0".into()))),
                 json!({
                     "brief": brief,
-                    "trigger_reason": "决策 API 判定需要预取，派发只读调查子代理",
+                    "trigger_reason": "The decision API asked for a prefetch",
                     "trigger": "prefetch",
                     "tier": "low",
                     "allow_write": false,

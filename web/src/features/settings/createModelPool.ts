@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, on } from "solid-js";
 import { t } from "../../i18n/translate.ts";
-import { errorText } from "../../lib/errors.ts";
+import { errorText, rawError } from "../../lib/errors.ts";
 import type { FieldDrafts } from "../../lib/fieldDrafts.ts";
 import {
   formatTokens,
@@ -41,7 +41,7 @@ export interface PoolLimit {
 
 /** The error of a change to a model, with what to do about it. */
 export function modelToggleError(err: unknown): string {
-  const raw = errorText(err);
+  const raw = rawError(err);
   const code = (err as { codeName?: string } | null)?.codeName ?? raw;
   if (/MODEL_TIER_BOUND/.test(code) || /MODEL_TIER_BOUND/.test(raw))
     return t(

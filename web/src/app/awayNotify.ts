@@ -1,3 +1,4 @@
+import { serverText } from "../i18n/serverText.ts";
 import { t } from "../i18n/translate.ts";
 import { wasInterrupted } from "../state/selectors.ts";
 import type { DurableEvent } from "../types.ts";
@@ -52,7 +53,9 @@ export function classifyAwayEvent(
 
     if (status === "failed" || status === "uncertain" || status === "error" || interrupted) {
       const detail =
-        reason && reason !== status && reason !== "failed" ? t(": {reason}", { reason: truncateText(reason, 60) }) : "";
+        reason && reason !== status && reason !== "failed"
+          ? t(": {reason}", { reason: truncateText(serverText(reason), 100) })
+          : "";
       const body =
         status === "uncertain" && !detail
           ? t("The state of the turn is unknown. Look at the details")
@@ -81,7 +84,7 @@ export function classifyAwayEvent(
     return {
       kind: "quota",
       sessionId,
-      body: truncateText(String(event.data.message ?? t("Your quota is almost used up")), 80),
+      body: truncateText(serverText(String(event.data.message ?? t("Your quota is almost used up"))), 120),
     };
   }
 

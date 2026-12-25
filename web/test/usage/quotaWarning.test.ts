@@ -13,7 +13,7 @@ const high = (seq: number, fields: Record<string, unknown> = {}) =>
     code: "QUOTA_HIGH",
     provider_id: "claude-bridge",
     quota_bucket_id: "claude:weekly",
-    message: "订阅额度提醒：5 小时额度已用 90.1%，已安排收尾，重置后将自动唤醒。",
+    message: "Subscription: 5-hour quota 90.1% used; the work wraps up now and wakes by itself after the reset.",
     window: "five_hour",
     used_percent: 90.1,
     reset_at_ms: HOUR,
@@ -137,11 +137,19 @@ test("a subagent on a quota the session does not use brings the warning with it"
 });
 
 test("the plan leaves out the reading but keeps everything else", () => {
+  const [warning] = quotaWarnings([high(2)]);
+  assert.equal(quotaWarningPlan(warning.message), "The work wraps up now and wakes by itself after the reset.");
+  assert.equal(quotaWarningPlan("Subscription: weekly quota 90.0% used."), "");
+  assert.equal(
+    quotaWarningPlan("Subscription: a direct branch: weekly quota 90.0% used."),
+    "A direct branch: weekly quota 90.0% used.",
+  );
+});
+
+test("the plan of a warning from before version 1.0 is in Chinese", () => {
   assert.equal(
     quotaWarningPlan("订阅额度提醒：5 小时额度已用 90.1%，已安排收尾，重置后将自动唤醒。"),
     "已安排收尾，重置后将自动唤醒。",
   );
   assert.equal(quotaWarningPlan("订阅额度提醒：周额度已用 90.0%。"), "");
-  const branch = "一个直属分支的5 小时额度已用 91.0%。";
-  assert.equal(quotaWarningPlan("订阅额度提醒：" + branch), branch);
 });

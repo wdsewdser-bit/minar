@@ -1,4 +1,4 @@
-import { errorText } from "../lib/errors.ts";
+import { rawError } from "../lib/errors.ts";
 import { randomUuid } from "../lib/uuid.ts";
 import type { Cursor, DurableEvent, InitializeResult, LiveBlock } from "../types.ts";
 import { type AuthProbeResult, probeAuthSession } from "./auth.ts";
@@ -214,7 +214,7 @@ export class HarnessRpcClient {
               }
               return;
             }
-            this.opts.onStatusChange?.("error", errorText(err));
+            this.opts.onStatusChange?.("error", rawError(err));
             if (!settled) {
               settled = true;
               reject(err);
@@ -505,7 +505,7 @@ export class HarnessRpcClient {
       this.compactBaseline = false;
     }
     this.feed.replayFailures++;
-    const detail = errorText(err);
+    const detail = rawError(err);
     this.opts.onStatusChange?.("error", detail);
     try {
       ws.close(4002, "frame decode error");

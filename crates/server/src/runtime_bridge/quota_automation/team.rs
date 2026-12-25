@@ -154,8 +154,9 @@ fn notice(runtime: &RuntimeService, branch: &Branch<'_>, ancestors: &[&str], win
                     (&producer, if own { &own_text } else { &branch_text }, sid),
                 )?;
                 let fact = tx.last_insert_rowid();
-                let whose = if own { "" } else { "a direct branch: " };
-                let mut warning = high_warning(&target, window, &format!("{whose}{}", window.reading()));
+                let reading = window.reading();
+                let message = if own { reading } else { format!("a direct branch: {reading}") };
+                let mut warning = high_warning(&target, window, &message);
                 if producer.is_none() && own && waits {
                     // Capture the actual recipient and cursor; a pending (unread)
                     // notice must not mark a completed task as quota-paused.

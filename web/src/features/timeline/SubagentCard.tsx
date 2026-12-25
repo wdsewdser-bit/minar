@@ -1,6 +1,7 @@
 import { Show, useContext } from "solid-js";
 import { AgentAvatar } from "../../components/AgentAvatar.tsx";
 import { Markdown } from "../../components/Markdown.tsx";
+import { serverText } from "../../i18n/serverText.ts";
 import { t } from "../../i18n/translate.ts";
 import { formatSubagentDuration } from "../../lib/format/time.ts";
 import { DeferredOutput } from "./DeferredOutput.tsx";
@@ -34,7 +35,7 @@ function SubagentBody(props: { tool: ToolData; onOpen?: () => void }) {
         <div class="subagent-section subagent-trigger">
           <strong>{t("Why it was started")}</strong>
           <Show when={props.tool.trigger_reason}>
-            <p>{String(props.tool.trigger_reason)}</p>
+            <p>{serverText(String(props.tool.trigger_reason))}</p>
           </Show>
           <Show when={props.tool.brief}>
             <details class="nested">
@@ -59,7 +60,7 @@ function SubagentBody(props: { tool: ToolData; onOpen?: () => void }) {
         {/* An answer is prose; a failure is shown as it was reported. */}
         <Show
           when={!failed() && answer() != null}
-          fallback={<pre>{String(answer() ?? t("Waiting for the result"))}</pre>}
+          fallback={<pre>{serverText(String(answer() ?? t("Waiting for the result")))}</pre>}
         >
           <div class="subagent-prose">
             <Markdown text={String(answer())} />
@@ -88,7 +89,7 @@ export function SubagentCard(props: { tool: ToolData; now: number }) {
     const { tool } = props;
     const report = text(dispatch()?.latest_report?.text);
     const said = isToolFailed(tool)
-      ? (text(tool.error) ?? text(dispatch()?.error) ?? text(tool.output))
+      ? text(serverText(text(tool.error) ?? text(dispatch()?.error) ?? text(tool.output) ?? ""))
       : isToolRunning(tool)
         ? report
         : (text(tool.summary) ?? report);

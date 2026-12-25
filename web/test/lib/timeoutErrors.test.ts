@@ -59,5 +59,16 @@ test("AGY timeout has a specific actionable error, not a generic provider hint",
     explainError("transport error: AGY_TIMEOUT: no output"),
     /AGY did not answer in time and the turn failed\. You can try again/,
   );
-  assert.equal(explainError("AGY 回合已提交；等待输出"), "AGY 回合已提交；等待输出");
+});
+test("a sentence of the server that says itself what happened is not replaced by a general hint", () => {
+  for (const sentence of [
+    "The connection check failed (HTTP 500); check the address, the key or the provider",
+    "The main provider connect is not available; b answers this turn with c",
+    "The warm-up could not connect",
+    "(The last turn was cancelled and is not finished.)",
+    "An earlier revert was interrupted. These files could not be restored and stay as they are: a.ts",
+    "Interrupted by a restart of the server; it can be tried again",
+    "The key is not valid or has expired (HTTP 401)",
+  ])
+    assert.equal(explainError(sentence), sentence);
 });

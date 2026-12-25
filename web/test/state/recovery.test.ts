@@ -5,6 +5,8 @@ import { reduceState } from "../../src/state/reducer.ts";
 import { backendNotices, createInitialState } from "../../src/state/selectors.ts";
 import { event } from "../helpers/events.ts";
 
+const RESTARTED = "Interrupted by a restart of the server; it can be tried again";
+
 test("expired approval removes only its own card; restart events reset the thinking run", () => {
   let s = createInitialState();
   for (const e of [
@@ -20,16 +22,18 @@ test("expired approval removes only its own card; restart events reset the think
   );
   assert.equal(s.notices.at(-1), "This request is no longer waiting");
   for (const e of [
-    event(4, "permission.resolved", { permission_id: "other", reason: "宿主重启中断，可重试" }),
-    { ...event(5, "run.finished", { status: "cancelled", reason: "宿主重启中断，可重试" }), run_id: "old" },
+    event(4, "permission.resolved", { permission_id: "other", reason: RESTARTED }),
+    { ...event(5, "run.finished", { status: "cancelled", reason: RESTARTED }), run_id: "old" },
   ])
     s = reduceState(s, { type: "event.received", event: e });
   assert.equal(s.sessions.s.activeRunId, null);
   assert.equal(s.sessions.s.pendingPermissions.length, 0);
-  assert.ok(backendNotices(s.sessions.s.events).includes("宿主重启中断，可重试"));
+  assert.ok(backendNotices(s.sessions.s.events).includes(RESTARTED));
 });
 test("a run cut short by a restart or a crashed session is reported, on the page and while away", () => {
-  for (const reason of ["宿主重启中断，可重试", "会话意外中断，可重试"]) {
+  const crashed = "The session was interrupted unexpectedly; it can be tried again";
+  const beforeVersion1 = ["宿主重启中断，可重试", "会话意外中断，可重试"];
+  for (const reason of [RESTARTED, crashed, ...beforeVersion1]) {
     const done = { ...event(1, "run.finished", { status: "cancelled", reason }), run_id: "r" };
     assert.deepEqual(backendNotices([done]), [reason]);
     assert.equal(classifyAwayEvent(done)?.kind, "failed", reason);

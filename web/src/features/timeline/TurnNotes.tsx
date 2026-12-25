@@ -1,5 +1,6 @@
 import { createMemo, For, Show } from "solid-js";
 import { ErrorNote } from "../../components/ErrorNote.tsx";
+import { serverText } from "../../i18n/serverText.ts";
 import { t } from "../../i18n/translate.ts";
 import { formatTime } from "../../lib/format/time.ts";
 import { blockerSummary, SAFETY_RETRY_CODES, safetyBlockReason } from "../../state/selectors.ts";
@@ -21,13 +22,14 @@ export function TurnNotes(props: {
   /** When the session tries again what failed in this turn. */
   nextTryMs?: number;
 }) {
-  const failure = createMemo(
-    () => props.events.find((e) => e.type === "run.finished" && e.data.status === "failed")?.data.reason,
-  );
+  const failure = createMemo(() => {
+    const end = props.events.find((e) => e.type === "run.finished" && e.data.status === "failed");
+    return serverText(String(end?.data.reason ?? ""));
+  });
   const safetyRetries = createMemo(() =>
     props.events
       .filter((e) => e.type === "provider.warning" && SAFETY_RETRY_CODES.has(String(e.data.code ?? "")))
-      .map((e) => String(e.data.message ?? "").split(" / ")[0]),
+      .map((e) => serverText(String(e.data.message ?? ""))),
   );
   const pausedRuns = createMemo(() => {
     const runs = props.events.filter(isQuotaWrapFinish).map((e) => e.run_id ?? String(e.data.run_id ?? ""));

@@ -1,8 +1,8 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { confirmDialog } from "../../components/ConfirmDialog.tsx";
 import { Icon } from "../../components/Icon.tsx";
+import { serverText } from "../../i18n/serverText.ts";
 import { t } from "../../i18n/translate.ts";
-import { oneLanguage } from "../../lib/text.ts";
 import type { ProviderSave, ProviderStatus } from "../../rpc/wire.ts";
 import type { ProviderDeleteResult } from "../../types.ts";
 import { ProviderCard } from "./ProviderCard.tsx";
@@ -69,7 +69,7 @@ export function ProviderList(props: {
       </div>
       <Show when={props.checkError}>
         <p class="inline-alert" role="alert">
-          {t("The check failed: {error}", { error: oneLanguage(props.checkError) })}
+          {t("The check failed: {error}", { error: serverText(props.checkError) })}
         </p>
       </Show>
       <div class="provider-list">

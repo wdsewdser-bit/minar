@@ -1,5 +1,6 @@
 import { For, Show } from "solid-js";
 import { Icon } from "../../components/Icon.tsx";
+import { serverText } from "../../i18n/serverText.ts";
 import { t } from "../../i18n/translate.ts";
 import { PATH_LABELS, prefetchReasonLabel, prefetchStages, prefetchSummary } from "./prefetch.ts";
 import type { ToolData } from "./toolCalls.ts";
@@ -63,10 +64,12 @@ export function PrefetchBody(props: { tool: ToolData }) {
         <Show when={autoOff()}>
           <dt>{t("Switched off")}</dt>
           <dd>
-            {String(
-              autoOff()!.reason ??
-                prefetchReasonLabel(autoOff()) ??
-                t("It cost more than it saved, so the decision API was switched off"),
+            {serverText(
+              String(
+                autoOff()!.reason ??
+                  prefetchReasonLabel(autoOff()) ??
+                  t("It cost more than it saved, so the decision API was switched off"),
+              ),
             )}
           </dd>
         </Show>

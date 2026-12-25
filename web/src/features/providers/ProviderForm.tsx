@@ -1,8 +1,8 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { Select } from "../../components/Select.tsx";
+import { serverText } from "../../i18n/serverText.ts";
 import { t } from "../../i18n/translate.ts";
 import { errorText } from "../../lib/errors.ts";
-import { oneLanguage } from "../../lib/text.ts";
 import {
   addCustomModel,
   KIND_OPTIONS,
@@ -215,7 +215,7 @@ export function ProviderForm(props: {
     setMsg(null);
     try {
       const saved = d();
-      const text = oneLanguage(await props.onSave(saved));
+      const text = serverText(await props.onSave(saved));
       const clean = { ...saved, key: "", keepKey: saved.keyMode === "direct" };
       setBaseline(clean);
       // Keep what was typed while the request was on its way.

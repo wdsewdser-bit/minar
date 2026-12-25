@@ -2,6 +2,7 @@ import { createMemo, createSignal, For, Show } from "solid-js";
 import { Fold } from "../../components/Fold.tsx";
 import { Icon } from "../../components/Icon.tsx";
 import { Markdown } from "../../components/Markdown.tsx";
+import { serverText } from "../../i18n/serverText.ts";
 import { count, t } from "../../i18n/translate.ts";
 import { errorText } from "../../lib/errors.ts";
 import { stateLabel, stateMark } from "../../lib/labels.ts";
@@ -137,7 +138,7 @@ export function ChildLog(props: {
       <Show when={props.data.terminalReason}>
         <div class="inline-alert" role="alert">
           <Icon name="alert" size={15} />
-          <div>{props.data.terminalReason}</div>
+          <div>{serverText(props.data.terminalReason!)}</div>
         </div>
       </Show>
       <Show when={empty()}>

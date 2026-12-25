@@ -236,7 +236,8 @@ fn take_fallback(registry: &ProviderRegistry, request: &mut PreparedRequest) -> 
     {
         return Ok(None);
     }
-    let reason = format!("The main provider {primary} is not available; {provider} / {alternative} answers this turn");
+    let reason =
+        format!("The main provider {primary} is not available; {provider} answers this turn with {alternative}");
     request.provider_id = ProviderId::new(provider);
     request.model_id = alternative;
     if let Ok(level) = parse_thinking(&thinking) {
