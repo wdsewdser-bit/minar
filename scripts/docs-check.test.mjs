@@ -157,6 +157,12 @@ test("headings, code, tables and code spans are the same in both languages", (t)
   assert.deepEqual(finding(["# 指南", "# 指南 `main`"]), ["docs/zh-CN/guide.md:5: `main` is not in docs/guide.md"]);
 });
 
+test("the texts of a diagram may be translated, its arrows may not differ", (t) => {
+  const diagram = (code) => ["`保存`", "`保存`\n\n```mermaid\n" + code + "\n```\n"];
+  assert.deepEqual(changed(t, diagram('A["Page"] -->|asks| B'), diagram('A["网页"] -->|询问| B')), []);
+  assert.match(changed(t, diagram('A["Page"] --> B'), diagram('B["网页"] --> A')).join(), /code block 1 does not fit/);
+});
+
 test("a page has one language", (t) => {
   assert.deepEqual(changed(t, ["Read ", "Read 先读 "]), ["docs/guide.md:5: Chinese text in an English page"]);
   assert.deepEqual(changed(t, undefined, ["先读", "This is a sentence that nobody has translated. 先读"]), [

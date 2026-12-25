@@ -183,6 +183,12 @@ const numbers = (text) => (text.match(/\d+(?:[.,:]\d+)*/g) ?? []).sort().join(" 
 /** A line of code without its comment, which may be translated. */
 const withoutComment = (line) => line.replace(/(^|\s)(#|\/\/)\s.*$/, "").trim();
 
+/** The code of a block without what may be translated: comments, and the texts of a diagram. */
+function untranslated({ language, code }) {
+  const strip = language === "mermaid" ? (line) => line.replace(/"[^"]*"|\|[^|]*\|/g, "").trim() : withoutComment;
+  return code.map(strip).filter(Boolean).join("\n");
+}
+
 /** Both pages have the same headings, code, tables and code spans in the same order. */
 function checkShape(repository, report) {
   for (const page of repository.files.filter(isEnglish)) {
@@ -199,7 +205,7 @@ function checkShape(repository, report) {
       report(chinese, right[what][at]?.line ?? 1, name + " " + (at + 1) + " does not fit " + place);
     };
     compare("headings", "heading", (heading) => heading.level);
-    compare("blocks", "code block", (block) => block.code.map(withoutComment).filter(Boolean).join("\n"));
+    compare("blocks", "code block", untranslated);
     compare("rows", "table row", (row) => numbers(row.text) + "|" + row.text.replaceAll("\\|", "").split("|").length);
     const only = (from, other) =>
       from.spans.filter((span) => !other.spans.some((candidate) => candidate.text === span.text));
