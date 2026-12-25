@@ -2,7 +2,7 @@
 //! context or of the route opens a new one.
 
 use super::*;
-use crate::bridge_mcp::CatalogOptions;
+use crate::bridge_mcp::{team::TeamNews, CatalogOptions};
 use harness_providers::tool_activity::ToolActivity;
 
 pub(super) async fn start(
@@ -26,8 +26,9 @@ pub(super) async fn start(
         .ok_or_else(|| ProviderError::CapabilityUnsupported { capability: "agy_bridge".to_owned() })?;
     let sid = step.ids.session.clone();
     let features = step.store().and_then(|store| session_features(store, &sid).ok().flatten()).unwrap_or_default();
-    let control = input_control.clone();
-    let (mcp_env, workspace) = pin_tools(&step, &mut request, &features, control, cancel.clone()).await?;
+    let news = team_news(&step, &mut request)?;
+    let turn = Turn { input_control: input_control.clone(), news: news.clone(), cancel: cancel.clone() };
+    let (mcp_env, workspace) = pin_tools(&step, &mut request, &features, turn).await?;
     let activity = mcp_env.tool_activity.clone();
     let conversation = go_on(&step, &agy, &mut request).await?;
 
@@ -56,6 +57,7 @@ pub(super) async fn start(
         )
         .await?;
     let events = end_for_input(events, input_control, activity, cancel);
+    let events = confirm_news(events, news);
     let resume_ref_of: backend_streams::ResumeRefOf =
         Arc::new(|raw: &str| Some(raw.trim().to_owned()).filter(|s| !s.is_empty()));
     let answer = step.cli_events(events, conversation.resume_ref, resume_ref_of, conversation.activation);
@@ -91,17 +93,51 @@ fn end_for_input(
     }))
 }
 
+/// Puts what the others of its Ultra team left for this session into the prompt. What they leave during the step goes out
+/// with the results of its tool calls.
+fn team_news(step: &Step, request: &mut PreparedRequest) -> StepResult<Option<Arc<TeamNews>>> {
+    let in_prompt = native_api::team_offer(step, request)?.map(|(through, _)| through);
+    let member = step.child.as_ref().is_some_and(|child| child.native_team);
+    let store = step.store().filter(|_| step.ultra_root || member);
+    Ok(store.map(|store| Arc::new(TeamNews::new(store.clone(), step.ids.session.clone(), in_prompt))))
+}
+
+/// Notes which news the model has read: a request that ends has read its prompt and every result before it.
+fn confirm_news(events: BackendStream, news: Option<Arc<TeamNews>>) -> BackendStream {
+    let Some(news) = news else { return events };
+    Box::pin(events.then(move |event| {
+        let news = Arc::clone(&news);
+        async move {
+            match &event {
+                Ok(BackendEvent::Model(ModelEvent::PartialUsage { .. })) => news.request_ended(false).await,
+                Ok(BackendEvent::Model(ModelEvent::Finished { finish_reason, .. })) if finish_reason == "stop" => {
+                    news.request_ended(true).await;
+                }
+                _ => {}
+            }
+            event
+        }
+    }))
+}
+
+/// What the calls of a turn need besides their tools.
+struct Turn {
+    input_control: Arc<harness_runtime::TurnInputControl>,
+    news: Option<Arc<TeamNews>>,
+    cancel: CancellationToken,
+}
+
 /// The tools of this turn as the MCP server of the tool offers them, and the workspace they work in.
 async fn pin_tools(
     step: &Step,
     request: &mut PreparedRequest,
     features: &HarnessFeatures,
-    input_control: Arc<harness_runtime::TurnInputControl>,
-    cancel: CancellationToken,
+    turn: Turn,
 ) -> StepResult<(AgyMcpSessionEnv, PathBuf)> {
     let protocol_error = |message| ProviderError::Protocol { message };
     let (sid, run, bridge_mcp) = (step.ids.session.clone(), step.ids.run.clone(), Arc::clone(&step.plan.bridge_mcp));
     let (endpoint, token, workspace) = bridge_mcp.session_env(&sid).map_err(protocol_error)?;
+    join_team(step);
     // A child has only the tools of its own list.
     let root = step.child.is_none();
     let options = CatalogOptions { effort: root, jobs: root, claude_sdk: false };
@@ -116,12 +152,26 @@ async fn pin_tools(
         tool_cancel: None,
         tool_activity: bridge_mcp.tool_activity(&sid),
         on_turn_tool_cancel: Some(Arc::new(move |tool_cancel| {
-            let control = Some(input_control.clone());
-            bridge_mcp.set_bridge_turn(&sid, run.clone(), &cancel, tool_cancel, control);
+            let control = Some(turn.input_control.clone());
+            bridge_mcp.set_bridge_turn(&sid, run.clone(), &turn.cancel, tool_cancel, control);
             bridge_mcp.set_bridge_window(&sid, window.clone());
+            bridge_mcp.set_team_news(&sid, turn.news.clone());
         })),
     };
     Ok((env, workspace))
+}
+
+/// Gives the root and the members of an Ultra team its tools, before the catalog of the step is made.
+fn join_team(step: &Step) {
+    let (sid, bridge_mcp) = (&step.ids.session, &step.plan.bridge_mcp);
+    let root = step.ultra_root;
+    let member = step.child.as_ref().is_some_and(|child| child.native_team);
+    let lead = step.child.as_ref().is_some_and(|child| child.team_lead);
+    bridge_mcp
+        .update_access(sid, |access| (access.team_root, access.team_child, access.team_lead) = (root, member, lead));
+    if root || member {
+        bridge_mcp.set_team_dispatcher(sid, &step.plan.dispatcher);
+    }
 }
 
 /// Goes on with the conversation of the session, or opens a new one that gets the earlier turns as text.

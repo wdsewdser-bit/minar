@@ -5,14 +5,15 @@ use super::*;
 /// Longer than the pause that ends a reply of the model.
 pub(super) const NEXT_REPLY: Duration = Duration::from_millis(700);
 
-struct Session {
-    f: Fixture,
-    mock: Arc<AgyMock>,
-    sid: String,
+/// A session whose model is on the command line.
+pub(super) struct Session {
+    pub(super) f: Fixture,
+    pub(super) mock: Arc<AgyMock>,
+    pub(super) sid: String,
 }
 
 /// A process that says `text` in one request of `tokens`, and then waits for its tools until somebody ends it.
-fn waits(conversation: &str, text: &str, tokens: u64) -> (Vec<String>, Duration) {
+pub(super) fn waits(conversation: &str, text: &str, tokens: u64) -> (Vec<String>, Duration) {
     let step = json!({"event":"step_update", "step_update":{
         "step_type":"agent_response", "state":"DONE", "step_index":0, "text_delta":text,
         "usage":{"input_tokens":tokens, "output_tokens":3, "cache_read_tokens":0, "thinking_tokens":1}
@@ -20,7 +21,7 @@ fn waits(conversation: &str, text: &str, tokens: u64) -> (Vec<String>, Duration)
     (vec![agy_init_line(conversation), step.to_string()], Duration::from_secs(120))
 }
 
-fn answers(conversation: &str, text: &str) -> (Vec<String>, Duration) {
+pub(super) fn answers(conversation: &str, text: &str) -> (Vec<String>, Duration) {
     (vec![agy_init_line(conversation), agy_result_line(conversation, text)], Duration::ZERO)
 }
 
@@ -37,7 +38,7 @@ fn progress(next_step: &str) -> Value {
 }
 
 impl Session {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let f = Fixture::new();
         let mock = Arc::new(AgyMock::new());
         install_agy(&f.service.registry, mock.clone());
@@ -45,7 +46,7 @@ impl Session {
         Self { f, mock, sid }
     }
 
-    async fn send(&self, id: &str, text: &str, processes: Vec<(Vec<String>, Duration)>) {
+    pub(super) async fn send(&self, id: &str, text: &str, processes: Vec<(Vec<String>, Duration)>) {
         for (lines, hold) in processes {
             self.mock.push(lines, hold);
         }
@@ -54,17 +55,23 @@ impl Session {
     }
 
     /// Waits until the model has sent `requests` requests since the session was created.
-    async fn asked(&self, requests: usize) {
+    pub(super) async fn asked(&self, requests: usize) {
         self.f.until("a request of the model", || self.f.events(&self.sid, "context.usage").len() >= requests).await;
     }
 
-    async fn call(&self, tool: &str, arguments: Value) -> Value {
-        let env = self.mock.env.lock().unwrap().last().cloned().unwrap();
+    pub(super) async fn call(&self, tool: &str, arguments: Value) -> Value {
+        let last = self.mock.call_count() - 1;
+        self.call_from(last, tool, arguments).await
+    }
+
+    /// Calls a tool as the `process`th process does.
+    pub(super) async fn call_from(&self, process: usize, tool: &str, arguments: Value) -> Value {
+        let env = self.mock.env.lock().unwrap()[process].clone();
         call_tool(&env, tool, arguments).await
     }
 
     /// Ends the turn as the user does.
-    async fn stop(&self) {
+    pub(super) async fn stop(&self) {
         let run = self.f.events(&self.sid, "run.started")[0]["run_id"].clone();
         let stop = json!({"session_id": self.sid, "run_id": run});
         self.f.service.turn_interrupt(&self.f.admin, command("stop", stop)).await.unwrap();

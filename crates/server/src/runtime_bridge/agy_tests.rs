@@ -9,6 +9,7 @@ mod children;
 mod conversation;
 mod gateway;
 mod rewind;
+mod team;
 mod windows;
 
 struct AgyScript {
@@ -22,7 +23,14 @@ pub(super) struct AgyMock {
     calls: Mutex<Vec<String>>,
     stdin: Mutex<Vec<String>>,
     env: Mutex<Vec<HashMap<String, String>>>,
+    started: Mutex<Vec<StartedProcess>>,
     killed: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// For a test that decides what a process says next.
+struct StartedProcess {
+    stdout: tokio::sync::mpsc::WeakUnboundedSender<String>,
+    ended: Arc<AtomicBool>,
 }
 
 impl AgyMock {
@@ -32,12 +40,25 @@ impl AgyMock {
             calls: Mutex::new(Vec::new()),
             stdin: Mutex::new(Vec::new()),
             env: Mutex::new(Vec::new()),
+            started: Mutex::new(Vec::new()),
             killed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
     pub(super) fn push(&self, lines: Vec<String>, hold: Duration) {
         self.scripts.lock().unwrap().push_back(AgyScript { lines, hold });
+    }
+
+    /// The `process`th process, which still runs, says one more line.
+    fn says(&self, process: usize, line: String) {
+        let stdout = self.started.lock().unwrap()[process].stdout.upgrade().expect("the process runs");
+        stdout.send(line).unwrap();
+    }
+
+    /// The `process`th process says its last line and exits.
+    fn ends_with(&self, process: usize, line: String) {
+        self.says(process, line);
+        self.started.lock().unwrap()[process].ended.store(true, Ordering::Release);
     }
 
     fn call_count(&self) -> usize {
@@ -113,6 +134,9 @@ impl AgyCommandRunner for AgyMock {
         let killed_hook = Arc::clone(&killed);
         let kill_counter = Arc::clone(&self.killed);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let ended = Arc::new(AtomicBool::new(false));
+        let started = StartedProcess { stdout: tx.downgrade(), ended: Arc::clone(&ended) };
+        self.started.lock().unwrap().push(started);
         std::thread::spawn(move || {
             for line in script.lines {
                 if killed_script.load(Ordering::Acquire) {
@@ -121,7 +145,8 @@ impl AgyCommandRunner for AgyMock {
                 let _ = tx.send(line);
             }
             let start = std::time::Instant::now();
-            while start.elapsed() < script.hold && !killed_script.load(Ordering::Acquire) {
+            let stops = || killed_script.load(Ordering::Acquire) || ended.load(Ordering::Acquire);
+            while start.elapsed() < script.hold && !stops() {
                 std::thread::sleep(Duration::from_millis(5));
             }
             let _ = done_tx.send(());
@@ -195,11 +220,19 @@ pub(super) fn register_mcp(registry: &ProviderRegistry, sid: &str) {
 
 /// Calls a tool the way the MCP server of a process does that was started with this environment.
 async fn call_tool(env: &HashMap<String, String>, tool: &str, arguments: Value) -> Value {
+    ask_server(env, "POST", json!({"name": tool, "arguments": arguments}).to_string()).await
+}
+
+/// The tools that the MCP server of such a process offers its model.
+async fn listed_tools(env: &HashMap<String, String>) -> Vec<Value> {
+    ask_server(env, "GET", String::new()).await["tools"].as_array().unwrap().clone()
+}
+
+async fn ask_server(env: &HashMap<String, String>, method: &str, body: String) -> Value {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let address = env["HARNESS_MCP_ENDPOINT"].trim_start_matches("http://").trim_end_matches("/mcp/tool");
-    let body = json!({"name": tool, "arguments": arguments}).to_string();
     let head = [
-        "POST /mcp/tool HTTP/1.1".to_owned(),
+        format!("{method} /mcp/tool HTTP/1.1"),
         format!("Host: {address}"),
         "Content-Type: application/json".to_owned(),
         format!("X-Harness-Mcp-Token: {}", env["HARNESS_MCP_TOKEN"]),

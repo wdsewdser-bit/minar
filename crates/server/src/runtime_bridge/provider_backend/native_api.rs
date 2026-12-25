@@ -89,7 +89,7 @@ pub(super) async fn start(
 
 /// Gives a member of an Ultra team what the others left for it. This can be the only request after a handoff, so nothing
 /// that waits may be left behind.
-fn team_offer(step: &Step, request: &mut PreparedRequest) -> StepResult<Option<(i64, Message)>> {
+pub(super) fn team_offer(step: &Step, request: &mut PreparedRequest) -> StepResult<Option<(i64, Message)>> {
     let sid = &step.ids.session;
     let member = step.child.as_ref().is_some_and(|child| child.native_team);
     let Some(store) = step.store().filter(|_| step.ultra_root || member) else {

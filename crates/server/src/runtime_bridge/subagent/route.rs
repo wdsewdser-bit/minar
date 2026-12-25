@@ -101,13 +101,13 @@ impl SessionToolRunner {
                 }
             }
         }
-        let takes_cards = runs_team_members(&route.registry, &route.provider_id);
+        let takes_cards = runs_team_members(&route.registry, &route.provider_id, &self.session_id);
         if let Some(provider) = card_provider {
             if *provider != route.provider_id {
                 return Err("Cannot change provider when resuming a team card; choose a tier on the original provider or dispatch fresh".into());
             }
             if !background || !takes_cards {
-                return Err("Resume a team card as a background SDK or native API child".into());
+                return Err("Resume a team card as a background child on the Claude SDK, AGY or a native API".into());
             }
         }
         let team_root = plan.ultra_root && route.registry.bridge_mcp().has_team_root(&self.session_id);
@@ -122,7 +122,7 @@ impl SessionToolRunner {
                 || (request.perspective.is_some() && kind != TeamKind::Review)
             {
                 return Err(
-                    "Team cards require a background fresh SDK or native API child; perspective requires kind:review"
+                    "Team cards require a background fresh child on the Claude SDK, AGY or a native API; perspective requires kind:review"
                         .into(),
                 );
             }
@@ -170,12 +170,14 @@ impl SessionToolRunner {
     }
 }
 
-/// Whether children of this provider can hold a team card: SDK and native API sessions, not a CLI.
-fn runs_team_members(registry: &ProviderRegistry, provider: &str) -> bool {
+/// Whether the children that `parent` starts on this provider can hold a team card. The command line of Claude and the
+/// gateway of AGY have no team tool.
+fn runs_team_members(registry: &ProviderRegistry, provider: &str, parent: &str) -> bool {
     use harness_types::ChannelKind;
-    registry.get_provider(provider).is_some_and(|entry| match registry.channel_of(&entry.kind, None) {
+    registry.get_provider(provider).is_some_and(|entry| match registry.channel_of(&entry.kind, Some(parent)) {
         ChannelKind::ClaudeSdk => registry.claude_bridge().is_some(),
-        ChannelKind::ClaudeInteractive | ChannelKind::AgyCli | ChannelKind::AgyGateway => false,
+        ChannelKind::AgyCli => registry.agy_bridge().is_some(),
+        ChannelKind::ClaudeInteractive | ChannelKind::AgyGateway => false,
         ChannelKind::Anthropic | ChannelKind::Responses | ChannelKind::Chat | ChannelKind::ChatGpt => {
             entry.provider.is_some()
         }

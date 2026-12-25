@@ -219,7 +219,9 @@ impl SessionToolRunner {
             return subagent_error(error);
         }
         if input.get("team_card").is_some() && input["background"] == false {
-            return subagent_error("Team cards require a background fresh SDK or native API child");
+            return subagent_error(
+                "Team cards require a background fresh child on the Claude SDK, AGY or a native API",
+            );
         }
         match input.get("background") {
             Some(Value::Bool(false)) => {

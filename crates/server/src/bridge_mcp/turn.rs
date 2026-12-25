@@ -24,6 +24,7 @@ impl BridgeMcpServer {
             reg.turn_jobs = Some(Arc::new(jobs.with_keeper_bash(reg.access.keeper_bash_enabled)));
             reg.window = None;
             reg.api_window = None;
+            reg.team_news = None;
         });
     }
 
@@ -60,6 +61,7 @@ impl BridgeMcpServer {
             reg.turn_cancel.lock().expect("turn_cancel").cancel();
             reg.window = None;
             reg.api_window = None;
+            reg.team_news = None;
             reg.turn_jobs = None;
         }
     }

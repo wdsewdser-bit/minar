@@ -9,6 +9,9 @@ use harness_store::{team, Store, StoreError};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+mod news;
+pub(crate) use news::TeamNews;
+
 pub(crate) fn ultra_enabled(store: &Store, sid: &str) -> bool {
     store.read_with(|db| Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND json_type(settings_json,'$.ultra')='true' AND COALESCE(json_extract(features_json,'$.enable_subagents'),1)<>0)",
