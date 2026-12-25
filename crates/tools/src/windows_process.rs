@@ -98,6 +98,29 @@ fn a_command_that_has_ended_is_complete_even_after_the_deadline() {
     assert_eq!((outcome.status, outcome.exit_code), (ProcessTreeStatus::Completed, Some(7)));
 }
 
+/// On a busy machine the reader may get its first turn after the command has ended and reading was stopped.
+#[test]
+fn a_reader_that_is_told_to_stop_first_returns_what_was_written() {
+    let (reader, mut writer) = io::pipe().unwrap();
+    writer.write_all(b"the end").unwrap();
+    let stop = AtomicBool::new(true);
+    let mut text = String::new();
+    OutputPipe::new(reader, &stop, true).read_to_string(&mut text).unwrap();
+    assert_eq!(text, "the end");
+    drop(writer);
+}
+
+#[test]
+fn a_process_that_never_stops_writing_does_not_hold_the_reader() {
+    let (reader, mut writer) = io::pipe().unwrap();
+    let endless = std::thread::spawn(move || while writer.write_all(&[b'x'; 4096]).is_ok() {});
+    let stop = AtomicBool::new(true);
+    let mut data = Vec::new();
+    OutputPipe::new(reader, &stop, true).read_to_end(&mut data).unwrap();
+    assert!(data.len() <= PIPE_CAPACITY, "{}", data.len());
+    endless.join().unwrap();
+}
+
 /// 可注入的 Windows Job Object 加入接口（用于测试模拟父 Job 限制导致加入失败时的降级路径）。
 /// Injectable Job Object assignment trait (enables testing fallback when nested-job assignment fails).
 pub trait JobAssigner: Send + Sync {
@@ -201,19 +224,69 @@ pub struct ProcessTreeOutcome {
     pub root_pid: u32,
 }
 
-pub(crate) fn read_pipe_bounded_with_cancel<R: Read>(
-    mut pipe: R,
+#[cfg(unix)]
+use std::os::fd::AsRawFd as RawPipe;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle as RawPipe;
+
+/// The most a pipe holds. What comes after that, once the reader has been told to stop, was written later.
+const PIPE_CAPACITY: usize = 64 * 1024;
+const PIPE_POLL: Duration = Duration::from_millis(5);
+/// How long a reader that was told to stop may take, also when the machine is busy.
+const STOP_READING_LIMIT: Duration = Duration::from_secs(1);
+/// How long a finished command waits for pipes that a process it left behind may hold open.
+const OPEN_PIPE_LIMIT: Duration = Duration::from_millis(150);
+
+/// One output stream of a command, read until its end or until `cancelled`.
+struct OutputPipe<'a, R> {
+    pipe: R,
+    cancelled: &'a AtomicBool,
+    /// A process that the command left behind may keep the other end open for hours: look instead of waiting.
+    poll: bool,
+    left_after_cancel: usize,
+}
+
+impl<'a, R: Read + RawPipe> OutputPipe<'a, R> {
+    fn new(pipe: R, cancelled: &'a AtomicBool, poll: bool) -> Self {
+        Self { pipe, cancelled, poll, left_after_cancel: PIPE_CAPACITY }
+    }
+}
+
+impl<R: Read + RawPipe> Read for OutputPipe<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.poll {
+            return if self.cancelled.load(Ordering::Acquire) { Ok(0) } else { self.pipe.read(buf) };
+        }
+        loop {
+            // A reader that comes late (a busy machine) still returns what the command had written before it ended.
+            let cancelled = self.cancelled.load(Ordering::Acquire);
+            let len = if cancelled { buf.len().min(self.left_after_cancel) } else { buf.len() };
+            if len == 0 {
+                return Ok(0);
+            }
+            match read_available(&mut self.pipe, &mut buf[..len])? {
+                Some(n) => {
+                    if cancelled {
+                        self.left_after_cancel -= n;
+                    }
+                    return Ok(n);
+                }
+                None if cancelled => return Ok(0),
+                None => std::thread::sleep(PIPE_POLL),
+            }
+        }
+    }
+}
+
+/// Read a stream to its end; keep `max_bytes` of it and drain the rest, or the command would block.
+fn read_output(
+    pipe: &mut impl Read,
     max_bytes: usize,
-    cancelled: &AtomicBool,
-    handle_slot: &Mutex<Option<usize>>,
     progress: Option<crate::jobs::JobOutputTail>,
     capture: &Mutex<crate::output_limit::Capture>,
 ) {
     let mut buf = [0u8; 8192];
     loop {
-        if cancelled.load(Ordering::Acquire) {
-            break;
-        }
         match pipe.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -222,15 +295,10 @@ pub(crate) fn read_pipe_bounded_with_cancel<R: Read>(
                 }
                 capture.lock().unwrap().push(&buf[..n], max_bytes);
             }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => break,
         }
     }
-    // 必须在关闭 pipe 之前清除原始句柄，彻底消除 CancelIoEx 碰到句柄复用的窗口。
-    // Clear raw handle before dropping pipe so CancelIoEx can never touch a recycled handle.
-    if let Ok(mut guard) = handle_slot.lock() {
-        *guard = None;
-    }
-    drop(pipe);
 }
 
 #[cfg(windows)]
@@ -751,18 +819,13 @@ mod win_impl {
             let c_flag = Arc::clone(&cancelled);
             let slot = Arc::clone(&handle_slot);
             let join = std::thread::spawn(move || {
-                if poll {
-                    read_pipe_bounded_with_cancel(
-                        PollPipe(pipe, c_flag.clone()),
-                        max_bytes,
-                        &c_flag,
-                        &slot,
-                        progress,
-                        &sink,
-                    )
-                } else {
-                    read_pipe_bounded_with_cancel(pipe, max_bytes, &c_flag, &slot, progress, &sink)
-                };
+                let mut pipe = OutputPipe::new(pipe, &c_flag, poll);
+                read_output(&mut pipe, max_bytes, progress, &sink);
+                // Before the pipe closes: CancelIoEx must never reach a handle that belongs to somebody else by then.
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = None;
+                }
+                drop(pipe);
                 let _ = tx.send(());
             });
 
@@ -784,23 +847,36 @@ mod win_impl {
             std::mem::take(&mut *self.capture.lock().unwrap()).finish(self.cap)
         }
 
-        pub(crate) fn collect_until(mut self, deadline: Instant) -> Result<(Vec<u8>, bool), Self> {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if let Ok(()) = self.rx.recv_timeout(rem) {
-                if let Some(j) = self.join.take() {
-                    let _ = j.join();
+        fn has_ended_by(&self, deadline: Instant) -> bool {
+            // Disconnected: the thread has panicked, which is an end as well.
+            self.rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                != Err(mpsc::RecvTimeoutError::Timeout)
+        }
+
+        /// The captured output, once the stream has ended. A stream that is still open at `deadline` gets the time
+        /// that `more_time` allows; after that the reader is told to stop. `Err`: the reader is stuck.
+        pub(crate) fn collect_until(
+            mut self,
+            deadline: Instant,
+            more_time: impl FnOnce() -> Option<Instant>,
+        ) -> Result<(Vec<u8>, bool), Self> {
+            if !self.has_ended_by(deadline) && !more_time().is_some_and(|later| self.has_ended_by(later)) {
+                let limit = Instant::now() + STOP_READING_LIMIT;
+                loop {
+                    // More than once: a read that begins just after the call is not cancelled by it.
+                    self.cancel_io();
+                    if self.has_ended_by(Instant::now() + 10 * PIPE_POLL) {
+                        break;
+                    }
+                    if Instant::now() >= limit {
+                        return Err(self);
+                    }
                 }
-                return Ok(self.snapshot());
             }
-            // 到期仍未结束，主动取消 I/O 并给极短宽限等待读线程退出 / Cancel I/O on deadline and grant short grace.
-            self.cancel_io();
-            if let Ok(()) = self.rx.recv_timeout(Duration::from_millis(60)) {
-                if let Some(j) = self.join.take() {
-                    let _ = j.join();
-                }
-                return Ok(self.snapshot());
+            if let Some(thread) = self.join.take() {
+                let _ = thread.join();
             }
-            Err(self)
+            Ok(self.snapshot())
         }
     }
 
@@ -851,19 +927,6 @@ mod win_impl {
             return Ok(None);
         }
         pipe.read(&mut buf[..len]).map(Some)
-    }
-
-    struct PollPipe<R>(R, Arc<AtomicBool>);
-    impl<R: Read + AsRawHandle> Read for PollPipe<R> {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            while !self.1.load(Ordering::Acquire) {
-                if let Some(n) = read_available(&mut self.0, buf)? {
-                    return Ok(n);
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Ok(0)
-        }
     }
 
     /// 带可注入钩子的安全派生：先挂起创建 -> 尝试绑入 Job（失败则降级 ToolHelp + 告警，不致命退出）
@@ -1209,12 +1272,10 @@ mod win_impl {
 
         // 统一有界清理阶段：绝不无限 wait/join。
         let degraded_toolhelp = job.is_none();
-        let cleanup_deadline = Instant::now()
-            + if config.background.is_some() && outcome_status == ProcessTreeStatus::Completed {
-                config.cleanup_timeout.min(Duration::from_millis(150))
-            } else {
-                config.cleanup_timeout
-            };
+        let may_leave_processes = config.background.is_some() && outcome_status == ProcessTreeStatus::Completed;
+        let cleanup_started = Instant::now();
+        let cleanup_deadline = cleanup_started
+            + if may_leave_processes { config.cleanup_timeout.min(OPEN_PIPE_LIMIT) } else { config.cleanup_timeout };
         let mut cleanup_incomplete = false;
         let mut reaper_needed = false;
         let exit_status;
@@ -1259,28 +1320,23 @@ mod win_impl {
             }
         }
 
-        let (raw_stdout, stdout_truncated, leftover_stdout) = match stdout_pipe {
-            Some(p) => match p.collect_until(cleanup_deadline) {
-                Ok((raw, trunc)) => (raw, trunc, None),
-                Err(pending) => {
+        // With nobody left to hold the pipes open, the rest of the output only has to be read.
+        let more_time = || {
+            let nobody_left = job.as_ref().is_some_and(|job| job.wait_until_empty(Duration::ZERO));
+            (may_leave_processes && nobody_left).then_some(cleanup_started + config.cleanup_timeout)
+        };
+        let mut collect =
+            |pipe: Option<PipeReaderHandle>| match pipe.map(|p| p.collect_until(cleanup_deadline, more_time)) {
+                None => (Vec::new(), false, None),
+                Some(Ok((raw, truncated))) => (raw, truncated, None),
+                Some(Err(stuck)) => {
                     cleanup_incomplete = true;
                     reaper_needed = true;
-                    (pending.snapshot().0, true, Some(pending))
+                    (stuck.snapshot().0, true, Some(stuck))
                 }
-            },
-            None => (Vec::new(), false, None),
-        };
-        let (raw_stderr, stderr_truncated, leftover_stderr) = match stderr_pipe {
-            Some(p) => match p.collect_until(cleanup_deadline) {
-                Ok((raw, trunc)) => (raw, trunc, None),
-                Err(pending) => {
-                    cleanup_incomplete = true;
-                    reaper_needed = true;
-                    (pending.snapshot().0, true, Some(pending))
-                }
-            },
-            None => (Vec::new(), false, None),
-        };
+            };
+        let (raw_stdout, stdout_truncated, leftover_stdout) = collect(stdout_pipe);
+        let (raw_stderr, stderr_truncated, leftover_stderr) = collect(stderr_pipe);
 
         if outcome_status == ProcessTreeStatus::Completed && config.background.is_some() && cancel.is_cancelled() {
             outcome_status = ProcessTreeStatus::Cancelled;
@@ -1472,9 +1528,13 @@ mod unix_impl {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
     pub fn read_available(pipe: &mut (impl Read + std::os::fd::AsRawFd), buf: &mut [u8]) -> io::Result<Option<usize>> {
-        use std::os::raw::{c_short, c_ulong};
+        use std::os::raw::c_short;
+        #[cfg(target_os = "linux")]
+        type PipeCount = std::os::raw::c_ulong;
+        #[cfg(not(target_os = "linux"))]
+        type PipeCount = std::os::raw::c_uint;
+        const POLLIN: c_short = 1;
         #[repr(C)]
         struct PollFd {
             fd: c_int,
@@ -1482,11 +1542,11 @@ mod unix_impl {
             revents: c_short,
         }
         extern "C" {
-            fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+            fn poll(fds: *mut PollFd, nfds: PipeCount, timeout: c_int) -> c_int;
         }
-        let mut fd = PollFd { fd: pipe.as_raw_fd(), events: 1, revents: 0 }; // POLLIN
-                                                                             // SAFETY: fd is a valid pollfd for the duration of this call. With a single reader,
-                                                                             // readiness (including HUP) cannot be consumed by another read on this pipe.
+        let mut fd = PollFd { fd: pipe.as_raw_fd(), events: POLLIN, revents: 0 };
+        // SAFETY: fd is a valid pollfd for the duration of this call. With a single reader,
+        // readiness (including HUP) cannot be consumed by another read on this pipe.
         match unsafe { poll(&mut fd, 1, 0) } {
             0 => Ok(None),
             -1 => match io::Error::last_os_error() {
@@ -1497,19 +1557,25 @@ mod unix_impl {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    struct CancellablePipe<'a, R>(R, &'a AtomicBool);
+    struct OutputReader {
+        thread: JoinHandle<()>,
+        capture: Arc<Mutex<crate::output_limit::Capture>>,
+    }
 
-    #[cfg(target_os = "linux")]
-    impl<R: Read + std::os::fd::AsRawFd> Read for CancellablePipe<'_, R> {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            while !self.1.load(Ordering::Acquire) {
-                if let Some(n) = read_available(&mut self.0, buf)? {
-                    return Ok(n);
-                }
-                std::thread::sleep(WAIT_POLL);
-            }
-            Ok(0)
+    impl OutputReader {
+        fn spawn(
+            pipe: impl Read + std::os::fd::AsRawFd + Send + 'static,
+            config: &ProcessTreeRunConfig,
+            cancelled: &Arc<AtomicBool>,
+            progress: Option<crate::jobs::JobOutputTail>,
+        ) -> Self {
+            let (poll, max_bytes) = (config.background.is_some(), config.max_capture_bytes);
+            let capture = Arc::new(Mutex::new(crate::output_limit::Capture::default()));
+            let (sink, cancelled) = (Arc::clone(&capture), Arc::clone(cancelled));
+            let thread = std::thread::spawn(move || {
+                read_output(&mut OutputPipe::new(pipe, &cancelled, poll), max_bytes, progress, &sink)
+            });
+            Self { thread, capture }
         }
     }
 
@@ -1641,7 +1707,7 @@ mod unix_impl {
 
     pub fn run_command_in_job(
         mut cmd: Command,
-        config: ProcessTreeRunConfig,
+        mut config: ProcessTreeRunConfig,
         cancel: &CancelToken,
         on_pid: Option<&dyn Fn(u32)>,
     ) -> io::Result<ProcessTreeOutcome> {
@@ -1697,7 +1763,7 @@ mod unix_impl {
             cb(root_pid);
         }
 
-        if let Some(bytes) = config.stdin_bytes {
+        if let Some(bytes) = config.stdin_bytes.take() {
             if let Some(mut stdin) = child.stdin.take() {
                 std::thread::spawn(move || {
                     let _ = stdin.write_all(&bytes);
@@ -1706,54 +1772,9 @@ mod unix_impl {
         }
         let max_bytes = config.max_capture_bytes;
         let cancelled = Arc::new(AtomicBool::new(false));
-        let slot_out = Arc::new(Mutex::new(None));
-        let slot_err = Arc::new(Mutex::new(None));
-        let out_capture = Arc::new(Mutex::new(crate::output_limit::Capture::default()));
-        let stdout_handle = child.stdout.take().map(|pipe| {
-            let sink = out_capture.clone();
-            let c = Arc::clone(&cancelled);
-            let s = Arc::clone(&slot_out);
-            let progress = cancel.job_output.clone();
-            let background = cfg!(target_os = "linux") && config.background.is_some();
-            std::thread::spawn(move || {
-                #[cfg(target_os = "linux")]
-                if background {
-                    return read_pipe_bounded_with_cancel(
-                        CancellablePipe(pipe, &c),
-                        max_bytes,
-                        &c,
-                        &s,
-                        progress,
-                        &sink,
-                    );
-                }
-                let _ = background;
-                read_pipe_bounded_with_cancel(pipe, max_bytes, &c, &s, progress, &sink)
-            })
-        });
-        let err_capture = Arc::new(Mutex::new(crate::output_limit::Capture::default()));
-        let stderr_handle = child.stderr.take().map(|pipe| {
-            let sink = err_capture.clone();
-            let c = Arc::clone(&cancelled);
-            let s = Arc::clone(&slot_err);
-            let progress = cancel.job_output.clone();
-            let background = cfg!(target_os = "linux") && config.background.is_some();
-            std::thread::spawn(move || {
-                #[cfg(target_os = "linux")]
-                if background {
-                    return read_pipe_bounded_with_cancel(
-                        CancellablePipe(pipe, &c),
-                        max_bytes,
-                        &c,
-                        &s,
-                        progress,
-                        &sink,
-                    );
-                }
-                let _ = background;
-                read_pipe_bounded_with_cancel(pipe, max_bytes, &c, &s, progress, &sink)
-            })
-        });
+        let progress = || cancel.job_output.clone();
+        let stdout = child.stdout.take().map(|pipe| OutputReader::spawn(pipe, &config, &cancelled, progress()));
+        let stderr = child.stderr.take().map(|pipe| OutputReader::spawn(pipe, &config, &cancelled, progress()));
 
         let (mut status, mut exit_status) = loop {
             if cancel.is_cancelled() {
@@ -1771,8 +1792,9 @@ mod unix_impl {
         };
         let keeping =
             cfg!(target_os = "linux") && config.background.is_some() && status == ProcessTreeStatus::Completed;
-        let mut cleanup_deadline = Instant::now()
-            + if keeping { config.cleanup_timeout.min(Duration::from_millis(150)) } else { config.cleanup_timeout };
+        let cleanup_started = Instant::now();
+        let mut cleanup_deadline = cleanup_started
+            + if keeping { config.cleanup_timeout.min(OPEN_PIPE_LIMIT) } else { config.cleanup_timeout };
         let mut cleanup_incomplete = !keeping && job.terminate(1).is_err();
         if exit_status.is_none() {
             let _ = child.kill();
@@ -1783,32 +1805,38 @@ mod unix_impl {
         }
 
         if keeping {
-            // Stop reading without killing descendants that still have the write ends open.
-            let pending = || {
-                stdout_handle.as_ref().is_some_and(|h| !h.is_finished())
-                    || stderr_handle.as_ref().is_some_and(|h| !h.is_finished())
-            };
-            while pending() && !cancel.is_cancelled() && Instant::now() < cleanup_deadline {
-                std::thread::sleep(WAIT_POLL.min(cleanup_deadline.saturating_duration_since(Instant::now())));
+            let pending = || [&stdout, &stderr].into_iter().flatten().any(|reader| !reader.thread.is_finished());
+            while pending() && !cancel.is_cancelled() {
+                let remaining = cleanup_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    // With nobody left to hold the pipes open, the rest of the output only has to be read.
+                    let later = cleanup_started + config.cleanup_timeout;
+                    if cleanup_deadline == later || !job.wait_until_empty(Duration::ZERO) {
+                        break;
+                    }
+                    cleanup_deadline = later;
+                }
+                std::thread::sleep(WAIT_POLL.min(remaining));
             }
             if pending() {
-                cleanup_incomplete = true;
+                // Stop reading without killing the processes that still have the write ends open.
                 cancelled.store(true, Ordering::Release);
-                cleanup_deadline = Instant::now() + 2 * WAIT_POLL;
+                cleanup_deadline = Instant::now() + STOP_READING_LIMIT;
             }
         }
 
-        let mut collect = |reader: Option<JoinHandle<()>>, capture: Arc<Mutex<crate::output_limit::Capture>>| {
-            let pending = reader.is_some_and(|r| join_until(r, cleanup_deadline).is_none());
-            if pending {
+        let mut collect = |reader: Option<OutputReader>| {
+            let Some(OutputReader { thread, capture }) = reader else { return (Vec::new(), false) };
+            let stuck = join_until(thread, cleanup_deadline).is_none();
+            if stuck {
                 cleanup_incomplete = true;
                 cancelled.store(true, Ordering::Release);
             }
             let (data, truncated) = std::mem::take(&mut *capture.lock().unwrap()).finish(max_bytes);
-            (data, truncated || pending)
+            (data, truncated || stuck)
         };
-        let (raw_stdout, stdout_truncated) = collect(stdout_handle, out_capture);
-        let (raw_stderr, stderr_truncated) = collect(stderr_handle, err_capture);
+        let (raw_stdout, stdout_truncated) = collect(stdout);
+        let (raw_stderr, stderr_truncated) = collect(stderr);
         let mut warnings = Vec::new();
         if keeping {
             #[cfg(target_os = "linux")]
@@ -1864,7 +1892,7 @@ pub(crate) use win_impl::{
 
 #[cfg(target_os = "linux")]
 pub(crate) use unix_impl::kill_background_group;
-#[cfg(target_os = "linux")]
+#[cfg(not(windows))]
 pub use unix_impl::read_available;
 #[cfg(not(windows))]
 pub(crate) use unix_impl::{bounded_wait_child, join_until, spawn_reaper_thread};
