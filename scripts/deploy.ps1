@@ -458,26 +458,6 @@ function FormatByteSize([long]$Bytes) {
     if ($Bytes -ge 1KB) { return ('{0:N2} KB' -f ($Bytes / 1KB)) }
     return "$Bytes B"
 }
-function GetDirectorySizeBytes([string]$Path) {
-    if (!(Test-Path -LiteralPath $Path)) { return [long]0 }
-    [long]$total = 0
-    $stack = New-Object 'System.Collections.Generic.Stack[IO.DirectoryInfo]'
-    $stack.Push((New-Object IO.DirectoryInfo($Path)))
-    while ($stack.Count -gt 0) {
-        $dir = $stack.Pop()
-        foreach ($file in $dir.EnumerateFiles()) {
-            if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
-                $total += $file.Length
-            }
-        }
-        foreach ($sub in $dir.EnumerateDirectories()) {
-            if (($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
-                $stack.Push($sub)
-            }
-        }
-    }
-    return $total
-}
 function ResolveBackupRoot([string]$HomePath, [string]$ConfiguredRoot = $env:HARNESS_DEPLOY_BACKUP_ROOT, [switch]$CreateIfMissing) {
     $candidate = if ($ConfiguredRoot -and $ConfiguredRoot.Trim()) { $ConfiguredRoot.Trim() } else { Join-Path $HomePath 'backups' }
     $candidate = [IO.Path]::GetFullPath($candidate)
@@ -588,21 +568,19 @@ function CheckRollbackTarget($Desc) {
 }
 # Pin before the candidate can touch data. Leave unresolved failures pinned
 # until an operator has reconciled any newer writes (docs/deploy-recovery.md).
-function PrepareRecoveryPoint([string]$Snapshot, [int]$Seconds, [bool]$Explicit) {
+function PrepareRecoveryPoint([string]$Snapshot) {
     $before = Join-Path $Snapshot 'pre-stop/data/database.sqlite'
     if (!(Test-Path -LiteralPath $before -PathType Leaf)) {
         if (Test-Path -LiteralPath (Join-Path $HarnessHome 'data/database.sqlite')) {
             throw 'Missing pre-migration SQLite snapshot; no process stopped'
         }
-        return $Seconds
+        return
     }
     $info = & node (Join-Path $Repo 'scripts/deploy-db-check.mjs') $before
     if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect pre-stop database; no process stopped' }
     $db = $info | ConvertFrom-Json
-    if ($db.pendingRebuild -and !$Explicit) { $Seconds = [Math]::Max($Seconds,600) }
-    Log "Snapshot: $($db.bytes) bytes, schema $($db.version); pre-0032=$($db.pendingRebuild); cold health deadline = $Seconds s"
+    Log "Snapshot: $($db.bytes) bytes, schema $($db.version)"
     [IO.File]::WriteAllText((Join-Path $Snapshot 'RECOVERY_REQUIRED'), 'See docs/deploy-recovery.md before removing this marker.')
-    return $Seconds
 }
 function CompleteRecoveryPoint([string]$Snapshot) {
     if (!$Snapshot) { return }   # no backup was taken for this run
@@ -1229,7 +1207,7 @@ try {
         $Backup = $null
         throw
     }
-    $SmokeTimeoutSeconds = PrepareRecoveryPoint $Backup $SmokeTimeoutSeconds ($PSBoundParameters.ContainsKey('SmokeTimeoutSeconds'))
+    PrepareRecoveryPoint $Backup
     }
     # A new run may have started during the backup; do not enter rollback on refusal.
     if ($BackupNeeded) { Wait-DeployIdle $owner 0 }

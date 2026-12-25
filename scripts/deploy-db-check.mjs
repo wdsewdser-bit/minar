@@ -10,7 +10,7 @@ try {
   const version = hasLedger
     ? db.prepare("SELECT coalesce(max(version),0) AS version FROM schema_migration").get().version
     : 0;
-  console.log(JSON.stringify({ version, bytes: statSync(file).size, pendingRebuild: version < 32 }));
+  console.log(JSON.stringify({ version, bytes: statSync(file).size }));
 } finally {
   db.close();
 }
