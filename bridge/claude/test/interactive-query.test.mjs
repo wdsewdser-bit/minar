@@ -622,7 +622,7 @@ test("self-check no-login is explicit and does not load SDK", async (t) => {
     sdkModuleLoader: () => assert.fail("SDK fallback"),
   });
   assert.equal(selfcheck.preferred_transport, "none");
-  await assert.rejects(supportedModels(INTERACTIVE), /不调用 SDK/);
+  await assert.rejects(supportedModels(INTERACTIVE), /the SDK is not called/);
 });
 
 test("session rejects unsupported modes, tools, forks, and steer; interrupt confirms kill", async (t) => {
