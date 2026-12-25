@@ -40,7 +40,7 @@ pub(super) fn rejection_key(sid: &str) -> String {
 // uncertain operation, or a changed session choice must stop the handoff.
 // SQLite otherwise starts with SCAN first USING INDEX event_run even when
 // quota_wait is empty. Keep the small candidate set ahead of both event lookups.
-const READY: &str = "
+pub(super) const READY: &str = "
     SELECT w.session_id,r.id,w.reset_at_ms
     FROM quota_wait w CROSS JOIN session s ON s.id=w.session_id
     CROSS JOIN run r ON r.session_id=s.id AND r.id=CASE WHEN w.rejected THEN (
@@ -102,26 +102,6 @@ const READY: &str = "
                                             WHERE value='jinp_'||n.id)))
                            OR json_extract(n.payload,'$.team_retry_account')=w.account))
     ORDER BY e.gseq LIMIT 1";
-
-#[cfg(test)]
-#[harness_fixture_test::test]
-async fn persistent_quota_boundary_does_not_scan_event_history() {
-    let f = test_support::Fixture::new();
-    let plan = f
-        .service
-        .store
-        .read_with(|db| {
-            let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {READY}"))?;
-            let rows =
-                stmt.query_map(("gpt:test", MODEL, 0_i64, None::<&str>, None::<&str>), |row| row.get::<_, String>(3))?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })
-        .unwrap();
-    for alias in ["e", "first"] {
-        assert!(plan.iter().any(|step| step.starts_with(&format!("SEARCH {alias} "))), "{plan:#?}");
-    }
-    f.shutdown().await;
-}
 
 fn boundary(
     db: &rusqlite::Connection,

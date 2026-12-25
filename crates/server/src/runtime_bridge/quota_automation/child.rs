@@ -9,7 +9,6 @@ use harness_store::event_log::{append_in_tx, NewEvent};
 use rusqlite::OptionalExtension;
 
 #[cfg(test)]
-#[path = "quota_child_tests.rs"]
 mod tests;
 
 /// The parent hears about a notice that has been waiting this long behind a running step.
