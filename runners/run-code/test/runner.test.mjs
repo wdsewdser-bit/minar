@@ -816,6 +816,19 @@ test("unawaited in-flight RPCs are drained before exec_result and errors propaga
   assert.equal(rTimeout.error.code, "TIMEOUT");
 });
 
+test("Buffer.indexOf finds what the one of Node.js finds", async (t) => {
+  const runner = new RunnerHarness();
+  t.after(() => runner.close());
+  await runner.ready();
+  const code = `
+    const text = Buffer.from("abcabc");
+    const starts = [undefined, 0, 1, 3, 6, 9, -1, -3, -9, 1.9, NaN, {}, null, "utf8"];
+    return ["", "c", "bc", "x", 98, 354, Buffer.from("ca")].map((value) => starts.map((start) => text.indexOf(value, start)));
+  `;
+  const answer = await runner.exec("buffer-index", code);
+  assert.deepEqual(answer.value, new Function("Buffer", code)(Buffer), JSON.stringify(answer));
+});
+
 test("Buffer.write avoids partial UTF-8 and UTF-16LE writes and Buffer.from(typedArray) truncates elements", async (t) => {
   const runner = new RunnerHarness();
   t.after(() => runner.close());

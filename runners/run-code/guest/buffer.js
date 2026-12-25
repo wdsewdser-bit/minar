@@ -269,7 +269,7 @@ class GuestBuffer extends _Uint8Array {
       encoding = byteOffset;
       byteOffset = 0;
     }
-    let start = _Math_trunc(_Number(byteOffset));
+    let start = _Math_trunc(_Number(byteOffset)) || 0;
     if (start < 0) start = _Math_max(0, this.length + start);
     if (typeof value === "number") {
       return super.indexOf(value & 0xff, start);
