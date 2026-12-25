@@ -420,6 +420,14 @@ fieldset.auth-controls {
     gap: 10px;
   }
 
+  /* The quota is the last one. It stays in sight, whatever else the row has to say. */
+  .composer-status .status-link:not(:last-child) {
+    flex-shrink: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .controls {
     display: none;
   }

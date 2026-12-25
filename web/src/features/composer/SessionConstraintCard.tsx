@@ -92,9 +92,10 @@ export function SessionConstraintCard(props: {
 
   return (
     <>
+      {/* The status row of a phone has no room for a button that has nothing to offer. */}
       <button
         type="button"
-        class="status-link"
+        class={`status-link${supported() ? "" : " desktop-only"}`}
         onClick={() => {
           setOpen(true);
           setFeedback("");
