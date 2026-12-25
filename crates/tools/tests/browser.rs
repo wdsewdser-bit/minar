@@ -338,7 +338,7 @@ fn local_browser_form_docs_cookie_screenshots_and_cleanup() {
 #[test]
 fn a_page_behind_that_of_another_session_goes_on_as_in_front() {
     let f = Fixture::new();
-    let service = f.service();
+    let service = f.service(NEVER_IDLE);
     let (session, other) = (service.session(true), service.session(true));
     for s in [&session, &other] {
         ok(&quiet(s, json!([{"action":"open","url":format!("{}/docs",f.url)}])));
