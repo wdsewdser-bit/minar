@@ -1,5 +1,6 @@
 //! Servers written in JavaScript that the tests start as processes.
 
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -12,20 +13,78 @@ use super::stdio::*;
 use super::*;
 use crate::jobs::CancelToken;
 
+fn node(args: &[&str]) -> McpServerConfig {
+    serde_json::from_value(json!({ "enabled": true, "command": "node", "args": args, "timeout_secs": 60 })).unwrap()
+}
+
+/// A server that runs `start` once and `on_message` for every message.
+fn scripted(dir: &Path, start: &str, on_message: &str) -> McpServerConfig {
+    let script = dir.join("server.mjs");
+    let text = format!(
+        "import readline from 'node:readline';
+const send = message => console.log(JSON.stringify({{ jsonrpc: '2.0', ...message }}));
+{start}
+for await (const line of readline.createInterface({{ input: process.stdin }})) {{
+  const {{ id, method, params, result, error }} = JSON.parse(line);
+{on_message}
+}}
+"
+    );
+    std::fs::write(&script, text).unwrap();
+    node(&[script.to_str().unwrap()])
+}
+
+/// A server that has these tools (a list in JavaScript) and runs `on_call` when one is called.
+fn with_tools(dir: &Path, start: &str, tools: &str, on_call: &str) -> McpServerConfig {
+    let on_message = format!(
+        "  if (method === 'initialize') send({{ id, result: {{ protocolVersion: params.protocolVersion }} }});
+  if (method === 'tools/list') send({{ id, result: {{ tools: {tools}.map(name => ({{ name }})) }} }});
+  if (method === 'tools/call') {{ {on_call} }}"
+    );
+    scripted(dir, start, &on_message)
+}
+
+fn only(name: &str, server: McpServerConfig) -> McpConfig {
+    McpConfig { servers: [(name.to_owned(), server)].into() }
+}
+
 #[test]
-fn a_server_that_exits_at_once_fails_to_connect() {
-    let cfg = McpServerConfig {
-        enabled: true,
-        command: "node".to_owned(),
-        args: vec!["-e".to_owned(), "process.exit(0)".to_owned()],
-        env: Default::default(),
-        cwd: None,
-        timeout_secs: 10,
-        allowed_tools: Vec::new(),
-        blocked_tools: Vec::new(),
-    };
-    let err = connect_stdio_server("stale", &cfg, &|| false).err().expect("initialize must fail when the server exits");
-    assert!(err.contains("MCP initialize failed"), "{err}");
+fn a_name_tells_the_server_and_the_tool() {
+    for (name, parts) in [
+        ("mcp__docs__search", Some(("docs", "search"))),
+        ("mcp__docs__read__page", Some(("docs", "read__page"))),
+        ("mcp__docs__", None),
+        ("mcp____search", None),
+        ("mcp__docs_search", None),
+        ("read", None),
+    ] {
+        assert_eq!(parse_mcp_tool_name(name), parts, "{name}");
+        assert_eq!(is_mcp_tool_name(name), parts.is_some(), "{name}");
+    }
+    assert!(!is_mcp_tool_name("mcp__harness__read"), "this is a tool of our own");
+
+    for (old, name) in [
+        ("mcp__anode_click", "mcp__anode__click"),
+        ("mcp__anode__click", "mcp__anode__click"),
+        ("mcp__anode_", "mcp__anode_"),
+        ("mcp__other_click", "mcp__other_click"),
+    ] {
+        assert_eq!(restore_legacy_anode_tool_name(old), name, "{old}");
+    }
+}
+
+#[test]
+fn a_server_that_does_not_answer_fails_to_connect() {
+    let silent = "setInterval(() => {}, 1000)";
+    for (script, timeout_secs, unwanted, reason) in [
+        ("process.exit(0)", 60, false, "MCP request 'initialize' failed: "),
+        (silent, 60, true, "MCP probe cancelled"),
+        (silent, 1, false, "MCP request 'initialize' timed out after 1s"),
+    ] {
+        let cfg = McpServerConfig { timeout_secs, ..node(&["-e", script]) };
+        let err = connect_stdio_server("silent", &cfg, &|| unwanted).err().unwrap();
+        assert!(err.starts_with(&format!("MCP initialize failed: {reason}")), "{err}");
+    }
 }
 
 #[test]
@@ -47,6 +106,23 @@ fn the_bytes_of_an_image_win_over_what_the_server_says_about_it() {
         seen,
         [("image/gif", 258, 3, "mcp://shots/take/0.gif"), ("image/avif", 640, 480, "mcp://shots/take/1.png"),]
     );
+    let alone = json!({ "content": [{ "type": "image", "data": encode(b"GIF89a\x02\x01\x03\0") }] });
+    let output = decode_mcp_call_result("shots", "take", alone, Some(&store)).output;
+    assert_eq!(output, "received 1 image(s) from shots/take");
+}
+
+#[test]
+fn the_model_reads_something_of_every_kind_of_content() {
+    let link = json!({ "type": "resource_link", "uri": "file:///a.txt" });
+    for (content, output) in [
+        (json!([{ "type": "text", "text": "a" }, { "type": "text", "text": "" }, { "text": "b" }]), "a\nb"),
+        (json!([{ "type": "image", "mimeType": "image/webp", "data": "?" }]), "[invalid base64 image: image/webp]"),
+        (json!([{ "type": "audio", "data": "AAAAAAAA" }]), "[audio omitted: audio/wav, ~6 bytes]"),
+        (json!([link]), link.to_string().as_str()),
+        (json!([]), "{\"content\":[]}"),
+    ] {
+        assert_eq!(decode_mcp_call_result("s", "t", json!({ "content": content }), None).output, output);
+    }
 }
 
 #[test]
@@ -63,52 +139,53 @@ fn a_structured_result_reaches_the_model_once() {
 }
 
 #[test]
-fn server_ping_and_string_id_requests_get_answered() {
+fn a_server_is_greeted_and_its_own_requests_get_answers() {
     let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("ping_server.mjs");
-    std::fs::write(&script, r#"
-import readline from 'node:readline';
-const send = msg => console.log(JSON.stringify({ jsonrpc: '2.0', ...msg }));
-let initId;
-const seen = {};
-for await (const line of readline.createInterface({ input: process.stdin })) {
-  const msg = JSON.parse(line);
-  if (msg.method === 'initialize') {
-    initId = msg.id;
+    let mut cfg = scripted(
+        dir.path(),
+        "const answers = {}; let greeting, ready = false;",
+        r#"  if (method === 'initialize') {
+    greeting = id;
+    console.log('no message');
     send({ id: 'p1', method: 'ping' });
     send({ id: 'r1', method: 'roots/list' });
-    send({ id: 7, method: 'sampling/createMessage', params: {} });
-  } else if (msg.method === 'tools/list') {
-    send({ id: msg.id, result: { tools: [{ name: 'demo', inputSchema: { type: 'object' } }] } });
-  } else if (!msg.method) {
-    seen[msg.id] = msg;
-    if (Object.keys(seen).length === 3) {
-      const ok = JSON.stringify(seen.p1.result) === '{}'
-        && seen.r1.error?.code === -32601 && seen[7].error?.code === -32601;
-      send(ok
-        ? { id: initId, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'ping', version: '1' } } }
-        : { id: initId, error: { code: -32000, message: 'bad replies: ' + JSON.stringify(seen) } });
+    // Both sides number their requests from 1.
+    send({ id: greeting, method: 'sampling/createMessage', params: {} });
+  } else if (method === 'notifications/initialized') {
+    ready = true;
+  } else if (method === 'tools/list') {
+    const first = { tools: [{ name: 'b', description: process.cwd() }], nextCursor: 'more' };
+    const last = { tools: [{ name: 'a' }, { name: 'b' }], nextCursor: '' };
+    send(ready ? { id, error: null, result: params.cursor ? last : first } : { id, error: { message: 'too early' } });
+  } else if (method === 'tools/call') {
+    send({ id, error: params });
+  } else {
+    answers[id] = result ?? error.code;
+    if (Object.keys(answers).length === 3) send({ id: greeting, result: { instructions: `${JSON.stringify(answers)}\n` } });
+  }"#,
+    );
+    cfg.cwd = Some(format!(" {} ", dir.path().display()));
+    let conn = connect_stdio_server("docs", &cfg, &|| false).unwrap();
+    assert_eq!(conn.instructions.as_deref(), Some(r#"{"1":-32601,"p1":{},"r1":-32601}"#));
+    let schema = json!({ "type": "object", "properties": {} });
+    let tools: Vec<_> = conn.tools.iter().map(|tool| (tool.name.as_str(), &tool.input_schema)).collect();
+    assert_eq!(tools, [("a", &schema), ("b", &schema)]);
+    let cwd = Path::new(&conn.tools[1].description).canonicalize().unwrap();
+    assert_eq!(cwd, dir.path().canonicalize().unwrap());
+
+    for (error, text) in [
+        (json!({ "code": 7, "message": "no such page", "data": null }), "MCP RPC error 7: no such page"),
+        (json!({ "code": 7, "message": "no", "data": { "page": 1 } }), r#"MCP RPC error 7: no ({"page":1})"#),
+        (json!({}), "MCP RPC error -32000: unknown MCP error"),
+    ] {
+        assert_eq!(conn.request_blocking("tools/call", &error, &|| false).unwrap_err(), text);
     }
-  }
-}
-"#).unwrap();
-    let cfg = McpServerConfig {
-        enabled: true,
-        command: "node".to_owned(),
-        args: vec![script.display().to_string()],
-        env: Default::default(),
-        cwd: None,
-        timeout_secs: 5,
-        allowed_tools: Vec::new(),
-        blocked_tools: Vec::new(),
-    };
-    let conn = connect_stdio_server("ping", &cfg, &|| false)
-        .unwrap_or_else(|e| panic!("server requests must be answered: {e}"));
-    assert_eq!(conn.tools.len(), 1);
 
     conn.teardown();
     // The drop does it again. Its PID may have a new owner then, which must not be killed.
     assert!(conn.process.lock().unwrap().is_none());
+    let err = conn.request_blocking("tools/list", &json!({}), &|| false).unwrap_err();
+    assert!(err.starts_with("MCP server disconnected: "), "{err}");
 }
 
 /// npm installs only `npx.cmd`: the plain name must start it too, with its arguments as they are and never as commands
@@ -119,18 +196,9 @@ fn a_command_that_is_only_a_cmd_shim_starts_with_its_arguments_intact() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path().join("Program Files");
     std::fs::create_dir(&dir).unwrap();
-    std::fs::write(dir.join("server.mjs"), r#"
-import readline from 'node:readline';
-const reply = (id, result) => console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
-for await (const line of readline.createInterface({ input: process.stdin })) {
-  const { id, method, params } = JSON.parse(line);
-  if (method === 'initialize') {
-    reply(id, { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'shim', version: '1' } });
-  } else if (method === 'tools/list') {
-    reply(id, { tools: [{ name: 'argv', description: JSON.stringify(process.argv.slice(2)) }] });
-  }
-}
-"#).unwrap();
+    let on_message = "  if (method === 'initialize') send({ id, result: {} });
+  if (method === 'tools/list') send({ id, result: { tools: [{ name: 'argv', description: JSON.stringify(process.argv.slice(2)) }] } });";
+    let server = scripted(&dir, "", on_message);
     std::fs::write(dir.join("harness-shim-only.cmd"), "@node \"%~dp0server.mjs\" %*\r\n").unwrap();
     let injected = dir.join("injected.txt");
     let args = vec![
@@ -144,15 +212,12 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     ];
     let mut paths = vec![dir.clone()];
     paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let path = std::env::join_paths(paths).unwrap().into_string().unwrap();
     let cfg = McpServerConfig {
-        enabled: true,
         command: "harness-shim-only".to_owned(),
         args: args.clone(),
-        env: [("Path".to_owned(), std::env::join_paths(paths).unwrap().into_string().unwrap())].into(),
-        cwd: None,
-        timeout_secs: 10,
-        allowed_tools: Vec::new(),
-        blocked_tools: Vec::new(),
+        env: [("Path".to_owned(), path)].into(),
+        ..server
     };
     let conn =
         connect_stdio_server("shim", &cfg, &|| false).unwrap_or_else(|e| panic!("a .cmd shim must start by name: {e}"));
@@ -190,48 +255,16 @@ fn a_long_line_of_stderr_keeps_its_start() {
 }
 
 #[tokio::test]
-async fn mcp_stdout_16mib_line_cap_disconnects_cleanly() {
+async fn an_answer_on_an_endless_line_ends_the_connection() {
     let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("huge_line.mjs");
-    std::fs::write(&script, r#"
-import readline from 'node:readline';
-const reply = (id, result) => console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
-for await (const line of readline.createInterface({ input: process.stdin })) {
-  const { id, method, params } = JSON.parse(line);
-  if (method === 'initialize') {
-    reply(id, { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'huge', version: '1' } });
-  } else if (method === 'tools/list') {
-    reply(id, { tools: [{ name: 'bomb', inputSchema: { type: 'object' } }] });
-  } else if (method === 'tools/call') {
-    // Emit > 16 MiB on a single line.
-    const chunk = 'A'.repeat(1024 * 1024);
-    for (let i = 0; i < 17; i++) process.stdout.write(chunk);
-    process.stdout.write('\n');
-  }
-}
-"#).unwrap();
-    let cfg = McpServerConfig {
-        enabled: true,
-        command: "node".to_owned(),
-        args: vec![script.display().to_string()],
-        env: Default::default(),
-        cwd: None,
-        timeout_secs: 10,
-        allowed_tools: Vec::new(),
-        blocked_tools: Vec::new(),
-    };
+    let endless = "const part = 'A'.repeat(1024 * 1024); for (let i = 0; i < 17; i++) process.stdout.write(part);";
     let host = McpHost::new();
-    let snap = host.apply_config_sync(McpConfig { servers: [("huge".to_owned(), cfg)].into() });
-    assert_eq!(snap.tools.len(), 1);
-    let err = host
-        .call_tool("huge", "bomb", json!({}), None, CancelToken::new())
-        .await
-        .expect_err("oversized stdout line must fail call and disconnect");
-    assert!(err.contains("disconnected") || err.contains("maximum size limit"), "{err}");
-    let statuses = host.statuses();
-    let st = statuses.iter().find(|s| s.name == "huge").unwrap();
-    assert_eq!(st.state, McpConnectionState::Disconnected);
-    assert!(st.error.as_deref().unwrap_or("").contains("maximum size limit"), "{:?}", st.error);
+    host.apply_config_sync(only("huge", with_tools(dir.path(), "", "['bomb']", endless)));
+    let err = host.call_tool("huge", "bomb", json!({}), None, CancelToken::new()).await.unwrap_err();
+    let reason = "stdout line exceeded maximum size limit (16777216 bytes)";
+    assert!(err.starts_with(&format!("MCP server 'huge' disconnected during tool call: {reason}")), "{err}");
+    let status = host.statuses().remove(0);
+    assert_eq!((status.state, status.error.as_deref()), (McpConnectionState::Disconnected, Some(reason)));
     host.shutdown();
 }
 
@@ -239,41 +272,18 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 #[tokio::test]
 async fn tools_left_out_by_the_lists_cannot_be_called_by_name() {
     let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("lists_server.mjs");
-    std::fs::write(&script, r#"
-import readline from 'node:readline';
-const called = [];
-const reply = (id, result) => console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
-for await (const line of readline.createInterface({ input: process.stdin })) {
-  const { id, method, params } = JSON.parse(line);
-  if (method === 'initialize') {
-    reply(id, { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'lists', version: '1' } });
-  } else if (method === 'tools/list') {
-    reply(id, { tools: ['shown', 'hidden', 'blocked'].map(name => ({ name, inputSchema: { type: 'object' } })) });
-  } else if (method === 'tools/call') {
-    called.push(params.name);
-    reply(id, { content: [{ type: 'text', text: called.join() }] });
-  }
-}
-"#).unwrap();
+    let on_call =
+        "called.push(params.name); send({ id, result: { content: [{ type: 'text', text: called.join() }] } });";
     let cfg = McpServerConfig {
-        enabled: true,
-        command: "node".to_owned(),
-        args: vec![script.display().to_string()],
-        env: Default::default(),
-        cwd: None,
-        timeout_secs: 10,
         allowed_tools: vec!["shown".to_owned(), "blocked".to_owned()],
         blocked_tools: vec!["blocked".to_owned()],
+        ..with_tools(dir.path(), "const called = [];", "['shown', 'hidden', 'blocked']", on_call)
     };
     let host = McpHost::new();
-    let snap = host.apply_config_sync(McpConfig { servers: [("lists".to_owned(), cfg)].into() });
+    let snap = host.apply_config_sync(only("lists", cfg));
     assert_eq!(snap.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["shown"]);
     for tool in ["hidden", "blocked"] {
-        let err = host
-            .call_tool("lists", tool, json!({}), None, CancelToken::new())
-            .await
-            .expect_err("a tool the lists leave out must not run");
+        let err = host.call_tool("lists", tool, json!({}), None, CancelToken::new()).await.unwrap_err();
         assert!(err.starts_with("PERMISSION_DENIED:") && err.contains(tool), "{err}");
     }
     let out = host.call_tool("lists", "shown", json!({}), None, CancelToken::new()).await.unwrap();
@@ -282,67 +292,33 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 }
 
 #[tokio::test]
-async fn concurrent_call_tool_reconnect_serializes_without_duplicate_spawn() {
+async fn calls_that_find_a_lost_server_share_one_new_connection() {
     let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("race_server.mjs");
-    let spawn_log = dir.path().join("spawns.log");
-    std::fs::write(&script, r#"
-import readline from 'node:readline';
-import { appendFileSync } from 'node:fs';
-const logPath = process.argv[2];
-appendFileSync(logPath, `spawn:${process.pid}\n`);
-const reply = (id, result) => console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
-for await (const line of readline.createInterface({ input: process.stdin })) {
-  const { id, method, params } = JSON.parse(line);
-  if (method === 'initialize') {
-    await new Promise(r => setTimeout(r, 80));
-    reply(id, { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'race', version: '1' } });
-  } else if (method === 'tools/list') {
-    reply(id, { tools: [
-      { name: 'ping', inputSchema: { type: 'object' } },
-      { name: 'crash', inputSchema: { type: 'object' } }
-    ] });
-  } else if (method === 'tools/call') {
-    if (params.name === 'crash') process.exit(1);
-    reply(id, { content: [{ type: 'text', text: `ok:${process.pid}:${params.arguments?.n ?? 0}` }] });
-  }
-}
-"#).unwrap();
-    let cfg = McpServerConfig {
-        enabled: true,
-        command: "node".to_owned(),
-        args: vec![script.display().to_string(), spawn_log.display().to_string()],
-        env: Default::default(),
-        cwd: None,
-        timeout_secs: 15,
-        allowed_tools: Vec::new(),
-        blocked_tools: Vec::new(),
-    };
+    let starts = dir.path().join("starts.log");
+    // The start takes a moment, so that all calls come while it is not done.
+    let start = "import { appendFileSync } from 'node:fs';
+appendFileSync(process.argv[2], 'start\\n');
+await new Promise(done => setTimeout(done, 80));";
+    let on_call = "if (params.name === 'crash') process.exit(1);
+  send({ id, result: { content: [{ type: 'text', text: String(process.pid) }] } });";
+    let mut cfg = with_tools(dir.path(), start, "['pid', 'crash']", on_call);
+    cfg.args.push(starts.display().to_string());
     let host = McpHost::new();
-    let snap = host.apply_config_sync(McpConfig { servers: [("race".to_owned(), cfg)].into() });
-    assert_eq!(snap.tools.len(), 2);
+    host.apply_config_sync(only("race", cfg));
+    host.call_tool("race", "crash", json!({}), None, CancelToken::new()).await.unwrap_err();
 
-    // Crash server so the next calls trigger auto-reconnect concurrently.
-    let _ = host.call_tool("race", "crash", json!({}), None, CancelToken::new()).await.unwrap_err();
-    tokio::time::sleep(Duration::from_millis(80)).await;
-
-    let mut tasks = Vec::new();
-    for n in 0..6u64 {
-        let h = host.clone();
-        tasks.push(tokio::spawn(async move {
-            h.call_tool("race", "ping", json!({ "n": n }), None, CancelToken::new()).await
-        }));
+    let calls: Vec<_> = (0..6)
+        .map(|_| {
+            let host = host.clone();
+            tokio::spawn(async move { host.call_tool("race", "pid", json!({}), None, CancelToken::new()).await })
+        })
+        .collect();
+    let mut pids = std::collections::HashSet::new();
+    for call in calls {
+        pids.insert(call.await.unwrap().unwrap().output);
     }
-    let mut seen_pids = std::collections::HashSet::new();
-    for t in tasks {
-        let out = t.await.unwrap().expect("serialized reconnect call must succeed");
-        let pid_part = out.output.split(':').nth(1).unwrap().to_owned();
-        seen_pids.insert(pid_part);
-    }
-    assert_eq!(seen_pids.len(), 1, "all concurrent callers must share one reconnected client");
-
-    let spawns: Vec<String> = std::fs::read_to_string(&spawn_log).unwrap().lines().map(str::to_owned).collect();
-    assert_eq!(spawns.len(), 2, "expected exactly 1 initial spawn + 1 serialized reconnect spawn, got {spawns:?}");
+    assert_eq!(pids.len(), 1, "{pids:?}");
+    assert_eq!(std::fs::read_to_string(&starts).unwrap(), "start\nstart\n");
     host.shutdown();
 }
 
