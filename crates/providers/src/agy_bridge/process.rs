@@ -233,18 +233,20 @@ fn browser_shims() -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// Own Child until reaped; kill tree before joining pipe readers.
-pub fn run_usage_command(
+/// Runs `agy` for one answer. `what` names the command in an error.
+pub fn run_agy_command(
+    what: &str,
     build: impl Fn() -> Command,
     cancel: &CancellationToken,
     timeout: Duration,
 ) -> Result<String, ProviderError> {
-    run_command(build, cancel, timeout, false)
+    run_command(what, build, cancel, timeout, false)
 }
 
 /// `alone`: the system refuses any other process it tries to start.
 #[cfg_attr(not(windows), allow(unused_variables))]
 fn run_command(
+    what: &str,
     build: impl Fn() -> Command,
     cancel: &CancellationToken,
     timeout: Duration,
@@ -253,6 +255,7 @@ fn run_command(
     if cancel.is_cancelled() {
         return Err(ProviderError::Cancelled);
     }
+    let failed = |message: String| ProviderError::Transport { message, retryable: true };
     let command = || {
         let mut cmd = build();
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -261,31 +264,16 @@ fn run_command(
     // A dedicated job also kills descendants after the root exits.
     #[cfg(windows)]
     let job = if alone { harness_tools::JobObject::single_process() } else { harness_tools::JobObject::new() }
-        .map_err(|e| ProviderError::Transport { message: format!("usage job unavailable: {e}"), retryable: true })?;
+        .map_err(|e| failed(format!("no job for agy {what}: {e}")))?;
     #[cfg(windows)]
     let spawned = harness_tools::spawn_in_job(&mut command(), &job);
     #[cfg(not(windows))]
     let spawned = crate::process_job::spawn_child(command);
-    let mut child = spawned
-        .map_err(|e| ProviderError::Transport { message: format!("failed to spawn usage: {e}"), retryable: true })?;
+    let mut child = spawned.map_err(|e| failed(format!("failed to spawn agy {what}: {e}")))?;
     let pid = child.id();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let read_pipe = |pipe: Option<std::process::ChildStdout>| {
-        let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut bytes);
-        }
-        bytes
-    };
-    let out = std::thread::spawn(move || read_pipe(stdout));
-    let err = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        if let Some(mut pipe) = stderr {
-            let _ = pipe.read_to_end(&mut bytes);
-        }
-        bytes
-    });
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let out = std::thread::spawn(move || read_all(stdout));
+    let err = std::thread::spawn(move || read_all(stderr));
     let deadline = std::time::Instant::now() + timeout;
     let mut failure = None;
     let terminate = || {
@@ -300,7 +288,7 @@ fn run_command(
             failure = Some(if cancel.is_cancelled() {
                 ProviderError::Cancelled
             } else {
-                ProviderError::Transport { message: "agy usage deadline exceeded".into(), retryable: true }
+                failed(format!("agy {what} deadline exceeded"))
             });
             terminate();
             let _ = child.kill();
@@ -310,7 +298,7 @@ fn run_command(
             Ok(Some(status)) if out.is_finished() && err.is_finished() => break Some(status),
             Ok(_) => {}
             Err(e) => {
-                failure = Some(ProviderError::Transport { message: e.to_string(), retryable: true });
+                failure = Some(failed(e.to_string()));
                 terminate();
                 let _ = child.kill();
                 break child.wait().ok();
@@ -333,19 +321,25 @@ fn run_command(
         return Err(error);
     }
     if !status.is_some_and(|s| s.success()) {
-        return Err(ProviderError::Transport {
-            message: format!("agy usage failed: {}", String::from_utf8_lossy(&stderr)),
-            retryable: true,
-        });
+        return Err(failed(format!("agy {what} failed: {}", String::from_utf8_lossy(&stderr))));
     }
     Ok(String::from_utf8_lossy(&stdout).into_owned())
+}
+
+fn read_all(pipe: Option<impl Read>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        let _ = pipe.read_to_end(&mut bytes);
+    }
+    bytes
 }
 
 pub struct SystemAgyCommandRunner;
 
 impl AgyCommandRunner for SystemAgyCommandRunner {
     fn version(&self, agy_bin: &Path) -> Result<String, ProviderError> {
-        run_usage_command(
+        run_agy_command(
+            "--version",
             || {
                 let mut cmd = harness_process::command(agy_bin);
                 cmd.arg("--version");
@@ -379,6 +373,7 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
         // Not `--print=/usage`: signed out, that opens a browser and waits, while `usage` just fails. No child
         // processes either.
         run_command(
+            "usage",
             || {
                 let mut cmd = harness_process::command(agy_bin);
                 // Isolated the way the gateway runs a turn of that account.
@@ -401,7 +396,8 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
     }
 
     fn mcp_add(&self, agy_bin: &Path, script_path: &str) -> Result<(), ProviderError> {
-        run_usage_command(
+        run_agy_command(
+            "mcp add",
             || {
                 let mut cmd = harness_process::command(agy_bin);
                 cmd.args(["mcp", "add", HARNESS_MCP_SERVER_NAME]).arg(harness_process::node_bin()).arg(script_path);

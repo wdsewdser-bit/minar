@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use harness_types::{BackendEvent, ModelEvent};
 use tokio::task::{spawn_blocking, JoinHandle};
 
-use crate::agy_bridge::transcript::{submitted_steps, transcript_file_path, IncrementalTranscriptReader};
+use crate::agy_bridge::transcript::{submitted_steps, IncrementalTranscriptReader};
 use crate::bridge_turn::TurnEvent;
 use crate::AgyStreamParser;
 
@@ -18,9 +18,6 @@ pub(super) struct Thinking {
     /// None while a look is under way, and for good after one was lost.
     reader: Option<IncrementalTranscriptReader>,
     looking: Option<JoinHandle<IncrementalTranscriptReader>>,
-    /// How many steps are older than this turn. None when nobody knows: old thinking must not look new.
-    older: Option<usize>,
-    generation: u64,
     known: usize,
     shown: HashSet<u64>,
 }
@@ -28,32 +25,21 @@ pub(super) struct Thinking {
 impl Thinking {
     /// Has to come before the prompt is sent: whatever is there by then is older than the turn.
     pub(super) async fn before_turn(dir: Option<PathBuf>, conversation: String, prompt: String, is_new: bool) -> Self {
-        let (mut reader, mut older) = (IncrementalTranscriptReader::new(), None);
+        let mut reader = None;
         if let Some(dir) = dir.clone() {
             let conversation = conversation.clone();
             let first_look = spawn_blocking(move || {
-                let older = reader.turn_start(&dir, &conversation);
-                let no_file = || is_new && !transcript_file_path(&dir, &conversation).exists();
-                let older = older.or_else(|| no_file().then_some(0));
-                (reader, older)
+                let mut reader = IncrementalTranscriptReader::default();
+                reader.skip_old_steps(&dir, &conversation, is_new);
+                reader
             });
-            (reader, older) = first_look.await.unwrap_or_default();
+            reader = first_look.await.ok();
         }
-        Self {
-            dir,
-            conversation,
-            prompt,
-            generation: reader.generation,
-            known: reader.steps.len(),
-            reader: Some(reader),
-            looking: None,
-            older,
-            shown: HashSet::new(),
-        }
+        Self { dir, conversation, prompt, reader, looking: None, known: 0, shown: HashSet::new() }
     }
 
     pub(super) fn can_look(&self) -> bool {
-        self.dir.is_some() && self.older.is_some() && self.reader.is_some()
+        self.reader.as_ref().is_some_and(|reader| !reader.lost)
     }
 
     /// Starts to read what is new, off the async workers.
@@ -73,10 +59,6 @@ impl Thinking {
         let reader = looking.await;
         self.looking = None;
         let Ok(reader) = reader else { return false };
-        if reader.generation != self.generation {
-            // Another file: nobody knows which of its steps are new.
-            self.older = None;
-        }
         let known = std::mem::replace(&mut self.known, reader.steps.len());
         self.reader = Some(reader);
         self.known > known
@@ -84,8 +66,8 @@ impl Thinking {
 
     /// The thinking after the prompt that has not been shown yet.
     pub(super) fn new_events(&mut self) -> Vec<TurnEvent> {
-        let (Some(older), Some(reader)) = (self.older, &self.reader) else { return Vec::new() };
-        let steps = submitted_steps(reader.steps.get(older..).unwrap_or_default(), &self.prompt);
+        let Some(reader) = &self.reader else { return Vec::new() };
+        let steps = submitted_steps(&reader.steps, &self.prompt);
         let mut events = Vec::new();
         for step in steps.iter().skip(1).filter(|step| step["source"] == "MODEL") {
             if let (Some(index), Some(text)) =
@@ -120,6 +102,7 @@ mod tests {
     use serde_json::{json, Value};
 
     use super::*;
+    use crate::agy_bridge::transcript::transcript_file_path;
     use crate::temp_dir::TempDir;
 
     async fn start(dir: &Path, is_new: bool) -> Thinking {

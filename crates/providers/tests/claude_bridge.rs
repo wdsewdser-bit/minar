@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 #[test]
 fn selfcheck_false_without_upstream_warnings_still_explains_degradation() {
-    let report = harness_providers::claude_bridge::parse_selfcheck_from_init_result(
+    let report = harness_providers::claude_bridge::self_check_from_init(
         &json!({"selfcheck":{"sdk":{"available":true,"resume_session_at_supported":false},"cli":{"available":false},"preferred_transport":"sdk","rewind_available":false,"can_tail_strip_thinking":false,"warnings":[]}}),
         true,
     );
@@ -875,7 +875,7 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
 
 #[tokio::test]
 async fn real_node_bridge_offline_strip_tail_rewrites_transcript_in_idle_state() {
-    // Exercises the real W13a Node bridge (`bridge/claude/main.mjs`) offline for strip_tail + selfcheck.
+    // Exercises the real W13a Node bridge (`bridge/claude/main.mjs`) offline for strip_tail and the self-check.
     let tmp = TempDir::new("real_node_strip");
     let transcript = tmp.path.join("sess-offline.jsonl");
     let original = [
@@ -888,7 +888,7 @@ async fn real_node_bridge_offline_strip_tail_rewrites_transcript_in_idle_state()
     let bridge = ClaudeBridge::new(ClaudeBridgeConfig::default());
     let sc = bridge.startup_self_check().await;
     // Node + bridge/claude/main.mjs should run cleanly on this host.
-    assert!(sc.can_tail_strip_thinking, "selfcheck tail strip should pass: {sc:?}");
+    assert!(sc.can_tail_strip_thinking, "tail strip should pass the self-check: {sc:?}");
 
     assert!(sc.available, "node bridge should be available: {sc:?}");
     assert_eq!(sc.preferred_transport, "sdk", "needs the SDK of the bridge: run `npm ci` in bridge/claude; {sc:?}");
@@ -1539,13 +1539,14 @@ async fn a_parked_turn_goes_on_in_the_next_server_which_replaces_the_process_onc
     let mut drained_long_ago = old_bridge.clone();
     drained_long_ago["last_turn_summary"] = json!({"at_ms":1});
     let cases = [
-        (json!({"session_id":"cs-regression","hot_replace_ready":true}), true),
-        (json!({"session_id":"cs-regression","hot_replace_ready":false}), false),
-        (json!({"session_id":"another","hot_replace_ready":true}), false),
-        (drained_long_ago, true),
-        (old_bridge, false),
+        (json!({"session_id":"cs-regression","hot_replace_ready":true}), false, true),
+        (json!({"session_id":"cs-regression","hot_replace_ready":false}), false, false),
+        (json!({"session_id":"another","hot_replace_ready":true}), false, false),
+        (drained_long_ago.clone(), false, true),
+        (drained_long_ago, true, false),
+        (old_bridge, false, false),
     ];
-    for (status, replaced) in cases {
+    for (status, background_task, replaced) in cases {
         let answer = status.clone();
         let runner = Arc::new(HotRunner(MockClaudeBridgeRunner::new(Arc::new(move |req, emit| {
             match req["op"].as_str().unwrap() {
@@ -1586,7 +1587,13 @@ async fn a_parked_turn_goes_on_in_the_next_server_which_replaces_the_process_onc
         let rest = rest.await.unwrap();
         assert_eq!(new.active_turn_run_id("hot").as_deref(), Some("first"));
         let stdout = runner.0.stdout_control.lock().unwrap().clone().unwrap();
-        regression_complete(&|frame| stdout.send(format!("{frame}\n").into_bytes()).unwrap(), "last");
+        let emit = |frame: Value| stdout.send(format!("{frame}\n").into_bytes()).unwrap();
+        emit(assistant_text("middle"));
+        if background_task {
+            emit(json!({"type":"event","event":"stream_message","data":{"type":"system","session_id":"cs-regression",
+                "subtype":"background_tasks_changed","tasks":[{"task_id":"still-running"}]}}));
+        }
+        regression_complete(&emit, "last");
         let events = regression_drain(rest).await;
         assert!(matches!(events.last(), Some(Ok(BackendEvent::Model(ModelEvent::Finished { .. })))), "{events:?}");
         assert_eq!(new.session_observed_anchors("hot"), ["middle", "last"]);
@@ -1603,6 +1610,29 @@ async fn a_parked_turn_goes_on_in_the_next_server_which_replaces_the_process_onc
             if replaced { &["status", "initialize", "send_turn"] } else { &["status", "send_turn"] };
         assert_eq!(ops, expected, "{status}");
     }
+}
+
+/// Everything that the release before wrote is still read, and written under the same name.
+#[test]
+fn a_turn_that_the_release_before_handed_over_is_understood() {
+    fn compare(old: &Value, new: &Value, path: &str, lost: &mut Vec<String>) {
+        let Some(fields) = old.as_object() else {
+            return if old != new {
+                lost.push(format!("{path}: {old} became {new}"))
+            };
+        };
+        for (name, value) in fields {
+            match new.get(name) {
+                Some(now) => compare(value, now, &format!("{path}.{name}"), lost),
+                None => lost.push(format!("{path}.{name} is gone")),
+            }
+        }
+    }
+    let old: Value = serde_json::from_str(include_str!("fixtures/handed_over_claude_turn.json")).unwrap();
+    let batch: ClaudeRunningBatch = serde_json::from_value(old.clone()).unwrap();
+    let mut lost = Vec::new();
+    compare(&old, &serde_json::to_value(&batch).unwrap(), "turn", &mut lost);
+    assert!(lost.is_empty(), "{lost:#?}");
 }
 
 #[tokio::test]

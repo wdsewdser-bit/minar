@@ -85,7 +85,7 @@ impl SentInput {
         let explicit_model = choice("model_override").map(str::to_owned);
         let thinking = choice("thinking_override").map(parse_thinking).transpose()?;
         let chosen = tier.is_some() || explicit_model.is_some() || thinking.is_some();
-        if sessions::is_api_child(&service.store, sid)? {
+        if sessions::is_child_session(&service.store, sid)? {
             return Err(Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION"));
         }
         let handle = service.ensure_session(sid)?;

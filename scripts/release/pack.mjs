@@ -25,14 +25,24 @@ const PACKAGE_FILES = ["bridge/claude/package.json", "bridge/claude/package-lock
 /** Written while packing; no script needs it to be in the repository. */
 const MANIFEST = "deploy-release.json";
 
-/** The scripts and everything that they load from the repository: "import", "import()" and "new URL(…, import.meta.url)". */
+/**
+ * The scripts and everything that they load from the repository: "import", "import()" and "new URL(…, import.meta.url)".
+ * A URL that ends with "/" stands for all files of that directory.
+ */
 export function withImports(root, scripts) {
   const files = new Set();
   const add = (file) => {
     if (files.has(file) || file === MANIFEST) return;
+    if (file.endsWith("/")) {
+      for (const name of readdirSync(join(root, file))) add(file + name);
+      return;
+    }
     const text = readFileSync(join(root, file), "utf8");
     files.add(file);
     if (!file.endsWith(".mjs")) return;
+    if (/\bnew URL\(\s*[^"'\s][^)]*,\s*import\.meta\.url/.test(text)) {
+      throw new Error(`${file}: the archive cannot know which file a computed URL loads. Name its directory instead.`);
+    }
     for (const [, path] of text.matchAll(/(?:\bfrom|\bimport|\bimport\(|\bnew URL\()\s*["'](\.\.?\/[^"']+)["']/g)) {
       add(posix.join(posix.dirname(file), path));
     }

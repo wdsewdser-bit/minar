@@ -79,7 +79,7 @@ pub(super) struct ClaudeSessionState {
     pub(super) process_channel: ClaudeChannel,
     // Set only on adoption; never pushed into a hot handoff manifest.
     pub(super) adopted_bridge: Option<AdoptedBridge>,
-    pub(super) process_selfcheck: Option<ClaudeSelfCheckReport>,
+    pub(super) process_self_check: Option<ClaudeSelfCheckReport>,
     pub(super) mcp_config_file: Option<PathBuf>,
 }
 
@@ -224,6 +224,7 @@ impl Drop for ClaudeSessionState {
     }
 }
 
+/// A running turn as one release hands it to the next at a deploy. The names in JSON must not change.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ClaudeRunningBatch {
     pub session_id: String,
@@ -233,7 +234,8 @@ pub struct ClaudeRunningBatch {
     pub(super) system_layers: Vec<String>,
     pub(super) workspace_root: String,
     pub(super) thinking: ThinkingLevel,
-    pub(super) selfcheck: ClaudeSelfCheckReport,
+    #[serde(rename = "selfcheck")]
+    pub(super) self_check: ClaudeSelfCheckReport,
     pub(super) safe_rewind_anchors: Vec<String>,
     pub(super) last_safe_rewind_anchor: Option<String>,
     pub(super) last_assistant_uuid: Option<String>,

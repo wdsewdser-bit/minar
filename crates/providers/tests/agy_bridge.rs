@@ -1776,15 +1776,15 @@ async fn the_thinking_of_a_turn_comes_before_its_end_and_only_once() {
         ("a resumed one", during),
         ("a crash", ScriptedSpawn::exits(&[], 2)),
     ];
-    for (step, (thought, script)) in turns.into_iter().enumerate() {
+    for (thought, script) in turns {
         runner.spawns.lock().unwrap().push_back(script);
         let transcript = transcript_file_path(&brain, "c");
         *runner.before_start.lock().unwrap() = Some(Box::new(move || {
             std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
             let mut file = std::fs::OpenOptions::new().create(true).append(true).open(transcript).unwrap();
-            // So long that it takes a while to read.
-            let page = json!({"step_index": 2 * step, "type": "TOOL_RESULT", "content": "x".repeat(4_000_000)});
-            let answer = json!({"step_index": 2 * step + 1, "type": "PLANNER_RESPONSE", "thinking": thought});
+            // So long that it takes a while to read. Like `agy`, each turn uses the same indexes again.
+            let page = json!({"step_index": 0, "type": "TOOL_RESULT", "content": "x".repeat(4_000_000)});
+            let answer = json!({"step_index": 1, "type": "PLANNER_RESPONSE", "thinking": thought});
             std::io::Write::write_all(&mut file, format!("{page}\n{answer}\n").as_bytes()).unwrap();
         }));
         let mut stream = start(&bridge, &tmp, None, &CancellationToken::new()).await;

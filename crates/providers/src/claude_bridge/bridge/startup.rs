@@ -5,9 +5,7 @@ use std::sync::Arc;
 use harness_types::ProviderError;
 use serde_json::json;
 
-use super::super::{
-    check_bridge_dependencies, parse_selfcheck_from_init_result, resolve_node_bin, BridgeProcessClient,
-};
+use super::super::{check_bridge_dependencies, resolve_node_bin, self_check_from_init, BridgeProcessClient};
 use super::turn::initialize_params;
 use super::ClaudeBridge;
 use crate::{BoxFuture, ClaudeChannel, ClaudeSelfCheckReport};
@@ -86,7 +84,7 @@ impl ClaudeBridge {
                         .await;
                     client.kill().await;
                     match checked {
-                        Ok(result) => parse_selfcheck_from_init_result(&result, config.enable_thinking_tail_strip),
+                        Ok(result) => self_check_from_init(&result, config.enable_thinking_tail_strip),
                         Err(error) => ClaudeSelfCheckReport::degraded(format!("initialize self-check failed: {error}")),
                     }
                 }

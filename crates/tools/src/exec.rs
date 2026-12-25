@@ -1,5 +1,6 @@
 //! Controlled h.bash process-tree execution, feature-gated exit-0 compression, and +-10-line error/stack extraction.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -46,7 +47,7 @@ impl Default for BashCompressConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum BashShell {
-    /// Platform default (cmd.exe on Windows, bash -lc on Unix).
+    /// Platform default (cmd.exe on Windows; bash -lc on Unix, or sh -c where there is no bash).
     #[default]
     Auto,
     /// Explicit Windows cmd.exe.
@@ -127,6 +128,7 @@ pub struct BashResult {
     pub status: ExecStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    /// Says what `status` says. Kept, as `cancelled` is, for the pages and scripts that read this flag.
     pub timed_out: bool,
     pub cancelled: bool,
     pub compressed: bool,
@@ -187,6 +189,11 @@ pub(crate) fn resolve_workspace_cwd(workspace_root: &Path, cwd: Option<&str>) ->
     Ok(target)
 }
 
+/// Alpine and other small systems come without bash.
+fn has_bash(path: Option<&OsStr>) -> bool {
+    path.is_none_or(|path| std::env::split_paths(path).any(|dir| dir.join("bash").is_file()))
+}
+
 /// Build a shell Command for Windows/Unix.
 pub(crate) fn build_shell_command(cmd_str: &str, cwd: &Path, shell: BashShell) -> Result<Command, ToolsError> {
     shell_command(cmd_str, cwd, shell, false)
@@ -208,6 +215,7 @@ fn shell_command(cmd_str: &str, cwd: &Path, shell: BashShell, pipefail: bool) ->
 
     let resolved = match shell {
         BashShell::Auto if cfg!(windows) => BashShell::Cmd,
+        BashShell::Auto if !pipefail && !has_bash(std::env::var_os("PATH").as_deref()) => BashShell::Sh,
         other => other,
     };
 
@@ -592,7 +600,8 @@ fn render_bash(
 
     let job_state = match status {
         ExecStatus::Succeeded => JobState::Succeeded,
-        ExecStatus::Failed | ExecStatus::TimedOut => JobState::Failed,
+        ExecStatus::Failed => JobState::Failed,
+        ExecStatus::TimedOut => JobState::TimedOut,
         ExecStatus::Cancelled => JobState::Cancelled,
     };
     let job_err = if job_state == JobState::Succeeded {
@@ -643,5 +652,20 @@ fn render_bash(
         output_meta_ref,
         evidence_handle: None,
         evidence_hint: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bash_counts_as_there_only_if_the_path_has_it() {
+        let (with, without) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(with.path().join("bash"), "").unwrap();
+        let path = |dirs: &[&Path]| std::env::join_paths(dirs).unwrap();
+        assert!(has_bash(Some(&path(&[without.path(), with.path()]))));
+        assert!(!has_bash(Some(&path(&[without.path()]))));
+        assert!(has_bash(None), "without a PATH the system looks in its own places");
     }
 }

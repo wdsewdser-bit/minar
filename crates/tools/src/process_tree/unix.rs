@@ -21,6 +21,8 @@ extern "C" {
 const SIGKILL: c_int = 9;
 const ESRCH: c_int = 3;
 const WAIT_POLL: Duration = Duration::from_millis(5);
+/// Most commands end within a second. For the others an answer 50 ms late is soon enough.
+const LONG_WAIT_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
 struct GroupState {
@@ -231,7 +233,10 @@ pub(crate) fn wait_for_end(
         let left = limit.left();
         match child.try_wait() {
             Ok(Some(_)) => return Ok(ProcessTreeStatus::Completed),
-            Ok(None) if !left.is_zero() => std::thread::sleep(WAIT_POLL.min(left)),
+            Ok(None) if !left.is_zero() => {
+                let poll = if limit.elapsed() < Duration::from_secs(1) { WAIT_POLL } else { LONG_WAIT_POLL };
+                std::thread::sleep(poll.min(left));
+            }
             Ok(None) | Err(_) => return Ok(ProcessTreeStatus::TimedOut),
         }
     }

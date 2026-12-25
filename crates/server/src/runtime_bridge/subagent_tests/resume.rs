@@ -207,15 +207,20 @@ async function turn(p, env) {
                 .map(|raw| serde_json::from_str::<Value>(&raw).unwrap())
                 .unwrap()
         };
-        sessions::insert_bridge_child_session(
+        let run = sessions::ChildRun {
+            provider: "cb",
+            model: "claude-med",
+            tier: Tier::Med,
+            thinking: ThinkingLevel::Medium,
+            features: &HarnessFeatures::default(),
+            api: None,
+            job: None,
+        };
+        sessions::insert_child_session(
             &f.service.dispatcher,
             &sid,
             &old_id,
-            "cb",
-            "claude-med",
-            Tier::Med,
-            ThinkingLevel::Medium,
-            &HarnessFeatures::default(),
+            run,
             sessions::ChildSessionMeta {
                 name_base: "old-bridge",
                 task_summary: "Old direct body",
@@ -318,6 +323,44 @@ async function turn(p, env) {
     service2.shutdown().await;
     bridge2.shutdown(Duration::from_secs(2)).await;
     f.shutdown().await;
+}
+
+/// Old children have no session row. All that is known of them are the events of their parent.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_without_a_session_row_is_found_in_the_events_of_its_parent() {
+    let f = Fixture::new();
+    let parent = f.create();
+    let child = "legacy-child-0123456789ab";
+    for (kind, payload) in [
+        (
+            "subagent.started",
+            json!({
+                "child_id": child, "call_id": "call", "brief": "Read the parser", "readonly": false, "trigger_reason": "asked",
+                "tier": "low", "provider": "old-provider", "model": "old-model", "thinking": "high",
+            }),
+        ),
+        ("subagent.completed", json!({"child_id": child, "call_id": "call", "output": "The parser is fine"})),
+    ] {
+        commit_event(&f.service.dispatcher, &parent, kind, None, payload, None, auth::now_ms()).unwrap();
+    }
+    let find = |session: &str, selector: &str| sessions::lookup_resumable_child(&f.service.store, session, selector);
+
+    let found = find(&parent, "旧子代理#0123456789ab").unwrap();
+    assert_eq!((found.child_id.as_str(), found.parent_session_id), (child, None));
+    assert_eq!((found.provider_id.as_str(), found.model_id.as_str()), ("old-provider", "old-model"));
+    assert_eq!((found.tier, found.thinking, found.readonly), (Tier::Low, ThinkingLevel::High, false));
+    assert_eq!(found.trigger_reason.as_deref(), Some("asked"));
+    assert_eq!(found.legacy_events.len(), 2);
+    assert_eq!(find(&parent, child).unwrap().child_id, child);
+    for (session, selector) in [(parent.as_str(), "nobody"), ("another-session", child)] {
+        assert!(find(session, selector).err().unwrap().starts_with("UNKNOWN_SUBAGENT_ID"), "{session} {selector}");
+    }
+
+    // The tools of the parent see it, the page does not.
+    let listed = sessions::list_subagents(&f.service.store, Some(&f.service.registry), &parent, None).unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!((&listed[0]["name"], &listed[0]["status"]), (&json!("旧子代理#0123456789ab"), &json!("succeeded")));
+    assert_eq!(f.service.session_subagents(json!({"session_id": parent})).unwrap()["items"], json!([]));
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

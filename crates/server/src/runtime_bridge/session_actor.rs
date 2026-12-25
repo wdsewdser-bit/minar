@@ -3,6 +3,22 @@
 use super::*;
 use rusqlite::OptionalExtension;
 
+/// The number of the next run of a session. A run is called `<session>-run-<number>`; one from before that naming counts
+/// as the first.
+pub(super) fn next_run_seq(store: &Store, sid: &str) -> Result<u64> {
+    let prefix = format!("{sid}-run-");
+    let last = store.read_with(|c| {
+        let mut runs = c.prepare_cached("SELECT id FROM run WHERE session_id = ?1")?;
+        let mut last = 0_u64;
+        for id in runs.query_map([sid], |row| row.get::<_, String>(0))? {
+            let number = id?.strip_prefix(&prefix).map_or(Some(1), |number| number.parse().ok());
+            last = last.max(number.unwrap_or(0));
+        }
+        Ok(last)
+    })?;
+    Ok(last + 1)
+}
+
 impl RuntimeService {
     pub(super) fn display_workspace_path(path: &Path) -> String {
         let s = path.to_string_lossy();
@@ -69,28 +85,6 @@ impl RuntimeService {
             let canonical = std::fs::canonicalize(&isolated).map_err(|_| Error::internal())?;
             Ok(canonical)
         }
-    }
-
-    fn next_run_seq_for_session(&self, session_id: &str) -> Result<u64> {
-        let sid = session_id.to_owned();
-        let prefix = format!("{sid}-run-");
-        let max_seq: u64 = self.store.read_with(move |c| {
-            let mut q = c.prepare_cached("SELECT id FROM run WHERE session_id = ?1")?;
-            let mut rows = q.query([&sid])?;
-            let mut max_n: u64 = 0;
-            while let Some(r) = rows.next()? {
-                let rid: String = r.get(0)?;
-                if let Some(rest) = rid.strip_prefix(&prefix) {
-                    if let Ok(n) = rest.parse::<u64>() {
-                        max_n = max_n.max(n);
-                    }
-                } else {
-                    max_n = max_n.max(1);
-                }
-            }
-            Ok(max_n)
-        })?;
-        Ok(max_seq + 1)
     }
 
     /// Keep an existing explicit selection usable even if hidden/deleted. This private actor-only
@@ -285,7 +279,7 @@ impl RuntimeService {
         self.keep_selected_model(&selector, &mut router_config.enabled_pool);
         let id = SessionId::new(session_id);
         let mut cfg = SessionActorConfig::new(id.clone(), stored.features.clone(), router_config)
-            .with_initial_run_seq(self.next_run_seq_for_session(session_id)?)
+            .with_initial_run_seq(next_run_seq(&self.store, session_id)?)
             .with_clock(Arc::clone(&self.registry.clock))
             .with_store(Arc::new(self.store.clone()))
             .with_workspace(WorkspaceId::new(&stored.workspace_id), stored.workspace_root.clone())

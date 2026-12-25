@@ -260,7 +260,6 @@ function handleExec(msg) {
     call_id: callId,
     code,
     timeout_ms: timeoutMs,
-    live_logs: call.liveLogs,
   });
 }
 

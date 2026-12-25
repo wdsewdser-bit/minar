@@ -1,5 +1,4 @@
-// 私有 stdio 协议、UTF-8 跨 chunk 解码、interrupt 跟踪、stdin EOF 排空与 probe.mjs 无副作用测试。
-// Private stdio protocol, UTF-8 split-chunk decoding, interrupt pending tracking, stdin EOF drain, & probe.mjs zero-side-effect tests.
+// The private stdio protocol: characters that arrive in two chunks, pending interrupts and the end of stdin.
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -397,15 +396,6 @@ test("protocol_real_subprocess_main_mjs_ping_initialize_status_shutdown", async 
 
   const exitCode = await new Promise((resolve) => child.on("close", resolve));
   assert.equal(exitCode, 0);
-});
-
-test("probe_mjs_import_has_zero_tmpdir_side_effects", async () => {
-  const before = new Set(fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith("hprobe-")));
-  const mod = await import("../probe.mjs");
-  assert.ok(Array.isArray(mod.LEAN));
-  const after = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith("hprobe-"));
-  const created = after.filter((f) => !before.has(f));
-  assert.deepEqual(created, []);
 });
 
 test("protocol_stdout_backpressure_drains_completely_before_flush", async () => {

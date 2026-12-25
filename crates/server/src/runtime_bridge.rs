@@ -194,7 +194,7 @@ pub struct ProviderRegistry {
     prefetch_controls: Arc<Mutex<HashMap<String, (String, CancellationToken)>>>,
     makefun: automation::AutomationEngine,
     subagent_runs: Mutex<HashMap<String, subagent_background::LiveRun>>,
-    subagent_projections: Mutex<HashMap<String, sessions::SubagentEventProjection>>,
+    subagent_projections: Mutex<HashMap<String, Arc<Mutex<sessions::SubagentEventProjection>>>>,
     pending_submissions: Mutex<std::sync::Weak<Mutex<HashMap<String, usize>>>>,
     pub clock: Arc<dyn harness_types::Clock>,
 }
@@ -408,7 +408,6 @@ impl RuntimeService {
         let svc = Self::assemble_pre_resume(store, dispatcher, registry, default_bindings);
         let _ = std::fs::create_dir_all(&svc.workspaces_base_dir);
         svc.seed_tiers_if_empty()?;
-        svc.backfill_legacy_session_titles()?;
         svc.recover_interrupted(None, "宿主重启中断，可重试")?;
         // Each call below releases the writer transaction and dispatcher gate before the next run.
         for (sid, run) in svc.store.read_with(harness_store::part_packing::pending_runs)? {

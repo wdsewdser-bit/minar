@@ -294,7 +294,7 @@ pub fn resolve_claude_transcript_path(
 
 /// Normalize model ID or alias via unified CapabilityTable.
 pub fn normalize_claude_model(model_id: &str) -> String {
-    crate::capabilities::CapabilityTable::default().normalize_claude_model(model_id)
+    crate::capabilities::CapabilityTable::shared().normalize_claude_model(model_id)
 }
 
 /// The effort and the thinking budget that Claude Code gets for a level.
@@ -334,8 +334,8 @@ pub(super) fn sanitize_path_token(raw: &str) -> String {
     }
 }
 
-/// Parse selfcheck report from bridge `initialize` result.
-pub fn parse_selfcheck_from_init_result(result: &Value, enable_thinking_tail_strip: bool) -> ClaudeSelfCheckReport {
+/// The self-check in the answer to `initialize`.
+pub fn self_check_from_init(result: &Value, enable_thinking_tail_strip: bool) -> ClaudeSelfCheckReport {
     let sc = result.get("selfcheck").unwrap_or(result);
     let sdk = sc.get("sdk");
     let cli = sc.get("cli");
