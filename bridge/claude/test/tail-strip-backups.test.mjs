@@ -135,3 +135,16 @@ test("the server keeps the backups in its home", { timeout: HANG_MS }, async (t)
   assert.equal(path.dirname(await strip({ HARNESS_HOME: home })), dir);
   assert.equal(path.dirname(await strip({ HARNESS_CLAUDE_CHANNEL: "sdk", HARNESS_HOME: "relative" })), dir);
 });
+
+test("only the three newest backups of a transcript stay", async (t) => {
+  const dir = makeTempDir(t);
+  const backupDir = path.join(dir, "baks");
+  const file = path.join(dir, "rotate.jsonl");
+  const written = [];
+  for (let i = 0; i < 5; i++) {
+    writeJsonl(file, makeTwoTurnTranscript());
+    written.push(path.basename(stripTailFile(file, { backupDir }).backupPath));
+    await new Promise((r) => setTimeout(r, 5)); // The name contains the time in milliseconds.
+  }
+  assert.deepEqual(fs.readdirSync(backupDir).sort(), written.slice(-3));
+});

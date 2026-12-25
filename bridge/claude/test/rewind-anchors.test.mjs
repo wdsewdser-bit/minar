@@ -1,12 +1,17 @@
-// Public checkpoint UUIDs survive process loss but must belong to the current native transcript.
+// Where a session may rewind to: messages of its own transcript that leave no tool call open. The process may have been
+// restarted since.
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
+import { createBridgeServer } from "../main.mjs";
 import { ClaudeBridgeSession } from "../session.mjs";
+import { SessionState } from "../states.mjs";
 import { writeRewindFixture } from "./rewind-fixture.mjs";
+import { OK_SELFCHECK } from "./strip-fixture.mjs";
 
 const events = fs
   .readFileSync(new URL("../fixtures/sanitized/12-tt-t1-tool.jsonl", import.meta.url), "utf8")
@@ -120,7 +125,7 @@ test("assistant_without_uuid_does_not_fault_and_late_session_id_registers_all_cl
 });
 
 test("split_fixture_thinking_is_stripped_and_all_public_anchors_remain_executable", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "harness-w13b-split-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-split-thinking-"));
   const file = path.join(dir, "transcript.jsonl");
   // The sanitized capture is stream-json rather than an on-disk transcript. Retain
   // its actual per-message layout/UUIDs, adding the user boundary and parent chain.
@@ -194,4 +199,102 @@ test("split_fixture_thinking_is_stripped_and_all_public_anchors_remain_executabl
     await session.stop();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("rewind_explicit_unknown_unsafe_and_cross_session_anchors_are_rejected", async (t) => {
+  let calls = 0;
+  const s = new ClaudeBridgeSession({
+    selfCheckFn: OK_SELFCHECK,
+    sdkQuery: () => {
+      calls++;
+      return (async function* () {
+        yield { type: "system", session_id: "session-one" };
+        yield {
+          type: "assistant",
+          uuid: calls === 1 ? "safe" : "new-safe",
+          message: { content: [{ type: "text", text: "ok" }] },
+        };
+        yield { type: "assistant", uuid: "unsafe", message: { content: [{ type: "tool_use", id: "open" }] } };
+        yield { type: "result", session_id: "session-one" };
+      })();
+    },
+  });
+  const transcript = writeRewindFixture(t, "session-one", [
+    "safe",
+    { type: "assistant", uuid: "unsafe", message: { content: [{ type: "tool_use", id: "open" }] } },
+  ]);
+  await s.initialize({ transcript_path: transcript });
+  await (await s.sendTurn({ prompt: "seed" })).completion;
+  for (const params of [
+    { resume_session_at: "unsafe" },
+    { resume_session_at: "unobserved" },
+    { resume_session_at: "safe", session_id: "different-session", transcript_path: transcript },
+  ]) {
+    await assert.rejects(s.sendTurn({ prompt: "rewind", ...params }), { code: "UNSAFE_REWIND_ANCHOR" });
+    assert.equal(s.state, SessionState.IDLE);
+  }
+  assert.equal(calls, 1);
+  // A safe anchor from an earlier turn remains usable after another turn.
+  const noise = await (await s.sendTurn({ prompt: "noise" })).completion;
+  assert.equal(noise.safe_rewind_anchor, "new-safe");
+  await assert.rejects(s.sendTurn({ prompt: "observed but not in the transcript", resume_session_at: "new-safe" }), {
+    code: "UNSAFE_REWIND_ANCHOR",
+  });
+  assert.equal(calls, 2);
+  await (await s.sendTurn({ prompt: "rewind", resume_session_at: "safe" })).completion;
+  await s.stop();
+});
+
+test("protocol_rewind_without_safe_anchor_is_rejected_instead_of_starting_normal_turn", async () => {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const frames = [];
+  stdout.on("data", (chunk) => {
+    for (const line of chunk.toString().trim().split("\n")) frames.push(JSON.parse(line));
+  });
+  let queries = 0;
+  const server = createBridgeServer({
+    stdin,
+    stdout,
+    stderr: new PassThrough(),
+    sessionOptions: {
+      selfCheckFn: OK_SELFCHECK,
+      sdkQuery: () => {
+        queries++;
+        throw new Error("must not query");
+      },
+    },
+  });
+  try {
+    await server.session.initialize();
+    stdin.write(JSON.stringify({ id: "rewind-empty", op: "rewind", params: { prompt: "rewind" } }) + "\n");
+    await server.waitForInFlight();
+    const response = frames.find((frame) => frame.id === "rewind-empty");
+    assert.equal(response.ok, false);
+    assert.equal(response.error.code, "UNSAFE_REWIND_ANCHOR");
+    assert.equal(queries, 0);
+    await server.session.stop();
+  } finally {
+    server.cleanup();
+  }
+});
+
+test("rewind_to_the_last_assistant_message_is_rejected_when_its_tool_is_open", async () => {
+  const s = new ClaudeBridgeSession({
+    selfCheckFn: OK_SELFCHECK,
+    sdkQuery: () =>
+      (async function* () {
+        yield { type: "system", session_id: "only-tools" };
+        yield { type: "assistant", uuid: "last-but-unsafe", message: { content: [{ type: "tool_use", id: "open" }] } };
+        yield { type: "result", session_id: "only-tools" };
+      })(),
+  });
+  await s.initialize();
+  const summary = await (await s.sendTurn({ prompt: "seed" })).completion;
+  assert.equal(summary.safe_rewind_anchor, null);
+  assert.equal(summary.last_assistant_uuid, "last-but-unsafe");
+  await assert.rejects(s.sendTurn({ prompt: "rewind", resume_session_at: summary.last_assistant_uuid }), {
+    code: "UNSAFE_REWIND_ANCHOR",
+  });
+  await s.stop();
 });

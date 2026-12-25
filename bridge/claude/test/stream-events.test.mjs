@@ -69,3 +69,23 @@ test("a long tool input still shows the host that Claude is at work", async (t) 
   // The server ends a turn from which nothing comes for a time.
   assert.equal((await messagesForHost(minuteOfInput())).length, 5);
 });
+
+test("background_tasks_changed_guards_non_array_tasks", async () => {
+  const session = new ClaudeBridgeSession({
+    selfCheckFn,
+    sdkQuery: () =>
+      (async function* () {
+        yield { type: "system", subtype: "init", session_id: "s-bg" };
+        yield { type: "system", subtype: "background_tasks_changed", session_id: "s-bg", tasks: null };
+        yield { type: "system", subtype: "background_tasks_changed", session_id: "s-bg", tasks: "bad" };
+        yield { type: "result", session_id: "s-bg", is_error: false, result: "ok" };
+      })(),
+  });
+  try {
+    await session.initialize();
+    const sum = await (await session.sendTurn({ prompt: "hi", poll_quota: false })).completion;
+    assert.equal(sum.result_text, "ok");
+  } finally {
+    await session.stop();
+  }
+});

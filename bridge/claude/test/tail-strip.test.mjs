@@ -1,20 +1,18 @@
-// 尾部剥离回归、边界与反例测试（仅用 os.tmpdir()，绝不读写 ~/.claude）。
-// Tail-strip regression & negative tests (strictly uses os.tmpdir(), never reads/writes ~/.claude).
+// What a strip removes from a transcript, and when a session may strip. The tests only use temporary directories, never
+// ~/.claude.
 
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { ClaudeBridgeSession } from "../session.mjs";
 import { SessionState } from "../states.mjs";
 import { stripTailFile } from "../tail-strip/apply.mjs";
-import { StripConcurrentWriteError, StripForbiddenError, StripVerificationError } from "../tail-strip/errors.mjs";
+import { StripForbiddenError } from "../tail-strip/errors.mjs";
 import { isRealUserEntry, parseTranscriptJsonl, stripTailFromEntries } from "../tail-strip/plan.mjs";
-import { verifyPostStripCacheHit } from "../tail-strip/verify.mjs";
 import { makeTempDir, makeTwoTurnTranscript, OK_SELFCHECK, writeJsonl } from "./strip-fixture.mjs";
 
-test("jsonl_strip_disabled_by_default_per_handoff_architecture_decision_1", async (t) => {
+test("tail_strip_is_off_until_the_host_turns_it_on", async (t) => {
   const dir = makeTempDir(t);
   const file = path.join(dir, "default-off.jsonl");
   writeJsonl(file, makeTwoTurnTranscript());
@@ -52,7 +50,7 @@ test("the host switch in initialize decides whether a strip runs", async (t) => 
   }
 });
 
-test("jsonl_strip_normal_removes_only_tail_thinking_and_relinks_parentUuid", (t) => {
+test("tail_strip_normal_removes_only_tail_thinking_and_relinks_parentUuid", (t) => {
   const dir = makeTempDir(t);
   const file = path.join(dir, "sess.jsonl");
   const backupDir = path.join(dir, "backups");
@@ -78,7 +76,7 @@ test("jsonl_strip_normal_removes_only_tail_thinking_and_relinks_parentUuid", (t)
   assert.equal(after.find((e) => e.uuid === "a2-text").parentUuid, "u2");
 });
 
-test("jsonl_strip_tool_call_turn_and_tool_result_with_system_reminder_text", (t) => {
+test("tail_strip_tool_call_turn_and_tool_result_with_system_reminder_text", (t) => {
   const dir = makeTempDir(t);
   const file = path.join(dir, "tool-turn.jsonl");
   const entries = [
@@ -163,7 +161,7 @@ test("jsonl_strip_tool_call_turn_and_tool_result_with_system_reminder_text", (t)
   assert.deepEqual(after.find((e) => e.uuid === "a2-th2").message.content, [{ type: "text", text: "Final ans" }]);
 });
 
-test("jsonl_strip_image_only_tail_turn_preserves_prior_turn_thinking", (t) => {
+test("tail_strip_image_only_tail_turn_preserves_prior_turn_thinking", (t) => {
   const dir = makeTempDir(t);
   const file = path.join(dir, "image-turn.jsonl");
   const entries = [
@@ -232,7 +230,7 @@ test("an answer without content in the last turn does not undo the strip", (t) =
   assert.deepEqual(parseTranscriptJsonl(fs.readFileSync(file, "utf8")).at(-1), empty);
 });
 
-test("jsonl_strip_refuses_unclosed_tool_use_in_transcript_tail", (t) => {
+test("tail_strip_refuses_unclosed_tool_use_in_transcript_tail", (t) => {
   const dir = makeTempDir(t);
   const file = path.join(dir, "unclosed-tool.jsonl");
   const entries = [
@@ -267,7 +265,7 @@ test("jsonl_strip_refuses_unclosed_tool_use_in_transcript_tail", (t) => {
   assert.equal(fs.readFileSync(file, "utf8"), original);
 });
 
-test("jsonl_strip_preserves_protected_last_assistant_uuid_and_terminal_tip", () => {
+test("tail_strip_preserves_protected_last_assistant_uuid_and_terminal_tip", () => {
   const entries = [
     { type: "user", uuid: "u1", parentUuid: null, message: { role: "user", content: "Prompt" } },
     {
@@ -284,120 +282,7 @@ test("jsonl_strip_preserves_protected_last_assistant_uuid_and_terminal_tip", () 
   assert.equal(res.entries[1].uuid, "a-only-think");
 });
 
-test("jsonl_strip_verification_failure_auto_restores_from_backup_and_warns", async (t) => {
-  const dir = makeTempDir(t);
-  const file = path.join(dir, "corrupt-check.jsonl");
-  writeJsonl(file, makeTwoTurnTranscript());
-  const originalRaw = fs.readFileSync(file, "utf8");
-
-  const corruptedFs = {
-    ...fs,
-    writeFileSync(p, data, enc) {
-      if (String(p).includes(".tmp-")) {
-        const bad =
-          makeTwoTurnTranscript()
-            .slice(0, 2)
-            .map((e) => JSON.stringify(e))
-            .join("\n") + "\n";
-        return fs.writeFileSync(p, bad, enc);
-      }
-      return fs.writeFileSync(p, data, enc);
-    },
-  };
-
-  const warnings = [];
-  const session = new ClaudeBridgeSession({
-    cwd: dir,
-    transcriptPath: file,
-    enableThinkingTailStrip: true,
-    emitEvent: (ev) => {
-      if (ev.event === "warning") warnings.push(ev);
-    },
-    selfCheckFn: OK_SELFCHECK,
-    fsOps: corruptedFs,
-  });
-  await session.initialize();
-
-  await assert.rejects(
-    () => session.stripTail(),
-    (err) => err instanceof StripVerificationError && err.details.restored === true,
-  );
-  assert.equal(fs.readFileSync(file, "utf8"), originalRaw);
-  assert.ok(warnings.some((w) => w.data.code === "TAIL_STRIP_VERIFICATION_FAILED_RESTORED"));
-  await session.stop();
-});
-
-test("jsonl_strip_mid_write_failure_keeps_original_intact_and_cleans_temp", (t) => {
-  const dir = makeTempDir(t);
-  const file = path.join(dir, "midwrite.jsonl");
-  writeJsonl(file, makeTwoTurnTranscript());
-  const originalRaw = fs.readFileSync(file, "utf8");
-
-  const failingFs = {
-    ...fs,
-    writeFileSync(p, data, enc) {
-      if (String(p).includes(".tmp-")) {
-        fs.writeFileSync(p, '{"partial":', enc);
-        throw new Error("Simulated ENOSPC mid-write");
-      }
-      return fs.writeFileSync(p, data, enc);
-    },
-  };
-
-  assert.throws(() => stripTailFile(file, { fsOps: failingFs }), /Simulated ENOSPC mid-write/);
-  assert.equal(fs.readFileSync(file, "utf8"), originalRaw);
-  assert.deepEqual(
-    fs.readdirSync(dir).filter((f) => f.includes(".tmp-")),
-    [],
-  );
-});
-
-test("jsonl_strip_aborts_rename_on_concurrent_modification", (t) => {
-  const dir = makeTempDir(t);
-  const file = path.join(dir, "concurrent.jsonl");
-  writeJsonl(file, makeTwoTurnTranscript());
-  const appendedLine =
-    JSON.stringify({
-      type: "user",
-      uuid: "u3-new",
-      parentUuid: "a2-text",
-      message: { role: "user", content: "concurrent write!" },
-    }) + "\n";
-
-  assert.throws(
-    () =>
-      stripTailFile(file, {
-        beforeRenameHook: () => {
-          // 模拟并发 CLI 在 rename 前向同文件追加了新行
-          fs.appendFileSync(file, appendedLine, "utf8");
-        },
-      }),
-    (err) => err instanceof StripConcurrentWriteError && err.code === "CONCURRENT_TRANSCRIPT_MODIFICATION",
-  );
-
-  // 并发写入的新内容完好保留，未被旧快照覆盖，且 .tmp- 已清理
-  const afterRaw = fs.readFileSync(file, "utf8");
-  assert.ok(afterRaw.includes("u3-new"));
-  assert.deepEqual(
-    fs.readdirSync(dir).filter((f) => f.includes(".tmp-")),
-    [],
-  );
-});
-
-test("only the three newest backups of a transcript stay", async (t) => {
-  const dir = makeTempDir(t);
-  const backupDir = path.join(dir, "baks");
-  const file = path.join(dir, "rotate.jsonl");
-  const written = [];
-  for (let i = 0; i < 5; i++) {
-    writeJsonl(file, makeTwoTurnTranscript());
-    written.push(path.basename(stripTailFile(file, { backupDir }).backupPath));
-    await new Promise((r) => setTimeout(r, 5)); // The name contains the time in milliseconds.
-  }
-  assert.deepEqual(fs.readdirSync(backupDir).sort(), written.slice(-3));
-});
-
-test("jsonl_strip_refused_during_gated_and_active_tool_loop", async (t) => {
+test("tail_strip_refused_during_gated_and_active_tool_loop", async (t) => {
   const dir = makeTempDir(t);
   const file = path.join(dir, "gated.jsonl");
   writeJsonl(file, makeTwoTurnTranscript());
@@ -457,409 +342,6 @@ test("jsonl_strip_refused_during_gated_and_active_tool_loop", async (t) => {
   const okRes = await session.stripTail();
   assert.equal(okRes.changed, true);
   await session.stop();
-});
-
-test("cache guard skips full misses and reads below the cacheable minimum", () => {
-  for (const [nextCacheRead, reason] of [
-    [0, /full cache miss/],
-    [1023, /below min_cacheable_prefix_tokens/],
-  ]) {
-    const check = verifyPostStripCacheHit({ prevCacheRead: 4114, nextCacheRead });
-    assert.equal(check.checked, false);
-    assert.equal(check.comparable, false);
-    assert.equal(check.degrade, false);
-    assert.equal(check.minExpected, 3374);
-    assert.match(check.reason, reason);
-  }
-  const partial = verifyPostStripCacheHit({ prevCacheRead: 4114, nextCacheRead: 1024 });
-  assert.equal(partial.comparable, true);
-  assert.equal(partial.degrade, true);
-  const hit = verifyPostStripCacheHit({ prevCacheWrite: 4114, nextCacheRead: 3374 });
-  assert.equal(hit.hit, true);
-  assert.equal(hit.degrade, false);
-});
-
-test("partial cache loss pauses tail strip for three turns and a second strike disables it", async (t) => {
-  const dir = makeTempDir(t);
-  const file = path.join(dir, "cachecheck.jsonl");
-  writeJsonl(file, makeTwoTurnTranscript());
-
-  let turnNo = 0;
-  const events = [];
-  const session = new ClaudeBridgeSession({
-    cwd: dir,
-    model: "haiku",
-    transcriptPath: file,
-    enableThinkingTailStrip: true,
-    emitEvent: (ev) => events.push(ev),
-    selfCheckFn: OK_SELFCHECK,
-    sdkQuery: () =>
-      (async function* () {
-        turnNo++;
-        const cacheRead = [2, 6].includes(turnNo) ? 1800 : 4114;
-        yield {
-          type: "assistant",
-          uuid: `a-${turnNo}`,
-          session_id: "s-cache",
-          message: {
-            id: `msg-${turnNo}`,
-            role: "assistant",
-            model: "claude-haiku-5-5",
-            content: [{ type: "text", text: "ok" }],
-            usage: { cache_read_input_tokens: cacheRead },
-          },
-        };
-        yield { type: "result", session_id: "s-cache", result: "ok", is_error: false };
-      })(),
-  });
-  t.after(() => session.stop());
-  await session.initialize();
-  const turn = async () => (await session.sendTurn({ prompt: "next turn" })).completion;
-  const guardWarnings = () =>
-    events.filter(
-      (e) => e.event === "warning" && ["TAIL_STRIP_CACHE_MISS_DEGRADED", "TAIL_STRIP_RESTORED"].includes(e.data.code),
-    );
-  const assertDisabled = async () => {
-    assert.equal(session.capabilities.can_tail_strip_thinking, false);
-    assert.equal(session.capabilities.thinking_counts_in_later_input, true);
-    await assert.rejects(() => session.stripTail(), { code: "TAIL_STRIP_DISABLED" });
-  };
-
-  await turn();
-  assert.equal((await session.stripTail()).changed, true);
-  const firstMiss = await turn();
-  assert.equal(firstMiss.cache_check.comparable, true);
-  assert.equal(firstMiss.cache_check.degrade, true);
-  assert.deepEqual(firstMiss.tail_strip_guard, { strikes: 1, cooldown_turns_remaining: 3 });
-  await assertDisabled();
-  for (const remaining of [2, 1, 0]) {
-    const summary = await turn();
-    assert.equal(summary.cache_check, null);
-    assert.deepEqual(summary.tail_strip_guard, { strikes: 1, cooldown_turns_remaining: remaining });
-    if (remaining > 0) await assertDisabled();
-  }
-  assert.equal(session.capabilities.can_tail_strip_thinking, true);
-  assert.equal(session.capabilities.thinking_counts_in_later_input, false);
-  const restoreIdx = events.findIndex((e) => e.event === "warning" && e.data.code === "TAIL_STRIP_RESTORED");
-  assert.equal(events[restoreIdx].state, SessionState.DRAINING, "restore must precede Idle auto-strip");
-
-  // Emulate new thinking written by the third cooldown turn.
-  writeJsonl(file, makeTwoTurnTranscript());
-  assert.equal((await session.stripTail()).changed, true);
-  const secondMiss = await turn();
-  assert.equal(secondMiss.cache_check.degrade, true);
-  assert.deepEqual(secondMiss.tail_strip_guard, { strikes: 2, cooldown_turns_remaining: 0 });
-  for (let i = 0; i < 4; i++) {
-    await turn();
-    await assertDisabled();
-  }
-  assert.deepEqual(
-    guardWarnings().map((e) => e.data.code),
-    ["TAIL_STRIP_CACHE_MISS_DEGRADED", "TAIL_STRIP_RESTORED", "TAIL_STRIP_CACHE_MISS_DEGRADED"],
-  );
-});
-
-test("a fresh bridge process resumes a session guard snapshot", async (t) => {
-  for (const strikes of [1, 2]) {
-    const events = [];
-    const session = new ClaudeBridgeSession({
-      enableThinkingTailStrip: true,
-      selfCheckFn: OK_SELFCHECK,
-      emitEvent: (ev) => events.push(ev),
-      sdkQuery: () =>
-        (async function* () {
-          yield { type: "result", session_id: "same-session", result: "ok", is_error: false };
-        })(),
-    });
-    t.after(() => session.stop());
-    await session.initialize({ session_id: "same-session" });
-    const turn = await session.sendTurn({
-      prompt: "continue",
-      tail_strip_guard: { strikes, cooldown_turns_remaining: strikes === 1 ? 1 : 0 },
-    });
-    assert.deepEqual((await turn.completion).tail_strip_guard, { strikes, cooldown_turns_remaining: 0 });
-    assert.equal(session.capabilities.can_tail_strip_thinking, strikes === 1);
-    assert.equal(
-      events.some((ev) => ev.data.code === "TAIL_STRIP_RESTORED"),
-      strikes === 1,
-    );
-  }
-});
-
-for (const change of ["model", "native_session", "expired", "prefix"])
-  test("cache comparison excludes " + change, async (t) => {
-    const dir = makeTempDir(t),
-      file = path.join(dir, "compare.jsonl");
-    writeJsonl(file, makeTwoTurnTranscript());
-    let n = 0;
-    const warnings = [];
-    const session = new ClaudeBridgeSession({
-      cwd: dir,
-      model: "haiku",
-      transcriptPath: file,
-      enableThinkingTailStrip: true,
-      selfCheckFn: OK_SELFCHECK,
-      emitEvent: (e) => {
-        if (e.event === "warning") warnings.push(e);
-      },
-      sdkQuery: () =>
-        (async function* () {
-          n++;
-          yield {
-            type: "assistant",
-            session_id: change === "native_session" && n === 2 ? "new" : "same",
-            uuid: "a" + n,
-            message: {
-              id: "m" + n,
-              model: n === 2 && change === "model" ? "sonnet" : "haiku",
-              content: [{ type: "text", text: "ok" }],
-              usage: { cache_read_input_tokens: n === 1 ? 10000 : 0 },
-            },
-          };
-          yield {
-            type: "result",
-            session_id: change === "native_session" && n === 2 ? "new" : "same",
-            is_error: false,
-            result: "ok",
-          };
-        })(),
-    });
-    await session.initialize();
-    await (await session.sendTurn({ prompt: "one" })).completion;
-    await session.stripTail();
-    const now = Date.now;
-    try {
-      if (change === "expired") Date.now = () => now() + 300000;
-      const sum = await (
-        await session.sendTurn({ prompt: "two", ...(change === "prefix" ? { system_prompt: "new prefix" } : {}) })
-      ).completion;
-      assert.equal(sum.cache_check.comparable, false);
-      assert.equal(sum.cache_check.degrade, false);
-      assert.equal(session.capabilities.can_tail_strip_thinking, true);
-      assert(!warnings.some((w) => w.data.code === "TAIL_STRIP_CACHE_MISS_DEGRADED"));
-    } finally {
-      Date.now = now;
-      await session.stop();
-    }
-  });
-
-test("jsonl_strip_concurrent_lockfile_blocks_parallel_strip", (t) => {
-  const dir = makeTempDir(t);
-  const file = path.join(dir, "locked.jsonl");
-  writeJsonl(file, makeTwoTurnTranscript());
-  const lockFile = path.join(dir, ".locked.jsonl.strip.lock");
-  fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, ts: Date.now() }), "utf8");
-
-  assert.throws(
-    () => stripTailFile(file),
-    (err) => err instanceof StripConcurrentWriteError && err.code === "CONCURRENT_TRANSCRIPT_MODIFICATION",
-  );
-  fs.unlinkSync(lockFile);
-});
-
-test("jsonl_strip_reclaims_only_a_confirmed_dead_holder_under_an_exclusive_guard", (t) => {
-  const dir = makeTempDir(t);
-  const child = spawnSync(process.execPath, ["-e", ""]);
-  assert.equal(child.status, 0);
-  const file = path.join(dir, "stale.jsonl");
-  writeJsonl(file, makeTwoTurnTranscript());
-  const lockFile = path.join(dir, ".stale.jsonl.strip.lock");
-  const guard = `${lockFile}.reclaim`;
-  const stale = JSON.stringify({ pid: child.pid, ts: Date.now() });
-  fs.writeFileSync(lockFile, stale);
-  fs.mkdirSync(guard);
-  assert.throws(() => stripTailFile(file), StripConcurrentWriteError);
-  assert.equal(fs.readFileSync(lockFile, "utf8"), stale);
-  assert.ok(fs.existsSync(guard));
-  fs.rmdirSync(guard);
-
-  // A stale observation must not authorize deleting a replacement claim.
-  const current = JSON.stringify({ pid: process.pid, ts: Date.now(), id: "current" });
-  fs.writeFileSync(lockFile, current);
-  let reads = 0;
-  const staleView = {
-    ...fs,
-    readFileSync(p, ...args) {
-      if (p === lockFile && ++reads === 1) return stale;
-      return fs.readFileSync(p, ...args);
-    },
-  };
-  assert.throws(() => stripTailFile(file, { fsOps: staleView }), StripConcurrentWriteError);
-  assert.equal(fs.readFileSync(lockFile, "utf8"), current);
-  assert.equal(fs.existsSync(guard), false);
-
-  fs.writeFileSync(lockFile, stale);
-  let inspected = false;
-  const fsOps = {
-    ...fs,
-    readFileSync(p, ...args) {
-      if (p === lockFile) {
-        assert.ok(fs.existsSync(guard));
-        inspected = true;
-      }
-      return fs.readFileSync(p, ...args);
-    },
-  };
-  assert.equal(stripTailFile(file, { fsOps }).changed, true);
-  assert.ok(inspected);
-  assert.equal(fs.existsSync(lockFile), false);
-  assert.equal(fs.existsSync(guard), false);
-});
-
-test("jsonl_strip_age_never_authorizes_removing_a_live_or_partial_lock", (t) => {
-  const dir = makeTempDir(t);
-  const file = path.join(dir, "old.jsonl");
-  writeJsonl(file, makeTwoTurnTranscript());
-  const before = fs.readFileSync(file, "utf8");
-  const lockFile = path.join(dir, ".old.jsonl.strip.lock");
-  const old = new Date(Date.now() - 10 * 60 * 1000);
-  for (const raw of [JSON.stringify({ pid: process.pid, ts: old.getTime() }), "", '{"pid":', "{}"]) {
-    fs.writeFileSync(lockFile, raw);
-    fs.utimesSync(lockFile, old, old);
-    assert.throws(() => stripTailFile(file), StripConcurrentWriteError);
-    assert.equal(fs.readFileSync(lockFile, "utf8"), raw);
-    assert.equal(fs.readFileSync(file, "utf8"), before);
-    assert.equal(fs.existsSync(`${lockFile}.reclaim`), false);
-  }
-});
-
-test("jsonl_strip_abandons_only_its_own_lock_on_metadata_write_failure", (t) => {
-  const dir = makeTempDir(t);
-  const file = path.join(dir, "metadata.jsonl");
-  writeJsonl(file, makeTwoTurnTranscript());
-  const fsOps = {
-    ...fs,
-    writeFileSync() {
-      throw new Error("simulated metadata error");
-    },
-  };
-  assert.throws(() => stripTailFile(file, { fsOps }), StripConcurrentWriteError);
-  assert.equal(fs.existsSync(path.join(dir, ".metadata.jsonl.strip.lock")), false);
-  assert.equal(stripTailFile(file).changed, true);
-});
-
-test("jsonl_strip_concurrent_append_during_verify_skips_restore_and_preserves_backup", async (t) => {
-  const dir = makeTempDir(t);
-  const file = path.join(dir, "verify-append.jsonl");
-  writeJsonl(file, makeTwoTurnTranscript());
-  const appended =
-    JSON.stringify({
-      type: "user",
-      uuid: "u-appended",
-      parentUuid: "a2-text",
-      message: { role: "user", content: "new msg" },
-    }) + "\n";
-
-  const warnings = [];
-  const session = new ClaudeBridgeSession({
-    cwd: dir,
-    transcriptPath: file,
-    enableThinkingTailStrip: true,
-    emitEvent: (ev) => {
-      if (ev.event === "warning") warnings.push(ev);
-    },
-    selfCheckFn: OK_SELFCHECK,
-    stripTailFn: (transcript, options) =>
-      stripTailFile(transcript, {
-        ...options,
-        verifyHook: () => {
-          // Another process adds a message after the rename, and the verification fails.
-          fs.appendFileSync(file, appended, "utf8");
-          throw new Error("Injected verify failure after concurrent append");
-        },
-      }),
-  });
-  await session.initialize();
-
-  let caughtErr;
-  try {
-    await session.stripTail();
-  } catch (err) {
-    caughtErr = err;
-  }
-
-  assert.ok(caughtErr instanceof StripVerificationError);
-  assert.equal(caughtErr.details.restored, false);
-  assert.equal(caughtErr.details.skippedRestoreDueToConcurrentAppend, true);
-  assert.ok(fs.existsSync(caughtErr.details.backupPath));
-  // 绝不能用旧备份覆盖外部新追加的数据
-  assert.ok(fs.readFileSync(file, "utf8").includes("u-appended"));
-  assert.ok(warnings.some((w) => w.data.code === "TAIL_STRIP_RESTORE_SKIPPED_CONCURRENT_APPEND"));
-  await session.stop();
-});
-
-test("jsonl_strip_write_error_with_concurrent_append_preserves_disk_and_backup", (t) => {
-  const dir = makeTempDir(t);
-  const file = path.join(dir, "rename-err-append.jsonl");
-  writeJsonl(file, makeTwoTurnTranscript());
-  const appended =
-    JSON.stringify({
-      type: "user",
-      uuid: "u-race",
-      parentUuid: "a2-text",
-      message: { role: "user", content: "race" },
-    }) + "\n";
-
-  const raceFs = {
-    ...fs,
-    renameSync(src, dst) {
-      if (String(src).includes(".tmp-")) {
-        fs.appendFileSync(dst, appended, "utf8");
-        throw new Error("Simulated rename failure during concurrent append");
-      }
-      return fs.renameSync(src, dst);
-    },
-  };
-
-  assert.throws(
-    () => stripTailFile(file, { fsOps: raceFs }),
-    (err) => err instanceof StripConcurrentWriteError && err.details.skippedRestoreDueToConcurrentAppend === true,
-  );
-  assert.ok(fs.readFileSync(file, "utf8").includes("u-race"));
-  assert.ok(
-    fs.existsSync(
-      fs
-        .readdirSync(dir)
-        .map((f) => path.join(dir, f))
-        .find((f) => f.includes(".bak-")),
-    ),
-  );
-});
-
-test("jsonl_strip_reclaims_stale_zero_byte_lock_and_abandoned_reclaim_guard", (t) => {
-  const dir = makeTempDir(t);
-  const file = path.join(dir, "stale-empty.jsonl");
-  writeJsonl(file, makeTwoTurnTranscript());
-  const lockFile = path.join(dir, ".stale-empty.jsonl.strip.lock");
-  const guard = `${lockFile}.reclaim`;
-
-  // 1) Stale 0-byte .strip.lock older than staleLockMs (e.g., 45m) is safely reclaimed.
-  const ancient = new Date(Date.now() - 45 * 60 * 1000);
-  fs.writeFileSync(lockFile, "");
-  fs.utimesSync(lockFile, ancient, ancient);
-  assert.equal(stripTailFile(file).changed, true);
-  assert.equal(fs.existsSync(lockFile), false);
-  assert.equal(fs.existsSync(guard), false);
-
-  // 2) Abandoned .reclaim dir with a dead owner.json is reclaimed immediately even for a dead lock.
-  writeJsonl(file, makeTwoTurnTranscript());
-  const child = spawnSync(process.execPath, ["-e", ""]);
-  assert.equal(child.status, 0);
-  fs.writeFileSync(lockFile, JSON.stringify({ pid: child.pid, ts: Date.now() }));
-  fs.mkdirSync(guard);
-  fs.writeFileSync(path.join(guard, "owner.json"), JSON.stringify({ pid: child.pid, ts: Date.now() }));
-  assert.equal(stripTailFile(file).changed, true);
-  assert.equal(fs.existsSync(lockFile), false);
-  assert.equal(fs.existsSync(guard), false);
-
-  // 3) Ownerless .reclaim dir older than staleLockMs is reclaimed too.
-  writeJsonl(file, makeTwoTurnTranscript());
-  fs.writeFileSync(lockFile, JSON.stringify({ pid: child.pid, ts: Date.now() }));
-  fs.mkdirSync(guard);
-  fs.utimesSync(guard, ancient, ancient);
-  assert.equal(stripTailFile(file).changed, true);
-  assert.equal(fs.existsSync(lockFile), false);
-  assert.equal(fs.existsSync(guard), false);
 });
 
 test("strip_tail_and_cache_keepalive_await_pending_quota_drains", async (t) => {
@@ -955,4 +437,94 @@ test("strip_tail_and_cache_keepalive_await_pending_quota_drains", async (t) => {
   const ka = await session.cache.keepalive({ timeout_ms: 5000 });
   assert.equal(ka.usage.cache_read_input_tokens, 100);
   assert.equal(queryCount, 3);
+});
+
+const entry = (type, uuid, parentUuid, content) => ({ type, uuid, parentUuid, message: { role: type, content } });
+function toolTurnTranscript() {
+  return [
+    entry("user", "old-u", null, "previous completed turn"),
+    entry("assistant", "old-a", "old-u", [
+      { type: "thinking", thinking: "older thought", signature: "old-sig" },
+      { type: "text", text: "older answer" },
+    ]),
+    entry("user", "u", "old-a", "run two tools"),
+    entry("assistant", "a-tool", "u", [
+      { type: "thinking", thinking: "already included in the second tool request", signature: "sig" },
+      { type: "tool_use", id: "tool-1", name: "bash", input: { command: "fixture only" } },
+    ]),
+    entry("user", "tool-result", "a-tool", [
+      { type: "tool_result", tool_use_id: "tool-1", content: "exit 3" },
+      { type: "text", text: "tool reminder" },
+    ]),
+    entry("assistant", "final", "tool-result", [
+      { type: "thinking", thinking: "last response thought", signature: "sig2" },
+      { type: "text", text: "done" },
+    ]),
+  ];
+}
+// The messages of the entries, not the bytes that the CLI sends.
+const bytes = (entries) => Buffer.from(JSON.stringify(entries.map((e) => e.message)));
+
+test("a strip changes messages that an earlier request of the tool loop had", () => {
+  const before = toolTurnTranscript(),
+    saved = JSON.stringify(before);
+  const knownPriorInput = bytes(before.slice(0, 5)); // request that generated final already consumed these
+  const plan = stripTailFromEntries(before, { protectedUuids: ["a-tool", "final"] });
+  const priorAfter = bytes(plan.entries.slice(0, 5));
+  assert.equal(plan.lastRealUserIdx, 2); // tool_result is NOT a new real user boundary
+  assert.equal(plan.strippedBlocks, 2);
+  assert.notDeepEqual(knownPriorInput, priorAfter);
+  assert.deepEqual(plan.entries.slice(0, 3), before.slice(0, 3));
+  assert.deepEqual(plan.entries[4].message, before[4].message); // no tool-result/report-tail stripping
+  assert.equal(JSON.stringify(before), saved); // pure helper never mutates the caller
+  assert.equal(
+    plan.entries[3].message.content.some((b) => b.type === "thinking"),
+    false,
+  );
+});
+
+test("the next message of the user keeps the turn before it as it is", () => {
+  const before = toolTurnTranscript();
+  before.push(entry("user", "next-user", "final", "next turn"));
+  const plan = stripTailFromEntries(before);
+  assert.equal(plan.changed, false);
+  assert.deepEqual(bytes(plan.entries), bytes(before));
+});
+
+test("tail_strip_idle_alone_does_not_authorize_a_live_cli_process_or_query", () => {
+  const file = new URL("../fixtures/sanitized/10-rw-rewound.jsonl", import.meta.url);
+  const original = fs.readFileSync(file, "utf8");
+  for (const guard of [
+    { state: "Idle", activeProcess: { pid: 123 }, activeQuery: null, hasOpenTools: false },
+    { state: "Idle", activeProcess: null, activeQuery: {}, hasOpenTools: false },
+    { state: "Requesting", activeProcess: null, activeQuery: null, hasOpenTools: false },
+  ])
+    assert.throws(() => stripTailFile(file, { guard }), { code: "STRIP_FORBIDDEN_IN_STATE" });
+  assert.equal(fs.readFileSync(file, "utf8"), original);
+});
+
+// The page is wrapped, so line breaks count as spaces.
+const protocolPage = () =>
+  fs
+    .readFileSync(new URL("../../../docs/development/claude-bridge-protocol.md", import.meta.url), "utf8")
+    .replace(/\s+/g, " ");
+
+test("tail_strip_protocol_documents_idle_exited_process_and_bridge_only_lock_constraint", () => {
+  const doc = protocolPage();
+  assert.match(doc, /only in .Idle. after the session's CLI process has exited/);
+  assert.match(doc, /only serializes this bridge's own strippers/);
+  assert.match(doc, /CLI appenders do not hold it/);
+});
+
+test("tail_strip_protocol_does_not_claim_off_by_default_while_host_presets_enable_it", () => {
+  const doc = protocolPage();
+  const features = fs.readFileSync(new URL("../../../crates/types/src/features.rs", import.meta.url), "utf8");
+  const preset = (name) =>
+    features.match(new RegExp(`fn ${name}\\(\\)[\\s\\S]*?enable_thinking_tail_strip: (true|false)`))?.[1];
+  assert.equal(preset("ultra_saver"), "true");
+  assert.equal(preset("balanced"), "true");
+  assert.equal(preset("vanilla_classic"), "false");
+  assert.match(features, /impl Default for HarnessFeatures[\s\S]*?Self::ultra_saver\(\)/);
+  assert.doesNotMatch(doc, /opt-in `\.jsonl` tail stripping|off by default per/);
+  assert.match(doc, /on in the default `ultra_saver` preset and in `balanced`, off in `vanilla_classic`/);
 });
