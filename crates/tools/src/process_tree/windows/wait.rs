@@ -28,9 +28,9 @@ pub(crate) fn wait_for_end(
     cancel: &CancelToken,
 ) -> io::Result<ProcessTreeStatus> {
     let cancelled = Arc::new(WinEvent::new_manual_reset()?);
-    let hook = {
+    let _hook = {
         let (job, root_pid, cancelled) = (job.cloned(), child.id(), Arc::clone(&cancelled));
-        cancel.register_abort_hook(move || {
+        cancel.on_cancel(move || {
             if let Some(job) = job {
                 let _ = job.terminate(1);
             } else {
@@ -66,9 +66,6 @@ pub(crate) fn wait_for_end(
     };
     if let Some(waker) = waker {
         limit.clock.unregister_waker(waker);
-    }
-    if let Some(hook) = hook {
-        cancel.unregister_abort_hook(hook);
     }
     Ok(status)
 }

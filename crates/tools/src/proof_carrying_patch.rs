@@ -7,7 +7,6 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use harness_store::{EvidenceHandleMeta, Store};
 use harness_types::BlobRef;
@@ -137,10 +136,6 @@ pub(crate) struct VersionedInput {
 struct VerificationReceipt {
     inputs: Vec<VersionedInput>,
     verify: PatchVerifyBinding,
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 fn relative_path(raw: &str) -> Result<&Path, ToolsError> {
@@ -473,7 +468,7 @@ pub fn create_patch_proof(
         unverified_items,
         proof_ref: None,
         valid,
-        created_at_ms: now_ms(),
+        created_at_ms: harness_types::clock::now_ms() as u64,
     };
     let (id, blob) = issue_artifact(store, session_id, PATCH_PROOF_SOURCE, &proof)?;
     proof.patch_id = id;

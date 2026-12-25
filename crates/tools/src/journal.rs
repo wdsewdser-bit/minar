@@ -1,5 +1,4 @@
-//! 两阶段 BLAKE3 快照日志与外部修改防覆盖回滚（W04）。
-//! Two-phase BLAKE3 snapshot journal and external-modification-safe rollback (W04).
+//! Two-phase BLAKE3 snapshot journal and external-modification-safe rollback.
 
 use std::collections::HashMap;
 use std::fs;
@@ -8,21 +7,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use harness_store::{
-    AppendEventRequest, CompletePreparedFileChangeRequest, CreateSessionRequest, IdempotentCommand,
-    RecordFileChangeRequest, Store, StoreError,
+    CompletePreparedFileChangeRequest, CreateSessionRequest, RecordFileChangeRequest, Store, StoreError,
 };
-use harness_types::{
-    BlobRef, ChangeId, CommandId, DeviceId, EventId, JobId, RejectionCode, RunId, SessionId, StreamId, Tier,
-    WorkspaceId,
-};
+use harness_types::clock::now_ms;
+use harness_types::{BlobRef, ChangeId, DeviceId, EventId, JobId, RejectionCode, RunId, SessionId, Tier, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::files::{atomic_remove_file, atomic_write_bytes, compute_blake3, WorkspacePath};
 use crate::preflight::{PreflightOutcome, PreflightStatus};
+use crate::session_events;
 use crate::ToolsError;
 
-/// 工具审计复用发起输入的真实设备，不制造已配对设备 / Attribute tool audit to the real input device, not a synthetic paired device.
+/// Attribute tool audit to the real input device, not a synthetic paired device.
 pub(crate) fn input_device(store: &Store, session: &str) -> Option<DeviceId> {
     store.read_with(|c|{let mut q=c.prepare("SELECT json_extract(payload_json,'$.device_id') FROM event WHERE stream_id=?1 AND type='input.enqueued' AND json_type(payload_json,'$.device_id')='text' ORDER BY seq DESC LIMIT 1")?;let mut rows=q.query([session])?;Ok(if let Some(r)=rows.next()?{r.get::<_,Option<String>>(0)?}else{None})}).ok().flatten().map(DeviceId::new)
 }
@@ -56,7 +53,8 @@ pub(crate) fn audit_device(
 static JOURNAL_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Opaque typed prefix + RFC 9562 UUIDv7. Never derive identity from database rows,
 /// PID, or a counter that can reset after rollback/restart. Entropy failure is fatal.
-/// 不查询数据库最大值；时钟回拨仍单调，同毫秒内递增 74 位随机尾部。
+/// The database is never asked for its highest id. The ids grow even if the clock goes back; within a millisecond
+/// the 74 random bits count up.
 #[derive(Default)]
 struct UuidV7State {
     millis: u64,
@@ -101,7 +99,7 @@ pub(crate) fn persistent_id(prefix: &str) -> String {
     format!("{prefix}-{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
 }
 
-/// 文件变更操作类型 / File change operation kind.
+/// File change operation kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangeOperation {
@@ -120,20 +118,17 @@ impl ChangeOperation {
     }
 }
 
-/// 两阶段变更生命周期状态 / Two-phase file change lifecycle phase.
+/// Two-phase file change lifecycle phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangePhase {
-    /// 第一阶段完成：写前快照已落盘进 harness-store，尚未写工作区文件。
     /// Phase 1 done: pre-write snapshot persisted in harness-store before touching workspace disk.
     Prepared,
-    /// 第二阶段完成：工作区文件已写入且写后摘要已记录。
     /// Phase 2 done: workspace file written and post-write digest recorded.
     Applied,
-    /// 写入中途异常，状态不确定（禁止自动覆盖）。
     /// Write failed mid-flight; state uncertain (must not blindly overwrite).
     Uncertain,
-    /// 已回滚至写前快照 / Restored back to pre-write snapshot.
+    /// Restored back to pre-write snapshot.
     Restored,
 }
 
@@ -148,7 +143,6 @@ impl ChangePhase {
     }
 }
 
-/// 可选绑定的 store 会话上下文，用于同步写入 SQLite file_change 审计表。
 /// Optional store session context for mirroring records into SQLite file_change table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionContext {
@@ -157,7 +151,7 @@ pub struct SessionContext {
     pub device_id: Option<DeviceId>,
 }
 
-/// 单条文件快照日志记录 / Single journaled file change record.
+/// Single journaled file change record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalEntry {
     pub change_id: ChangeId,
@@ -176,7 +170,7 @@ pub struct JournalEntry {
     pub preflight_status: PreflightStatus,
 }
 
-/// 回滚过程中检测到的外部修改冲突 / External modification conflict detected during rollback.
+/// External modification conflict detected during rollback.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RollbackConflict {
     pub code: RejectionCode,
@@ -187,7 +181,7 @@ pub struct RollbackConflict {
     pub reason: String,
 }
 
-/// 批次或单步回滚结果 / Result summary of a journal rollback.
+/// Result summary of a journal rollback.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RollbackReport {
     pub restored_paths: Vec<String>,
@@ -195,7 +189,7 @@ pub struct RollbackReport {
     pub all_restored: bool,
 }
 
-/// 基于 harness-store 的两阶段写前快照日志 / Two-phase pre-write snapshot journal backed by harness-store.
+/// Two-phase pre-write snapshot journal backed by harness-store.
 pub struct ChangeJournal {
     store: Store,
     session_ctx: Option<SessionContext>,
@@ -203,7 +197,7 @@ pub struct ChangeJournal {
 }
 
 impl ChangeJournal {
-    /// 创建复用 harness-store blob 存储的变更日志 / Create a change journal backed by harness-store.
+    /// Create a change journal backed by harness-store.
     pub fn new(store: Store) -> Self {
         Self { store, session_ctx: None, entries: Vec::new() }
     }
@@ -212,13 +206,11 @@ impl ChangeJournal {
         Self { store: self.store.clone(), session_ctx: self.session_ctx.clone(), entries: Vec::new() }
     }
 
-    /// 绑定已存在的 workspace/session，使每次 Prepared/Applied/Uncertain/Restored 同步写入 file_change 表。
     /// Attach an existing workspace/session so Prepared/Applied/Uncertain/Restored mirror into file_change.
     pub fn attach_session(&mut self, workspace_id: WorkspaceId, session_id: SessionId) {
         self.session_ctx = Some(SessionContext { workspace_id, session_id, device_id: None });
     }
 
-    /// 绑定已存在的 workspace/session 与 device_id，同时支持预检事件持久化。
     /// Attach workspace/session plus device_id so preflight events can also be appended idempotently.
     pub fn attach_session_with_device(
         &mut self,
@@ -229,13 +221,12 @@ impl ChangeJournal {
         self.session_ctx = Some(SessionContext { workspace_id, session_id, device_id: Some(device_id) });
     }
 
-    /// 在 store 中引导创建默认设备/工作区/会话，并绑定审计上下文。
     /// Bootstrap default device/workspace/session rows in store and attach audit context.
     pub fn bootstrap_default_session(&mut self, workspace_root: &Path) -> Result<(WorkspaceId, SessionId), ToolsError> {
         let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
         let workspace_id = WorkspaceId::new(persistent_id(&format!("tools-ws-{seq}")));
         let session_id = SessionId::new(persistent_id(&format!("tools-sess-{seq}")));
-        let now_ms = now_unix_ms();
+        let now_ms = now_ms();
 
         let root_display = workspace_root.to_string_lossy().replace('\\', "/");
         let root_key = if cfg!(windows) { root_display.to_ascii_lowercase() } else { root_display.clone() };
@@ -261,12 +252,12 @@ impl ChangeJournal {
         Ok((workspace_id, session_id))
     }
 
-    /// 访问底层 Store / Access the underlying harness-store handle.
+    /// Access the underlying harness-store handle.
     pub fn store(&self) -> &Store {
         &self.store
     }
 
-    /// 获取全部日志记录 / Slice of all recorded journal entries.
+    /// Slice of all recorded journal entries.
     pub fn entries(&self) -> &[JournalEntry] {
         &self.entries
     }
@@ -310,7 +301,7 @@ impl ChangeJournal {
                     unified_diff: String::new(),
                     phase: ChangePhase::Prepared.as_str().to_owned(),
                     event_id: EventId::new(persistent_id(&format!("ev-fc-prep-{ev_seq}"))),
-                    at_ms: now_unix_ms(),
+                    at_ms: now_ms(),
                 },
                 bridge_origin.clone(),
             )?;
@@ -333,7 +324,6 @@ impl ChangeJournal {
         Ok(self.entries.len() - 1)
     }
 
-    /// 写盘成功后立即在内存中标记 Applied 与 after_blob（无失败路径，确保后续 store 报错也能触发回滚）。
     /// Immediately mark entry Applied in memory after disk write succeeds (infallible so batch rollback never misses it).
     pub fn mark_applied_in_memory(&mut self, entry_idx: usize, after_blob: BlobRef, unified_diff: String) {
         if let Some(entry) = self.entries.get_mut(entry_idx) {
@@ -343,7 +333,6 @@ impl ChangeJournal {
         }
     }
 
-    /// 删除类变更落盘后标 Applied：没有 after 快照，回滚时据此认定磁盘上应当不存在该文件。
     /// Mark a delete Applied: no after blob, so rollback expects the file to be absent.
     pub fn mark_deleted_in_memory(&mut self, entry_idx: usize, unified_diff: String) {
         if let Some(entry) = self.entries.get_mut(entry_idx) {
@@ -353,7 +342,6 @@ impl ChangeJournal {
         }
     }
 
-    /// 将已落盘的 Applied 变更持久化进 harness-store（原地终结 prepared 行至 applied，无残留 prepared）。
     /// Persist Applied state in harness-store by transitioning prepared -> applied in-place.
     pub fn persist_applied_in_store(
         &self,
@@ -370,7 +358,7 @@ impl ChangeJournal {
             let entry = &self.entries[entry_idx];
             let ev_seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
             let event_id = EventId::new(persistent_id(&format!("ev-fc-{ev_seq}")));
-            let now_ms = now_unix_ms();
+            let now_ms = now_ms();
             match self.store.complete_prepared_file_change(CompletePreparedFileChangeRequest {
                 change_id: entry.change_id.clone(),
                 session_id: ctx.session_id.clone(),
@@ -408,7 +396,6 @@ impl ChangeJournal {
         Ok(())
     }
 
-    /// rename 前置 CAS 检出 STALE_REVISION 中止时清理 prepared 记录（内存 + SQLite），并在事件流追加配对终止事件（file.change.aborted）。
     /// Clean up prepared record in memory and SQLite on STALE_REVISION abort, emitting a paired terminal event.
     pub fn abort_prepared_change(&mut self, entry_idx: usize) {
         let Some(entry) = self.entries.get(entry_idx).cloned() else {
@@ -424,7 +411,6 @@ impl ChangeJournal {
         }
     }
 
-    /// 若写盘阶段失败，将内存与 SQLite 审计记录同时标为 uncertain（尽最大努力落盘）。
     /// Mark entry uncertain both in memory and in SQLite file_change (best-effort) on disk write failure.
     pub fn mark_uncertain(&mut self, entry_idx: usize) {
         let Some(entry) = self.entries.get_mut(entry_idx) else {
@@ -436,7 +422,7 @@ impl ChangeJournal {
         if let Some(ctx) = &self.session_ctx {
             let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
             let ev_id = EventId::new(persistent_id(&format!("ev-fc-uncertain-{seq}")));
-            let now_ms = now_unix_ms();
+            let now_ms = now_ms();
             let transitioned = self
                 .store
                 .mark_prepared_file_change_uncertain(&cloned.change_id, &ctx.session_id, &ev_id, now_ms)
@@ -485,11 +471,6 @@ impl ChangeJournal {
         }
         if let Some(ctx) = &self.session_ctx {
             let _ = self.store.update_file_change_preflight_results(updates);
-            let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-            let now_ms = now_unix_ms();
-            let Ok(device_id) = audit_device(&self.store, ctx.device_id.as_ref(), &ctx.session_id, now_ms) else {
-                return;
-            };
             let payload_json = json!({
                 "batch_id": batch_id,
                 "status": outcome.status.as_str(),
@@ -498,31 +479,11 @@ impl ChangeJournal {
                 "allow_squash": outcome.allow_squash,
                 "diagnostics": outcome.diagnostics,
             });
-            let (params_hash, _) = compute_blake3(payload_json.to_string().as_bytes());
-            let _ = self.store.append_event_idempotent(
-                IdempotentCommand {
-                    device_id,
-                    command_id: CommandId::new(persistent_id(&format!("cmd-preflight-{batch_id}-{seq}"))),
-                    method: "file.preflight".to_owned(),
-                    params_hash,
-                    expected_seq: None,
-                    created_at_ms: now_ms,
-                },
-                AppendEventRequest {
-                    event_id: EventId::new(persistent_id(&format!("ev-preflight-{batch_id}-{seq}"))),
-                    stream_id: StreamId::new(ctx.session_id.as_str()),
-                    event_type: "file.preflight".to_owned(),
-                    event_version: 1,
-                    at_ms: now_ms,
-                    operation_id: None,
-                    run_id: None,
-                    payload_json,
-                },
-            );
+            let (device, about) = (ctx.device_id.as_ref(), format!("preflight-{batch_id}"));
+            session_events::append(&self.store, &ctx.session_id, device, "file.preflight", &about, payload_json);
         }
     }
 
-    /// 按 batch_id 显式回滚已落地的批次写入（供将来 Rewind/撤销使用，保留外部修改防覆盖）。
     /// Explicitly roll back a committed batch by batch_id using preserved snapshots (for Rewind/undo).
     pub fn rollback_batch(&mut self, batch_id: u64) -> Result<RollbackReport, ToolsError> {
         let indices: Vec<usize> =
@@ -545,15 +506,10 @@ impl ChangeJournal {
         self.rollback_entries(&indices)
     }
 
-    /// 按 path_key 聚合并逆序回滚指定日志索引列表：
-    /// 1) 同文件同批多次变更只校验最后一次的 after_blake3，并一步直接恢复到第一次变更前的 before_blob；
-    /// 2) 若磁盘文件被替换为目录/符号链接/无法读取或哈希不匹配，均记为 RESTORE_EXTERNAL_MODIFIED 并继续恢复其余无冲突文件。
-    ///
     /// Aggregate by path_key and roll back entries in reverse order:
     /// 1) For multiple edits to one file, verify disk against the last after_blake3 and restore directly to the first before_blob;
     /// 2) If disk target became a dir/symlink/unreadable or hash differs, record RESTORE_EXTERNAL_MODIFIED and continue restoring others.
     pub fn rollback_entries(&mut self, indices: &[usize]) -> Result<RollbackReport, ToolsError> {
-        // 按首次在逆序遍历中出现的顺序聚合同路径条目（确保顺序确定且每路径只恢复一次）。
         // Group applied indices by path_key in reverse encounter order (oldest -> newest within each group).
         let mut group_order: Vec<String> = Vec::new();
         let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
@@ -576,13 +532,12 @@ impl ChangeJournal {
 
         for key in group_order {
             let mut idxs = groups.remove(&key).unwrap_or_default();
-            // 转为时间正序：[oldest, ..., newest] / Sort chronologically: [oldest, ..., newest].
+            // Sort chronologically: [oldest, ..., newest].
             idxs.reverse();
             let first = self.entries[idxs[0]].clone();
             let last = self.entries[*idxs.last().unwrap()].clone();
             let expected_after_blake3 = last.after_blob.as_ref().map(|b| b.blake3.clone());
 
-            // 使用 symlink_metadata 检查目标，防止被替换为目录或符号链接时中止整个回滚。
             // Inspect via symlink_metadata so dir/symlink/permission anomalies become conflicts instead of aborting.
             let disk_state: Result<Option<(Vec<u8>, String)>, String> = match fs::symlink_metadata(&last.abs_path) {
                 Ok(meta) => {
@@ -703,17 +658,13 @@ impl ChangeJournal {
                     unified_diff: String::new(),
                     phase: ChangePhase::Restored.as_str().to_owned(),
                     event_id: EventId::new(persistent_id(&format!("ev-fc-restore-{seq}"))),
-                    at_ms: now_unix_ms(),
+                    at_ms: now_ms(),
                 })?;
             }
         }
 
         Ok(RollbackReport { restored_paths, all_restored: conflicts.is_empty(), conflicts })
     }
-}
-
-fn now_unix_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 #[cfg(test)]
