@@ -118,6 +118,8 @@ impl RuntimeService {
     /// Ends everything that can act for an archived session. What unarchiving needs stays.
     pub(super) async fn retire_session_runtime(&self, sid: &str) {
         self.stop_actor(sid).await;
+        let (registry, child) = (Arc::clone(&self.registry), sid.to_owned());
+        off_worker(move || registry.end_waiting_daemons(&child)).await;
         self.registry.bridge_mcp().unregister_session(sid);
         if let Some(agy) = self.registry.agy_bridge() {
             agy.close_session(sid);

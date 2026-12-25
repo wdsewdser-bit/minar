@@ -60,6 +60,7 @@ impl ProviderRegistry {
             makefun: Default::default(),
             subagent_runs: Default::default(),
             child_messages: Default::default(),
+            waiting_daemons: Default::default(),
             subagent_projections: Default::default(),
             pending_submissions: Default::default(),
             clock: Arc::new(harness_types::SystemClock),

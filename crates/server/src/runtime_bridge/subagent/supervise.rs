@@ -59,7 +59,9 @@ impl SessionToolRunner {
             Err(report) => return report,
         };
         let _ = watch.child.handle.shutdown().await;
-        watch.report(&outcome)
+        let report = watch.report(&outcome);
+        registry.keep_daemons(&watch.saved.child_id, &report, &watch.child.runner);
+        report
     }
 }
 

@@ -195,6 +195,8 @@ pub struct ProviderRegistry {
     subagent_runs: Mutex<HashMap<String, subagent_background::LiveRun>>,
     /// The child of every message that is on its way to one.
     child_messages: Mutex<Vec<String>>,
+    /// The daemons of the children that wait for an answer, by child.
+    waiting_daemons: Mutex<HashMap<String, Arc<harness_tools::daemon::DaemonManager>>>,
     subagent_projections: Mutex<HashMap<String, Arc<Mutex<sessions::SubagentEventProjection>>>>,
     pending_submissions: Mutex<std::sync::Weak<Mutex<HashMap<String, usize>>>>,
     pub clock: Arc<dyn harness_types::Clock>,
@@ -532,6 +534,9 @@ impl RuntimeService {
     pub async fn shutdown(&self) {
         self.resume_frozen_commands();
         self.registry.stop_child_keepers();
+        let registry = Arc::clone(&self.registry);
+        off_worker(move || registry.waiting_daemons().keys().for_each(|child| _ = registry.end_waiting_daemons(child)))
+            .await;
         let sessions: Vec<_> = {
             let mut map = self.sessions.lock().expect("sessions");
             map.drain().map(|(_, st)| st).collect()

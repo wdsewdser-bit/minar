@@ -6,13 +6,13 @@ use crate::runtime_bridge::subagent::ask::ASKED;
 use crate::runtime_bridge::subagent::control::{FROM_PARENT, SEND_ANSWER_AFTER};
 
 const MESSAGE: &str = "Look at b.rs too";
-const QUESTION: &str = "Is a.rs or b.rs the right one?";
+pub(super) const QUESTION: &str = "Is a.rs or b.rs the right one?";
 
-fn send_to(names: &[&str]) -> Value {
+pub(super) fn send_to(names: &[&str]) -> Value {
     json!({"action":"send", "names":names, "task":MESSAGE})
 }
 
-fn answer(result: &ToolExecResult) -> Value {
+pub(super) fn answer(result: &ToolExecResult) -> Value {
     assert!(!result.is_error, "{}", result.output);
     serde_json::from_str(&result.output).unwrap()
 }
@@ -28,15 +28,15 @@ fn both_show(f: &Fixture, parent: &str, child: &str, state: &str) -> Value {
     message.clone()
 }
 
-fn requests(provider: &RecordingSubagentProvider, sid: &str) -> Vec<PreparedRequest> {
+pub(super) fn requests(provider: &RecordingSubagentProvider, sid: &str) -> Vec<PreparedRequest> {
     provider.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str() == sid).cloned().collect()
 }
 
-fn asks(input: Value) -> Vec<ModelEvent> {
+pub(super) fn asks(input: Value) -> Vec<ModelEvent> {
     tool_call_events("ask", "ask_parent", input)
 }
 
-fn says(text: &str) -> Vec<ModelEvent> {
+pub(super) fn says(text: &str) -> Vec<ModelEvent> {
     vec![ModelEvent::TextDelta { text: text.into() }]
 }
 
@@ -46,7 +46,7 @@ fn reads_a_file() -> Vec<ModelEvent> {
 }
 
 /// Dispatches a background child named `name`.
-async fn dispatch(f: &Fixture, sid: &str, name: &str) -> String {
+pub(super) async fn dispatch(f: &Fixture, sid: &str, name: &str) -> String {
     let earlier = f.events(sid, "subagent.started").len();
     let dispatched = f.subagent(sid, json!({"name":name, "task":name, "context":"fresh"})).await;
     assert!(!dispatched.is_error, "{}", dispatched.output);
@@ -55,7 +55,7 @@ async fn dispatch(f: &Fixture, sid: &str, name: &str) -> String {
 }
 
 /// The child counts as running until its run is taken off the list, a moment after its report.
-async fn run_ends(f: &Fixture, child: &str) {
+pub(super) async fn run_ends(f: &Fixture, child: &str) {
     let over = || !f.service.registry.subagent_runs.lock().unwrap().contains_key(child);
     f.until("the end of the run of the child", over).await;
 }
@@ -72,6 +72,21 @@ async fn child_in_a_step(
     let child = dispatch(f, sid, "scan").await;
     f.until("the first request of the child", || !requests(provider, &child).is_empty()).await;
     (child, gate)
+}
+
+pub(super) async fn active_checkpoint(f: &Fixture, sid: &str) -> Value {
+    let handle = f.service.ensure_session(sid).unwrap();
+    json!(handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap())
+}
+
+/// Takes back everything that came after `checkpoint`, except for files.
+pub(super) async fn revert_to(f: &Fixture, sid: &str, checkpoint: &Value) {
+    let seq = f.seq(sid);
+    let revert = json!({
+        "session_id":sid, "expected_seq":seq, "target_checkpoint_id":checkpoint, "mode":"context_only"
+    });
+    let revert = command(&format!("revert-at-{seq}"), revert);
+    f.service.session_context_mutate(&f.admin, "session.revert", revert).await.unwrap();
 }
 
 /// Lets the time pass after which `send` answers, although the message still waits behind the step.
@@ -163,18 +178,14 @@ async fn a_revert_takes_back_a_message_that_still_waits() {
     provider.push_low(says("anchor"));
     send(&f, &sid, "anchor-turn").await;
     f.finalized(&sid).await;
-    let handle = f.service.ensure_session(&sid).unwrap();
-    let checkpoint = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+    let checkpoint = active_checkpoint(&f, &sid).await;
     let (child, _gate) = child_in_a_step(&f, &provider, &sid, reads_a_file()).await;
     provider.push_low(tool_call_events("tell", "subagent", send_to(&["scan"])));
     provider.push_low(says("told"));
     send(&f, &sid, "tell-turn").await;
     an_answer_is_due(&f, &child).await;
     f.runs_finish(&sid, 2).await;
-    let revert = json!({
-        "session_id":sid, "expected_seq":f.seq(&sid), "target_checkpoint_id":checkpoint, "mode":"context_only"
-    });
-    f.service.session_context_mutate(&f.admin, "session.revert", command("revert", revert)).await.unwrap();
+    revert_to(&f, &sid, &checkpoint).await;
     both_show(&f, &sid, &child, "ended");
     assert!(f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
     assert!(notice(&f, &sid, "not_delivered").is_none());
@@ -283,6 +294,7 @@ async fn a_child_that_asks_waits_for_the_answer_of_its_parent() {
     let card = f.until("the question", || notice(&f, &sid, "waiting")).await;
     assert_eq!(card["notification"]["output"], QUESTION, "{card}");
     run_ends(&f, &child).await;
+    assert!(f.service.registry.waiting_daemons().is_empty(), "it left nothing running");
     let asked = |request: &PreparedRequest| {
         let text = format!("{:?}", request.messages);
         text.contains(QUESTION) && text.contains("<reply-with>")

@@ -229,7 +229,7 @@ impl RuntimeService {
         Ok(handle)
     }
 
-    fn stored_session(&self, session_id: &str) -> Result<StoredSession> {
+    pub(super) fn stored_session(&self, session_id: &str) -> Result<StoredSession> {
         let row = self.store.read_with(|c| {
             c.query_row(
                 "SELECT s.workspace_id, w.path_display, s.baseline_tier, s.features_json, s.policy_json, s.parent_session_id, s.settings_json
@@ -357,16 +357,16 @@ impl RuntimeService {
 }
 
 /// What the actor of a session is built from, as it is stored.
-struct StoredSession {
-    workspace_id: String,
-    workspace_root: PathBuf,
+pub(super) struct StoredSession {
+    pub(super) workspace_id: String,
+    pub(super) workspace_root: PathBuf,
     baseline_tier: Tier,
     /// Already restricted for a child.
     features: HarnessFeatures,
     policy_id: String,
     settings_json: String,
     /// The parent session and the limits of a child.
-    child: Option<(String, subagent::api::ChildSettings)>,
+    pub(super) child: Option<(String, subagent::api::ChildSettings)>,
 }
 
 /// A child opened as a session of its own. Only one that runs through an actor here can be.

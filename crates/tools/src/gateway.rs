@@ -175,6 +175,17 @@ impl ToolGateway {
         &self.daemons
     }
 
+    /// For the next gateway of the same session. The daemons end with the last one who holds them.
+    pub fn share_daemons(&self) -> Arc<DaemonManager> {
+        Arc::clone(&self.daemons)
+    }
+
+    /// Goes on with the daemons of an earlier gateway of this session. Those of this one end.
+    pub fn take_over_daemons(&mut self, daemons: Arc<DaemonManager>) {
+        daemons.configure_background_breakaway(self.daemons.background_breakaway());
+        self.daemons = daemons;
+    }
+
     /// Wire session wake notifier for jobs and daemons.
     pub fn set_job_wake_notify(&self, notify: Arc<tokio::sync::Notify>) {
         self.jobs.set_wake_notify(Arc::clone(&notify));

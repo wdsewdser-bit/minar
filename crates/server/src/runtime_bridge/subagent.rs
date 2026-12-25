@@ -18,6 +18,7 @@ mod settings;
 mod settle;
 mod supervise;
 mod wait;
+pub(super) mod waiting_daemons;
 use super::*;
 pub(super) use anti_slump::SlumpContext;
 use child_guard::{ChildGuard, LiveChild};

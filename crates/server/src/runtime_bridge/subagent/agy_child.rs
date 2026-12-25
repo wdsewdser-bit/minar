@@ -20,10 +20,11 @@ impl SessionToolRunner {
             }
             Err(error) => return api::Report::error(error),
         }
-        let mcp = registry.bridge_mcp();
-        if let Err(error) = mcp.register_session(child_id, self.workspace_root.clone(), Arc::new(runner)) {
+        let (mcp, runner) = (registry.bridge_mcp(), Arc::new(runner));
+        if let Err(error) = mcp.register_session(child_id, self.workspace_root.clone(), runner.clone()) {
             return api::Report::error(error.to_string());
         }
+        registry.return_daemons(&runner);
         let run_id = format!("{child_id}-run-{}", dispatch.run_seq);
         self.record_agy_start(&dispatch, &run_id);
 
@@ -90,7 +91,7 @@ impl SessionToolRunner {
             }
         };
         self.record_agy_end(child_id, &run_id, &output, &state.current_text, cancelled, timed_out);
-        api::Report {
+        let report = api::Report {
             output,
             changes,
             usage: state.total_usage(),
@@ -102,7 +103,9 @@ impl SessionToolRunner {
             partial: has_partial,
             child_session: true,
             resume_fallback_reason,
-        }
+        };
+        registry.keep_daemons(child_id, &report, &runner);
+        report
     }
 
     /// The tools of the child. In the background it asks for approvals of its own; otherwise it asks as its parent.
