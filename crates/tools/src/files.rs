@@ -271,11 +271,8 @@ fn resolve_workspace_path_impl(workspace_root: &Path, user_path: &str) -> Result
 
                 match fs::symlink_metadata(&cur) {
                     Ok(meta) => {
-                        #[cfg(windows)]
-                        let junction = is_directory_link(&cur, &meta);
-                        #[cfg(not(windows))]
-                        let junction = false;
-                        if junction || is_reparse_or_symlink(&meta) {
+                        // Directory junctions of Windows are symbolic links to the standard library, cloud files are not.
+                        if meta.is_symlink() {
                             symlink_hops += 1;
                             if symlink_hops > MAX_SYMLINK_HOPS {
                                 return Err(ToolsError::PathEscape { path: user_path.to_owned(), root: None });
@@ -323,21 +320,10 @@ fn resolve_workspace_path_impl(workspace_root: &Path, user_path: &str) -> Result
 
     Ok(WorkspacePath { abs: cur, display, key })
 }
-#[cfg(windows)]
-fn is_directory_link(path: &Path, meta: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    // A junction has a link target; cloud placeholders do not.
-    meta.is_dir() && meta.file_attributes() & 0x400 != 0 && fs::read_link(path).is_ok()
-}
 
 /// Folders that no walk of a workspace enters: version control, build output and installed packages.
 pub fn is_skipped_dir(name: &str) -> bool {
     matches!(name, ".git" | "target" | "node_modules" | ".venv")
-}
-
-pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    // Directory junctions are handled separately; a reparse attribute alone is not a link.
-    meta.file_type().is_symlink()
 }
 
 fn verify_existing_ancestor(root_canon: &Path, abs: &Path, raw_user_path: &str) -> Result<(), ToolsError> {
@@ -356,7 +342,7 @@ fn verify_existing_ancestor(root_canon: &Path, abs: &Path, raw_user_path: &str) 
         }
     };
     if let Some(m) = meta {
-        if is_reparse_or_symlink(&m) {
+        if m.is_symlink() {
             return Err(ToolsError::PathEscape { path: raw_user_path.to_owned(), root: None });
         }
         let canon = strip_verbatim_prefix(&fs::canonicalize(&probe)?);
@@ -1108,7 +1094,7 @@ fn check_atomic_replacement(abs_path: &Path, expected_blake3: &str) -> Result<fs
             json!({ "path": abs_path.display().to_string(), "expected_blake3": expected_blake3 }),
         )
     })?;
-    if !meta.is_file() || is_reparse_or_symlink(&meta) {
+    if !meta.is_file() || meta.is_symlink() {
         return Err(ToolsError::rejected(
             RejectionCode::StaleRevision,
             format!("target {} is no longer a regular file before rename", abs_path.display()),

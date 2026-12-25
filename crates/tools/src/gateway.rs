@@ -1200,7 +1200,7 @@ impl ToolGateway {
                 ToolsError::Io(err)
             }
         })?;
-        if !meta.is_file() || crate::files::is_reparse_or_symlink(&meta) {
+        if !meta.is_file() || meta.is_symlink() {
             return Err(ToolsError::rejected(
                 RejectionCode::StaleRevision,
                 format!("target {} is not a regular file (symlink or reparse point rejected)", wp.display),
