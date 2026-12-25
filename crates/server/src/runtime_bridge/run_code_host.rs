@@ -219,9 +219,9 @@ impl SessionRunCodeHost {
             _ => self.check(tool, args)?,
         }
 
-        // A steer cannot hand the script off in the middle of a call that changes something.
+        // The script stays where it is in the middle of an approval and of a change to files.
         let mutating = is_mutating_tool(tool);
-        let fence = self.job_execution.as_ref().filter(|_| mutating).map(JobExecution::protect_from_steer);
+        let fence = self.job_execution.as_ref().filter(|_| mutating).map(JobExecution::protect);
         // A detached script cannot ask for approval. Only where nothing needs approval does a script that has changed
         // something stay steerable; otherwise it keeps the foreground and finishes, instead of stopping halfway at a
         // later step that would have to ask.
@@ -238,8 +238,13 @@ impl SessionRunCodeHost {
                 "CANCELLED: run_code call expired or cancelled before gateway execution".to_owned(),
             ));
         }
-        // A shell command is fenced only until it is approved, because the command is what a steer hands off.
-        let fence = fence.filter(|_| name != "bash");
+        // Anything else can take minutes once it is approved, and the user does not wait for that: a steer hands the
+        // script off. A hot switch can do so only during a shell command, which a keeper runs; the rest runs in here.
+        let fence = fence.and_then(|fence| match name {
+            "bash" => None,
+            _ if is_file_write_tool(tool) => Some(fence),
+            _ => Some(fence.allow_steer()),
+        });
         let result = match (name, keeper) {
             ("image_gen", _) => return self.image_gen(args, cancel.as_ref()),
             ("makefun_deliver", _) => return self.makefun_deliver(args, cancel.as_ref()),
