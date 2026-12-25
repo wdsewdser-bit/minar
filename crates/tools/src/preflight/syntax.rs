@@ -272,3 +272,6 @@ pub fn safe_cli_path_arg(path: &Path) -> PathBuf {
         path.to_path_buf()
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -10,5 +10,4 @@ mod preflight;
 mod read;
 mod search;
 mod support;
-mod syntax;
 mod write;

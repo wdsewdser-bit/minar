@@ -3,8 +3,7 @@
 use std::time::Duration;
 
 use harness_tools::files::grep_workspace;
-use harness_tools::{compute_blake3, GlobOptions, GrepOptions, ReadOptions, ToolGateway, ToolsError};
-use harness_types::HarnessFeatures;
+use harness_tools::{compute_blake3, GlobOptions, GrepOptions, ReadOptions, ToolsError};
 use serde_json::json;
 
 use super::support::TestFixture;
@@ -16,7 +15,7 @@ fn large_log_slice_and_explicit_grep_keep_digest_and_report_skips() {
     log.extend(b"x\n".repeat(1_100_000));
     fx.seed_file("large.log", &log);
     fx.seed_file("second.log", b"other\n");
-    let gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let gw = fx.gateway();
     let slice = gw.read("large.log", ReadOptions { start: Some(1), end: Some(1), ..Default::default() }).unwrap();
     assert_eq!(slice.content, "needle\r\n");
     assert_eq!(slice.total_lines, 1_100_001);
@@ -52,8 +51,7 @@ fn grep_matches_regex_glob_and_skips_ignored_and_binary() {
     fx.seed_file("target/generated.rs", b"pub fn ignored_target() {}\n");
     fx.seed_file("src/binary.bin", b"pub fn fake_bin\0\xff\xfe");
 
-    let store = fx.open_store();
-    let gw = ToolGateway::new(&fx.workspace_root, store, HarnessFeatures::default());
+    let gw = fx.gateway();
 
     let res = gw
         .grep(
@@ -90,7 +88,7 @@ fn a_direct_grep_cuts_overlong_lines_around_the_hit_and_scripts_still_get_them_w
     let fx = TestFixture::new();
     let line = format!("{}needle{}", "中".repeat(300_000), "b".repeat(900_000));
     fx.seed_file("bundle.min.js", format!("short needle\n{line}\ntail\n").as_bytes());
-    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let mut gw = fx.gateway();
 
     let direct = gw.call_tool("grep", json!({ "pattern": "needle", "context_lines": 1 })).unwrap();
     assert_eq!(direct["returned_count"], 2);
@@ -117,7 +115,7 @@ fn grep_regex_avoids_exponential_backtracking_and_supports_class_escapes_and_bou
     let redos_text = format!("{}c\nuser_1234 item=99 \t value\n", "a".repeat(32));
     fx.seed_file("src/redos.txt", redos_text.as_bytes());
 
-    let gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let gw = fx.gateway();
 
     for pat in ["(a+)+b", "((a+)+)+b", "(a|a)+b"] {
         let start = std::time::Instant::now();
@@ -147,7 +145,7 @@ fn glob_star_respects_directory_boundaries_and_expands_multiple_braces() {
     fx.seed_file("tests/helper.rs", b"pub fn ghit() {}\n");
     fx.seed_file("test_top.rs", b"pub fn ghit() {}\n");
 
-    let gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let gw = fx.gateway();
 
     let single_star = gw
         .grep("ghit", GrepOptions { glob: Some("src/*.rs".to_owned()), ..GrepOptions::default() })
@@ -180,7 +178,7 @@ fn glob_patterns_may_start_with_dot_slash_or_the_workspace_path() {
     for rel in ["top.rs", "src/a.rs", "src/nested/b.rs", "tests/c.rs"] {
         fx.seed_file(rel, b"pub fn ghit() {}\n");
     }
-    let gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let gw = fx.gateway();
     let glob = |pat: &str| gw.glob(pat, GlobOptions::default()).map(|r| r.files);
     let root = fx.workspace_root.display().to_string();
 

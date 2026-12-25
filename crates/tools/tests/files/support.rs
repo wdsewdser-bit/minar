@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use harness_store::{Store, StoreConfig};
 use harness_tools::{
-    run_preflight_gate, BatchOptions, ChangeJournal, PreflightChecker, SyntaxPreflightChecker, TierCheckResult,
-    TierLimit, ToolGateway, ToolsError, TouchedFile,
+    run_preflight_gate, BatchOptions, ChangeJournal, EditHunk, PreflightChecker, SyntaxPreflightChecker,
+    TierCheckResult, TierLimit, ToolGateway, ToolsError, TouchedFile, WriteOptions,
 };
-use harness_types::{SessionId, WorkspaceId};
+use harness_types::{HarnessFeatures, SessionId, WorkspaceId};
 use tempfile::TempDir;
 
 /// Test fixture harness: builds isolated store root and workspace root inside TempDir.
@@ -48,6 +48,25 @@ impl TestFixture {
     pub(super) fn open_store(&self) -> Store {
         Store::open(StoreConfig::new(&self.store_root)).expect("open store")
     }
+
+    pub(super) fn gateway(&self) -> ToolGateway {
+        ToolGateway::new(&self.workspace_root, self.open_store(), HarnessFeatures::default())
+    }
+
+    /// A gateway whose batches end with this checker.
+    pub(super) fn gateway_checked_by(&self, checker: Arc<dyn PreflightChecker>) -> ToolGateway {
+        ToolGateway::with_checker(&self.workspace_root, self.open_store(), HarnessFeatures::default(), checker)
+    }
+}
+
+/// Write whatever the file holds.
+pub(super) fn forced() -> WriteOptions {
+    WriteOptions { expected_rev: None, force: true }
+}
+
+/// An edit of one place.
+pub(super) fn one_hunk(start: usize, end: usize, old_anchor: &str, new_text: &str) -> Vec<EditHunk> {
+    vec![EditHunk { start, end, old_anchor: old_anchor.to_owned(), new_text: new_text.to_owned() }]
 }
 
 /// Runs `work` as one batch: an error undoes what it wrote, success ends in the check.

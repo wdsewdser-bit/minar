@@ -14,8 +14,7 @@ fn read_returns_blake3_digest_slice_and_outline() {
     fx.seed_file("src/lib.rs", src.as_bytes());
     let (expected_full, expected_short) = compute_blake3(src.as_bytes());
 
-    let store = fx.open_store();
-    let mut gw = ToolGateway::new(&fx.workspace_root, store, HarnessFeatures::default());
+    let mut gw = fx.gateway();
 
     let res =
         gw.read("src/lib.rs", ReadOptions { start: Some(5), end: Some(7), outline_only: false }).expect("read slice");

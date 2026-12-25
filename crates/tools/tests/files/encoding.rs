@@ -3,13 +3,13 @@
 use harness_tools::{compute_blake3, EditHunk, GrepOptions, ReadOptions, ToolGateway, WriteOptions};
 use harness_types::HarnessFeatures;
 
-use super::support::TestFixture;
+use super::support::{one_hunk, TestFixture};
 
 #[test]
 fn a_byte_order_mark_is_kept_in_the_file_but_is_no_part_of_the_first_line() {
     let fx = TestFixture::new();
     fx.seed_file("Program.cs", b"\xEF\xBB\xBFusing System;\r\nclass A {}\r\n");
-    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let mut gw = fx.gateway();
 
     let read = gw.read("Program.cs", ReadOptions::default()).unwrap();
     assert_eq!(read.content, "using System;\r\nclass A {}\r\n");
@@ -45,12 +45,7 @@ fn gbk_and_utf16_edits_keep_encoding_and_crlf() {
         fx.seed_file(&path, &bytes);
         let read = gw.read(&path, ReadOptions::default()).unwrap();
         assert_eq!(read.content, "中文\r\n");
-        gw.edit(
-            &path,
-            vec![EditHunk { start: 1, end: 1, old_anchor: "中文".into(), new_text: "中文\n中文".into() }],
-            &read.rev_short,
-        )
-        .unwrap();
+        gw.edit(&path, one_hunk(1, 1, "中文", "中文\n中文"), &read.rev_short).unwrap();
         let skip = if i == 1 || i == 2 { 2 } else { 0 };
         assert_eq!(fx.read_disk(&path), [&bytes[..], &bytes[skip..]].concat());
         let matches = gw.grep("中文", GrepOptions { path: Some(path.clone()), ..Default::default() }).unwrap();
@@ -81,13 +76,8 @@ fn a_path_in_the_form_of_the_system_keeps_bom_and_crlf_of_a_chinese_file() {
     assert_eq!(fwd.total_lines, 4);
     assert!(fwd.numbered_content.contains("说明：中文注释"));
 
-    let _edit = gw
-        .edit(
-            &file,
-            vec![EditHunk { start: 3, end: 3, old_anchor: "    10".to_owned(), new_text: "    42".to_owned() }],
-            &back.rev_short,
-        )
-        .expect("edit in the form of the system");
+    let _edit =
+        gw.edit(&file, one_hunk(3, 3, "    10", "    42"), &back.rev_short).expect("edit in the form of the system");
     let after = fx.read_disk("src/nested/中文.rs");
     assert_eq!(after, "\u{feff}// 说明：中文注释\r\nfn 值() -> i32 {\r\n    42\r\n}\r\n".as_bytes());
 
