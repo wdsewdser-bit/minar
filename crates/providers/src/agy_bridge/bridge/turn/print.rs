@@ -92,7 +92,7 @@ struct Attempt<'a> {
     thinking: Option<ThinkingPoll>,
     /// The last rate limit the program reported, as long as the model has not gone on after it.
     rate_limit: Option<String>,
-    /// Set once the turn is to stop but a tool still runs: until then it may finish.
+    /// Set once the turn is to stop but the program [may still finish](Self::may_finish): until then it has time.
     grace: Option<Instant>,
 }
 
@@ -167,7 +167,7 @@ impl Attempt<'_> {
                     Output::Line(line) => {
                         deadline = Instant::now() + patience;
                         self.on_line(&line).await;
-                        if self.grace.is_some() && self.parser.active_tool.is_none() { Break(()) } else { Continue(()) }
+                        if self.grace.is_some() && !self.may_finish() { Break(()) } else { Continue(()) }
                     }
                     Output::Exit(exit) => return End::Exited(exit),
                 },
@@ -178,10 +178,16 @@ impl Attempt<'_> {
         }
     }
 
-    /// The first request lets a running tool finish. Without one, or at the second request, the process is killed.
+    /// A tool still runs, or the model has answered. After its answer the program ends by itself, and until then it may
+    /// still write to the conversation that the next turn needs.
+    fn may_finish(&self) -> bool {
+        self.parser.active_tool.is_some() || self.parser.emitted_finished
+    }
+
+    /// The first request lets the program finish. With nothing to finish, or at the second request, it is killed.
     fn on_stop(&mut self, grace_period: Duration) -> ControlFlow<()> {
         self.run.signals.mark_stopping();
-        if self.grace.is_some() || self.parser.active_tool.is_none() {
+        if self.grace.is_some() || !self.may_finish() {
             return Break(());
         }
         self.grace = Some(Instant::now() + grace_period);
