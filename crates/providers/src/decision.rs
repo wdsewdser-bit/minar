@@ -1107,12 +1107,13 @@ mod tests {
         assert!(backend.cached_keys().is_none(), "fresh path must treat it as expired");
         // The old key can only come from the cache: a lookup would have found none.
         assert_eq!(backend.stale_keys_refreshing(&config), Some(vec!["stale-key".to_owned()]));
-        for _ in 0..100 {
-            if !backend.key_refreshing.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
+        // Reading the key starts PowerShell, which can take seconds on a busy machine.
+        let refreshed = async {
+            while backend.key_refreshing.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        };
+        tokio::time::timeout(Duration::from_secs(30), refreshed).await.expect("background refresh");
         let (g, at, keys) = backend.key_cache.lock().unwrap().clone().unwrap();
         assert_eq!(g, gen);
         assert!(at.elapsed() < Duration::from_secs(60), "background refresh must restamp the cache");
@@ -1123,6 +1124,13 @@ mod tests {
     }
 
     use super::*;
+
+    /// Reading a key would start PowerShell.
+    fn use_keys(backend: &DecisionBackend, keys: &[&str]) {
+        let generation = backend.config_gen.load(std::sync::atomic::Ordering::SeqCst);
+        *backend.key_cache.lock().unwrap() =
+            Some((generation, Instant::now(), keys.iter().map(|k| k.to_string()).collect()));
+    }
     #[test]
     fn pacific_reset_uses_dst_rules_not_a_fixed_utc_offset() {
         for (at, expected) in [
@@ -1161,7 +1169,6 @@ mod tests {
             });
             (endpoint, task)
         }
-        std::env::set_var("HARNESS_DECISION_UNIT_TEST_KEY", "fixture-unit-key");
         let payload=json!({"answers":{"prefetch":{"type":"noul","noul":0.92},"file_3":{"type":"score","score":1.969},"anchor_0":{"type":"score","score":2.0+5e-7}}}).to_string();
         let (ep, task) = serve_once(payload).await;
         let backend = DecisionBackend::default();
@@ -1169,9 +1176,10 @@ mod tests {
             endpoint: ep,
             api_key_env: "HARNESS_DECISION_UNIT_TEST_KEY".into(),
             prefetch_backend: "gemini".into(),
-            timeout_ms: 1500,
+            timeout_ms: 3000,
             ..Default::default()
         });
+        use_keys(&backend, &["fixture-unit-key"]);
         let audits = Arc::new(Mutex::new(Vec::new()));
         let sink = audits.clone();
         backend.set_audit_sink(Arc::new(move |a| sink.lock().unwrap().push(a)));
@@ -1204,14 +1212,15 @@ mod tests {
             endpoint: ep2,
             api_key_env: "HARNESS_DECISION_UNIT_TEST_KEY".into(),
             prefetch_backend: "gemini".into(),
-            timeout_ms: 1500,
+            timeout_ms: 3000,
             ..Default::default()
         });
+        use_keys(&backend, &["fixture-unit-key"]);
         let bad = backend
             .decide_turn("s1".into(), "inspect".into(), [("file_3".into(), "f3".into())].into(), BTreeMap::new())
             .await;
         task2.abort();
-        assert!(matches!(bad, DecisionResult::Unavailable(_)));
+        assert!(matches!(&bad, DecisionResult::Unavailable(reason) if reason == "决策响应格式无效"), "{bad:?}");
     }
 
     /// Repeated calls send one request; a disabled backend (low, the default) sends none.
@@ -1248,11 +1257,10 @@ mod tests {
             endpoint: endpoint.clone(),
             api_key_env: "HARNESS_DECISION_WARM_UNIT_KEY".into(),
             prefetch_backend: "gemini".into(),
-            timeout_ms: 500,
+            timeout_ms: 3000,
             ..Default::default()
         };
-        let gen = enabled.config_gen.load(Ordering::SeqCst);
-        *enabled.key_cache.lock().unwrap() = Some((gen, Instant::now(), vec!["warm-unit-key".into()]));
+        use_keys(&enabled, &["warm-unit-key"]);
         enabled.warm_spawn().expect("enabled backend warms once").await.unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 1, "the warm request must reach the decision host once");
         for _ in 0..4 {
@@ -1264,10 +1272,10 @@ mod tests {
         *disabled.config.lock().unwrap() = DecisionConfig {
             endpoint,
             api_key_env: "HARNESS_DECISION_WARM_UNIT_KEY".into(),
-            timeout_ms: 500,
+            timeout_ms: 3000,
             ..Default::default()
         };
-        *disabled.key_cache.lock().unwrap() = Some((gen, Instant::now(), vec!["warm-unit-key".into()]));
+        use_keys(&disabled, &["warm-unit-key"]);
         assert!(disabled.warm_spawn().is_none(), "a disabled decision backend must not warm");
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(hits.load(Ordering::SeqCst), 1, "a disabled backend must never issue a request");
@@ -1364,11 +1372,10 @@ mod tests {
             api_key_env: "HARNESS_TEST_ROTATE_UNSET".into(),
             prefetch_backend: "gemini".into(),
             auto_tier: true,
-            timeout_ms: 1500,
+            timeout_ms: 3000,
             ..Default::default()
         });
-        let gen = backend.config_gen.load(Ordering::SeqCst);
-        *backend.key_cache.lock().unwrap() = Some((gen, Instant::now(), vec!["bad-key-1".into(), "good-key-2".into()]));
+        use_keys(&backend, &["bad-key-1", "good-key-2"]);
         let res = backend
             .decide_turn_with_selection(
                 "s-rot".into(),
@@ -1378,7 +1385,7 @@ mod tests {
                 Some(harness_types::auto_tier::AutoTierMode::Tier),
             )
             .await;
-        task.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), task).await.expect("two requests").unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert_eq!(*seen_keys.lock().unwrap(), vec!["bad-key-1", "good-key-2"]);
         let DecisionResult::Available(td) = res else {
