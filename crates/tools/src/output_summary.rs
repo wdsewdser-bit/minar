@@ -1,6 +1,7 @@
 //! Shared pytest log parsing for targeted verification and receipt facts.
 
-use std::sync::OnceLock;
+use std::path::Path;
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -69,9 +70,8 @@ fn clamp_snippet(raw: &str) -> String {
 }
 
 pub(crate) fn strip_ansi(text: &str) -> String {
-    static ANSI_RE: OnceLock<Regex> = OnceLock::new();
-    let re = ANSI_RE.get_or_init(|| Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").expect("ansi regex"));
-    re.replace_all(text, "").into_owned()
+    static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").unwrap());
+    ANSI.replace_all(text, "").into_owned()
 }
 
 fn parse_pytest_footer_line(line: &str) -> Option<SummaryCounts> {
@@ -133,21 +133,6 @@ fn parse_pytest_footer_line(line: &str) -> Option<SummaryCounts> {
     matched_core.then_some(counts)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PytestSection {
-    HeaderOrProgress,
-    Failures,
-    Errors,
-    ShortSummary,
-    Warnings,
-}
-
-struct RawBlock {
-    is_error_section: bool,
-    title: String,
-    lines: Vec<String>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PytestDetailedParse {
     pub counts: SummaryCounts,
@@ -169,6 +154,281 @@ pub(crate) struct PytestExactEvidence {
     pub observed_cases: Vec<(String, bool)>,
 }
 
+/// A test with its file. Its parameters may hold spaces: test_a.py::test_b[x - y]
+const ID: &str = r"(\S+?\.py(?:::[^\s\[]+)+(?:\[.*?\])?)";
+const STATUS: &str = "(PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)";
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Section {
+    #[default]
+    Progress,
+    Failures,
+    Errors,
+    ShortSummary,
+    Warnings,
+}
+
+/// The section that starts with a line like `=== FAILURES ===`.
+fn section_of(line: &str) -> Option<Section> {
+    if line.len() < 10 || !line.starts_with("===") || !line.ends_with("===") {
+        return None;
+    }
+    match line.trim_matches('=').trim().to_ascii_lowercase().as_str() {
+        "test session starts" => Some(Section::Progress),
+        "failures" => Some(Section::Failures),
+        "errors" => Some(Section::Errors),
+        "short test summary info" => Some(Section::ShortSummary),
+        "warnings summary" => Some(Section::Warnings),
+        _ => None,
+    }
+}
+
+/// The part of the failures or errors that belongs to one test.
+struct Block {
+    is_error: bool,
+    title: String,
+    lines: Vec<String>,
+}
+
+/// One failure of the short summary.
+struct Reason {
+    id: String,
+    is_error: bool,
+    text: Option<String>,
+}
+
+/// What the lines of a pytest log say, one by one.
+#[derive(Default)]
+struct Scan {
+    section: Section,
+    /// The last block still takes lines.
+    block_open: bool,
+    blocks: Vec<Block>,
+    reasons: Vec<Reason>,
+    rootdir: Option<String>,
+    collected_items: Option<usize>,
+    collected_errors: usize,
+    internal_error: bool,
+    footer: Option<SummaryCounts>,
+    /// The tests that a verbose run names with their result.
+    verbose: SummaryCounts,
+    observed_cases: Vec<(String, bool)>,
+    passed: Vec<String>,
+    failed: Vec<String>,
+    skipped: Vec<String>,
+}
+
+impl Scan {
+    fn of(text: &str) -> Self {
+        let mut scan = Self::default();
+        for line in text.lines().map(str::trim_end) {
+            let from_the_harness = line.trim_start().starts_with("[warning: ") && line.ends_with(']');
+            if !line.is_empty() && !from_the_harness {
+                scan.line(line);
+            }
+        }
+        scan
+    }
+
+    fn line(&mut self, line: &str) {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("INTERNALERROR>") {
+            self.internal_error = true;
+        } else if let Some(counts) = parse_pytest_footer_line(trimmed) {
+            self.footer = Some(counts);
+            self.block_open = false;
+        } else if let Some(section) = section_of(trimmed) {
+            self.section = section;
+            self.block_open = false;
+        } else if trimmed.starts_with("!!!") && trimmed.ends_with("!!!") && trimmed.contains("Interrupted:") {
+            self.block_open = false;
+        } else {
+            match self.section {
+                Section::Progress => self.progress_line(trimmed),
+                Section::Failures | Section::Errors => self.block_line(line),
+                Section::ShortSummary => self.short_summary_line(trimmed),
+                Section::Warnings => {}
+            }
+        }
+    }
+
+    fn progress_line(&mut self, line: &str) {
+        static COLLECTED: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^collected\s+(\d+)\s+items?(?:\s*/\s*(\d+)\s+errors?)?").unwrap());
+        static VERBOSE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(&format!(r"^{ID}\s+{STATUS}(?:\s+\(.*\))?(?:\s+\[\s*\d+%\])?\s*$")).unwrap());
+
+        if let Some(rest) = line.strip_prefix("rootdir:") {
+            let dir =
+                [", configfile:", ", inifile:"].iter().fold(rest, |dir, end| dir.split(end).next().unwrap_or(dir));
+            if !dir.trim().is_empty() {
+                self.rootdir = Some(dir.trim().to_owned());
+            }
+        } else if let Some(found) = COLLECTED.captures(line) {
+            let number = |group| found.get(group).and_then(|m| m.as_str().parse::<usize>().ok());
+            self.collected_items = number(1).or(self.collected_items);
+            self.collected_errors = self.collected_errors.max(number(2).unwrap_or(0));
+        } else if let Some(found) = VERBOSE.captures(line) {
+            let (_, [raw_id, status]) = found.extract();
+            self.observed_cases.push((raw_id.to_owned(), status == "PASSED"));
+            let id = normalize_summary_path(raw_id, self.rootdir.as_deref());
+            let (count, tests) = match status {
+                "PASSED" | "XPASS" => (&mut self.verbose.passed, &mut self.passed),
+                "SKIPPED" | "XFAIL" => (&mut self.verbose.skipped, &mut self.skipped),
+                "ERROR" => (&mut self.verbose.errors, &mut self.failed),
+                _ => (&mut self.verbose.failed, &mut self.failed),
+            };
+            *count += 1;
+            push_unique(tests, &id);
+        }
+    }
+
+    fn block_line(&mut self, line: &str) {
+        static HEADER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^_{3,}\s+(.+?)\s+_{3,}$").unwrap());
+
+        if let Some(found) = HEADER.captures(line.trim_start()) {
+            let is_error = self.section == Section::Errors;
+            self.blocks.push(Block { is_error, title: found[1].trim().to_owned(), lines: Vec::new() });
+            self.block_open = true;
+        } else if let Some(block) = self.blocks.last_mut().filter(|_| self.block_open) {
+            block.lines.push(line.to_owned());
+        }
+    }
+
+    fn short_summary_line(&mut self, line: &str) {
+        static NAMED: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(&format!(r"^{STATUS}\s+{ID}(?:\s+-\s+(.*))?$")).unwrap());
+
+        let (status, id, text) = if let Some(found) = NAMED.captures(line) {
+            let group = |n| found.get(n).map(|m| m.as_str());
+            (group(1).unwrap_or_default(), group(2).unwrap_or_default(), group(3))
+        } else {
+            // A module that could not be collected has no `::`.
+            let (status, rest) = line.split_once(' ').unwrap_or_default();
+            let (id, text) = rest.split_once(" - ").map_or((rest, None), |(id, text)| (id, Some(text)));
+            (status, id.trim(), text)
+        };
+        if matches!(status, "FAILED" | "ERROR") && !id.is_empty() {
+            let id = normalize_summary_path(id, self.rootdir.as_deref());
+            push_unique(&mut self.failed, &id);
+            let text = text.map(|text| text.trim().to_owned());
+            self.reasons.push(Reason { id, is_error: status == "ERROR", text });
+        }
+    }
+
+    /// Whether this is the log of a pytest run at all.
+    fn is_of_pytest(&self, empty_collection: bool) -> bool {
+        let saw_tests = self.footer.is_some() || self.verbose != SummaryCounts::default() || !self.blocks.is_empty();
+        saw_tests || (!self.internal_error && (empty_collection || !self.reasons.is_empty()))
+    }
+
+    /// What the last line counts. Without it, the most that any part of the log shows.
+    fn counts(&self) -> SummaryCounts {
+        self.footer.unwrap_or_else(|| {
+            let shown = |errors: bool| {
+                let blocks = self.blocks.iter().filter(|block| block.is_error == errors).count();
+                blocks.max(self.reasons.iter().filter(|reason| reason.is_error == errors).count())
+            };
+            SummaryCounts {
+                failed: self.verbose.failed.max(shown(false)),
+                errors: self.verbose.errors.max(shown(true)).max(self.collected_errors),
+                ..self.verbose
+            }
+        })
+    }
+
+    /// One entry for each test that failed: first those with a block, then what only the short summary or a verbose line
+    /// names. A test that only a block names joins the failed ones.
+    fn failures(&mut self, trace_cwd: Option<&Path>) -> Vec<FailureSnippet> {
+        let mut failures = Vec::with_capacity(self.blocks.len());
+        for block in &self.blocks {
+            let failure = block.failure(self.rootdir.as_deref(), &self.failed, trace_cwd);
+            push_unique(&mut self.failed, &failure.id);
+            failures.push(failure);
+        }
+        let named = |id: &str, text: &str| FailureSnippet {
+            id: id.to_owned(),
+            path: file_of(id),
+            line: None,
+            snippet: clamp_snippet(text),
+        };
+        for Reason { id, is_error, text } in &self.reasons {
+            // The title of a block may lack the file or the class.
+            let same = |a: &str, b: &str| a == b || a.strip_suffix(b).is_some_and(|rest| rest.ends_with("::"));
+            match failures.iter_mut().find(|failure| same(id, &failure.id) || same(&failure.id, id)) {
+                Some(failure) => {
+                    failure.id = id.clone();
+                    if let Some(text) = text.as_ref().filter(|_| failure.snippet.is_empty()) {
+                        failure.snippet = clamp_snippet(text);
+                    }
+                }
+                None => {
+                    let unknown = if *is_error { "collection/setup error" } else { "test failed" };
+                    failures.push(named(id, text.as_deref().unwrap_or(unknown)));
+                }
+            }
+        }
+        for id in &self.failed {
+            if !failures.iter().any(|failure| failure.id == *id) {
+                failures.push(named(id, "test failed"));
+            }
+        }
+        failures
+    }
+}
+
+impl Block {
+    fn failure(&self, rootdir: Option<&str>, known_failed: &[String], trace_cwd: Option<&Path>) -> FailureSnippet {
+        static FILE_LINE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^((?:[A-Za-z]:[\\/])?[^\s:]+\.py):(\d+):\s*(.*)$").unwrap());
+
+        let (mut location, mut code, mut errors, mut others) = (None, None, Vec::new(), Vec::new());
+        for line in &self.lines {
+            let marked =
+                |mark: char| line.strip_prefix(mark).filter(|rest| rest.starts_with([' ', '\t'])).map(str::trim);
+            if let Some(error) = marked('E') {
+                errors.extend(Some(error).filter(|error| !error.is_empty()));
+            } else if let Some(at) = marked('>') {
+                code = Some(at).filter(|at| !at.is_empty()).or(code);
+            } else if let Some(found) = FILE_LINE.captures(line.trim()) {
+                let (_, [path, number, what]) = found.extract();
+                location = Some((path, number.parse().ok()));
+                others.extend(Some(what.trim()).filter(|what| !what.is_empty() && !what.starts_with("in ")));
+            } else {
+                others.push(line.trim());
+            }
+        }
+
+        let mut path = location.map(|(path, _)| normalize_summary_path(path, rootdir));
+        let id = resolve_block_test_id(&self.title, path.as_deref(), rootdir, known_failed);
+        path = path.or_else(|| file_of(&id));
+        // Pytest writes the places of a traceback relative to the directory it was started in, not to its rootdir.
+        if let (Some(cwd), Some((raw, Some(_)))) = (trace_cwd, location) {
+            path = cwd.join(normalize_summary_path(raw, None)).to_str().map(str::to_owned);
+        }
+        let errors = errors.join("; ");
+        let snippet = match code {
+            Some(code) if errors.is_empty() => code.to_owned(),
+            Some(code) => format!("{code} => {errors}"),
+            None if !errors.is_empty() => errors,
+            None if others.is_empty() => self.title.clone(),
+            None => others[others.len().saturating_sub(2)..].join("; "),
+        };
+        FailureSnippet { id, path, line: location.and_then(|(_, line)| line), snippet: clamp_snippet(&snippet) }
+    }
+}
+
+fn push_unique(tests: &mut Vec<String>, id: &str) {
+    if !tests.iter().any(|known| known == id) {
+        tests.push(id.to_owned());
+    }
+}
+
+/// The file of a test: the part before the first `::`.
+fn file_of(id: &str) -> Option<String> {
+    id.split("::").next().filter(|file| file.ends_with(".py")).map(str::to_owned)
+}
+
 pub(crate) fn parse_pytest_detailed(
     text: &str,
     exit_code: Option<i32>,
@@ -182,391 +442,32 @@ pub(crate) fn parse_pytest_with_exact_evidence(
     exit_code: Option<i32>,
     allow_empty_collection: bool,
     collect_exact: bool,
-    trace_cwd: Option<&std::path::Path>,
+    trace_cwd: Option<&Path>,
 ) -> Option<PytestDetailedParse> {
-    static VERBOSE_TEST_RE: OnceLock<Regex> = OnceLock::new();
-    static VERBOSE_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
-    static BLOCK_HEADER_RE: OnceLock<Regex> = OnceLock::new();
-    static FILE_LINE_RE: OnceLock<Regex> = OnceLock::new();
-    static COLLECTED_RE: OnceLock<Regex> = OnceLock::new();
+    /// Pytest exits with this code when it has found no test.
+    const NOTHING_COLLECTED: Option<i32> = Some(5);
 
-    // The parameters of a test may hold spaces: test_a.py::test_b[x - y]
-    const ID: &str = r"(\S+?\.py(?:::[^\s\[]+)+(?:\[.*?\])?)";
-    const STATUS: &str = "(PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)";
-    let verbose_re = VERBOSE_TEST_RE.get_or_init(|| {
-        Regex::new(&format!(r"^{ID}\s+{STATUS}(?:\s+\(.*\))?(?:\s+\[\s*\d+%\])?\s*$")).expect("verbose_re")
-    });
-    let verbose_prefix_re = VERBOSE_PREFIX_RE
-        .get_or_init(|| Regex::new(&format!(r"^{STATUS}\s+{ID}(?:\s+-\s+(.*))?$")).expect("verbose_prefix_re"));
-    let block_header_re =
-        BLOCK_HEADER_RE.get_or_init(|| Regex::new(r"^_{3,}\s+(.+?)\s+_{3,}$").expect("block_header_re"));
-    let file_line_re = FILE_LINE_RE
-        .get_or_init(|| Regex::new(r"^((?:[A-Za-z]:[\\/])?[^\s:]+\.py):(\d+):\s*(.*)$").expect("file_line_re"));
-    let collected_re = COLLECTED_RE
-        .get_or_init(|| Regex::new(r"^collected\s+(\d+)\s+items?(?:\s*/\s*(\d+)\s+errors?)?").expect("collected_re"));
-
-    let mut has_collected_line = false;
-    let mut collected_items: Option<usize> = None;
-    let mut collected_errors = 0usize;
-    let mut has_internal_error = false;
-    let mut rootdir: Option<String> = None;
-    let mut footer_counts: Option<SummaryCounts> = None;
-    let mut verbose_counts = SummaryCounts::default();
-    let mut verbose_total = 0usize;
-    let mut passed_tests: Vec<String> = Vec::new();
-    let mut skipped_tests: Vec<String> = Vec::new();
-    let mut observed_cases = collect_exact.then(Vec::new);
-    let mut failed_tests: Vec<String> = Vec::new();
-    let mut short_summary_reasons: Vec<(String, Option<String>, bool)> = Vec::new();
-    let mut section = PytestSection::HeaderOrProgress;
-    let mut blocks: Vec<RawBlock> = Vec::new();
-    let mut current_block: Option<RawBlock> = None;
-
-    for raw_line in text.lines() {
-        let line = raw_line.trim_end();
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.starts_with("[warning: ") && trimmed.ends_with(']') {
-            continue;
-        }
-        if trimmed.starts_with("INTERNALERROR>") {
-            has_internal_error = true;
-            continue;
-        }
-
-        // Check for footer line
-        if let Some(fc) = parse_pytest_footer_line(trimmed) {
-            if let Some(blk) = current_block.take() {
-                blocks.push(blk);
-            }
-            footer_counts = Some(fc);
-            continue;
-        }
-
-        // Section banners: === ... ===
-        if trimmed.starts_with("===") && trimmed.ends_with("===") && trimmed.len() >= 10 {
-            let banner = trimmed.trim_matches('=').trim().to_ascii_lowercase();
-            if banner == "test session starts" {
-                section = PytestSection::HeaderOrProgress;
-                continue;
-            } else if banner == "failures" {
-                if let Some(blk) = current_block.take() {
-                    blocks.push(blk);
-                }
-                section = PytestSection::Failures;
-                continue;
-            } else if banner == "errors" {
-                if let Some(blk) = current_block.take() {
-                    blocks.push(blk);
-                }
-                section = PytestSection::Errors;
-                continue;
-            } else if banner == "short test summary info" {
-                if let Some(blk) = current_block.take() {
-                    blocks.push(blk);
-                }
-                section = PytestSection::ShortSummary;
-                continue;
-            } else if banner == "warnings summary" {
-                if let Some(blk) = current_block.take() {
-                    blocks.push(blk);
-                }
-                section = PytestSection::Warnings;
-                continue;
-            }
-        }
-
-        if trimmed.starts_with("!!!") && trimmed.ends_with("!!!") && trimmed.contains("Interrupted:") {
-            if let Some(blk) = current_block.take() {
-                blocks.push(blk);
-            }
-            continue;
-        }
-
-        match section {
-            PytestSection::HeaderOrProgress => {
-                if let Some(rest) = trimmed.strip_prefix("rootdir:") {
-                    let dir_part = rest
-                        .split(", configfile:")
-                        .next()
-                        .unwrap_or(rest)
-                        .split(", inifile:")
-                        .next()
-                        .unwrap_or(rest)
-                        .trim();
-                    if !dir_part.is_empty() {
-                        rootdir = Some(dir_part.to_owned());
-                    }
-                    continue;
-                }
-                if let Some(caps) = collected_re.captures(trimmed) {
-                    has_collected_line = true;
-                    if let Some(item_m) = caps.get(1) {
-                        if let Ok(n) = item_m.as_str().parse::<usize>() {
-                            collected_items = Some(n);
-                        }
-                    }
-                    if let Some(err_m) = caps.get(2) {
-                        if let Ok(n) = err_m.as_str().parse::<usize>() {
-                            collected_errors = collected_errors.max(n);
-                        }
-                    }
-                    continue;
-                }
-                if let Some(caps) = verbose_re.captures(trimmed) {
-                    let raw_id = caps.get(1).unwrap().as_str();
-                    let status = caps.get(2).unwrap().as_str();
-                    if let Some(cases) = observed_cases.as_mut() {
-                        cases.push((raw_id.to_owned(), status == "PASSED"));
-                    }
-                    let norm_id = normalize_summary_path(raw_id, rootdir.as_deref());
-                    verbose_total += 1;
-                    match status {
-                        "PASSED" | "XPASS" => {
-                            verbose_counts.passed += 1;
-                            if !passed_tests.contains(&norm_id) {
-                                passed_tests.push(norm_id);
-                            }
-                        }
-                        "FAILED" => {
-                            verbose_counts.failed += 1;
-                            if !failed_tests.contains(&norm_id) {
-                                failed_tests.push(norm_id);
-                            }
-                        }
-                        "SKIPPED" | "XFAIL" => {
-                            verbose_counts.skipped += 1;
-                            if !skipped_tests.contains(&norm_id) {
-                                skipped_tests.push(norm_id);
-                            }
-                        }
-                        "ERROR" => {
-                            verbose_counts.errors += 1;
-                            if !failed_tests.contains(&norm_id) {
-                                failed_tests.push(norm_id);
-                            }
-                        }
-                        _ => {}
-                    }
-                    continue;
-                }
-            }
-            PytestSection::Failures | PytestSection::Errors => {
-                if let Some(caps) = block_header_re.captures(trimmed) {
-                    if let Some(blk) = current_block.take() {
-                        blocks.push(blk);
-                    }
-                    let title = caps.get(1).unwrap().as_str().trim().to_owned();
-                    current_block =
-                        Some(RawBlock { is_error_section: section == PytestSection::Errors, title, lines: Vec::new() });
-                } else if let Some(blk) = current_block.as_mut() {
-                    blk.lines.push(line.to_owned());
-                }
-            }
-            PytestSection::ShortSummary => {
-                if let Some(caps) = verbose_prefix_re.captures(trimmed) {
-                    let status = caps.get(1).unwrap().as_str();
-                    let raw_id = caps.get(2).unwrap().as_str();
-                    let reason = caps.get(3).map(|m| m.as_str().trim().to_owned());
-                    let norm_id = normalize_summary_path(raw_id, rootdir.as_deref());
-                    if matches!(status, "FAILED" | "ERROR") {
-                        if !failed_tests.contains(&norm_id) {
-                            failed_tests.push(norm_id.clone());
-                        }
-                        short_summary_reasons.push((norm_id, reason, status == "ERROR"));
-                    }
-                } else if let Some(rest) = trimmed.strip_prefix("FAILED ").or_else(|| trimmed.strip_prefix("ERROR ")) {
-                    let is_err = trimmed.starts_with("ERROR ");
-                    let (raw_id, reason) = match rest.split_once(" - ") {
-                        Some((id, r)) => (id.trim(), Some(r.trim().to_owned())),
-                        None => (rest.trim(), None),
-                    };
-                    if !raw_id.is_empty() {
-                        let norm_id = normalize_summary_path(raw_id, rootdir.as_deref());
-                        if !failed_tests.contains(&norm_id) {
-                            failed_tests.push(norm_id.clone());
-                        }
-                        short_summary_reasons.push((norm_id, reason, is_err));
-                    }
-                }
-            }
-            PytestSection::Warnings => {}
-        }
-    }
-
-    if let Some(blk) = current_block.take() {
-        blocks.push(blk);
-    }
-
-    // Decide whether this is a valid recognizable pytest output.
-    let has_footer = footer_counts.is_some();
-    let empty_collection =
-        allow_empty_collection && (exit_code == Some(5) || (has_collected_line && collected_items == Some(0)));
-    let has_evidence_of_tests =
-        has_footer || verbose_total > 0 || !blocks.is_empty() || !short_summary_reasons.is_empty() || empty_collection;
-    if !has_evidence_of_tests {
+    let mut scan = Scan::of(text);
+    let empty = exit_code == NOTHING_COLLECTED || scan.collected_items == Some(0);
+    if !scan.is_of_pytest(allow_empty_collection && empty) {
         return None;
     }
-    if has_internal_error && !has_footer && verbose_total == 0 && blocks.is_empty() {
-        return None;
-    }
-
-    // Process failure & error blocks into FailureSnippets.
-    let mut failures: Vec<FailureSnippet> = Vec::new();
-    let mut block_failures = 0usize;
-    let mut block_errors = 0usize;
-
-    for blk in &blocks {
-        if blk.is_error_section {
-            block_errors += 1;
-        } else {
-            block_failures += 1;
-        }
-
-        let mut loc_path: Option<String> = None;
-        let mut loc_line: Option<usize> = None;
-        let mut raw_location = None;
-        let mut e_lines: Vec<String> = Vec::new();
-        let mut pointer_line: Option<String> = None;
-        let mut fallback_lines: Vec<String> = Vec::new();
-
-        for l in &blk.lines {
-            let t = l.trim();
-            if t.is_empty() {
-                continue;
-            }
-            if let Some(rest) = l.strip_prefix("E ").or_else(|| l.strip_prefix("E\t")) {
-                let msg = rest.trim();
-                if !msg.is_empty() {
-                    e_lines.push(msg.to_owned());
-                }
-                continue;
-            }
-            if let Some(rest) = l.strip_prefix("> ").or_else(|| l.strip_prefix(">\t")) {
-                let code = rest.trim();
-                if !code.is_empty() {
-                    pointer_line = Some(code.to_owned());
-                }
-                continue;
-            }
-            if let Some(caps) = file_line_re.captures(t) {
-                let raw_p = caps.get(1).unwrap().as_str();
-                let ln = caps.get(2).unwrap().as_str().parse::<usize>().ok();
-                let norm_p = normalize_summary_path(raw_p, rootdir.as_deref());
-                raw_location = ln.map(|_| raw_p);
-                loc_path = Some(norm_p);
-                loc_line = ln;
-                let suffix = caps.get(3).map(|m| m.as_str().trim()).unwrap_or("");
-                if !suffix.is_empty() && !suffix.starts_with("in ") {
-                    fallback_lines.push(suffix.to_owned());
-                }
-                continue;
-            }
-            fallback_lines.push(t.to_owned());
-        }
-
-        // Resolve canonical normalized ID for this block.
-        let id = resolve_block_test_id(&blk.title, loc_path.as_deref(), rootdir.as_deref(), &failed_tests);
-        if !failed_tests.contains(&id) {
-            failed_tests.push(id.clone());
-        }
-        if loc_path.is_none() {
-            if let Some(file_part) = id.split("::").next() {
-                if file_part.ends_with(".py") {
-                    loc_path = Some(file_part.to_owned());
-                }
-            }
-        }
-
-        let raw_snippet = if !e_lines.is_empty() {
-            if let Some(ptr) = &pointer_line {
-                format!("{ptr} => {}", e_lines.join("; "))
-            } else {
-                e_lines.join("; ")
-            }
-        } else if let Some(ptr) = &pointer_line {
-            ptr.clone()
-        } else if !fallback_lines.is_empty() {
-            let start = fallback_lines.len().saturating_sub(2);
-            fallback_lines[start..].join("; ")
-        } else {
-            blk.title.clone()
-        };
-
-        let snippet = clamp_snippet(&raw_snippet);
-        // Pytest's traceback locations are relative to the invocation cwd,
-        // not necessarily its discovery rootdir. Preserve absolute locations
-        // before rootdir normalization; do not change IDs or baseline matching.
-        if let (Some(cwd), Some(raw)) = (trace_cwd, raw_location) {
-            let path = cwd.join(normalize_summary_path(raw, None));
-            loc_path = path.to_str().map(str::to_owned);
-        }
-        failures.push(FailureSnippet { id, path: loc_path, line: loc_line, snippet });
-    }
-
-    // Merge short test summary info items that weren't in blocks (or enrich existing ones).
-    let mut summary_error_items = 0usize;
-    let mut summary_fail_items = 0usize;
-    for (norm_id, reason, is_err) in short_summary_reasons {
-        if is_err {
-            summary_error_items += 1;
-        } else {
-            summary_fail_items += 1;
-        }
-        if let Some(existing) = failures.iter_mut().find(|f| {
-            f.id == norm_id || norm_id.ends_with(&format!("::{}", f.id)) || f.id.ends_with(&format!("::{norm_id}"))
-        }) {
-            existing.id = norm_id.clone();
-            if existing.snippet.is_empty() {
-                if let Some(r) = reason {
-                    existing.snippet = clamp_snippet(&r);
-                }
-            }
-        } else {
-            let path = norm_id.split("::").next().filter(|p| p.ends_with(".py")).map(str::to_owned);
-            let snippet = clamp_snippet(reason.as_deref().unwrap_or(if is_err {
-                "collection/setup error"
-            } else {
-                "test failed"
-            }));
-            failures.push(FailureSnippet { id: norm_id, path, line: None, snippet });
-        }
-    }
-
-    // Ensure every failed_test has a FailureSnippet entry.
-    for ft in &failed_tests {
-        if !failures.iter().any(|f| &f.id == ft) {
-            let path = ft.split("::").next().filter(|p| p.ends_with(".py")).map(str::to_owned);
-            failures.push(FailureSnippet { id: ft.clone(), path, line: None, snippet: "test failed".to_owned() });
-        }
-    }
-
-    let counts = match footer_counts {
-        Some(fc) => fc,
-        None => SummaryCounts {
-            passed: verbose_counts.passed,
-            failed: verbose_counts.failed.max(block_failures).max(summary_fail_items),
-            skipped: verbose_counts.skipped,
-            errors: verbose_counts.errors.max(block_errors).max(summary_error_items).max(collected_errors),
-        },
-    };
-
-    let no_tests_ran = (exit_code == Some(5))
-        || (collected_items == Some(0) && counts.errors == 0 && counts.passed == 0 && counts.failed == 0);
+    let counts = scan.counts();
+    let failures = scan.failures(trace_cwd);
+    let has_clean_footer = scan.footer.is_some() && !scan.internal_error && scan.collected_errors == 0;
+    let nothing_counted = counts.errors == 0 && counts.passed == 0 && counts.failed == 0;
     Some(PytestDetailedParse {
         counts,
-        failed_tests,
+        failed_tests: scan.failed,
         failures,
-        passed_tests,
-        skipped_tests,
-        collected_items,
-        no_tests_ran,
-        exact: observed_cases.map(|observed_cases| PytestExactEvidence {
-            rootdir,
-            has_clean_footer: has_footer && !has_internal_error && collected_errors == 0,
-            observed_cases,
+        passed_tests: scan.passed,
+        skipped_tests: scan.skipped,
+        collected_items: scan.collected_items,
+        no_tests_ran: exit_code == NOTHING_COLLECTED || (scan.collected_items == Some(0) && nothing_counted),
+        exact: collect_exact.then_some(PytestExactEvidence {
+            rootdir: scan.rootdir,
+            has_clean_footer,
+            observed_cases: scan.observed_cases,
         }),
     })
 }
@@ -632,5 +533,53 @@ FAILED test_a.py::test_y[a - b] - assert [1] == [2]
         assert_eq!(parsed.passed_tests, ["test_a.py::test_y[a b]"]);
         assert_eq!(parsed.failed_tests, ["test_a.py::test_y[a - b]"]);
         assert_eq!(parsed.skipped_tests, ["test_a.py::TestK::test_z[x]"]);
+    }
+
+    #[test]
+    fn a_block_and_the_short_summary_tell_of_one_failure() {
+        let text = "\
+============================= test session starts =============================
+rootdir: D:\\work\\app, configfile: pytest.ini
+collected 2 items / 1 error
+
+================================== FAILURES ===================================
+_____________________________ TestCart.test_total _____________________________
+
+    def test_total(self):
+>       assert total([1, 2]) == 4
+E       assert 3 == 4
+E        +  where 3 = total([1, 2])
+
+tests\\test_cart.py:12: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_cart.py::TestCart::test_total - assert 3 == 4
+ERROR tests/test_broken.py - ImportError: no module named nowhere
+";
+        let parsed = parse_pytest_with_exact_evidence(text, Some(1), false, true, Some(Path::new("/start"))).unwrap();
+        let [total, broken] = &parsed.failures[..] else { panic!("{:?}", parsed.failures) };
+        assert_eq!(total.id, "tests/test_cart.py::TestCart::test_total");
+        assert_eq!(total.path.as_deref(), Path::new("/start").join("tests/test_cart.py").to_str());
+        assert_eq!(total.line, Some(12));
+        assert_eq!(total.snippet, "assert total([1, 2]) == 4 => assert 3 == 4; +  where 3 = total([1, 2])");
+        assert_eq!(broken.id, "tests/test_broken.py");
+        assert_eq!((broken.path.as_deref(), broken.line), (Some("tests/test_broken.py"), None));
+        assert_eq!(broken.snippet, "ImportError: no module named nowhere");
+        // The log ends before its last line, so the counts are what the parts show.
+        assert_eq!(parsed.counts, SummaryCounts { failed: 1, errors: 1, ..Default::default() });
+        let exact = parsed.exact.unwrap();
+        assert_eq!((exact.rootdir.as_deref(), exact.has_clean_footer), (Some("D:\\work\\app"), false));
+    }
+
+    #[test]
+    fn only_the_log_of_a_pytest_run_is_parsed() {
+        let parse = |text, exit, allow_empty| parse_pytest_detailed(text, Some(exit), allow_empty);
+        for text in ["", "ok 1 - adds\n1..1", "collected 0 items", "INTERNALERROR> boom\nFAILED a.py::b - x"] {
+            assert_eq!(parse(text, 1, false), None, "{text:?}");
+        }
+        assert!(parse("nothing to say", 5, true).unwrap().no_tests_ran);
+        assert!(parse("collected 0 items", 0, true).unwrap().no_tests_ran);
+        assert_eq!(parse("=== no tests ran in 0.01s ===", 0, false).unwrap().counts, SummaryCounts::default());
+        let crashed = parse("INTERNALERROR> boom\n=== 2 passed in 1.00s ===", 3, false).unwrap();
+        assert_eq!((crashed.counts.passed, crashed.no_tests_ran), (2, false));
     }
 }
