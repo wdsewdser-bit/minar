@@ -105,7 +105,9 @@ async fn a_key_stops_the_turn_and_not_the_client_and_the_next_question_gets_its_
     let _held = server.model.push_held("the first half", " and the rest");
     server.model.push_text(&["the second answer"]);
     browser.send("Work for long").await;
-    until(&mut tui, |session| session.run.is_some()).await;
+    // An interrupt that comes before the request leaves the answer to the next turn.
+    let shown = |session: &Session| session.rows.iter().any(|row| row.text == "the first half");
+    until(&mut tui, |session| session.run.is_some() && shown(session)).await;
     tui.send("Then this").await.unwrap();
     assert!(!tui.handle_key(CTRL_C).await.unwrap(), "the client ended");
     until(&mut tui, |session| answered(session, "the second answer")).await;
