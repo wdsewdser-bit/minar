@@ -46,6 +46,9 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
   };
   const note = (name, value) => fs.writeFileSync(new URL(name, import.meta.url), JSON.stringify(value));
   if (turn.includes('Deploy it.')) return note('queued.json', { answer: await call('deploy_hot', { release_dir: process.cwd() }), session_id });
+  // The calls do not come in the stream of the messages. One that is faster than the size of the answer finds an empty
+  // context.
+  while (!/"input_tokens": [1-9]/.test((await call('context', { action: 'status' })).output));
   const early = await call('context', { action: 'new' });
   await call('ledger_append', { task_id: 'measure', title: 'Measure it', status: 'in_progress',
     text: 'One half is done.', next_step: 'Measure the other half.' });

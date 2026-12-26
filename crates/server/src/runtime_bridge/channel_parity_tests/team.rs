@@ -85,6 +85,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     return fs.appendFileSync(file('stays'), '.');
   }
   say('Looking.');
+  // A report names the task of the child that sent it: only the start of a prompt tells that the task is meant.
   if (turn.includes('Wait for a question.')) {
     await written('asked');
     note('told.json', await Promise.all([call('context', { action: 'status' }), call('context', { action: 'status' })]));
@@ -93,11 +94,11 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     row('answer-1', 'Looking on.', 9);
     if (turn.includes('Then break off.')) return end('The terminal is gone', true);
     say('It has a question.');
-  } else if (turn.includes('Lead the check.')) {
+  } else if (params.prompt.startsWith('Lead the check.')) {
     const team_card = { acceptance: { kind: 'judgment', criterion: 'It has read a.rs' } };
     note('sent.json', await call('subagent', { name: 'helper', kind: 'one_shot', context: 'fresh',
       model: 'claude/claude-opus-5-5', task: 'Check a.rs', team_card }));
-  } else if (turn.includes('Check a.rs')) {
+  } else if (params.prompt.startsWith('Check a.rs')) {
     note('member.json', await call('team', { action: 'read' }));
   }
   end('Done.');

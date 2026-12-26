@@ -37,8 +37,14 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     const env = params.mcp_servers.harness.env;
     const headers = { 'content-type': 'application/json', 'x-harness-mcp-token': env.HARNESS_MCP_TOKEN,
       'x-harness-mcp-catalog': env.HARNESS_MCP_CATALOG };
-    const body = JSON.stringify({ tool: 'ledger_append', arguments: ENTRY });
-    await fetch(env.HARNESS_MCP_ENDPOINT, { method: 'POST', headers, body });
+    const call = async (tool, args) => {
+      const body = JSON.stringify({ tool, arguments: args });
+      return (await fetch(env.HARNESS_MCP_ENDPOINT, { method: 'POST', headers, body })).json();
+    };
+    // The calls do not come in the stream of the messages. One that is faster than the size of the answer finds an empty
+    // context.
+    while (!/"input_tokens": [1-9]/.test((await call('context', { action: 'status' })).output));
+    await call('ledger_append', ENTRY);
   }
   const result = knows ? 'Both halves are measured.' : 'One half is measured.';
   say(result, knows ? 100 : SIZE_2);
