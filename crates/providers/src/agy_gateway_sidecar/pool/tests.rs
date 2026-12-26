@@ -9,15 +9,16 @@ const TEST_WAIT: Duration = Duration::from_secs(5);
 
 #[test]
 fn a_port_in_use_is_replaced_by_another_free_one() {
-    let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, free_port())).unwrap();
+    let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let taken = [taken.local_addr().unwrap().port(), DEFAULT_PROXY_PORT, DEFAULT_UPSTREAM_PORT];
     let used = HashSet::from([DEFAULT_PROXY_PORT, DEFAULT_UPSTREAM_PORT]);
     let ports = pick_ports(taken, &used).unwrap();
     assert!(ports.iter().all(|port| !taken.contains(port)), "{ports:?}");
     assert_eq!(HashSet::from(ports).len(), 3);
 
-    let free = [free_port(), free_port(), free_port()];
-    assert_eq!(pick_ports(free, &used).unwrap(), free);
+    // A process that another test starts holds a copy of every socket for a moment, so a free port can look taken.
+    let kept = |free| pick_ports(free, &used).unwrap() == free;
+    assert!((0..20).any(|_| kept([free_port(), free_port(), free_port()])));
 }
 
 /// Real Node gateways for `KeeperAgyGatewayPool`. The command is the production one; only the
@@ -201,15 +202,19 @@ async fn a_port_taken_during_startup_is_replaced_instead_of_failing_the_turn() {
             let port = port.unwrap().to_str().unwrap().parse().unwrap();
             let mut slot = slot.lock().unwrap();
             if slot.is_none() {
-                *slot = Some(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap());
+                // Someone else can be the one that has it. The gateway then moves on, and the next port is taken here.
+                *slot = match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => None,
+                    bound => Some(bound.unwrap()),
+                };
             }
         });
-        let preferred = free_port();
         let gateway = pool
-            .ensure_gateway(release.clone(), Some(preferred))
+            .ensure_gateway(release.clone(), Some(free_port()))
             .await
             .unwrap_or_else(|e| panic!("{wanted} in {}: {e}", release.display()));
-        assert!(gateway.port != preferred || wanted != "AGY_GW_PORT");
+        let held = taken.lock().unwrap().as_ref().map(|listener| listener.local_addr().unwrap().port());
+        assert_ne!(Some(gateway.port), held);
         assert!(pool.health.ready(gateway.port, None).await);
         pool.shutdown(TEST_WAIT).await;
     }
