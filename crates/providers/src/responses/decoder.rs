@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use harness_types::{CallId, ModelEvent, NativeItem, ProviderError, QuotaBucketId, StopClass, TokenUsage};
 use serde_json::{json, Value};
 
-use crate::stream::{classify_inband_error, labelled_error_message, SseEvent, SseEventDecoder};
+use crate::stream::{classify_inband_error, is_stuck, labelled_error_message, SseEvent, SseEventDecoder};
 
 #[derive(Clone, Debug)]
 struct ActiveFunctionCall {
@@ -288,6 +288,9 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                 let call = self.active_calls.get_mut(&item_key(&val["item_id"], &val));
                 if let (Some(call), Some(more)) = (call, delta()) {
                     call.arguments.push_str(&more);
+                    if is_stuck(&call.arguments) {
+                        self.finish(true, &Value::Null, &mut out);
+                    }
                 }
             }
             "response.function_call_arguments.done" => {

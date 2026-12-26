@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use harness_types::{CallId, ModelEvent, ProviderError, QuotaBucketId, StopClass, TokenUsage};
 use serde_json::Value;
 
-use crate::stream::{classify_inband_error, labelled_error_message, SseEvent, SseEventDecoder};
+use crate::stream::{classify_inband_error, is_stuck, labelled_error_message, SseEvent, SseEventDecoder};
 
 #[derive(Clone, Debug, Default)]
 struct ActiveChatToolCall {
@@ -182,6 +182,10 @@ impl SseEventDecoder for ChatCompletionsStreamDecoder {
         let mut out = Vec::new();
         for choice in val["choices"].as_array().into_iter().flatten() {
             self.on_choice(choice, &mut out);
+        }
+        if self.tool_calls.last().is_some_and(|call| is_stuck(&call.arguments)) {
+            self.finish_reason = Some("length".to_owned());
+            out.extend(self.finish());
         }
         Ok(out)
     }

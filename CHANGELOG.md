@@ -10,6 +10,10 @@ This file lists what changed in each version of Minar, the newest first. The for
 
 - ChatGPT: answers start sooner, above all in long conversations. Minar keeps a connection open and only sends what is new, and an answer no longer waits for the summary of the thinking.
 
+### Fixed
+
+- Sometimes a model gets stuck while it writes a tool call and only repeats itself. Minar now cuts such an answer off soon and the model sends the call again. Before, it went on up to the output limit, which could take most of an hour.
+
 ## 1.0.0
 
 The first public release. [Getting started](https://github.com/wdsewdser-bit/minar/blob/main/docs/getting-started.md) describes the installation.

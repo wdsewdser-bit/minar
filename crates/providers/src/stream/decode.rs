@@ -43,6 +43,19 @@ impl SseEventDecoder for Box<dyn SseEventDecoder> {
     }
 }
 
+/// Whether a model gets nowhere any more with the arguments of a call: it writes only blanks, or the same few characters
+/// over and over. A quote that it did not escape ends the string too early, and from there some endpoints let nothing but
+/// blanks through. It would go on to the output limit, which can take most of an hour. A decoder ends the answer there
+/// as one that was cut off: the call does not run, and the model is asked to send it again.
+pub(crate) fn is_stuck(arguments: &str) -> bool {
+    const BLANKS: usize = 2_000;
+    const REPEATED: usize = 16_000;
+    const LONGEST_UNIT: usize = 128;
+    let last = |count: usize| arguments.len().checked_sub(count).map(|from| &arguments.as_bytes()[from..]);
+    last(BLANKS).is_some_and(|tail| tail.iter().rev().all(u8::is_ascii_whitespace))
+        || last(REPEATED).is_some_and(|tail| (1..=LONGEST_UNIT).any(|unit| tail[unit..] == tail[..REPEATED - unit]))
+}
+
 /// How much of a body without any SSE event the error quotes.
 const QUOTED_BODY_CHARS: usize = 200;
 

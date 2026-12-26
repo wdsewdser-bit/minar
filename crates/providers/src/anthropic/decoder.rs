@@ -6,7 +6,7 @@ use harness_types::{CallId, ModelEvent, NativeItem, ProviderError, QuotaBucketId
 use serde_json::{json, Value};
 
 use crate::response_observation;
-use crate::stream::{classify_inband_error, labelled_error_message, SseEvent, SseEventDecoder};
+use crate::stream::{classify_inband_error, is_stuck, labelled_error_message, SseEvent, SseEventDecoder};
 
 /// A content block that is not complete yet. Thinking has no signature until the server names one, and a server that does
 /// not sign names an empty one.
@@ -186,6 +186,11 @@ impl SseEventDecoder for AnthropicStreamDecoder {
             "content_block_delta" => {
                 let delta = &data["delta"];
                 let piece = self.block_delta(index, delta);
+                if matches!(self.blocks.get(&index), Some(OpenBlock::ToolUse { partial_json, .. }) if is_stuck(partial_json))
+                {
+                    self.stop_reason = Some("max_tokens".to_owned());
+                    return Ok(self.message_stop());
+                }
                 return Ok(piece.into_iter().chain(self.thinking_progress(delta)).collect());
             }
             "content_block_stop" => self.blocks.remove(&index).and_then(OpenBlock::close),
