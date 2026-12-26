@@ -4,6 +4,12 @@
 
 This file lists what changed in each version of Minar, the newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), the version numbers follow [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+### Changed
+
+- ChatGPT: answers start sooner, above all in long conversations. Minar keeps a connection open and only sends what is new, and an answer no longer waits for the summary of the thinking.
+
 ## 1.0.0
 
 The first public release. [Getting started](https://github.com/wdsewdser-bit/minar/blob/main/docs/getting-started.md) describes the installation.

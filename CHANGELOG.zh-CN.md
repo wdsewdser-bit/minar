@@ -1,10 +1,16 @@
-<!-- source: CHANGELOG.md bc6e10e261bc -->
+<!-- source: CHANGELOG.md 5443543390ff -->
 
 [English](CHANGELOG.md)
 
 # 更新日志
 
 这里列出 Minar 每个版本的变化，最新的在最前面。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
+
+## 未发布
+
+### 变更
+
+- ChatGPT：回答开始得更快，对话越长越明显。Minar 保持一条连接，只发新增的内容；回答也不再等思考摘要写完。
 
 ## 1.0.0
 

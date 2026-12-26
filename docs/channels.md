@@ -59,6 +59,8 @@ OpenAI does not document this interface for other programs. It can change or sto
 - **`∞ Persistent`.** An additional thinking effort of `gpt-6.3-astra`. You see it only when the signed-in account offers it. It is meant for long
   tasks. Minar does not replace it with another effort: if OpenAI rejects the request, you get the error.
 - **Thinking.** Longer thoughts show a title. Most short ones do not: the answer does not wait until a title is written.
+- **Connection.** The first request of a conversation goes over HTTPS. After that Minar keeps a WebSocket open and only sends what is new, so answers start
+  sooner, above all in long conversations. Where a WebSocket does not get through, for example behind some proxies, everything goes over HTTPS.
 
 ## Claude
 
