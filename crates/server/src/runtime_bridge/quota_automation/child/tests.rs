@@ -174,6 +174,7 @@ async fn a_child_that_works_on_after_the_notice_is_shown_in_the_parent_and_keeps
     let run = Running::start().await;
     run.tick(0);
     run.both_say(&["told"]).await;
+    run.attempt_is_over().await;
     run.tick(OVERDUE_MS - 60_000);
     assert_eq!(run.states(&run.parent), ["told"]);
     run.tick(OVERDUE_MS + 1_000);

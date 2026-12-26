@@ -455,8 +455,12 @@ async fn an_explicit_lookup_reads_files_off_the_async_worker() {
         recent_tool_outputs: vec![],
         user_text: "worker.rs:40-44".into(),
     };
-    let mut decision = Box::pin(model.decision_or_low(prompt));
-    assert!(decision.as_mut().now_or_never().is_none(), "the files were read on the async worker");
+    // A read on the async worker always ends within the first poll. One on another thread only wins that race now and then.
+    let waiting = (0..20).find_map(|_| {
+        let mut decision = Box::pin(model.decision_or_low(prompt.clone()));
+        decision.as_mut().now_or_never().is_none().then_some(decision)
+    });
+    let decision = waiting.expect("the files were read on the async worker");
     let Ok(PrefetchDecision::LocalNote { slices, .. }) = decision.await else { panic!("nothing was found") };
     assert_eq!((slices[0].path.as_str(), slices[0].start_line), ("worker.rs", 40));
 }
