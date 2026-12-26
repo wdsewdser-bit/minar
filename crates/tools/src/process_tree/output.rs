@@ -305,17 +305,20 @@ mod tests {
             wait.recv().unwrap();
             (thread, writer)
         };
+        let ended = |thread: &PipeThread| thread.has_ended_by(Instant::now() + Duration::from_secs(60));
         for poll in [true, false] {
             let (thread, writer) = waiting(poll);
             drop(writer);
-            assert!(thread.has_ended_by(Instant::now() + Duration::from_secs(60)), "poll: {poll}");
+            assert!(ended(&thread), "poll: {poll}");
             let (thread, writer) = waiting(poll);
             let can_stop = poll || cfg!(windows);
             // On a busy machine the limit of one call may be too short.
             let stopped = (0..if can_stop { 30 } else { 1 }).any(|_| thread.stop());
-            assert_eq!(stopped, can_stop, "poll: {poll}");
+            // One that is told before its first read stops everywhere.
+            assert!(stopped || !can_stop, "poll: {poll}");
+            assert!(!stopped || ended(&thread), "poll: {poll}");
             drop(writer);
-            assert!(thread.has_ended_by(Instant::now() + Duration::from_secs(60)));
+            assert!(ended(&thread), "poll: {poll}");
         }
     }
 }
