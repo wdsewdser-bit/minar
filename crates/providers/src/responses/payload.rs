@@ -55,6 +55,9 @@ pub(super) fn build_responses_payload_inner(
                 "name": tool.name,
                 "description": tool.description,
                 "parameters": tool.parameters,
+                // Left out, OpenAI makes the optional parameters required ones, and the model has to invent a value for
+                // each: a program was then sent to the background after one second.
+                "strict": false,
             })
         })
         .collect();

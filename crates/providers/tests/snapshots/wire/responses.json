@@ -95,6 +95,7 @@
             ],
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         },
         {
@@ -104,12 +105,13 @@
             "properties": {},
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         }
       ]
     },
-    "body_blake3": "14c04b48b85f0b323c371299d03e7d0b339f8706e051a8f0a8dfee9aa7ec6d0b",
-    "bytes": 1367,
+    "body_blake3": "b8bc3828af62ce4838e496d1642c8d3b181f824dca8191f96c44772841aa06c1",
+    "bytes": 1397,
     "headers": [
       "content-type: application/json",
       "authorization: Bearer <key>"
@@ -212,6 +214,7 @@
             ],
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         },
         {
@@ -221,12 +224,13 @@
             "properties": {},
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         }
       ]
     },
-    "body_blake3": "9d608947b9d0a9b49268dc792634b7eb0688007404950532b63cb37ad108f674",
-    "bytes": 1346,
+    "body_blake3": "7b9e8cd26765d3890052897e1b889435dbdda5a396e2c600f6084515fa8d5aa6",
+    "bytes": 1376,
     "headers": [
       "content-type: application/json",
       "authorization: Bearer <key>"
@@ -281,6 +285,7 @@
             ],
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         },
         {
@@ -290,12 +295,13 @@
             "properties": {},
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         }
       ]
     },
-    "body_blake3": "0c706fbb0056aebcbb478f99812117debb042faaf839c1ade45cb0340bb19a12",
-    "bytes": 736,
+    "body_blake3": "53e14ddaf1ea6b10f1adbe7ddadbdd788c3b76bea09cb6057ccc07333e373385",
+    "bytes": 766,
     "headers": [
       "content-type: application/json",
       "authorization: Bearer <key>"
@@ -398,6 +404,7 @@
             ],
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         },
         {
@@ -407,12 +414,13 @@
             "properties": {},
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         }
       ]
     },
-    "body_blake3": "d525b569e2e48f042ea4c2964a4331685b7dd9b8d7764a1fc22d809fb5c92b15",
-    "bytes": 1334,
+    "body_blake3": "bae82dd8bb99c5f9f49ce0a625d9498a4a8be3fab527827fc382ac59ed6f4107",
+    "bytes": 1364,
     "headers": [
       "content-type: application/json",
       "authorization: Bearer <key>"
@@ -471,6 +479,7 @@
             ],
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         },
         {
@@ -480,12 +489,13 @@
             "properties": {},
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         }
       ]
     },
-    "body_blake3": "69e61787ed6bf6e9a892be770867fffa814e9dd8f7bd0beebe79c69500da34d4",
-    "bytes": 891,
+    "body_blake3": "20cfeba3727794d429aeb885829053432c91d162e298725f796287669328c9bd",
+    "bytes": 921,
     "headers": [
       "content-type: application/json",
       "authorization: Bearer <key>"
@@ -608,6 +618,7 @@
             ],
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         },
         {
@@ -617,12 +628,13 @@
             "properties": {},
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         }
       ]
     },
-    "body_blake3": "184befd711c358fdf6cb0927c4aa303959ac00f4ca299d59f6df28958dd2b020",
-    "bytes": 1507,
+    "body_blake3": "f68d0e12a2872072baab01149bf802154948aeb8db9262b84a96ba37fc81d00f",
+    "bytes": 1537,
     "headers": [
       "content-type: application/json",
       "authorization: Bearer <key>"

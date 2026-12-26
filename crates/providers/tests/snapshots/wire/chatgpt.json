@@ -96,6 +96,7 @@
             ],
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         },
         {
@@ -105,12 +106,13 @@
             "properties": {},
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         }
       ]
     },
-    "body_blake3": "323d6e88f4f7dcc70691e6b8fa18328016a6a4164e3ced19d283cc5bdf125398",
-    "bytes": 1353,
+    "body_blake3": "121c1926ec77d3996f1d31eb5f579366d5869c556fa24f42e23c9fda1308be2c",
+    "bytes": 1383,
     "headers": [
       "content-type: application/json",
       "accept: text/event-stream",
@@ -241,6 +243,7 @@
             ],
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         },
         {
@@ -250,12 +253,13 @@
             "properties": {},
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         }
       ]
     },
-    "body_blake3": "75809ee9b8fc3898bde8bb1cf3501db7faf2f9c343f2b8aae107bd184249b9d1",
-    "bytes": 1550,
+    "body_blake3": "5c2059dad9217748d6bfcfccf31d3a470bb10e5235814b16c3dc46bc4a75bf15",
+    "bytes": 1580,
     "headers": [
       "content-type: application/json",
       "accept: text/event-stream",
@@ -316,6 +320,7 @@
             ],
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         },
         {
@@ -325,12 +330,13 @@
             "properties": {},
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         }
       ]
     },
-    "body_blake3": "aae902fea576f03940246f867cd81b22d3ba5d5a372fa229e871f32fc758187e",
-    "bytes": 722,
+    "body_blake3": "3fca127157623174d6f19cac4e4a40b0b1281831e0dc2677ba1f2111d45e8f98",
+    "bytes": 752,
     "headers": [
       "content-type: application/json",
       "accept: text/event-stream",
@@ -439,6 +445,7 @@
             ],
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         },
         {
@@ -448,12 +455,13 @@
             "properties": {},
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         }
       ]
     },
-    "body_blake3": "17951465545a18e9d2d7c5cd186a7b7f1c6a9d20d5c0313a64cd8d77c85e57d0",
-    "bytes": 1320,
+    "body_blake3": "715dd4af039b48dea01208cd8cca3cd07378bbffc4dd14a1834c9a055300007c",
+    "bytes": 1350,
     "headers": [
       "content-type: application/json",
       "accept: text/event-stream",
@@ -518,6 +526,7 @@
             ],
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         },
         {
@@ -527,12 +536,13 @@
             "properties": {},
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         }
       ]
     },
-    "body_blake3": "12814ec16f670d52589350beab426764b4e8a76d9ca8433e342b950156c085d2",
-    "bytes": 877,
+    "body_blake3": "db80dc36b09293b27504565fd8433c9b9d1884a7ea65db0965170f7771bffdee",
+    "bytes": 907,
     "headers": [
       "content-type: application/json",
       "accept: text/event-stream",
@@ -661,6 +671,7 @@
             ],
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         },
         {
@@ -670,12 +681,13 @@
             "properties": {},
             "type": "object"
           },
+          "strict": false,
           "type": "function"
         }
       ]
     },
-    "body_blake3": "f4d7e71d93138a1720db351c6d20b000656649a9fc74a18c4f054962e5778b18",
-    "bytes": 1493,
+    "body_blake3": "b39eba2cd45bb81330218f8b7f954fb9aab611b86b94b09609882179963d189f",
+    "bytes": 1523,
     "headers": [
       "content-type: application/json",
       "accept: text/event-stream",
