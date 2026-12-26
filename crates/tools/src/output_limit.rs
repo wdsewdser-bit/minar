@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 pub const MARK: &str = "\n[output truncated: middle omitted]\n";
 /// Only a clipped h.read leaves this one, so h.write can tell a file with a hole from shortened shell output.
 pub(crate) const READ_MARK: &str = "\n[h.read omitted the middle of this file]\n";
-pub(crate) const MODEL_CHARS: usize = 16_000;
+pub const MODEL_CHARS: usize = 16_000;
 
 /// The first `n` characters of a text.
 pub(crate) fn first_chars(text: &str, n: usize) -> &str {

@@ -163,11 +163,13 @@ pub(in crate::runtime_bridge) fn dedup_preflight_diagnostics(obj: &mut serde_jso
     }
 }
 
-const DEFAULT_OUTPUT_CHARS: usize = 8_000;
-
-/// How many characters of the result the model asked for, within 1,000 to 50,000.
+/// How many characters of the result the model asked for, within 1,000 to 50,000. Without a wish it gets as much as from
+/// a direct command.
 pub(in crate::runtime_bridge) fn output_cap(input: &Value) -> usize {
-    input.get("maxChars").and_then(Value::as_u64).map_or(DEFAULT_OUTPUT_CHARS, |n| n.clamp(1_000, 50_000) as usize)
+    input
+        .get("maxChars")
+        .and_then(Value::as_u64)
+        .map_or(harness_tools::output_limit::MODEL_CHARS, |n| n.clamp(1_000, 50_000) as usize)
 }
 
 /// Bound the entire serialized model response. Keep structural fields where possible

@@ -290,7 +290,7 @@ fn run_code_tool_schema() -> Value {
                     "type": "integer",
                     "minimum": 1000,
                     "maximum": 50000,
-                    "description": "Output cap in chars (default 8000)."
+                    "description": "Output cap in chars (default 16000)."
                 },
                 "squash_transaction": {
                     "type": "boolean",

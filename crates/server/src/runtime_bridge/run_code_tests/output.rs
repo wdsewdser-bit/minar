@@ -166,7 +166,7 @@ async fn run_code_output_over_cap_is_clipped_and_pageable_without_read_quota() {
     assert_eq!(val["output_truncated"], true);
     let text = val["output"].as_str().unwrap();
     assert!(text.starts_with("HEAD") && text.trim_end().ends_with("TAIL"), "{text}");
-    assert!(text.chars().count() < 8_600, "{}", text.chars().count());
+    assert!((12_000..16_600).contains(&text.chars().count()), "{}", text.chars().count());
     let handle = text.split("handle: \"").nth(1).unwrap().split('"').next().unwrap();
 
     // Read back far past the 64KB session quota.
@@ -213,5 +213,5 @@ async fn run_code_output_over_cap_is_clipped_and_pageable_without_read_quota() {
         )
         .await;
     assert!(res.is_error && res.output.contains("output_truncated") && res.output.contains("boom"));
-    assert!(res.output.len() < 10_000, "{}", res.output.len());
+    assert!(res.output.len() < 18_000, "{}", res.output.len());
 }
