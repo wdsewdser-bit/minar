@@ -13,14 +13,26 @@ use super::model_stream::{KeeperModelStream, KeeperStreamPhase, KeeperStreamRegi
 use super::protocol::{KeeperHttpClient, KeeperHttpFrame, KeeperHttpOpen};
 use crate::agy_accounts::AgyRotation;
 use crate::native::NativeRequest;
-use crate::stream::{RetryBudget, RetryObserver, RetryPolicy, SseDecoding, MAX_HEADER_TIMEOUT_RETRY_TOTAL};
+use crate::stream::{
+    RetryBudget, RetryObserver, RetryPolicy, SseDecoding, BODY_END_LIMIT, MAX_HEADER_TIMEOUT_RETRY_TOTAL,
+};
 use crate::{BoxFuture, ModelStream};
 
-pub(super) fn cancel_in_background(client: &Arc<dyn KeeperHttpClient>, stream_id: String) {
+/// Gives a stream up. `rest` is what may follow a complete answer: a cancel before the end of the body would close a
+/// connection that can serve the next request.
+pub(super) fn cancel_in_background(
+    client: &Arc<dyn KeeperHttpClient>,
+    stream_id: String,
+    rest: Option<mpsc::Receiver<KeeperHttpFrame>>,
+) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
     if !stream_id.is_empty() {
         let client = Arc::clone(client);
         runtime.spawn(async move {
+            if let Some(mut frames) = rest {
+                let end = async { while frames.recv().await.is_some() {} };
+                let _ = tokio::time::timeout(BODY_END_LIMIT, end).await;
+            }
             let _ = client.cancel(stream_id).await;
         });
     }
@@ -42,7 +54,7 @@ struct UnclaimedStream {
 
 impl Drop for UnclaimedStream {
     fn drop(&mut self) {
-        cancel_in_background(&self.client, std::mem::take(&mut self.id));
+        cancel_in_background(&self.client, std::mem::take(&mut self.id), None);
     }
 }
 
@@ -134,6 +146,7 @@ pub async fn open_keeper_model_stream(
         decoding,
         pending_events: VecDeque::new(),
         committed: false,
+        complete: false,
         phase: KeeperStreamPhase::AwaitingHead { attempt_started: tokio::time::Instant::now() },
     }))
 }
@@ -194,6 +207,7 @@ pub async fn resume_keeper_model_stream(
         decoding,
         pending_events: VecDeque::new(),
         committed: handoff.head_received && handoff.cut_offset > 0,
+        complete: false,
         phase,
     }))
 }

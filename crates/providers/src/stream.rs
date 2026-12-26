@@ -9,7 +9,7 @@ mod retry_after;
 mod sse;
 mod transport;
 
-pub(crate) use decode::{event_contains, SseDecoding, CREDENTIAL_ECHOED};
+pub(crate) use decode::{event_contains, SseDecoding, BODY_END_LIMIT, CREDENTIAL_ECHOED};
 pub use decode::{
     sse_bytes_to_model_stream, sse_bytes_to_model_stream_with_idle_timeout, SseEventDecoder,
     DEFAULT_STREAM_IDLE_TIMEOUT,

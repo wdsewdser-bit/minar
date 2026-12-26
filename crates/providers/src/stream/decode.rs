@@ -1,7 +1,7 @@
 //! From the bytes of an answer to model events.
 
 use std::collections::VecDeque;
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -18,6 +18,9 @@ use crate::ModelStream;
 
 /// Default idle limit of an SSE stream.
 pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long the end of a body may take after the last event of the answer.
+pub(crate) const BODY_END_LIMIT: Duration = Duration::from_secs(5);
 
 /// Turns one SSE event into any number of `ModelEvent`s.
 pub trait SseEventDecoder: Send + 'static {
@@ -175,6 +178,7 @@ fn model_stream<D: SseEventDecoder + Unpin>(
         idle_sleep,
         pending: VecDeque::new(),
         error: None,
+        complete: false,
         finished: false,
     })
 }
@@ -199,7 +203,23 @@ struct SseModelStream<D> {
     pending: VecDeque<ModelEvent>,
     /// Reported once the events decoded before it are handed out.
     error: Option<ProviderError>,
+    /// The last event of the answer is handed out.
+    complete: bool,
     finished: bool,
+}
+
+/// Readers stop at the last event of an answer, which comes before the end of the body. A connection can only serve the
+/// next request once its body was read to the end; otherwise that request has to connect again.
+impl<D> Drop for SseModelStream<D> {
+    fn drop(&mut self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        if self.complete && !self.finished {
+            let mut rest = std::mem::replace(&mut self.chunks, Box::pin(EmptyChunkStream));
+            runtime.spawn(tokio::time::timeout(BODY_END_LIMIT, async move {
+                while let Some(Ok(_)) = poll_fn(|cx| rest.as_mut().poll_next(cx)).await {}
+            }));
+        }
+    }
 }
 
 impl<D> SseModelStream<D> {
@@ -224,6 +244,7 @@ impl<D: SseEventDecoder + Unpin> Stream for SseModelStream<D> {
             }
 
             if let Some(event) = this.pending.pop_front() {
+                this.complete |= matches!(event, ModelEvent::Finished { .. });
                 return Poll::Ready(Some(Ok(event)));
             }
             if let Some(err) = this.error.take() {

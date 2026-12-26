@@ -81,6 +81,8 @@ pub(super) struct KeeperModelStream {
     pub(super) pending_events: VecDeque<ModelEvent>,
     /// Something other than metadata went out, so the request must not be sent again here.
     pub(super) committed: bool,
+    /// The last event of the answer went out.
+    pub(super) complete: bool,
     pub(super) phase: KeeperStreamPhase,
 }
 
@@ -90,7 +92,8 @@ impl Drop for KeeperModelStream {
             reg.tracker.unregister(&reg.session_id, &reg.stream_id_slot);
         }
         if !self.preserved.load(Ordering::Acquire) {
-            cancel_in_background(&self.client, std::mem::take(&mut self.stream_id));
+            let rest = self.complete.then(|| std::mem::replace(&mut self.rx, mpsc::channel(1).1));
+            cancel_in_background(&self.client, std::mem::take(&mut self.stream_id), rest);
         }
     }
 }
@@ -327,6 +330,7 @@ impl Stream for KeeperModelStream {
         loop {
             if let Some(ev) = this.pending_events.pop_front() {
                 this.committed |= !is_keeper_fence_event(&ev) && commits_output(&ev);
+                this.complete |= matches!(ev, ModelEvent::Finished { .. });
                 return Poll::Ready(Some(Ok(ev)));
             }
             // Polled in every phase, so that a cancelled stream wakes at once, even in a pause before a retry.
