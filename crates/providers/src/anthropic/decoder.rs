@@ -8,26 +8,27 @@ use serde_json::{json, Value};
 use crate::response_observation;
 use crate::stream::{classify_inband_error, labelled_error_message, SseEvent, SseEventDecoder};
 
-/// A content block that is not complete yet.
+/// A content block that is not complete yet. Thinking has no signature until the server names one, and a server that does
+/// not sign names an empty one.
 #[derive(Clone, Debug)]
 enum OpenBlock {
-    Thinking { text: String, signature: String },
+    Thinking { text: String, signature: Option<String> },
     RedactedThinking { data: String },
     ToolUse { call_id: CallId, name: String, partial_json: String },
 }
 
 impl OpenBlock {
-    /// What a block has collected, once it is complete. Thinking counts only with its signature.
+    /// What a block has collected, once it is complete. Thinking counts only when its signature was named.
     fn close(self) -> Option<ModelEvent> {
         let captured = |kind: &str, payload: Value| {
             let item = NativeItem { backend: "anthropic".to_owned(), kind: kind.to_owned(), payload };
             Some(ModelEvent::NativeItemCaptured { item })
         };
         match self {
-            Self::Thinking { signature, .. } if signature.is_empty() => None,
-            Self::Thinking { text, signature } => {
+            Self::Thinking { text, signature: Some(signature) } if !text.is_empty() || !signature.is_empty() => {
                 captured("thinking", json!({ "type": "thinking", "thinking": text, "signature": signature }))
             }
+            Self::Thinking { .. } => None,
             Self::RedactedThinking { data } => {
                 captured("redacted_thinking", json!({ "type": "redacted_thinking", "data": data }))
             }
@@ -107,7 +108,8 @@ impl AnthropicStreamDecoder {
         let (open, event) = match block["type"].as_str()? {
             "text" => return text_delta(&block["text"]),
             "thinking" => {
-                let thinking = OpenBlock::Thinking { text: field("thinking"), signature: field("signature") };
+                let signature = block["signature"].as_str().map(str::to_owned);
+                let thinking = OpenBlock::Thinking { text: field("thinking"), signature };
                 (thinking, reasoning_delta(&block["thinking"]))
             }
             "redacted_thinking" => (OpenBlock::RedactedThinking { data: field("data") }, None),
@@ -131,7 +133,9 @@ impl AnthropicStreamDecoder {
         };
         let (collected, piece) = match (kind, self.blocks.get_mut(&index)) {
             ("thinking_delta", Some(OpenBlock::Thinking { text, .. })) => (text, &delta["thinking"]),
-            ("signature_delta", Some(OpenBlock::Thinking { signature, .. })) => (signature, &delta["signature"]),
+            ("signature_delta", Some(OpenBlock::Thinking { signature, .. })) => {
+                (signature.get_or_insert_default(), &delta["signature"])
+            }
             ("input_json_delta", Some(OpenBlock::ToolUse { partial_json, .. })) => {
                 (partial_json, &delta["partial_json"])
             }

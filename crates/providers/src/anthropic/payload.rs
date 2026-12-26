@@ -49,7 +49,7 @@ pub fn build_anthropic_payload_with_options(
         })
         .collect();
     let mut messages = convert_anthropic_messages(
-        &req.messages,
+        req,
         Message::active_user_turn_start(&req.messages),
         config.strip_historical_thinking && !api_strips,
         table.supports_vision(req.provider_id.as_str(), "anthropic", &req.model_id),

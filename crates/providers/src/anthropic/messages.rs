@@ -1,19 +1,19 @@
 //! The conversation as messages.
 
-use harness_types::{Block, Message, ProviderError, Role};
+use harness_types::{Block, Message, PreparedRequest, ProviderError, Role};
 use serde_json::{json, Value};
 
 use crate::{prefetched_text, resolve_image_base64, tool_images, ImageResolver};
 
 pub(super) fn convert_anthropic_messages(
-    messages: &[Message],
+    req: &PreparedRequest,
     active_turn_start: usize,
     strip_client_before_active: bool,
     vision: bool,
     image_resolver: Option<&dyn ImageResolver>,
 ) -> Result<Vec<Value>, ProviderError> {
     let mut wire: Vec<(&str, Vec<Value>)> = Vec::new();
-    for (index, msg) in messages.iter().enumerate() {
+    for (index, msg) in req.messages.iter().enumerate() {
         let mut content = Vec::new();
         let role = match msg.role {
             Role::System => continue,
@@ -22,7 +22,7 @@ pub(super) fn convert_anthropic_messages(
                 // The thinking of the running turn always stays.
                 let strip = strip_client_before_active && index < active_turn_start && msg.complete;
                 if !strip {
-                    content.extend(signed_thinking(msg));
+                    content.extend(replayed_thinking(msg, answered_by(msg, req)));
                 }
                 "assistant"
             }
@@ -42,13 +42,23 @@ pub(super) fn convert_anthropic_messages(
     Ok(wire.into_iter().map(|(role, content)| json!({ "role": role, "content": content })).collect())
 }
 
-/// The thinking of an answer as the API signed it: what was captured, or else the blocks. Without a signature it is left
-/// out, never made up.
-fn signed_thinking(msg: &Message) -> Vec<Value> {
+/// Whether the model that is asked now wrote this answer. `source` would not tell: it keeps the first choice when a
+/// fallback answers.
+fn answered_by(msg: &Message, req: &PreparedRequest) -> bool {
+    msg.native_items.iter().any(|item| {
+        item.kind == "request_backend"
+            && item.payload["provider_id"] == req.provider_id.as_str()
+            && item.payload["effective_model_id"] == req.model_id.as_str()
+    })
+}
+
+/// The thinking of an answer as the API signed it: what was captured, or else the blocks. It is never made up. A server
+/// that does not sign names an empty signature, and only the model that wrote such thinking (`own`) gets it back.
+fn replayed_thinking(msg: &Message, own: bool) -> Vec<Value> {
     let captured = msg.native_items.iter().filter(|item| {
         item.backend == "anthropic"
             && match item.kind.as_str() {
-                "thinking" => item.payload["signature"].as_str().is_some_and(|signature| !signature.is_empty()),
+                "thinking" => item.payload["signature"].as_str().is_some_and(|signature| own || !signature.is_empty()),
                 "redacted_thinking" => item.payload["data"].is_string(),
                 _ => false,
             }

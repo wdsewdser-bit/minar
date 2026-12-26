@@ -73,7 +73,8 @@ fn native(backend: &str, kind: &str, payload: Value) -> NativeItem {
 
 /// The messages with all of their thinking.
 fn converted(messages: &[Message]) -> Vec<Value> {
-    messages::convert_anthropic_messages(messages, 0, false, false, None).unwrap()
+    let request = request("anthropic", "claude-haiku-5-5", messages.to_vec());
+    messages::convert_anthropic_messages(&request, 0, false, false, None).unwrap()
 }
 
 #[test]
@@ -98,6 +99,31 @@ fn thinking_goes_back_only_as_it_was_signed() {
     ];
     let redacted = json!({ "type": "redacted_thinking", "data": "opaque" });
     assert_eq!(converted(&[answer])[0]["content"], json!([thinking("a", "s1"), redacted, text]));
+}
+
+#[test]
+fn unsigned_thinking_goes_back_only_to_the_model_that_wrote_it() {
+    let unsigned = json!({ "type": "thinking", "thinking": "a", "signature": "" });
+    let written_by = |provider: &str, model: &str| {
+        let writer = json!({ "provider_id": provider, "model_id": "base", "effective_model_id": model });
+        let mut answer = message(Role::Assistant, vec![Block::Text { text: "Done.".into() }]);
+        answer.native_items =
+            vec![native("anthropic", "request_backend", writer), native("anthropic", "thinking", unsigned.clone())];
+        answer
+    };
+    let mut unknown = written_by("compatible", "deepseek");
+    unknown.native_items.remove(0);
+    let goes_back = |answer: Message| {
+        let config = AnthropicConfig { max_cache_breakpoints: 0, ..AnthropicConfig::default() };
+        let request = request("compatible", "deepseek", vec![answer]);
+        let payload =
+            build_anthropic_payload_with_options(&request, &config, &CapabilityTable::default(), None).unwrap();
+        payload["messages"][0]["content"][0] == unsigned
+    };
+    assert!(goes_back(written_by("compatible", "deepseek")));
+    assert!(!goes_back(written_by("compatible", "other")));
+    assert!(!goes_back(written_by("anthropic", "deepseek")));
+    assert!(!goes_back(unknown));
 }
 
 #[test]
@@ -131,8 +157,8 @@ fn an_answer_that_was_cut_off_keeps_its_thinking() {
     let mut cut_off = message(Role::Assistant, vec![Block::Text { text: "Half".into() }]);
     cut_off.native_items = vec![native("anthropic", "thinking", json!({ "thinking": "a", "signature": "s" }))];
     let blocks = |complete: bool| {
-        let answer = Message { complete, ..cut_off.clone() };
-        let wire = messages::convert_anthropic_messages(&[answer], 1, true, false, None).unwrap();
+        let request = request("anthropic", "claude-haiku-5-5", vec![Message { complete, ..cut_off.clone() }]);
+        let wire = messages::convert_anthropic_messages(&request, 1, true, false, None).unwrap();
         wire[0]["content"].as_array().unwrap().len()
     };
     assert_eq!((blocks(true), blocks(false)), (1, 2));
@@ -210,18 +236,23 @@ fn a_block_is_put_together_from_its_start_and_its_pieces() {
         start(2, json!({ "type": "text", "text": "x" })),
         start(3, json!({ "type": "tool_use", "id": "call_1", "name": "f", "input": { "a": 1 } })),
         start(4, json!({ "type": "tool_use", "id": "call_2", "name": "g", "input": {} })),
+        start(5, json!({ "type": "thinking", "thinking": "", "signature": "" })),
+        start(6, json!({ "type": "thinking", "thinking": "", "signature": "" })),
         delta(0, json!({ "type": "thinking_delta", "thinking": "b" })),
         delta(0, json!({ "type": "signature_delta", "signature": "s2" })),
         delta(2, json!({ "type": "text_delta", "text": "y" })),
         delta(4, json!({ "type": "input_json_delta", "partial_json": "{\"b\":" })),
         delta(4, json!({ "type": "input_json_delta", "partial_json": "2}" })),
+        delta(5, json!({ "type": "thinking_delta", "thinking": "c" })),
         { "type": "content_block_stop", "index": 3 },
         { "type": "message_stop" },
         { "type": "message_stop" },
     ]));
     let call = |id: &str, name: &str, input| ModelEvent::ToolCall { call_id: id.into(), name: name.into(), input };
-    let thinking = json!({ "type": "thinking", "thinking": "ab", "signature": "s1s2" });
-    let item = NativeItem { backend: "anthropic".into(), kind: "thinking".into(), payload: thinking };
+    let thinking = |text: &str, signature: &str| {
+        let payload = json!({ "type": "thinking", "thinking": text, "signature": signature });
+        ModelEvent::NativeItemCaptured { item: native("anthropic", "thinking", payload) }
+    };
     assert_eq!(
         events,
         [
@@ -230,10 +261,12 @@ fn a_block_is_put_together_from_its_start_and_its_pieces() {
             ModelEvent::TextDelta { text: "x".into() },
             ModelEvent::ReasoningDelta { text: "b".into() },
             ModelEvent::TextDelta { text: "y".into() },
+            ModelEvent::ReasoningDelta { text: "c".into() },
             call("call_1", "f", json!({ "a": 1 })),
             // What was never closed ends with the message, and the message ends once.
-            ModelEvent::NativeItemCaptured { item },
+            thinking("ab", "s1s2"),
             call("call_2", "g", json!({ "b": 2 })),
+            thinking("c", ""),
             ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
         ]
     );

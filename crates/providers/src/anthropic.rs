@@ -4,7 +4,8 @@
 //!   becomes the closest one it has.
 //! - Keeps all earlier thinking: clearing a block ends the cache from there on. `clear_thinking_20251015` is only sent
 //!   when stripping is asked for.
-//! - Replays `signature_delta` and `redacted_thinking` as captured and never makes up thinking without a signature.
+//! - Replays `signature_delta` and `redacted_thinking` as captured and never makes up thinking. What a server left
+//!   unsigned only goes back to the model that wrote it.
 //! - Models that send no summary while they think are asked for titles, or for summaries where titles are refused.
 //! - Names each beta that the request needs once in the header `anthropic-beta`.
 //! - At most 4 `cache_control` breakpoints: at the borders of the stable layers and at the end of the request, never on
