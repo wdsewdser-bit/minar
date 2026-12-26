@@ -54,9 +54,10 @@ impl ResponsesStreamDecoder {
         }
         let (tier, requested) = (response["service_tier"].as_str(), &self.requested_service_tier);
         if tier.is_some() || (event != "response.created" && requested.is_some()) {
-            let payload = json!({"service_tier": tier, "event": event, "requested_service_tier": requested});
-            let item = NativeItem { backend: "responses".into(), kind: "service_tier".into(), payload };
-            out.push(ModelEvent::NativeItemCaptured { item });
+            out.push(native(
+                "service_tier",
+                json!({"service_tier": tier, "event": event, "requested_service_tier": requested}),
+            ));
         }
     }
 
@@ -79,13 +80,14 @@ impl ResponsesStreamDecoder {
                 let tracked = self.active_calls.remove(&item_key(&item["id"], event));
                 self.finish_call(index, item, tracked, out);
             }
-            Some("message") => self.finish_refusal_item(index.unwrap_or(0), item, out),
-            Some("reasoning") => {
-                // The whole item: id, summary and encrypted_content.
-                let (backend, kind) = ("responses".to_owned(), "reasoning".to_owned());
-                let item = NativeItem { backend, kind, payload: item.clone() };
-                out.push(ModelEvent::NativeItemCaptured { item });
+            Some("message") => {
+                self.finish_refusal_item(index.unwrap_or(0), item, out);
+                if let Some(phase) = item["phase"].as_str() {
+                    out.push(native("phase", json!({ "phase": phase })));
+                }
             }
+            // The whole item: id, summary and encrypted_content.
+            Some("reasoning") => out.push(native("reasoning", item.clone())),
             _ => {}
         }
     }
@@ -309,6 +311,12 @@ impl SseEventDecoder for ResponsesStreamDecoder {
             message: "OpenAI Responses SSE stream ended prematurely before response.completed".to_owned(),
         })
     }
+}
+
+/// A part of the answer that the conversation keeps as it came.
+fn native(kind: &str, payload: Value) -> ModelEvent {
+    let item = NativeItem { backend: "responses".to_owned(), kind: kind.to_owned(), payload };
+    ModelEvent::NativeItemCaptured { item }
 }
 
 /// What the events of one item have in common: its id, or its place in the output if it has none.

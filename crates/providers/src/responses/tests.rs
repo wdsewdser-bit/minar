@@ -1,6 +1,7 @@
-use harness_types::ModelEvent;
+use harness_types::{Block, Message, ModelEvent, NativeItem, Role};
 use serde_json::json;
 
+use super::input::convert_responses_messages;
 use super::*;
 use crate::stream::SseEventDecoder;
 use crate::SseEvent;
@@ -173,6 +174,31 @@ fn a_call_is_put_together_from_all_of_its_events() {
     ]));
     let named = |id: &str, name: &str, input| (id.to_owned(), name.to_owned(), input);
     assert_eq!(two, [named("x", "f", json!({"a": 1})), named("y", "g", json!({"b": 2}))]);
+}
+
+#[test]
+fn a_provider_gets_the_phase_of_its_texts_back() {
+    use crate::conversation::{message, request};
+
+    let events = decode(&[json!({"type": "response.output_item.done", "item": {
+        "type": "message", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": "Look."}],
+    }})]);
+    let [ModelEvent::NativeItemCaptured { item: phase }] = &events.unwrap()[..] else { panic!("no phase") };
+    let text = Block::Text { text: "Look.".into() };
+    let call = Block::ToolUse { call_id: "c".into(), name: "f".into(), input: json!({}), rationale: None };
+    let mut answer = message(Role::Assistant, vec![text, call]);
+    answer.native_items.push(phase.clone());
+    let input_for = |provider: &str, answer: &Message| {
+        convert_responses_messages(&request(provider, "m", vec![answer.clone()]), true, false, None).unwrap()
+    };
+    let said = json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Look."}]});
+    let mut with_phase = said.clone();
+    with_phase["phase"] = json!("commentary");
+    let call = json!({"type": "function_call", "call_id": "c", "name": "f", "arguments": "{}"});
+    let payload = json!({"provider_id": "one"});
+    answer.native_items.push(NativeItem { backend: "chat".into(), kind: "request_backend".into(), payload });
+    assert_eq!(input_for("one", &answer), [with_phase, call.clone()]);
+    assert_eq!(input_for("another", &answer), [said, call]);
 }
 
 #[test]

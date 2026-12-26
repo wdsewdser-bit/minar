@@ -5,10 +5,15 @@ use serde_json::{json, Value};
 
 use crate::{prefetched_text, tool_images, ImageResolver};
 
+/// The parts of an answer that were kept as they came.
+fn native_items<'a>(msg: &'a Message, kind: &'a str) -> impl DoubleEndedIterator<Item = &'a NativeItem> {
+    let native = |item: &&NativeItem| matches!(item.backend.as_str(), "responses" | "openai_responses");
+    msg.native_items.iter().filter(native).filter(move |item| item.kind == kind)
+}
+
 /// The reasoning items of an answer as they came, to be sent back in front of it. A summary never becomes an item.
 fn replayed_reasoning(msg: &Message) -> impl Iterator<Item = Value> + '_ {
-    let native = |item: &&NativeItem| matches!(item.backend.as_str(), "responses" | "openai_responses");
-    msg.native_items.iter().filter(native).filter(|item| item.kind == "reasoning").map(|item| {
+    native_items(msg, "reasoning").map(|item| {
         let mut reasoning = item.payload.clone();
         if let Some(fields) = reasoning.as_object_mut() {
             fields.insert("type".to_owned(), json!("reasoning"));
@@ -17,12 +22,22 @@ fn replayed_reasoning(msg: &Message) -> impl Iterator<Item = Value> + '_ {
     })
 }
 
+fn answered_by(msg: &Message, provider_id: &str) -> bool {
+    let answered_by = msg.native_items.iter().find(|item| item.kind == "request_backend");
+    answered_by.is_none_or(|item| item.payload["provider_id"] == provider_id)
+}
+
 /// Whether the endpoint can go on from the reasoning of `msg`: it needs something behind it, and only the provider that
 /// encrypted it can read it.
 fn reasoning_continues(msg: &Message, provider_id: &str) -> bool {
-    let answered_by = msg.native_items.iter().find(|item| item.kind == "request_backend");
-    answered_by.is_none_or(|item| item.payload["provider_id"] == provider_id)
+    answered_by(msg, provider_id)
         && msg.blocks.iter().any(|block| matches!(block, Block::Text { .. } | Block::ToolUse { .. }))
+}
+
+/// Whether the text of an answer was a remark on the way or the final answer, for the provider that said so. Without it
+/// the endpoint takes a remark for a final answer, and it drops thoughts that were written behind the remark.
+fn phase<'a>(msg: &'a Message, provider_id: &str) -> Option<&'a str> {
+    native_items(msg, "phase").next_back().filter(|_| answered_by(msg, provider_id))?.payload["phase"].as_str()
 }
 
 /// Whether there was any.
@@ -66,7 +81,7 @@ pub(super) fn convert_responses_messages(
                         |item: &Value| item["encrypted_content"].as_str().is_some_and(|text| !text.is_empty());
                     input.items.extend(replayed_reasoning(msg).filter(encrypted));
                 }
-                input.push_assistant(msg)?;
+                input.push_assistant(msg, phase(msg, req.provider_id.as_str()))?;
             }
         }
     }
@@ -130,7 +145,8 @@ impl Input<'_> {
         Ok(())
     }
 
-    fn push_assistant(&mut self, msg: &Message) -> Result<(), ProviderError> {
+    fn push_assistant(&mut self, msg: &Message, phase: Option<&str>) -> Result<(), ProviderError> {
+        let begin = self.items.len();
         let mut content = Vec::new();
         for block in &msg.blocks {
             match block {
@@ -156,6 +172,11 @@ impl Input<'_> {
             }
         }
         self.push_message("assistant", &mut content);
+        if let Some(phase) = phase {
+            for message in self.items[begin..].iter_mut().filter(|item| item["type"] == "message") {
+                message["phase"] = json!(phase);
+            }
+        }
         Ok(())
     }
 }
