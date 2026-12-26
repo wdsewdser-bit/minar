@@ -17,8 +17,7 @@ extern "C" {
     fn setsid() -> c_int;
     fn killpg(pgrp: c_int, sig: c_int) -> c_int;
 }
-// SIGKILL and ESRCH have these values on the supported Unix systems.
-const SIGKILL: c_int = 9;
+// It has this value on the supported Unix systems.
 const ESRCH: c_int = 3;
 const WAIT_POLL: Duration = Duration::from_millis(5);
 /// Most commands end within a second. For the others an answer 50 ms late is soon enough.
@@ -62,7 +61,7 @@ impl JobObject {
     pub fn terminate(&self, _exit_code: u32) -> io::Result<()> {
         let mut group = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pgid) = group.pgid.filter(|_| !group.terminated) {
-            signal_group(pgid, SIGKILL)?;
+            kill_group(pgid)?;
             group.terminated = true;
         }
         Ok(())
@@ -92,18 +91,13 @@ impl Drop for JobObject {
     }
 }
 
-fn signal_group(pgid: c_int, signal: c_int) -> io::Result<()> {
+fn kill_group(pgid: c_int) -> io::Result<()> {
     debug_assert!(pgid > 0);
-    #[cfg(unix)]
-    {
-        // SAFETY: pgid is positive and identifies the isolated session's process group.
-        if unsafe { killpg(pgid, signal) } == -1 {
-            let err = io::Error::last_os_error();
-            // macOS refuses a signal to a group in which only zombies are left.
-            let ended = || crate::background::group_members(pgid as u32, false).is_ok_and(|all| all.is_empty());
-            if err.raw_os_error() != Some(ESRCH) && !ended() {
-                return Err(err);
-            }
+    if let Err(err) = harness_process::kill_process_group(pgid as u32) {
+        // macOS refuses a signal to a group in which only zombies are left.
+        let ended = || crate::background::group_members(pgid as u32, false).is_ok_and(|all| all.is_empty());
+        if err.raw_os_error() != Some(ESRCH) && !ended() {
+            return Err(err);
         }
     }
     Ok(())
@@ -217,7 +211,7 @@ pub(crate) fn spawn_tree(
 
 pub fn terminate_process_tree_toolhelp(root_pid: u32, _exit_code: u32, deadline: Instant) -> bool {
     let Ok(pgid) = c_int::try_from(root_pid) else { return false };
-    pgid > 0 && signal_group(pgid, SIGKILL).is_ok() && wait_group_empty(pgid, deadline)
+    pgid > 0 && kill_group(pgid).is_ok() && wait_group_empty(pgid, deadline)
 }
 
 pub fn is_process_alive(pid: u32) -> bool {

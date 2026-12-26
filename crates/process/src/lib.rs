@@ -113,11 +113,32 @@ pub fn kill_process_tree(pid: u32) {
 /// Not with the program `kill`: small container images have none.
 #[cfg(not(windows))]
 pub fn kill_process_tree(pid: u32) {
+    // It fails when the group has ended already.
+    let _ = kill_process_group(pid);
+}
+
+/// Kill the group that `leader` leads or has led. After an error none of it got the signal.
+///
+/// macOS signals the processes that it finds in the group. One that is just being started is not among them, and would
+/// go on alone. Its parent cannot end before it is there: so signal the group until none of it runs any more.
+#[cfg(not(windows))]
+pub fn kill_process_group(leader: u32) -> std::io::Result<()> {
     use rustix::process::{kill_process_group, Signal};
-    if let Some(group) = group_to_kill(pid) {
-        // It fails when the group has ended already.
-        let _ = kill_process_group(group, Signal::KILL);
+    let group = group_to_kill(leader).ok_or(std::io::ErrorKind::InvalidInput)?;
+    kill_process_group(group, Signal::KILL)?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::time::{Duration, Instant};
+        // The kernel may keep a process for longer. Whoever needs its end waits for it.
+        let limit = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(1));
+            if kill_process_group(group, Signal::KILL).is_err() {
+                break;
+            }
+        }
     }
+    Ok(())
 }
 
 /// The group that `pid` leads. Not that of process 1: it would be every process that we may signal.
@@ -176,9 +197,29 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_process_that_is_just_being_started_is_killed_as_well() {
+        // The signal comes while the shell starts one of them. One signal alone misses it in every fourth round.
+        let script = "echo started; for i in 1 2 3 4 5 6 7 8 9; do sleep 60 & done; wait";
+        for _ in 0..100 {
+            let mut parent = command("sh");
+            std::os::unix::process::CommandExt::process_group(&mut parent, 0).args(["-c", script]);
+            let mut child = parent.stdout(Stdio::piped()).spawn().unwrap();
+            let mut output = BufReader::new(child.stdout.take().unwrap());
+            output.read_until(b'\n', &mut Vec::new()).unwrap();
+            let start = Instant::now();
+            kill_process_tree(child.id());
+            output.read_to_end(&mut Vec::new()).unwrap();
+            assert!(start.elapsed() < Duration::from_secs(30));
+            child.wait().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn no_number_stands_for_every_process() {
         for pid in [0, 1, u32::MAX] {
             assert_eq!(group_to_kill(pid), None, "{pid}");
+            assert!(kill_process_group(pid).is_err(), "{pid}");
         }
         assert!(group_to_kill(2).is_some());
     }

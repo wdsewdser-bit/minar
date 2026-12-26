@@ -120,8 +120,8 @@ async fn reap(process: &mut Child) -> Phase {
         // It leads a group: what it started goes with it, as with the job object on Windows.
         #[cfg(unix)]
         if let Some(pid) = process.id() {
-            // SAFETY: `kill` takes no pointers. The brain is not reaped yet, so the group is still its own.
-            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+            // The brain is not reaped yet, so the group is still its own.
+            harness_process::kill_process_tree(pid);
         }
         process.start_kill().map_err(|e| e.to_string())?;
     }
