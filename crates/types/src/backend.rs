@@ -295,9 +295,12 @@ pub fn decode_tool_arguments(raw: &str) -> Value {
     if raw.trim().is_empty() {
         return serde_json::json!({});
     }
-    serde_json::from_str(raw).unwrap_or_else(
-        |err| serde_json::json!({ INVALID_TOOL_ARGUMENTS: format!("{err} ({} bytes received)", raw.len()) }),
-    )
+    serde_json::from_str(raw).unwrap_or_else(|err| unusable_tool_arguments(err, raw.len()))
+}
+
+/// The marker for arguments that cannot be used, of which `received` bytes came.
+pub fn unusable_tool_arguments(why: impl std::fmt::Display, received: usize) -> Value {
+    serde_json::json!({ INVALID_TOOL_ARGUMENTS: format!("{why} ({received} bytes received)") })
 }
 
 /// The error text for a call whose arguments could not be decoded. It never varies, so the

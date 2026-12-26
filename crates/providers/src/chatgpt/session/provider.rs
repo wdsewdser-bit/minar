@@ -15,6 +15,7 @@ use super::super::{native, persistent};
 use super::accounts::{quota_now_ms, Account};
 use super::ChatGptSession;
 use crate::capabilities::{advertised_upper_effort, DynamicModelCapabilities};
+use crate::responses::freeform;
 use crate::{BoxFuture, CapabilityTable, ImageResolver, ModelStream, RequestProvider};
 
 impl ChatGptSession {
@@ -279,7 +280,10 @@ impl RequestProvider for SessionProvider {
         let mut wire = provider.write(&r, table.as_ref().unwrap_or(CapabilityTable::shared()))?;
         match deadline {
             Some(deadline) => persistent::encode(&mut wire.payload, deadline)?,
-            None => adapter::instructions_as_developer(&mut wire.payload),
+            None => {
+                adapter::instructions_as_developer(&mut wire.payload);
+                freeform::encode(&mut wire.payload);
+            }
         }
         let fast = self.session.uses_fast_tier(&account);
         set_service_tier(&mut wire.payload, fast);

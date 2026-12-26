@@ -1,4 +1,4 @@
-<!-- source: CHANGELOG.md f27926c9b02d -->
+<!-- source: CHANGELOG.md 175f0d62f384 -->
 
 [English](CHANGELOG.md)
 
@@ -11,6 +11,7 @@
 ### 变更
 
 - ChatGPT：回答开始得更快，对话越长越明显。Minar 保持一条连接，只发新增的内容；回答也不再等思考摘要写完。
+- ChatGPT：模型直接写程序的原文，不再包在 JSON 里。包在 JSON 里时，每个引号和换行都要多花 token。现在写程序大约少用 10% 的 token，也就写得更快。
 
 ### 修复
 

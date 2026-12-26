@@ -316,6 +316,10 @@ fn an_answer_is_known_again_in_the_order_of_the_history() {
         said(&[thought(), other_call, call]) != said(&[history[0].clone(), history[3].clone(), history[4].clone()])
     );
     assert!(said(&[user("a note")]).is_none() && said(&[json!({"type": "web_search_call"})]).is_none());
+    let program =
+        |text: &str| said(&[json!({"type": "custom_tool_call", "call_id": "c", "name": "run_code", "input": text})]);
+    assert!(program("// @options: { \"maxChars\": 5 }\na") == program("// @options: {\"maxChars\":5}\na"));
+    assert!(program("a").is_some() && program("a") != program("b"));
 }
 
 #[test]

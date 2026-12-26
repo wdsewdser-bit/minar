@@ -33,6 +33,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 
 use super::persistent::LITE_HEADER;
+use crate::responses::freeform::arguments_of;
 use crate::stream::DEFAULT_RESPONSE_HEADER_TIMEOUT;
 use crate::{BoxFuture, HttpRequestSpec, HttpSseResponse, HttpTransport, HttpTransportError};
 
@@ -190,6 +191,9 @@ impl Said {
             }
             Some("function_call") => {
                 self.calls.push((text("call_id"), text("name"), decode_tool_arguments(&text("arguments"))));
+            }
+            Some("custom_tool_call") => {
+                self.calls.push((text("call_id"), text("name"), arguments_of(&text("input"))));
             }
             _ => return false,
         }

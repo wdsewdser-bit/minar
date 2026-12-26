@@ -177,6 +177,52 @@ fn a_call_is_put_together_from_all_of_its_events() {
 }
 
 #[test]
+fn a_program_runs_only_if_all_of_it_has_come() {
+    const PROGRAM: &str = "await h.sh(\"ls\");\nreturn 1;";
+    let item = |status: Value, input: &str| json!({"type": "custom_tool_call", "id": "ctc", "call_id": "c", "name": "run_code", "status": status, "input": input});
+    let added =
+        json!({"type": "response.output_item.added", "output_index": 0, "item": item(json!("in_progress"), "")});
+    let delta = |text: &str| json!({"type": "response.custom_tool_call_input.delta", "item_id": "ctc", "output_index": 0, "delta": text});
+    let done =
+        |status: Value| json!({"type": "response.output_item.done", "output_index": 0, "item": item(status, PROGRAM)});
+    let end = |how: &str, output: Value| json!({"type": format!("response.{how}"), "response": {"output": output}});
+    let input = |what: &str, events: &[&Value]| {
+        let events: Vec<Value> = events.iter().map(|event| (*event).clone()).collect();
+        let is_call = |event: &ModelEvent| matches!(event, ModelEvent::ToolCall { .. });
+        let mut calls: Vec<_> = decode(&events).unwrap().into_iter().filter(is_call).collect();
+        let Some(ModelEvent::ToolCall { call_id, name, input }) = calls.pop() else { panic!("no call: {what}") };
+        assert_eq!((calls.len(), call_id.as_str(), name.as_str()), (0, "c", "run_code"), "{what}");
+        input
+    };
+    let (start, rest) = PROGRAM.split_at(12);
+    let (start, rest, blanks) = (delta(start), delta(rest), delta(&"\n".repeat(2_000)));
+    let all =
+        json!({"type": "response.custom_tool_call_input.done", "item_id": "ctc", "output_index": 0, "input": PROGRAM});
+    let (completed, incomplete) = (end("completed", json!([])), end("incomplete", json!([])));
+    let [whole, cut, silent] = [json!("completed"), json!("incomplete"), json!(null)].map(done);
+    let only_at_the_end = end("completed", json!([item(json!("completed"), PROGRAM)]));
+    let cut_at_the_end = end("incomplete", json!([item(json!("incomplete"), PROGRAM)]));
+    for (what, events) in [
+        ("its item says so, and the answer was cut off later", &[&added, &start, &rest, &whole, &incomplete][..]),
+        ("its item says nothing, but the answer is complete", &[&added, &start, &silent, &completed]),
+        ("its item is never closed, but the answer is complete", &[&added, &start, &rest, &completed]),
+        ("its text comes again as a whole", &[&added, &start, &all, &completed]),
+        ("only the end has it", &[&only_at_the_end]),
+    ] {
+        assert_eq!(input(what, events), json!({"code": PROGRAM}), "{what}");
+    }
+    for (what, events) in [
+        ("its item says so", &[&added, &start, &rest, &cut, &incomplete][..]),
+        ("its item says nothing, and the answer was cut off", &[&added, &start, &silent, &incomplete]),
+        ("its item is never closed", &[&added, &start, &incomplete]),
+        ("the model got stuck", &[&added, &start, &blanks]),
+        ("only the end has it", &[&cut_at_the_end]),
+    ] {
+        assert!(harness_types::invalid_tool_arguments(&input(what, events)).is_some(), "{what}");
+    }
+}
+
+#[test]
 fn a_provider_gets_the_phase_of_its_texts_back() {
     use crate::conversation::{message, request};
 

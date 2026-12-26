@@ -2,24 +2,59 @@
 
 use std::collections::BTreeMap;
 
-use harness_types::{CallId, ModelEvent, NativeItem, ProviderError, QuotaBucketId, StopClass, TokenUsage};
+use harness_types::{
+    decode_tool_arguments, unusable_tool_arguments, CallId, ModelEvent, NativeItem, ProviderError, QuotaBucketId,
+    StopClass, TokenUsage,
+};
 use serde_json::{json, Value};
 
+use super::freeform::arguments_of;
 use crate::stream::{classify_inband_error, is_stuck, labelled_error_message, SseEvent, SseEventDecoder};
 
+/// What the model writes for a call.
+#[derive(Clone, Copy, Debug)]
+enum CallKind {
+    /// JSON.
+    Function,
+    /// Plain text. Unlike JSON, it does not show that it was cut off.
+    Custom,
+}
+
+impl CallKind {
+    /// None: the item is no call.
+    fn of(item: &Value) -> Option<Self> {
+        match item["type"].as_str()? {
+            "function_call" => Some(Self::Function),
+            "custom_tool_call" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+
+    /// The input of the call in one of its items or events.
+    fn input(self, place: &Value) -> Option<&str> {
+        let field = match self {
+            Self::Function => "arguments",
+            Self::Custom => "input",
+        };
+        place[field].as_str()
+    }
+}
+
+/// A call that is not complete yet.
 #[derive(Clone, Debug)]
-struct ActiveFunctionCall {
+struct ActiveCall {
+    kind: CallKind,
     output_index: Option<u64>,
     call_id: CallId,
     name: String,
-    arguments: String,
+    input: String,
 }
 
 /// Stateful decoder for OpenAI `/v1/responses` SSE streams.
 pub struct ResponsesStreamDecoder {
     observed_id: Option<String>,
     quota_bucket_id: QuotaBucketId,
-    active_calls: BTreeMap<String, ActiveFunctionCall>,
+    active_calls: BTreeMap<String, ActiveCall>,
     /// Position and id of every call already emitted.
     emitted_calls: Vec<(Option<u64>, CallId)>,
     refusals: BTreeMap<(u64, u64), String>,
@@ -63,12 +98,14 @@ impl ResponsesStreamDecoder {
 
     fn start_call(&mut self, event: &Value) {
         let item = &event["item"];
+        let Some(kind) = CallKind::of(item) else { return };
         let text = |key: &str| item[key].as_str();
-        let call = ActiveFunctionCall {
+        let call = ActiveCall {
+            kind,
             output_index: event["output_index"].as_u64(),
             call_id: CallId::new(text("call_id").or(text("id")).unwrap_or("")),
             name: text("name").unwrap_or("").to_owned(),
-            arguments: text("arguments").unwrap_or("").to_owned(),
+            input: kind.input(item).unwrap_or("").to_owned(),
         };
         self.active_calls.insert(item_key(&item["id"], event), call);
     }
@@ -76,9 +113,11 @@ impl ResponsesStreamDecoder {
     fn finish_item(&mut self, event: &Value, out: &mut Vec<ModelEvent>) {
         let (index, item) = (event["output_index"].as_u64(), &event["item"]);
         match item["type"].as_str() {
-            Some("function_call") => {
+            // The item does not say whether its text is complete, so the end of the answer has to.
+            Some("custom_tool_call") if item["status"].is_null() => self.start_call(event),
+            Some("function_call" | "custom_tool_call") => {
                 let tracked = self.active_calls.remove(&item_key(&item["id"], event));
-                self.finish_call(index, item, tracked, out);
+                self.finish_call(index, item, tracked, false, out);
             }
             Some("message") => {
                 self.finish_refusal_item(index.unwrap_or(0), item, out);
@@ -98,7 +137,7 @@ impl ResponsesStreamDecoder {
         for (index, item) in response["output"].as_array().into_iter().flatten().enumerate() {
             self.finish_refusal_item(index as u64, item, out);
         }
-        self.finish_open_calls(&response["output"], out);
+        self.finish_open_calls(&response["output"], !incomplete, out);
         let reported = &response["usage"];
         let usage = self.parse_usage(reported);
         if response.get("usage").is_some() {
@@ -132,12 +171,14 @@ impl ResponsesStreamDecoder {
         out.push(ModelEvent::Finished { finish_reason, native_finish_reason });
     }
 
-    /// Emits a call from its closing item, filled up with what was streamed before it.
+    /// Emits a call from its closing item, filled up with what was streamed before it. `complete` is whether the answer
+    /// is, for an item that does not say it of itself.
     fn finish_call(
         &mut self,
         output_index: Option<u64>,
         item: &Value,
-        tracked: Option<ActiveFunctionCall>,
+        tracked: Option<ActiveCall>,
+        complete: bool,
         out: &mut Vec<ModelEvent>,
     ) {
         let text = |key: &str| item[key].as_str();
@@ -147,25 +188,31 @@ impl ResponsesStreamDecoder {
             (None, None) => CallId::new(""),
         };
         let name = text("name").or(tracked.as_ref().map(|call| call.name.as_str())).unwrap_or("").to_owned();
-        let arguments = text("arguments")
-            .filter(|arguments| !arguments.is_empty())
-            .or(tracked.as_ref().map(|call| call.arguments.as_str()))
+        let kind = CallKind::of(item).or(tracked.as_ref().map(|call| call.kind)).unwrap_or(CallKind::Function);
+        let input = kind
+            .input(item)
+            .filter(|input| !input.is_empty())
+            .or(tracked.as_ref().map(|call| call.input.as_str()))
             .unwrap_or("");
-        let input = harness_types::decode_tool_arguments(arguments);
+        let input = match kind {
+            CallKind::Function => decode_tool_arguments(input),
+            CallKind::Custom if text("status").map_or(complete, |status| status == "completed") => arguments_of(input),
+            CallKind::Custom => unusable_tool_arguments("the text was cut off", input.len()),
+        };
         self.emitted_calls.push((output_index, call_id.clone()));
         out.push(ModelEvent::ToolCall { call_id, name, input });
     }
 
     /// Emits the calls whose closing event never came: some compatible servers leave it out, and the turn would end
     /// without the call and without an error. The final output may give an item another id, so the position counts too.
-    fn finish_open_calls(&mut self, output: &Value, out: &mut Vec<ModelEvent>) {
+    fn finish_open_calls(&mut self, output: &Value, complete: bool, out: &mut Vec<ModelEvent>) {
         for (index, item) in output.as_array().into_iter().flatten().enumerate() {
             let index = Some(index as u64);
             let call_id = item["call_id"].as_str().unwrap_or("");
             let same_call = |position: Option<u64>, id: &CallId| {
                 position == index || (!call_id.is_empty() && id.as_str() == call_id)
             };
-            if item["type"] != "function_call" || self.emitted_calls.iter().any(|(at, id)| same_call(*at, id)) {
+            if CallKind::of(item).is_none() || self.emitted_calls.iter().any(|(at, id)| same_call(*at, id)) {
                 continue;
             }
             let key = self.active_calls.iter().find(|(_, call)| same_call(call.output_index, &call.call_id));
@@ -176,12 +223,12 @@ impl ResponsesStreamDecoder {
             if let Some(call) = &tracked {
                 item["call_id"] = json!(call.call_id.as_str());
             }
-            self.finish_call(index, &item, tracked, out);
+            self.finish_call(index, &item, tracked, complete, out);
         }
         let mut open: Vec<_> = std::mem::take(&mut self.active_calls).into_values().collect();
         open.sort_by_key(|call| call.output_index);
         for call in open {
-            self.finish_call(call.output_index, &Value::Null, Some(call), out);
+            self.finish_call(call.output_index, &Value::Null, Some(call), complete, out);
         }
     }
 
@@ -283,20 +330,21 @@ impl SseEventDecoder for ResponsesStreamDecoder {
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 out.extend(delta().map(|text| ModelEvent::ReasoningDelta { text }));
             }
-            "response.output_item.added" if val["item"]["type"] == "function_call" => self.start_call(&val),
-            "response.function_call_arguments.delta" => {
+            "response.output_item.added" => self.start_call(&val),
+            "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
                 let call = self.active_calls.get_mut(&item_key(&val["item_id"], &val));
                 if let (Some(call), Some(more)) = (call, delta()) {
-                    call.arguments.push_str(&more);
-                    if is_stuck(&call.arguments) {
+                    call.input.push_str(&more);
+                    if is_stuck(&call.input) {
                         self.finish(true, &Value::Null, &mut out);
                     }
                 }
             }
-            "response.function_call_arguments.done" => {
-                let call = self.active_calls.get_mut(&item_key(&val["item_id"], &val));
-                if let (Some(call), Some(all)) = (call, val["arguments"].as_str()) {
-                    call.arguments = all.to_owned();
+            "response.function_call_arguments.done" | "response.custom_tool_call_input.done" => {
+                if let Some(call) = self.active_calls.get_mut(&item_key(&val["item_id"], &val)) {
+                    if let Some(all) = call.kind.input(&val) {
+                        call.input = all.to_owned();
+                    }
                 }
             }
             "response.output_item.done" => self.finish_item(&val, &mut out),

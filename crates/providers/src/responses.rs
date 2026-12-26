@@ -1,6 +1,7 @@
 //! The Responses API of OpenAI and of endpoints that speak it.
 
 mod decoder;
+pub(crate) mod freeform;
 mod input;
 mod payload;
 

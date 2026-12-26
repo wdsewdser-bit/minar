@@ -9,6 +9,7 @@ This file lists what changed in each version of Minar, the newest first. The for
 ### Changed
 
 - ChatGPT: answers start sooner, above all in long conversations. Minar keeps a connection open and only sends what is new, and an answer no longer waits for the summary of the thinking.
+- ChatGPT: the models write their programs as plain text and no longer inside JSON, where every quote and every line break costs them something extra. A program takes about 10 percent fewer tokens, so it is written sooner.
 
 ### Fixed
 

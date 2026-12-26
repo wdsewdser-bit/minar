@@ -52,7 +52,12 @@ async fn persistent_is_native_and_does_not_rotate_or_replace_max() {
         request.messages[0].clone(),
         msg(
             Role::Assistant,
-            vec![Block::ToolUse { call_id: "c1".into(), name: "read".into(), input: json!({}), rationale: None }],
+            vec![Block::ToolUse {
+                call_id: "c1".into(),
+                name: "run_code".into(),
+                input: json!({"code": "a"}),
+                rationale: None,
+            }],
             vec![NativeItem {
                 backend: "responses".into(),
                 kind: "reasoning".into(),
@@ -71,7 +76,7 @@ async fn persistent_is_native_and_does_not_rotate_or_replace_max() {
             vec![],
         ),
     ];
-    let (a, b) = (p.prepare(request.clone()).unwrap(), p.prepare(later).unwrap());
+    let (a, b) = (p.prepare(request.clone()).unwrap(), p.prepare(later.clone()).unwrap());
     let (ia, ib) = (a.payload["input"].as_array().unwrap(), b.payload["input"].as_array().unwrap());
     assert_eq!(&ia[..ia.len() - 1], &ib[..ia.len() - 1]);
     assert!(ib.iter().any(|i| i["type"] == "reasoning" && i["encrypted_content"] == "AAAA"));
@@ -85,6 +90,13 @@ async fn persistent_is_native_and_does_not_rotate_or_replace_max() {
     );
     request.thinking = ThinkingLevel::Max;
     assert_eq!(p.prepare(request.clone()).unwrap().payload["reasoning"]["effort"], "max");
+    later.thinking = ThinkingLevel::Max;
+    later.tools_schema = json!([{"name": "run_code", "description": "Runs it.", "parameters": {}}]);
+    let normal = p.prepare(later).unwrap().payload;
+    assert_eq!(normal["tools"][0]["type"], "custom", "outside of Persistent a program is plain text");
+    let [.., call, result] = &normal["input"].as_array().unwrap()[..] else { panic!("{normal}") };
+    assert_eq!((&call["type"], &call["input"]), (&json!("custom_tool_call"), &json!("a")));
+    assert_eq!((&result["type"], &result["output"]), (&json!("custom_tool_call_output"), &json!("saved")));
     request.thinking = ThinkingLevel::Persistent;
     request.model_id = "gpt-6.2-astra".into();
     assert!(p.prepare(request).is_err());

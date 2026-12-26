@@ -22,8 +22,8 @@ pub mod tiers;
 pub mod tool_schema;
 
 pub use backend::{
-    decode_tool_arguments, invalid_tool_arguments, is_agy_kind, is_claude_kind, BackendAck, BackendCommand,
-    BackendEvent, ModelEvent, PreparedRequest, ProviderError, RequestCapabilities, SquashStrategy,
+    decode_tool_arguments, invalid_tool_arguments, is_agy_kind, is_claude_kind, unusable_tool_arguments, BackendAck,
+    BackendCommand, BackendEvent, ModelEvent, PreparedRequest, ProviderError, RequestCapabilities, SquashStrategy,
     ThinkingTextAvailability, TokenUsage, UsageBillingProfile, WireRequest,
 };
 pub use channel::{ChannelKind, ChannelSwitches, ImageDelivery, InputBoundary, QuotaSource, WindowMode};
