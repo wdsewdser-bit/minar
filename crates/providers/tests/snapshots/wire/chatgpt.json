@@ -78,6 +78,9 @@
       },
       "store": false,
       "stream": true,
+      "stream_options": {
+        "reasoning_summary_delivery": "sequential_cutoff"
+      },
       "tools": [
         {
           "description": "Read a file.",
@@ -111,8 +114,8 @@
         }
       ]
     },
-    "body_blake3": "121c1926ec77d3996f1d31eb5f579366d5869c556fa24f42e23c9fda1308be2c",
-    "bytes": 1383,
+    "body_blake3": "125edefaac23127f63016fe22af4b6d8c2c4b250ac87ad57052962ba65176009",
+    "bytes": 1451,
     "headers": [
       "content-type: application/json",
       "accept: text/event-stream",
@@ -225,6 +228,9 @@
       },
       "store": false,
       "stream": true,
+      "stream_options": {
+        "reasoning_summary_delivery": "sequential_cutoff"
+      },
       "tools": [
         {
           "description": "Read a file.",
@@ -258,8 +264,8 @@
         }
       ]
     },
-    "body_blake3": "5c2059dad9217748d6bfcfccf31d3a470bb10e5235814b16c3dc46bc4a75bf15",
-    "bytes": 1580,
+    "body_blake3": "0084f25b18b8064a3a497ef6cbfad5444d29db8e7515ef54906cfbf107137113",
+    "bytes": 1648,
     "headers": [
       "content-type: application/json",
       "accept: text/event-stream",
@@ -302,6 +308,9 @@
       },
       "store": false,
       "stream": true,
+      "stream_options": {
+        "reasoning_summary_delivery": "sequential_cutoff"
+      },
       "tools": [
         {
           "description": "Read a file.",
@@ -335,8 +344,8 @@
         }
       ]
     },
-    "body_blake3": "3fca127157623174d6f19cac4e4a40b0b1281831e0dc2677ba1f2111d45e8f98",
-    "bytes": 752,
+    "body_blake3": "dd9e9942b1c83f8dc075a1d69581f74a632bade3e49204d91c968681ad579a1d",
+    "bytes": 820,
     "headers": [
       "content-type: application/json",
       "accept: text/event-stream",
@@ -427,6 +436,9 @@
       },
       "store": false,
       "stream": true,
+      "stream_options": {
+        "reasoning_summary_delivery": "sequential_cutoff"
+      },
       "tools": [
         {
           "description": "Read a file.",
@@ -460,8 +472,8 @@
         }
       ]
     },
-    "body_blake3": "715dd4af039b48dea01208cd8cca3cd07378bbffc4dd14a1834c9a055300007c",
-    "bytes": 1350,
+    "body_blake3": "c3fca6b04d18db320d1aaad435a2f45ae231c9ef5dfa0fd84dfdc36d3dd37d99",
+    "bytes": 1418,
     "headers": [
       "content-type: application/json",
       "accept: text/event-stream",
@@ -508,6 +520,9 @@
       },
       "store": false,
       "stream": true,
+      "stream_options": {
+        "reasoning_summary_delivery": "sequential_cutoff"
+      },
       "tools": [
         {
           "description": "Read a file.",
@@ -541,8 +556,8 @@
         }
       ]
     },
-    "body_blake3": "db80dc36b09293b27504565fd8433c9b9d1884a7ea65db0965170f7771bffdee",
-    "bytes": 907,
+    "body_blake3": "3d77c566a9f93b935c7daca6330d57073f95fb00d5d0c89a34f232cdba67b493",
+    "bytes": 975,
     "headers": [
       "content-type: application/json",
       "accept: text/event-stream",
@@ -653,6 +668,9 @@
       },
       "store": false,
       "stream": true,
+      "stream_options": {
+        "reasoning_summary_delivery": "sequential_cutoff"
+      },
       "tools": [
         {
           "description": "Read a file.",
@@ -686,8 +704,8 @@
         }
       ]
     },
-    "body_blake3": "b39eba2cd45bb81330218f8b7f954fb9aab611b86b94b09609882179963d189f",
-    "bytes": 1523,
+    "body_blake3": "920e2b51baa48037d61d7262a49e28742cec20d22a971f5bf8e892db973357da",
+    "bytes": 1591,
     "headers": [
       "content-type: application/json",
       "accept: text/event-stream",

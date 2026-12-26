@@ -100,6 +100,12 @@ impl ChatGptProvider {
         fields.entry("instructions").or_insert(serde_json::json!(""));
         fields.insert("parallel_tool_calls".into(), serde_json::json!(true));
         fields.insert("prompt_cache_key".into(), serde_json::json!(cache_key));
+        // Without this the endpoint holds the answer back until the summary of the thinking is written: about 2 seconds
+        // for a few tokens of thinking, and often for no text at all. Now only a summary that is ready in time comes.
+        if fields.get("reasoning").is_some_and(|reasoning| reasoning["summary"].is_string()) {
+            let delivery = serde_json::json!({"reasoning_summary_delivery": "sequential_cutoff"});
+            fields.insert("stream_options".into(), delivery);
+        }
         Ok(WireRequest {
             request_key: build_request_key(request),
             provider_id: request.provider_id.clone(),
