@@ -58,6 +58,7 @@ OpenAI does not document this interface for other programs. It can change or sto
   OpenAI decides whether a request is really processed with priority.
 - **`∞ Persistent`.** An additional thinking effort of `gpt-6.3-astra`. You see it only when the signed-in account offers it. It is meant for long
   tasks. Minar does not replace it with another effort: if OpenAI rejects the request, you get the error.
+- **Thinking.** Longer thoughts show a title. Most short ones do not: the answer does not wait until a title is written.
 
 ## Claude
 
