@@ -626,7 +626,8 @@ async fn turn_timeout_is_idle_based_while_frames_keep_arriving() {
             answer_init(req, emit);
         } else if req["op"] == "send_turn" {
             accept(req, emit);
-            for i in 0..6 {
+            // Together the pauses are longer than the limit, and each of them is far below it.
+            for i in 0..12 {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 emit(
                     json!({"type":"event","event":"stream_message","data":{"type":"assistant","message":{"id":format!("m{i}"),"usage":{"input_tokens":1,"output_tokens":1}}}}),
@@ -636,7 +637,7 @@ async fn turn_timeout_is_idle_based_while_frames_keep_arriving() {
         }
     })));
     let mut config = bridge_config();
-    config.turn_timeout = std::time::Duration::from_millis(250);
+    config.turn_timeout = std::time::Duration::from_secs(1);
     let bridge = ClaudeBridge::with_runner(config, runner);
     let stream = bridge
         .run_turn_with_options(

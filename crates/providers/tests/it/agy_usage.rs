@@ -222,7 +222,7 @@ echo {"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","bucke
     assert!(matches!(late, Err(ProviderError::Cancelled)), "{late:?}");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn cache_returns_immediately_preserves_snapshot_and_cools_down_failures() {
     struct Sequence(AtomicUsize);
     impl AgyCommandRunner for Sequence {

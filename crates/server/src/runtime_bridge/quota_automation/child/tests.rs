@@ -33,6 +33,9 @@ impl Running {
         .await;
         let running = Self { f, parent, child };
         until("its turn runs", || running.path("child-running").exists().then_some(())).await;
+        // The process has the turn a moment before the server knows that it can take messages.
+        let bridge = running.f.service.registry.claude_bridge().unwrap();
+        until("its turn takes messages", || bridge.has_active_turn(&running.child).then_some(())).await;
         running
     }
 
