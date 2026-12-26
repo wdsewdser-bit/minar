@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::super::adapter::{self, ChatGptConfig, ChatGptProvider};
 use super::super::auth::AuthError;
+use super::super::socket::{HeaderObserver, SocketTransport};
 use super::super::{native, persistent};
 use super::accounts::{quota_now_ms, Account};
 use super::ChatGptSession;
@@ -83,11 +84,14 @@ impl ChatGptSession {
         // Share sockets/TLS only. Observers, credentials and prepared replay
         // bindings stay scoped to the account that actually sent the request.
         let client = self.stream_client()?;
-        let transport =
-            crate::ReqwestTransport::with_client(client.clone()).with_header_observer(Arc::new(move |headers| {
-                quota.lock().unwrap().observe(headers, quota_now_ms());
-            }));
-        let transport: Arc<dyn crate::HttpTransport> = Arc::new(transport);
+        let observer: HeaderObserver = Arc::new(move |headers| quota.lock().unwrap().observe(headers, quota_now_ms()));
+        let http = crate::ReqwestTransport::with_client(client.clone()).with_header_observer(Arc::clone(&observer));
+        let transport: Arc<dyn crate::HttpTransport> = Arc::new(SocketTransport {
+            http: Arc::new(http),
+            client: client.clone(),
+            sockets: Arc::clone(&self.sockets),
+            observer,
+        });
         #[cfg(test)]
         let transport = self.transport.clone().unwrap_or(transport);
         let mut provider = ChatGptProvider::with_transport(

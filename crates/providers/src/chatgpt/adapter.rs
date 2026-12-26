@@ -223,6 +223,8 @@ impl Attempts {
             ("chatgpt-account-id".into(), self.auth.account_id().into()),
             ("originator".into(), "harness".into()),
             ("authorization".into(), format!("Bearer {token}")),
+            // Every answer would repeat them, the tools even three times.
+            ("x-codex-exclude".into(), "tools,usage.attribution".into()),
         ];
         if self.persistent {
             headers.push((super::persistent::LITE_HEADER.into(), "true".into()));

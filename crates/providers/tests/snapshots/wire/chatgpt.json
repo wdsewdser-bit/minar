@@ -122,6 +122,7 @@
       "chatgpt-account-id: account",
       "originator: harness",
       "authorization: Bearer <token>",
+      "x-codex-exclude: tools,usage.attribution",
       "session_id: session-1",
       "conversation_id: session-1"
     ],
@@ -272,6 +273,7 @@
       "chatgpt-account-id: account",
       "originator: harness",
       "authorization: Bearer <token>",
+      "x-codex-exclude: tools,usage.attribution",
       "session_id: session-1",
       "conversation_id: session-1"
     ],
@@ -352,6 +354,7 @@
       "chatgpt-account-id: account",
       "originator: harness",
       "authorization: Bearer <token>",
+      "x-codex-exclude: tools,usage.attribution",
       "session_id: session-1",
       "conversation_id: session-1"
     ],
@@ -480,6 +483,7 @@
       "chatgpt-account-id: account",
       "originator: harness",
       "authorization: Bearer <token>",
+      "x-codex-exclude: tools,usage.attribution",
       "session_id: session-1",
       "conversation_id: session-1"
     ],
@@ -564,6 +568,7 @@
       "chatgpt-account-id: account",
       "originator: harness",
       "authorization: Bearer <token>",
+      "x-codex-exclude: tools,usage.attribution",
       "session_id: session-1",
       "conversation_id: session-1"
     ],
@@ -712,6 +717,7 @@
       "chatgpt-account-id: account",
       "originator: harness",
       "authorization: Bearer <token>",
+      "x-codex-exclude: tools,usage.attribution",
       "session_id: session-1",
       "conversation_id: session-1"
     ],

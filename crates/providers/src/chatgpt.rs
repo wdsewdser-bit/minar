@@ -9,6 +9,7 @@ pub mod oauth;
 pub mod persistent;
 pub mod quota;
 pub mod session;
+mod socket;
 pub use adapter::{ChatGptConfig, ChatGptProvider};
 pub use auth::{AuthError, AuthManager, OAuthTransport, TokenSet};
 pub use keyring::{OsTokenKeyring, TokenKeyring};

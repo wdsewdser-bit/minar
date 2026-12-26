@@ -49,6 +49,7 @@ pub struct ChatGptSession {
     #[cfg(feature = "test-support")]
     test_quota: Arc<Mutex<super::quota::QuotaSnapshot>>,
     stream_client: OnceLock<reqwest::Client>,
+    sockets: Arc<super::socket::Sockets>,
     /// Account key -> when its image quota is back. Images are metered separately from chat.
     image_cooldowns: Mutex<std::collections::HashMap<String, i64>>,
     oauth: Arc<NativeOAuth>,
@@ -79,6 +80,7 @@ impl Default for ChatGptSession {
             #[cfg(feature = "test-support")]
             test_quota: Default::default(),
             stream_client: OnceLock::new(),
+            sockets: Default::default(),
             image_cooldowns: Default::default(),
             oauth: Arc::new(NativeOAuth::default()),
             #[cfg(test)]

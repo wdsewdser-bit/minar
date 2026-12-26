@@ -686,6 +686,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "futures-core",
+ "futures-util",
  "getrandom 0.2.17",
  "harness-process",
  "harness-tools",
@@ -699,6 +700,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "windows-sys 0.61.2",
 ]
