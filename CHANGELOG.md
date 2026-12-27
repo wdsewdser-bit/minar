@@ -13,6 +13,7 @@ This file lists what changed in each version of Minar, the newest first. The for
 ### Fixed
 
 - Sometimes a model gets stuck while it writes a tool call and only repeats itself. Minar now cuts such an answer off soon and the model sends the call again. Before, it went on up to the output limit, which could take most of an hour.
+- A notice that a restart of the server had cut a turn short stayed below the output for good, even when the turn had gone on. It now goes away as soon as the turn goes on.
 
 ## 1.0.0
 

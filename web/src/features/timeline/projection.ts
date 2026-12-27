@@ -187,8 +187,8 @@ function stepRunStart(st: ProjectionAcc, d: DurableEvent["data"], runId: string 
   st.runAnchor = owner || undefined;
   st.textPart = undefined;
   if (runId) startTurn(st.order, runId, owner);
-  // The next try takes the place of the one that failed.
-  if (st.nextTry?.anchor === owner) st.tailNoticesByAnchor.delete(owner);
+  // The next try takes the place of the one that failed or was cut short.
+  st.tailNoticesByAnchor.delete(owner);
   st.nextTry = undefined;
   if (!runId || !owner) return;
   st.runOwners.set(runId, owner);

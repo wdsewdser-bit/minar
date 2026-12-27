@@ -301,6 +301,29 @@ test("a report that failed says when it is tried again, until the next run start
   assert.doesNotMatch(answered, /Tries again at /);
 });
 
+test("a run cut short by a restart is not reported any more when its message runs again", () => {
+  restartEvents();
+  const reason = "Interrupted by a restart of the server; it can be tried again";
+  const text = (message_id: string, words: string, run: string) =>
+    nextEvent("message.part", { message_id, kind: "text", text: words }, run);
+  const cut = [
+    nextEvent("input.enqueued", { message_id: "u1", input_id: "i1", text: "Draw the sprites" }),
+    nextEvent("run.started", { input_ids: ["i1"] }, "r1"),
+    text("m1", "Half of them are done.", "r1"),
+    nextEvent("run.finished", { status: "cancelled", reason, retryable: true }, "r1"),
+  ];
+  const stopped = sessionHtml(MessageList, cut, null);
+  assert.ok(stopped.indexOf(reason) > stopped.indexOf("Half of them are done."), "it says why the work stopped");
+
+  // The server starts the run again after the restart, for the same message.
+  const again = [...cut, nextEvent("run.started", { input_ids: ["i1"] }, "r2")];
+  assert.doesNotMatch(sessionHtml(MessageList, again, "r2"), /restart of the server/);
+  again.push(text("m2", "The rest is done.", "r2"), nextEvent("run.finished", { status: "succeeded" }, "r2"));
+  const done = sessionHtml(MessageList, again, null);
+  assert.ok(done.indexOf("The rest is done.") > done.indexOf("Half of them are done."));
+  assert.doesNotMatch(done, /restart of the server/);
+});
+
 test("the end of the quota is one note and does not stop background output", () => {
   restartEvents();
   const events = [
