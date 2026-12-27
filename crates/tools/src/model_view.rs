@@ -386,8 +386,8 @@ pub fn run_code_model_text(output: &str) -> Option<String> {
     let looks_like_notice =
         |text: &str| text.lines().any(|l| l.starts_with("[run_code]") || l.starts_with("[harness_hint:"));
     let mut notes = Vec::new();
-    if let Some(receipt) = obj.get("receipt").filter(|r| receipt_needs_attention(r)) {
-        notes.push(format!("[run_code] WARNING: not every command succeeded. receipt: {receipt}"));
+    if let Some(problems) = obj.get("receipt").and_then(failed_commands) {
+        notes.push(format!("[run_code] WARNING: not every command succeeded: {problems}"));
     }
     match obj.get("value") {
         None | Some(Value::Null) => {}
@@ -446,8 +446,8 @@ fn preflight_note(preflight: &Value, changes: &[Value]) -> Option<String> {
         .then(|| "[run_code] preflight: skipped, the syntax of these files was not checked".to_owned())
 }
 
-/// One line for each written file, however often the script wrote it: the next edit needs its last revision.
-fn written_files(changes: &[Value]) -> Option<Vec<String>> {
+/// One line for all written files, however often the script wrote them: what was done, and how many lines came and went.
+fn written_files(changes: &[Value]) -> Option<Option<String>> {
     let mut files: Vec<(&str, Vec<&Value>)> = Vec::new();
     for change in changes {
         let path = change["path"].as_str()?;
@@ -456,39 +456,54 @@ fn written_files(changes: &[Value]) -> Option<Vec<String>> {
             None => files.push((path, vec![change])),
         }
     }
-    let describe = |(path, writes): (&str, Vec<&Value>)| {
+    let mut groups: Vec<(&str, Vec<String>)> = Vec::new();
+    for (path, writes) in files {
         let (first, last) = (writes[0], writes[writes.len() - 1]);
-        // A line break in a name must not start a line that looks like a notice.
-        let path = if path.contains(['\n', '\r']) { json!(path).to_string() } else { path.to_owned() };
-        if last["operation"] == "delete" {
-            return format!("[run_code] deleted {path}");
-        }
-        let verb = if first["operation"] == "create" { "created" } else { "wrote" };
-        let rev = last["after_rev_short"].as_str().map(|rev| format!(" rev {rev}")).unwrap_or_default();
-        let sum = |key: &str| writes.iter().filter_map(|write| write[key].as_u64()).sum::<u64>();
-        let extent = if writes.iter().all(|write| write["unchanged"] == true) {
-            " (unchanged: it already had this content)".to_owned()
-        } else if first["lines_added"].is_u64() {
-            format!(" (+{} -{})", sum("lines_added"), sum("lines_removed"))
-        } else if let (1, Some([from, to])) = (writes.len(), first["line_range"].as_array().map(Vec::as_slice)) {
-            format!(" (lines {from}-{to})")
+        let done = if last["operation"] == "delete" {
+            "deleted"
+        } else if writes.iter().all(|write| write["unchanged"] == true) {
+            "unchanged"
+        } else if first["operation"] == "create" {
+            "created"
         } else {
-            String::new()
+            "wrote"
         };
-        format!("[run_code] {verb} {path}{rev}{extent}")
-    };
-    Some(files.into_iter().map(describe).collect())
+        // A line break in a name must not start a line that looks like a notice, and a comma must not make two names of it.
+        let mut file = if path.contains(['\n', '\r', ',']) { json!(path).to_string() } else { path.to_owned() };
+        if matches!(done, "created" | "wrote") && first["lines_added"].is_u64() {
+            let sum = |key: &str| writes.iter().filter_map(|write| write[key].as_u64()).sum::<u64>();
+            file.push_str(&format!(" +{} -{}", sum("lines_added"), sum("lines_removed")));
+        }
+        match groups.iter_mut().find(|(word, _)| *word == done) {
+            Some((_, names)) => names.push(file),
+            None => groups.push((done, vec![file])),
+        }
+    }
+    let said: Vec<_> = groups.iter().map(|(done, names)| format!("{done} {}", names.join(", "))).collect();
+    Some((!said.is_empty()).then(|| format!("[run_code] {}", said.join("; "))))
 }
 
-/// Any command that did not plainly succeed, or a failed preflight.
-fn receipt_needs_attention(receipt: &Value) -> bool {
-    receipt["preflight"] == "failed"
-        || receipt["steps"].as_array().is_some_and(|steps| {
-            steps.iter().any(|step| {
-                !matches!(step["status"].as_str(), Some("succeeded" | "passed"))
-                    || step["exit_code"].as_i64().is_some_and(|code| code != 0)
-            })
+/// What did not plainly succeed: the commands by their place among the `h` calls of the script, and the preflight.
+fn failed_commands(receipt: &Value) -> Option<String> {
+    let steps = receipt["steps"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut problems: Vec<_> = steps
+        .iter()
+        .filter_map(|step| {
+            let outcome = match (step["status"].as_str().unwrap_or("unknown"), step["exit_code"].as_i64()) {
+                ("succeeded" | "passed", None | Some(0)) => return None,
+                ("succeeded" | "passed" | "failed", Some(code)) => format!("exit {code}"),
+                (status, _) => status.to_owned(),
+            };
+            Some(step["h_call"].as_u64().map_or(outcome.clone(), |place| format!("h call {place} {outcome}")))
         })
+        .collect();
+    if problems.len() == steps.len() && receipt["omitted_steps"].as_u64().is_some_and(|more| more > 0) {
+        problems.push("and more".to_owned());
+    }
+    if receipt["preflight"] == "failed" {
+        problems.push("preflight failed".to_owned());
+    }
+    (!problems.is_empty()).then(|| problems.join(", "))
 }
 
 /// What the model does not need of a file: its text without line numbers, its symbols a second time, and the long form of

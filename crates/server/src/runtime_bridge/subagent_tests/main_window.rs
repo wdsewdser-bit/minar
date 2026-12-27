@@ -56,7 +56,7 @@ const HANDOFF_TEXT: &str = "[Harness context handoff: continue the current task]
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn main_api_window_asks_for_the_ledger_before_a_forced_switch() {
-    let (requests, switches) = run_main_window(vec![read_step(1, 3_650), ledger_step(2, 3_650)]).await;
+    let (requests, switches) = run_main_window(vec![read_step(1, 3_560), ledger_step(2, 3_560)]).await;
     assert_eq!((requests.len(), switches), (3, 1));
     let second = request_text(&requests[1]);
     assert!(second.contains(NEED_LEDGER_TEXT) && !second.contains(HANDOFF_TEXT), "{second}");
@@ -81,7 +81,7 @@ async fn main_api_window_asks_for_the_ledger_before_a_forced_switch() {
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn main_api_window_delays_a_forced_switch_only_once() {
-    let (requests, switches) = run_main_window(vec![read_step(1, 3_650), read_step(2, 3_650)]).await;
+    let (requests, switches) = run_main_window(vec![read_step(1, 3_560), read_step(2, 3_560)]).await;
     assert_eq!((requests.len(), switches), (3, 1));
     assert!(request_text(&requests[2]).contains(HANDOFF_TEXT));
 }

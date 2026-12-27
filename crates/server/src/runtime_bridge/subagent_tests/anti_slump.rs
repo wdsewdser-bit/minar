@@ -117,9 +117,8 @@ anchor line 2
     assert!(!tool_results_text.contains("ANTI-SLUMP"), "legacy anti-slump tag must not appear in ToolResult");
 
     let tail_msg = main_reqs[2].messages.last().expect("tail message");
-    // With automatic windows enabled, evidence receipts coexist with the actionable final note.
-    assert!(tail_msg.blocks.iter().any(|b| matches!(b,
-        Block::HarnessNote { source, text } if source == "history" && text.contains("[#"))));
+    // The number of a call is a line of its result, the conclusion a note after the results.
+    assert!(tool_results_text.contains("\n[#"), "{tool_results_text}");
     assert!(matches!(tail_msg.blocks.last(), Some(Block::HarnessNote { source, text })
         if source == "harness_runtime" && text.contains("SUBAGENT_DIAGNOSIS: fix exit code")));
     assert_eq!(tail_msg.source, Provenance::CoreSynthetic);
@@ -342,6 +341,7 @@ async fn subagent_timeout_evidence_uses_the_projected_classic_read() {
             _ => None,
         })
         .expect("child provider must receive the read result before the timeout");
+    let sent = test_support::without_number(sent);
     let projected: Value = serde_json::from_str(sent).unwrap();
     assert!(projected.get("content").is_none());
     assert_eq!(projected["numbered_content"], format!("1: {marker}"));

@@ -23,6 +23,9 @@ pub struct ToolExecResult {
     /// (source, text): messages for the model that follow the tool results.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub harness_notes: Vec<(String, String)>,
+    /// What the model reads below this result, a line each. The stored output does not have it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub closing_lines: Vec<String>,
     /// Files the session keeps track of because of this call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hot_files: Vec<HotFileEntry>,
@@ -48,6 +51,7 @@ impl ToolExecResult {
             slump_signal: None,
             slump_outcomes: Vec::new(),
             harness_notes: Vec::new(),
+            closing_lines: Vec::new(),
             hot_files: Vec::new(),
             changes_noted: false,
         }

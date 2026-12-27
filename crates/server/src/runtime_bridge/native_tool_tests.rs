@@ -65,7 +65,7 @@ async fn report_blocker_dispatch_and_gpt_responses_tool_surface() {
         .iter()
         .flat_map(|m| &m.blocks)
         .any(|block| matches!(block, Block::ToolResult { call_id, content, is_error: false, .. }
-            if call_id.as_str() == "has-summary" && content == "ok")));
+            if call_id.as_str() == "has-summary" && test_support::without_number(content) == "ok")));
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -321,17 +321,17 @@ async fn native_window_responses_history_receipt_can_complete_a_task() {
     assert_eq!(history["records"][0]["kind"], "context.bridge_action");
     let request = f.model.requests.lock().unwrap()[1].clone();
     assert_eq!(request.tools_schema["tools"].as_array().unwrap().iter().filter(|t| t["name"] == "history").count(), 1);
-    let notes = request
+    let results = request
         .messages
         .iter()
         .flat_map(|m| &m.blocks)
         .filter_map(|b| match b {
-            Block::HarnessNote { text, .. } => Some(text.as_str()),
+            Block::ToolResult { content, .. } => Some(content.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(notes.contains(&format!("[#{seq}]")) && notes.contains("Keep the task ledger current."), "{notes}");
+    assert!(results.contains(&format!("\n[#{seq}]")) && results.contains("No action is needed yet."), "{results}");
     f.model.scripts.lock().unwrap().extend([
         vec![call(
             "ledger_append",
@@ -460,9 +460,11 @@ async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_byt
         }
         let block = model_view_wire_block(&new_wire, id);
         let sent_text = block["content"].as_str().unwrap();
-        assert_eq!(serde_json::from_str::<Value>(sent_text).unwrap(), expected);
+        assert_eq!(serde_json::from_str::<Value>(test_support::without_number(sent_text)).unwrap(), expected);
         let mut old_block = block.clone();
         old_block["content"] = json!(raw_text);
+        // Only the end of a request has it.
+        old_block.as_object_mut().unwrap().remove("cache_control");
         eprintln!(
             "model-view {name}: {} -> {} UTF-8 text bytes; {} -> {} wire block bytes",
             raw_text.len(),
@@ -629,8 +631,8 @@ async fn native_bash_auto_background_job_wakes_model_with_full_output() {
 
     let request = f.model.requests.lock().unwrap().last().unwrap().clone();
     let wire = harness_providers::anthropic::build_anthropic_payload(&request, &Default::default()).unwrap();
-    let detached: Value =
-        serde_json::from_str(model_view_wire_block(&wire, "native-long-bash")["content"].as_str().unwrap()).unwrap();
+    let shown = model_view_wire_block(&wire, "native-long-bash")["content"].as_str().unwrap();
+    let detached: Value = serde_json::from_str(test_support::without_number(shown)).unwrap();
     assert_eq!(detached["job_id"], job.job_id.as_str());
     assert_eq!(detached["status"], "running");
     let tools = request.tools_schema["tools"].as_array().unwrap();
@@ -653,9 +655,8 @@ async fn native_bash_auto_background_job_wakes_model_with_full_output() {
             if let Some(request) = f.model.requests.lock().unwrap().get(3).cloned() {
                 let wire =
                     harness_providers::anthropic::build_anthropic_payload(&request, &Default::default()).unwrap();
-                let result: Value =
-                    serde_json::from_str(model_view_wire_block(&wire, "native-job-wait")["content"].as_str().unwrap())
-                        .unwrap();
+                let shown = model_view_wire_block(&wire, "native-job-wait")["content"].as_str().unwrap();
+                let result: Value = serde_json::from_str(test_support::without_number(shown)).unwrap();
                 assert_eq!(result["job"]["state"], "succeeded");
                 assert!(result["output"].as_str().unwrap().contains("native-job-finished"));
                 break;
@@ -766,9 +767,7 @@ async fn ptc_run_code_model_view_deduplicates_console_and_return_for_provider() 
     assert!(log1["bash"].get("stdout").is_none());
     assert!(log1["bash"].get("stderr").is_none());
     let compact = &value["receipt"];
-    let written =
-        format!("[run_code] wrote ptc-out.txt rev {} (lines 1-1)", compact["after_rev_short"].as_str().unwrap());
-    assert!(sent_text.lines().any(|line| line == written), "{written}: {sent_text}");
+    assert!(sent_text.lines().any(|line| line == "[run_code] wrote ptc-out.txt"), "{sent_text}");
     assert_eq!(compact["path"], "ptc-out.txt");
     assert_eq!(compact["ok"], true);
     assert_eq!(compact["line_range"], json!([1, 1]));

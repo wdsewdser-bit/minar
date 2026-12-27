@@ -41,6 +41,7 @@ impl ToolRunner for EchoToolRunner {
                 slump_signal: None,
                 slump_outcomes: Vec::new(),
                 harness_notes: Vec::new(),
+                closing_lines: Vec::new(),
                 hot_files: Vec::new(),
                 changes_noted: false,
             }

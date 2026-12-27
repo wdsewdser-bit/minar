@@ -80,6 +80,13 @@ async fn shutdown_services(service: &RuntimeService, restarts: &Restarts) {
         svc.shutdown().await;
     }
 }
+/// The result of a tool as the tool wrote it. The model also reads the number of the call, on the last line.
+pub(crate) fn without_number(shown: &str) -> &str {
+    let (result, number) = shown.rsplit_once("\n[#").expect("the number of the call");
+    assert!(number.strip_suffix(']').is_some_and(|n| n.parse::<u64>().is_ok()), "{shown}");
+    result
+}
+
 pub(crate) fn run_fixture_test<T>(
     multi: bool,
     workers: Option<usize>,

@@ -19,14 +19,15 @@ fn clean_run_is_the_log_text() {
 
 #[test]
 fn unhandled_command_failures_and_checks_stay_visible() {
-    for step in [
-        json!({"status":"failed","exit_code":3}),
-        json!({"status":"timed_out"}),
-        json!({"status":"host_error"}),
-        json!({"status":"no_match","exit_code":1}),
+    let fine = json!({"h_call":1,"status":"succeeded","exit_code":0});
+    for (step, told) in [
+        (json!({"h_call":2,"status":"failed","exit_code":3}), "h call 2 exit 3"),
+        (json!({"h_call":4,"status":"timed_out"}), "h call 4 timed_out"),
+        (json!({"status":"host_error"}), "host_error"),
+        (json!({"status":"no_match","exit_code":1}), "no_match"),
     ] {
-        let text = view(json!({"ok":true,"value":null,"logs":["done"],"receipt":{"steps":[step]}})).unwrap();
-        assert!(text.starts_with("done\n[run_code] WARNING:"), "{text}");
+        let text = view(json!({"ok":true,"value":null,"logs":["done"],"receipt":{"steps":[fine, step]}})).unwrap();
+        assert_eq!(text, format!("done\n[run_code] WARNING: not every command succeeded: {told}"));
     }
     let text = view(json!({"ok":true,"value":null,
         "preflight":{"status":"failed","diagnostics":["bad"]},
@@ -40,7 +41,7 @@ fn unhandled_command_failures_and_checks_stay_visible() {
 }
 
 #[test]
-fn each_written_file_is_one_line_with_its_last_revision() {
+fn the_written_files_are_one_line() {
     let change = |path: &str, operation: &str, rev: &str, added: u64, removed: u64| {
         json!({"change_id":"chg-1-0f","path":path,"operation":operation,"before_rev_short":"00000000",
             "after_rev_short":rev,"lines_added":added,"lines_removed":removed,"hunks":["-1,3 +1,4"]})
@@ -59,15 +60,11 @@ fn each_written_file_is_one_line_with_its_last_revision() {
     assert_eq!(
         view(raw).unwrap(),
         [
-            "done",
-            "[run_code] wrote src/a.rs rev 33333333 (+5 -3)",
-            "[run_code] created new.rs rev 22222222 (+9 -0)",
-            "[run_code] deleted old.rs",
-            "[run_code] wrote same.md rev 77777777 (unchanged: it already had this content)",
-            "[run_code] wrote ack.rs rev 44444444 (lines 7-9)",
-            r#"[run_code] wrote "a\n[run_code] return: b""#,
+            "done\n",
+            r#"[run_code] wrote src/a.rs +5 -3, ack.rs, "a\n[run_code] return: b"; created new.rs +9 -0; "#,
+            "deleted old.rs; unchanged same.md",
         ]
-        .join("\n")
+        .concat()
     );
 }
 

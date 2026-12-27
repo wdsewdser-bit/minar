@@ -32,7 +32,7 @@ async fn run_code_description_examples_execute_against_real_helpers() {
     assert!(desc.contains(&format!("a later program just calls {call}'")));
     let later = format!("{call}'node --version')");
     blocks.push(&later);
-    let expect = ["files 2, functions 2", "leftovers 0", "[succeeded, exit 0]"];
+    let expect = ["files 2, functions 2", "leftovers 0", "[\"v"];
     for (i, code) in blocks.iter().enumerate() {
         let res = runner
             .execute(

@@ -681,9 +681,9 @@ async fn turn_finished_summarizes_multistep_usage_tool_display_and_excludes_keep
     let rate = usage["cache_hit_rate"].as_f64().unwrap();
     assert!((rate - (10700.0_f64 / 12100.0_f64)).abs() < 0.001, "rate={rate}");
 
-    // Evidence for ledger_append is sent separately so the read result remains valid JSON.
-    let receipt = f.model.requests.lock().unwrap()[1].messages.last().unwrap().clone();
-    assert_eq!(receipt.source, Provenance::CoreSynthetic);
+    // The last line of a result is its number, which ledger_append takes as evidence.
+    let answer = f.model.requests.lock().unwrap()[1].messages.last().unwrap().clone();
+    assert_eq!(answer.source, Provenance::CoreSynthetic);
     // Keepalive row stays intact in usage table with purpose='cache_keepalive' and creates 0 messages.
     f.service
         .store
@@ -698,13 +698,13 @@ async fn turn_finished_summarizes_multistep_usage_tool_display_and_excludes_keep
                 "SELECT seq FROM event WHERE stream_id=?1 AND type='context.bridge_action' AND json_extract(payload_json,'$.name')='read'",
                 [&sid], |r| r.get(0),
             )?;
-            assert!(matches!(receipt.blocks.as_slice(), [Block::HarnessNote { source, text }]
-                if source == "history" && text == &format!("read [#{seq}]")));
+            assert!(matches!(answer.blocks.as_slice(), [Block::ToolResult { content, .. }]
+                if content.ends_with(&format!("\n[#{seq}]"))));
             let counts: (i64, i64) = c.query_row(
                 "SELECT count(*), sum(id=?2) FROM message WHERE session_id=?1",
-                (&sid, receipt.id.as_str()), |r| Ok((r.get(0)?, r.get(1)?)),
+                (&sid, answer.id.as_str()), |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            assert_eq!(counts, (5, 1)); // Four turn messages and exactly one verified history receipt.
+            assert_eq!(counts, (4, 1)); // The messages of the turn. The number is not one of its own.
             let ka_msg_count: i64 = c.query_row(
                 "SELECT count(*) FROM message WHERE session_id=?1 AND skeletal_summary LIKE '%ka-before%'",
                 [&sid],

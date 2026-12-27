@@ -93,11 +93,7 @@ impl BridgeMcpServer {
                 Some(call) => call.await,
                 None => turn.execute(&reg, &name, input.clone()).await,
             };
-            // Keep receipts out of the JSON result and before actionable notes such as anti-slump advice.
-            let receipts = turn.finish_tool(&name, input, &result, false).await;
-            result
-                .harness_notes
-                .splice(..0, receipts.into_iter().map(|line| ("history".into(), format!("{name} {line}"))));
+            result.closing_lines = turn.finish_tool(&name, input, &result, false).await;
             result
         })
     }

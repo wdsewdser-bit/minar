@@ -21,7 +21,7 @@ pub(super) fn reminder(level: u8, tokens: u64, limit: u64, can_switch: bool) -> 
         return format!("Context force: {tokens}/{limit} input tokens. Record progress and next_step with ledger_append now; do not start more work in this window. {next}");
     }
     let advice = if level == 1 {
-        "Keep the task ledger current."
+        "No action is needed yet."
     } else {
         "Record progress, settled decisions, next_step and pending edit anchors before continuing."
     };

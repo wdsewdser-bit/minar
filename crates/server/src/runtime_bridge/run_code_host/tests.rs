@@ -41,7 +41,7 @@ async fn real_run_code_results_read_as_text_and_keep_problems() {
         "await h.bash('exit 3', {shell:'sh'}); console.log('after');"
     };
     let view = text(&run("exit", code).await).unwrap();
-    assert!(view.starts_with("after\n[run_code] WARNING:") && view.contains("\"exit_code\":3"), "{view}");
+    assert!(view.starts_with("after\n[run_code] WARNING:") && view.ends_with("exit 3"), "{view}");
 
     let res = run("throw", "console.log('before'); throw new Error('boom');").await;
     assert!(res.is_error && text(&res).is_none() && res.output.contains("boom"), "{}", res.output);

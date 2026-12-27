@@ -377,13 +377,12 @@ pub(super) fn record_tool_result(
         is_error: res.is_error,
         slump_escalation,
     });
-    Block::ToolResult {
-        content: model_tool_text(&call.name, res.output),
-        call_id: call.call_id,
-        is_error: res.is_error,
-        images: res.images,
-        artifact_ref: None,
+    let mut content = model_tool_text(&call.name, res.output);
+    for line in res.closing_lines {
+        content.push('\n');
+        content.push_str(&line);
     }
+    Block::ToolResult { content, call_id: call.call_id, is_error: res.is_error, images: res.images, artifact_ref: None }
 }
 
 #[test]
