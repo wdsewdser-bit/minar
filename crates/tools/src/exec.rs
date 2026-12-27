@@ -49,12 +49,16 @@ impl Default for BashCompressConfig {
 pub enum BashShell {
     /// Platform default (cmd.exe on Windows; bash -lc on Unix, or sh -c where there is no bash).
     #[default]
+    #[cfg_attr(not(windows), serde(alias = "bash"))]
     Auto,
     /// Explicit Windows cmd.exe.
+    #[serde(alias = "cmd.exe")]
     Cmd,
     /// Explicit Windows PowerShell.
+    #[serde(alias = "powershell", alias = "powershell.exe", alias = "pwsh")]
     PowerShell,
     /// Explicit POSIX sh.
+    #[cfg_attr(windows, serde(alias = "bash"))]
     Sh,
 }
 
@@ -705,6 +709,16 @@ mod tests {
                 shown.snippets.iter().map(|part| (part.start_line, part.end_line, part.match_lines.clone())).collect();
             assert_eq!(found, places);
         }
+    }
+
+    #[test]
+    fn a_shell_goes_by_its_usual_names() {
+        let shell = |name: &str| serde_json::from_value::<BashShell>(json!(name)).unwrap();
+        assert_eq!(shell("cmd.exe"), BashShell::Cmd);
+        for name in ["power_shell", "powershell", "powershell.exe", "pwsh"] {
+            assert_eq!(shell(name), BashShell::PowerShell, "{name}");
+        }
+        assert_eq!(shell("bash"), if cfg!(windows) { BashShell::Sh } else { BashShell::Auto });
     }
 
     #[test]

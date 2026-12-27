@@ -40,7 +40,11 @@ impl ToolGateway {
             Ok(path) => path.abs,
             Err(outside) => self.uploaded_file(Path::new(path))?.ok_or(outside)?,
         };
-        if std::fs::metadata(&resolved)?.len() > 5 * 1024 * 1024 {
+        let size = std::fs::metadata(&resolved).map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => ToolsError::NotFound { path: path.to_owned() },
+            _ => error.into(),
+        })?;
+        if size.len() > 5 * 1024 * 1024 {
             return Err(ToolsError::InvalidArgument("image read exceeds 5 MiB".into()));
         }
         let bytes = std::fs::read(&resolved)?;

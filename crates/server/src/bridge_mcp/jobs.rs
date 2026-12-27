@@ -12,7 +12,7 @@ pub(crate) use start::dispatch;
 
 const FRONT_RUN_CODE_MS: u64 = 600_000;
 const MAX_FOREGROUND_WAIT_MS: u64 = 600_000;
-const DEFAULT_JOB_WAIT_MS: u64 = 30_000;
+pub(crate) const DEFAULT_JOB_WAIT_MS: u64 = 30_000;
 const MAX_JOB_WAIT_MS: u64 = 600_000;
 /// A finished job wakes a main session, so a longer wait would only hold its turn open. A child
 /// session gives its report when its turn ends and cannot be woken; it keeps the full budget.
@@ -257,22 +257,21 @@ pub(crate) async fn control_keyed_in_turn(
     if !matches!(action, "status" | "wait" | "cancel") {
         return failure("Use action status, wait, or cancel");
     }
-    let deadline = if let Some(value) = args.get("wait_ms") {
-        let Some(ms) = value.as_u64().filter(|ms| action == "wait" && (1..=MAX_JOB_WAIT_MS).contains(ms)) else {
-            return failure("wait_ms is only valid for wait and must be between 1 and 600000");
-        };
-        let ms = if woken_when_done(sid) { ms.min(MAX_WOKEN_SESSION_WAIT_MS) } else { ms };
-        Some(Instant::now() + Duration::from_millis(ms))
-    } else {
-        (action == "wait").then(|| Instant::now() + Duration::from_millis(DEFAULT_JOB_WAIT_MS))
+    // Models that fill every field send a wait with every action. A refusal made GPT try the same call again and again.
+    let wait_ms = match args.get("wait_ms").filter(|_| action == "wait") {
+        None | Some(Value::Null) => DEFAULT_JOB_WAIT_MS,
+        Some(value) => match value.as_f64() {
+            Some(ms) => {
+                let most = if woken_when_done(sid) { MAX_WOKEN_SESSION_WAIT_MS } else { MAX_JOB_WAIT_MS };
+                (ms as u64).clamp(1, most)
+            }
+            None => return failure("wait_ms must be a number of milliseconds"),
+        },
     };
+    let deadline = (action == "wait").then(|| Instant::now() + Duration::from_millis(wait_ms));
     if id.as_str().starts_with("notif-daemon-") && jobs.supports_keeper_jobs() {
         let mut args = args.clone();
-        if woken_when_done(sid) {
-            if let Some(ms) = args["wait_ms"].as_u64() {
-                args["wait_ms"] = json!(ms.min(MAX_WOKEN_SESSION_WAIT_MS));
-            }
-        }
+        args["wait_ms"] = json!(wait_ms);
         return keeper_wait::control(store, sid, jobs, &args, cancel, input, call).await;
     }
     if !jobs.owns_session(sid) || !jobs.is_bridge_background(&id) {

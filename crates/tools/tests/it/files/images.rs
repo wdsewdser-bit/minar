@@ -49,6 +49,8 @@ fn png_read_uses_typed_result_and_workspace_boundary() {
     assert_eq!(std::path::Path::new(&images[0].path), dunce(&root.join("picture.png")));
     assert_eq!(store.get_blob(&images[0].blob.blake3).unwrap().unwrap(), png);
     assert!(!value.to_string().contains("base64"));
+    let gone = gateway.call_tool_with_images("read", json!({"path":"gone.png"}), None).unwrap_err();
+    assert_eq!(gone.to_string(), "file not found: gone.png");
     let (_, fake) = gateway.call_tool_with_images("read", json!({"path":"fake.png"}), None).unwrap();
     assert!(fake.is_empty());
     std::fs::write(d.path().join("outside.png"), &png).unwrap();

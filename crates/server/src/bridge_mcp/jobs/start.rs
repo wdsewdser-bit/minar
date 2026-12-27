@@ -40,16 +40,14 @@ fn parse_wait(
     let explicit = background == Some(true);
     let timeout = args["timeout_ms"].as_u64();
     let durable = jobs == Some(true);
-    if background == Some(false) || jobs.is_none() {
-        if explicit || wait.is_some() {
-            return Err("Background jobs are unavailable for this turn; omit background and foreground_wait_ms and split the work into shorter foreground calls");
+    // A program that may take longer than the foreground allows becomes a job where that is possible.
+    let too_long = name == "run_code" && timeout.is_some_and(|ms| ms > FRONT_RUN_CODE_MS);
+    if jobs.is_none() || background == Some(false) && !(too_long && durable) {
+        if explicit {
+            return Err("Background jobs are unavailable for this turn; omit background and split the work into shorter foreground calls");
         }
-        if name == "run_code" && timeout.is_some_and(|ms| ms > FRONT_RUN_CODE_MS) {
-            return Err(if durable {
-                "Foreground run_code exceeds 600000 ms; set background:true and read its output when it finishes, or shorten the call"
-            } else {
-                "Foreground run_code exceeds 600000 ms; set timeout_ms to at most 600000 and split the work into shorter calls"
-            });
+        if too_long {
+            args["timeout_ms"] = json!(FRONT_RUN_CODE_MS);
         }
         return Ok(None);
     }
@@ -298,4 +296,36 @@ async fn start(
     };
     let receipt = receipt(turn, &id, reason, started, progress.summary(), queue.blocker());
     Ok((ToolExecResult::ok_readonly(receipt.to_string()), true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_runs_as_near_to_its_fields_as_its_turn_allows() {
+        let parse = |jobs, mut args: Value| {
+            let wait = parse_wait("run_code", &mut args, jobs, Duration::from_secs(300));
+            (wait.map(|wait| wait.map(|wait| (wait.explicit, wait.timeout))), args)
+        };
+        let long = 900_000;
+        // Without jobs it stays in the foreground, and ends when that ends.
+        for mut args in [
+            json!({"foreground_wait_ms":5}),
+            json!({"foreground_wait_ms":5, "background":true}),
+            json!({"background":false}),
+            json!({}),
+        ] {
+            args["timeout_ms"] = json!(long);
+            assert_eq!(parse(None, args), (Ok(None), json!({"timeout_ms":FRONT_RUN_CODE_MS})));
+        }
+        assert!(parse(None, json!({"background":true})).0.unwrap_err().contains("unavailable for this turn"));
+
+        // A job of its own is better than an early end, if the job outlives the turn.
+        let args = json!({"background":false, "timeout_ms":long});
+        assert_eq!(parse(Some(true), args.clone()).0, Ok(Some((false, Some(long)))));
+        assert_eq!(parse(Some(false), args), (Ok(None), json!({"timeout_ms":FRONT_RUN_CODE_MS})));
+        let short = json!({"background":false, "timeout_ms":5});
+        assert_eq!(parse(Some(true), short), (Ok(None), json!({"timeout_ms":5})));
+    }
 }

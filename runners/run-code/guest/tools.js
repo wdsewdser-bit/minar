@@ -79,7 +79,10 @@ const h = _Object_freeze({
       result.stderr_truncated = r.stderr_truncated;
       if (r.evidence_handle) result.evidence_handle = r.evidence_handle;
     }
-    return result;
+    // Scripts ask for it as they do with h.bash. It only repeats the streams, so whoever prints the result does not get it.
+    const streams = [r.stdout, r.stderr].filter((text) => text);
+    const value = streams.join(streams[0]?.endsWith("\n") ? "" : "\n");
+    return _Object.defineProperty(result, "output", { value });
   },
   daemon_start: (id, cmd, opts) =>
     invokeHost("h.daemon_start", {

@@ -169,16 +169,26 @@ pub(crate) fn parse(patch: &str) -> Result<Vec<PatchOp>, ToolsError> {
     let mut i = 0;
     while i < body.len() {
         let line = body[i];
-        if line.trim().is_empty() {
+        // Two patches in one text say the same as one patch.
+        if line.trim().is_empty() || matches!(line, "*** End Patch" | "*** Begin Patch") {
             i += 1;
         } else if let Some(p) = line.strip_prefix("*** Add File: ") {
             i += 1;
             let mut content = String::new();
-            while i < body.len() && body[i].starts_with('+') {
-                content.push_str(&body[i][1..]);
+            let rest = &body[i..];
+            let section = &rest[..rest.iter().position(|l| l.starts_with("*** ")).unwrap_or(rest.len())];
+            // The lines of a new file begin with a plus. If none does, they are the file as it is. Otherwise only an
+            // empty line can have lost its plus.
+            let marked = section.iter().any(|l| l.starts_with('+'));
+            let is_text =
+                |l: &str| if marked { l.starts_with('+') || l.is_empty() } else { !l.starts_with(NO_NEWLINE) };
+            let text = section.iter().take_while(|l| is_text(l)).count();
+            let text = section[..text].iter().rposition(|l| !l.is_empty()).map_or(0, |last| last + 1);
+            for l in &section[..text] {
+                content.push_str(l.strip_prefix('+').filter(|_| marked).unwrap_or(l));
                 content.push('\n');
-                i += 1;
             }
+            i += text;
             if body.get(i).is_some_and(|l| l.starts_with(NO_NEWLINE)) {
                 content.pop();
                 i += 1;
@@ -495,6 +505,11 @@ pub(crate) fn apply_hunks(path: &str, text: &str, hunks: &[Hunk]) -> Result<Stri
                 if by_dist[0].0 <= 25 && by_dist[0].0 < by_dist[1].0 {
                     found = vec![by_dist[0].1];
                 }
+            }
+            // The rest of the patch has these lines as often as the rest of the file: every hunk means the next place.
+            let alike: Vec<&Hunk> = hunks[n..].iter().filter(|other| other.old == h.old).collect();
+            if !used_full_fallback && alike.len() == found.len() && alike.iter().all(|other| other.header.is_none()) {
+                found.truncate(1);
             }
         }
 

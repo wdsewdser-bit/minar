@@ -152,7 +152,7 @@ async fn auto_background_keeps_the_same_execution_and_explicit_cancel_still_work
     assert_eq!(runner.launches.load(Ordering::SeqCst), 3);
     let parent = CancellationToken::new();
     srv.set_bridge_turn("jobs", "origin-run_code".into(), &parent, CancellationToken::new(), None);
-    // A wait budget next to background:true is the auto-promoting foreground wait, not an error.
+    // Without jobs, a wait budget next to background:true leaves an ordinary call in the foreground, not an error.
     assert!(jobs::dispatch(
         runner.clone(),
         None,
@@ -163,7 +163,7 @@ async fn auto_background_keeps_the_same_execution_and_explicit_cancel_still_work
         std::time::Duration::from_millis(1)
     )
     .await
-    .is_some_and(|(r, _)| !format!("{r:?}").contains("cannot be combined")));
+    .is_none());
     assert_eq!(runner.launches.load(Ordering::SeqCst), 3);
     let explicit = tokio::time::timeout(
         std::time::Duration::from_secs(30),
@@ -218,27 +218,6 @@ async fn auto_background_keeps_the_same_execution_and_explicit_cancel_still_work
         .await
         .unwrap();
         assert!(error.is_error, "{}", error.output);
-    }
-    for (runner, scope, available) in
-        [(runner.clone(), None, false), (unavailable.clone(), Some(&turn), false), (runner.clone(), Some(&turn), true)]
-    {
-        let mut args = json!({"background":false,"timeout_ms":600001});
-        let (error, _) = jobs::dispatch(
-            runner,
-            scope,
-            &CallId::new("over-limit"),
-            "run_code",
-            &mut args,
-            CancellationToken::new(),
-            std::time::Duration::from_secs(300),
-        )
-        .await
-        .unwrap();
-        assert!(error.is_error);
-        assert_eq!(error.output.contains("background:true"), available, "{}", error.output);
-        if !available {
-            assert!(error.output.contains("split the work"), "{}", error.output);
-        }
     }
     assert_eq!(unavailable.launches.load(Ordering::SeqCst), 0);
     srv.shutdown();

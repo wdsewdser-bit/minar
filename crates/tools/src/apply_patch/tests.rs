@@ -159,6 +159,46 @@ fn a_hunk_that_fits_nowhere_shows_the_closest_lines() {
 }
 
 #[test]
+fn a_new_file_is_understood_without_some_or_all_of_its_plus_signs() {
+    let added = |section: &str| {
+        let ops = parse(&format!("*** Begin Patch\n*** Add File: a\n{section}*** Delete File: b\n*** End Patch"));
+        match &ops.unwrap()[..] {
+            [PatchOp::Add { content, .. }, PatchOp::Delete { .. }] => content.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(added("+one\n\n\n+two\n+\n\n"), "one\n\n\ntwo\n\n");
+    assert_eq!(added("// one\n\n  two\n"), "// one\n\n  two\n");
+    assert_eq!(added(""), "");
+    let mixed = parse("*** Begin Patch\n*** Add File: a\n+one\ntwo\n*** End Patch").unwrap_err();
+    assert!(mixed.to_string().contains("unexpected line: \"two\""), "{mixed}");
+}
+
+#[test]
+fn two_patches_in_one_text_are_read_as_one() {
+    for between in ["*** End Patch\n", "*** End Patch\n*** Begin Patch\n"] {
+        let text =
+            format!("*** Begin Patch\n*** Update File: a\n@@\n-x\n+y\n{between}*** Add File: b\n+z\n*** End Patch");
+        assert_eq!(parse(&text).unwrap().len(), 2, "{between}");
+    }
+}
+
+#[test]
+fn hunks_with_the_same_lines_take_their_places_in_order() {
+    let src = "fn a() {\n    f(1);\n}\nfn b() {\n    f(1);\n}\nfn c() {\n    f(1);\n}\n";
+    let hunk = |header: &str, new: &str| format!("@@{header}\n-    f(1);\n+    f({new});\n");
+    for first in ["", " fn a() {"] {
+        let out = patched(src, &[hunk(first, "2"), hunk("", "3"), hunk("", "4")].concat()).unwrap();
+        assert_eq!(out, "fn a() {\n    f(2);\n}\nfn b() {\n    f(3);\n}\nfn c() {\n    f(4);\n}\n");
+    }
+    // Fewer hunks than places, or one that names its place: the order does not say which one the first hunk means.
+    for body in [hunk("", "2") + &hunk("", "3"), [hunk("", "2"), hunk(" fn a() {", "3"), hunk("", "4")].concat()] {
+        let error = patched(src, &body).unwrap_err().to_string();
+        assert!(error.contains("hunk 1 of f: context is ambiguous (3 matches at lines 2, 5, 8)"), "{error}");
+    }
+}
+
+#[test]
 fn an_explicit_header_keeps_its_hunk_out_of_earlier_code() {
     let src = "fn a() {\n    x = 1;\n}\nfn b() {\n    y = 1;\n}\n";
     let err = patched(src, "@@ fn b() {\n-    x = 1;\n+    x = 2;\n").unwrap_err();

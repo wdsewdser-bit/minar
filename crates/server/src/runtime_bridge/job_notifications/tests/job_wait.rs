@@ -228,6 +228,31 @@ async fn hot_keeper_daemon_terminal_wait_settles_notice_without_waking_owner() {
 }
 
 #[harness_fixture_test::test]
+async fn a_job_answers_although_the_wait_does_not_fit_its_action_or_its_limits() {
+    let f = Fixture::new();
+    let sid = f.create();
+    seed_origin(&f, &sid, "wait-origin");
+    let store = &f.service.store;
+    let jobs = JobRegistry::new(Some(store.clone()));
+    jobs.attach_session(SessionId::new(&sid), None);
+    let id = jobs.register_bridge_job(JobKind::Exec, "build".into(), CancelToken::new(), "wait-origin");
+    assert!(jobs.promote(&id).unwrap());
+    let ask = async |action: &str, wait: Value| {
+        let args = json!({"job_id":id, "action":action, "wait_ms":wait});
+        crate::bridge_mcp::jobs::control(Some(store), &sid, &jobs, &args, CancellationToken::new()).await
+    };
+    let answer = |result: ToolExecResult| {
+        assert!(!result.is_error, "{}", result.output);
+        serde_json::from_str::<Value>(&result.output).unwrap()
+    };
+    assert_eq!(answer(ask("status", json!(0)).await)["job"]["state"], "running");
+    assert_eq!(answer(ask("wait", json!(0)).await)["wait_timed_out"], true);
+    assert!(ask("wait", json!("soon")).await.is_error);
+    jobs.finish_job(&id, JobState::Succeeded, Some(0), vec![], None);
+    assert_eq!(answer(ask("wait", json!(9_000_000)).await)["job"]["state"], "succeeded");
+}
+
+#[harness_fixture_test::test]
 async fn a_job_wait_ends_when_the_user_sends_a_message_and_marks_a_result_it_returns_as_read() {
     let f = Fixture::new();
     let sid = f.create();

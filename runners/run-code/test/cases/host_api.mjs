@@ -210,4 +210,13 @@ test("h.sh gives the streams of h.bash, and what the model has to know about the
   result = { status: "cancelled", stdout: "", stderr: "", stdout_truncated: false, evidence_handle: "blob" };
   assert.deepEqual(await short(), { status: "cancelled", exit_code: null, stdout: "", stderr: "" });
   assert.deepEqual(requests(runner), Array(3).fill(["h.bash", { cmd: "check" }]));
+
+  const output = async (stdout, stderr) => {
+    result = { status: "succeeded", exit_code: 0, stdout, stderr };
+    return (await runner.run('return (await h.sh("check")).output;')).value;
+  };
+  assert.equal(await output("out\n", "err\n"), "out\nerr\n");
+  assert.equal(await output("out", "err"), "out\nerr");
+  assert.equal(await output("", "err"), "err");
+  assert.equal(await output("", ""), "");
 });
