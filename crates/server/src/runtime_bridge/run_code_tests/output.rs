@@ -10,12 +10,18 @@ async fn run_code_description_examples_execute_against_real_helpers() {
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("src/util.mjs"), "export function a() {}\nexport async function b() {}\n").unwrap();
-    std::fs::write(root.join("src/config.mjs"), "export default {\n  timeout: 30,\n};\n").unwrap();
-    std::fs::create_dir_all(root.join("test")).unwrap();
-    for name in ["config", "server"] {
-        let test = format!("import test from \"node:test\";\ntest(\"of the {name}\", () => {{}});\n");
-        std::fs::write(root.join(format!("test/{name}.test.mjs")), test).unwrap();
-    }
+    std::fs::write(root.join("src/config.py"), "timeout = 30\n").unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(root.join("tests/test_config.py"), "assert timeout == 30\n").unwrap();
+    std::fs::write(root.join("TODO.md"), "the next task\n").unwrap();
+    // Stands in for pytest: one test has always failed, the other one fails if only one of the files is edited.
+    let pytest = r#"import { readFileSync } from "node:fs";
+const number = (path) => readFileSync(path, "utf8").match(/\d+/)[0];
+console.log("FAILED tests/test_old.py::test_old - AssertionError");
+if (number("src/config.py") !== number("tests/test_config.py")) console.log("FAILED tests/test_config.py::test_timeout");
+process.exit(1);
+"#;
+    std::fs::write(root.join("pytest.mjs"), pytest).unwrap();
     let runner = SessionToolRunner::new(
         sid.clone(),
         "isolated".into(),
@@ -33,23 +39,21 @@ async fn run_code_description_examples_execute_against_real_helpers() {
     let desc = harness_types::features::RUN_CODE_DESCRIPTION;
     let mut blocks: Vec<&str> = desc.split("```js\n").skip(1).map(|b| b.split("\n```").next().unwrap()).collect();
     assert_eq!(blocks.len(), 2, "description examples changed; update this test");
-    let later = "console.log(await load('test')('server'))";
-    assert!(desc.contains(&format!("a later program is just {later}:")));
-    blocks.push(later);
-    let expect = ["2: export async function b() {}", "[no matches]", "of the server"];
+    blocks.push("console.log(await load('failed')())");
+    let expect = ["2: export async function b() {}", "the next task", "FAILED tests/test_old.py::test_old"];
     for (i, code) in blocks.iter().enumerate() {
         let res = runner
             .execute(
                 CallId::new(format!("example-{i}")),
                 "run_code".into(),
-                json!({"code": code, "timeout_ms": 60000}),
+                json!({"code": code.replace("pytest -q", "node pytest.mjs"), "timeout_ms": 60000}),
                 CancellationToken::new(),
             )
             .await;
         assert!(!res.is_error, "example {} failed: {}", i + 1, res.output);
         assert!(res.output.contains(expect[i]), "example {} output: {}", i + 1, res.output);
     }
-    assert!(std::fs::read_to_string(root.join("src/config.mjs")).unwrap().contains("timeout: 60"));
+    assert!(std::fs::read_to_string(root.join("src/config.py")).unwrap().contains("timeout = 60"));
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
