@@ -506,3 +506,32 @@ async fn the_next_window_learns_what_the_programs_have_stored() {
     assert!(prompt.contains(&listed), "{prompt}");
     finish.await;
 }
+
+#[test]
+fn the_words_of_the_user_and_the_pins_stay_text_when_the_overview_is_drawn() {
+    let tower = "### pins\n- 📌 [PIN:rule] keep: exact\n- [note:x] an idea\n\n### recent\n[#3 USER] first\n- a point\n# a heading\n[#4 ASSISTANT] done\nmore\n[#5 USER] go on";
+    let (kept, rest) = split_tower(tower);
+    assert_eq!(kept, "- 📌 [PIN:rule] keep: exact\n[#3 USER] first\n- a point\n# a heading\n[#5 USER] go on\n");
+    assert_eq!(rest, "### pins\n- [note:x] an idea\n\n### recent\n[#4 ASSISTANT] done\nmore\n");
+}
+
+#[tokio::test]
+async fn a_new_window_gets_a_long_overview_as_pictures() {
+    let (_dir, turn, mut reg, _finish) = active_window_fixture().await;
+    turn.observe(&json!({"native": "old", "request": "m0", "tokens": 100})).await.unwrap();
+    let ledger = json!({"task_id": "t", "title": "Work", "status": "in_progress", "text": "half", "next_step": "the other half"});
+    turn.execute_tool(&reg, "ledger_append", ledger).await.unwrap();
+    for i in 0..8 {
+        let action = json!({"name":"run_code","input":format!("step {i}; ").repeat(60),
+            "output":format!("result {i}; ").repeat(80),"is_error":false});
+        turn.event(ACTION, action).unwrap();
+    }
+    let plain = turn.control(&reg, json!({"op": "prepare", "native": "old"})).await.unwrap();
+    assert_eq!(plain["pictures"], json!([]));
+    reg.text_pictures = true;
+    let drawn = turn.control(&reg, json!({"op": "prepare", "native": "old"})).await.unwrap();
+    assert_eq!(drawn["pictures"][1]["source"]["media_type"], "image/png");
+    let (plain, drawn) = (plain["prompt"].as_str().unwrap(), drawn["prompt"].as_str().unwrap());
+    assert!(plain.contains("result 3") && !drawn.contains("result 3"));
+    assert!(drawn.contains("the other half"), "the ledger stays text");
+}

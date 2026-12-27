@@ -87,6 +87,8 @@ struct SessionMcpRegistration {
     api_window: Option<Arc<window::WindowTurn>>,
     image_store: Option<harness_store::Store>,
     vision: bool,
+    /// The model reads a large text as pictures.
+    text_pictures: bool,
     team_dispatcher: Option<crate::Dispatcher>,
     team_job: Option<String>,
     /// For a program that has no other way to get news of its team between two requests.

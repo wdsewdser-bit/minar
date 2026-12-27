@@ -70,6 +70,7 @@ const DEFAULTS = {
   rejectCommit: false,
   lostCommits: 0, // so many answers to "commit" never arrive
   commitBodyLimit: Infinity,
+  pictures: undefined, // the overview of the work so far
   teamText: undefined, // the updates of the team that wait for the model
   resumeInputTokens: undefined,
   // What Claude does.
@@ -132,6 +133,7 @@ function windowPlan(options, seen, { op, native }) {
     limit_tokens: options.limit,
     forced: options.retryHard && seen.ops.some((earlier) => earlier.op === "failed"),
     prompt: options.automatic ? AUTO_CONTINUATION : CONTINUATION,
+    pictures: options.pictures,
   };
 }
 

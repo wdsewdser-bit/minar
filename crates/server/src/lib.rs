@@ -21,6 +21,7 @@ pub mod provider_catalog;
 pub mod rpc;
 pub mod runtime_bridge;
 mod supervise;
+mod text_picture;
 mod usage;
 use auth::{Allowlist, Auth, PairSource};
 use axum::{

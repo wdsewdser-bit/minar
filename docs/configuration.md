@@ -59,6 +59,7 @@ Experiments. They are off in every preset:
 | `compact_edit_ack`<br>`Short receipts for written files` | Shorter receipts for file writes. Took more turns in our benchmark, with no better score |
 | `object_object_hint`<br>`Hint about [object Object]` | Point out repeated `[object Object]` in script output. No gain in our benchmark |
 | `numbered_experience`<br>`Numbered notes of experience` | Keep the experience carried into new windows as numbered notes, word for word, instead of one paragraph the model rewrites |
+| `text_pictures`<br>`Large texts as pictures` | Send large tool results and the overview of a new window to Opus 5.6 and Sonnet 5.6 as pictures, which costs less than half of the text. What is easy to misread goes along as text. Works on the Claude bridge only |
 
 ## `config.json`
 

@@ -71,8 +71,12 @@ export class WindowedTurn {
   }
 
   #startIn(candidate) {
-    const prompt =
+    let prompt =
       candidate.include_images === false ? candidate.prompt : handoffPrompt(candidate.prompt, this.#p.prompt);
+    if (candidate.pictures?.length) {
+      const [first, ...attachments] = typeof prompt === "string" ? [{ type: "text", text: prompt }] : prompt;
+      prompt = [first, ...candidate.pictures, ...attachments];
+    }
     this.#candidate = candidate;
     this.#session.activeTurn.windowTransition = true;
     this.#next = {

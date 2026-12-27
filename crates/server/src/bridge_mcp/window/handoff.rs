@@ -277,7 +277,7 @@ impl WindowTurn {
         }
         let include_images = candidate.resume || (!candidate.automatic && needs_images(&entries));
         let epoch = required(&preview, "epoch_id", 120)?.to_owned();
-        let (prompt, first_sdk_request) =
+        let (prompt, first_sdk_request, pictures) =
             self.first_message(reg, &candidate, &preview, entries, &args["messages"]).await?;
         if candidate.economic && !cheaper_to_rebuild(state.window.tokens, &prompt) {
             return Ok(json!({"switch":false}));
@@ -304,7 +304,7 @@ impl WindowTurn {
             first_sdk_request,
         });
         Ok(
-            json!({"switch":true,"token":token,"prompt":prompt,"include_images":include_images,"limit_tokens":self.limit,"old":candidate.old}),
+            json!({"switch":true,"token":token,"prompt":prompt,"pictures":pictures,"include_images":include_images,"limit_tokens":self.limit,"old":candidate.old}),
         )
     }
 
@@ -460,7 +460,7 @@ impl WindowTurn {
         preview: &Value,
         entries: Vec<Value>,
         messages: &Value,
-    ) -> Result<(String, Option<BridgeFirstRequestMetrics>), String> {
+    ) -> Result<(String, Option<BridgeFirstRequestMetrics>, Vec<Value>), String> {
         let Candidate { automatic, resume, forced, .. } = *candidate;
         let run = self.after_turn.as_ref().filter(|_| automatic).map_or(&self.run, |wake| &wake.origin_run);
         let original = if automatic { AUTO_WAKE_PROMPT } else { preview["user_request"].as_str().unwrap_or("") };
@@ -473,8 +473,8 @@ impl WindowTurn {
         if let Some(rule) = rule {
             request = format!("{rule}\n\n{request}");
         }
-        let tower = dedupe_tower(preview["tower"].as_str().unwrap_or(""));
-        let packet = self.packet(reg, run, entries, self.mistake_trial() && !automatic && !resume).await?;
+        let mut tower = dedupe_tower(preview["tower"].as_str().unwrap_or(""));
+        let mut packet = self.packet(reg, run, entries, self.mistake_trial() && !automatic && !resume).await?;
         // The old window may have no ledger at all, so carry the public history too.
         let history = resume
             .then(|| crate::runtime_bridge::build_child_history_fallback_summary(&self.store, &self.session, &[]));
@@ -484,13 +484,30 @@ impl WindowTurn {
             (.., true) => 1,
             _ => 0,
         };
-        Ok(prepare_prompt(
+        let mut pictures = Vec::new();
+        if reg.text_pictures {
+            let (kept, rest) = split_tower(&tower);
+            let actions = packet.actions.as_array().into_iter().flatten().map(|action| format!("\n{action}"));
+            let overview = format!("{rest}\nRecent actions:{}", actions.collect::<String>());
+            let drawn = tokio::task::spawn_blocking(move || crate::text_picture::draw(&overview));
+            if let Some(drawn) = drawn.await.map_err(|e| e.to_string())? {
+                tower = format!("{kept}\n{OVERVIEW_IN_PICTURES}");
+                packet.actions = json!("in the pictures");
+                pictures.push(json!({"type":"text","text":format!("{OVERVIEW_LABEL} {}", drawn.legend)}));
+                pictures.extend(drawn.pages.iter().map(|page| {
+                    let data = harness_providers::encode_base64(page);
+                    json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}})
+                }));
+            }
+        }
+        let (prompt, metrics) = prepare_prompt(
             [&request, &tower, &packet.ledger, &packet.snippets, &packet.actions.to_string()],
             &packet.standing,
             &packet.experience,
             history.as_deref(),
             switch_mode,
-        ))
+        );
+        Ok((prompt, metrics, pictures))
     }
 
     /// What both kinds of a switch take from the store and the workspace.

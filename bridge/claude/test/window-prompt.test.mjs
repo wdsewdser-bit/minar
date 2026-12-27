@@ -177,3 +177,13 @@ test("rejected activation does not consume an offer even when the model answered
   const run = await exercise({ rejectCommit: true, teamText: "[Team updates]\nSynthetic decision" });
   assert.deepEqual(run.teamOps, [{ op: "offer_window" }]);
 });
+
+test("the pictures of the overview stand behind the request and before the images of the old window", async () => {
+  const label = textBlock("The pictures show the work so far.");
+  const page = { ...pixel, source: { ...pixel.source, data: "cGFnZQ==" } };
+  const plain = await exercise({ pictures: [label, page] });
+  assert.deepEqual(plain.candidatePrompts, [[continuation, label, page]]);
+  const run = await exercise({ inputPrompt: [request, previous, pixel], pictures: [label, page] });
+  assert.deepEqual(run.candidatePrompts, [[continuation, label, page, previous, pixel]]);
+  assert.equal(run.ops.find((op) => op.op === "commit").first_sdk_request.image_count, 2);
+});

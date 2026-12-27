@@ -1,0 +1,64 @@
+use super::*;
+
+/// The pixels of a page, by the format that `png` writes.
+fn pixels(page: &[u8]) -> (usize, usize, Vec<u8>) {
+    let number = |at: usize| u32::from_be_bytes(page[at..at + 4].try_into().unwrap()) as usize;
+    let (width, height) = (number(16), number(20));
+    let at = page.windows(4).position(|name| name == b"IDAT").unwrap();
+    let mut raw = Vec::new();
+    flate2::read::ZlibDecoder::new(&page[at + 4..at + 4 + number(at - 4)]).read_to_end(&mut raw).unwrap();
+    (width, height, raw)
+}
+
+#[test]
+fn a_large_text_becomes_pages_and_a_short_one_stays_text() {
+    let line = "    let range_text = &before_text[range_start..line_offsets[hunk.end]];\n";
+    assert!(draw(&line.repeat(20)).is_none());
+    let drawn = draw(&line.repeat(300)).unwrap();
+    assert_eq!(drawn.pages.len(), 3);
+    let (width, height, raw) = pixels(&drawn.pages[0]);
+    assert_eq!((width, height, raw.len()), (1568, 728, 728 * 785));
+    let (_, last, _) = pixels(&drawn.pages[2]);
+    assert!(last < 728, "the last page ends below its text");
+    assert!(!drawn.legend.contains('‹') && !drawn.legend.contains("blue") && !drawn.legend.contains("tab"));
+}
+
+#[test]
+fn what_is_easy_to_misread_goes_along_as_text() {
+    let text = "开关 `自动记错笔记` 已打开，见 config（默认）；完成 😀👍 然后, 结束 ```\n".repeat(80);
+    let legend = draw(&text).unwrap().legend;
+    for piece in ["‹1›`自动记错笔记`\n", "›g（\n", "›😀👍\n", "›后,\n", "›```"] {
+        assert!(legend.contains(piece), "{piece} in {legend}");
+    }
+    assert_eq!(legend.matches("自动记错笔记").count(), 1, "equal pieces have one number");
+    assert!(legend.contains("are blue"));
+}
+
+#[test]
+fn a_text_that_would_not_get_cheaper_stays_text() {
+    // Every line has another piece without a glyph.
+    let text: String = (0..900u32).map(|i| format!("{}\n", char::from_u32(0x1f300 + i % 700).unwrap())).collect();
+    assert!(tokens(&text) > 1500.0);
+    assert!(draw(&text.repeat(2)).is_none());
+}
+
+#[test]
+fn every_common_character_has_a_glyph() {
+    for c in "azAZ09~|\u{b6}→─├│…“”，。；：（）！？、《》中文繁體鍵盤かな‹›".chars()
+    {
+        assert!(GLYPHS.places.contains_key(&(c, false)), "{c}");
+    }
+    assert!("‹›0123456789".chars().all(|c| GLYPHS.places.contains_key(&(c, true))));
+}
+
+/// Writes the pictures of a file, to look at them: TEXT_PICTURE_IN=file TEXT_PICTURE_OUT=folder.
+#[test]
+#[ignore = "writes files"]
+fn pictures_of_a_file() {
+    let (from, to) = (std::env::var("TEXT_PICTURE_IN").unwrap(), std::env::var("TEXT_PICTURE_OUT").unwrap());
+    let drawn = draw(&std::fs::read_to_string(from).unwrap()).unwrap();
+    std::fs::write(format!("{to}/legend.txt"), &drawn.legend).unwrap();
+    for (i, page) in drawn.pages.iter().enumerate() {
+        std::fs::write(format!("{to}/page{i}.png"), page).unwrap();
+    }
+}

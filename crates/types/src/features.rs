@@ -123,6 +123,10 @@ pub struct HarnessFeatures {
     /// rewrites (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_numbered_experience")]
     pub numbered_experience: bool,
+    /// The newest Claude models get large results and the overview at the start of a window as pictures, which cost less
+    /// (default off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_text_pictures")]
+    pub text_pictures: bool,
     /// Enable Tier 2 compile/typecheck silent preflight (requires enable_silent_preflight, default off).
     #[serde(default)]
     pub enable_tier2_preflight: bool,
@@ -169,6 +173,7 @@ impl HarnessFeatures {
             compact_edit_ack: false,
             object_object_hint: false,
             numbered_experience: false,
+            text_pictures: false,
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
             handoff_soft_remind_percent: None,
@@ -206,6 +211,7 @@ impl HarnessFeatures {
             compact_edit_ack: false,
             object_object_hint: false,
             numbered_experience: false,
+            text_pictures: false,
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
             handoff_soft_remind_percent: None,
@@ -243,6 +249,7 @@ impl HarnessFeatures {
             compact_edit_ack: false,
             object_object_hint: false,
             numbered_experience: false,
+            text_pictures: false,
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
             handoff_soft_remind_percent: None,

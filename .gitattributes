@@ -3,6 +3,7 @@
 * text=auto eol=lf
 
 *.png binary
+*.bin binary
 *.jpg binary
 *.ico binary
 *.woff2 binary

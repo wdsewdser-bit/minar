@@ -59,6 +59,7 @@
 | `compact_edit_ack`<br>`精简文件写入回执` | 缩短写文件的回执。在我们的评测里多用了几轮，得分没有提高 |
 | `object_object_hint`<br>`脚本对象序列化提示` | 脚本输出里反复出现 `[object Object]` 时给出提示。在我们的评测里没有好处 |
 | `numbered_experience`<br>`经验逐条编号保存` | 带进新窗口的工作经验逐条编号、原样保存，不再由模型每次整段重写 |
+| `text_pictures`<br>`大段文字画成图片` | 给 Opus 5.6 和 Sonnet 5.6 的大段工具结果和换窗概要画成图片，花费不到文字的一半；容易看错的部分仍附文字。目前只在 Claude 桥接上生效 |
 
 ## `config.json`
 

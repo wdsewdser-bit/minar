@@ -291,7 +291,7 @@ fn timeout_advice(reg: &SessionMcpRegistration) -> &'static str {
 }
 
 /// The result as the model reads it. Only this copy is changed: `output`, the history and a replay keep the original.
-async fn model_content(
+pub(super) async fn model_content(
     reg: &SessionMcpRegistration,
     tool: &str,
     result: &ToolExecResult,
@@ -315,8 +315,38 @@ async fn model_content(
             content[0]["text"] = json!(text);
         }
     }
+    // These tools give what was drawn before word for word.
+    let is_exact = window::tool(tool);
+    if reg.text_pictures && !result.is_error && !is_exact {
+        content = off_thread(move || as_pictures(content)).await;
+    }
     content
 }
+
+/// The first text of a result as pictures, if that is much cheaper. What the host says about a program stays text.
+fn as_pictures(mut content: Vec<Value>) -> Vec<Value> {
+    let Some(text) = content.first().and_then(|block| block["text"].as_str()) else { return content };
+    let is_note = |line: &str| line.starts_with("[run_code]") || line.starts_with("[harness_hint:");
+    let body: usize = text.split_inclusive('\n').take_while(|line| !is_note(line)).map(str::len).sum();
+    let Some(drawn) = crate::text_picture::draw(&text[..body]) else { return content };
+    let notes = text[body..].to_owned();
+    let mut blocks = vec![text_block(format!("{PICTURES_NOTE} {}", drawn.legend))];
+    blocks.extend(
+        drawn
+            .pages
+            .iter()
+            .map(|page| json!({"type":"image","mimeType":"image/png","data":harness_providers::encode_base64(page)})),
+    );
+    if !notes.is_empty() {
+        blocks.push(text_block(notes));
+    }
+    content.splice(..1, blocks);
+    content
+}
+
+const PICTURES_NOTE: &str = "The pictures below show the text of this result, which costs less than half that way. \
+    Where you must be sure of a character, print just those lines: a short result comes as text. h.edit finds `old` \
+    even if a space, a backtick or the width of a mark differs.";
 
 /// What the host has to say about a result. The model wrote the reason of its own stop itself, and the output of a soft
 /// reject says everything already.

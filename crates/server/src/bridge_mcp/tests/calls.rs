@@ -145,3 +145,30 @@ async fn a_client_that_repeats_a_failing_call_is_told_so_and_stopped_in_the_end(
     assert!(last.reported_stop().unwrap().2.starts_with("tool loop: same call failed 8 times"));
     assert!(step.is_cancelled(), "the client cannot go on");
 }
+
+#[tokio::test]
+async fn a_large_result_goes_as_pictures_only_where_the_model_reads_them() {
+    let srv = BridgeMcpServer::new();
+    srv.register_session("s", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
+    let logs = vec!["let total = first + second; // 合计"; 400];
+    let output = json!({"ok":true,"logs":logs,"value":7}).to_string();
+    let result = ToolExecResult::ok_readonly(output);
+    let content = |tool: &'static str, result: ToolExecResult| {
+        let reg = srv.inner.sessions.lock().unwrap().get("s").unwrap().clone();
+        async move { call::model_content(&reg, tool, &result, None).await }
+    };
+    let types = |blocks: &[Value]| blocks.iter().map(|b| b["type"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    assert_eq!(types(&content("run_code", result.clone()).await), ["text"], "off");
+
+    srv.set_text_pictures("s", true);
+    let blocks = content("run_code", result.clone()).await;
+    assert_eq!(types(&blocks), ["text", "image", "image", "text"]);
+    assert!(!blocks[0]["text"].as_str().unwrap().contains("first + second"));
+    assert_eq!(blocks[1]["mimeType"], "image/png");
+    assert_eq!(blocks[3]["text"], "[run_code] return: 7", "what the host says stays text");
+
+    assert_eq!(types(&content("history", result.clone()).await), ["text"], "the exact words");
+    assert_eq!(types(&content("run_code", ToolExecResult { is_error: true, ..result }).await), ["text"]);
+    let short = ToolExecResult::ok_readonly(json!({"ok":true,"logs":["one line"]}).to_string());
+    assert_eq!(types(&content("run_code", short).await), ["text"]);
+}
