@@ -12,6 +12,9 @@ use crate::jobs::CancelToken;
 use crate::journal::ChangeOperation;
 use crate::preflight::{run_preflight_gate, PreflightOutcome, PreflightStatus, SyntaxPreflightChecker, TouchedFile};
 
+/// Long enough for a busy machine that starts Python for the first time.
+const LIMIT: Duration = Duration::from_secs(60);
+
 /// The files of one test.
 struct Files(tempfile::TempDir);
 
@@ -42,8 +45,7 @@ impl Files {
             abs_path: self.0.path().join(path),
             operation: ChangeOperation::Replace,
         };
-        let limit = Duration::from_secs(10);
-        run_preflight_gate(&(Arc::new(checker) as _), self.0.path(), &[file], limit, true, limit)
+        run_preflight_gate(&(Arc::new(checker) as _), self.0.path(), &[file], LIMIT, true, LIMIT)
     }
 
     /// What the tool of this machine says.
@@ -53,7 +55,7 @@ impl Files {
             workspace_root: self.0.path(),
             file: &file,
             ext: file.extension().unwrap().to_str().unwrap(),
-            deadline: Instant::now() + Duration::from_secs(10),
+            deadline: Instant::now() + LIMIT,
             cancel: &CancelToken::new(),
         })
     }
