@@ -31,11 +31,12 @@ fn a_script_sees_the_whole_of_a_result_that_it_returns_in_short() {
     assert!(outcome.ok, "{:?}", outcome.error);
     let (value, logs) = (&outcome.value, &outcome.logs);
     assert_eq!(value["seen"], json!([sample, "build complete", "lint notice"]));
-    let log = |i: usize| -> Value { serde_json::from_str(&logs[i]).unwrap() };
-    for read in [&value["read"], &log(0)] {
-        assert!(read["numbered_content"].is_string() && read.get("content").is_none(), "{read}");
-    }
-    for bash in [&value["nested"][0]["bash"], &log(1)["nested"]] {
+    let read = &value["read"];
+    assert!(read["numbered_content"].is_string() && read.get("content").is_none(), "{read}");
+    let rev = read["rev_short"].as_str().unwrap();
+    assert_eq!(logs[0], format!("a.txt 1-4/4 rev {rev}\n1: first\n2: \n3:   中文: value\n4: last"));
+    let logged: Value = serde_json::from_str(&logs[1]).unwrap();
+    for bash in [&value["nested"][0]["bash"], &logged["nested"]] {
         assert!(bash["output"].is_string() && bash.get("stdout").is_none() && bash.get("stderr").is_none(), "{bash}");
     }
     assert_eq!(logs[2].trim(), "build complete");

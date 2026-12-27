@@ -205,7 +205,7 @@ test("only a rejected h.grep regex gets the String.raw hint; retry remains expli
 test("h.sh gives the streams of h.bash, and what the model has to know about them", async (t) => {
   let result = { status: "failed", exit_code: 7, stdout: "out\n", stderr: "err\n" };
   const runner = await startRunner(t, () => ({ ...result, output: "out\nerr", output_ref: "blob" }));
-  const short = async () => (await runner.run('return h.sh("check");')).value;
+  const short = async () => (await runner.run('return { ...(await h.sh("check")) };')).value;
   assert.deepEqual(await short(), result);
 
   const cut = { stdout_truncated: false, stderr_truncated: true, evidence_handle: "blob" };

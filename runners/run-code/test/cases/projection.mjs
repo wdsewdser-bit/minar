@@ -1,4 +1,5 @@
-// What is left out when a script prints or returns a result of h.read or h.bash: only what the rest says as well.
+// What a script shows of the results of tools: text for one that it prints or returns as it is, and in other values only
+// what the rest of a result of h.read or h.bash does not say as well.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { projectToolResult } from "../../model_view.mjs";
@@ -34,6 +35,9 @@ const bashResult = (overrides) => ({
   ...overrides,
 });
 
+/** The text of `readResult()`. */
+const READ_TEXT = "sample.rs 3-6/8 rev 12345678\n3: first\n4: \n5:   中文: value\n6: last";
+
 const without = (value, ...keys) => Object.fromEntries(Object.entries(value).filter(([key]) => !keys.includes(key)));
 
 test("a script sees the whole result; what it prints or returns says nothing twice", async (t) => {
@@ -68,17 +72,15 @@ test("a script sees the whole result; what it prints or returns says nothing twi
     output: bash.output,
     warnings: bash.warnings,
   };
-  assert.deepEqual((await runner.run('return await h.read("sample.rs");')).value, shortRead);
   const { value, logs } = await runner.run(`
     const r = await h.read("sample.rs");
     const b = await h.bash("echo ok");
-    console.log(r);
     console.log({ r: b });
     console.log(b.stdout);
     return { a: [{ r: b }], read: r, whole: [typeof r.content, typeof b.stdout] };
   `);
   assert.deepEqual(value, { a: [{ r: shortBash }], read: shortRead, whole: ["string", "string"] });
-  assert.deepEqual([JSON.parse(logs[0]), JSON.parse(logs[1]), logs[2]], [shortRead, { r: shortBash }, bash.stdout]);
+  assert.deepEqual([JSON.parse(logs[0]), logs[1]], [{ r: shortBash }, bash.stdout]);
 });
 
 test("only results of the host are shortened, also when they come in parallel", async (t) => {
@@ -152,10 +154,121 @@ test("what a script changed in a result is shown", async (t) => {
   };
   assert.deepEqual(without(value, "command"), shown);
   assert.equal(value.command.stdout, "MODIFIED STDOUT");
-  assert.deepEqual(
-    logs.map((line) => JSON.parse(line)),
-    Object.values(shown),
+  assert.deepEqual(logs, [
+    `${READ_TEXT}\n{"content":"MODIFIED BY SCRIPT"}`,
+    `${READ_TEXT}\n{"userNote":"keep-me"}`,
+    JSON.stringify(shown.custom),
+  ]);
+});
+
+test("a result that a script prints or returns as it is becomes text", async (t) => {
+  const match = (path, line, text, around) => ({ path, line, text, rev_short: "12345678", ...around });
+  const found = (matches, more) => ({ matches, returned_count: matches.length, truncated: false, ...more });
+  const files = (names, more) => ({ files: names, returned_count: names.length, truncated: false, ...more });
+  const outline = [{ line: 3, text: "fn a() {" }];
+  const around = (before, after) => ({
+    before: before.map(([line, text]) => ({ line, text })),
+    after: after.map(([line, text]) => ({ line, text })),
+  });
+  const failed = { status: "failed", exit_code: 3, output: "error: picked", evidence_hint: "h.evidence_slice(...)" };
+  let result;
+  const runner = await startRunner(t, () => result);
+  for (const [call, value, text] of [
+    ["read", readResult(), READ_TEXT],
+    [
+      "read",
+      readResult({ content: "", numbered_content: "3: fn a() {", outline }),
+      "sample.rs symbols of 8 lines rev 12345678\n3: fn a() {",
+    ],
+    ["read", readResult({ total_lines: 0, content: "", numbered_content: "" }), "sample.rs is empty rev 12345678"],
+    [
+      "read",
+      readResult({ content: "a", numbered_content: "3: a", output_truncated: true, hint: "Middle omitted" }),
+      "sample.rs 3-6/8 rev 12345678\n3: a\n[Middle omitted]",
+    ],
+    [
+      "grep",
+      found([match("a.rs", 1, "  one"), match("b.rs", 3, "x".repeat(300)), match("a.rs", 9, "two\r")]),
+      `a.rs\n1:   one\n9: two\nb.rs\n3: ${"x".repeat(200)}…`,
+    ],
+    [
+      "grep",
+      found([
+        match("a.rs", 5, "hit", around([[4, "{"]], [[6, "hit too"]])),
+        match("a.rs", 6, "hit too", around([[5, "hit"]], [[7, "}"]])),
+        match("a.rs", 20, "far", around([], [])),
+      ]),
+      "a.rs\n4- {\n5: hit\n6: hit too\n7- }\n--\n20: far",
+    ],
+    [
+      "grep",
+      found([], { truncated: true, skipped: ["a", "b", "c", "d"].map((path) => ({ path, reason: "binary" })) }),
+      "[no matches]\n[the search stopped after 0 matches]\n[4 files skipped: a (binary), b (binary), c (binary), …]",
+    ],
+    [
+      "grep",
+      found([match("a.rs", 1, "a"), ...Array.from({ length: 50 }, (_, i) => match("b.rs", i, "x".repeat(190)))]),
+      "a.rs\n1: a\n[50 more matches in other files not shown]",
+    ],
+    ["glob", files(["a.rs", "b.rs"], { truncated: true }), "a.rs\nb.rs\n[the search stopped after 2 files]"],
+    ["glob", files([]), "[no files]"],
+    ["bash", bashResult(), "build complete\nlint notice"],
+    ["bash", bashResult({ stdout: "", stderr: "", output: "" }), "[no output]"],
+    ["bash", bashResult({ compressed: true, output: "build [folded]" }), "build [folded]"],
+    [
+      "bash",
+      bashResult({ ...failed, warnings: ["slow"] }),
+      "[failed, exit 3]\nbuild complete\nlint notice\n[warning: slow]",
+    ],
+    [
+      "bash",
+      bashResult({ ...failed, stdout: "long\n".repeat(1000) }),
+      "[failed, exit 3]\nerror: picked\n[h.evidence_slice(...)]",
+    ],
+    [
+      "bash",
+      bashResult({ status: "timed_out", timed_out: true, exit_code: null }),
+      "[timed_out]\nbuild complete\nlint notice",
+    ],
+    ["bash", bashResult({ stderr_lossy: true }), 'build complete\nlint notice\n{"stderr_lossy":true}'],
+  ]) {
+    result = value;
+    // h.sh gives a part of the result of h.bash, but not all of its flags.
+    for (const tool of call === "bash" && !value.stderr_lossy ? ["bash", "sh"] : [call]) {
+      const shown = await runner.run(`console.log(await h.${tool}("x")); return h.${tool}("x");`);
+      assert.deepEqual([shown.logs, shown.value], [[text], text], tool);
+    }
+  }
+
+  // One file alone may be too much as well.
+  result = found(Array.from({ length: 100 }, (_, i) => match("a.rs", i, "x".repeat(190))));
+  const { value } = await runner.run('return h.grep("x");');
+  assert.ok(value.length < 8_100 && value.endsWith("x\n[a.rs has more, use a narrower pattern]"), value.slice(-90));
+
+  result = { path: "a.png", media_type: "image/png" };
+  assert.deepEqual((await runner.run('return h.read("a.png");')).value, result);
+});
+
+test("results in a list and beside other values are text as well", async (t) => {
+  const runner = await startRunner(t, ({ tool, args }) =>
+    tool === "h.read_many" ? args.reads.map(({ path }) => readResult({ path })) : bashResult(),
   );
+  const { value, logs } = await runner.run(`
+    const all = await Promise.all([h.read_many(["sample.rs", "b.rs"]), h.sh("ok")]);
+    console.log(all);
+    console.log("checked", all[1], "in", 3);
+    const own = [];
+    own.push(own);
+    console.log([], own, [all[1], "text"]);
+    return [all[1], await h.bash("ok")];
+  `);
+  const output = "build complete\nlint notice";
+  assert.deepEqual(logs.slice(0, 2), [
+    [READ_TEXT, READ_TEXT.replace("sample.rs", "b.rs"), output].join("\n\n"),
+    `checked\n${output}\nin 3`,
+  ]);
+  assert.match(logs[2], /^\[\] {2}\[\{"status":"succeeded",.*\},"text"\]$/);
+  assert.equal(value, `${output}\n\n${output}`);
 });
 
 test("what cannot be JSON can be logged but not returned", async (t) => {

@@ -2,7 +2,7 @@
 import { workerData } from "node:worker_threads";
 import { isCallMutable, sendToParent } from "../call.mjs";
 import { readStack } from "../errors.mjs";
-import { omittedKeys } from "../model_view.mjs";
+import { omittedKeys, resultText } from "../model_view.mjs";
 
 const MAX_LOG_LINES = 500;
 const MAX_LOG_CHARS = 256 * 1024;
@@ -46,14 +46,17 @@ export const callOperations = {
     if (isCallMutable(state)) sendToParent({ type: "store", call_id: state.callId, key, text: text ?? null });
   },
 
-  /** Remembers which tool a result comes from: the model may get it shortened. */
-  registerToolResult(state, tool, result) {
-    if (result !== null && typeof result === "object") state.toolResultViews.set(result, tool);
+  /** Remembers which tool a result comes from, and what it is a part of: the model gets it as text, or shortened. */
+  registerToolResult(state, tool, result, whole = result) {
+    if (result !== null && typeof result === "object") state.toolResultViews.set(result, { tool, whole });
   },
+
+  /** The text of a tool result, or of a list of them. Empty for every other value. */
+  resultText: (state, value) => resultText(state.toolResultViews, value) ?? "",
 
   /** The fields of a tool result that the model does not need to see, as text: no object of this realm goes in. */
   omitToolKeys(state, result) {
-    const omit = omittedKeys(state.toolResultViews.get(result), result);
+    const omit = omittedKeys(state.toolResultViews.get(result)?.tool, result);
     return omit.length === 0 ? "" : JSON.stringify(Object.fromEntries(omit.map((key) => [key, true])));
   },
 

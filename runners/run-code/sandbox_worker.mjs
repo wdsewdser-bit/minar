@@ -4,7 +4,7 @@ import { callGuest, createCall, sendToParent } from "./call.mjs";
 import { SCRIPT_NAME, serializeError } from "./errors.mjs";
 import { createBridge } from "./host/bridge.mjs";
 import { clearTimers } from "./host/timers.mjs";
-import { projectToolResult } from "./model_view.mjs";
+import { projectToolResult, resultText } from "./model_view.mjs";
 import { SANDBOX_BOOTSTRAP_SCRIPT } from "./sandbox_bootstrap.mjs";
 
 const MAX_RETURN_BYTES = 256 * 1024;
@@ -44,14 +44,14 @@ function fail(state, error) {
   finish(state, { ok: false, error });
 }
 
-/** What the script returned, with its tool results shortened, as the outcome of the call. */
+/** What the script returned, its tool results as text or shortened, as the outcome of the call. */
 function returnOutcome(state, returned) {
   // Always the same view of a result: one that contains itself has to end as a circle.
   const views = new Map();
   let json;
   try {
-    json = JSON.stringify(returned ?? null, (_key, v) => {
-      const tool = state.toolResultViews.get(v);
+    json = JSON.stringify(resultText(state.toolResultViews, returned) ?? returned ?? null, (_key, v) => {
+      const tool = state.toolResultViews.get(v)?.tool;
       if (!tool) return v;
       if (!views.has(v)) views.set(v, projectToolResult(tool, v));
       return views.get(v);

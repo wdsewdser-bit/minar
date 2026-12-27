@@ -441,10 +441,9 @@ process.exit(1);
         .await;
     assert!(!ptc_fail_off.is_error, "ptc_fail_off failed: {}", ptc_fail_off.output);
     let ptc_fail_val: Value = serde_json::from_str(&ptc_fail_off.output).unwrap();
-    assert!(ptc_fail_val["value"]["stdout"].as_str().is_some_and(|s| s.contains("line-0-")));
-    assert!(ptc_fail_val["value"]["stderr"].as_str().is_some_and(|s| s.contains("FATAL_TAIL_MARKER")));
-    assert!(ptc_fail_val["value"]["evidence_handle"].as_str().unwrap().starts_with("evh_"));
-    assert!(ptc_fail_val["value"]["evidence_hint"].as_str().unwrap().contains("evidence_slice"));
+    let shown = ptc_fail_val["value"].as_str().unwrap();
+    assert!(shown.starts_with("[failed, exit 1]\n") && shown.contains("FATAL_TAIL_MARKER"), "{shown}");
+    assert!(shown.ends_with("anchor: \"tail\" }).]") && shown.contains("evidence_slice({ handle: \"evh_"), "{shown}");
 
     // 2. Classic evidence_slice tail read + verify result is NOT re-archived into a new handle
     let classic_tail = runner

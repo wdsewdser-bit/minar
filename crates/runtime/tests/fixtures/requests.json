@@ -72,7 +72,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "17430 bytes, blake3 a9a883da1528c5abc0cc946102e307a67d76816daf1fde1654a714f6a42997de"
+        "tools_schema": "17301 bytes, blake3 538479bebeb10bb942743ffa7b69ebf3c508c5eff7c60fbfa917702822d341dd"
       },
       {
         "max_output_tokens": 4096,
@@ -200,7 +200,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "17430 bytes, blake3 a9a883da1528c5abc0cc946102e307a67d76816daf1fde1654a714f6a42997de"
+        "tools_schema": "17301 bytes, blake3 538479bebeb10bb942743ffa7b69ebf3c508c5eff7c60fbfa917702822d341dd"
       },
       {
         "max_output_tokens": 4096,
@@ -371,7 +371,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "17430 bytes, blake3 a9a883da1528c5abc0cc946102e307a67d76816daf1fde1654a714f6a42997de"
+        "tools_schema": "17301 bytes, blake3 538479bebeb10bb942743ffa7b69ebf3c508c5eff7c60fbfa917702822d341dd"
       },
       {
         "max_output_tokens": 4096,
@@ -409,7 +409,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "17430 bytes, blake3 a9a883da1528c5abc0cc946102e307a67d76816daf1fde1654a714f6a42997de"
+        "tools_schema": "17301 bytes, blake3 538479bebeb10bb942743ffa7b69ebf3c508c5eff7c60fbfa917702822d341dd"
       }
     ]
   },
@@ -486,7 +486,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "17430 bytes, blake3 a9a883da1528c5abc0cc946102e307a67d76816daf1fde1654a714f6a42997de"
+        "tools_schema": "17301 bytes, blake3 538479bebeb10bb942743ffa7b69ebf3c508c5eff7c60fbfa917702822d341dd"
       },
       {
         "max_output_tokens": 4096,
@@ -614,7 +614,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "17430 bytes, blake3 a9a883da1528c5abc0cc946102e307a67d76816daf1fde1654a714f6a42997de"
+        "tools_schema": "17301 bytes, blake3 538479bebeb10bb942743ffa7b69ebf3c508c5eff7c60fbfa917702822d341dd"
       },
       {
         "max_output_tokens": 4096,
@@ -789,7 +789,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "17430 bytes, blake3 a9a883da1528c5abc0cc946102e307a67d76816daf1fde1654a714f6a42997de"
+        "tools_schema": "17301 bytes, blake3 538479bebeb10bb942743ffa7b69ebf3c508c5eff7c60fbfa917702822d341dd"
       },
       {
         "max_output_tokens": 4096,
@@ -827,7 +827,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "17430 bytes, blake3 a9a883da1528c5abc0cc946102e307a67d76816daf1fde1654a714f6a42997de"
+        "tools_schema": "17301 bytes, blake3 538479bebeb10bb942743ffa7b69ebf3c508c5eff7c60fbfa917702822d341dd"
       }
     ]
   }

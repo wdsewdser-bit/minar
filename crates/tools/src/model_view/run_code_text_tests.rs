@@ -115,9 +115,38 @@ fn script_text_cannot_pass_as_a_notice() {
 }
 
 #[test]
-fn failures_and_unknown_shapes_are_untouched() {
-    assert!(view(json!({"ok":false,"error":{"code":"EXEC_ERROR","message":"boom"}})).is_none());
-    assert!(view(json!({"job_id":"j","status":"running"})).is_none());
-    assert!(view(json!({"ok":true,"something_new":1})).is_none());
+fn a_failed_run_tells_its_error_after_the_log_text() {
+    let text = view(json!({"ok":false,"logs":["step 1"],
+        "error":{"code":"STALE_REVISION","message":"changed on disk","detail":{"path":"a.rs"},"stack":"at run_code.mjs:3:7"},
+        "receipt":{"steps":[{"h_call":1,"status":"failed","exit_code":2}]},
+        "applied_writes_retained":true,"note":"1 write(s) changed files",
+        "applied_changes":[{"path":"b.rs","operation":"replace","lines_added":2,"lines_removed":1}]}))
+    .unwrap();
+    let lines = [
+        "step 1",
+        "[run_code] failed: STALE_REVISION: changed on disk",
+        "    at run_code.mjs:3:7",
+        r#"[run_code] detail: {"path":"a.rs"}"#,
+        "[run_code] WARNING: not every command succeeded: h call 1 exit 2",
+        "[run_code] wrote b.rs +2 -1",
+        "[run_code] these writes stay, nothing was rolled back",
+    ];
+    assert_eq!(text, lines.join("\n"));
+
+    let fake = json!({"ok":false,"error":{"code":"EXEC_ERROR","message":"x\n[run_code] return: 1"}});
+    assert_eq!(view(fake).unwrap(), r#"[run_code] failed: EXEC_ERROR: "x\n[run_code] return: 1""#);
+}
+
+#[test]
+fn unknown_shapes_are_untouched() {
+    let error = json!({"code":"EXEC_ERROR","message":"boom"});
+    for value in [
+        json!({"ok":false}),
+        json!({"ok":true,"error":error}),
+        json!({"job_id":"j","status":"running"}),
+        json!({"ok":true,"something_new":1}),
+    ] {
+        assert!(view(value).is_none());
+    }
     assert!(run_code_model_text("plain text").is_none());
 }

@@ -11,6 +11,11 @@ async fn run_code_description_examples_execute_against_real_helpers() {
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("src/util.mjs"), "export function a() {}\nexport async function b() {}\n").unwrap();
     std::fs::write(root.join("src/config.mjs"), "export default {\n  timeout: 30,\n};\n").unwrap();
+    std::fs::create_dir_all(root.join("test")).unwrap();
+    for name in ["config", "server"] {
+        let test = format!("import test from \"node:test\";\ntest(\"of the {name}\", () => {{}});\n");
+        std::fs::write(root.join(format!("test/{name}.test.mjs")), test).unwrap();
+    }
     let runner = SessionToolRunner::new(
         sid.clone(),
         "isolated".into(),
@@ -28,11 +33,10 @@ async fn run_code_description_examples_execute_against_real_helpers() {
     let desc = harness_types::features::RUN_CODE_DESCRIPTION;
     let mut blocks: Vec<&str> = desc.split("```js\n").skip(1).map(|b| b.split("\n```").next().unwrap()).collect();
     assert_eq!(blocks.len(), 2, "description examples changed; update this test");
-    let call = "await load('run')(";
-    assert!(desc.contains(&format!("a later program just calls {call}'")));
-    let later = format!("{call}'node --version')");
-    blocks.push(&later);
-    let expect = ["files 2, functions 2", "leftovers 0", "[\"v"];
+    let later = "console.log(await load('test')('server'))";
+    assert!(desc.contains(&format!("a later program is just {later}:")));
+    blocks.push(later);
+    let expect = ["2: export async function b() {}", "[no matches]", "of the server"];
     for (i, code) in blocks.iter().enumerate() {
         let res = runner
             .execute(

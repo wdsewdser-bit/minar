@@ -48,10 +48,16 @@ function formatArg(val) {
 
 function pushLog(level, args) {
   const parts = [];
+  let wasResult = false;
   for (let i = 0; i < args.length; i++) {
-    parts.push(formatArg(args[i]));
+    const val = args[i];
+    // The text of a tool result has lines of its own, so nothing stands beside it.
+    const result = val !== null && typeof val === "object" ? bridge("resultText", val) : "";
+    if (i > 0) parts.push(result || wasResult ? "\n" : " ");
+    parts.push(result || formatArg(val));
+    wasResult = result !== "";
   }
-  bridge("log", level, parts.join(" "));
+  bridge("log", level, parts.join(""));
 }
 
 const capturedConsole = _Object_freeze({

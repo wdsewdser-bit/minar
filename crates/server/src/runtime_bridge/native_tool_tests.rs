@@ -759,11 +759,13 @@ async fn ptc_run_code_model_view_deduplicates_console_and_return_for_provider() 
     let body = sent_text.split("\n[run_code] return: ").next().unwrap();
     let rest = body.strip_prefix("[object Object]\n[object Object]\n[object Object]\n").unwrap();
     assert!(rest.contains("hint: [object Object] is 3 times in the output."));
-    let mut logged = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
-    let log0 = logged.next().unwrap().unwrap();
-    assert!(log0.get("content").is_none());
-    assert!(log0["numbered_content"].is_string());
-    let log1 = logged.next().unwrap().unwrap();
+    // A result printed as it is becomes text, one inside another value stays JSON.
+    let (file, rest) = rest.split_once("\n4: }\n").unwrap();
+    assert!(
+        file.starts_with("ptc-fixture.rs 1-4/4 rev ") && file.contains("\n1: fn ptc_answer() -> u32 {\n"),
+        "{file}"
+    );
+    let log1 = serde_json::Deserializer::from_str(rest).into_iter::<Value>().next().unwrap().unwrap();
     assert!(log1["bash"].get("stdout").is_none());
     assert!(log1["bash"].get("stderr").is_none());
     let compact = &value["receipt"];

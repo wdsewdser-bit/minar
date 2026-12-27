@@ -346,13 +346,16 @@ fn strip_unreachable_evidence_hint<'a>(
     Cow::Owned(owned)
 }
 
-/// Model-facing text of a `run_code` result. A clean run is its log text, not a
+/// Model-facing text of a `run_code` result. It is the log text, not a
 /// JSON envelope with every newline escaped; whatever the model must act on
-/// follows the text in `[run_code]` lines. `None` keeps the input as it is
-/// (failures, job receipts, unknown shapes). Stored results keep the JSON.
+/// follows the text in `[run_code]` lines, the error of a failed run first. `None` keeps the input as it is
+/// (job receipts, unknown shapes). Stored results keep the JSON.
 pub fn run_code_model_text(output: &str) -> Option<String> {
-    const KNOWN: [&str; 11] = [
+    const KNOWN: [&str; 14] = [
         "ok",
+        "error",
+        "applied_writes_retained",
+        "note",
         "logs",
         "value",
         "receipt",
@@ -368,7 +371,8 @@ pub fn run_code_model_text(output: &str) -> Option<String> {
     let mut stream = serde_json::Deserializer::from_str(output).into_iter::<Value>();
     let Value::Object(obj) = stream.next()?.ok()? else { return None };
     let tail = &output[stream.byte_offset()..];
-    if obj.get("ok") != Some(&Value::Bool(true)) || obj.keys().any(|k| !KNOWN.contains(&k.as_str())) {
+    let is_done = obj.get("ok")?.as_bool()?;
+    if is_done == obj.contains_key("error") || obj.keys().any(|k| !KNOWN.contains(&k.as_str())) {
         return None;
     }
     let truncated = obj.get("output_truncated") == Some(&Value::Bool(true));
@@ -386,6 +390,17 @@ pub fn run_code_model_text(output: &str) -> Option<String> {
     let looks_like_notice =
         |text: &str| text.lines().any(|l| l.starts_with("[run_code]") || l.starts_with("[harness_hint:"));
     let mut notes = Vec::new();
+    if let Some(error) = obj.get("error") {
+        let (code, message) = (error["code"].as_str()?, error["message"].as_str()?);
+        let message = if looks_like_notice(message) { json!(message).to_string() } else { message.to_owned() };
+        notes.push(format!("[run_code] failed: {code}: {message}"));
+        // The places in the script, or the line that is no JavaScript.
+        let places = error["stack"].as_str().unwrap_or_default().lines();
+        notes.extend(places.map(|place| format!("    {place}")));
+        if let Some(detail) = error.get("detail") {
+            notes.push(format!("[run_code] detail: {detail}"));
+        }
+    }
     if let Some(problems) = obj.get("receipt").and_then(failed_commands) {
         notes.push(format!("[run_code] WARNING: not every command succeeded: {problems}"));
     }
@@ -406,6 +421,9 @@ pub fn run_code_model_text(output: &str) -> Option<String> {
     }
     notes.extend(obj.get("preflight").and_then(|preflight| preflight_note(preflight, changes)));
     notes.extend(written_files(changes)?);
+    if !is_done && !changes.is_empty() {
+        notes.push("[run_code] these writes stay, nothing was rolled back".to_owned());
+    }
     if let Some(hint) = obj.get("_harness_hint") {
         notes.push(format!("[harness_hint: {}]", hint["message"].as_str()?));
         if let Some(api) = hint["suggested_api"].as_str() {
