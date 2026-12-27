@@ -260,11 +260,17 @@ fn several_edits_apply_in_any_order_and_only_where_they_fit() {
     assert_eq!(edit(&[(3, 3, "c", "C\nC2"), (1, 1, "a", "A"), (2, 2, "d", "D")]).unwrap(), "A\nb\nC\nC2\nD");
     // Both edits name line 2, and neither changes it.
     assert_eq!(edit(&[(2, 3, "c", "x"), (1, 2, "a", "y")]).unwrap(), "y\nb\nx\nd");
+    // Both anchors have the b, and neither edit changes it.
+    assert_eq!(edit(&[(2, 3, "b\nc", "b\nC"), (1, 2, "a\nb", "new\na\nb")]).unwrap(), "new\na\nb\nC\nd");
     for (edits, reason) in [
         (
             &[(2, 3, "b\nc", "x"), (1, 2, "a\nb", "y")][..],
             "overlapping edits: lines [1, 2] and [2, 3] change the same text",
         ),
+        // Which of the two comes first is not said.
+        (&[(2, 2, "b", "b1\nb"), (2, 3, "b\nc", "b2\nb\nc")], "overlapping edits: lines [2, 2] and [2, 3]"),
+        // A second line b could go before or after the first.
+        (&[(2, 2, "b", "b\nb"), (1, 2, "a\nb", "a\nB")], "overlapping edits: lines [1, 2] and [2, 2]"),
         (&[], "edits must contain at least one edit hunk"),
         (
             &[(9, 9, "c\nz", "x")],

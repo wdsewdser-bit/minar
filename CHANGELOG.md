@@ -27,6 +27,7 @@ This file lists what changed in each version of Minar, the newest first. The for
 - A notice that a restart of the server had cut a turn short stayed below the output for good, even when the turn had gone on. It now goes away as soon as the turn goes on.
 - Some calls were refused although it was clear what they meant: patches whose lines are in the file more than once although only one place fits their order, patches that lack a plus sign in a new file, shell names such as `powershell` and `bash`, and waiting times that are too long. They now work, so the model does not have to try again.
 - When the assistant cancelled a background job, the notice of its end still woke the session for one more turn. The assistant now sees the end in the answer to its cancellation.
+- Two changes to a file in one call were refused when the texts they looked for shared a word, even if neither changed it. They are now both made. Only changes of the same text are still refused.
 - A program that called `h.edit` with an empty list of changes crashed, and in some sessions no program and no tool worked again until the next start of the server. The call is now refused, and a crash inside a tool ends only the call it happens in.
 
 ## 1.0.0

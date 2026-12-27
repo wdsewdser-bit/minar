@@ -223,25 +223,17 @@ pub fn prepare_edit(
 
     // Only edits of the same text overlap; two separate places on one line are fine.
     replacements.sort_by_key(|(span, ..)| span.start);
-    for w in replacements.windows(2) {
-        let ((a, _, a_hunk), (b, _, b_hunk)) = (&w[0], &w[1]);
-        if b.start < a.end {
-            return Err(ToolsError::InvalidArgument(format!(
+    let overlap = replacements.windows(2).find(|w| w[1].0.start < w[0].0.end);
+    let out_text = match overlap {
+        None => replace_spans(&before_text, replacements.iter().map(|(span, new, _)| (span.clone(), new.as_str()))),
+        Some(pair) => merge_overlapping(&before_text, &replacements).ok_or_else(|| {
+            let (a, b) = (pair[0].2, pair[1].2);
+            ToolsError::InvalidArgument(format!(
                 "overlapping edits: lines [{}, {}] and [{}, {}] change the same text; merge them into one edit",
-                a_hunk.start, a_hunk.end, b_hunk.start, b_hunk.end
-            )));
-        }
-    }
-
-    // Reassemble updated text from non-overlapping spans.
-    let mut out_text = String::with_capacity(before_text.len());
-    let mut cursor = 0usize;
-    for (span, new_text, _) in &replacements {
-        out_text.push_str(&before_text[cursor..span.start]);
-        out_text.push_str(new_text);
-        cursor = span.end;
-    }
-    out_text.push_str(&before_text[cursor..]);
+                a.start, a.end, b.start, b.end
+            ))
+        })?,
+    };
 
     let after_bytes = encoding.encode(&out_text)?;
     let (after_blake3, after_rev_short) = compute_blake3(&after_bytes);
@@ -258,6 +250,48 @@ pub fn prepare_edit(
         after_blake3,
         unified_diff,
     })
+}
+
+/// The text with every span replaced. The spans are in order and apart from each other.
+fn replace_spans<'a>(text: &str, spans: impl Iterator<Item = (Range<usize>, &'a str)>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (span, new) in spans {
+        out.push_str(&text[cursor..span.start]);
+        out.push_str(new);
+        cursor = span.end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Edits whose anchors share text that none of them changes: what an edit repeats of its anchor only says where it is.
+/// None where two edits change the same text, or where the result depends on how the repeated text is matched.
+fn merge_overlapping(text: &str, edits: &[(Range<usize>, String, &EditHunk)]) -> Option<String> {
+    let merge = |end_first: bool| {
+        let mut spans: Vec<_> = edits.iter().map(|(span, new, _)| changed_part(text, span, new, end_first)).collect();
+        spans.retain(|(span, new)| !(span.is_empty() && new.is_empty()));
+        spans.sort_by_key(|(span, _)| (span.start, span.end));
+        let is_apart = spans.windows(2).all(|w| w[0].0.end <= w[1].0.start && w[0].0 != w[1].0);
+        is_apart.then(|| replace_spans(text, spans.into_iter()))
+    };
+    merge(false).filter(|merged| merge(true).as_ref() == Some(merged))
+}
+
+/// An edit without the text that its anchor and its new text begin and end with.
+fn changed_part<'a>(text: &str, span: &Range<usize>, new: &'a str, end_first: bool) -> (Range<usize>, &'a str) {
+    let (mut old, mut new, mut start) = (&text[span.clone()], new, span.start);
+    for at_end in [end_first, !end_first] {
+        if at_end {
+            let same = old.chars().rev().zip(new.chars().rev()).take_while(|(a, b)| a == b);
+            let len: usize = same.map(|(c, _)| c.len_utf8()).sum();
+            (old, new) = (&old[..old.len() - len], &new[..new.len() - len]);
+        } else {
+            let len: usize = old.chars().zip(new.chars()).take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum();
+            (old, new, start) = (&old[len..], &new[len..], start + len);
+        }
+    }
+    (start..start + old.len(), new)
 }
 
 pub(super) fn split_lines_preserve_ending(text: &str) -> Vec<&str> {
