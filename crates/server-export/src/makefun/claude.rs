@@ -420,23 +420,24 @@ pub fn parse_lines(
     Some((document, stats))
 }
 
-/// Reads and converts a transcript; a line that is no JSON is skipped.
+/// The lines of a transcript; one that is no JSON is skipped.
+pub fn transcript_lines(jsonl: &Path) -> Vec<Value> {
+    let Ok(file) = std::fs::File::open(jsonl) else { return Vec::new() };
+    let lines = std::io::BufReader::new(file).lines().map_while(Result::ok);
+    lines.filter_map(|l| serde_json::from_str(&l).ok()).collect()
+}
+
+/// Converts the lines of a transcript.
 /// `seen` holds the message ids of the assistant that were exported before for this Minar session: a fork of the SDK copies the old history
 /// into its new file, and the copy is not exported again.
 pub fn build_claude_atif(
-    jsonl: &Path,
+    mut lines: Vec<Value>,
     minar_session: &str,
     parent: Option<&str>,
     cwd: &str,
     changes: &[ChangeRow],
     seen: &mut HashSet<String>,
 ) -> Option<(Value, ClaudeStats)> {
-    let file = std::fs::File::open(jsonl).ok()?;
-    let mut lines: Vec<Value> = std::io::BufReader::new(file)
-        .lines()
-        .map_while(Result::ok)
-        .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
-        .collect();
     let id_of =
         |l: &Value| (l["type"] == "assistant").then(|| l["message"]["id"].as_str().map(str::to_owned)).flatten();
     if let Some(last) = lines.iter().rposition(|l| id_of(l).is_some_and(|id| seen.contains(&id))) {

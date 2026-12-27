@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::makefun::{atif, claude};
+use std::collections::{HashMap, HashSet};
 
 /// Backend-determined sessions: the caller's whole family, those with a locatable Claude session file.
 #[derive(Default, Debug)]
@@ -85,55 +86,101 @@ pub(super) fn claude_uuids(db: &rusqlite::Connection, session_id: &str) -> Vec<S
     out
 }
 
-/// Windows that left no context.* event: find their jsonl by the assistant line uuids Minar sealed for this very session.
-fn files_by_sealed_anchor(db: &rusqlite::Connection, session_id: &str, known: &[PathBuf]) -> Vec<PathBuf> {
-    let anchors = || -> rusqlite::Result<Vec<String>> {
-        let mut q = db.prepare(
-            "SELECT DISTINCT json_extract(e.payload_json,'$.backend_checkpoint_ref') FROM event e JOIN run r ON r.id=e.run_id
-             WHERE e.stream_id=?1 AND e.type='checkpoint.sealed' AND r.backend_id LIKE 'claude%' AND json_extract(e.payload_json,'$.backend_checkpoint_ref') IS NOT NULL",
-        )?;
-        let rows = q.query_map([session_id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    };
-    let mut missing = anchors().unwrap_or_default();
-    // The anchor must be the uuid of a line itself: the same characters quoted in a text do not count.
-    let mut owns_any = |file: &Path| {
-        let text = std::fs::read_to_string(file).unwrap_or_default();
-        let before = missing.len();
-        missing.retain(|a| {
-            !text.lines().any(|l| {
-                l.contains(a.as_str()) && serde_json::from_str::<Value>(l).is_ok_and(|v| v["uuid"] == a.as_str())
-            })
-        });
-        (before != missing.len(), missing.is_empty())
-    };
-    for f in known {
-        if owns_any(f).1 {
-            return Vec::new();
+/// The transcripts of Claude by the uuid of their session.
+type Transcripts = HashMap<String, PathBuf>;
+
+/// ~/.claude/projects/*/<uuid>.jsonl, the names only. There are hundreds of folders, so they are listed once for all sessions.
+fn list_transcripts(projects: &Path) -> Transcripts {
+    let mut transcripts = Transcripts::new();
+    let folders = std::fs::read_dir(projects).into_iter().flatten().flatten();
+    for file in folders.flat_map(|folder| std::fs::read_dir(folder.path()).into_iter().flatten().flatten()) {
+        let path = file.path();
+        if path.extension().is_some_and(|x| x == "jsonl") {
+            if let Some(uuid) = path.file_stem().and_then(|name| name.to_str()) {
+                transcripts.entry(uuid.to_owned()).or_insert(path);
+            }
         }
     }
-    let Some(dir) = known.last().and_then(|f| f.parent()) else { return Vec::new() };
-    let mut found = Vec::new();
-    for f in std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
-        if f.extension().is_none_or(|x| x != "jsonl") || known.contains(&f) {
-            continue;
-        }
-        let (hit, done) = owns_any(&f);
-        if hit {
-            found.push(f);
-        }
-        if done {
+    transcripts
+}
+
+/// The uuids of the lines that Minar sealed for this very session, one per turn of the Claude channel.
+fn sealed_lines(db: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<HashSet<String>> {
+    let mut q = db.prepare(
+        "SELECT DISTINCT json_extract(e.payload_json,'$.backend_checkpoint_ref') FROM event e JOIN run r ON r.id=e.run_id
+         WHERE e.stream_id=?1 AND e.type='checkpoint.sealed' AND r.backend_id LIKE 'claude%' AND json_extract(e.payload_json,'$.backend_checkpoint_ref') IS NOT NULL",
+    )?;
+    let uuids = q.query_map([session_id], |r| r.get(0))?.collect();
+    uuids
+}
+
+/// Takes the lines of a transcript out of `sealed`, and says whether there was one. The uuid of the line itself decides: the same
+/// characters quoted in a text do not count.
+fn take_sealed(sealed: &mut HashSet<String>, lines: &[Value]) -> bool {
+    let before = sealed.len();
+    for uuid in lines.iter().filter_map(|line| line["uuid"].as_str()) {
+        sealed.remove(uuid);
+    }
+    sealed.len() != before
+}
+
+/// Windows that left no context.* event: the transcripts beside the known ones that hold a sealed line of the session, oldest first.
+fn unrecorded_windows(transcripts: &Transcripts, known: &[PathBuf], sealed: &mut HashSet<String>) -> Vec<PathBuf> {
+    let folder = known.last().and_then(|f| f.parent());
+    let mut found: Vec<PathBuf> = Vec::new();
+    for file in transcripts.values().filter(|f| f.parent() == folder && !known.contains(f)) {
+        if sealed.is_empty() {
             break;
+        }
+        if take_sealed(sealed, &claude::transcript_lines(file)) {
+            found.push(file.clone());
         }
     }
     found.sort_by_key(|f| f.metadata().and_then(|m| m.modified()).ok());
     found
 }
 
-/// ~/.claude/projects/*/<uuid>.jsonl; only looks whether the file exists.
-pub(super) fn locate_session_file(projects: &Path, uuid: &str) -> Option<PathBuf> {
-    let name = format!("{uuid}.jsonl");
-    std::fs::read_dir(projects).ok()?.flatten().map(|e| e.path().join(&name)).find(|p| p.is_file())
+/// The turns of a session on the Claude channel: one trajectory for each window with a turn, oldest first, and a line for the log. The
+/// transcripts are read by code only, and the file changes of Minar go to the run_code call that made them.
+fn export_windows(
+    db: &rusqlite::Connection,
+    root_dir: &Path,
+    id: &str,
+    transcripts: &Transcripts,
+    mut files: Vec<PathBuf>,
+    in_repo: impl Fn(&atif::ChangeRow) -> bool,
+) -> (Vec<String>, String) {
+    let (parent, cwd): (Option<String>, String) = db
+        .query_row("SELECT s.parent_session_id, COALESCE(w.path_display,'') FROM session s LEFT JOIN workspace w ON w.id=s.workspace_id WHERE s.id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap_or((None, String::new()));
+    let windows = atif::claude_windows(db, id).unwrap_or_default();
+    let mut changes = atif::load_changes(db, root_dir, id, &windows).unwrap_or_default();
+    changes.retain(in_repo);
+    let mut sealed = sealed_lines(db, id).unwrap_or_default();
+    let export = |files: &[PathBuf], sealed: &mut HashSet<String>| -> Vec<(String, claude::ClaudeStats)> {
+        let mut seen = HashSet::new();
+        let windows = files.iter().filter_map(|file| {
+            let lines = claude::transcript_lines(file);
+            take_sealed(sealed, &lines);
+            let (doc, stats) = claude::build_claude_atif(lines, id, parent.as_deref(), &cwd, &changes, &mut seen)?;
+            Some((doc.to_string(), stats))
+        });
+        windows.collect()
+    };
+    let mut exported = export(&files, &mut sealed);
+    let older = unrecorded_windows(transcripts, &files, &mut sealed);
+    if !older.is_empty() {
+        files.splice(0..0, older);
+        exported = export(&files, &mut sealed);
+    }
+    let sum = |count: fn(&claude::ClaudeStats) -> usize| exported.iter().map(|(_, stats)| count(stats)).sum::<usize>();
+    let (assistant, user, derived) = (sum(|s| s.assistant), sum(|s| s.user), sum(|s| s.derived));
+    let note = if exported.is_empty() {
+        format!("{id}: Claude 会话文件无可导出的回合")
+    } else {
+        format!("{id}: Claude 会话导出为 ATIF（{} 个窗口，assistant {assistant} 条，用户输入 {user} 条，派生写入 {derived}，丢弃归属不唯一的改动 {}）", exported.len(), changes.len().saturating_sub(derived))
+    };
+    (exported.into_iter().map(|(doc, _)| doc).collect(), note)
 }
 
 /// A path in a form that can be compared: one kind of separator, no slash at the end, lower case.
@@ -261,74 +308,37 @@ pub fn plan_sessions(
         .filter(|s| effort_declarable(s));
     let (ids, notes) = families_to_include(db, session_id, repo);
     plan.family_notes = notes;
-    let projects = claude_dir.map(|d| d.join("projects"));
+    let transcripts = claude_dir.map(|d| list_transcripts(&d.join("projects")));
+    // Only file changes in the repository of the work: temporary files elsewhere do not go into the record.
+    let prefix = repo.map(|r| format!("{}/", norm_path(&r.to_string_lossy())));
+    let in_repo = |c: &atif::ChangeRow| prefix.as_ref().is_none_or(|p| norm_path(&c.path).starts_with(p.as_str()));
     for id in ids {
-        // Turns of the Claude channel come from its jsonl (only located here), turns of other channels from the export of Minar. The two never
-        // cover the same time.
+        // Turns of the Claude channel come from its transcripts, turns of other channels from the export of Minar. The two never cover the
+        // same time.
         let mut included = false;
-        let prefix = repo.map(|r| format!("{}/", norm_path(&r.to_string_lossy())));
-        let keep_repo = |changes: &mut Vec<atif::ChangeRow>| {
-            if let Some(prefix) = &prefix {
-                changes.retain(|c| norm_path(&c.path).starts_with(prefix.as_str()));
-            }
-        };
-        if let Some(p) = &projects {
-            let mut files: Vec<PathBuf> = Vec::new();
-            for u in claude_uuids(db, &id) {
-                match locate_session_file(p, &u) {
-                    Some(f) => files.push(f),
-                    None => plan.skipped.push(format!("{id}: Claude 会话文件未找到（{u}）")),
+        if let Some(transcripts) = &transcripts {
+            let mut files = Vec::new();
+            for uuid in claude_uuids(db, &id) {
+                match transcripts.get(&uuid) {
+                    Some(file) => files.push(file.clone()),
+                    None => plan.skipped.push(format!("{id}: Claude 会话文件未找到（{uuid}）")),
                 }
             }
-            let mut extra = files_by_sealed_anchor(db, &id, &files);
-            extra.append(&mut files);
-            let files = extra;
             if !files.is_empty() {
-                // Turns of the Claude channel: the jsonl is read by code only, and the file changes of Minar go to the run_code call that made them.
-                let (parent, cwd): (Option<String>, String) = db
-                    .query_row("SELECT s.parent_session_id, COALESCE(w.path_display,'') FROM session s LEFT JOIN workspace w ON w.id=s.workspace_id WHERE s.id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))
-                    .unwrap_or((None, String::new()));
-                let windows = atif::claude_windows(db, &id).unwrap_or_default();
-                let mut changes = atif::load_changes(db, root_dir, &id, &windows).unwrap_or_default();
-                keep_repo(&mut changes);
-                let mut seen = std::collections::HashSet::new();
-                let (mut assistant, mut user, mut derived, mut exported) = (0, 0, 0, 0);
-                for (n, file) in files.iter().enumerate() {
-                    let Some((doc, stats)) =
-                        claude::build_claude_atif(file, &id, parent.as_deref(), &cwd, &changes, &mut seen)
-                    else {
-                        continue;
-                    };
-                    // The newest window keeps the plain file name, older ones are numbered in their order.
-                    let name = if n + 1 == files.len() {
-                        format!("minar-{id}.claude.atif.json")
-                    } else {
-                        format!("minar-{id}.w{}.claude.atif.json", n + 1)
-                    };
-                    plan.atif.push((name, doc.to_string()));
-                    assistant += stats.assistant;
-                    user += stats.user;
-                    derived += stats.derived;
-                    exported += 1;
-                }
-                if exported > 0 {
-                    plan.family_notes.push(format!("{id}: Claude 会话导出为 ATIF（{exported} 个窗口，assistant {assistant} 条，用户输入 {user} 条，派生写入 {derived}，丢弃归属不唯一的改动 {}）", changes.len().saturating_sub(derived)));
-                    included = true;
-                } else {
-                    plan.skipped.push(format!("{id}: Claude 会话文件无可导出的回合"));
+                let (documents, note) = export_windows(db, root_dir, &id, transcripts, files, in_repo);
+                included = !documents.is_empty();
+                if included { &mut plan.family_notes } else { &mut plan.skipped }.push(note);
+                // The newest window keeps the plain file name, older ones are numbered in their order.
+                let newest = documents.len();
+                for (n, document) in (1..).zip(documents) {
+                    let window = if n == newest { String::new() } else { format!(".w{n}") };
+                    plan.atif.push((format!("minar-{id}{window}.claude.atif.json"), document));
                 }
             }
         }
-        let atif = atif::fetch_input(db, root_dir, &id).ok().flatten().and_then(|mut i| {
-            // Only file changes in the repository of the work: temporary files elsewhere do not go into the record.
-            if let Some(repo) = repo {
-                let prefix = format!(
-                    "{}/",
-                    repo.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase()
-                );
-                i.changes.retain(|c| c.path.replace('\\', "/").to_ascii_lowercase().starts_with(&prefix));
-            }
-            atif::build_atif(&i)
+        let atif = atif::fetch_input(db, root_dir, &id).ok().flatten().and_then(|mut input| {
+            input.changes.retain(in_repo);
+            atif::build_atif(&input)
         });
         if let Some(doc) = atif {
             plan.atif.push((format!("minar-{id}.atif.json"), doc.to_string()));
