@@ -52,7 +52,9 @@ pub(in crate::runtime_bridge) fn tool_permission_preview(workspace: &Path, tool:
 fn edit_preview(workspace: &Path, path: &str, input: &Value) -> Option<String> {
     let edits = input.get("edits")?;
     let rev = input.get("expected_rev").and_then(Value::as_str).map(str::to_owned);
-    let plan = harness_tools::files::resolve_edit_args(workspace, path, edits.clone(), rev)
+    let mut meant = edits.clone();
+    harness_tools::files::correct_copied_edits(workspace, path, &mut meant);
+    let plan = harness_tools::files::resolve_edit_args(workspace, path, meant, rev)
         .and_then(|(hunks, rev)| harness_tools::files::prepare_edit(workspace, path, hunks, &rev));
     if let Ok(plan) = plan {
         return Some(plan.unified_diff);

@@ -494,7 +494,7 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
                 },
                 {
                     "name": "edit",
-                    "description": "Change an existing file. A hunk {old, new} replaces old, which must occur exactly once in the file, and needs no expected_rev. For a text that occurs more than once use {start, end, old_anchor, new_text}: old_anchor must occur exactly once inside lines start..end, and expected_rev (the rev_short of read or grep) is required.",
+                    "description": "Change an existing file. A hunk {old, new} replaces old, which names one place in the file (a few wrong characters do no harm if only one place is close), and needs no expected_rev. For a text that occurs more than once use {start, end, old_anchor, new_text}: old_anchor must occur exactly once inside lines start..end, and expected_rev (the rev_short of read or grep) is required.",
                     "parameters": {
                         "type": "object",
                         "properties": {

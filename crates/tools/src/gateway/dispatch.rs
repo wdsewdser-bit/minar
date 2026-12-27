@@ -85,17 +85,13 @@ impl ToolGateway {
                     expected_rev: Option<String>,
                 }
                 let mut a: Args = serde_json::from_value(args)?;
-                let corrected = if self.features.text_pictures {
-                    crate::files::correct_copied_edits(self.workspace_root(), &a.path, &mut a.edits)
-                } else {
-                    0
-                };
+                let corrected = crate::files::correct_copied_edits(self.workspace_root(), &a.path, &mut a.edits);
                 let (edits, rev) =
                     crate::files::resolve_edit_args(self.workspace_root(), &a.path, a.edits, a.expected_rev)?;
                 let mut res = serde_json::to_value(self.edit(&a.path, edits, &rev)?)?;
                 if corrected > 0 {
                     res["note"] = json!(format!(
-                        "{corrected} old text(s) differed from the file in spaces, backticks or the width of marks; the characters of the file were kept."
+                        "{corrected} old text(s) differed from the file in a few characters; where the edit changes nothing, the characters of the file were kept."
                     ));
                 }
                 Ok(res)

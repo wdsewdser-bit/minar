@@ -18,7 +18,7 @@ mod write;
 
 pub use atomic::{atomic_remove_file, atomic_write_bytes, atomic_write_bytes_cas, file_write_lock};
 pub(crate) use atomic::{atomic_remove_file_cas, copy_mode};
-pub(crate) use copied::correct_copied_edits;
+pub use copied::correct_copied_edits;
 pub use edit::{prepare_edit, resolve_edit_args, EditHunk};
 pub use paths::{resolve_workspace_path, WorkspacePath};
 pub(crate) use read::ReadResult;
