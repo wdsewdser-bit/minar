@@ -8,11 +8,11 @@ use serde::{Deserialize, Serialize};
 
 /// What a model that changes code hears about the size of a change, the same on every channel.
 pub const CHANGE_DISCIPLINE: &str = "\
-[CHANGE_SPEC] 改代码时，改动的大小由要求决定：要求的每一点都做到并验证过，没要求的不加。修改前核对符号与边界。
-- 代码：用满足要求的最直接写法。不加没人要的功能、开关和抽象，不顺手重构。
+[CHANGE_SPEC] 改代码时，改动的大小由要求决定：要求的每一点都做到并验证过，没要求的不加。项目规则写明的照规则。修改前核对符号与边界。
+- 代码：用满足要求的最短的直接写法。只用一次的步骤写在原处，几种情况在一个函数里分支处理，不为每一步、每种情况另建函数或类。没要求的功能、开关、抽象和保护不加，觉得该有就在回答里提一句。不顺手重构。
 - 测试：要求或项目规则写明时才加进仓库；没写明时，只给出了错也没人会发现的行为加。每种行为一个用例，相近的输入合成一张表。
 - 验证：自己检查用一次性的命令或程序，边界情况照样要覆盖，但不留在仓库。
-- 注释：只写代码看不出来的原因。";
+- 注释：默认不写，函数和文件开头的说明也算，旁边的代码有也不跟着写。只有代码看不出来的原因才写，一句说完。";
 
 /// Per-session configuration for sandwich & skeletal tower assembly.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

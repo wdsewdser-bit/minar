@@ -19,7 +19,7 @@ This file lists what changed in each version of Minar, the newest first. The for
 - What the model reads after a program is shorter: one line for all the files it changed, and for a command that failed only its place in the program and its exit code. Before, every file had a line of its own and a failed command a whole record, and the model read them again with every later step.
 - A model prints what a tool returns as it is and reads plain text: a file with its line numbers, the matches of a search by file, the output of a command. Before, every program picked out the fields and put the lines together itself. What a program that failed says is plain text now, too.
 - When half of a context window is used, the model only hears how full it is. Before, it was also asked to keep the ledger current, and wrote entries that nothing needed.
-- The models keep a change as large as the request and no larger. They add a test where you or the rules of the project ask for one, or where a mistake would go unnoticed, and a comment only for a reason that the code does not show. They check their own work with commands that leave nothing behind.
+- The models keep a change as large as the request and no larger. They add a test where you or the rules of the project ask for one, or where a mistake would go unnoticed, and a comment only for a reason that the code does not show. They write short, direct code: a step that is used once stays where it is used, and protection that nobody asked for is mentioned in the answer instead of added. They check their own work with commands that leave nothing behind.
 
 ### Fixed
 
