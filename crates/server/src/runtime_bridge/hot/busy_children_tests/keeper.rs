@@ -32,6 +32,8 @@ pub(in crate::runtime_bridge) struct KeptCommands {
     started: Mutex<Vec<String>>,
     /// As long as this is set, questions about the processes of a script get no answer.
     pub scripts_are_silent: AtomicBool,
+    /// Whether anybody has asked such a question in vain.
+    pub script_waits: AtomicBool,
     /// From then on nobody answers.
     pub gone: AtomicBool,
 }
@@ -69,6 +71,7 @@ impl Drop for Keeper {
 impl KeptCommands {
     fn get(&self, id: &str) -> io::Result<Arc<KeptCommand>> {
         while id.starts_with("job-run_code") && self.scripts_are_silent.load(Ordering::Acquire) {
+            self.script_waits.store(true, Ordering::Release);
             std::thread::sleep(Duration::from_millis(5));
         }
         if self.gone.load(Ordering::Acquire) {

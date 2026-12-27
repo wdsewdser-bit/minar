@@ -121,6 +121,14 @@ impl Busy {
         let _ = std::fs::remove_file(self.workspace.join(format!("hold-{child}")));
     }
 
+    /// The script of B asks the keeper something and gets no answer, so it cannot be handed over. It sleeps between two
+    /// questions: a switch that begins and ends in that time would find it ready.
+    async fn silence_script(&self) {
+        let commands = &self.keeper.commands;
+        commands.scripts_are_silent.store(true, Ordering::Release);
+        self.f.until("the script of B waits for the keeper", || commands.script_waits.load(Ordering::Acquire)).await;
+    }
+
     /// Each child gets the result of its command, and runs another one.
     async fn go_on(&self) {
         let before = (self.finished("A"), self.finished("B"));
@@ -277,8 +285,7 @@ async fn a_result_that_comes_after_the_freeze_is_handed_over() {
     let busy = Busy::start().await;
     busy.hold_commands().await;
     let mcp = busy.f.service.registry.bridge_mcp();
-    let commands = &busy.keeper.commands;
-    commands.scripts_are_silent.store(true, Ordering::Release);
+    busy.silence_script().await;
     let manifest = busy
         .fence(async {
             busy.f.until("both calls are frozen", || mcp.hot_requests_pending() == 0).await;
@@ -289,7 +296,7 @@ async fn a_result_that_comes_after_the_freeze_is_handed_over() {
             busy.f
                 .until("the old brain keeps the result of A", || sessions().iter().any(|(_, _, tools)| kept(tools)))
                 .await;
-            commands.scripts_are_silent.store(false, Ordering::Release);
+            busy.keeper.commands.scripts_are_silent.store(false, Ordering::Release);
         })
         .await;
     let packed: Value = serde_json::from_slice(&manifest).unwrap();
@@ -387,17 +394,16 @@ async fn a_message_during_the_last_answer_comes_back_with_the_report() {
 async fn a_drain_holds_the_next_commands_and_lets_them_run_when_it_is_given_up() {
     let busy = Busy::start().await;
     let mcp = busy.f.service.registry.bridge_mcp();
-    let silent = &busy.keeper.commands.scripts_are_silent;
     for round in 0..2 {
         if round == 0 {
             // The keeper gives up while the brain still waits for the script of B.
             busy.hold_commands().await;
-            silent.store(true, Ordering::Release);
+            busy.silence_script().await;
             tokio::select! {
                 _ = busy.fence(async {}) => panic!("the script of B cannot be handed over"),
                 () = busy.f.until("both children are held", || mcp.hot_blocked_sessions() == 2) => {}
             }
-            silent.store(false, Ordering::Release);
+            busy.keeper.commands.scripts_are_silent.store(false, Ordering::Release);
         } else {
             busy.fence(async {}).await;
         }
