@@ -172,10 +172,15 @@ pub(in crate::runtime_bridge) fn output_cap(input: &Value) -> usize {
         .map_or(harness_tools::output_limit::MODEL_CHARS, |n| n.clamp(1_000, 50_000) as usize)
 }
 
-/// Bound the entire serialized model response. Keep structural fields where possible
+/// The length of a result as the model reads it: as text, without the escapes and the bookkeeping of the JSON.
+fn shown_chars(out: &str) -> usize {
+    harness_tools::run_code_model_text(out).as_deref().unwrap_or(out).chars().count()
+}
+
+/// Bound what the model reads of a result. Keep structural fields where possible
 /// and save the full omitted body (including oversized metadata) under a handle.
 pub(in crate::runtime_bridge) fn cap_model_output(store: &Store, session_id: &str, out: String, cap: usize) -> String {
-    if out.chars().count() <= cap {
+    if shown_chars(&out) <= cap {
         return out;
     }
     let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&out) else {
@@ -192,8 +197,12 @@ pub(in crate::runtime_bridge) fn cap_model_output(store: &Store, session_id: &st
             parts.push(format!("return: {}", serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())))
         }
     }
-    // Charge every field, including diagnostics, stacks, diffs and receipts.
-    let mut overhead = Value::Object(obj.clone()).to_string().chars().count();
+    obj.insert("output_truncated".to_owned(), Value::Bool(true));
+    obj.insert("output".to_owned(), json!(""));
+    // Charge every field that is shown, such as diagnostics and stacks.
+    let mut overhead = shown_chars(&Value::Object(obj.clone()).to_string());
+    obj.remove("output");
+    obj.remove("output_truncated");
     if overhead > cap / 2 {
         let mut overflow = serde_json::Map::new();
         let mut used = 0;
@@ -248,11 +257,11 @@ pub(in crate::runtime_bridge) fn cap_model_output(store: &Store, session_id: &st
         let text = format!("{}\n[output truncated: {total} chars; {how}]\n{}", &full[..head_end], &full[tail_start..]);
         obj.insert("output".to_owned(), Value::String(text));
         let serialized = serde_json::to_string(&obj).unwrap();
-        let len = serialized.chars().count();
+        let len = shown_chars(&serialized);
         if len <= cap || budget == 0 {
             return serialized;
         }
-        // Escape expansion in JSON (especially control characters) counts, too.
+        // A result of an unknown shape is shown as JSON, where escapes count, too.
         budget = budget.saturating_mul(cap.saturating_sub(overhead + 220)) / (len - overhead).max(1);
     }
 }

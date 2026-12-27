@@ -8,7 +8,7 @@ pub(super) const CALL_NEW: &str = "Call context(action:new) yourself; do not lea
 pub(super) const LEDGER_BYTES: usize = 48 * 1024;
 pub(super) const HANDOFF_BYTES: usize = 96 * 1024;
 pub(super) const MESSAGE_BYTES: usize = 16 * 1024;
-pub(super) const HANDOFF_NEXT: &str = "\n\nNow carry out the next authorized unfinished step in the ledger; if none remains, report the result or blocker to the user. Start from the ledger notes and read only the part you are about to change, whole files only when that is not enough. Notes may be stale: check the exact lines before editing; never edit from a note alone.";
+pub(super) const HANDOFF_NEXT: &str = "\n\nNow carry out the next authorized unfinished step in the ledger; if none remains, report the result or blocker to the user. Start from the ledger notes and read only the part you are about to change, whole files only when that is not enough. The excerpts under 'Current disk anchors' were read from the files for this window: edit from them directly, unless one asks for a fresh read or a line is cut (at 160 characters). Notes may be stale: check lines that you know only from a note before you edit them.";
 
 /// Shared reminder text. `can_switch` is false where the model cannot request a window itself.
 pub(super) fn reminder(level: u8, tokens: u64, limit: u64, can_switch: bool) -> String {

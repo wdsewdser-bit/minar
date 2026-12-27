@@ -605,7 +605,7 @@ mod tests {
         assert_eq!(off.contains("cmd.exe"), cfg!(windows));
         assert!(off.contains("persist:true"));
         assert_eq!(off.contains("pipefail:true"), !cfg!(windows));
-        assert!(off.contains("30% of the remaining context"));
+        assert!(off.contains("has to fit the output cap"));
         assert!(
             RUN_CODE_DESCRIPTION.contains("accept only workspace paths") && RUN_CODE_DESCRIPTION.contains("./.tmp/")
         );

@@ -192,6 +192,27 @@ fn output_cap_includes_large_diagnostics_and_json_escapes() {
     assert!(capped.contains("START") && capped.contains("END"));
 }
 
+#[test]
+fn output_cap_counts_the_text_that_the_model_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+    // Each line is 4 characters of text and 8 of JSON.
+    let result = |lines: usize| {
+        let receipt = json!({"steps": vec![json!({"h_call":1,"status":"succeeded","tool":"bash"}); 40]});
+        json!({"ok":true, "logs":["\"\\\t\n".repeat(lines)], "value":null, "receipt":receipt}).to_string()
+    };
+    let fits = result(240);
+    assert!(fits.chars().count() > 2000);
+    assert_eq!(cap_model_output(&store, "session", fits.clone(), 1000), fits);
+
+    let capped = cap_model_output(&store, "session", result(400), 1000);
+    let shown = harness_tools::run_code_model_text(&capped).unwrap();
+    assert!(
+        shown.contains("[output truncated: 1600 chars") && (700..=1000).contains(&shown.chars().count()),
+        "{shown}"
+    );
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_many_records_ordered_reads_in_a_readonly_session() {
     let f = Fixture::new();
