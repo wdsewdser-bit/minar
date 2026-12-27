@@ -39,6 +39,12 @@ impl Error {
     pub fn internal() -> Self {
         Self::rpc(-32603, "INTERNAL_ERROR")
     }
+    /// The caller only learns the code, so the reason goes to the log with the place it came from.
+    #[track_caller]
+    pub fn internal_because(reason: impl fmt::Display) -> Self {
+        eprintln!("internal error at {}: {reason}", std::panic::Location::caller());
+        Self::internal()
+    }
     pub fn unauthenticated() -> Self {
         Self::rpc(-32001, "UNAUTHENTICATED")
     }
@@ -63,12 +69,15 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 impl From<harness_store::StoreError> for Error {
+    #[track_caller]
     fn from(e: harness_store::StoreError) -> Self {
         if matches!(e, harness_store::StoreError::SessionBusy { .. }) {
             return Self::rpc(-32006, "SESSION_BUSY");
         }
-        let code = e.rpc_code();
-        Self::rpc(code.code(), code.name())
+        match e.rpc_code() {
+            harness_types::RpcErrorCode::InternalError => Self::internal_because(e),
+            code => Self::rpc(code.code(), code.name()),
+        }
     }
 }
 
@@ -234,5 +243,5 @@ impl HotWriteGate {
 }
 
 pub async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(work).await.map_err(|_| Error::internal())?
+    tokio::task::spawn_blocking(work).await.map_err(|e| Error::internal_because(e))?
 }

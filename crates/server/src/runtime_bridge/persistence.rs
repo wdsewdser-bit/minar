@@ -113,7 +113,7 @@ pub(super) fn runtime_rpc_error(e: RuntimeError) -> Error {
         }
         RuntimeError::InvalidArgument(_) => Error::invalid(),
         RuntimeError::Rejected(_) => Error::rpc(-32019, "VALIDATION_FAILED"),
-        _ => Error::internal(),
+        other => Error::internal_because(other),
     }
 }
 

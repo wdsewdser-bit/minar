@@ -262,7 +262,7 @@ pub(super) async fn submit_notification<G>(
     let Some(policy) = notification_policy(kind) else {
         let reply = handle.submit_turn_channel(request).await.map_err(runtime_rpc_error)?;
         drop(gate);
-        return notification_outcome(reply.await.map_err(|_| Error::internal())?);
+        return notification_outcome(reply.await.map_err(|e| Error::internal_because(e))?);
     };
     let prepared = request.clone();
     let (disposition, prepare, reply) = handle.admit_turn(request, policy).await.map_err(runtime_rpc_error)?;
@@ -276,7 +276,7 @@ pub(super) async fn submit_notification<G>(
         Ok(InputDisposition::Injected | InputDisposition::Uncertain) => return Ok(SubmitOutcome::Settled),
         Err(_) => {}
     }
-    notification_outcome(reply.await.map_err(|_| Error::internal())?)
+    notification_outcome(reply.await.map_err(|e| Error::internal_because(e))?)
 }
 
 fn notification_outcome(
