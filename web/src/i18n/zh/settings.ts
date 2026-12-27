@@ -578,9 +578,6 @@ export const settings = {
   "Numbered notes of experience": "经验逐条编号保存",
   "What the assistant learned is kept note by note and word for word for the next window. It adds and removes notes instead of writing one paragraph again each time.":
     "换窗时的工作经验由程序逐条原样保存并编号，助手只增删，不再每次整段重写。",
-  "Edit by unique text": "按唯一原文匹配编辑",
-  "The assistant may replace a piece of text that occurs exactly once, without line numbers or a version.":
-    "允许助手直接按唯一匹配的原文片段定位替换（无需行号或版本校验参数）。",
   Lead: "组长",
   "Member for one task": "一次性成员",
   "Lasting member": "驻留成员",

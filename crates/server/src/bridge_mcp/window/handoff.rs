@@ -517,7 +517,13 @@ impl WindowTurn {
             entry.remove("standing");
         }
         let ledger = self.handoff_ledger(entries, include_mistakes)?;
-        let experience = self.experience()?.section();
+        let stored = self.store.read_with(|db| harness_store::stored_values::get(db, &self.session));
+        let mut experience = self.experience()?.section();
+        let stored = stored_section(&stored.map_err(|e| e.to_string())?);
+        if !experience.is_empty() && !stored.is_empty() {
+            experience.push_str("\n\n");
+        }
+        experience.push_str(&stored);
         Ok(Packet { standing, experience, ledger, snippets, actions })
     }
 

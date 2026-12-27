@@ -202,6 +202,27 @@ pub(super) fn standing_text(entries: &[Value]) -> String {
     }
 }
 
+/// How much of the values that programs have stored the handoff shows: of each, and of all.
+const STORED_VALUE_BYTES: usize = 240;
+const STORED_BYTES: usize = 4096;
+
+/// What the programs of the session have stored. The next window does not remember that it can load it.
+pub(super) fn stored_section(values: &harness_store::stored_values::StoredValues) -> String {
+    if values.is_empty() {
+        return String::new();
+    }
+    let mut left = STORED_BYTES;
+    let mut section = "Stored by your programs, each still there for load(key):".to_owned();
+    for (key, text) in values {
+        let function = serde_json::from_str::<Value>(text).ok().and_then(|v| Some(v["$function"].as_str()?.to_owned()));
+        let shown = function.as_deref().unwrap_or(text).split_whitespace().collect::<Vec<_>>().join(" ");
+        let end = shown.floor_char_boundary(STORED_VALUE_BYTES.min(left).min(shown.len()));
+        left -= end;
+        section.push_str(&format!("\n- {}: {}{}", json!(key), &shown[..end], if end < shown.len() { "…" } else { "" }));
+    }
+    section
+}
+
 // Count sections at assembly, never find delimiters in user- or model-provided strings.
 pub(super) fn prepare_prompt(
     sections: [&str; 5],

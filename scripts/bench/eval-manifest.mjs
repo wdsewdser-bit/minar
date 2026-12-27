@@ -36,7 +36,6 @@ const FALSE_BY_OMISSION = [
   "agy_gateway",
   "compact_edit_ack",
   "object_object_hint",
-  "edit_by_string",
   "numbered_experience",
 ];
 const isRecord = (v) => v != null && typeof v === "object" && !Array.isArray(v);

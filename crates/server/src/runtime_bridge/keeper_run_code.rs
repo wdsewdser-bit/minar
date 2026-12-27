@@ -178,7 +178,10 @@ impl SessionToolRunner {
         let id = &cfg.job.record.job_id;
         let origin = (id.clone(), RunId::new(&cfg.job.origin_run));
         let (mut guest, driver, saved, execution) = match start {
-            Start::New(code, execution) => (Guest::start(processes, cfg, &code, &cancel)?, None, None, Some(execution)),
+            Start::New(code, execution) => {
+                let stored = run_code_host::stored_values(&self.store, &self.session_id);
+                (Guest::start(processes, cfg, &code, &stored, &cancel)?, None, None, Some(execution))
+            }
             Start::Resume(handoff) => {
                 let RunCodeHandoff { guest, driver, host, .. } = *handoff;
                 let execution = host.steered.then(JobExecution::resumed_steer);

@@ -2,6 +2,8 @@
 
 /** The name of the script in stack traces. */
 export const SCRIPT_NAME = "run_code.mjs";
+/** How the name of a function from `load` ends there. */
+const STORED_NAME = ".stored.mjs";
 
 function safeJsonClone(val) {
   if (val === undefined) return undefined;
@@ -22,7 +24,8 @@ export function readStack(stack, message, wrapperEnd) {
   const firstFrame = stack.slice(end).search(/\n\s+at /);
   if (firstFrame < 0) return { text: stack, frames: [] };
   const lines = stack.slice(end + firstFrame + 1).split("\n");
-  const isOfScript = (line) => line.includes(`${SCRIPT_NAME}:`) && !line.includes(wrapperEnd);
+  const isOfScript = (line) =>
+    line.includes(`${STORED_NAME}:`) || (line.includes(`${SCRIPT_NAME}:`) && !line.includes(wrapperEnd));
   return { text: stack.slice(0, end + firstFrame), frames: lines.map((line) => line.trim()).filter(isOfScript) };
 }
 

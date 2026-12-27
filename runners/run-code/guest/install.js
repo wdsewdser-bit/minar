@@ -25,5 +25,7 @@ _Object.assign(globalThis, {
   btoa: guestBtoa,
   console: capturedConsole,
   h,
+  store: guestStore,
+  load: guestLoad,
   ...guestTimers,
 });

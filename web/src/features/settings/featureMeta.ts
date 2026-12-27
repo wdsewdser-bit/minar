@@ -322,13 +322,6 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
     category: "experimental",
   },
   {
-    key: "edit_by_string",
-    name: t("Edit by unique text"),
-    about: t("The assistant may replace a piece of text that occurs exactly once, without line numbers or a version."),
-    group: "experimental",
-    category: "experimental",
-  },
-  {
     key: "numbered_experience",
     name: t("Numbered notes of experience"),
     about: t(

@@ -6,7 +6,7 @@ use harness_tools::{
     exec::keeper::Silence,
     run_code::{
         decode_exec_result, exec_frame, frame_line, parse_frame, reply_frame, resolve_runner_script, runner_exited,
-        runner_not_started, stderr_summary, timed_out, RunCodeConfig, RunCodeExecOutcome,
+        runner_not_started, stderr_summary, stored_in, timed_out, RunCodeConfig, RunCodeExecOutcome,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,7 @@ impl Guest {
         processes: &dyn KeeperProcesses,
         cfg: &Config,
         code: &str,
+        stored: &harness_store::stored_values::StoredValues,
         cancel: &CancellationToken,
     ) -> std::result::Result<Self, ToolsError> {
         not_cancelled(cancel)?;
@@ -76,7 +77,7 @@ impl Guest {
         };
         let started = (|| {
             guest.wait_ready(processes, cancel, settings.startup_timeout)?;
-            send(processes, &guest.id, &exec_frame(cfg.job.call_id.as_str(), code, cfg.timeout_ms, true))?;
+            send(processes, &guest.id, &exec_frame(cfg.job.call_id.as_str(), code, cfg.timeout_ms, true, stored))?;
             guest.started_ms = now_ms();
             guest.deadline_ms = guest.started_ms + cfg.timeout_ms as i64;
             Ok(())
@@ -197,6 +198,11 @@ impl Guest {
                     if let Some(text) = msg["text"].as_str() {
                         output.push(text.as_bytes());
                         output.push(b"\n");
+                    }
+                }
+                Some("store") => {
+                    if let Some((key, text)) = stored_in(&msg) {
+                        host.store(key, text);
                     }
                 }
                 Some("rpc_call") if expired => return Err(self.timeout()),

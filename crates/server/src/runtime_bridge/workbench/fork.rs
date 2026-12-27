@@ -240,11 +240,13 @@ impl Branch {
                 self.at_ms,
             ),
         )?;
-        tx.execute(
-            "INSERT INTO meta (key, value_json)
-             SELECT 'auto_selection:' || ?1, value_json FROM meta WHERE key = 'auto_selection:' || ?2",
-            (&self.id, &source.session),
-        )?;
+        // What programs have stored has no history: the branch gets it as it is now.
+        for kind in ["auto_selection", "run_code_stored"] {
+            tx.execute(
+                "INSERT INTO meta (key, value_json) SELECT ?3 || ':' || ?1, value_json FROM meta WHERE key = ?3 || ':' || ?2",
+                (&self.id, &source.session, kind),
+            )?;
+        }
         Ok(())
     }
 

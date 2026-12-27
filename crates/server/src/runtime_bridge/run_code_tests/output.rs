@@ -26,9 +26,13 @@ async fn run_code_description_examples_execute_against_real_helpers() {
         f.service.permissions.clone(),
     );
     let desc = harness_types::features::RUN_CODE_DESCRIPTION;
-    let blocks: Vec<&str> = desc.split("```js\n").skip(1).map(|b| b.split("\n```").next().unwrap()).collect();
+    let mut blocks: Vec<&str> = desc.split("```js\n").skip(1).map(|b| b.split("\n```").next().unwrap()).collect();
     assert_eq!(blocks.len(), 2, "description examples changed; update this test");
-    let expect = ["files 2, functions 2", "leftovers 0"];
+    let call = "await load('run')(";
+    assert!(desc.contains(&format!("a later program just calls {call}'")));
+    let later = format!("{call}'node --version')");
+    blocks.push(&later);
+    let expect = ["files 2, functions 2", "leftovers 0", "[succeeded, exit 0]"];
     for (i, code) in blocks.iter().enumerate() {
         let res = runner
             .execute(

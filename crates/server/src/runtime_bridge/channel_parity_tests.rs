@@ -266,14 +266,13 @@ impl Channels {
 
 fn cases(mode: ToolSurfaceMode) -> Vec<Case> {
     let plain = HarnessFeatures { tool_surface_mode: mode, ..HarnessFeatures::default() };
-    let switches: [(&'static str, fn(&mut HarnessFeatures)); 12] = [
+    let switches: [(&'static str, fn(&mut HarnessFeatures)); 11] = [
         ("defaults", |_| ()),
         ("browser", |f| f.enable_browser = !f.enable_browser),
         ("verify", |f| f.targeted_verify = true),
         ("proof", |f| f.proof_carrying_patch = true),
         ("traces", |f| f.trace_bundling = true),
         ("receipts", |f| f.receipt_facts = true),
-        ("edit by string", |f| f.edit_by_string = true),
         ("no subagents", |f| f.enable_subagents = false),
         ("no handoff", |f| f.enable_skeletal_handoff = false),
         ("no handoff in a turn", |f| f.enable_in_turn_handoff = false),

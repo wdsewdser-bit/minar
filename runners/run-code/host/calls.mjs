@@ -38,6 +38,14 @@ export const callOperations = {
     sendToParent({ type: "rpc_call", req_id: reqId, call_id: state.callId, tool, args: JSON.parse(args) });
   },
 
+  /** What earlier scripts of the session have stored: the JSON of each value by its key, all as text. */
+  stored: (state) => JSON.stringify(state.stored),
+
+  /** Hands a value to the host at once, so it is kept however the script ends. No text: the key is forgotten. */
+  store(state, key, text) {
+    if (isCallMutable(state)) sendToParent({ type: "store", call_id: state.callId, key, text: text ?? null });
+  },
+
   /** Remembers which tool a result comes from: the model may get it shortened. */
   registerToolResult(state, tool, result) {
     if (result !== null && typeof result === "object") state.toolResultViews.set(result, tool);

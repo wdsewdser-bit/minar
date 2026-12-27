@@ -44,9 +44,12 @@ async fn a_branch_of_an_automation_run_is_an_ordinary_session() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_branch_names_its_source_and_takes_the_notes_with_it() {
+async fn a_branch_names_its_source_and_takes_the_notes_and_the_stored_values_with_it() {
+    use harness_store::stored_values;
     let f = Fixture::new();
     let sid = f.create();
+    let owner = sid.clone();
+    f.service.store.write_with(move |tx, _| stored_values::set(tx, &owner, "tests", Some("\"npm test\""))).unwrap();
     let note =
         json!({ "session_id": sid, "action": "upsert", "kind": "decision", "content": "Decision: use WAL NORMAL" });
     f.service.ledger_update(&f.admin, command("note", note)).await.unwrap();
@@ -57,6 +60,9 @@ async fn a_branch_names_its_source_and_takes_the_notes_with_it() {
     let notes = |sid: &Value| f.service.ledger_get(json!({ "session_id": sid })).unwrap()["notes"].clone();
     assert_eq!(notes(&branch["session_id"]).as_array().unwrap().len(), 1);
     assert_eq!(notes(&branch["session_id"])[0]["content"], notes(&json!(sid))[0]["content"]);
+    let branch = branch["session_id"].as_str().unwrap();
+    let stored = f.service.store.read_with(|db| stored_values::get(db, branch)).unwrap();
+    assert_eq!(json!(stored), json!({ "tests": "\"npm test\"" }));
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

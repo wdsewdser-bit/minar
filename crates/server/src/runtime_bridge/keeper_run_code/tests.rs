@@ -79,6 +79,16 @@ impl KeeperProcesses for Wire {
                 let request = json!({"type":"rpc_call", "req_id":"1", "call_id":call, "tool":tool, "args":args});
                 stream.extend(format!("{request}\n").as_bytes());
             }
+            "exec" if call == "store" => {
+                assert_eq!(packet["stored"], json!({"before":"1", "gone":"2"}), "{packet}");
+                for frame in [
+                    json!({"type":"store", "call_id":call, "key":"after", "text":"3"}),
+                    json!({"type":"store", "call_id":call, "key":"gone", "text":null}),
+                    json!({"type":"exec_result", "call_id":call, "ok":true, "value":"complete"}),
+                ] {
+                    stream.extend(format!("{frame}\n").as_bytes());
+                }
+            }
             "exec" => (),
             "rpc_result" => {
                 assert_eq!(packet["ok"], true, "{packet}");
@@ -473,6 +483,30 @@ async fn hot_keeper_run_code_retains_verification_lease_and_daemon_readiness() {
     assert_eq!(wire.streams.lock().unwrap().len(), 4, "must not relaunch either command");
     assert_eq!(wire.replies.lock().unwrap().len(), 2);
     next.shutdown().await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_of_the_keeper_gets_what_is_stored_and_adds_to_it() {
+    use harness_store::stored_values;
+    let f = Fixture::new();
+    let wire = Arc::new(Wire::default());
+    let (sid, runner) = setup(&f, &wire);
+    let session = sid.clone();
+    f.service
+        .store
+        .write_with(move |tx, _| {
+            stored_values::set(tx, &session, "before", Some("1"))?;
+            stored_values::set(tx, &session, "gone", Some("2"))
+        })
+        .unwrap();
+    let arguments = json!({"code":"return 1", "rationale":"Store a value"});
+    let run = RunId::new("original-run");
+    let result = runner
+        .execute_in_turn(&run, CallId::new("store"), "run_code".into(), arguments, CancellationToken::new())
+        .await;
+    assert!(!result.is_error && result.output.contains("complete"), "{}", result.output);
+    let stored = f.service.store.read_with(|db| stored_values::get(db, &sid)).unwrap();
+    assert_eq!(json!(stored), json!({"before":"1", "after":"3"}));
 }
 
 // A foreground keeper run_code is moved to the background when a hot drain begins, so the pre-drain

@@ -6,7 +6,7 @@ export function sendToParent(message) {
   parentPort.postMessage(message);
 }
 
-export function createCall(callId, code, dropped) {
+export function createCall(callId, code, dropped, stored = {}) {
   return {
     callId,
     startNs: process.hrtime.bigint(),
@@ -35,6 +35,9 @@ export function createCall(callId, code, dropped) {
     toolResultViews: new WeakMap(),
     promiseProto: null,
     unhandled: new Map(),
+
+    /** The JSON of what earlier scripts have stored, by key. */
+    stored,
 
     /** Objects of the host by the handles that the script has of them. */
     held: new Map(),

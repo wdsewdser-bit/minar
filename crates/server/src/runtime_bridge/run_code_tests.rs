@@ -7,3 +7,4 @@ mod evidence;
 mod output;
 mod panics;
 mod permissions;
+mod stored;

@@ -5,3 +5,4 @@ import "./cases/lifecycle.mjs";
 import "./cases/output.mjs";
 import "./cases/projection.mjs";
 import "./cases/stdlib.mjs";
+import "./cases/store.mjs";

@@ -99,7 +99,7 @@ function onWorkerMessage(msg) {
     if (activeCall.liveLogs) {
       writeMsg({ type: "exec_log", call_id: activeCall.callId, text: msg.line.slice(0, 2048) });
     }
-  } else if (msg.type === "rpc_call") {
+  } else if (msg.type === "rpc_call" || msg.type === "store") {
     writeMsg(msg);
   } else {
     const { abandoned, ...result } = msg;
@@ -109,7 +109,7 @@ function onWorkerMessage(msg) {
   }
 }
 
-function onExec({ call_id: callId, code, timeout_ms: timeoutMs, live_logs: liveLogs }) {
+function onExec({ call_id: callId, code, timeout_ms: timeoutMs, live_logs: liveLogs, stored }) {
   if (!worker) spawnWorker();
   activeCall = {
     callId,
@@ -122,7 +122,14 @@ function onExec({ call_id: callId, code, timeout_ms: timeoutMs, live_logs: liveL
     // The worker ends the script when its time is up, except for one that loops after an await.
     timer: setTimeout(cutShort, timeoutMs + GRACE_MS, "TIMEOUT", `run_code exceeded timeout of ${timeoutMs}ms`),
   };
-  worker.postMessage({ type: "exec", call_id: callId, code, timeout_ms: timeoutMs, dropped: activeCall.dropped });
+  worker.postMessage({
+    type: "exec",
+    call_id: callId,
+    code,
+    timeout_ms: timeoutMs,
+    dropped: activeCall.dropped,
+    stored,
+  });
 }
 
 function onCancel({ call_id: callId, code, reason }) {

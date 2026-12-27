@@ -1,6 +1,7 @@
 //! Serves the calls that a script makes through `h.*`, under the rules of its session.
 
 use super::*;
+use harness_store::stored_values::StoredValues;
 use harness_tools::jobs::JobExecution;
 use keeper_run_code::KeeperCallback;
 use permissions::{ApprovalPolicy, Gate};
@@ -77,6 +78,27 @@ impl RunCodeHost for SessionRunCodeHost {
     fn call_tool(&mut self, tool: &str, args: Value, cancel: Option<CancelToken>) -> Served {
         self.call_tool_with_keeper(tool, args, cancel, None)
     }
+
+    fn stored(&self) -> StoredValues {
+        stored_values(&self.store, &self.session_id)
+    }
+
+    fn store(&mut self, key: &str, text: Option<&str>) {
+        let (session, key, text) = (self.session_id.clone(), key.to_owned(), text.map(str::to_owned));
+        let written =
+            self.store.write_with(move |tx, _| harness_store::stored_values::set(tx, &session, &key, text.as_deref()));
+        if let Err(error) = written {
+            eprintln!("could not keep a value that a program of {} stored: {error}", self.session_id);
+        }
+    }
+}
+
+/// What earlier programs of the session have stored.
+pub(super) fn stored_values(store: &Store, session_id: &str) -> StoredValues {
+    store.read_with(|db| harness_store::stored_values::get(db, session_id)).unwrap_or_else(|error| {
+        eprintln!("could not read what the programs of {session_id} have stored: {error}");
+        StoredValues::new()
+    })
 }
 
 impl SessionRunCodeHost {

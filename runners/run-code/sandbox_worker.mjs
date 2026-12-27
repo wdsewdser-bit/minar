@@ -143,8 +143,8 @@ function buildSandbox(state) {
   return context;
 }
 
-function handleExec({ call_id: callId, code, timeout_ms: timeoutMs, dropped }) {
-  const state = createCall(callId, code, dropped);
+function handleExec({ call_id: callId, code, timeout_ms: timeoutMs, dropped, stored }) {
+  const state = createCall(callId, code, dropped, stored);
   activeCall = state;
   state.timer = setTimeout(() => {
     fail(state, { code: "TIMEOUT", message: `run_code exceeded timeout of ${timeoutMs}ms` });

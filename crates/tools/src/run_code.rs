@@ -1,5 +1,6 @@
 //! The resident Node process of a session that runs `run_code` programs, and the loop that serves their `h.*` calls.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -18,7 +19,7 @@ pub use process::resolve_runner_script;
 use process::{KillHandle, RunnerEvent, RunnerProcess};
 pub use protocol::{
     cancelled, decode_exec_result, encode_tools_error_info, exec_frame, frame_line, parse_frame, reply_frame,
-    runner_exited, runner_not_started, stderr_summary, timed_out, RunCodeErrorInfo, RunCodeExecOutcome,
+    runner_exited, runner_not_started, stderr_summary, stored_in, timed_out, RunCodeErrorInfo, RunCodeExecOutcome,
 };
 
 /// Configuration for the persistent Node `run_code` runner.
@@ -52,9 +53,18 @@ impl Default for RunCodeConfig {
     }
 }
 
-/// Host callback interface for `globalThis.h.*` IPC calls.
+/// What a program needs from its session.
 pub trait RunCodeHost: Send {
+    /// Answers an `h.*` call.
     fn call_tool(&mut self, tool: &str, args: Value, cancel: Option<CancelToken>) -> Result<Value, ToolsError>;
+
+    /// What earlier programs have stored: the JSON text of each value by its key.
+    fn stored(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+
+    /// Keeps a value for later programs. Without a text the key is forgotten.
+    fn store(&mut self, _key: &str, _text: Option<&str>) {}
 }
 
 impl RunCodeHost for ToolGateway {
@@ -130,7 +140,7 @@ impl RunCodeRunner {
             return Err(cancelled());
         }
         let timeout_ms = timeout_ms.filter(|&ms| ms > 0).unwrap_or(self.config.default_timeout.as_millis() as u64);
-        let frame = exec_frame(call_id, code, timeout_ms, caller.job_output.is_some());
+        let frame = exec_frame(call_id, code, timeout_ms, caller.job_output.is_some(), &host.stored());
         let mut reused_warm_process = self.is_running();
         if self.started(&caller)?.send(&frame).is_err() {
             // The pipe broke before the runner read the program, so a new one can run it.
@@ -238,6 +248,11 @@ impl Call<'_> {
                     if let (Some(tail), Some(text)) = (&self.caller.job_output, frame["text"].as_str()) {
                         tail.push(text.as_bytes());
                         tail.push(b"\n");
+                    }
+                }
+                Some("store") => {
+                    if let Some((key, text)) = stored_in(&frame) {
+                        host.store(key, text);
                     }
                 }
                 Some("rpc_call") => self.answer(&frame, process, host)?,

@@ -47,14 +47,9 @@ fn string_edit_contract_failure_overlap_and_mixed_eol() {
     let initial: &[u8] = b"a = 1\nb = 2\nc = 3\n";
     fs::write(tmp.path().join("m.py"), initial).unwrap();
     let (_, rev) = compute_blake3(initial);
-    let err = resolve_edit_args(
-        tmp.path(),
-        "m.py",
-        json!([{"old": "a = 1", "new": "z"}, {"old": "nope", "new": "y"}]),
-        None,
-        true,
-    )
-    .unwrap_err();
+    let err =
+        resolve_edit_args(tmp.path(), "m.py", json!([{"old": "a = 1", "new": "z"}, {"old": "nope", "new": "y"}]), None)
+            .unwrap_err();
     assert!(err.to_string().contains("found 0"), "{err}");
     let bad_line = prepare_edit(
         tmp.path(),
@@ -72,7 +67,7 @@ fn string_edit_contract_failure_overlap_and_mixed_eol() {
     // same text overlap.
     fs::write(tmp.path().join("o.py"), b"x = 1; y = 2\n").unwrap();
     let edit = |edits: Value| {
-        let (h, r) = resolve_edit_args(tmp.path(), "o.py", edits, None, true).unwrap();
+        let (h, r) = resolve_edit_args(tmp.path(), "o.py", edits, None).unwrap();
         prepare_edit(tmp.path(), "o.py", h, &r).map(|p| String::from_utf8(p.after_bytes).unwrap())
     };
     let swapped = json!([{"old": "y = 2", "new": "y = 8"}, {"old": "x = 1", "new": "x = 9"}]);
@@ -100,27 +95,24 @@ fn string_edit_contract_failure_overlap_and_mixed_eol() {
     // 3. Mixed CRLF and LF: only the match changes, every other byte stays as it is.
     let mixed: &[u8] = b"a\r\nb\nc = 1\r\nd\ne\r\n";
     fs::write(tmp.path().join("e.py"), mixed).unwrap();
-    let (h, r) = resolve_edit_args(tmp.path(), "e.py", json!([{"old": "c = 1", "new": "c = 2"}]), None, true).unwrap();
+    let (h, r) = resolve_edit_args(tmp.path(), "e.py", json!([{"old": "c = 1", "new": "c = 2"}]), None).unwrap();
     let out = prepare_edit(tmp.path(), "e.py", h, &r).unwrap().after_bytes;
     assert_eq!(out, b"a\r\nb\nc = 2\r\nd\ne\r\n".to_vec());
     // An `old` written with LF that spans an LF and a CRLF line changes just these two lines.
-    let (h, r) =
-        resolve_edit_args(tmp.path(), "e.py", json!([{"old": "b\nc = 1\nd", "new": "B\nD"}]), None, true).unwrap();
+    let (h, r) = resolve_edit_args(tmp.path(), "e.py", json!([{"old": "b\nc = 1\nd", "new": "B\nD"}]), None).unwrap();
     let out = prepare_edit(tmp.path(), "e.py", h, &r).unwrap().after_bytes;
     assert!(out.starts_with(b"a\r\n") && out.ends_with(b"e\r\n"), "{:?}", String::from_utf8_lossy(&out));
     assert_eq!(fs::read(tmp.path().join("e.py")).unwrap(), mixed);
 
     // 4. An `old` that ends with a multi-byte character must not panic; the last line is the one of that character.
     fs::write(tmp.path().join("z.md"), "标题\n第一行。\n第二行”\n尾\n").unwrap();
-    let (h, r) =
-        resolve_edit_args(tmp.path(), "z.md", json!([{"old": "第一行。", "new": "改过。"}]), None, true).unwrap();
+    let (h, r) = resolve_edit_args(tmp.path(), "z.md", json!([{"old": "第一行。", "new": "改过。"}]), None).unwrap();
     assert_eq!((h[0].start, h[0].end), (2, 2));
     assert_eq!(prepare_edit(tmp.path(), "z.md", h, &r).unwrap().after_bytes, "标题\n改过。\n第二行”\n尾\n".as_bytes());
     let (h, _) =
-        resolve_edit_args(tmp.path(), "z.md", json!([{"old": "第一行。\n第二行”", "new": "x"}]), None, true).unwrap();
+        resolve_edit_args(tmp.path(), "z.md", json!([{"old": "第一行。\n第二行”", "new": "x"}]), None).unwrap();
     assert_eq!((h[0].start, h[0].end), (2, 3));
-    let (h, _) =
-        resolve_edit_args(tmp.path(), "z.md", json!([{"old": "第一行。\n", "new": "x\n"}]), None, true).unwrap();
+    let (h, _) = resolve_edit_args(tmp.path(), "z.md", json!([{"old": "第一行。\n", "new": "x\n"}]), None).unwrap();
     assert_eq!((h[0].start, h[0].end), (2, 2));
 }
 
@@ -129,7 +121,7 @@ fn crlf_anchor_starting_with_a_newline_replaces_the_whole_line_break() {
     let tmp = TempDir::new().expect("tempdir");
     let edit = |before: &[u8], new: &str| {
         fs::write(tmp.path().join("n.py"), before).unwrap();
-        let (h, r) = resolve_edit_args(tmp.path(), "n.py", json!([{"old": "\nb", "new": new}]), None, true).unwrap();
+        let (h, r) = resolve_edit_args(tmp.path(), "n.py", json!([{"old": "\nb", "new": new}]), None).unwrap();
         String::from_utf8(prepare_edit(tmp.path(), "n.py", h, &r).unwrap().after_bytes).unwrap()
     };
     assert_eq!(edit(b"a\r\nb\r\nc\r\n", "\nB"), "a\r\nB\r\nc\r\n");
@@ -139,35 +131,17 @@ fn crlf_anchor_starting_with_a_newline_replaces_the_whole_line_break() {
 }
 
 #[test]
-fn resolve_edit_args_string_hunks_only_when_enabled() {
+fn a_string_hunk_is_located_and_a_line_hunk_needs_a_revision() {
     let tmp = TempDir::new().expect("tempdir");
     let initial = b"a = 1\r\nb = 2\r\ndef save():\r\n    pass\r\nb = 2\r\n";
     fs::write(tmp.path().join("s.py"), initial).unwrap();
     let (_, rev) = compute_blake3(initial);
-    // Switched off, the old contract holds: string hunks and a missing rev are errors.
-    assert!(resolve_edit_args(
-        tmp.path(),
-        "s.py",
-        json!([{"old": "def save():", "new": "x"}]),
-        Some(rev.clone()),
-        false
-    )
-    .is_err());
-    assert!(resolve_edit_args(
-        tmp.path(),
-        "s.py",
-        json!([{"start": 1, "end": 1, "old_anchor": "a", "new_text": "b"}]),
-        None,
-        false
-    )
-    .is_err());
-    // Switched on, a unique string is located and the host takes the rev; an `old` with LF fits a CRLF file.
+    // A unique string is located and the host takes the rev; an `old` with LF fits a CRLF file.
     let (h, r) = resolve_edit_args(
         tmp.path(),
         "s.py",
         json!({"old": "def save():\n    pass", "new": "def store():\n    return 1"}),
         None,
-        true,
     )
     .unwrap();
     assert_eq!(r, rev);
@@ -178,28 +152,27 @@ fn resolve_edit_args_string_hunks_only_when_enabled() {
         "a = 1\r\nb = 2\r\ndef store():\r\n    return 1\r\nb = 2\r\n"
     );
     // An ambiguous string is refused with its line numbers; line hunks can be mixed in; an explicit rev is still checked.
-    let err = resolve_edit_args(tmp.path(), "s.py", json!([{"old": "b = 2", "new": "c"}]), None, true).unwrap_err();
+    let err = resolve_edit_args(tmp.path(), "s.py", json!([{"old": "b = 2", "new": "c"}]), None).unwrap_err();
     assert!(err.to_string().contains("exactly once in s.py, found 2 (lines [2, 5]); add"), "{err}");
     for (hunk, reason) in [
         (json!({"old": "", "new": "c"}), "string hunk `old` must be non-empty"),
         (json!({"old": "a = 1"}), "string hunk needs `new` (string)"),
         (json!({"old": "gone", "new": "c"}), "found 0 (lines [])"),
     ] {
-        let err = resolve_edit_args(tmp.path(), "s.py", hunk, None, true).unwrap_err();
+        let err = resolve_edit_args(tmp.path(), "s.py", hunk, None).unwrap_err();
         assert!(err.to_string().contains(reason), "{err}");
     }
-    for (expected_rev, by_string) in [(None, true), (Some(rev.clone()), true), (Some(rev.clone()), false)] {
-        let empty = resolve_edit_args(tmp.path(), "s.py", json!([]), expected_rev, by_string).unwrap_err();
+    for expected_rev in [None, Some(rev.clone())] {
+        let empty = resolve_edit_args(tmp.path(), "s.py", json!([]), expected_rev).unwrap_err();
         assert!(empty.to_string().contains("at least one edit hunk"), "{empty}");
     }
-    let gone = resolve_edit_args(tmp.path(), "gone.py", json!({"old": "a", "new": "b"}), None, true).unwrap_err();
+    let gone = resolve_edit_args(tmp.path(), "gone.py", json!({"old": "a", "new": "b"}), None).unwrap_err();
     assert!(matches!(gone, ToolsError::NotFound { path } if path == "gone.py"));
     let (h, r2) = resolve_edit_args(
         tmp.path(),
         "s.py",
         json!([{"old": "a = 1", "new": "a = 9"}, {"start": 3, "end": 3, "old_anchor": "save", "new_text": "keep"}]),
         Some(rev.clone()),
-        true,
     )
     .unwrap();
     assert_eq!((h[0].start, h[1].start, r2.as_str()), (1, 3, rev.as_str()));
@@ -209,7 +182,6 @@ fn resolve_edit_args_string_hunks_only_when_enabled() {
         "s.py",
         json!([{"old": "a = 1", "new": "a = 9"}, {"start": 3, "end": 3, "old_anchor": "save", "new_text": "keep"}]),
         None,
-        true,
     )
     .unwrap_err();
     assert!(mixed.to_string().contains("expected_rev"), "{mixed}");
@@ -218,13 +190,11 @@ fn resolve_edit_args_string_hunks_only_when_enabled() {
         "s.py",
         json!([{"start": 3, "end": 3, "old_anchor": "save", "new_text": "keep"}]),
         None,
-        true,
     )
     .unwrap_err();
     assert!(line_only.to_string().contains("expected_rev"), "{line_only}");
     let (_, r) =
-        resolve_edit_args(tmp.path(), "s.py", json!([{"old": "a = 1", "new": "z"}]), Some("deadbeef".into()), true)
-            .unwrap();
+        resolve_edit_args(tmp.path(), "s.py", json!([{"old": "a = 1", "new": "z"}]), Some("deadbeef".into())).unwrap();
     assert!(prepare_edit(
         tmp.path(),
         "s.py",
@@ -342,7 +312,7 @@ fn edit_anchor_uniqueness_counts_overlapping_occurrences() {
         format!("{err:?}").contains("AnchorMismatch") || format!("{err}").contains("anchor mismatch")
     };
     // "}\n}" occurs at line 2 and at line 3, overlapping: that is not unique.
-    let err = resolve_edit_args(tmp.path(), "o.rs", json!([{"old": "}\n}", "new": "X"}]), None, true).unwrap_err();
+    let err = resolve_edit_args(tmp.path(), "o.rs", json!([{"old": "}\n}", "new": "X"}]), None).unwrap_err();
     assert!(err.to_string().contains("found 2"), "{err}");
     let err = prepare_edit(
         tmp.path(),

@@ -1,6 +1,7 @@
 //! The messages between a host and the script runner, one JSON object per line, and the errors of a call. The resident
 //! process of a session and the processes of the keeper have loops of their own but speak this one protocol.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -38,9 +39,22 @@ pub struct RunCodeExecOutcome {
     pub runner_pid: u32,
 }
 
-/// Starts a program.
-pub fn exec_frame(call_id: &str, code: &str, timeout_ms: u64, live_logs: bool) -> Value {
-    json!({ "type": "exec", "call_id": call_id, "code": code, "timeout_ms": timeout_ms, "live_logs": live_logs })
+/// Starts a program. `stored` is what earlier programs of the session have stored: the JSON text of each value by its key.
+pub fn exec_frame(
+    call_id: &str,
+    code: &str,
+    timeout_ms: u64,
+    live_logs: bool,
+    stored: &BTreeMap<String, String>,
+) -> Value {
+    json!({
+        "type": "exec", "call_id": call_id, "code": code, "timeout_ms": timeout_ms, "live_logs": live_logs, "stored": stored,
+    })
+}
+
+/// The key and the text of a `store` frame. Without a text the key is forgotten.
+pub fn stored_in(frame: &Value) -> Option<(&str, Option<&str>)> {
+    Some((frame["key"].as_str()?, frame["text"].as_str()))
 }
 
 /// Answers an `h.*` call of a program.

@@ -101,9 +101,6 @@ fn run_code_feature_notes(features: &HarnessFeatures) -> String {
     if features.proof_carrying_patch {
         lines.push("- Before creating a proof, run h.verify_targets({targets, require_exact:true, proof_paths:[changed source/config paths]}); the host also binds test files and workspace ancestor pytest configuration. h.patch_proof({paths, receipt_id?, diff_summary?}) uses the bound receipt (default: latest in this gateway). h.patch_proof({action:'verify', patch_id}) rechecks all bound bytes. No inline proofs or full-suite claim.");
     }
-    if features.edit_by_string {
-        lines.push("- h.edit(path, [{old, new}]) also works: old must occur exactly once in the file and is replaced by new; no line numbers or expected_rev needed (the host reads the current revision). Line-number hunks still work and can be mixed in the same call.");
-    }
     if lines.is_empty() {
         return String::new();
     }
@@ -611,8 +608,7 @@ mod tests {
         assert!(
             RUN_CODE_DESCRIPTION.contains("accept only workspace paths") && RUN_CODE_DESCRIPTION.contains("./.tmp/")
         );
-        let cases: [(fn(&mut HarnessFeatures), &str); 5] = [
-            (|f| f.edit_by_string = true, "h.edit(path, [{old, new}])"),
+        let cases: [(fn(&mut HarnessFeatures), &str); 4] = [
             (|f| f.trace_bundling = true, "trace_bundle"),
             (|f| f.receipt_facts = true, "receipt_facts"),
             (|f| f.targeted_verify = true, "h.verify_targets("),

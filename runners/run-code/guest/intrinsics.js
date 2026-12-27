@@ -9,6 +9,8 @@ const _RangeError = RangeError;
 const _Object = Object;
 const _Object_freeze = Object.freeze;
 const _Object_keys = Object.keys;
+const _Object_values = Object.values;
+const _Object_entries = Object.entries;
 const _Object_hasOwn = Object.hasOwn;
 const _Array = Array;
 const _Array_isArray = Array.isArray;
@@ -35,6 +37,10 @@ const _String = String;
 const _Boolean = Boolean;
 const _Date = Date;
 const _RegExp = RegExp;
+const _encodeURIComponent = encodeURIComponent;
+// Under another name it runs its text among the globals, out of reach of what the setup keeps for itself.
+// biome-ignore lint/security/noGlobalEval: a stored function is code of the script and gets no more than the sandbox has
+const _eval = eval;
 
 /** Asks the host. An error of the host must not get to the script: its constructor would lead out of the sandbox. */
 function bridge(...args) {

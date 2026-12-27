@@ -23,17 +23,16 @@ pub struct EditHunk {
     pub new_text: String,
 }
 
-/// Resolve raw h.edit args; with edit_by_string, {old, new} hunks are located by unique match.
+/// Resolve raw h.edit args. A hunk names lines, or as {old, new} a text that occurs once in the file.
 pub fn resolve_edit_args(
     workspace_root: &Path,
     user_path: &str,
     edits: Value,
     expected_rev: Option<String>,
-    edit_by_string: bool,
 ) -> Result<(Vec<EditHunk>, String), ToolsError> {
     let raw: Vec<Value> = match edits {
         Value::Array(v) => v,
-        v @ Value::Object(_) if edit_by_string => vec![v],
+        v @ Value::Object(_) => vec![v],
         other => return Err(ToolsError::InvalidArgument(format!("edits must be an array of hunks, got {other}"))),
     };
     if raw.is_empty() {
@@ -41,17 +40,15 @@ pub fn resolve_edit_args(
     }
     let is_string_hunk = |h: &Value| h.get("old").is_some() && h.get("start").is_none();
     // Line hunks always require the caller's expected_rev; only all-string edits may omit it.
-    let has_line_hunk = raw.iter().any(|h| !is_string_hunk(h));
-    if expected_rev.is_none() && (!edit_by_string || has_line_hunk) {
-        return Err(ToolsError::InvalidArgument(if edit_by_string {
-            "missing field `expected_rev` (required when any hunk uses start/end line numbers)".to_owned()
-        } else {
-            "missing field `expected_rev`".to_owned()
-        }));
-    }
-    if !edit_by_string || !raw.iter().any(is_string_hunk) {
-        let hunks: Vec<EditHunk> = serde_json::from_value(Value::Array(raw))?;
-        return Ok((hunks, expected_rev.expect("checked above")));
+    if !raw.iter().all(is_string_hunk) {
+        let Some(rev) = &expected_rev else {
+            return Err(ToolsError::InvalidArgument(
+                "missing field `expected_rev` (required when any hunk uses start/end line numbers)".to_owned(),
+            ));
+        };
+        if !raw.iter().any(is_string_hunk) {
+            return Ok((serde_json::from_value(Value::Array(raw))?, rev.clone()));
+        }
     }
     let wp = resolve_workspace_path(workspace_root, user_path)?;
     if !wp.abs.exists() {

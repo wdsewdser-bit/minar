@@ -1,4 +1,4 @@
-<!-- source: docs/configuration.md ae168e655efb -->
+<!-- source: docs/configuration.md ef7820a48183 -->
 
 [English](../configuration.md)
 
@@ -58,7 +58,6 @@
 | `receipt_facts`<br>`工具执行事实摘要投影` | 在支持的命令结果里，加上改了哪些文件、验证了什么 |
 | `compact_edit_ack`<br>`精简文件写入回执` | 缩短写文件的回执。在我们的评测里多用了几轮，得分没有提高 |
 | `object_object_hint`<br>`脚本对象序列化提示` | 脚本输出里反复出现 `[object Object]` 时给出提示。在我们的评测里没有好处 |
-| `edit_by_string`<br>`按唯一原文匹配编辑` | 让 `h.edit` 凭唯一的原文找到位置，不需要行号和版本号 |
 | `numbered_experience`<br>`经验逐条编号保存` | 带进新窗口的工作经验逐条编号、原样保存，不再由模型每次整段重写 |
 
 ## `config.json`

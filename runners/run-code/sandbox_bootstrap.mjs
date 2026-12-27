@@ -17,6 +17,7 @@ const GUEST_FILES = [
   "text",
   "crypto",
   "clone",
+  "store",
   "install",
 ];
 

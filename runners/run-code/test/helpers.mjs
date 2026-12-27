@@ -12,6 +12,8 @@ export class RunnerHarness {
     this.toolHandler = toolHandler;
     this.rpcCalls = [];
     this.liveLogs = [];
+    /** What the scripts have stored. Each gets it with its call. */
+    this.stored = {};
     this.calls = 0;
     this.waiters = new Map();
     this.child = spawn(process.execPath, [runnerPath], { stdio: ["pipe", "pipe", "pipe"] });
@@ -44,6 +46,11 @@ export class RunnerHarness {
     }
     if (msg.type === "exec_log") {
       this.liveLogs.push(msg);
+      return;
+    }
+    if (msg.type === "store") {
+      if (msg.text === null) delete this.stored[msg.key];
+      else this.stored[msg.key] = msg.text;
       return;
     }
     const key = msg.type === "exec_result" ? `exec:${msg.call_id}` : msg.type;
@@ -79,7 +86,7 @@ export class RunnerHarness {
 
   exec(callId, code, timeoutMs = 10_000, options = {}) {
     const result = this.waitFor(`exec:${callId}`);
-    this.send({ type: "exec", call_id: callId, code, timeout_ms: timeoutMs, ...options });
+    this.send({ type: "exec", call_id: callId, code, timeout_ms: timeoutMs, stored: this.stored, ...options });
     return result;
   }
 

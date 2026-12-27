@@ -41,7 +41,6 @@ export interface HarnessFeatures {
   agy_gateway: boolean;
   compact_edit_ack: boolean;
   object_object_hint: boolean;
-  edit_by_string: boolean;
   numbered_experience: boolean;
   image_ttl_turns: number;
   handoff_soft_remind_percent: number | null;

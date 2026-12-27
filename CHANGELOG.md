@@ -12,6 +12,8 @@ This file lists what changed in each version of Minar, the newest first. The for
 - ChatGPT: the models write their programs as plain text and no longer inside JSON, where every quote and every line break costs them something extra. A program takes about 10 percent fewer tokens, so it is written sooner.
 - ChatGPT: the models tell you their progress right before the next program, and a program can also write to the ledger, look up earlier parts of the session and wait for background jobs. Before, each of these took a request of its own.
 - The output of a successful command is shown to the model whole up to 4 KB, and a longer one with its beginning and its end. Before, only the last three lines were left of anything longer than six lines, and models often ran the command again.
+- A program can store a small function or a command, and later programs of the session load it instead of writing it again. It is still there after a restart, in the next context window and in a branch of the session.
+- A change to a file takes just the old text and the new one. Before, the model had to name the lines and the version of the file, or write a patch. The switch `edit_by_string` is gone, because this now always works.
 
 ### Fixed
 

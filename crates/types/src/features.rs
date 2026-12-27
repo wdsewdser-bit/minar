@@ -119,9 +119,6 @@ pub struct HarnessFeatures {
     /// Tells the model when its script keeps printing `[object Object]`. Off by default: a trial showed no gain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_object_object_hint")]
     pub object_object_hint: bool,
-    /// Lets `h.edit` replace a unique string without line numbers and revision. Off by default, for comparisons.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_edit_by_string")]
-    pub edit_by_string: bool,
     /// Keep window experience as numbered notes, word for word, instead of a work_style paragraph that the model
     /// rewrites (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_numbered_experience")]
@@ -171,7 +168,6 @@ impl HarnessFeatures {
             agy_gateway: false,
             compact_edit_ack: false,
             object_object_hint: false,
-            edit_by_string: false,
             numbered_experience: false,
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
@@ -209,7 +205,6 @@ impl HarnessFeatures {
             agy_gateway: false,
             compact_edit_ack: false,
             object_object_hint: false,
-            edit_by_string: false,
             numbered_experience: false,
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
@@ -247,7 +242,6 @@ impl HarnessFeatures {
             agy_gateway: false,
             compact_edit_ack: false,
             object_object_hint: false,
-            edit_by_string: false,
             numbered_experience: false,
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,

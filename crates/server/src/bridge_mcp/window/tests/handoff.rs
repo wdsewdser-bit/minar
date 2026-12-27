@@ -480,3 +480,29 @@ async fn native_context_new_uses_the_claude_checks_and_the_next_window_needs_its
     assert_eq!(api_turn(&claude).state.lock().await.window.native, turn.state.lock().await.window.native);
     finish.await;
 }
+
+#[tokio::test]
+async fn the_next_window_learns_what_the_programs_have_stored() {
+    let (_dir, turn, reg, finish) = active_window_fixture().await;
+    let prompt = turn.handoff_prompt(&reg, &[]).await.unwrap();
+    assert!(!prompt.contains("Stored by your programs"), "{prompt}");
+    let long = json!("字".repeat(500)).to_string();
+    turn.store
+        .write_with(move |tx, _| {
+            let function = json!({"$function": "async (cmd) => {\n  return (await h.sh(cmd)).output;\n}"}).to_string();
+            for (key, text) in [("run", function.as_str()), ("check", "\"npm test\""), ("long", long.as_str())] {
+                harness_store::stored_values::set(tx, "s", key, Some(text))?;
+            }
+            harness_store::stored_values::set(tx, "s", "gone", Some("1"))?;
+            harness_store::stored_values::set(tx, "s", "gone", None)
+        })
+        .unwrap();
+    let prompt = turn.handoff_prompt(&reg, &[]).await.unwrap();
+    let listed = format!(
+        "\n\nStored by your programs, each still there for load(key):\n- \"check\": \"npm test\"\n- \"long\": \"{}…\n\
+         - \"run\": async (cmd) => {{ return (await h.sh(cmd)).output; }}\n",
+        "字".repeat(79),
+    );
+    assert!(prompt.contains(&listed), "{prompt}");
+    finish.await;
+}

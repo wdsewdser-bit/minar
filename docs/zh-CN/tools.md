@@ -1,4 +1,4 @@
-<!-- source: docs/tools.md 0e36818d5844 -->
+<!-- source: docs/tools.md 33f87f0e9a21 -->
 
 [English](../tools.md)
 
@@ -112,6 +112,7 @@ MCP 是一种通用标准，用来接入别人写的工具：数据库、设计�
 | `h.ledger_append`、`h.ledger_read`、`h.context`、`h.job` | 和同名工具一样，给不能在程序之外同时调用它们的模型用 |
 | `h.subagent_wait` | 等待子代理 |
 | `h.evidence_slice` | 读取长结果里省略的部分 |
+| `store`、`load` | 把小函数、命令或值存下来，给这个会话后面的程序取用 |
 
 模型得到的说明在 `crates/types/src/run_code_desc.md`。
 

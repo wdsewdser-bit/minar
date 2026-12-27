@@ -23,6 +23,7 @@ mod request_meter;
 pub mod response_observations;
 pub mod session_cleanup;
 mod sessions;
+pub mod stored_values;
 pub mod team;
 mod tx_blobs;
 mod update_copy;

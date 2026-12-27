@@ -129,6 +129,7 @@ These names show up in such a program:
 | `h.ledger_append`, `h.ledger_read`, `h.context`, `h.job` | The same as the tools of these names, for models that cannot call them beside a program |
 | `h.subagent_wait` | Wait for subagents |
 | `h.evidence_slice` | Read the part that was left out of a long result |
+| `store`, `load` | Keep a small function, a command or a value for the later programs of the session, and get it back |
 
 The description that the model gets is in `crates/types/src/run_code_desc.md`.
 

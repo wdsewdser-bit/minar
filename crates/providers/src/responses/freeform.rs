@@ -51,10 +51,10 @@ pub(crate) fn encode(payload: &mut Value) {
 fn text_tool(tool: &Value, in_programs: &[&str]) -> Value {
     let mut options = tool["parameters"]["properties"].as_object().cloned().unwrap_or_default();
     options.remove(PROGRAM);
+    let general = tool["description"].as_str().unwrap_or_default();
     let mut description = format!(
-        "{}\n\nOne answer holds at most one program, and no other tool call beside it, whatever is said above about several \
-         calls. Text can come before the program: that is the place for a word on your progress.",
-        tool["description"].as_str().unwrap_or_default(),
+        "{general}\n\nOne answer holds at most one program, and no other tool call beside it, whatever is said above about \
+         several calls. Text can come before the program: that is the place for a word on your progress.",
     );
     if let Some(example) = in_programs.iter().find(|name| **name == "ledger_append").or(in_programs.first()) {
         description.push_str(&format!(
