@@ -10,7 +10,7 @@ use self::assemble::EpochPrefixCache;
 use self::retention::{stays_in_skeletal_history, without_old_notices};
 
 pub(crate) use self::assemble::hash_features_for_prefix;
-pub use self::config::ContextAssemblyConfig;
+pub use self::config::{ContextAssemblyConfig, CHANGE_DISCIPLINE};
 pub(crate) use self::hot_files::hot_file_path_key;
 pub use self::state::{SkeletalHandoffResult, TowerStateSnapshot};
 

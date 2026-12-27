@@ -71,9 +71,12 @@ impl ChildSettings {
     }
 
     pub fn context(self, window: u64) -> ContextAssemblyConfig {
-        ContextAssemblyConfig::new(
-            "Handle only the pinned TaskBrief. Return one concise report with evidence and a safe next step. Never repeat approaches marked failed. Follow the parent permission policy. Record important findings as inline notes before a context rollover.",
-        ).with_model_window(window).with_max_output_reserve((window / 4).min(16_384))
+        const BRIEF: &str = "Handle only the pinned TaskBrief. Return one concise report with evidence and a safe next step. Never repeat approaches marked failed. Follow the parent permission policy. Record important findings as inline notes before a context rollover.";
+        let discipline =
+            if self.readonly { BRIEF.to_owned() } else { format!("{BRIEF}\n\n{}", harness_runtime::CHANGE_DISCIPLINE) };
+        ContextAssemblyConfig::new(discipline)
+            .with_model_window(window)
+            .with_max_output_reserve((window / 4).min(16_384))
     }
 
     pub fn apply_runner(self, runner: &mut SessionToolRunner, parent_id: String) {
@@ -88,6 +91,15 @@ impl ChildSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_child_that_writes_hears_the_same_about_changes_as_the_main_session() {
+        let main = ContextAssemblyConfig::default().core_discipline;
+        for (readonly, hears) in [(false, true), (true, false)] {
+            let child = ChildSettings { readonly, max_rollovers: 0, channel: None }.context(200_000).core_discipline;
+            assert_eq!(child.contains(&main), hears, "readonly: {readonly}");
+        }
+    }
 
     #[test]
     fn this_version_and_an_older_one_read_the_settings_of_a_child_that_the_other_stored() {
