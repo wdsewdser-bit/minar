@@ -192,9 +192,8 @@ function commandText(raw, whole) {
   const streams = combineStreams(stdout, stderr);
   const isDone = status === "succeeded" && (code ?? 0) === 0;
   const isUnchanged = stdout === whole.stdout && stderr === whole.stderr;
-  // What the gateway has made of the streams: shorter where they are long, with the way to the rest.
-  const isPicked =
-    isUnchanged && (isDone ? whole.compressed || outputIsComplete(whole) : streams.length > FAILED_CHARS);
+  // Whoever prints a command that went well wants its text: a shortened one only gets asked for again.
+  const isPicked = isUnchanged && !isDone && streams.length > FAILED_CHARS;
   const shown = isDone ? [] : [`[${status}${code === null || code === undefined ? "" : `, exit ${code}`}]`];
   if (isPicked) {
     shown.push(whole.output.trimEnd());

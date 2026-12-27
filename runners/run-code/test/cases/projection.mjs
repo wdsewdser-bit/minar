@@ -214,7 +214,8 @@ test("a result that a script prints or returns as it is becomes text", async (t)
     ["glob", files([]), "[no files]"],
     ["bash", bashResult(), "build complete\nlint notice"],
     ["bash", bashResult({ stdout: "", stderr: "", output: "" }), "[no output]"],
-    ["bash", bashResult({ compressed: true, output: "build [folded]" }), "build [folded]"],
+    // The gateway's short form of a command that went well stays out of it.
+    ["bash", bashResult({ compressed: true, output: "build [folded]" }), "build complete\nlint notice"],
     [
       "bash",
       bashResult({ ...failed, warnings: ["slow"] }),
