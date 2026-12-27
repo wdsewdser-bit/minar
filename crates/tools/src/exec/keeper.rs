@@ -71,7 +71,6 @@ pub struct KeeperBash {
     max_capture_bytes: usize,
     cleanup_ms: u64,
     compress: bool,
-    compress_config: BashCompressConfig,
     stdout: Capture,
     stderr: Capture,
     // A keeper with a registered group leaves descendants running on normal exit.
@@ -313,7 +312,6 @@ fn start(
         max_capture_bytes: opts.max_capture_bytes.unwrap_or(DEFAULT_MAX_CAPTURE_BYTES),
         cleanup_ms: opts.cleanup_timeout.unwrap_or(DEFAULT_CLEANUP_TIMEOUT).as_millis() as u64,
         compress: opts.compress_override.unwrap_or(features.enable_bash_compress),
-        compress_config: opts.compress_config.clone().unwrap_or_default(),
         stdout: Capture::default(),
         stderr: Capture::default(),
         retain_background,
@@ -353,7 +351,6 @@ impl KeeperBash {
         let opts = BashOptions {
             max_capture_bytes: Some(self.max_capture_bytes),
             compress_override: Some(self.compress),
-            compress_config: Some(self.compress_config),
             ..Default::default()
         };
         render_bash(outcome, opts, &HarnessFeatures::default(), jobs, Some(store), self.id, false)
@@ -579,7 +576,6 @@ mod tests {
             max_capture_bytes: 1024,
             cleanup_ms: 2000,
             compress: false,
-            compress_config: Default::default(),
             stdout: Capture::default(),
             stderr: Capture::default(),
             retain_background: true,
@@ -641,7 +637,6 @@ mod tests {
             max_capture_bytes: 1024,
             cleanup_ms: 2000,
             compress: false,
-            compress_config: Default::default(),
             stdout: Capture::default(),
             stderr: Capture::default(),
             retain_background: false,

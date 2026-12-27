@@ -350,7 +350,6 @@ pub(crate) fn prepare_verify_targets(
         pipefail: false,
         cancel: opts.cancel,
         compress_override: Some(false),
-        compress_config: None,
         max_capture_bytes: Some(max_capture_bytes),
         cleanup_timeout: None,
         hooks: Default::default(),

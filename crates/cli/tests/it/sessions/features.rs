@@ -116,14 +116,14 @@ async fn a_long_output_of_a_command_is_folded_only_when_that_is_on() {
     let server = TestServer::start(None).await;
     for on in [false, true] {
         let mut chat = chat_with(&server, &format!("fold-{on}"), json!({"enable_bash_compress": on})).await;
-        let print = r#"node -e "for(let i=0;i<20;i++)console.log('LINE-'+i+'x'.repeat(80))""#;
+        let print = r#"node -e "for(let i=0;i<99;i++)console.log('LINE-'+i+'x'.repeat(80))""#;
         server.model.push_call("bash", json!({"cmd": print}));
         let result = tool_outputs(&request_of(&server, &mut chat, "print a lot").await);
         let result: Value = serde_json::from_str(&result).unwrap();
         assert_eq!((result["compressed"] == true, &result["exit_code"]), (on, &json!(0)), "{result}");
         let output = result["output"].as_str().unwrap();
-        assert_eq!(output.contains("LINE-0"), !on, "{output}");
-        assert!(output.contains("LINE-19"), "the last line says how it ended: {output}");
+        assert_eq!(output.contains("LINE-50"), !on, "{output}");
+        assert!(output.contains("LINE-0x") && output.contains("LINE-98"), "both ends say the most: {output}");
     }
 }
 

@@ -1,13 +1,14 @@
 //! Shell commands: the arguments of a call, and the handle to the whole output of a result.
 
 use harness_store::EvidenceHandleMeta;
+use harness_types::ToolSurfaceMode;
 use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::write::write_lease;
 use super::ToolGateway;
-use crate::exec::{execute_bash, BashOptions, BashResult, BashShell};
+use crate::exec::{execute_bash, BashOptions, BashResult, BashShell, REST_OF_OUTPUT};
 use crate::ToolsError;
 
 /// Arguments of one `bash` call. Approval and execution both read this parsed form, and a field that plays
@@ -116,6 +117,10 @@ impl ToolGateway {
                 res.evidence_hint = Some(format!(
                     "Full captured output is available via evidence_slice({{ handle: \"{handle}\", anchor: \"tail\" }})."
                 ));
+            } else if res.compressed && self.features.tool_surface_mode != ToolSurfaceMode::ClassicTools {
+                // Scripts often print this text alone. Once they are over, their `stdout` is gone.
+                let rest = format!("{REST_OF_OUTPUT}, later h.evidence_slice({{handle: \"{handle}\"}})");
+                res.output = res.output.replacen(REST_OF_OUTPUT, &rest, 1);
             }
         }
     }

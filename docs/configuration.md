@@ -35,7 +35,7 @@ The columns show the three presets: `ultra_saver` (`Save context`, the default),
 | `enable_inline_notes`<br>`Notes in answers go to the ledger` | on | on | off | Store `<note>` marks in a reply in the ledger |
 | `enable_silent_preflight`<br>`Silent syntax check after writing` | on | on | off | Check the syntax of files after a batch of writes |
 | `enable_tier2_preflight`<br>`Silent check of types and build` | off | off | off | Also compile or type-check after a batch. Needs `enable_silent_preflight` |
-| `enable_bash_compress`<br>`Shorten long output of successful commands` | on | on | off | Fold long output of commands that exit with 0. The full text stays available |
+| `enable_bash_compress`<br>`Shorten long output of successful commands` | on | on | off | Show only the beginning and the end of an output of more than 4 KB if the command exits with 0. The full text stays available |
 | `enable_browser`<br>`Built-in browser` | on | on | on | Offer the built-in browser |
 | `enable_chat_image_preview`<br>`Images and screenshots in the chat` | on | on | on | Show screenshots and images in the chat. Display only |
 | `enable_subagents`<br>`Allow subagents and teams` | on | on | on | Allow subagents and teams. Can also be set for one session |

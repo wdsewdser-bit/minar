@@ -26,22 +26,14 @@ pub(crate) const DEFAULT_BASH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Error context extraction radius (+-10 lines).
 pub(crate) const DEFAULT_ERROR_CONTEXT_RADIUS: usize = 10;
 
-/// Threshold configuration for silent exit-0 output folding.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BashCompressConfig {
-    /// Fold when line count exceeds this threshold.
-    pub min_lines: usize,
-    /// Fold when byte count exceeds this threshold.
-    pub min_bytes: usize,
-    /// Number of trailing lines kept in the compressed summary.
-    pub tail_lines: usize,
-}
-
-impl Default for BashCompressConfig {
-    fn default() -> Self {
-        Self { min_lines: 6, min_bytes: 512, tail_lines: 3 }
-    }
-}
+/// The output of a successful command is shown whole up to this size. A model that misses a line of it runs the command
+/// again, and that request costs far more than this text.
+const WHOLE_OUTPUT_BYTES: usize = 4096;
+/// What is shown of the beginning and of the end of a longer one.
+const FOLDED_HEAD_BYTES: usize = 1024;
+const FOLDED_TAIL_BYTES: usize = 2048;
+/// Where a folded output says that the rest is.
+pub(crate) const REST_OF_OUTPUT: &str = "stdout has the whole text";
 
 /// Shell selector for h.bash and managed daemons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -77,8 +69,6 @@ pub struct BashOptions {
     pub cancel: Option<CancelToken>,
     /// Override folding toggle.
     pub compress_override: Option<bool>,
-    /// Custom compression threshold config.
-    pub compress_config: Option<BashCompressConfig>,
     /// Max captured bytes per stream (default 4 MiB).
     pub max_capture_bytes: Option<usize>,
     /// Cleanup deadline after process kill or completion.
@@ -292,30 +282,26 @@ fn cmd_raw_arg(cmd: &str) -> String {
     format!("/D /S /C \"chcp 65001 >nul & {cmd}\"")
 }
 
-/// Fold clean exit-0 output when enabled and above threshold.
-pub(crate) fn fold_exit_zero_output(text: &str, config: &BashCompressConfig) -> (String, bool) {
-    if text.is_empty() {
-        return (String::new(), false);
-    }
-    let lines: Vec<&str> = text.lines().collect();
-    let total_lines = lines.len();
-    let total_bytes = text.len();
-    if total_lines <= config.min_lines && total_bytes <= config.min_bytes {
+/// The output of a successful command, and whether it is so long that only its beginning and its end are left.
+pub(crate) fn fold_exit_zero_output(text: &str) -> (String, bool) {
+    if text.len() <= WHOLE_OUTPUT_BYTES {
         return (text.to_owned(), false);
     }
-
-    let keep = config.tail_lines.min(total_lines);
-    let omitted_lines = total_lines.saturating_sub(keep);
-    let tail_slice = if keep > 0 { lines[total_lines - keep..].join("\n") } else { String::new() };
-
-    let summary = if tail_slice.is_empty() {
-        format!("[bash exit 0 compressed: {total_lines} lines ({total_bytes} bytes) omitted]")
-    } else {
-        format!(
-            "[bash exit 0 compressed: {omitted_lines}/{total_lines} lines ({total_bytes} bytes) omitted; tail {keep} lines]\n{tail_slice}"
-        )
-    };
-    (summary, true)
+    // Whole lines, unless one line alone is longer than that.
+    let near = &text[..text.floor_char_boundary(FOLDED_HEAD_BYTES)];
+    let head = near.rfind('\n').map_or(near, |end| &near[..=end]);
+    let near = &text[text.ceil_char_boundary(text.len() - FOLDED_TAIL_BYTES)..];
+    let tail = near.trim_end().find('\n').map_or(near, |end| &near[end + 1..]);
+    let left_out = &text[head.len()..text.len() - tail.len()];
+    let line_end = if head.ends_with('\n') { "" } else { "\n" };
+    let note = format!(
+        "[exit 0: {} of {} lines ({} of {} bytes) are left out here; {REST_OF_OUTPUT}]",
+        left_out.lines().count(),
+        text.lines().count(),
+        left_out.len(),
+        text.len(),
+    );
+    (format!("{head}{line_end}{note}\n{tail}"), true)
 }
 
 fn is_error_anchor(line: &str) -> bool {
@@ -568,12 +554,11 @@ fn render_bash(
     }
 
     let compress_enabled = opts.compress_override.unwrap_or(features.enable_bash_compress);
-    let compress_cfg = opts.compress_config.unwrap_or_default();
 
     let (mut output, compressed, error_context) = match status {
         ExecStatus::Succeeded => {
             if compress_enabled {
-                let (folded, did_fold) = fold_exit_zero_output(&combined, &compress_cfg);
+                let (folded, did_fold) = fold_exit_zero_output(&combined);
                 (folded, did_fold, None)
             } else {
                 (combined, false, None)
@@ -671,13 +656,23 @@ mod tests {
     }
 
     #[test]
-    fn long_output_of_a_successful_command_is_folded_to_its_end() {
-        let config = BashCompressConfig::default();
-        assert_eq!(fold_exit_zero_output(&lines(1..=6), &config), (lines(1..=6), false));
-        let (folded, did_fold) = fold_exit_zero_output(&lines(1..=30), &config);
+    fn only_a_long_output_of_a_successful_command_is_folded_to_its_beginning_and_end() {
+        let whole = "x".repeat(WHOLE_OUTPUT_BYTES);
+        assert_eq!(fold_exit_zero_output(&whole), (whole.clone(), false));
+
+        let text = lines(1..=1000);
+        let note = "[exit 0: 648 of 1000 lines (5832 of 8893 bytes) are left out here; stdout has the whole text]\n";
+        let (folded, did_fold) = fold_exit_zero_output(&text);
         assert!(did_fold);
-        let head = "[bash exit 0 compressed: 27/30 lines (231 bytes) omitted; tail 3 lines]";
-        assert_eq!(folded, format!("{head}\nline-28\nline-29\nline-30"));
+        let (head, tail) = folded.split_once(note).unwrap_or_else(|| panic!("{folded}"));
+        assert!(text.starts_with(head) && head.ends_with('\n') && head.len() <= FOLDED_HEAD_BYTES, "{head}");
+        assert!(text.ends_with(tail) && tail.starts_with("line-") && tail.len() <= FOLDED_TAIL_BYTES, "{tail}");
+
+        // One long line has no other place to cut than between two characters.
+        let line = "验".repeat(2000);
+        let (folded, _) = fold_exit_zero_output(&line);
+        let (head, tail) = folded.split_once("\n[exit 0: 1 of 1 lines (").unwrap();
+        assert_eq!((head, tail.lines().last().unwrap()), ("验".repeat(341).as_str(), "验".repeat(682).as_str()));
     }
 
     #[test]

@@ -207,11 +207,23 @@ fn a_result_tells_what_is_missing_from_the_output_and_what_was_no_text() {
 #[test]
 fn long_output_of_a_success_is_folded_unless_the_caller_wants_all_of_it() {
     let mut commands = Commands::new();
-    let count = if cfg!(windows) { "for /L %i in (1,1,30) do @echo %i" } else { "seq 30" };
-    for (compress_override, lines) in [(None, 4), (Some(true), 4), (Some(false), 30)] {
+    commands.gateway.bootstrap_session().unwrap();
+    let count = "node -e \"for(let i=1;i<=2000;i++)console.log(i)\"";
+    for (compress_override, folded) in [(None, true), (Some(true), true), (Some(false), false)] {
         let options = BashOptions { compress_override, ..BashOptions::default() };
         let result = commands.gateway.bash(count, options).unwrap();
-        assert_eq!((result.compressed, result.output.lines().count()), (lines == 4, lines), "{result:?}");
-        assert_eq!(result.stdout.lines().count(), 30);
+        assert_eq!(result.compressed, folded);
+        assert_eq!(result.output.lines().any(|line| line == "1000"), !folded, "{}", result.output);
+        assert!(
+            result.output.starts_with("1\n2\n") && result.output.trim_end().ends_with("\n2000"),
+            "{}",
+            result.output
+        );
+        let way = format!(
+            "stdout has the whole text, later h.evidence_slice({{handle: \"{}\"}})",
+            result.evidence_handle.unwrap()
+        );
+        assert_eq!(result.output.contains(&way), folded, "{}", result.output);
+        assert_eq!(result.stdout.lines().count(), 2000);
     }
 }
