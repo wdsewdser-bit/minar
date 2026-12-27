@@ -161,10 +161,12 @@ interface Progress {
 function noteProgress(acc: Progress, event: DurableEvent): void {
   acc.latestReport = deliveredReport(event) ?? acc.latestReport;
   if (event.type === "message.part" && event.data?.kind === "text") {
-    const text = asStr(event.data.text)?.trim();
-    acc.said = text ? { text, images: [], at_ms: event.at_ms } : undefined;
+    // The text arrives in pieces.
+    const text = (acc.said?.text ?? "") + (asStr(event.data.text) ?? "");
+    acc.said = { text, images: [], at_ms: event.at_ms };
   } else if (event.type === "tool.state") {
-    acc.latestWords = acc.said ?? acc.latestWords;
+    const text = acc.said?.text.trim();
+    if (acc.said && text) acc.latestWords = { ...acc.said, text };
     acc.said = undefined;
   } else if (event.type === "run.finished") {
     acc.said = undefined;

@@ -308,6 +308,18 @@ async fn a_child_that_sends_no_report_shows_what_it_wrote_before_a_call() {
     assert!(!first.is_error, "{}", first.output);
     assert_eq!(listed()["latest_report"]["text"], "Reading the parser.", "{}", listed());
 
+    // Words arrive in pieces, and may be the answer as long as no call follows them.
+    let child = listed()["child_id"].as_str().unwrap().to_owned();
+    let add = |kind: &str, data: Value| {
+        commit_event(&f.service.dispatcher, &child, kind, Some("later"), data, None, auth::now_ms()).unwrap()
+    };
+    for piece in ["\nNow the ", "printer", "."] {
+        add("message.part", json!({"message_id":"later", "kind":"text", "text":piece}));
+    }
+    assert_eq!(listed()["latest_report"]["text"], "Reading the parser.");
+    add("tool.state", json!({"call_id":"later", "name":"run_code", "state":"running"}));
+    assert_eq!(listed()["latest_report"]["text"], "Now the printer.");
+
     f.model.scripts.lock().unwrap().extend([
         vec![say("Once more."), call("three", "report", json!({"text":"Half of it is read."}))],
         vec![say("One more look."), call("four", "run_code", json!({"code":"return 4;"}))],

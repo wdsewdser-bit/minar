@@ -163,19 +163,7 @@ impl SubagentEventProjection {
                 };
             }
             if report.is_null() {
-                let said = c
-                    .prepare_cached(
-                        "SELECT TRIM(json_extract(p.payload_json,'$.text')), p.at_ms FROM event p
-                         WHERE p.stream_id=?1 AND p.type='message.part' AND p.seq<=?2
-                           AND json_extract(p.payload_json,'$.kind')='text' AND TRIM(json_extract(p.payload_json,'$.text'))<>''
-                           AND (SELECT n.type FROM event n WHERE n.stream_id=?1 AND n.seq>p.seq
-                                AND n.type IN ('message.part','tool.state','run.finished') ORDER BY n.seq LIMIT 1)='tool.state'
-                         ORDER BY p.seq DESC LIMIT 1",
-                    )?
-                    .query_row((&child.id, child.seq), |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
-                    .optional()?;
-                *words =
-                    said.map_or(Value::Null, |(text, at_ms)| json!({ "text": text, "images": [], "at_ms": at_ms }));
+                *words = words_before_a_call(c, child)?;
             }
             *read_to = child.seq;
         }
@@ -208,6 +196,41 @@ impl SubagentEventProjection {
         };
         Ok(found.into_iter().map(item).collect())
     }
+}
+
+/// The last words of a child that a tool call followed. Words without a call after them may be its answer.
+fn words_before_a_call(c: &Connection, child: &ChildRow) -> Stored<Value> {
+    let mut query = c.prepare_cached(
+        "SELECT CASE type WHEN 'message.part' THEN COALESCE(json_extract(payload_json,'$.text'),'') END, type='tool.state', at_ms
+         FROM event WHERE stream_id=?1 AND seq<=?2 AND (type IN ('tool.state','run.finished')
+           OR type='message.part' AND json_extract(payload_json,'$.kind')='text')
+         ORDER BY seq DESC",
+    )?;
+    let mut rows = query.query((&child.id, child.seq))?;
+    // Words are stored in pieces while they arrive, and this reads the last piece first.
+    let (mut pieces, mut called, mut said_at) = (Vec::<String>::new(), false, 0_i64);
+    while let Some(row) = rows.next()? {
+        match row.get::<_, Option<String>>(0)? {
+            Some(piece) if called => {
+                if pieces.is_empty() {
+                    said_at = row.get(2)?;
+                }
+                pieces.push(piece);
+            }
+            Some(_) => {}
+            None if pieces.iter().any(|piece| !piece.trim().is_empty()) => break,
+            None => {
+                pieces.clear();
+                called = row.get(1)?;
+            }
+        }
+    }
+    pieces.reverse();
+    let words = pieces.concat();
+    Ok(match words.trim() {
+        "" => Value::Null,
+        text => json!({ "text": text, "images": [], "at_ms": said_at }),
+    })
 }
 
 fn merge(known: &mut Value, news: &Value) {
