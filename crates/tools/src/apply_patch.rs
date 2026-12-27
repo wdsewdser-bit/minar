@@ -299,6 +299,26 @@ fn find_header_in_range(lines: &[String], header: &str, start: usize, end: usize
     (0..=3).find_map(|level| (start..end).find(|&i| line_eq(&lines[i], header, level)))
 }
 
+/// Whether these hunks have places from this line on, one below the other. The lines are compared as loosely as a hunk
+/// may ever match, so `false` is certain.
+fn fit_below(lines: &[String], hunks: &[Hunk], mut from: usize) -> bool {
+    hunks.iter().all(|h| {
+        let mut first = from;
+        if let Some(header) = h.header.as_ref().filter(|_| !h.soft_header) {
+            let Some(at) = find_header_in_range(lines, header, from, lines.len()) else { return false };
+            // The hunk may repeat its header, or start above it.
+            first = from.max((at + 1).saturating_sub(h.old.len()));
+            from = at + 1;
+        }
+        if h.old.is_empty() {
+            return true;
+        }
+        let Some(&at) = find_all(lines, &h.old, first, h.eof, 3).first() else { return false };
+        from = at + h.old.len();
+        true
+    })
+}
+
 /// For a hunk that fits nowhere: the closest source lines with their numbers and the first line that differs
 /// (at most 10 lines, about 700 characters).
 fn build_mismatch_diagnostic(
@@ -506,9 +526,9 @@ pub(crate) fn apply_hunks(path: &str, text: &str, hunks: &[Hunk]) -> Result<Stri
                     found = vec![by_dist[0].1];
                 }
             }
-            // The rest of the patch has these lines as often as the rest of the file: every hunk means the next place.
-            let alike: Vec<&Hunk> = hunks[n..].iter().filter(|other| other.old == h.old).collect();
-            if !used_full_fallback && alike.len() == found.len() && alike.iter().all(|other| other.header.is_none()) {
+            // The hunks behind this one find their places only if it takes the first of these.
+            let leaves_room = |pos: usize| fit_below(&lines, &hunks[n + 1..], pos + h.old.len());
+            if !used_full_fallback && found.len() > 1 && leaves_room(found[0]) && !leaves_room(found[1]) {
                 found.truncate(1);
             }
         }

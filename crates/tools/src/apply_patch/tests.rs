@@ -191,9 +191,20 @@ fn hunks_with_the_same_lines_take_their_places_in_order() {
         let out = patched(src, &[hunk(first, "2"), hunk("", "3"), hunk("", "4")].concat()).unwrap();
         assert_eq!(out, "fn a() {\n    f(2);\n}\nfn b() {\n    f(3);\n}\nfn c() {\n    f(4);\n}\n");
     }
-    // Fewer hunks than places, or one that names its place: the order does not say which one the first hunk means.
-    for body in [hunk("", "2") + &hunk("", "3"), [hunk("", "2"), hunk(" fn a() {", "3"), hunk("", "4")].concat()] {
-        let error = patched(src, &body).unwrap_err().to_string();
+    // One of them shows the line above as well.
+    let shows = |line: &str, new: &str| hunk("", new).replacen("@@\n", &format!("@@\n {line}\n"), 1);
+    let two = src.split("fn c").next().unwrap();
+    let out = patched(two, &(hunk("", "2") + &shows("fn b() {", "3"))).unwrap();
+    assert_eq!(out, "fn a() {\n    f(2);\n}\nfn b() {\n    f(3);\n}\n");
+    // The others leave the first hunk more than one place, or lie above it: they do not say which one it means.
+    for others in [
+        hunk("", "3"),
+        hunk(" fn c() {", "3"),
+        shows("fn c() {", "3"),
+        shows("fn a() {", "3"),
+        hunk(" fn a() {", "3") + &hunk("", "4"),
+    ] {
+        let error = patched(src, &(hunk("", "2") + &others)).unwrap_err().to_string();
         assert!(error.contains("hunk 1 of f: context is ambiguous (3 matches at lines 2, 5, 8)"), "{error}");
     }
 }

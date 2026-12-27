@@ -17,7 +17,7 @@ This file lists what changed in each version of Minar, the newest first. The for
 
 - Sometimes a model gets stuck while it writes a tool call and only repeats itself. Minar now cuts such an answer off soon and the model sends the call again. Before, it went on up to the output limit, which could take most of an hour.
 - A notice that a restart of the server had cut a turn short stayed below the output for good, even when the turn had gone on. It now goes away as soon as the turn goes on.
-- Some calls were refused although it was clear what they meant: patches that change the same lines in several places or lack a plus sign in a new file, shell names such as `powershell` and `bash`, and waiting times that are too long. They now work, so the model does not have to try again.
+- Some calls were refused although it was clear what they meant: patches whose lines are in the file more than once when the order leaves only one place, or that lack a plus sign in a new file, shell names such as `powershell` and `bash`, and waiting times that are too long. They now work, so the model does not have to try again.
 - When the assistant cancelled a background job, the notice of its end still woke the session for one more turn. The assistant now sees the end in the answer to its cancellation.
 
 ## 1.0.0
