@@ -12,12 +12,17 @@ use serde_json::{json, Map, Value};
 /// The tool that takes a program, and its argument that holds it.
 const TOOL: &str = "run_code";
 const PROGRAM: &str = "code";
+/// The other tools that a program can use. A custom tool call is always the only call of its answer, so without them each
+/// of these calls would need an answer of its own.
+const IN_PROGRAMS: [&str; 5] = ["job", "history", "ledger_append", "ledger_read", "context"];
 
 /// Lets the model write its programs as text, and shows it the earlier ones like that. The rest stays as it is.
 pub(crate) fn encode(payload: &mut Value) {
-    for tool in payload.get_mut("tools").and_then(Value::as_array_mut).into_iter().flatten() {
-        if tool["name"] == TOOL {
-            *tool = text_tool(tool);
+    if let Some(tools) = payload.get_mut("tools").and_then(Value::as_array_mut) {
+        let offered = |name: &&str| tools.iter().any(|tool| tool["name"] == *name);
+        let in_programs: Vec<&str> = IN_PROGRAMS.into_iter().filter(offered).collect();
+        for tool in tools.iter_mut().filter(|tool| tool["name"] == TOOL) {
+            *tool = text_tool(tool, &in_programs);
         }
     }
     let mut programs = HashSet::new();
@@ -43,15 +48,32 @@ pub(crate) fn encode(payload: &mut Value) {
 }
 
 /// The tool, but its input is the program. A custom tool has no other arguments, so its text says how to set them.
-fn text_tool(tool: &Value) -> Value {
+fn text_tool(tool: &Value, in_programs: &[&str]) -> Value {
     let mut options = tool["parameters"]["properties"].as_object().cloned().unwrap_or_default();
     options.remove(PROGRAM);
-    let description = format!(
-        "{}\n\nInput: only the program, as plain text: no JSON, no quotes around it, no code fence. To set options, put them \
-         as JSON into a comment on the first line: // @options: {{\"name\": value}}. The options are:\n{}",
+    let mut description = format!(
+        "{}\n\nOne answer holds at most one program, and no other tool call beside it, whatever is said above about several \
+         calls. Text can come before the program: that is the place for a word on your progress.",
         tool["description"].as_str().unwrap_or_default(),
-        Value::Object(options),
     );
+    if let Some(example) = in_programs.iter().find(|name| **name == "ledger_append").or(in_programs.first()) {
+        description.push_str(&format!(
+            " So do not spend an answer on a tool that the program can use as well: {} are there as h.{example}({{...}}) and \
+             so on, with the arguments of the tool of that name. They return its result as an object and throw where it \
+             reports an error. Call them in the program that does the work.",
+            in_programs.join(", "),
+        ));
+    }
+    if in_programs.contains(&"job") {
+        description.push_str(
+            " A wait of h.job ends before the timeout_ms of the program does. For a longer wait use the tool itself.",
+        );
+    }
+    description.push_str(&format!(
+        "\n\nInput: only the program, as plain text: no JSON, no quotes around it, no code fence. To set options, put them \
+         as JSON into a comment on the first line: // @options: {{\"name\": value}}. The options are:\n{}",
+        Value::Object(options),
+    ));
     json!({ "type": "custom", "name": TOOL, "description": description })
 }
 
@@ -156,9 +178,10 @@ mod tests {
         let text = payload["tools"][1]["description"].take();
         let text = text.as_str().unwrap();
         assert!(
-            text.starts_with("Says what.\n\nInput: only the program")
-                && text.ends_with(":\n{\"maxChars\":{\"type\":\"integer\"}}")
+            text.starts_with("Says what.\n\nOne answer holds at most one program") && !text.contains("h.job"),
+            "{text}"
         );
+        assert!(text.ends_with(":\n{\"maxChars\":{\"type\":\"integer\"}}"), "{text}");
         let expected = json!({
             "model": "m",
             "tools": [tool("read"), {"type": "custom", "name": "run_code", "description": null}],
@@ -176,11 +199,27 @@ mod tests {
     }
 
     #[test]
+    fn a_program_is_told_which_other_tools_of_the_request_it_can_use() {
+        let text = |others: &[&str]| {
+            let tools: Vec<Value> = ["run_code"].iter().chain(others).map(|name| json!({"name": name})).collect();
+            let mut payload = json!({ "tools": tools });
+            encode(&mut payload);
+            payload["tools"][0]["description"].as_str().unwrap().to_owned()
+        };
+        let all = text(&["context", "ledger_append", "subagent", "job"]);
+        assert!(all.contains("job, ledger_append, context are there as h.ledger_append({...})"), "{all}");
+        assert!(all.contains("A wait of h.job ends before the timeout_ms") && !all.contains("subagent"), "{all}");
+        let one = text(&["history"]);
+        assert!(one.contains("history are there as h.history({...})") && !one.contains("h.job"), "{one}");
+        assert!(!text(&["subagent"]).contains("are there as"));
+    }
+
+    #[test]
     fn the_text_of_the_tool_names_every_option() {
         let tools = harness_types::tool_schema::bridge_tool_definitions(false, false, false, false);
         let tool = tools.iter().find(|tool| tool["name"] == TOOL).unwrap();
         assert_eq!(tool["parameters"]["required"], json!([PROGRAM]), "a custom tool cannot require another argument");
-        let text = text_tool(tool);
+        let text = text_tool(tool, &IN_PROGRAMS);
         let options = text["description"].as_str().unwrap().lines().last().unwrap();
         let mut options: Map<String, Value> = serde_json::from_str(options).unwrap();
         assert!(!options.is_empty() && !options.contains_key(PROGRAM));

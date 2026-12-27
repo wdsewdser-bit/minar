@@ -113,6 +113,9 @@ pub(in crate::runtime_bridge) struct HSummaryTracker {
     pub(super) receipt_job: Option<team_receipts::ReceiptJob>,
     #[serde(default)]
     pub(in crate::runtime_bridge) child_changes: usize,
+    /// The script wrote a ledger entry, and nothing after it can have changed a file.
+    #[serde(default)]
+    pub(in crate::runtime_bridge) noted: bool,
     #[serde(default)]
     shell_json_since_ms: Option<i64>,
     summary: HSummary,
@@ -221,6 +224,11 @@ impl HSummaryTracker {
             {
                 self.summary.read_fingerprints.push(key);
             }
+        }
+        if canonical == "ledger_append" {
+            self.noted |= res.is_ok();
+        } else if matches!(canonical, "apply_patch" | "subagent_wait") || is_mutating_tool(canonical) {
+            self.noted = false;
         }
         self.summary.total_calls += 1;
         self.summary.receipt.observe(self.summary.total_calls, canonical, res);

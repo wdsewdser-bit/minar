@@ -96,6 +96,19 @@ impl JobExecution {
     pub fn was_steered(&self) -> bool {
         self.0.lock().unwrap().steered
     }
+
+    /// Whether the job goes on without its call.
+    pub fn is_detached(&self) -> bool {
+        self.0.lock().unwrap().promoted
+    }
+
+    /// The time that the program or command has left. `None` unless it runs.
+    pub fn time_left(&self) -> Option<Duration> {
+        match self.0.lock().unwrap().phase {
+            ExecutionPhase::RunningUntil(deadline) => Some(deadline.saturating_duration_since(Instant::now())),
+            ExecutionPhase::Waiting | ExecutionPhase::Finished => None,
+        }
+    }
 }
 
 pub struct JobExecutionGuard(pub(super) JobExecution);

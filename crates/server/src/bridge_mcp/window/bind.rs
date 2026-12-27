@@ -102,6 +102,35 @@ impl BridgeMcpServer {
         })
     }
 
+    /// Runs a tool of the window for a script. `None`: the session has no window that can answer it. What the window has to
+    /// say about its size goes to the model with the result of the script.
+    pub(crate) fn script_tool(
+        &self,
+        sid: &str,
+        name: &str,
+        input: Value,
+        cancel: CancellationToken,
+    ) -> Option<BoxFuture<Result<Value, String>>> {
+        let (mut reg, turn) = {
+            let sessions = self.inner.sessions.lock().expect("mcp_sessions");
+            let reg = sessions.get(sid)?;
+            // A client that runs its own loop has to end its step for a new window. Only the tool itself does that.
+            let of_client = reg.window.as_ref().filter(|_| name != "context");
+            let turn = reg.api_window.as_ref().or(of_client)?;
+            (reg.clone(), Arc::clone(turn))
+        };
+        reg.turn_cancel = Arc::new(Mutex::new(cancel));
+        let name = name.to_owned();
+        Some(Box::pin(async move {
+            let task = (name == "ledger_append").then(|| input["task_id"].as_str().unwrap_or_default().to_owned());
+            let mut answer = turn.execute_tool(&reg, &name, input).await?;
+            if let Some(open) = task.and_then(|task| turn.open_tasks_beside(&task)) {
+                answer["open_tasks"] = json!(open);
+            }
+            Ok(answer)
+        }))
+    }
+
     /// Lets the model of a command line client open a new window before its turn is over. Each window of a run is a step
     /// of its own, but the counters are those of the run.
     pub(crate) fn window_in_turn(&self, turn: WindowTurn, features: &harness_types::HarnessFeatures) -> WindowTurn {

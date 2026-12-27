@@ -24,12 +24,17 @@ pub(super) use summary::{
 
 type Served<T = Value> = std::result::Result<T, ToolsError>;
 
+/// What a script has left at least when a wait of `h.job` ends, to do something with the answer.
+const TIME_AFTER_WAIT: Duration = Duration::from_secs(2);
+
 /// A script that runs, and what its calls have left behind so far.
 pub(super) struct SessionRunCodeHost {
     /// Answers `h.subagent_wait`. `None` where subagents are switched off.
     pub(super) child_runner: Option<SessionToolRunner>,
     /// Accounts for `h.image_gen`.
     pub(super) chatgpt: Option<Arc<harness_providers::chatgpt::session::ChatGptSession>>,
+    /// Answers `h.job`. `None` where the session has no background jobs.
+    pub(super) jobs: Option<harness_tools::JobRegistry>,
     pub(super) job_execution: Option<JobExecution>,
     /// The policy at the start of a job. It still holds after the job has left the foreground.
     pub(super) pinned_policy: Option<String>,
@@ -179,8 +184,9 @@ impl SessionRunCodeHost {
         let name = canonical_permission_action(tool);
         let read_only = self.readonly_tool_access;
         match name {
-            "history" => return workbench::history_tool_from_store(&self.store, &self.session_id, args),
+            "history" | "context" | "ledger_append" | "ledger_read" => return self.window_tool(name, args),
             "ledger" => return self.ledger(args),
+            "job" => return self.job(args, cancel.as_ref()),
             _ => (),
         }
         // Exists for scripts only, and is nothing but a number of ordinary checked reads.
@@ -262,15 +268,78 @@ impl SessionRunCodeHost {
         let actor = self.window_server.upgrade().and_then(|server| server.session_actor(&self.session_id));
         let (dispatcher, readonly) = (self.permissions.dispatcher(), self.readonly_tool_access.is_some());
         let answer = workbench::ledger_tool(&self.store, dispatcher, &self.session_id, actor, args, readonly);
+        self.until_cancelled("ledger", answer)
+    }
+
+    /// An actor that ends waits for its tools, so no tool waits for it without an end.
+    fn until_cancelled(&self, tool: &str, answer: impl std::future::Future<Output = Served>) -> Served {
         self.tokio_handle.block_on(async {
             tokio::select! { biased;
                 answer = answer => answer,
-                // An actor that ends waits for its tools, so no tool waits for it without an end.
                 () = self.async_cancel.cancelled() => {
-                    Err(ToolsError::Cancelled("CANCELLED: run_code call cancelled during h.ledger".to_owned()))
+                    Err(ToolsError::Cancelled(format!("CANCELLED: run_code call cancelled during h.{tool}")))
                 }
             }
         })
+    }
+
+    /// The tools of the context window, with the arguments that they take outside of scripts.
+    fn window_tool(&mut self, name: &str, args: &Value) -> Served {
+        if args["action"] == "new" && self.job_execution.as_ref().is_some_and(JobExecution::is_detached) {
+            return Err(ToolsError::PermissionDenied(
+                "PERMISSION_DENIED: a script in the background cannot ask for a new window".to_owned(),
+            ));
+        }
+        let answer = self
+            .window_server
+            .upgrade()
+            .and_then(|server| server.script_tool(&self.session_id, name, args.clone(), self.async_cancel.clone()));
+        let Some(answer) = answer else {
+            if name == "history" {
+                return workbench::history_tool_from_store(&self.store, &self.session_id, args);
+            }
+            return Err(ToolsError::CapabilityUnsupported(format!(
+                "CAPABILITY_UNSUPPORTED: this session has no context window for h.{name}"
+            )));
+        };
+        // An entry is written once: another process does not take the script over in between.
+        let fence = self.job_execution.as_ref().filter(|_| name == "ledger_append").map(JobExecution::protect);
+        let answer = self.until_cancelled(name, async { answer.await.map_err(ToolsError::InvalidArgument) })?;
+        drop(fence);
+        if name == "history" && args["action"] == "read" {
+            self.images.extend(crate::bridge_mcp::window::images_of_record(&answer));
+        }
+        Ok(answer)
+    }
+
+    /// The `job` tool. A wait ends before the time of the script is over, or nobody would read the answer.
+    fn job(&self, args: &Value, cancel: Option<&CancelToken>) -> Served {
+        use crate::bridge_mcp::jobs;
+        let Some(registry) = &self.jobs else {
+            return Err(ToolsError::CapabilityUnsupported(
+                "CAPABILITY_UNSUPPORTED: this session has no background jobs".to_owned(),
+            ));
+        };
+        let mut args = args.clone();
+        let left = self.job_execution.as_ref().filter(|_| args["action"] == "wait").and_then(JobExecution::time_left);
+        if let Some(left) = left {
+            let most = (left.saturating_sub(TIME_AFTER_WAIT).as_millis() as u64).max(1);
+            let asked =
+                if args["wait_ms"].is_null() { Some(jobs::DEFAULT_JOB_WAIT_MS) } else { args["wait_ms"].as_u64() };
+            // The tool itself refuses what is no number.
+            if asked.is_some_and(|asked| asked > most) {
+                args["wait_ms"] = json!(most);
+            }
+        }
+        let wait = self.async_cancel.child_token();
+        let _hook = cancel_with(cancel, &wait);
+        let (store, session) = (Some(&self.store), self.session_id.as_str());
+        let answer =
+            self.tokio_handle.block_on(jobs::control_keyed_in_turn(store, session, registry, &args, wait, None, None));
+        if answer.is_error {
+            return Err(ToolsError::InvalidArgument(answer.output));
+        }
+        Ok(serde_json::from_str(&answer.output)?)
     }
 
     /// Refuses a call that cannot run, before anybody is asked about it.

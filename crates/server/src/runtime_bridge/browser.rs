@@ -286,6 +286,7 @@ mod tests {
         let mut host = SessionRunCodeHost {
             child_runner: None,
             chatgpt: None,
+            jobs: None,
             job_execution: None,
             pinned_policy: None,
             readonly_tool_access: None,

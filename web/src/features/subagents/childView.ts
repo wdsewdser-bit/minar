@@ -137,7 +137,7 @@ export interface ChildSessionViewData {
   lastSeq: string;
   /** Rounds before the latest resume, oldest first. */
   earlier: ChildSessionViewData[];
-  /** Latest completed report across all rounds. */
+  /** Latest completed report across all rounds, or the latest words before a tool call if there is no report. */
   latestReport?: LatestReport;
 }
 
@@ -147,6 +147,28 @@ function deliveredReport({ type, data, at_ms }: DurableEvent): LatestReport | un
   const text = (data.arguments as { text?: unknown } | undefined)?.text;
   if (typeof text !== "string" || !text.trim()) return undefined;
   return { text: text.trim(), images: Array.isArray(data.images) ? data.images : [], at_ms };
+}
+
+/** What is known about the progress of a child: its reports, and what it wrote before a tool call. */
+interface Progress {
+  latestReport?: LatestReport;
+  /** The models of some channels have no tool for reports. */
+  latestWords?: LatestReport;
+  /** Text that is progress if a tool call follows, and the answer if none does. */
+  said?: LatestReport;
+}
+
+function noteProgress(acc: Progress, event: DurableEvent): void {
+  acc.latestReport = deliveredReport(event) ?? acc.latestReport;
+  if (event.type === "message.part" && event.data?.kind === "text") {
+    const text = asStr(event.data.text)?.trim();
+    acc.said = text ? { text, images: [], at_ms: event.at_ms } : undefined;
+  } else if (event.type === "tool.state") {
+    acc.latestWords = acc.said ?? acc.latestWords;
+    acc.said = undefined;
+  } else if (event.type === "run.finished") {
+    acc.said = undefined;
+  }
 }
 
 interface ChildRoundAcc {
@@ -263,11 +285,10 @@ function finalizeChildRound(acc: ChildRoundAcc): ChildSessionViewData {
   };
 }
 
-interface ChildViewAcc {
+interface ChildViewAcc extends Progress {
   ended: boolean;
   earlierViews: ChildSessionViewData[];
   currentAcc: ChildRoundAcc;
-  latestReport: LatestReport | undefined;
 }
 
 const childViewCache = createFoldCache<ChildViewAcc>();
@@ -281,7 +302,6 @@ export function buildChildSessionView(events: readonly DurableEvent[]): ChildSes
       ended: false,
       earlierViews: [],
       currentAcc: createChildRoundAcc(),
-      latestReport: undefined,
     }),
     (acc, e) => {
       // Each resume opens with a new task after a finished run. The view describes the latest round.
@@ -298,12 +318,12 @@ export function buildChildSessionView(events: readonly DurableEvent[]): ChildSes
       }
       applyChildRoundEvent(acc.currentAcc, e);
       if (e.type === "run.finished") acc.ended = true;
-      acc.latestReport = deliveredReport(e) ?? acc.latestReport;
+      noteProgress(acc, e);
     },
   );
   const latest = finalizeChildRound(st.currentAcc);
   if (st.earlierViews.length > 0) latest.modelLabel ??= st.earlierViews[st.earlierViews.length - 1].modelLabel;
-  return { ...latest, earlier: st.earlierViews, latestReport: st.latestReport };
+  return { ...latest, earlier: st.earlierViews, latestReport: st.latestReport ?? st.latestWords };
 }
 
 /** State of the child session dialog. */

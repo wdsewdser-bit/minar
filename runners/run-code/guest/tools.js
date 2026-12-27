@@ -109,6 +109,12 @@ const h = _Object_freeze({
   history: (opts) =>
     invokeHost("h.history", typeof opts === "string" ? { action: "search", query: opts } : isRecord(opts) ? opts : {}),
 
+  // The tools of these names, for a model that cannot call them in the same answer as a program.
+  job: takesFields("h.job"),
+  context: takesFields("h.context"),
+  ledger_append: takesFields("h.ledger_append"),
+  ledger_read: takesFields("h.ledger_read"),
+
   browser: (steps) => invokeHost("h.browser", { steps }),
   image_gen: takesFields("h.image_gen"),
   makefun_deliver: takesFields("h.makefun_deliver"),

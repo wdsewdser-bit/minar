@@ -63,8 +63,8 @@ pub(in crate::runtime_bridge) struct SubagentEventProjection {
     by_child: HashMap<String, Value>,
     /// Events from before the child had an id, by the call that started it.
     by_call: HashMap<String, Value>,
-    /// The last progress report of each child, and how far its events were read to find it.
-    reports: HashMap<String, (i64, Value)>,
+    /// How far the events of each child were read, its last progress report, and what it wrote if it sent none.
+    reports: HashMap<String, (i64, Value, Value)>,
 }
 
 impl SubagentEventProjection {
@@ -132,14 +132,15 @@ impl SubagentEventProjection {
         events
     }
 
-    /// The last progress report of a child. Only events since the last call are read.
+    /// The last progress report of a child, or what it wrote before its last tool call as long as it has sent none: the
+    /// models of some channels have no tool for reports. Only events since the last call are read for a report.
     fn latest_report(&mut self, c: &Connection, child: &ChildRow) -> Stored<Value> {
         if self.reports.len() >= 500 && !self.reports.contains_key(&child.id) {
             self.reports.clear();
         }
-        let (read_to, report) = self.reports.entry(child.id.clone()).or_default();
+        let (read_to, report, words) = self.reports.entry(child.id.clone()).or_default();
         if child.seq < *read_to {
-            (*read_to, *report) = (0, Value::Null);
+            (*read_to, *report, *words) = Default::default();
         }
         if child.seq > *read_to {
             let newest = c
@@ -161,9 +162,24 @@ impl SubagentEventProjection {
                     None => Value::Null,
                 };
             }
+            if report.is_null() {
+                let said = c
+                    .prepare_cached(
+                        "SELECT TRIM(json_extract(p.payload_json,'$.text')), p.at_ms FROM event p
+                         WHERE p.stream_id=?1 AND p.type='message.part' AND p.seq<=?2
+                           AND json_extract(p.payload_json,'$.kind')='text' AND TRIM(json_extract(p.payload_json,'$.text'))<>''
+                           AND (SELECT n.type FROM event n WHERE n.stream_id=?1 AND n.seq>p.seq
+                                AND n.type IN ('message.part','tool.state','run.finished') ORDER BY n.seq LIMIT 1)='tool.state'
+                         ORDER BY p.seq DESC LIMIT 1",
+                    )?
+                    .query_row((&child.id, child.seq), |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+                    .optional()?;
+                *words =
+                    said.map_or(Value::Null, |(text, at_ms)| json!({ "text": text, "images": [], "at_ms": at_ms }));
+            }
             *read_to = child.seq;
         }
-        Ok(report.clone())
+        Ok(if report.is_null() { words.clone() } else { report.clone() })
     }
 
     /// Children from before a child had a session row, newest first. Not among them: a child whose row was deleted, and

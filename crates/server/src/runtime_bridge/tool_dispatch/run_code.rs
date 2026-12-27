@@ -119,6 +119,7 @@ impl ToolCall {
         let mut host = SessionRunCodeHost {
             child_runner: runner.child_wait_runner(self.features.enable_subagents),
             chatgpt: runner.chatgpt_accounts(),
+            jobs: runner.bridge_job_registry(),
             readonly_tool_access: runner.readonly_tool_access,
             managed_timeout_ms: origin.as_ref().and(timeout_ms),
             images: Vec::new(),
@@ -202,6 +203,7 @@ impl SessionToolRunner {
         let ScriptRun { outcome, report, mut h_summary, .. } = run;
         h_summary.record_batch(&report);
         let applied_file_changes = report.changes.len() + h_summary.child_changes;
+        let changes_noted = h_summary.noted;
         let effective_changes = report.changes.iter().filter(|change| !change.is_unchanged()).count();
         let preflight_status = self.record_preflight(call, report.preflight.as_ref());
         let logs: &[String] = outcome.as_ref().map_or(&[], |outcome| &outcome.logs);
@@ -300,6 +302,7 @@ impl SessionToolRunner {
             preflight_status,
             slump_outcomes: run.slump_outcomes,
             hot_files: if self.is_subagent { Vec::new() } else { run.hot_files },
+            changes_noted,
             ..ToolExecResult::ok_readonly(self.behavior_gate_postprocess_run_code(
                 features,
                 effective_changes,

@@ -286,6 +286,39 @@ async fn subagent_fork_inherits_exact_system_and_tools_and_child_reports_with_im
     assert!(system.contains("REPORT_SPEC"), "main session prompt asks for periodic reports");
 }
 
+/// The models of some channels have no tool for reports. What they write before a call is their progress.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_that_sends_no_report_shows_what_it_wrote_before_a_call() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let say = |text: &str| ModelEvent::TextDelta { text: text.into() };
+    let call = |id: &str, name: &str, input: Value| ModelEvent::ToolCall {
+        call_id: CallId::new(id),
+        name: name.into(),
+        input,
+    };
+    let listed = || f.service.session_subagents(json!({"session_id": sid})).unwrap()["items"][0].clone();
+    f.model.scripts.lock().unwrap().extend([
+        vec![say("Reading the parser."), call("one", "run_code", json!({"code":"return 1;"}))],
+        vec![call("two", "run_code", json!({"code":"return 2;"}))],
+        vec![say("The parser is fine.")],
+    ]);
+    let task = json!({"task":"Read the parser", "context":"fresh", "background":false});
+    let first = f.subagent(&sid, task).await;
+    assert!(!first.is_error, "{}", first.output);
+    assert_eq!(listed()["latest_report"]["text"], "Reading the parser.", "{}", listed());
+
+    f.model.scripts.lock().unwrap().extend([
+        vec![say("Once more."), call("three", "report", json!({"text":"Half of it is read."}))],
+        vec![say("One more look."), call("four", "run_code", json!({"code":"return 4;"}))],
+        vec![say("Still fine.")],
+    ]);
+    let again = json!({"resume":listed()["child_id"], "task":"Read it again", "background":false});
+    let second = f.subagent(&sid, again).await;
+    assert!(!second.is_error, "{}", second.output);
+    assert_eq!(listed()["latest_report"]["text"], "Half of it is read.", "{}", listed());
+}
+
 #[harness_fixture_test::test(start_paused = true)]
 async fn subagent_idle_timeout_resets_on_activity_and_fires_on_silence() {
     use futures_util::stream;

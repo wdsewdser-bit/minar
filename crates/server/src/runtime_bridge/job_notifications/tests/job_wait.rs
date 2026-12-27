@@ -55,6 +55,34 @@ async fn a_result_read_by_job_wait_is_not_delivered_mid_run() {
     f.shutdown().await;
 }
 
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wait_of_a_program_ends_before_the_program_has_to() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let handle = f.service.ensure_session(&sid).unwrap();
+    let (jobs, _) = worker_state(&f.service, &sid);
+    seed_origin(&f, &sid, "detached-origin");
+    let id = jobs.register_bridge_job(JobKind::Exec, "long build".into(), CancelToken::new(), "detached-origin");
+    assert!(jobs.promote(&id).unwrap());
+    let code = format!(
+        "const waited = await h.job({{ job_id: '{id}', action: 'wait', wait_ms: 600000 }});
+         return [waited.job.state, waited.wait_timed_out];"
+    );
+    f.model.scripts.lock().unwrap().extend([
+        vec![ModelEvent::ToolCall {
+            call_id: CallId::new("wait"),
+            name: "run_code".into(),
+            input: json!({"code": code, "timeout_ms": 5000}),
+        }],
+        vec![ModelEvent::TextDelta { text: "done".into() }],
+    ]);
+    let out = handle.submit_turn(TurnRequest::new("Wait for the build")).await.unwrap();
+    let result = &out.tool_outputs[0];
+    assert!(!result.is_error, "{}", result.output);
+    assert_eq!(serde_json::from_str::<Value>(&result.output).unwrap()["value"], json!(["running", true]));
+    f.shutdown().await;
+}
+
 /// A blocked job wait returns at once when a hot drain begins (and for waits started during
 /// the drain); the job keeps running and is not cancelled.
 #[harness_fixture_test::test]

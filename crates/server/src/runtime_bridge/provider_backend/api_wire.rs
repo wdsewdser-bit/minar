@@ -30,6 +30,12 @@ pub(super) async fn prepare_tools(
     // An Ultra session may start on an API tier on purpose.
     let team = step.team();
     crate::bridge_mcp::team::extend_native_schema(&mut request.tools_schema, team.root, team.member, team.lead);
+    if harness_providers::chatgpt::writes_programs_as_text(request) {
+        // A report would take an answer of its own. The user reads what the model writes before a program just as well.
+        if let Some(tools) = request.tools_schema["tools"].as_array_mut() {
+            tools.retain(|tool| tool["name"] != "report");
+        }
+    }
     let Some(made) = request.tools_schema["tools"].as_array() else { return };
     let kept = step.keep_tools(made).await;
     if let Some(tools) = kept.tools {

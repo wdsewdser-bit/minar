@@ -235,7 +235,8 @@ impl WindowTurn {
                 "SELECT MAX(seq) FROM event WHERE stream_id=?1 AND type='context.bridge_ledger' AND run_id=?2 AND json_extract(payload_json,'$.native')=?3",
                 (&self.session,&self.run,native), |r| r.get(0))?;
             let Some(seq) = seq else { return Ok(false) };
-            c.query_row("SELECT COUNT(*)<=?5 AND COALESCE(MAX(json_extract(payload_json,'$.mutated')),0)=0 FROM event WHERE stream_id=?1 AND seq>?2 AND type=?3 AND run_id=?4",
+            // The record of a script comes after the entry that the script itself wrote about its changes.
+            c.query_row("SELECT COUNT(*)<=?5 AND COALESCE(MAX(json_extract(payload_json,'$.mutated') AND json_extract(payload_json,'$.noted') IS NULL),0)=0 FROM event WHERE stream_id=?1 AND seq>?2 AND type=?3 AND run_id=?4",
                 (&self.session,seq,ACTION,&self.run,FRESH_TAIL),|r|r.get(0)).map_err(Into::into)
         }).map_err(|e| e.to_string())
     }

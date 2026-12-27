@@ -143,6 +143,79 @@ async fn native_window_catalog_ledger_panel_and_automatic_handoff() {
     }
 }
 
+/// The model of some channels cannot call another tool beside a program, so its programs use the tools of the window.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_notes_its_progress_and_asks_for_a_new_window() {
+    let f = Fixture::new();
+    let create = command("create", json!({"workspace_id":"isolated", "policy_id":"auto_approve"}));
+    let sid = f.service.session_create(&f.admin, create).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let handle = f.service.ensure_session(&sid).unwrap();
+    let program = |id: &str, options: Value, code: &str| {
+        let note = "const note = () => h.ledger_append({task_id:'t', title:'Files', status:'in_progress', \
+                    text:'Wrote the file', next_step:'CHECK_NEXT_WINDOW'});";
+        let mut input = options;
+        input["code"] = json!(format!("{note}\n{code}"));
+        vec![ModelEvent::ToolCall { call_id: CallId::new(id), name: "run_code".into(), input }]
+    };
+    f.model.scripts.lock().unwrap().extend([
+        program(
+            "late",
+            json!({}),
+            "await note(); await h.write('a.txt', 'one'); return await h.context({action:'new'});",
+        ),
+        program(
+            "noted",
+            json!({}),
+            "await h.write('b.txt', 'two');
+             const entry = await note();
+             const { entries } = await h.ledger_read();
+             const { records } = await h.history({action:'search', query:'CHECK_NEXT_WINDOW'});
+             const status = await h.context({action:'status'});
+             const asked = await h.context({action:'new'});
+             return [entry.recorded, entries[0].next_step, records.length > 0, status.ledger_fresh, asked.requested];",
+        ),
+        vec![ModelEvent::TextDelta { text: "done".into() }],
+    ]);
+    let out = handle.submit_turn(TurnRequest::new("Write the files")).await.unwrap();
+    assert_eq!(out.status, RunStatus::Succeeded, "{:?}", out.error);
+    let value = |at: usize| {
+        let result = &out.tool_outputs[at];
+        assert!(!result.is_error, "{}", result.output);
+        serde_json::from_str::<Value>(&result.output).unwrap()["value"].take()
+    };
+    assert_eq!(value(0)["requested"], true);
+    assert_eq!(value(1), json!([true, "CHECK_NEXT_WINDOW", true, true, true]));
+
+    let requests = f.model.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 3);
+    let sent = |at: usize| serde_json::to_string(&requests[at].messages).unwrap();
+    // The entry of the first program does not say what the program changed after it.
+    assert!(!sent(1).contains("[Harness context handoff") && sent(1).contains("Ledger is stale"), "{}", sent(1));
+    assert!(sent(2).contains("[Harness context handoff") && sent(2).contains("CHECK_NEXT_WINDOW"), "{}", sent(2));
+    assert_eq!(f.events(&sid, "context.api_window").len(), 1);
+
+    // A program in the background goes on beside the turn, so it does not decide about the window of the turn.
+    f.model.scripts.lock().unwrap().extend([
+        program(
+            "aside",
+            json!({"background": true}),
+            "await note(); try { return await h.context({action:'new'}); } catch (error) { return error.message; }",
+        ),
+        vec![ModelEvent::TextDelta { text: "started".into() }],
+        vec![ModelEvent::TextDelta { text: "heard of it".into() }],
+    ]);
+    handle.submit_turn(TurnRequest::new("Go on in the background")).await.unwrap();
+    f.until("the end of the program in the background", || {
+        let requests = f.model.requests.lock().unwrap();
+        requests.iter().any(|request| {
+            serde_json::to_string(&request.messages).unwrap().contains("a script in the background cannot ask")
+        })
+    })
+    .await;
+    assert_eq!(f.events(&sid, "context.api_window").len(), 1);
+    f.shutdown().await;
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_universal_mistake_note_applies_globally_and_carries_across_handoff() {
     let f = Fixture::new();

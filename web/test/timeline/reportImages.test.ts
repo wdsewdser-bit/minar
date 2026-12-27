@@ -92,6 +92,22 @@ test("child view exposes the latest completed report across rounds", () => {
   assert.equal(buildChildSessionView([]).latestReport, undefined);
 });
 
+test("child view takes the words before a tool call as progress until there is a report", () => {
+  const say = (seq: number, text: string) =>
+    ev(seq, "message.part", { message_id: `m${seq}`, kind: "text", text }, "child");
+  const call = (seq: number, name = "run_code", args: Record<string, unknown> = {}) =>
+    ev(seq, "tool.state", { call_id: `c${seq}`, name, state: "completed", arguments: args }, "child");
+  const progress = (events: ReturnType<typeof ev>[]) => buildChildSessionView(events).latestReport?.text;
+  const events = [say(1, "先读解析器。"), call(2), say(3, " "), call(4), say(5, "没有问题。")];
+  assert.equal(progress(events.slice(0, 1)), undefined, "it may still become the answer");
+  assert.equal(progress(events), "先读解析器。");
+  // The next round begins with a call, but the text before it was the answer of the last one.
+  events.push(ev(6, "run.finished", { status: "succeeded" }, "child"), ev(7, "run.started", {}, "child"), call(8));
+  assert.equal(progress(events), "先读解析器。");
+  events.push(call(9, "report", { text: "读了一半" }), say(10, "再看一眼。"), call(11));
+  assert.equal(progress(events), "读了一半");
+});
+
 test("subagent list keeps the server-provided latest report when merging live cards", () => {
   const server: SubagentItem[] = [
     {

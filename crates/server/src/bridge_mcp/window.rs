@@ -486,8 +486,12 @@ impl WindowTurn {
         let ledger_task = (name == "ledger_append").then(|| input["task_id"].as_str().unwrap_or_default().to_owned());
         if !tool(name) {
             let image_refs: Vec<_> = result.images.iter().map(|image| &image.blob).collect();
-            match self.event(ACTION, json!({"name":name,"input":input,"output":result.output,"is_error":result.is_error,"mutated":result.applied_file_changes>0 || detached,
-                "images":result.images,"output_refs":image_refs})) {
+            let mut action = json!({"name":name,"input":input,"output":result.output,"is_error":result.is_error,"mutated":result.applied_file_changes>0 || detached,
+                "images":result.images,"output_refs":image_refs});
+            if result.changes_noted {
+                action["noted"] = json!(true);
+            }
+            match self.event(ACTION, action) {
                 Ok(seq) => lines.push(format!("[#{seq}]")),
                 Err(err) => lines.push(format!("History record unavailable: {err}")),
             }
@@ -528,14 +532,18 @@ impl WindowTurn {
             lines.extend(self.child_rollover_warning(rollovers, window));
             let _ = self.persist(window);
         }
-        if let Some(task) = ledger_task {
-            match crate::runtime_bridge::ledger_nudge::receipt(&self.store, &self.session, &task, auth::now_ms()) {
-                Ok(Some(receipt)) => lines.push(receipt),
-                Ok(None) => {}
-                Err(error) => eprintln!("ledger receipt unavailable: {error}"),
-            }
-        }
+        lines.extend(ledger_task.and_then(|task| self.open_tasks_beside(&task)));
         lines
+    }
+
+    /// The other tasks that are still open, for the answer to a ledger entry.
+    fn open_tasks_beside(&self, task: &str) -> Option<String> {
+        crate::runtime_bridge::ledger_nudge::receipt(&self.store, &self.session, task, auth::now_ms()).unwrap_or_else(
+            |error| {
+                eprintln!("ledger receipt unavailable: {error}");
+                None
+            },
+        )
     }
 
     pub(super) async fn execute(&self, reg: &SessionMcpRegistration, name: &str, input: Value) -> ToolExecResult {
@@ -544,9 +552,8 @@ impl WindowTurn {
         match result {
             Ok(value) => {
                 let mut result = ToolExecResult::ok_readonly(serde_json::to_string_pretty(&value).unwrap_or_default());
-                let record = &value["records"][0];
-                if read_history && record["kind"] == ACTION && record.get("original").is_some() {
-                    result.images = serde_json::from_value(record["original"]["images"].clone()).unwrap_or_default();
+                if read_history {
+                    result.images = images_of_record(&value);
                 }
                 result
             }
@@ -601,6 +608,15 @@ impl WindowTurn {
             _ => Err("Unsupported context tool".into()),
         }
     }
+}
+
+/// The images of the record that the history tool was asked to read.
+pub(crate) fn images_of_record(answer: &Value) -> Vec<harness_types::ToolImage> {
+    let record = &answer["records"][0];
+    if record["kind"] != ACTION {
+        return Vec::new();
+    }
+    serde_json::from_value(record["original"]["images"].clone()).unwrap_or_default()
 }
 
 fn required<'a>(args: &'a Value, key: &str, max: usize) -> Result<&'a str, String> {

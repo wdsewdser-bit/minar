@@ -308,8 +308,8 @@ fn build_layer1(core_discipline: &str, features: &HarnessFeatures, tools_schema:
         .map(|arr| arr.iter().filter_map(|t| t.get("name").and_then(|n| n.as_str())).collect())
         .unwrap_or_default();
     sections.push(tool_surface_mode_line(mode_name, &tool_names));
-    if tool_names.contains(&"report") {
-        sections.push("[REPORT_SPEC] 多步任务中每隔几步调用一次 report，用 1-2 句说明已完成什么、下一步做什么，使用用户的语言（不确定时用简体中文）；与其他工具在同一批里并发调用，不单独占一个回合。有可视成果（截图、渲染页面、图表、生成的图片）时，在 images 里附上工作区内的图片路径。".to_string());
+    if tool_names.contains(&REPORT_TOOL) {
+        sections.push(PROGRESS_BY_TOOL.to_owned());
     }
 
     if features.enable_inline_notes {
@@ -322,6 +322,11 @@ fn build_layer1(core_discipline: &str, features: &HarnessFeatures, tools_schema:
 }
 
 const TOOL_LINE_START: &str = "工具面模式: ";
+
+const REPORT_TOOL: &str = "report";
+/// How the model tells the user about its progress: with a tool, or as text where the channel does not offer that tool.
+const PROGRESS_BY_TOOL: &str = "[REPORT_SPEC] 多步任务中每隔几步调用一次 report，用 1-2 句说明已完成什么、下一步做什么，使用用户的语言（不确定时用简体中文）；与其他工具在同一批里并发调用，不单独占一个回合。有可视成果（截图、渲染页面、图表、生成的图片）时，在 images 里附上工作区内的图片路径。";
+const PROGRESS_BY_TEXT: &str = "[REPORT_SPEC] 多步任务中每隔几步向用户说一次进度：在一次回答的开头写 1-2 句文字，说明已完成什么、下一步做什么，使用用户的语言（不确定时用简体中文），紧接着在同一次回答里写下一个程序。不要为了说进度单独用一次回答，也不必每步都说。有可视成果（截图、渲染页面、图表、生成的图片）时，在程序里用 h.read 读这张图片，用户就能在对话里看到。";
 
 fn tool_surface_mode_line(mode: &str, names: &[&str]) -> String {
     format!("{TOOL_LINE_START}{mode} [{}]", names.join(", "))
@@ -342,11 +347,18 @@ fn tool_line_of(layer: &str) -> Option<std::ops::Range<usize>> {
     Some(start..end)
 }
 
-/// Changes the line that names the tools. The first layer is assembled before a channel knows what it offers.
+/// Changes the line that names the tools, and what the prompt says about progress with it. The first layer is assembled
+/// before a channel knows what it offers, and it stays when the session goes on with another channel.
 pub fn set_tool_surface_line(system_layers: &mut [String], line: &str) {
     let Some(layer) = system_layers.first_mut() else { return };
     if let Some(range) = tool_line_of(layer) {
         layer.replace_range(range, line);
+    }
+    let has_tool = line.trim_end_matches(']').split(['[', ',']).any(|name| name.trim() == REPORT_TOOL);
+    let (other, own) =
+        if has_tool { (PROGRESS_BY_TEXT, PROGRESS_BY_TOOL) } else { (PROGRESS_BY_TOOL, PROGRESS_BY_TEXT) };
+    if let Some(start) = layer.find(other) {
+        layer.replace_range(start..start + other.len(), own);
     }
 }
 
@@ -540,5 +552,14 @@ mod tests {
         );
         let without = layer1(serde_json::json!([{"name":"run_code"}]));
         assert!(!without.contains("[REPORT_SPEC]"));
+
+        // A channel may take the tool away, and the next channel of the session may offer it again.
+        let line = |tools: Value| tool_surface_line(tools.as_array().unwrap());
+        let mut layers = vec![with.clone(), PROGRESS_BY_TOOL.to_owned()];
+        set_tool_surface_line(&mut layers, &line(serde_json::json!([{"name":"run_code"}, {"name":"report_blocker"}])));
+        assert!(layers[0].contains(PROGRESS_BY_TEXT) && !layers[0].contains(PROGRESS_BY_TOOL), "{}", layers[0]);
+        assert_eq!(layers[1], PROGRESS_BY_TOOL, "a project may quote it");
+        set_tool_surface_line(&mut layers, &line(serde_json::json!([{"name":"run_code"}, {"name":"report"}])));
+        assert_eq!(layers[0], with);
     }
 }

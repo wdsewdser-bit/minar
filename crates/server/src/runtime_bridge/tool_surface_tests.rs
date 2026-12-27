@@ -89,6 +89,41 @@ async fn ultra_saver_publishes_the_spec_of_run_code_with_an_optional_rationale()
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_that_writes_its_programs_as_text_tells_its_progress_in_words() {
+    let f = Fixture::new();
+    let model = harness_providers::chatgpt::persistent::MODEL;
+    f.service.registry.register(ProviderEntry {
+        id: "chatgpt".into(),
+        kind: "chatgpt".into(),
+        base_url: String::new(),
+        models: vec![model.into()],
+        has_key: true,
+        provider: Some(f.model.clone()),
+    });
+    f.service.registry.chatgpt.set_test_account("owner");
+    for (thinking, by_tool) in [("medium", false), ("persistent", true)] {
+        let create =
+            json!({"workspace_id":"isolated", "explicit_model":format!("chatgpt/{model}"), "thinking":thinking});
+        let sid = f.service.session_create(&f.admin, command(&format!("create-{thinking}"), create)).unwrap()
+            ["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "done".into() }]);
+        let turn = json!({"session_id":sid, "skip_prefetch":true, "content":[{"type":"text","text":"run"}]});
+        f.service.turn_send(&f.admin, command(&format!("turn-{thinking}"), turn)).await.unwrap();
+        f.finalized(&sid).await;
+        let request = f.model.requests.lock().unwrap().pop().unwrap();
+        assert_eq!(request.thinking.as_str(), thinking);
+        let offered = request.tools_schema["tools"].as_array().unwrap();
+        assert_eq!(offered.iter().any(|tool| tool["name"] == "report"), by_tool, "{thinking}");
+        let prompt = &request.system_layers[0];
+        let progress = prompt.lines().find(|line| line.starts_with("[REPORT_SPEC]")).expect("a line about progress");
+        assert_eq!(progress.contains("调用一次 report"), by_tool, "{thinking}: {progress}");
+    }
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn classic_tools_execute_each_call_with_missing_short_or_supplied_rationale() {
     let f = Fixture::new();
     let sid = f.create();

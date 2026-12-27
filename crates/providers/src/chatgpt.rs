@@ -14,3 +14,10 @@ pub use adapter::{ChatGptConfig, ChatGptProvider};
 pub use auth::{AuthError, AuthManager, OAuthTransport, TokenSet};
 pub use keyring::{OsTokenKeyring, TokenKeyring};
 pub use oauth::{AuthorizationAttempt, CodeExchange, OAuthConfig};
+
+use harness_types::{PreparedRequest, ThinkingLevel};
+
+/// Whether the model writes its programs as text in this request. Such a program is the only tool call of its answer.
+pub fn writes_programs_as_text(request: &PreparedRequest) -> bool {
+    request.provider_id.as_str() == "chatgpt" && request.thinking != ThinkingLevel::Persistent
+}

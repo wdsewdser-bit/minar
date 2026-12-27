@@ -1,4 +1,4 @@
-<!-- source: docs/tools.md 9a2dd853742a -->
+<!-- source: docs/tools.md 0e36818d5844 -->
 
 [English](../tools.md)
 
@@ -109,6 +109,7 @@ MCP 是一种通用标准，用来接入别人写的工具：数据库、设计�
 | `h.browser`、`h.image_gen` | 使用浏览器，画图 |
 | `h.verify_targets` | 运行指定的测试 |
 | `h.history`、`h.ledger` | 查会话前面的内容，读写账本 |
+| `h.ledger_append`、`h.ledger_read`、`h.context`、`h.job` | 和同名工具一样，给不能在程序之外同时调用它们的模型用 |
 | `h.subagent_wait` | 等待子代理 |
 | `h.evidence_slice` | 读取长结果里省略的部分 |
 

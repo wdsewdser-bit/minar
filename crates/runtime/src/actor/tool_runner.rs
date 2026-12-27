@@ -26,6 +26,9 @@ pub struct ToolExecResult {
     /// Files the session keeps track of because of this call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hot_files: Vec<HotFileEntry>,
+    /// The script noted in the ledger where the work stands, and changed nothing after that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changes_noted: bool,
 }
 
 /// The tool that stopped the turn, its text, and the reason stored with the finished run.
@@ -46,6 +49,7 @@ impl ToolExecResult {
             slump_outcomes: Vec::new(),
             harness_notes: Vec::new(),
             hot_files: Vec::new(),
+            changes_noted: false,
         }
     }
 
