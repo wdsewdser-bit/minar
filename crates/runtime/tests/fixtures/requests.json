@@ -3,15 +3,15 @@
     "epoch_and_prefix_hash_per_turn": [
       [
         1,
-        "0908be8a1384992c313c97f1bd24ea4bf1f0e805ed51341b8089631c5c340442"
+        "39d10441107645c48743d1a4ea85e1cc1dbea9cd6de43c6b5e041a16026090f4"
       ],
       [
         1,
-        "0908be8a1384992c313c97f1bd24ea4bf1f0e805ed51341b8089631c5c340442"
+        "39d10441107645c48743d1a4ea85e1cc1dbea9cd6de43c6b5e041a16026090f4"
       ],
       [
         2,
-        "4b5bf7ccaa17e900f3f346d46746a0289f23ee4ca24a44bd1d2c4591611ada77"
+        "c708ce20f867424f69df2c4c6c4db72f15b9f60a95083cf5a764cf5d273415b8"
       ]
     ],
     "requests": [
@@ -72,7 +72,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "17301 bytes, blake3 76687bcc2d1b20ab190810210a7fd25d266ed2671a77ef974ab9bef12cdb94b7"
+        "tools_schema": "17200 bytes, blake3 b6c1979d69e1fd67bcc47de9ca4c6dc6f5fac5be57a9d6a5bd98b93ecb005ddf"
       },
       {
         "max_output_tokens": 4096,
@@ -200,7 +200,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "17301 bytes, blake3 76687bcc2d1b20ab190810210a7fd25d266ed2671a77ef974ab9bef12cdb94b7"
+        "tools_schema": "17200 bytes, blake3 b6c1979d69e1fd67bcc47de9ca4c6dc6f5fac5be57a9d6a5bd98b93ecb005ddf"
       },
       {
         "max_output_tokens": 4096,
@@ -371,7 +371,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "17301 bytes, blake3 76687bcc2d1b20ab190810210a7fd25d266ed2671a77ef974ab9bef12cdb94b7"
+        "tools_schema": "17200 bytes, blake3 b6c1979d69e1fd67bcc47de9ca4c6dc6f5fac5be57a9d6a5bd98b93ecb005ddf"
       },
       {
         "max_output_tokens": 4096,
@@ -409,7 +409,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "17301 bytes, blake3 76687bcc2d1b20ab190810210a7fd25d266ed2671a77ef974ab9bef12cdb94b7"
+        "tools_schema": "17200 bytes, blake3 b6c1979d69e1fd67bcc47de9ca4c6dc6f5fac5be57a9d6a5bd98b93ecb005ddf"
       }
     ]
   },
@@ -417,15 +417,15 @@
     "epoch_and_prefix_hash_per_turn": [
       [
         1,
-        "0908be8a1384992c313c97f1bd24ea4bf1f0e805ed51341b8089631c5c340442"
+        "39d10441107645c48743d1a4ea85e1cc1dbea9cd6de43c6b5e041a16026090f4"
       ],
       [
         1,
-        "0908be8a1384992c313c97f1bd24ea4bf1f0e805ed51341b8089631c5c340442"
+        "39d10441107645c48743d1a4ea85e1cc1dbea9cd6de43c6b5e041a16026090f4"
       ],
       [
         2,
-        "4b5bf7ccaa17e900f3f346d46746a0289f23ee4ca24a44bd1d2c4591611ada77"
+        "c708ce20f867424f69df2c4c6c4db72f15b9f60a95083cf5a764cf5d273415b8"
       ]
     ],
     "requests": [
@@ -486,7 +486,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "17301 bytes, blake3 76687bcc2d1b20ab190810210a7fd25d266ed2671a77ef974ab9bef12cdb94b7"
+        "tools_schema": "17200 bytes, blake3 b6c1979d69e1fd67bcc47de9ca4c6dc6f5fac5be57a9d6a5bd98b93ecb005ddf"
       },
       {
         "max_output_tokens": 4096,
@@ -614,7 +614,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "17301 bytes, blake3 76687bcc2d1b20ab190810210a7fd25d266ed2671a77ef974ab9bef12cdb94b7"
+        "tools_schema": "17200 bytes, blake3 b6c1979d69e1fd67bcc47de9ca4c6dc6f5fac5be57a9d6a5bd98b93ecb005ddf"
       },
       {
         "max_output_tokens": 4096,
@@ -789,7 +789,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "17301 bytes, blake3 76687bcc2d1b20ab190810210a7fd25d266ed2671a77ef974ab9bef12cdb94b7"
+        "tools_schema": "17200 bytes, blake3 b6c1979d69e1fd67bcc47de9ca4c6dc6f5fac5be57a9d6a5bd98b93ecb005ddf"
       },
       {
         "max_output_tokens": 4096,
@@ -827,7 +827,7 @@
           "med",
           "medium"
         ],
-        "tools_schema": "17301 bytes, blake3 76687bcc2d1b20ab190810210a7fd25d266ed2671a77ef974ab9bef12cdb94b7"
+        "tools_schema": "17200 bytes, blake3 b6c1979d69e1fd67bcc47de9ca4c6dc6f5fac5be57a9d6a5bd98b93ecb005ddf"
       }
     ]
   }
