@@ -35,12 +35,14 @@ impl Command {
         assert_eq!(fs::read_to_string(rig.work.join("command-pid.txt")).unwrap(), format!("{}\n", self.pid));
     }
 
-    /// The one result that the store keeps of it. Its owner heard of the end once.
+    /// The one result that the store keeps of it. Its owner heard of the end once, by a notice or as the answer to a
+    /// call. After such an answer the server settles the notice a moment later, and it may have ended before that.
     fn result(&self, records: &Records, state: &str) -> Value {
         let result = records.store.read_with(|db| {
             let notice = (format!("notif-job-{}", self.job), &records.session);
             let heard: u32 = db.query_row(
-                "SELECT COUNT(*) FROM job_notification WHERE id=?1 AND session_id=?2 AND delivered_at IS NOT NULL",
+                "SELECT COUNT(*) FROM job_notification WHERE id=?1 AND session_id=?2
+                 AND (delivered_at IS NOT NULL OR json_extract(payload,'$.result_read'))",
                 notice,
                 |row| row.get(0),
             )?;
@@ -124,6 +126,6 @@ async fn the_new_server_can_stop_a_script_with_every_process_of_its_command() {
     assert_eq!(alive(), [false, false], "the command or its child lived on");
     command.started_once(&rig);
     let records = rig.end();
-    assert_eq!(records.history.turns(), 3, "one turn starts the script, one stops it, one hears of its end");
+    assert_eq!(records.history.turns(), 2, "one turn starts the script, one stops it and sees its end");
     command.result(&records, "cancelled");
 }

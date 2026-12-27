@@ -236,7 +236,7 @@ async function* waitForDaemon(body) {
   yield done;
 }
 
-/** A command in the background: its end wakes the model. With `stop` the model stops it in a turn between. */
+/** A command in the background: its end wakes the model. With `stop` the model stops it and sees the end at once. */
 const background = (launch, stop) =>
   async function* (body) {
     offers(body, deploy, read, launch);
@@ -249,8 +249,11 @@ const background = (launch, stop) =>
     if (stop) {
       const cancel = tool(12, "job", { action: "cancel", job_id: report.job });
       body = yield cancel;
-      assert.ok(jsonResult(body, cancel).cancellation_requested, "the new server cannot stop the job");
-      body = yield say("cancel requested");
+      const answer = jsonResult(body, cancel);
+      assert.ok(answer.cancellation_requested, "the new server cannot stop the job");
+      assert.equal(answer.job?.state, "cancelled", "the answer does not tell the end: " + JSON.stringify(answer));
+      yield done;
+      return;
     }
     const notice = textOf(body.messages.at(-1).content);
     for (const text of [report.job, "job(action: wait"])
