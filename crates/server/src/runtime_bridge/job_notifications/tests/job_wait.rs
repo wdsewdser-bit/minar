@@ -55,6 +55,49 @@ async fn a_result_read_by_job_wait_is_not_delivered_mid_run() {
     f.shutdown().await;
 }
 
+/// A job that ends because the model cancelled it is no news, but one that was faster than its cancellation is.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_end_that_the_model_did_not_ask_for_wakes_the_session() {
+    for (end, requests) in [(JobState::Cancelled, 2), (JobState::Succeeded, 3)] {
+        let f = Fixture::new();
+        let sid = f.create();
+        let handle = f.service.ensure_session(&sid).unwrap();
+        let (jobs, mut rounds) = worker_state(&f.service, &sid);
+        seed_origin(&f, &sid, "detached-origin");
+        let token = CancelToken::new();
+        let id = jobs.register_bridge_job(JobKind::Exec, "reminder".into(), token.clone(), "detached-origin");
+        assert!(jobs.promote(&id).unwrap());
+        let ending = (jobs.clone(), id.clone());
+        std::thread::spawn(move || {
+            while !token.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            ending.0.finish_job_with_result(&ending.1, end, None, vec![], None, Some("THE_OUTPUT".into()), 0);
+        });
+        f.model.scripts.lock().unwrap().extend([
+            vec![ModelEvent::ToolCall {
+                call_id: CallId::new("cancel"),
+                name: "job".into(),
+                input: json!({"job_id":id, "action":"cancel"}),
+            }],
+            vec![ModelEvent::TextDelta { text: "It is cancelled.".into() }],
+            vec![ModelEvent::TextDelta { text: "It was faster.".into() }],
+        ]);
+        let out = handle.submit_turn(TurnRequest::new("Cancel the reminder")).await.unwrap();
+        let answer: Value = serde_json::from_str(&out.tool_outputs[0].output).unwrap();
+        assert_eq!((&answer["cancellation_requested"], &answer["job"]["state"]), (&json!(true), &json!(end)));
+        wait_round(&mut rounds, 1).await;
+        f.until("the notice is settled", || {
+            f.service.store.get_job_notification(&format!("notif-job-{id}")).unwrap().unwrap().delivered_at.is_some()
+        })
+        .await;
+        f.until("the last request", || f.model.requests.lock().unwrap().len() >= requests).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(f.model.requests.lock().unwrap().len(), requests, "{end:?}");
+        f.shutdown().await;
+    }
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_wait_of_a_program_ends_before_the_program_has_to() {
     let f = Fixture::new();

@@ -14,6 +14,8 @@ const FRONT_RUN_CODE_MS: u64 = 600_000;
 const MAX_FOREGROUND_WAIT_MS: u64 = 600_000;
 pub(crate) const DEFAULT_JOB_WAIT_MS: u64 = 30_000;
 const MAX_JOB_WAIT_MS: u64 = 600_000;
+/// How long the answer to a cancellation waits for the end of the job.
+const CANCEL_WAIT: Duration = Duration::from_secs(5);
 /// A finished job wakes a main session, so a longer wait would only hold its turn open. A child
 /// session gives its report when its turn ends and cannot be woken; it keeps the full budget.
 const MAX_WOKEN_SESSION_WAIT_MS: u64 = 60_000;
@@ -278,7 +280,22 @@ pub(crate) async fn control_keyed_in_turn(
         return durable_control(store, sid, &id, action);
     }
     if action == "cancel" {
-        return ToolExecResult::ok_readonly(json!({"job_id":id,"cancellation_requested":jobs.cancel(&id)}).to_string());
+        let mut answer = json!({"job_id":id,"cancellation_requested":jobs.cancel(&id)});
+        let mut updates = jobs.subscribe();
+        let ended = async { while !jobs.is_settled(&id) && updates.changed().await.is_ok() {} };
+        tokio::select! {
+            () = ended => {}
+            () = tokio::time::sleep(CANCEL_WAIT) => {}
+            () = cancel.cancelled() => {}
+        }
+        if let Some(job) = jobs.get(&id).filter(|_| jobs.is_settled(&id)) {
+            // This is the end that the model asked for. A notice of it would only wake the session for another turn.
+            if job.state == JobState::Cancelled {
+                result_was_read(store, sid, &id);
+            }
+            answer["job"] = json!(job);
+        }
+        return ToolExecResult::ok_readonly(answer.to_string());
     }
     let mut updates = jobs.subscribe();
     let user_input = async {
