@@ -344,9 +344,10 @@ fn as_pictures(mut content: Vec<Value>) -> Vec<Value> {
     content
 }
 
-const PICTURES_NOTE: &str = "The pictures below show the text of this result, which costs less than half that way. \
-    Where you must be sure of a character, print just those lines: a short result comes as text. h.edit finds `old` \
-    even if a space, a backtick or the width of a mark differs.";
+/// Told that a short result comes as text, a model printed again most of the code it had already read in pictures.
+const PICTURES_NOTE: &str = "The pictures below are the text of this result. Work from them as you would from the \
+    text, and do not print the same lines again to copy them: h.edit finds `old` even if a space, a backtick or the \
+    width of a mark differs, and any other mistake in `old` is rejected and changes nothing.";
 
 /// What the host has to say about a result. The model wrote the reason of its own stop itself, and the output of a soft
 /// reject says everything already.
