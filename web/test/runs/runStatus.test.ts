@@ -12,10 +12,11 @@ import { splitSubagents } from "../../src/features/subagents/subagents.ts";
 import { explainError } from "../../src/lib/errors.ts";
 import { formatElapsed } from "../../src/lib/format/time.ts";
 import { reduceState } from "../../src/state/reducer.ts";
-import { backendNotices, createInitialState, latestLiveBlockSeq, runPhaseLabel } from "../../src/state/selectors.ts";
+import { createInitialState, latestLiveBlockSeq, runPhaseLabel } from "../../src/state/selectors.ts";
 import type { SubagentItem } from "../../src/types.ts";
 import { event, nextEvent, restartEvents } from "../helpers/events.ts";
 import { htmlOf } from "../helpers/html.ts";
+import { noticesOf } from "../helpers/notices.ts";
 import { ssrServer } from "../helpers/viteServer.ts";
 
 const ev = (seq: number, type: string, data: Record<string, unknown>) => event(seq, type, data, { run_id: "r" });
@@ -46,7 +47,7 @@ test("queued and failed borrowed turn reasons remain visible", () => {
     ev(1, "provider.warning", { code: "SLUMP_GUARD_QUEUED", message: "下一完整回合" }),
     ev(2, "provider.warning", { code: "SLUMP_GUARD_FALLBACK", message: "恢复原档，原因" }),
   ];
-  assert.deepEqual(backendNotices(events), ["下一完整回合", "恢复原档，原因"]);
+  assert.deepEqual(noticesOf(events), ["下一完整回合", "恢复原档，原因"]);
 });
 
 test("provider retry phase is visible mid-turn, excluded from alert banner, and clears on live or durable output", () => {
@@ -58,7 +59,7 @@ test("provider retry phase is visible mid-turn, excluded from alert banner, and 
     ev(3, "tool.state", { call_id: "c1", name: "run_code", state: "succeeded" }),
     ev(100, "provider.warning", { code: "PROVIDER_RETRYING", attempt: 1, max_retries: 2, message: retryMsg }),
   ];
-  assert.deepEqual(backendNotices(events), []);
+  assert.deepEqual(noticesOf(events), []);
   assert.equal(runPhaseLabel(events, "r", true), retryMsg);
   assert.equal(runPhaseLabel(events, "r", true, "3"), retryMsg);
   assert.equal(runActivity(events, "r").lastOutputAtMs, 3);

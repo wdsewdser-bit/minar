@@ -3,17 +3,16 @@ import { test } from "node:test";
 import { getSessionTimelineProjection } from "../../src/features/timeline/projection.ts";
 import { windowLabel } from "../../src/features/usage/contextUsage.ts";
 import { explainError } from "../../src/lib/errors.ts";
-import { backendNotices } from "../../src/state/selectors.ts";
 import type { DurableEvent } from "../../src/types.ts";
+import { noticesOf } from "../helpers/notices.ts";
 
 test("shows the automatic handoff grace notice until input, cancellation, or the next run", () => {
-  const event = (type: string, data: Record<string, unknown> = {}) =>
-    ({ type, data, run_id: "run" }) as Parameters<typeof backendNotices>[0][number];
+  const event = (type: string, data: Record<string, unknown> = {}) => ({ type, data, run_id: "run" }) as DurableEvent;
   const message = "A new window starts. A message within 5 seconds stops it.";
   const planned = event("context.bridge_auto_handoff_planned", { message });
-  assert.deepEqual(backendNotices([planned]), [message]);
+  assert.deepEqual(noticesOf([planned]), [message]);
   for (const type of ["input.enqueued", "context.bridge_auto_handoff_cancelled", "run.started"]) {
-    assert.deepEqual(backendNotices([planned, event(type)]), [], type);
+    assert.deepEqual(noticesOf([planned, event(type)]), [], type);
   }
 });
 
@@ -31,7 +30,7 @@ test("a requested continuation that did not start, and a turn that was not store
       type,
       data,
       run_id: "run",
-    } as Parameters<typeof backendNotices>[0][number];
+    } as DurableEvent;
   };
   const skipped =
     "没有自动继续：这条回答的结尾在等你答复 / Not continued automatically: the reply ends by waiting for you";
@@ -67,7 +66,7 @@ test("a session notice that arrives while the session is open reaches the page",
       at_ms: seq,
       type: "provider.warning",
       data: { code: "MODEL_FALLBACK", message },
-    }) as Parameters<typeof backendNotices>[0][number];
+    }) as DurableEvent;
   const log = [warning(1, "first")];
   const shown = getSessionTimelineProjection(log).orphanNotices;
   assert.equal(shown.length, 1);

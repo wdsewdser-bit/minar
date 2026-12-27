@@ -111,12 +111,6 @@ const isContextPrefixRebuildWarning = (data: Record<string, unknown>): boolean =
   typeof data.message === "string" &&
   /^A new Claude session starts with the context so far|闪回不可用或抽骨换窗/.test(data.message);
 
-const backendNoticesCache = createFoldCache<{
-  fixed: string[];
-  pendingAutoHandoff: DurableEvent | undefined;
-  out: string[];
-}>();
-
 /** Runs cut short by a restart or a crashed session are stored as cancelled, though nobody stopped them. */
 const INTERRUPTED = new Set<unknown>([
   "Interrupted by a restart of the server; it can be tried again",
@@ -127,6 +121,7 @@ const INTERRUPTED = new Set<unknown>([
 ]);
 export const wasInterrupted = (reason: unknown): boolean => INTERRUPTED.has(reason);
 
+/** What the timeline says about an event: warnings and failures of the backend, never routine news. */
 export function eventNoticeMessage(event: DurableEvent): string | null {
   const data = event.data ?? {};
   if (event.type === "context.handoff_advised" && data.source !== "claude_sdk")
@@ -155,50 +150,6 @@ export function eventNoticeMessage(event: DurableEvent): string | null {
       : String(data.reason ?? "Backend request failed");
   }
   return null;
-}
-
-/**
- * Warnings and failures of the backend look the same live and after a replay; routine notices never become
- * warnings.
- */
-export function backendNotices(events: DurableEvent[]): string[] {
-  return foldEvents(
-    backendNoticesCache,
-    4,
-    events,
-    () => ({ fixed: [], pendingAutoHandoff: undefined, out: [] }),
-    (st, event) => {
-      let dirty = false;
-      const notice = eventNoticeMessage(event);
-      if (notice !== null) {
-        const fixed = pushNotice(st.fixed, notice);
-        dirty = fixed !== st.fixed;
-        st.fixed = fixed;
-      }
-      if (event.type === "context.bridge_auto_handoff_planned") {
-        st.pendingAutoHandoff = event;
-        dirty = true;
-      } else if (
-        st.pendingAutoHandoff &&
-        (event.type === "run.started" ||
-          event.type === "input.enqueued" ||
-          (event.type === "context.bridge_auto_handoff_cancelled" && event.run_id === st.pendingAutoHandoff.run_id))
-      ) {
-        st.pendingAutoHandoff = undefined;
-        dirty = true;
-      }
-      if (dirty) {
-        st.out = st.pendingAutoHandoff
-          ? [
-              ...st.fixed,
-              String(
-                st.pendingAutoHandoff.data?.message ?? t("A new window starts. A message within 5 seconds stops it."),
-              ),
-            ]
-          : [...st.fixed];
-      }
-    },
-  ).out;
 }
 
 export function latestLiveBlockSeq(blocks: readonly SessionLiveBlock[]): string | undefined {

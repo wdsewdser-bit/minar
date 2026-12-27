@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { classifyAwayEvent } from "../../src/app/awayNotify.ts";
 import { reduceState } from "../../src/state/reducer.ts";
-import { backendNotices, createInitialState } from "../../src/state/selectors.ts";
+import { createInitialState } from "../../src/state/selectors.ts";
 import { event } from "../helpers/events.ts";
+import { noticesOf } from "../helpers/notices.ts";
 
 const RESTARTED = "Interrupted by a restart of the server; it can be tried again";
 
@@ -28,14 +29,14 @@ test("expired approval removes only its own card; restart events reset the think
     s = reduceState(s, { type: "event.received", event: e });
   assert.equal(s.sessions.s.activeRunId, null);
   assert.equal(s.sessions.s.pendingPermissions.length, 0);
-  assert.ok(backendNotices(s.sessions.s.events).includes(RESTARTED));
+  assert.ok(noticesOf(s.sessions.s.events).includes(RESTARTED));
 });
 test("a run cut short by a restart or a crashed session is reported, on the page and while away", () => {
   const crashed = "The session was interrupted unexpectedly; it can be tried again";
   const beforeVersion1 = ["宿主重启中断，可重试", "会话意外中断，可重试"];
   for (const reason of [RESTARTED, crashed, ...beforeVersion1]) {
     const done = { ...event(1, "run.finished", { status: "cancelled", reason }), run_id: "r" };
-    assert.deepEqual(backendNotices([done]), [reason]);
+    assert.deepEqual(noticesOf([done]), [reason]);
     assert.equal(classifyAwayEvent(done)?.kind, "failed", reason);
   }
   // The user's own stop stays quiet.

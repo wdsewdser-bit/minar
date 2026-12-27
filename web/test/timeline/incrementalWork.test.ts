@@ -8,9 +8,10 @@ import {
 import { turnFlow } from "../../src/features/timeline/turnFlow.ts";
 import { turnQuotaByRun } from "../../src/features/timeline/turnQuota.ts";
 import { reduceState } from "../../src/state/reducer.ts";
-import { backendNotices, createInitialState } from "../../src/state/selectors.ts";
+import { createInitialState } from "../../src/state/selectors.ts";
 import type { DurableEvent } from "../../src/types.ts";
 import { longSession } from "../helpers/longSession.ts";
+import { noticesOf } from "../helpers/notices.ts";
 
 const { id, events } = longSession();
 /** The end of the turn that is still writing. */
@@ -35,7 +36,7 @@ test("a new part of a reply only makes the list of the running turn longer", () 
   const { byAnchor, turnUsages } = getSessionTimelineProjection(settled);
   const turns = [...byAnchor].map(([anchor, list]) => ({ anchor, list, length: list.length }));
   const usages = [...turnUsages];
-  const [notices, quota] = [backendNotices(settled), turnQuotaByRun(settled)];
+  const [notices, quota] = [noticesOf(settled), turnQuotaByRun(settled)];
   assert.deepEqual([turns.length, usages.length, quota.size, notices.length], [12, 11, 11, 3]);
 
   const received = receive(events.slice(-LIVE_PARTS));
@@ -45,7 +46,7 @@ test("a new part of a reply only makes the list of the running turn longer", () 
     assert.equal(list.length - length, anchor === "msg_question_12" ? LIVE_PARTS : 0, anchor);
   }
   for (const [run, usage] of usages) assert.equal(after.turnUsages.get(run), usage, run);
-  assert.equal(backendNotices(received), notices);
+  assert.deepEqual(noticesOf(received), notices);
   assert.equal(turnQuotaByRun(received), quota);
 });
 

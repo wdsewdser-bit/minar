@@ -3,9 +3,10 @@ import { test } from "node:test";
 import { getSessionTimelineProjection } from "../../src/features/timeline/projection.ts";
 import { turnFlow } from "../../src/features/timeline/turnFlow.ts";
 import { reduceState } from "../../src/state/reducer.ts";
-import { backendNotices, createInitialState } from "../../src/state/selectors.ts";
+import { createInitialState } from "../../src/state/selectors.ts";
 import type { DurableEvent } from "../../src/types.ts";
 import { orderedEvent } from "../helpers/events.ts";
+import { noticesOf } from "../helpers/notices.ts";
 
 test("warnings and a lost whitelist stay visible after a reconnect", () => {
   const events = [
@@ -25,11 +26,11 @@ test("warnings and a lost whitelist stay visible after a reconnect", () => {
     logEpoch: "w17",
     baseline: { subscriptionKey: "w17", cutGseq: "2", timeline: events, liveBlocks: [] },
   });
-  const notices = backendNotices(online.sessions["sess-1"].events);
+  const notices = noticesOf(online.sessions["sess-1"].events);
   assert.equal(notices.length, 2);
   assert.match(notices[0], /AGY_QUOTA_LOW/);
   assert.match(notices[1], /REWIND_WHITELIST_LOST/);
-  assert.deepEqual(backendNotices(replay.sessions["sess-1"].events), notices);
+  assert.deepEqual(noticesOf(replay.sessions["sess-1"].events), notices);
 });
 
 test("a squash and a later revert leave the same messages live and after a reconnect", () => {
