@@ -315,12 +315,7 @@ async fn finish_call(mut task: AbortOnDrop<ToolExecResult>, tool: &str) -> (Tool
     match (&mut task.0).await {
         Ok(result) => (result, None),
         Err(error) if error.is_panic() => {
-            let panic = error.into_panic();
-            let detail = panic
-                .downcast_ref::<&str>()
-                .map(|s| (*s).to_owned())
-                .or_else(|| panic.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "non-string panic payload".into());
+            let detail = harness_types::text::panic_message(error.into_panic());
             let message = format!("tool {tool} panicked: {detail}");
             (
                 ToolExecResult::failed(format!("TOOL_PANICKED: {message}")),

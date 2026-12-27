@@ -188,6 +188,10 @@ fn resolve_edit_args_string_hunks_only_when_enabled() {
         let err = resolve_edit_args(tmp.path(), "s.py", hunk, None, true).unwrap_err();
         assert!(err.to_string().contains(reason), "{err}");
     }
+    for (expected_rev, by_string) in [(None, true), (Some(rev.clone()), true), (Some(rev.clone()), false)] {
+        let empty = resolve_edit_args(tmp.path(), "s.py", json!([]), expected_rev, by_string).unwrap_err();
+        assert!(empty.to_string().contains("at least one edit hunk"), "{empty}");
+    }
     let gone = resolve_edit_args(tmp.path(), "gone.py", json!({"old": "a", "new": "b"}), None, true).unwrap_err();
     assert!(matches!(gone, ToolsError::NotFound { path } if path == "gone.py"));
     let (h, r2) = resolve_edit_args(

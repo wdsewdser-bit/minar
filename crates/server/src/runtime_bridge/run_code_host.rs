@@ -80,7 +80,19 @@ impl RunCodeHost for SessionRunCodeHost {
 }
 
 impl SessionRunCodeHost {
+    /// Answers one call of a script.
     pub(super) fn call_tool_with_keeper(
+        &mut self,
+        tool: &str,
+        args: Value,
+        cancel: Option<CancelToken>,
+        keeper: Option<&KeeperCallback<'_>>,
+    ) -> Served {
+        // A script holds the lock of the resident process until it ends.
+        harness_tools::contain_panic(tool, || self.answer(tool, args, cancel, keeper))
+    }
+
+    fn answer(
         &mut self,
         tool: &str,
         mut args: Value,
@@ -169,7 +181,7 @@ impl SessionRunCodeHost {
         self.gateway.lock().expect("gateway").workspace_root().to_owned()
     }
 
-    /// Answers one call. The checks come in a fixed order: may this session use the tool, does it exist, may it change
+    /// Checks a call and runs it. The checks come in a fixed order: may this session use the tool, does it exist, may it change
     /// something.
     fn serve(
         &mut self,

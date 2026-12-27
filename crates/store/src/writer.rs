@@ -9,12 +9,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use std::{fs, thread};
 
+use harness_types::text::panic_message;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, Transaction};
 use serde::{Deserialize, Serialize};
 
 use self::checkpoint::{checkpoint_truncate, run_periodic_checkpoint, WAL_LIMITS, WRITER_CHECKPOINT_PAGES};
-use self::queue::{panic_message, reopen_writer, writer_loop, StoreCommand, StreamWrite};
+use self::queue::{reopen_writer, writer_loop, StoreCommand, StreamWrite};
 use self::read_pool::ReadPool;
 use self::slow_log::{report_slow, slow_write_line};
 use crate::blobs::cleanup_stale_tmp_files;

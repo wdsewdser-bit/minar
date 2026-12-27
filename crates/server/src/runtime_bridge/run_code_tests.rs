@@ -5,4 +5,5 @@ use super::*;
 
 mod evidence;
 mod output;
+mod panics;
 mod permissions;

@@ -134,6 +134,16 @@ fn store_error_text(err: &StoreError) -> String {
     }
 }
 
+/// Makes a panic of a tool an error of this one call. One that unwinds further poisons the locks that are held around the
+/// call, and then no later call of the session gets past them.
+pub fn contain_panic<T>(tool: &str, call: impl FnOnce() -> Result<T, ToolsError>) -> Result<T, ToolsError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)).unwrap_or_else(|panic| {
+        let reason = harness_types::text::panic_message(panic);
+        let message = format!("tool {tool} panicked: {reason}. Only this call failed: check what it has changed, then use other arguments or another tool");
+        Err(ToolsError::RunCode { code: "TOOL_PANICKED".to_owned(), message })
+    })
+}
+
 impl ToolsError {
     /// Return the deterministic RejectionCode if applicable.
     pub fn rejection_code(&self) -> Option<RejectionCode> {

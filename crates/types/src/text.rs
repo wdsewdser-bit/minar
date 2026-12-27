@@ -14,6 +14,15 @@ pub fn tail_chars(text: &str, max: usize) -> &str {
     &text[after.unwrap_or(0)..]
 }
 
+/// What a panic said, for one that was caught or that ended a thread or a task.
+pub fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic payload".to_owned())
+}
+
 /// How many lines the unified diff of one file adds and removes. What comes before the first hunk is the header.
 pub fn diff_line_counts(unified_diff: &str) -> (usize, usize) {
     let (mut added, mut removed) = (0, 0);

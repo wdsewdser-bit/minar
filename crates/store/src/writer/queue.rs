@@ -73,14 +73,6 @@ fn run_write_tx(conn: &mut Connection, config: &StoreConfig, op: WriteTxOp) -> R
     Ok(())
 }
 
-pub(super) fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_owned())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "unknown panic payload".to_owned())
-}
-
 const STREAM_WINDOW: Duration = Duration::from_millis(16);
 const STREAM_BATCH: usize = 32;
 

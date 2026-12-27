@@ -36,6 +36,9 @@ pub fn resolve_edit_args(
         v @ Value::Object(_) if edit_by_string => vec![v],
         other => return Err(ToolsError::InvalidArgument(format!("edits must be an array of hunks, got {other}"))),
     };
+    if raw.is_empty() {
+        return Err(no_hunks());
+    }
     let is_string_hunk = |h: &Value| h.get("old").is_some() && h.get("start").is_none();
     // Line hunks always require the caller's expected_rev; only all-string edits may omit it.
     let has_line_hunk = raw.iter().any(|h| !is_string_hunk(h));
@@ -90,6 +93,10 @@ pub fn resolve_edit_args(
     Ok((hunks, expected_rev.unwrap_or(rev_short)))
 }
 
+fn no_hunks() -> ToolsError {
+    ToolsError::InvalidArgument("edits must contain at least one edit hunk".to_owned())
+}
+
 /// Validate expected_rev and unique line-range anchors, then compute new bytes and unified diff.
 pub fn prepare_edit(
     workspace_root: &Path,
@@ -98,7 +105,7 @@ pub fn prepare_edit(
     expected_rev: &str,
 ) -> Result<PreparedWrite, ToolsError> {
     if edits.is_empty() {
-        return Err(ToolsError::InvalidArgument("edits must contain at least one edit hunk".to_owned()));
+        return Err(no_hunks());
     }
     if expected_rev.trim().is_empty() {
         return Err(ToolsError::InvalidArgument("expected_rev must be non-empty".to_owned()));

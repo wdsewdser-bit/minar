@@ -171,6 +171,22 @@ fn a_forced_read_is_never_clipped() {
     assert!(crate::model_view::classic_read_preview("read", &json!({ "path": "big.txt" }), &full).is_some());
 }
 
+/// Everybody takes the lock of the gateway for a call.
+#[test]
+fn a_tool_that_panics_leaves_the_gateway_usable() {
+    let (_tmp, _ws, gw) = test_gateway();
+    let gw = Mutex::new(gw);
+    let write = || {
+        let arguments = json!({"path": "a.txt", "content": "new", "force": true});
+        gw.lock().unwrap().call_tool("h.write", arguments)
+    };
+    let hook = crate::files::on_file_step(|_| panic!("expected by the test"));
+    let error = write().unwrap_err().to_string();
+    assert!(error.contains("TOOL_PANICKED") && error.contains("expected by the test"), "{error}");
+    drop(hook);
+    write().unwrap();
+}
+
 #[test]
 fn a_call_that_is_cancelled_before_its_turn_does_nothing() {
     let (_tmp, ws, mut gw) = test_gateway();

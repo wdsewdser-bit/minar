@@ -28,6 +28,11 @@ impl ToolGateway {
         if cancel.as_ref().is_some_and(crate::CancelToken::is_cancelled) {
             return Err(ToolsError::Cancelled("CANCELLED: tool call cancelled before execution".to_owned()));
         }
+        // In here, because the caller holds the lock of the gateway.
+        crate::contain_panic(name, || self.dispatch(name, args, cancel))
+    }
+
+    fn dispatch(&mut self, name: &str, args: Value, cancel: Option<crate::CancelToken>) -> Result<Value, ToolsError> {
         match name {
             "browser" | "h.browser" => self.browser.call(args, Some(self.store.clone()), cancel),
             "read" | "h.read" => {
