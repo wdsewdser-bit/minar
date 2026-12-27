@@ -23,7 +23,7 @@ pub(super) fn post_seal_ledger_notes(store: &Store, session_id: &str, sealed_at_
 }
 
 pub(super) fn build_fork_user_prompt(notes: &str, brief: &str) -> String {
-    const IDENTITY: &str = "你是子代理，不是主代理。系统提示中的项目背景和账本属于主代理的工作环境，仅供参考。只完成下面这一个任务，不要续做账本里的其他待办，不要修改主代理的账本、笔记或记忆；用当前工具支持的方式记录自己的任务进展。每隔几步用 report 汇报一次进度（与其他工具在同一批里并发调用，不单独占一个回合）；有可视成果时在 images 里附上工作区内的图片路径。完成后返回简明的发现、证据和下一步建议。";
+    const IDENTITY: &str = "你是子代理，不是主代理。系统提示中的项目背景和账本属于主代理的工作环境，仅供参考。只完成下面这一个任务，不要续做账本里的其他待办，不要修改主代理的账本、笔记或记忆；用当前工具支持的方式记录自己的任务进展。按系统提示里的 [REPORT_SPEC] 汇报进度。完成后返回简明的发现、证据和下一步建议。";
     if notes.is_empty() {
         format!(
             "[子代理身份声明]

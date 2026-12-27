@@ -325,8 +325,11 @@ const TOOL_LINE_START: &str = "工具面模式: ";
 
 const REPORT_TOOL: &str = "report";
 /// How the model tells the user about its progress: with a tool, or as text where the channel does not offer that tool.
-const PROGRESS_BY_TOOL: &str = "[REPORT_SPEC] 多步任务中每隔几步调用一次 report，用 1-2 句说明已完成什么、下一步做什么，使用用户的语言（不确定时用简体中文）；与其他工具在同一批里并发调用，不单独占一个回合。有可视成果（截图、渲染页面、图表、生成的图片）时，在 images 里附上工作区内的图片路径。";
+const PROGRESS_BY_TOOL: &str = "[REPORT_SPEC] 多步任务中大约每十步、或有重要发现时，调用一次 report，用 1-2 句说明已完成什么、下一步做什么，使用用户的语言（不确定时用简体中文）；与其他工具在同一批里并发调用，不单独占一个回合。有可视成果（截图、渲染页面、图表、生成的图片）时，在 images 里附上工作区内的图片路径。";
 const PROGRESS_BY_TEXT: &str = "[REPORT_SPEC] 多步任务中大约每十步、或有重要发现时，向用户说一次进度：在一次回答的开头写 1-2 句文字，说明已完成什么、下一步做什么，使用用户的语言（不确定时用简体中文），紧接着在同一次回答里写下一个程序。不要为了说进度单独用一次回答。有可视成果（截图、渲染页面、图表、生成的图片）时，在程序里用 h.read 读这张图片，用户就能在对话里看到。";
+const PROGRESS_START: &str = "[REPORT_SPEC] ";
+/// What only the first of the two says, in every version of it.
+const CALLS_REPORT: &str = "调用一次 report";
 
 fn tool_surface_mode_line(mode: &str, names: &[&str]) -> String {
     format!("{TOOL_LINE_START}{mode} [{}]", names.join(", "))
@@ -355,10 +358,11 @@ pub fn set_tool_surface_line(system_layers: &mut [String], line: &str) {
         layer.replace_range(range, line);
     }
     let has_tool = line.trim_end_matches(']').split(['[', ',']).any(|name| name.trim() == REPORT_TOOL);
-    let (other, own) =
-        if has_tool { (PROGRESS_BY_TEXT, PROGRESS_BY_TOOL) } else { (PROGRESS_BY_TOOL, PROGRESS_BY_TEXT) };
-    if let Some(start) = layer.find(other) {
-        layer.replace_range(start..start + other.len(), own);
+    let Some(start) = layer.rfind(PROGRESS_START) else { return };
+    let end = layer[start..].find('\n').map_or(layer.len(), |length| start + length);
+    // A window that began with an earlier version keeps the words of it while they fit: a change would cost its cache.
+    if layer[start..end].contains(CALLS_REPORT) != has_tool {
+        layer.replace_range(start..end, if has_tool { PROGRESS_BY_TOOL } else { PROGRESS_BY_TEXT });
     }
 }
 
@@ -544,7 +548,9 @@ mod tests {
         let with = layer1(serde_json::json!([{"name":"run_code"}, {"name":"report"}]));
         assert!(
             with.contains("[REPORT_SPEC]")
-                && with.contains("每隔几步调用一次 report")
+                && [PROGRESS_BY_TOOL, PROGRESS_BY_TEXT]
+                    .iter()
+                    .all(|text| text.contains("大约每十步、或有重要发现时，"))
                 && with.contains("并发调用")
                 && with.contains("images")
                 && with.contains("简体中文"),
@@ -559,7 +565,16 @@ mod tests {
         set_tool_surface_line(&mut layers, &line(serde_json::json!([{"name":"run_code"}, {"name":"report_blocker"}])));
         assert!(layers[0].contains(PROGRESS_BY_TEXT) && !layers[0].contains(PROGRESS_BY_TOOL), "{}", layers[0]);
         assert_eq!(layers[1], PROGRESS_BY_TOOL, "a project may quote it");
-        set_tool_surface_line(&mut layers, &line(serde_json::json!([{"name":"run_code"}, {"name":"report"}])));
+        let offered = line(serde_json::json!([{"name":"run_code"}, {"name":"report"}]));
+        set_tool_surface_line(&mut layers, &offered);
         assert_eq!(layers[0], with);
+
+        // An earlier version said it in other words.
+        let older = with.replace("大约每十步、或有重要发现时，", "每隔几步");
+        let mut layers = vec![older.clone()];
+        set_tool_surface_line(&mut layers, &offered);
+        assert_eq!(layers[0], older);
+        set_tool_surface_line(&mut layers, &line(serde_json::json!([{"name":"run_code"}])));
+        assert!(layers[0].contains(PROGRESS_BY_TEXT) && !layers[0].contains("每隔几步"), "{}", layers[0]);
     }
 }

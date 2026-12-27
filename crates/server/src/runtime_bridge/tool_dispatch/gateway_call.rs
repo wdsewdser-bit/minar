@@ -299,7 +299,9 @@ fn edit_new_text_chars(input: &Value) -> usize {
         .get("edits")
         .and_then(Value::as_array)
         .map(|arr| {
-            arr.iter().filter_map(|e| e.get("new_text").and_then(Value::as_str)).map(|s| s.chars().count()).sum()
+            let new_text =
+                |hunk: &Value| hunk.get("new_text").or_else(|| hunk.get("new"))?.as_str().map(|s| s.chars().count());
+            arr.iter().filter_map(new_text).sum()
         })
         .unwrap_or(0)
 }

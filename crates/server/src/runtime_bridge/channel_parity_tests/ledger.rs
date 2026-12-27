@@ -2,8 +2,8 @@
 
 use super::*;
 
-/// A Claude bridge. The model writes to the ledger unless it knows the entry already, and asks for a new window. Its answer
-/// says what it got.
+/// A Claude bridge. The model writes to the ledger unless it knows the entry already, and asks for a new window. It can
+/// also do so in a program. Its answer says what it got.
 const MODEL: &str = r#"
 import readline from 'node:readline';
 const emit = message => console.log(JSON.stringify(message));
@@ -23,7 +23,13 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     return { is_error, output };
   };
   const got = { handoff: params.context_handoff ?? null, knows: JSON.stringify(params).includes('Measure the other half.') };
-  if (!got.knows) {
+  if (JSON.stringify(params).includes('Use a program.')) {
+    const code = `const task = { task_id: 'measure', title: 'Measure it', status: 'in_progress' };
+      await h.ledger_append({ ...task, text: 'One half is done.', next_step: 'Measure the other half.' });
+      const { entries } = await h.ledger_read({});
+      return [entries[0].next_step, await h.history({ action: 'search', query: 'Use a' })];`;
+    got.program = await call('run_code', { code });
+  } else if (!got.knows) {
     got.append = await call('ledger_append', { task_id: 'measure', title: 'Measure it', status: 'in_progress',
       text: 'One half is done.', next_step: 'Measure the other half.', work_style: 'The first run is slow.' });
     got.read = await call('ledger_read', {});
@@ -39,8 +45,8 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
 });
 "#;
 
-async fn ask(f: &Fixture, sid: &str, turn: usize) -> Value {
-    let input = json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "Go on."}]});
+async fn ask(f: &Fixture, sid: &str, turn: usize, text: &str) -> Value {
+    let input = json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": text}]});
     f.service.turn_send(&f.admin, command(&format!("{sid}-{turn}"), input)).await.unwrap();
     f.runs_finish(sid, turn).await;
     let answer = f.finalized(sid).await;
@@ -58,7 +64,7 @@ async fn claude_keeps_a_ledger_where_the_window_changes_only_between_two_turns()
         let numbered = json!({"scope": "session", "id": sid, "patch": {"numbered_experience": true}});
         f.service.features_set(&f.admin, command(&format!("{sid}-numbered"), numbered)).await.unwrap();
 
-        let got = ask(f, &sid, 1).await;
+        let got = ask(f, &sid, 1, "Go on.").await;
         assert_eq!((&got["handoff"], &got["knows"]), (&Value::Null, &json!(false)), "{channel:?}");
         for (call, refused) in [("append", false), ("read", false), ("status", false), ("new", true)] {
             assert_eq!(got[call]["is_error"], refused, "{channel:?} {call}: {got}");
@@ -74,7 +80,27 @@ async fn claude_keeps_a_ledger_where_the_window_changes_only_between_two_turns()
         let window = json!({"session_id": sid, "expected_seq": f.seq(&sid), "mode": "skeletal_handoff"});
         let window = command(&format!("{sid}-window"), window);
         f.service.session_context_mutate(&f.admin, "session.compact", window).await.unwrap();
-        assert_eq!(ask(f, &sid, 2).await["knows"], true, "{channel:?}");
+        assert_eq!(ask(f, &sid, 2, "Go on.").await["knows"], true, "{channel:?}");
+        bridge.shutdown(Duration::from_secs(2)).await;
+    }
+    channels.gateway.abort();
+}
+
+/// The description of run_code says so on every channel.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_of_claude_uses_the_ledger_and_the_history() {
+    let channels = Channels::new().await;
+    let f = &channels.f;
+    for (channel, in_turn) in
+        [(ClaudeSdk, true), (ClaudeSdk, false), (ClaudeInteractive, true), (ClaudeInteractive, false)]
+    {
+        let bridge = channels.use_script(channel, f._dir.path(), MODEL);
+        let sid = channels.open_with(channel, &format!("program-{in_turn}"), in_turn).await;
+        let got = ask(f, &sid, 1, "Use a program.").await;
+        let output = got["program"]["output"].as_str().unwrap();
+        for part in ["Measure the other half.", "Use a program."] {
+            assert!(output.contains(part), "{channel:?}, in a turn: {in_turn}: no {part} in {got}");
+        }
         bridge.shutdown(Duration::from_secs(2)).await;
     }
     channels.gateway.abort();

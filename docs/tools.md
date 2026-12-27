@@ -126,7 +126,8 @@ These names show up in such a program:
 | `h.browser`, `h.image_gen` | Use the browser, create an image |
 | `h.verify_targets` | Run chosen tests |
 | `h.history`, `h.ledger` | Look up earlier parts of the session, read or change the ledger |
-| `h.ledger_append`, `h.ledger_read`, `h.context`, `h.job` | The same as the tools of these names, for models that cannot call them beside a program |
+| `h.ledger_append`, `h.ledger_read`, `h.job` | The same as the tools of these names |
+| `h.context` | The same as the tool, for models that cannot call it beside a program |
 | `h.subagent_wait` | Wait for subagents |
 | `h.evidence_slice` | Read the part that was left out of a long result |
 | `store`, `load` | Keep a small function, a command or a value for the later programs of the session, and get it back |

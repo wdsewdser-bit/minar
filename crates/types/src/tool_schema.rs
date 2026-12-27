@@ -246,7 +246,7 @@ pub fn subagent_tool_schema() -> Value {
 pub fn report_tool_schema() -> Value {
     json!({
         "name": "report",
-        "description": "Emit a brief 1-2 sentence progress update (what was completed or found, and what comes next). Write it in the user's language; when unsure (e.g. as a subagent), use Simplified Chinese. Always call concurrently alongside other tool calls—never spend a turn on report alone. Report roughly every few steps on multi-step work, never every step (tool rationale already conveys per-step intent); skip for one- or two-step tasks. When there is a visible result (screenshot, rendered page, chart, generated image), attach the image files via images so the user sees the latest state.",
+        "description": "Emit a brief 1-2 sentence progress update (what was completed or found, and what comes next). Write it in the user's language; when unsure (e.g. as a subagent), use Simplified Chinese. Always call concurrently alongside other tool calls—never spend a turn on report alone. On multi-step work report about every ten steps and on important findings, never every step (tool rationale already conveys per-step intent); skip for one- or two-step tasks. When there is a visible result (screenshot, rendered page, chart, generated image), attach the image files via images so the user sees the latest state.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -494,7 +494,7 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
                 },
                 {
                     "name": "edit",
-                    "description": "Apply line-anchored edits guarded by expected_rev (BLAKE3[0..8]).",
+                    "description": "Change an existing file. A hunk {old, new} replaces old, which must occur exactly once in the file, and needs no expected_rev. For a text that occurs more than once use {start, end, old_anchor, new_text}: old_anchor must occur exactly once inside lines start..end, and expected_rev (the rev_short of read or grep) is required.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -504,18 +504,19 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
                                 "items": {
                                     "type": "object",
                                     "properties": {
+                                        "old": { "type": "string" },
+                                        "new": { "type": "string" },
                                         "start": { "type": "integer", "minimum": 1 },
                                         "end": { "type": "integer", "minimum": 1 },
                                         "old_anchor": { "type": "string" },
                                         "new_text": { "type": "string" }
                                     },
-                                    "required": ["start", "end", "old_anchor", "new_text"],
                                     "additionalProperties": false
                                 }
                             },
                             "expected_rev": { "type": "string" }
                         },
-                        "required": ["path", "edits", "expected_rev"],
+                        "required": ["path", "edits"],
                         "additionalProperties": false
                     }
                 },

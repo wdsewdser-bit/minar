@@ -20,6 +20,11 @@ Kept for later programs: every program starts in a fresh sandbox, and the later 
 - load(key) -> the stored value, or undefined if there is none.
 - Store a helper, a command line or a snippet of a script as soon as you expect to need it again, and do not write it a second time.
 
+Tools of the session: where you have the tools job, history, ledger_append and ledger_read, programs can use them too.
+- h.ledger_append({...}) and so on take the arguments of the tool of that name, return its result as an object and throw where it reports an error.
+- Call them in the program that does the work, and do not spend a response on one of them alone.
+- A wait of h.job ends before the timeout_ms of the program does. For a longer wait use the tool itself.
+
 Errors and time: a rejected call throws an error with err.code (e.g. STALE_REVISION, ANCHOR_MISMATCH, INVALID_ARGUMENT, PERMISSION_DENIED) and optional err.detail; catch it to carry on. Writes made before a throw—or when batch preflight fails (PREFLIGHT_FAILED_NO_SQUASH)—stay on disk; there is no automatic rollback, so inspect applied_changes. Nested h.* calls cannot detach independently.
 
 Working rules:
