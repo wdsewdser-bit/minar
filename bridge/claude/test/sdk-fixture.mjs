@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { text } from "node:stream/consumers";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import { serve } from "../../test/listen.mjs";
-import { buildSdkOptions } from "../launch-options.mjs";
+import { buildSdkOptions, LEAN_ENV } from "../launch-options.mjs";
 
 /** Starts an API that answers every request with "OK". `onRequest(body, headers)` may return another end of the answer. */
 export function startApi(t, onRequest) {
@@ -49,7 +49,8 @@ export async function ask(t, api, { env, ...options }) {
       persistSession: false,
       abortController,
       env: {
-        ...Object.fromEntries(inherited.map((name) => [name, undefined])),
+        // The Harness sets some of them itself.
+        ...Object.fromEntries(inherited.map((name) => [name, LEAN_ENV[name]])),
         CLAUDE_CONFIG_DIR: join(cwd, "config"),
         ANTHROPIC_BASE_URL: api,
         ANTHROPIC_API_KEY: "offline-fixture-not-a-credential",
