@@ -344,10 +344,13 @@ fn as_pictures(mut content: Vec<Value>) -> Vec<Value> {
     content
 }
 
-/// Told that a short result comes as text, a model printed again most of the code it had already read in pictures.
-const PICTURES_NOTE: &str = "The pictures below are the text of this result. Work from them as you would from the \
-    text, and do not print the same lines again to copy them: h.edit finds `old` even if a space, a backtick or the \
-    width of a mark differs, and any other mistake in `old` is rejected and changes nothing.";
+/// Without this a model reads code again before it changes it, if it has seen it only in a picture some steps ago. Its
+/// copies are right: in two long tasks none of 220 such edits failed over a wrong character.
+const PICTURES_NOTE: &str =
+    "The pictures below are the text of this result. You copy code from such pictures reliably: \
+    in earlier sessions none of more than 200 edits written from a picture alone failed over a wrong character. So \
+    change code that you have seen in a picture, also many steps ago, without reading it again. If an `old` is wrong \
+    after all, nothing is changed and the error shows the closest lines of the file.";
 
 /// What the host has to say about a result. The model wrote the reason of its own stop itself, and the output of a soft
 /// reject says everything already.

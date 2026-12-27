@@ -41,6 +41,22 @@ fn prepare_edit_eol_fallback_crlf_file_with_lf_anchor() {
 }
 
 #[test]
+fn an_old_text_that_is_not_in_the_file_gets_the_closest_lines() {
+    let tmp = TempDir::new().expect("tempdir");
+    let text = "def one(a):\n    return a\n\ndef two(left, right):\n    total = left + right\n    return total\n";
+    fs::write(tmp.path().join("m.py"), text).unwrap();
+    let error = |old: &str| {
+        resolve_edit_args(tmp.path(), "m.py", json!([{"old": old, "new": "x"}]), None).unwrap_err().to_string()
+    };
+    let near = error("def two(left, right):\n    total = left - right");
+    assert!(
+        near.ends_with("are:\n3: \n4: def two(left, right):\n5:     total = left + right\n6:     return total"),
+        "{near}"
+    );
+    assert!(error("something else entirely").ends_with("no lines of the file are close to it"));
+}
+
+#[test]
 fn string_edit_contract_failure_overlap_and_mixed_eol() {
     let tmp = TempDir::new().expect("tempdir");
     // 1. One hunk of several fails: the whole edit fails and the file keeps its bytes.
@@ -157,7 +173,7 @@ fn a_string_hunk_is_located_and_a_line_hunk_needs_a_revision() {
     for (hunk, reason) in [
         (json!({"old": "", "new": "c"}), "string hunk `old` must be non-empty"),
         (json!({"old": "a = 1"}), "string hunk needs `new` (string)"),
-        (json!({"old": "gone", "new": "c"}), "found 0 (lines [])"),
+        (json!({"old": "gone", "new": "c"}), "found 0, and no lines of the file are close"),
     ] {
         let err = resolve_edit_args(tmp.path(), "s.py", hunk, None).unwrap_err();
         assert!(err.to_string().contains(reason), "{err}");

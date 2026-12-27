@@ -75,11 +75,16 @@ pub fn resolve_edit_args(
         let (hay, needle) = (text.replace("\r\n", "\n"), old.replace("\r\n", "\n"));
         let (count, positions) = anchor_matches(&hay, &needle);
         if count != 1 {
-            let lines: Vec<usize> = positions.iter().take(5).map(|&p| hay[..p].matches('\n').count() + 1).collect();
-            return Err(ToolsError::InvalidArgument(format!(
-                "`old` must occur exactly once in {}, found {} (lines {:?}); add surrounding text to make it unique",
-                wp.display, count, lines
-            )));
+            let must = format!("`old` must occur exactly once in {}, found {count}", wp.display);
+            return Err(ToolsError::InvalidArgument(if count > 0 {
+                let line = |&p: &usize| hay[..p].matches('\n').count() + 1;
+                let lines: Vec<usize> = positions.iter().take(5).map(line).collect();
+                format!("{must} (lines {lines:?}); add surrounding text to make it unique")
+            } else if let Some(closest) = closest_lines(&hay, &needle) {
+                format!("{must}; the closest lines of the file are:\n{closest}")
+            } else {
+                format!("{must}, and no lines of the file are close to it")
+            }));
         }
         let p = positions[0];
         let start = hay[..p].matches('\n').count() + 1;
@@ -88,6 +93,32 @@ pub fn resolve_edit_args(
         hunks.push(EditHunk { start, end, old_anchor: old, new_text: new });
     }
     Ok((hunks, expected_rev.unwrap_or(rev_short)))
+}
+
+/// The numbered lines that share the most words with a text that is not in the file, so that the next try needs no
+/// reading. `None` if they share less than half of them.
+fn closest_lines(text: &str, old: &str) -> Option<String> {
+    const MAX_LINES: usize = 40;
+    let words = |line: &str| -> Vec<String> {
+        line.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_owned).collect()
+    };
+    let wanted = words(old);
+    let known: std::collections::HashSet<_> = wanted.iter().collect();
+    let lines: Vec<&str> = text.lines().collect();
+    let hits: Vec<usize> =
+        lines.iter().map(|line| words(line).iter().filter(|word| known.contains(word)).count()).collect();
+    let size = old.trim_end().lines().count().clamp(1, lines.len().max(1));
+    // The first of equal places.
+    let (at, best) = hits
+        .windows(size)
+        .map(|window| window.iter().sum::<usize>())
+        .enumerate()
+        .max_by_key(|&(at, hits)| (hits, std::cmp::Reverse(at)))?;
+    if best == 0 || best * 2 < wanted.len() {
+        return None;
+    }
+    let shown = at.saturating_sub(1)..(at + size.min(MAX_LINES) + 1).min(lines.len());
+    Some(shown.map(|i| format!("{}: {}", i + 1, lines[i])).collect::<Vec<_>>().join("\n"))
 }
 
 fn no_hunks() -> ToolsError {
