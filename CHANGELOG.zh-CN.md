@@ -1,4 +1,4 @@
-<!-- source: CHANGELOG.md ddb864b4f390 -->
+<!-- source: CHANGELOG.md 0a88ed5e3fc4 -->
 
 [English](CHANGELOG.md)
 
