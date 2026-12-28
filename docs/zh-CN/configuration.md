@@ -1,4 +1,4 @@
-<!-- source: docs/configuration.md 9ef6ebcc1dd2 -->
+<!-- source: docs/configuration.md e9d5c91f39cf -->
 
 [English](../configuration.md)
 

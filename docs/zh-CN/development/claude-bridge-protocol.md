@@ -1,4 +1,4 @@
-<!-- source: docs/development/claude-bridge-protocol.md a8a727bb4ee2 -->
+<!-- source: docs/development/claude-bridge-protocol.md 52d92bc55bfb -->
 
 [English](../../development/claude-bridge-protocol.md)
 
@@ -158,6 +158,8 @@
 | `assistant_uuids` | 回答里的每一条。`tool_closed` 表示那里没有未完成的工具调用；只有 `rewind_safe` 才表示 Claude 能回到那里 |
 | `last_assistant_uuid` | 回答的最后一条 |
 | `safe_rewind_anchor` | 能回到的最后一条 |
+
+打开 `context_handoff.draw_programs` 后，一批工具调用结束时，桥接会向服务端要这批 `run_code` 程序的图片（`draw_programs`）。如果有图片，就让 CLI 停在这一批，把图片写进对话文件、放在结果前面，再用一句很短的提示接着同一段对话。这仍算同一轮，也不会发送 `window_handoff`。交互式通道和命令行传输不这样做。
 
 ## 回退
 
