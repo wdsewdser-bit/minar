@@ -32,6 +32,17 @@ async fn a_call_that_never_got_its_approval_ends_on_its_card() {
     assert!(!runner.workspace_root.join("asked.txt").exists());
 }
 
+/// A model that hands in the note of an old program hears that nothing ran, not where the syntax is wrong.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_note_that_stands_for_an_old_program_is_not_run() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+    let input = json!({"code": format!("{}\n", crate::text_picture::PROGRAM_IN_PICTURES)});
+    let result = runner.execute(CallId::new("note"), "run_code".into(), input, CancellationToken::new()).await;
+    assert!(result.is_error && result.output.contains(crate::text_picture::NOT_A_PROGRAM), "{}", result.output);
+}
+
 /// Runs a call up to its question, and then as a hot switch does: the old process forgets the call, the next one gets
 /// the wait and the call again. Returns the next process and the call that runs there.
 async fn move_while_it_asks(

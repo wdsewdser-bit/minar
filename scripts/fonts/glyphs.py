@@ -2,7 +2,7 @@
 
 Usage: python scripts/fonts/glyphs.py CascadiaMono.ttf NotoSansSC-VF.ttf
 Needs Pillow and fontTools. A record is the code point (u32, little endian; bit 31: bold, bit 30: 16 pixels wide, not 8)
-and 16 rows of pixels with 2 bits each. The file is one zlib stream of records.
+and 14 rows of pixels with 2 bits each. The file is one zlib stream of records.
 """
 
 import struct
@@ -13,7 +13,7 @@ from pathlib import Path
 from fontTools.ttLib import TTFont
 from PIL import Image, ImageDraw, ImageFont
 
-HEIGHT = 16
+HEIGHT = 14
 
 
 def font(path, size, weight):
@@ -24,17 +24,17 @@ def font(path, size, weight):
 
 def main():
     mono_path, han_path = sys.argv[1:3]
-    mono, bold, han = font(mono_path, 13, 400), font(mono_path, 13, 700), font(han_path, 15, 450)
+    mono, bold, han = font(mono_path, 13, 400), font(mono_path, 13, 700), font(han_path, 14, 450)
     in_mono = set(TTFont(mono_path).getBestCmap())
     in_han = set(TTFont(han_path).getBestCmap())
 
     def bitmap(char, use_bold):
         if ord(char) in in_mono and mono.getlength(char) <= 9:
-            face, width, left, base = bold if use_bold else mono, 8, 0, 12
+            face, width, left, base = bold if use_bold else mono, 8, 0, 11
         elif ord(char) in in_han and han.getlength(char) >= 12:
-            face, width, left, base = han, 16, (16 - han.getlength(char)) / 2, 13
+            face, width, left, base = han, 16, (16 - han.getlength(char)) / 2, 11
         elif ord(char) in in_han and han.getlength(char) <= 9:
-            face, width, left, base = han, 8, (8 - han.getlength(char)) / 2, 13
+            face, width, left, base = han, 8, (8 - han.getlength(char)) / 2, 11
         else:
             return None
         image = Image.new("L", (width, HEIGHT), 0)

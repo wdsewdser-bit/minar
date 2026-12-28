@@ -57,7 +57,7 @@ export class SdkSegment {
     const openQuery = this.#interactive ? session.interactiveQuery : await loadQuery();
     if (!this.#isCurrent()) return;
     if (!this.#interactive) this.#team = this.#teamUpdates();
-    if (this.#team && (this.#control?.candidate || this.#p.teamResume || this.#p.teamRoot)) {
+    if (this.#team && (this.#control?.candidate || this.#p.teamResume || this.#p.teamRoot || this.#p.offerTeam)) {
       await this.#offerTeamUpdates();
       if (!this.#isCurrent() || session.activeTurn?.interrupted) return;
     }
@@ -164,7 +164,7 @@ export class SdkSegment {
     if (session.activeTurn?.hotVerdict?.terminate) return session.hot.holdBatch(session.activeTurn, {});
     const control = this.#control;
     if (await this.#userInputWaits()) return this.#stopAt(input, STOP);
-    let decision = control ? await control.afterBatch(input) : {};
+    let decision = control ? await control.afterBatch(input, () => this.#userInputWaits()) : {};
     if (decision.continue === false) return control.budgetExhausted ? this.#stopAt(input, decision) : decision;
     if (control && (await this.#userInputWaits())) return this.#stopAt(input, STOP);
     const active = () => this.#isCurrent() && !session.activeTurn?.interrupted;

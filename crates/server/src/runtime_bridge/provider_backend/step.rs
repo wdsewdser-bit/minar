@@ -15,6 +15,8 @@ pub(super) struct Step {
     live_state: Arc<Mutex<TurnLiveState>>,
     /// The model gets large texts as pictures.
     text_pictures: Option<Billing>,
+    /// The programs that the model wrote go as pictures too.
+    pub(super) program_pictures: bool,
     /// The session itself runs in Ultra mode. Always false for a child.
     pub(super) ultra_root: bool,
     /// The rule that the user confirmed for the session. Always none for a child.
@@ -38,7 +40,17 @@ impl Step {
         };
         let (live_state, first_step) = join_turn(&plan, &ids);
         let identity = identity_of(&plan, request);
-        let mut step = Self { plan, child, ids, identity, live_state, text_pictures: None, ultra_root, rule: None };
+        let mut step = Self {
+            plan,
+            child,
+            ids,
+            identity,
+            live_state,
+            text_pictures: None,
+            program_pictures: false,
+            ultra_root,
+            rule: None,
+        };
         step.place_images(request);
         if let Some(reason) = &step.plan.fallback_reason {
             step.warn(json!({"code":"PROVIDER_FALLBACK","message":reason})).await;
@@ -181,17 +193,20 @@ impl Step {
         }
         plan.bridge_mcp.set_image_delivery(&self.ids.session, plan.store.clone(), visible);
         let features = plan.store.as_ref().and_then(|store| session_features(store, &self.ids.session).ok().flatten());
-        let draws = visible && features.is_some_and(|features| features.sends_pictures_to(&request.model_id));
+        let draws = visible && features.as_ref().is_some_and(|features| features.sends_pictures_to(&request.model_id));
+        self.program_pictures = draws && features.is_some_and(|features| features.program_pictures);
         self.text_pictures = draws.then(|| Billing::of(&request.model_id));
         plan.bridge_mcp.set_text_pictures(&self.ids.session, self.text_pictures);
+        plan.bridge_mcp.set_program_pictures(&self.ids.session, self.program_pictures);
     }
 
     /// Large texts become pictures in the last moment, so that everything else that reads the request finds the texts.
     pub(super) async fn draw_texts(&self, mut request: PreparedRequest) -> StepResult<PreparedRequest> {
         let Some(billing) = self.text_pictures else { return Ok(request) };
         let window = self.context_window();
+        let programs = self.program_pictures;
         let drawn = tokio::task::spawn_blocking(move || {
-            draw_texts(&mut request, billing, window, crate::bridge_mcp::window::tool);
+            draw_texts(&mut request, billing, window, programs, crate::bridge_mcp::window::tool);
             request
         });
         drawn.await.map_err(|error| ProviderError::Protocol { message: format!("texts as pictures: {error}") })

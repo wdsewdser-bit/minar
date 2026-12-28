@@ -90,6 +90,8 @@ struct SessionMcpRegistration {
     vision: bool,
     /// The model reads a large text as pictures.
     text_pictures: Option<crate::text_picture::Billing>,
+    /// The programs that the model writes are shown to it as pictures too.
+    program_pictures: bool,
     shown: Arc<Mutex<shown::Shown>>,
     team_dispatcher: Option<crate::Dispatcher>,
     team_job: Option<String>,

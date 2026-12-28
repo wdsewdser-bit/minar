@@ -2,6 +2,7 @@
 
 import { BridgeError } from "./errors.mjs";
 import { addUsage, declineReason, handoffPrompt, requestSample, transcriptTokens, WindowRejected } from "./handoff.mjs";
+import { PROGRAM_TOOL, showPrograms } from "./program-pictures.mjs";
 
 const COMMIT_ATTEMPTS = 3;
 const GO_ON_IN_OLD_WINDOW =
@@ -9,6 +10,9 @@ const GO_ON_IN_OLD_WINDOW =
 // The server gives the other channels the same words; a test there compares them with this file.
 const NEED_LEDGER =
   "Ledger is stale. Call ledger_append with the latest progress, next_step and edit anchors, then immediately call context(action:new) yourself. Do not leave the switch for the user to confirm.";
+
+// Starts the request that follows the rewrite of a batch; the model only has to see that there is one.
+const GO_ON_WITH_PICTURES = "[harness] Go on.";
 
 const batchContext = (additionalContext) => ({
   hookSpecificOutput: { hookEventName: "PostToolBatch", additionalContext },
@@ -22,6 +26,7 @@ export class WindowedTurn {
   #runSegment;
   #next;
   #candidate = null; // the plan of a window that the host has not activated yet
+  #goesOn = false; // the next segment reads a transcript that was rewritten
   #usage = { split: false, before: null }; // of the windows that this turn has left
 
   constructor(session, p, { window, isCurrent, runSegment }) {
@@ -48,7 +53,10 @@ export class WindowedTurn {
         systemPrompt: this.#next.systemPrompt,
         usage: this.#usage,
         active: () => this.#active(),
+        programs: Boolean(this.#p.contextHandoff.draw_programs),
+        goesOn: this.#goesOn,
       });
+      this.#goesOn = false;
       try {
         await this.#runSegment(this.#next, control);
         await control.observed;
@@ -63,11 +71,38 @@ export class WindowedTurn {
         addToSplit(this.#usage, control.candidateUsage);
         this.#session.emit("window_usage", { usage: control.candidateUsage, rejected_candidate: true });
       }
-      if (!this.#active()) return;
-      if (!control.committed) await this.#returnToOldWindow(control);
+      if (!this.#active()) {
+        if (control.programs) await this.#window.call("drop_programs").catch(() => {});
+        return;
+      }
+      if (control.programs) await this.#showPrograms(control.programs);
+      else if (!control.committed) await this.#returnToOldWindow(control);
       else if (control.proposal) this.#startIn(control.proposal);
       else return;
     }
+  }
+
+  async #showPrograms(job) {
+    let shown = 0;
+    try {
+      shown = await showPrograms({ ...job, timeoutMs: this.#session.batchTranscriptTimeoutMs });
+    } catch (error) {
+      this.#session.emitWarning("PROGRAM_PICTURES_SKIPPED", `Programs stay text: ${error.message}`);
+    }
+    // The window has not heard the rules that the server counts as said.
+    if (!shown) await this.#window.call("drop_programs").catch(() => {});
+    // The same conversation goes on, whether or not the rewrite worked: its tools have run.
+    this.#candidate = null;
+    this.#goesOn = true;
+    this.#next = {
+      ...this.#p,
+      mcpServers: this.#window.servers,
+      sessionId: job.native,
+      resumeSessionAt: null,
+      prompt: GO_ON_WITH_PICTURES,
+      streamingInput: true,
+      offerTeam: true, // the batch ended without them
+    };
   }
 
   #startIn(candidate) {
@@ -180,11 +215,16 @@ class WindowControl {
   candidateUsage = null;
   proposal = null; // the window to go on in after this segment
   budgetExhausted = false;
+  programs = null; // the programs to show as pictures after this segment
+  #draws;
+  #goesOn;
   observed = Promise.resolve(); // everything the host was told so far
   // Tools of a candidate must not run before the host has activated its window.
   hooks = { PreToolUse: [{ timeout: 100, onFailure: "block", hooks: [() => this.#beforeTool()] }] };
 
-  constructor(session, { window, candidate, systemPrompt, usage, active }) {
+  constructor(session, { window, candidate, systemPrompt, usage, active, programs, goesOn }) {
+    this.#draws = programs;
+    this.#goesOn = goesOn;
     this.#session = session;
     this.#window = window;
     this.#plan = candidate;
@@ -220,7 +260,7 @@ class WindowControl {
   }
 
   /** Asks the host after every batch of tool calls whether the turn should go on in a new window. */
-  async afterBatch(input) {
+  async afterBatch(input, userInputWaits) {
     if (!this.#active() || !this.#request || input.session_id !== this.#request.native) return {};
     await this.observed;
     const plan = await this.#ask("prepare").catch((error) => this.#stay(error.message));
@@ -230,7 +270,42 @@ class WindowControl {
       return { continue: false, stopReason: "Harness delegation rollover budget exhausted" };
     }
     const refusal = plan.ledger_rejected || plan.switch_rejected || (plan.need_ledger && NEED_LEDGER);
-    return refusal ? batchContext(refusal) : {};
+    if (refusal) return batchContext(refusal);
+    if (this.#draws && (await this.#drawPrograms(input, userInputWaits)))
+      return { continue: false, stopReason: "Harness program pictures at a completed tool batch" };
+    return {};
+  }
+
+  /** Whether the turn has to stop here so that programs of this batch become pictures. */
+  async #drawPrograms(input, userInputWaits) {
+    const mayStop = () => {
+      const turn = this.#session.activeTurn;
+      return this.#canLeave() && !turn.hotGate && !turn.hotVerdict;
+    };
+    const calls = (input.tool_calls ?? []).filter(
+      (call) => call.tool_name === PROGRAM_TOOL && call.tool_use_id && typeof call.tool_input?.code === "string",
+    );
+    if (!calls.length || !mayStop()) return false;
+    const native = this.#request.native;
+    const programs = calls.map((call) => ({ id: call.tool_use_id, code: call.tool_input.code }));
+    const reply = await this.#window.call("draw_programs", { native, programs }).catch(() => null);
+    if (!reply?.programs?.length) return false;
+    if ((await userInputWaits?.()) || !mayStop()) {
+      await this.#window.call("drop_programs").catch(() => {});
+      return false;
+    }
+    const session = this.#session;
+    this.programs = {
+      native,
+      file:
+        input.transcript_path || session.transcriptPath || session.transcriptResolver?.(native, session.cwd) || null,
+      ids: input.tool_calls.map((call) => call.tool_use_id).filter(Boolean),
+      programs: new Map(reply.programs.map(({ id, blocks }) => [id, blocks])),
+      note: reply.note,
+      rules: reply.rules,
+    };
+    session.activeTurn.windowTransition = true;
+    return true;
   }
 
   /** What the host decides about the window. `proposal` is the next one when the turn has to go on there. */
@@ -263,6 +338,12 @@ class WindowControl {
 
   /** Returns whether the message belongs to the turn. */
   async frame(msg, confirmTeamOffer) {
+    if (this.#goesOn) {
+      // The new segment is running: a steer reaches it again.
+      this.#goesOn = false;
+      const turn = this.#session.activeTurn;
+      if (turn) turn.windowTransition = false;
+    }
     if (!this.committed && !(await this.#activate(msg, confirmTeamOffer))) return false;
     this.#tellHost(requestSample(msg));
     this.letToolsRun(true);
@@ -328,6 +409,12 @@ class WindowControl {
   async #onResult(msg) {
     const at_batch = !msg.is_error && msg.stop_reason === "tool_use";
     if (this.proposal && at_batch) return this.#leaveWindow(msg);
+    if (this.programs) {
+      if (at_batch) return this.#leaveWindow(msg);
+      this.programs = null;
+      this.#session.activeTurn.windowTransition = false;
+      await this.#window.call("drop_programs").catch(() => {});
+    }
     if (this.proposal) {
       const message = "Claude did not stop successfully at the tool boundary";
       await this.#window.call("failed", { message, continuing_old_window: false }).catch(() => {});

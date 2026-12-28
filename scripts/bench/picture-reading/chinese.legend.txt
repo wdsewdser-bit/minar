@@ -7,10 +7,12 @@ A grey ¶ ends a line, and long lines wrap at the edge. Every mark belongs to th
 ‹6›0）
 ‹7›9）
 ‹8›（2
-‹9›=（
-‹10›（C
-‹11›m）
-‹12›） |
-‹13›g（
-‹14›6（
-‹15›（M
+‹9›–
+‹10›=（
+‹11›（C
+‹12›m）
+‹13›） |
+‹14›g（
+‹15›−
+‹16›6（
+‹17›（M

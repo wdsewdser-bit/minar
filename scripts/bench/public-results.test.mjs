@@ -289,10 +289,10 @@ function validateRoadmap() {
   return rows;
 }
 
-test("public benchmark directory has only the index and six exact result matrices", () => {
+test("public benchmark directory has only the index and seven exact result matrices", () => {
   const files = readdirSync(dir);
   assert.ok(
-    files.length === 7 &&
+    files.length === 8 &&
       files.every(
         (name) =>
           [
@@ -303,6 +303,7 @@ test("public benchmark directory has only the index and six exact result matrice
             "tickets-results.json",
             "kiln-results-sonnet56.json",
             "roadmapbench-results.json",
+            "picture-reading-results.json",
           ].includes(name) && lstatSync(new URL(name, dir)).isFile(),
       ),
     "unexpected public file or link",
@@ -501,5 +502,50 @@ test("the table of RoadmapBench reconciles against the published trials", () => 
         task,
       );
     }
+  }
+});
+
+test("the tables of the drawings reconcile against the lines that were read", () => {
+  const raw = read("picture-reading-results.json");
+  const calls = JSON.parse(raw);
+  assert.equal(JSON.stringify(calls, null, 2) + "\n", raw, "noncanonical results");
+  const folder = new URL("picture-reading/", import.meta.url);
+  const lines = (text) => readFileSync(new URL(text + ".txt", folder), "utf8").split(/\r?\n/);
+  const drawings = Map.groupBy(calls, (c) => JSON.stringify([c.cell, c.typeface, c.dashes_marked]));
+  assert.equal(drawings.size, 14);
+  for (const [key, group] of drawings) {
+    assert.equal(new Set(group.map((c) => c.text + c.round)).size, group.length, "duplicate call");
+    for (const call of group) {
+      assert.equal(call.right + call.wrong.length, call.lines);
+      for (const { line, read } of call.wrong) {
+        assert.notEqual(
+          lines(call.text)
+            [line - 1].replace(/^\d+\|/, "")
+            .trimEnd(),
+          read,
+          "this line is right",
+        );
+      }
+    }
+    const score = (of) => {
+      const some = group.filter((c) => c.text.startsWith(of));
+      const sum = (field) => some.reduce((n, c) => n + c[field], 0);
+      return some.length ? sum("right") + "/" + sum("lines") : "—";
+    };
+    const tokens = new Map(group.map((c) => [c.text, c.picture_tokens]));
+    const total = tokens.size === 5 ? [...tokens.values()].reduce((a, b) => a + b).toLocaleString("en-US") : "—";
+    const [cell, typeface] = JSON.parse(key);
+    has(
+      [
+        cell.replace("x", "×"),
+        typeface,
+        total,
+        score("code"),
+        score("commits"),
+        score("chinese"),
+        "**" + score("") + "**",
+      ],
+      "drawing",
+    );
   }
 });

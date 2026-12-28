@@ -443,6 +443,9 @@ async fn turn_options(
         if plan.safety_switch {
             handoff["safety_switch"] = json!(true);
         }
+        if step.program_pictures {
+            handoff["draw_programs"] = json!(true);
+        }
         options.context_handoff = Some(ClaudeContextHandoff(handoff));
     }
     options.input_boundary_endpoint = input_boundary_endpoint;

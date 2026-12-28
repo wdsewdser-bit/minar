@@ -7,7 +7,9 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use harness_types::{BlobRef, Block, Message, MessageId, PreparedRequest, Provenance, Role, ToolImage};
 
-use super::{split_tower, Billing, Drawn, RESULT_NOTE, WORK_FROM_MEMORY};
+use super::{
+    split_tower, Billing, Drawn, PRINTED_NOTE, PROGRAM_IN_PICTURES, PROGRAM_NOTE, RESULT_NOTE, WORK_FROM_MEMORY,
+};
 
 const OVERVIEW_IN_PICTURES: &str =
     "(The other messages and the summaries are in the pictures of the first message; the #numbers give the order.)";
@@ -26,12 +28,13 @@ fn max_pages(window: Option<u64>) -> usize {
 }
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 
-/// Draws what is worth it: the overview at the start of a window, and the results of tools. `is_exact`: a tool whose
-/// results the model needs word for word.
+/// Draws what is worth it: the overview at the start of a window, the results of tools and, with `programs`, the programs
+/// that the model wrote for them. `is_exact`: a tool whose results the model needs word for word.
 pub(crate) fn draw_texts(
     request: &mut PreparedRequest,
     billing: Billing,
     window: Option<u64>,
+    programs: bool,
     is_exact: fn(&str) -> bool,
 ) {
     let mut room = Room { pages: max_pages(window), bytes: MAX_BYTES };
@@ -42,39 +45,91 @@ pub(crate) fn draw_texts(
 
     let overview = draw_overview(request, billing, &mut room, &mut new_rules);
 
+    // The pictures of a program go with its result, and a result with an error can have none.
+    let succeeded: HashSet<_> = request
+        .messages
+        .iter()
+        .flat_map(|message| &message.blocks)
+        .filter_map(|block| match block {
+            Block::ToolResult { call_id, is_error: false, .. } if programs => Some(call_id.clone()),
+            _ => None,
+        })
+        .collect();
     let mut tools = HashMap::new();
+    let mut written = HashMap::new();
     let mut has_pictures = false;
-    for block in request.messages.iter_mut().flat_map(|message| &mut message.blocks) {
-        match block {
-            Block::ToolUse { call_id, name, .. } => {
-                tools.insert(call_id.clone(), name.clone());
-            }
-            Block::ToolResult { call_id, content, images, is_error: false, .. } => {
-                let tool = tools.get(call_id).map_or("", String::as_str);
-                if is_exact(tool) {
-                    continue;
-                }
-                if let Some(sheet) = sheet(Kind::Result, content, billing).filter(|sheet| room.take(sheet)) {
-                    has_pictures = true;
-                    let mut beside = [&[RESULT_NOTE], &new_rules(&sheet)[..]].concat().join(" ") + &sheet.pieces;
-                    if !sheet.notes.is_empty() {
-                        beside = format!("{beside}\n{}", sheet.notes);
+    for Message { blocks, native_items, .. } in &mut request.messages {
+        for block in blocks {
+            match block {
+                Block::ToolUse { call_id, name, input, .. } => {
+                    tools.insert(call_id.clone(), name.clone());
+                    if name != "run_code" || !succeeded.contains(call_id) {
+                        continue;
                     }
-                    let beside: Arc<str> = beside.into();
-                    let page = |(n, page): (usize, &Page)| ToolImage {
-                        blob: page.blob.clone(),
-                        path: format!("text of {call_id}, page {}", n + 1),
-                        width: page.width,
-                        height: page.height,
-                        drawn: Some(Arc::clone(&beside)),
+                    let Some(code) = input["code"].as_str().map(str::to_owned) else { continue };
+                    let Some(program) = sheet(Kind::Program, &code, billing).filter(|sheet| room.take(sheet)) else {
+                        continue;
                     };
-                    images.splice(..0, sheet.pages.iter().enumerate().map(page));
-                } else if has_pictures && tool == "run_code" {
-                    content.push('\n');
-                    content.push_str(WORK_FROM_MEMORY);
+                    input["code"] = PROGRAM_IN_PICTURES.into();
+                    // Gemini gets its own answers back as they came, not as the blocks say.
+                    for item in native_items.iter_mut() {
+                        if let Some(sent) = item.payload.pointer_mut("/functionCall/args/code") {
+                            if sent.as_str() == Some(code.as_str()) {
+                                *sent = PROGRAM_IN_PICTURES.into();
+                            }
+                        }
+                    }
+                    written.insert(call_id.clone(), program);
                 }
+                Block::ToolResult { call_id, content, images, is_error: false, .. } => {
+                    let tool = tools.get(call_id).map_or("", String::as_str);
+                    if is_exact(tool) {
+                        continue;
+                    }
+                    let program = written.remove(call_id);
+                    let above = program
+                        .as_ref()
+                        .map(|sheet| [&[PROGRAM_NOTE], &new_rules(sheet)[..]].concat().join(" ") + &sheet.pieces);
+                    let result = sheet(Kind::Result, content, billing).filter(|sheet| room.take(sheet));
+                    let beside = result.as_ref().map(|sheet| {
+                        let beside = [&[RESULT_NOTE], &new_rules(sheet)[..]].concat().join(" ") + &sheet.pieces;
+                        match sheet.notes.as_str() {
+                            "" => beside,
+                            notes => format!("{beside}\n{notes}"),
+                        }
+                    });
+                    if result.is_some() {
+                        has_pictures = true;
+                    } else if has_pictures && tool == "run_code" {
+                        content.push('\n');
+                        content.push_str(WORK_FROM_MEMORY);
+                    }
+                    has_pictures |= program.is_some();
+                    let beside = match (above, beside) {
+                        (Some(above), beside) => {
+                            format!("{above}\n{PRINTED_NOTE}\n{}", beside.as_deref().unwrap_or(content))
+                        }
+                        (None, Some(beside)) => beside,
+                        (None, None) => continue,
+                    };
+                    let beside: Arc<str> = beside.into();
+                    let pages = |sheet: &Option<Arc<Sheet>>, what: &str| -> Vec<ToolImage> {
+                        let pages = sheet.iter().flat_map(|sheet| &sheet.pages).enumerate();
+                        pages
+                            .map(|(n, page)| ToolImage {
+                                blob: page.blob.clone(),
+                                path: format!("{what} of {call_id}, page {}", n + 1),
+                                width: page.width,
+                                height: page.height,
+                                drawn: Some(Arc::clone(&beside)),
+                            })
+                            .collect()
+                    };
+                    let drawn = [pages(&program, "program"), pages(&result, "text")].concat();
+                    images.splice(..0, drawn);
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     if let Some(overview) = overview {
@@ -154,6 +209,7 @@ impl Sheet {
 enum Kind {
     Result,
     Overview,
+    Program,
 }
 
 type Key = (Kind, Billing, blake3::Hash);
@@ -213,6 +269,7 @@ fn sheet(kind: Kind, text: &str, billing: Billing) -> Option<Arc<Sheet>> {
     let drawn = match kind {
         Kind::Result => super::draw_result(text, billing),
         Kind::Overview => super::draw(text, billing).map(|drawn| (drawn, "")),
+        Kind::Program => super::draw_program(text, billing).map(|drawn| (drawn, "")),
     };
     let sheet = drawn.map(|(Drawn { rules, pieces, pages }, notes)| {
         let page = |png: Vec<u8>| Page {

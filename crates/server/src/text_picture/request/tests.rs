@@ -52,8 +52,83 @@ fn request(calls: &[(&str, String)]) -> PreparedRequest {
 }
 
 fn draw(mut request: PreparedRequest, window: u64) -> PreparedRequest {
-    draw_texts(&mut request, Billing::Claude, Some(window), |tool| tool == "history");
+    draw_texts(&mut request, Billing::Claude, Some(window), false, |tool| tool == "history");
     request
+}
+
+fn draw_programs(mut request: PreparedRequest) -> PreparedRequest {
+    draw_texts(&mut request, Billing::Claude, Some(1_000_000), true, |tool| tool == "history");
+    request
+}
+
+/// Calls of `run_code` with these programs, each with this result.
+fn programs(calls: &[(&str, &str)]) -> PreparedRequest {
+    let results: Vec<_> = calls.iter().map(|(_, result)| ("run_code", (*result).to_owned())).collect();
+    let mut request = request(&results);
+    let inputs = request.messages.iter_mut().flat_map(|message| &mut message.blocks).filter_map(|block| match block {
+        Block::ToolUse { input, .. } => Some(input),
+        _ => None,
+    });
+    for (input, (code, _)) in inputs.zip(calls) {
+        *input = json!({ "code": code });
+    }
+    request
+}
+
+fn codes(request: &PreparedRequest) -> Vec<String> {
+    let blocks = request.messages.iter().flat_map(|message| &message.blocks);
+    blocks
+        .filter_map(|block| match block {
+            Block::ToolUse { input, .. } => input["code"].as_str().map(str::to_owned),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_long_program_that_worked_is_shown_above_what_it_printed() {
+    let long = CODE.repeat(100);
+    let mut request = programs(&[(&long, "ok"), (&long, &long), ("print(1)", "ok")]);
+    request.messages[1].native_items = vec![harness_types::NativeItem {
+        backend: "gemini".into(),
+        kind: "part".into(),
+        payload: json!({"functionCall": {"name": "run_code", "args": {"code": long}}}),
+    }];
+    let drawn = draw_programs(request.clone());
+    assert_eq!(codes(&drawn), [PROGRAM_IN_PICTURES, PROGRAM_IN_PICTURES, "print(1)"]);
+    assert_eq!(drawn.messages[1].native_items[0].payload["functionCall"]["args"]["code"], PROGRAM_IN_PICTURES);
+
+    let results = results(&drawn);
+    assert!(results[0].0.starts_with(PROGRAM_NOTE), "{}", results[0].0);
+    assert!(results[0].0.ends_with(&format!("{PRINTED_NOTE}\nok")), "{}", results[0].0);
+    let (program, printed) = results[1].0.split_once(PRINTED_NOTE).expect("two parts");
+    assert!(program.starts_with(PROGRAM_NOTE) && printed.contains(RESULT_NOTE));
+    assert_eq!(results[1].1, 2 * results[0].1);
+    // The same history gives the same bytes.
+    assert_eq!(json!(draw_programs(request.clone()).messages), json!(drawn.messages));
+    // Without the option the programs stay as they were written.
+    assert_eq!(codes(&draw(request, 1_000_000)), [long.as_str(), long.as_str(), "print(1)"]);
+}
+
+/// Models copy what most of their earlier calls look like.
+#[test]
+fn a_program_of_common_length_stays_text() {
+    let common = CODE.repeat(60);
+    assert!(super::super::draw(&common, Billing::Claude).is_some(), "pictures of it would be cheaper");
+    assert_eq!(codes(&draw_programs(programs(&[(&common, "ok")]))), [common]);
+}
+
+#[test]
+fn a_program_stays_text_after_an_error_and_without_a_result() {
+    let long = CODE.repeat(100);
+    let mut failed = programs(&[(&long, "boom")]);
+    let mut unanswered = programs(&[(&long, "ok")]);
+    unanswered.messages.pop();
+    let Block::ToolResult { is_error, .. } = &mut failed.messages[2].blocks[0] else { panic!("a result") };
+    *is_error = true;
+    for request in [failed, unanswered] {
+        assert_eq!(codes(&draw_programs(request)), [long.as_str()]);
+    }
 }
 
 /// What each result says beside its pictures, and how many it has.

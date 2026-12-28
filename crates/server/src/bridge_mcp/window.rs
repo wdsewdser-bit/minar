@@ -20,6 +20,7 @@ pub(crate) mod experience;
 mod handoff;
 mod history;
 mod ledger;
+mod programs;
 mod prompt;
 mod schema;
 mod timing;

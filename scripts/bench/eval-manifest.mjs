@@ -38,6 +38,7 @@ const FALSE_BY_OMISSION = [
   "object_object_hint",
   "numbered_experience",
   "text_pictures",
+  "program_pictures",
 ];
 const isRecord = (v) => v != null && typeof v === "object" && !Array.isArray(v);
 const number = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;

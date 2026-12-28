@@ -713,6 +713,12 @@ impl WindowTurn {
             Some("commit") => self.commit(reg, &args).await,
             Some("complete") => self.complete(reg, &args).await,
             Some("failed") => self.give_up(&args).await,
+            Some("draw_programs") => self.draw_programs(reg, &args).await,
+            // The bridge did not show what was drawn, so the model has not read the rules.
+            Some("drop_programs") => {
+                reg.shown.lock().expect("shown lines").forget_rules();
+                Ok(json!({"ok":true}))
+            }
             Some("degraded") => {
                 self.state.lock().await.degraded = true;
                 self.event(
