@@ -13,9 +13,9 @@ pub(crate) mod request;
 const WIDTH: usize = 1568;
 const MARGIN: usize = 4;
 const CELL: usize = 8;
-const LINE: usize = 16;
-/// The lines of a full page, which is 728 pixels high: the largest picture that no model scales down.
-const PAGE_LINES: usize = 45;
+const LINE: usize = 14;
+/// The lines of a full page. A page may be 728 pixels high: the largest picture that no model scales down.
+const PAGE_LINES: usize = (728 - 2 * MARGIN) / LINE;
 
 /// A shorter text stays text. So the model gets the exact characters of a few lines when it prints only those.
 const MIN_TOKENS: f64 = 600.0;
@@ -26,6 +26,13 @@ const BLUE: u8 = 4;
 const GREY: u8 = 7;
 const RED_ON_YELLOW: u8 = 10;
 const YELLOW: u8 = 13;
+/// Has two shades only, because a pixel has 4 bits.
+const GREEN_ON_GREY: u8 = 14;
+/// The lightest shade of the grey ink.
+const LIGHT_GREY: u8 = GREY;
+
+/// A longer run of blanks is drawn as its length. As text it costs next to nothing, as blank cells as much as letters.
+const MAX_BLANKS: usize = 2;
 
 /// How a model counts what it reads. For the texts it is what a character of each kind costs, measured on the files of
 /// this repository; for the pictures it is what the providers document.
@@ -179,6 +186,9 @@ fn rules(text: &str, pieces: &Pieces) -> Vec<&'static str> {
         "A grey ¶ ends a line, and long lines wrap at the edge. Every mark belongs to the text, also the backticks \
          around a word and a comma at the end of a line.",
     ];
+    if text.contains(&" ".repeat(MAX_BLANKS + 1)) {
+        rules.push("A green number on a grey box stands for that many spaces, it is not part of the text.");
+    }
     if text.contains('\t') {
         rules.push("A grey → is a tab.");
     }
@@ -214,11 +224,12 @@ impl Pieces {
     }
 }
 
-/// Wide text in backticks, a full-width bracket beside ASCII, an ASCII mark behind wide text, and quotes in a row.
+/// Wide text in backticks, a full-width bracket beside ASCII, an ASCII mark behind wide text, quotes in a row, and the
+/// dashes and the minus that look like a hyphen.
 static MISREAD: LazyLock<Regex> = LazyLock::new(|| {
     let wide = r"\x{2e80}-\x{9fff}\x{ff00}-\x{ffef}";
     Regex::new(&format!(
-        "`[^`]{{0,40}}[{wide}][^`]{{0,40}}`|[!-~]\\s?[（）]|[（）]\\s?[!-~]|[{wide}][,:;!?()]|[`\"']{{3,}}|`[\"']|[\"']`"
+        "`[^`]{{0,40}}[{wide}][^`]{{0,40}}`|[!-~]\\s?[（）]|[（）]\\s?[!-~]|[{wide}][,:;!?()]|[`\"']{{3,}}|`[\"']|[\"']`|[\\x{{2010}}-\\x{{2015}}\\x{{2212}}]+"
     ))
     .expect("pattern of the misread pieces")
 });
@@ -244,7 +255,13 @@ impl Canvas {
 
     fn plain(&mut self, text: &str, pieces: &mut Pieces) {
         let mut missing = String::new();
+        let mut blanks = 0;
         for c in text.chars() {
+            if c == ' ' && missing.is_empty() {
+                blanks += 1;
+                continue;
+            }
+            self.blanks(std::mem::take(&mut blanks));
             let joins = !missing.is_empty() && matches!(c, '\u{fe0f}' | '\u{200d}');
             if joins || !(matches!(c, ' ' | '\t') || GLYPHS.places.contains_key(&(c, false))) {
                 missing.push(c);
@@ -259,8 +276,17 @@ impl Canvas {
                 c => self.glyph(c, BLACK),
             }
         }
+        self.blanks(blanks);
         if !missing.is_empty() {
             self.numbered(&missing, pieces);
+        }
+    }
+
+    fn blanks(&mut self, count: usize) {
+        if count <= MAX_BLANKS {
+            (0..count).for_each(|_| self.glyph(' ', BLACK));
+        } else {
+            count.to_string().chars().for_each(|digit| self.glyph(digit, GREEN_ON_GREY));
         }
     }
 
@@ -271,7 +297,13 @@ impl Canvas {
     }
 
     fn glyph(&mut self, c: char, ink: u8) {
-        let bits = GLYPHS.places.get(&(c, ink == RED_ON_YELLOW)).map(|place| &GLYPHS.bits[place.clone()]);
+        let paper = match ink {
+            RED_ON_YELLOW => Some(YELLOW),
+            GREEN_ON_GREY => Some(LIGHT_GREY),
+            _ => None,
+        };
+        let shades = if ink == GREEN_ON_GREY { 2 } else { 3 };
+        let bits = GLYPHS.places.get(&(c, paper.is_some())).map(|place| &GLYPHS.bits[place.clone()]);
         let width = bits.map_or(CELL, |bits| bits.len() * 4 / LINE);
         if self.rows.is_empty() || self.x + width > WIDTH - MARGIN {
             self.rows.resize(self.rows.len() + LINE, [BACKGROUND; WIDTH]);
@@ -283,9 +315,9 @@ impl Canvas {
                 let at = y * width + x;
                 let level = bits.map_or(0, |bits| bits[at / 4] >> (6 - at % 4 * 2) & 3);
                 if level > 0 {
-                    *pixel = ink + level - 1;
-                } else if ink == RED_ON_YELLOW && y < LINE - 1 {
-                    *pixel = YELLOW;
+                    *pixel = ink + level.min(shades) - 1;
+                } else if let Some(paper) = paper.filter(|_| y < LINE - 1) {
+                    *pixel = paper;
                 }
             }
         }
@@ -347,7 +379,7 @@ fn png(rows: &[[u8; WIDTH]]) -> Vec<u8> {
     file
 }
 
-/// The background, three shades of each ink, and the yellow behind the numbers.
+/// The background, three shades of each ink, the yellow behind the numbers of the pieces, and the green of the blanks.
 fn palette() -> Vec<u8> {
     const WHITE: [u32; 3] = [255; 3];
     const MARKED: [u32; 3] = [255, 232, 120];
@@ -357,6 +389,7 @@ fn palette() -> Vec<u8> {
         colors.extend((1..=3).flat_map(|level| (0..3).map(move |i| (paper[i] * (3 - level) + ink[i] * level) / 3)));
     }
     colors.extend(MARKED);
+    colors.extend([110, 165, 140, 0, 110, 60]);
     colors.into_iter().map(|value| value as u8).collect()
 }
 

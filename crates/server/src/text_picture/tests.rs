@@ -17,21 +17,36 @@ fn a_large_text_becomes_pages_and_a_short_one_stays_text() {
     let drawn = draw(&line.repeat(300), Billing::Claude).unwrap();
     assert_eq!(drawn.pages.len(), 3);
     let (width, height, raw) = pixels(&drawn.pages[0]);
-    assert_eq!((width, height, raw.len()), (1568, 728, 728 * 785));
+    assert_eq!((width, height, raw.len()), (1568, 722, 722 * 785));
     let (_, last, _) = pixels(&drawn.pages[2]);
-    assert!(last < 728, "the last page ends below its text");
+    assert!(last < 722, "the last page ends below its text");
     assert!(!drawn.legend().contains('‹') && !drawn.legend().contains("blue") && !drawn.legend().contains("tab"));
 }
 
 #[test]
 fn what_is_easy_to_misread_goes_along_as_text() {
-    let text = "开关 `自动记错笔记` 已打开，见 config（默认）；完成 😀👍 然后, 结束 ```\n".repeat(80);
+    let text = "开关 `自动记错笔记` 已打开，见 config（默认）；完成 😀👍 然后, 结束 ``` −0.66\n".repeat(80);
     let legend = draw(&text, Billing::Claude).unwrap().legend();
-    for piece in ["‹1›`自动记错笔记`\n", "›g（\n", "›😀👍\n", "›后,\n", "›```"] {
+    for piece in ["‹1›`自动记错笔记`\n", "›g（\n", "›😀👍\n", "›后,\n", "›```\n", "›−"] {
         assert!(legend.contains(piece), "{piece} in {legend}");
     }
     assert_eq!(legend.matches("自动记错笔记").count(), 1, "equal pieces have one number");
     assert!(legend.contains("are blue"));
+}
+
+#[test]
+fn a_long_run_of_blanks_takes_the_place_of_its_length() {
+    let width = |line: &str| {
+        let mut canvas = Canvas::default();
+        canvas.line(line, &mut Pieces::default());
+        (canvas.x - MARGIN) / CELL - 1
+    };
+    assert_eq!(["a  b", "a   b", "a            b"].map(width), [4, 3, 4]);
+    let rule = "stands for that many spaces";
+    let code = "if a {\n            b();\n}\n".repeat(200);
+    assert!(draw(&code, Billing::Claude).unwrap().legend().contains(rule));
+    let flat = "let range = before[start..end]; // the hunk\n".repeat(200);
+    assert!(!draw(&flat, Billing::Claude).unwrap().legend().contains(rule));
 }
 
 #[test]
