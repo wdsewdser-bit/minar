@@ -164,15 +164,33 @@ pub(crate) const WORK_FROM_MEMORY: &str =
     that no longer fits writes nothing, and the error shows the current lines. Let the same program run the checks \
     and, once they pass, take the step after them; a check that fails stops it there.";
 
-/// What stands in the place of a program that is shown as pictures with its result.
-pub(crate) const PROGRAM_IN_PICTURES: &str = "[shown as a picture at the top of the result]";
+/// What stands in the place of a program that is shown as pictures with its result. A model copies what its earlier
+/// calls look like: after a bare "shown as a picture" it handed that in as its next program.
+pub(crate) const PROGRAM_IN_PICTURES: &str =
+    "[harness: this program ran in full. Afterwards the host moved it into the pictures at the top of its result. \
+    Always write a new program in full.]";
+
+/// What a model hears that handed in the words above instead of a program.
+pub(crate) const NOT_A_PROGRAM: &str =
+    "INVALID_ARGUMENT: nothing ran. This is the note that the host puts in the place of an old program, not a program. \
+    Write the program itself.";
+
+/// Shorter programs stay text. They cost little, and as most calls in the history they show the model what a call
+/// looks like.
+const LONG_PROGRAM_CHARS: usize = 5000;
+
+/// Whether a model handed in the note that stands for an old program.
+pub(crate) fn is_program_note(code: &str) -> bool {
+    code.trim().trim_matches(['[', ']']) == PROGRAM_IN_PICTURES.trim_matches(['[', ']'])
+}
 
 /// What a model reads beside the pictures of a program that it wrote, and between them and what the program printed.
 pub(crate) const PROGRAM_NOTE: &str = "The pictures below first show the program that you wrote for this call.";
 pub(crate) const PRINTED_NOTE: &str = "What it printed:";
 
-/// A program that the model wrote for a call, as pictures.
+/// A long program that the model wrote for a call, as pictures.
 pub(crate) fn draw_program(code: &str, billing: Billing) -> Option<Drawn> {
+    code.chars().nth(LONG_PROGRAM_CHARS - 1)?;
     let mut drawn = draw(code, billing)?;
     drawn.rules.insert(0, WORK_FROM_PICTURES);
     Some(drawn)

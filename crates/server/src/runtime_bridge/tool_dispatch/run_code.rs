@@ -49,6 +49,9 @@ impl ToolCall {
         let Some(code) = self.input["code"].as_str() else {
             return Err(self.fail("INVALID_ARGUMENT: run_code requires a 'code' string"));
         };
+        if crate::text_picture::is_program_note(code) {
+            return Err(self.fail(crate::text_picture::NOT_A_PROGRAM));
+        }
         let hint = self.soft_gate(true)?;
         let runner = &self.runner;
         let script = Script {

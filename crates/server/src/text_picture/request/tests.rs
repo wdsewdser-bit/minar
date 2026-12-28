@@ -110,6 +110,14 @@ fn a_long_program_that_worked_is_shown_above_what_it_printed() {
     assert_eq!(codes(&draw(request, 1_000_000)), [long.as_str(), long.as_str(), "print(1)"]);
 }
 
+/// Models copy what most of their earlier calls look like.
+#[test]
+fn a_program_of_common_length_stays_text() {
+    let common = CODE.repeat(60);
+    assert!(super::super::draw(&common, Billing::Claude).is_some(), "pictures of it would be cheaper");
+    assert_eq!(codes(&draw_programs(programs(&[(&common, "ok")]))), [common]);
+}
+
 #[test]
 fn a_program_stays_text_after_an_error_and_without_a_result() {
     let long = CODE.repeat(100);
