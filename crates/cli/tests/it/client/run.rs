@@ -112,3 +112,19 @@ async fn a_refused_permission_ends_with_code_3() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_in_the_background_keeps_the_run_until_its_result_is_answered() {
+    let server = TestServer::start(None).await;
+    let client = Client::new(server.port);
+    let chat = server.chat("background", "vanilla_classic").await;
+    let (cmd, shell) = if cfg!(windows) { ("ping -n 3 127.0.0.1", "cmd") } else { ("sleep 2", "bash") };
+    let training = json!({"cmd": cmd, "shell": shell, "background": true, "rationale": "Train it"});
+    server.model.push_call("bash", training);
+    server.model.push_text(&["The training runs."]);
+    server.model.push_text(&["The training is done."]);
+    let ran = client.run(&["run", "Train it", "--session", &chat.session_id], "/approve once\n").await;
+    assert_eq!(ran.code, Some(0), "{}", ran.notices);
+    assert_eq!(ran.output.trim(), "The training is done.", "{}", ran.notices);
+    assert!(ran.notices.contains("Waiting for work in the background"), "{}", ran.notices);
+}

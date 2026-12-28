@@ -88,7 +88,8 @@ pub(super) async fn turn(
         tokio::select! {
             biased;
             () = ctrl_c.pressed() => {
-                if output.stopped { return Err(Error::interrupted()); }
+                // Once the run has ended only its background work is left, which the server goes on with.
+                if output.stopped || output.terminal.is_some() { return Err(Error::interrupted()); }
                 output.stopped = true;
                 approvals.clear();
                 if let Some(run) = &output.run {
@@ -148,13 +149,14 @@ pub(super) async fn turn(
                         if output.wake.continues(&data["input_ids"]) {
                             // The server's automatic continuation: follow it as the same task.
                             output.run = Some(string(data,"run_id"));
-                            output.wake.resumed();
+                            output.wake.resumed(&data["input_ids"]);
                             output.terminal = None;
                         } else if output.run.is_some() {
                             output.wake.started.push((string(data,"run_id"), data["input_ids"].clone()));
                         }
                     }
                     if output.run.is_none() { continue; }
+                    if let Some(run) = &output.run { output.wake.note_work(&kind, data, run, tokio::time::Instant::now()); }
                     // Durable events carry run_id at the top level; permission events do not.
                     if let Some(run) = params["run_id"].as_str().or_else(||data["run_id"].as_str()) { if Some(run) != output.run.as_deref() { continue; } }
                     if json_output { println!("{event}"); std::io::stdout().flush()?; }
@@ -187,10 +189,12 @@ pub(super) async fn turn(
                             }
                             output.wake.note_finish(data);
                             if !output.wake.finished(code == 0, tokio::time::Instant::now()) { break; }
-                            if let Some(run) = output.wake.already_continued() {
+                            if let Some((run, inputs)) = output.wake.already_continued() {
                                 output.run = Some(run);
-                                output.wake.resumed();
+                                output.wake.resumed(&inputs);
                                 output.terminal = None;
+                            } else if output.wake.waits_for_work() {
+                                eprintln!("Waiting for work in the background; Ctrl+C leaves it running.");
                             }
                         }
                         "error" if data["terminal"] == true => return Err(Error::client("Terminal server error")),

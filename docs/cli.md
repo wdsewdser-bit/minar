@@ -137,7 +137,7 @@ harness run "Summarize the open changes" --json --no-stream
 Without `--json` the last answer goes to standard output. Progress, approvals and warnings go to standard error.
 
 The command follows the task to its end. When the server continues it by itself, in a new context window or because a background job reports back, the
-command waits for that too.
+command waits for that too. Ctrl+C while it only waits ends the command and leaves the job running.
 
 An approval request waits for `/approve once`, `/approve always` or `/approve reject` on standard input. When standard input is closed, the request is
 rejected, so a script never hangs. To run without questions, create the session with a fitting policy first (see [`session`](#harness-session)).
