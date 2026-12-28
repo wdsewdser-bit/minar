@@ -16,6 +16,8 @@ pub(super) struct Shown {
     lines: HashSet<u64>,
     /// Whether a result has gone out as pictures.
     pub(super) pictures: bool,
+    /// The rules for reading pictures that the window already holds.
+    rules: HashSet<&'static str>,
 }
 
 impl Shown {
@@ -24,6 +26,16 @@ impl Shown {
         if self.window.as_deref() != window {
             *self = Self { window: window.map(str::to_owned), ..Self::default() };
         }
+    }
+
+    /// Takes in the rules for the pictures of a result, and returns those that the window does not hold yet.
+    pub(super) fn new_rules(&mut self, mut rules: Vec<&'static str>) -> Vec<&'static str> {
+        self.pictures = true;
+        // Without a known window, the model may have lost what an earlier result said.
+        if self.window.is_some() {
+            rules.retain(|rule| self.rules.insert(rule));
+        }
+        rules
     }
 
     /// Takes in a result, and returns how many of its lines stand in passages that the window already holds.

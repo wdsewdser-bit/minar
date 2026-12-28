@@ -28,10 +28,18 @@ const RED_ON_YELLOW: u8 = 10;
 const YELLOW: u8 = 13;
 
 pub(crate) struct Drawn {
-    /// How to read the pictures, and the text of the numbered pieces.
-    pub legend: String,
+    /// How to read the pictures. Each rule holds for all pictures, so a window needs it once.
+    pub rules: Vec<&'static str>,
+    /// The text of the numbered pieces, each on a line of its own.
+    pub pieces: String,
     /// PNG files.
     pub pages: Vec<Vec<u8>>,
+}
+
+impl Drawn {
+    pub fn legend(&self) -> String {
+        self.rules.join(" ") + &self.pieces
+    }
 }
 
 /// `None`: the text is short, or as pictures it would not cost much less.
@@ -45,13 +53,14 @@ pub(crate) fn draw(text: &str) -> Option<Drawn> {
     for line in text.lines() {
         canvas.line(line.trim_end(), &mut pieces);
     }
-    let legend = legend(text, &pieces);
+    let mut drawn = Drawn { rules: rules(text, &pieces), pieces: pieces.list(), pages: Vec::new() };
     let pages: Vec<_> = canvas.rows.chunks(PAGE_LINES * LINE).collect();
     let pictures: usize = pages.iter().map(|rows| WIDTH.div_ceil(28) * (rows.len() + 2 * MARGIN).div_ceil(28)).sum();
-    if pictures as f64 + tokens(&legend) > cost * MAX_SHARE {
+    if pictures as f64 + tokens(&drawn.legend()) > cost * MAX_SHARE {
         return None;
     }
-    Some(Drawn { legend, pages: pages.into_iter().map(png).collect() })
+    drawn.pages = pages.into_iter().map(png).collect();
+    Some(drawn)
 }
 
 /// What Claude counts for a text, from the measured price of each kind of character.
@@ -75,26 +84,24 @@ fn is_full_width_mark(c: char) -> bool {
     matches!(c, '\u{ff01}'..='\u{ff5e}')
 }
 
-fn legend(text: &str, pieces: &Pieces) -> String {
-    let mut legend = "A grey ¶ ends a line, and long lines wrap at the edge. Every mark belongs to the text, also the \
-        backticks around a word and a comma at the end of a line."
-        .to_owned();
+fn rules(text: &str, pieces: &Pieces) -> Vec<&'static str> {
+    let mut rules = vec![
+        "A grey ¶ ends a line, and long lines wrap at the edge. Every mark belongs to the text, also the backticks \
+         around a word and a comma at the end of a line.",
+    ];
     if text.contains('\t') {
-        legend.push_str(" A grey → is a tab.");
+        rules.push("A grey → is a tab.");
     }
     if text.contains(is_full_width_mark) {
-        legend.push_str(" Full-width marks (，：；（）！？) are blue, ASCII ones are black.");
+        rules.push("Full-width marks (，：；（）！？) are blue, ASCII ones are black.");
     }
     if !pieces.texts.is_empty() {
-        legend.push_str(
-            " A red number ‹3› on yellow stands for a piece of the text that is given here: read the piece in its \
+        rules.push(
+            "A red number ‹3› on yellow stands for a piece of the text that is given here: read the piece in its \
              place, never the number.",
         );
-        for (i, piece) in pieces.texts.iter().enumerate() {
-            legend.push_str(&format!("\n‹{}›{piece}", i + 1));
-        }
     }
-    legend
+    rules
 }
 
 /// The pieces that a model misreads in a picture, or that no glyph exists for. Equal ones have the same number.
@@ -110,6 +117,10 @@ impl Pieces {
             self.texts.push(piece.to_owned());
             self.texts.len()
         })
+    }
+
+    fn list(&self) -> String {
+        self.texts.iter().enumerate().map(|(i, piece)| format!("\n‹{}›{piece}", i + 1)).collect()
     }
 }
 

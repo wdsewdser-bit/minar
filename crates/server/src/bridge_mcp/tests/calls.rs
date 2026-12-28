@@ -172,6 +172,39 @@ async fn a_large_result_goes_as_pictures_only_where_the_model_reads_them() {
 }
 
 #[tokio::test]
+async fn a_window_gets_each_rule_for_reading_pictures_once() {
+    let srv = BridgeMcpServer::new();
+    srv.register_session("s", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
+    srv.set_text_pictures("s", true);
+    let note = |window: Option<&'static str>, line: &'static str| {
+        let reg = srv.inner.sessions.lock().unwrap().get("s").unwrap().clone();
+        let result = ToolExecResult::ok_readonly(json!({"ok":true,"logs":vec![line; 400]}).to_string());
+        async move {
+            let blocks = call::model_content(&reg, "run_code", &result, window, None).await;
+            assert_eq!(blocks[1]["type"], "image");
+            blocks[0]["text"].as_str().unwrap().to_owned()
+        }
+    };
+    let (plain, wide) = ("let total = first + second;", "合计，let total = first + second; `已完成`");
+    let first = note(Some("one"), plain).await;
+    assert!(first.contains("many steps later. A grey ¶") && !first.contains("blue"));
+    assert_eq!(note(Some("one"), plain).await, "The pictures below are the text of this result.");
+    let new = note(Some("one"), wide).await;
+    assert!(
+        new.contains("are blue") && new.contains("never the number.\n‹1›`已完成`") && !new.contains("grey"),
+        "{new}"
+    );
+    let pieces = note(Some("one"), wide).await;
+    assert_eq!(
+        pieces, "The pictures below are the text of this result.\n‹1›`已完成`",
+        "the pieces belong to the result"
+    );
+    assert_eq!(note(Some("two"), plain).await, first, "a new window");
+    assert_eq!(note(None, plain).await, first);
+    assert_eq!(note(None, plain).await, first, "the window is not known");
+}
+
+#[tokio::test]
 async fn a_result_that_the_window_already_holds_comes_whole_and_with_a_note() {
     let srv = BridgeMcpServer::new();
     srv.register_session("s", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();

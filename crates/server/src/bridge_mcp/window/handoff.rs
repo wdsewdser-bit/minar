@@ -493,7 +493,7 @@ impl WindowTurn {
             if let Some(drawn) = drawn.await.map_err(|e| e.to_string())? {
                 tower = format!("{kept}\n{OVERVIEW_IN_PICTURES}");
                 packet.actions = json!("in the pictures");
-                pictures.push(json!({"type":"text","text":format!("{OVERVIEW_LABEL} {}", drawn.legend)}));
+                pictures.push(json!({"type":"text","text":format!("{OVERVIEW_LABEL} {}", drawn.legend())}));
                 pictures.extend(drawn.pages.iter().map(|page| {
                     let data = harness_providers::encode_base64(page);
                     json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}})

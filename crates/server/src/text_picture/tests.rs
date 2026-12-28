@@ -20,13 +20,13 @@ fn a_large_text_becomes_pages_and_a_short_one_stays_text() {
     assert_eq!((width, height, raw.len()), (1568, 728, 728 * 785));
     let (_, last, _) = pixels(&drawn.pages[2]);
     assert!(last < 728, "the last page ends below its text");
-    assert!(!drawn.legend.contains('‹') && !drawn.legend.contains("blue") && !drawn.legend.contains("tab"));
+    assert!(!drawn.legend().contains('‹') && !drawn.legend().contains("blue") && !drawn.legend().contains("tab"));
 }
 
 #[test]
 fn what_is_easy_to_misread_goes_along_as_text() {
     let text = "开关 `自动记错笔记` 已打开，见 config（默认）；完成 😀👍 然后, 结束 ```\n".repeat(80);
-    let legend = draw(&text).unwrap().legend;
+    let legend = draw(&text).unwrap().legend();
     for piece in ["‹1›`自动记错笔记`\n", "›g（\n", "›😀👍\n", "›后,\n", "›```"] {
         assert!(legend.contains(piece), "{piece} in {legend}");
     }
@@ -57,7 +57,7 @@ fn every_common_character_has_a_glyph() {
 fn pictures_of_a_file() {
     let (from, to) = (std::env::var("TEXT_PICTURE_IN").unwrap(), std::env::var("TEXT_PICTURE_OUT").unwrap());
     let drawn = draw(&std::fs::read_to_string(from).unwrap()).unwrap();
-    std::fs::write(format!("{to}/legend.txt"), &drawn.legend).unwrap();
+    std::fs::write(format!("{to}/legend.txt"), drawn.legend()).unwrap();
     for (i, page) in drawn.pages.iter().enumerate() {
         std::fs::write(format!("{to}/page{i}.png"), page).unwrap();
     }
