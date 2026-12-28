@@ -66,12 +66,13 @@ function validTag(value) {
 
 function featureSnapshot(raw) {
   if (!isRecord(raw)) throw new Error("features must be an object");
-  // Session features are public flag names and primitive values, never full
+  // Session features are public flag names, primitive values and names of models, never full
   // session settings, credentials, prompt contents or arbitrary metadata.
   if (
     !Object.entries(raw).every(
       ([k, v]) =>
-        /^[a-z][a-z0-9_]{0,63}$/.test(k) && (typeof v === "boolean" || integer(v) || validTag(v) || v === null),
+        /^[a-z][a-z0-9_]{0,63}$/.test(k) &&
+        (typeof v === "boolean" || integer(v) || validTag(v) || v === null || (Array.isArray(v) && v.every(validTag))),
     )
   ) {
     throw new Error("unsupported feature metadata");

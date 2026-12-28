@@ -18,6 +18,7 @@ export interface FeatureSource {
 const VALUE_LABELS: ReadonlyArray<readonly [key: keyof HarnessFeatures, label: string]> = [
   ["anti_slump_mode", t("How the low tier gets help")],
   ["tool_surface_mode", t("Tool surface")],
+  ["text_picture_models", t("Models that get pictures")],
   ["image_ttl_turns", t("Turns whose images are kept")],
   ["handoff_soft_remind_percent", t("Reminder before a new window")],
   ["handoff_force_percent", t("Automatic new window")],

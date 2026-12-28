@@ -1,4 +1,4 @@
-<!-- source: CHANGELOG.md e436750617c2 -->
+<!-- source: CHANGELOG.md 57f326b623dd -->
 
 [English](CHANGELOG.md)
 
@@ -7,6 +7,10 @@
 这里列出 Minar 每个版本的变化，最新的在最前面。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。
 
 ## 未发布
+
+### 新增
+
+- 实验功能，默认关闭：大段结果和新窗口的概要改用图片发给模型，花费不到文字的一半。在我们的两道题里，Opus 5.6 分别省了约 15% 和 37%，得分基本持平。对哪些模型生效可以自己选，默认是 Opus 5.6 和 Sonnet 5.6。目前只支持 Claude 订阅。
 
 ### 变更
 

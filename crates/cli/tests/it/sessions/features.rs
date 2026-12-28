@@ -12,7 +12,7 @@ use super::{chat_with, request_of, tool_outputs};
 use crate::support::{command, Chat, TestServer};
 
 /// Where the behaviour of each feature is tested, here with both values.
-const TESTED: [(&str, &str); 22] = [
+const TESTED: [(&str, &str); 23] = [
     ("agy_resident", "settings_that_a_component_behind_the_server_reads_are_kept"),
     ("anti_slump_mode", "anti_slump.rs"),
     ("enable_anti_slump", "anti_slump.rs"),
@@ -34,6 +34,7 @@ const TESTED: [(&str, &str); 22] = [
     ("handoff_soft_remind_percent", "settings_that_a_component_behind_the_server_reads_are_kept"),
     ("image_ttl_turns", "settings_that_a_component_behind_the_server_reads_are_kept"),
     ("soft_gate", "a_large_read_comes_with_a_hint_only_when_that_is_on"),
+    ("text_picture_models", "only_the_chosen_models_get_pictures in harness-types"),
     ("tool_surface_mode", "the_tool_surface_offers_exactly_these_tools"),
 ];
 

@@ -1,5 +1,7 @@
 //! The settings a session runs with, and their presets.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -123,10 +125,14 @@ pub struct HarnessFeatures {
     /// rewrites (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_numbered_experience")]
     pub numbered_experience: bool,
-    /// The newest Claude models get large results and the overview at the start of a window as pictures, which cost less
-    /// (default off).
+    /// The models of `text_picture_models` get large results and the overview at the start of a window as pictures,
+    /// which cost less (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_text_pictures")]
     pub text_pictures: bool,
+    /// The models that get text as pictures. By default the ones that read them reliably: others copy the line
+    /// beside the right one, or make up digits.
+    #[serde(default = "default_text_picture_models")]
+    pub text_picture_models: BTreeSet<String>,
     /// Enable Tier 2 compile/typecheck silent preflight (requires enable_silent_preflight, default off).
     #[serde(default)]
     pub enable_tier2_preflight: bool,
@@ -174,6 +180,7 @@ impl HarnessFeatures {
             object_object_hint: false,
             numbered_experience: false,
             text_pictures: false,
+            text_picture_models: default_text_picture_models(),
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
             handoff_soft_remind_percent: None,
@@ -212,6 +219,7 @@ impl HarnessFeatures {
             object_object_hint: false,
             numbered_experience: false,
             text_pictures: false,
+            text_picture_models: default_text_picture_models(),
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
             handoff_soft_remind_percent: None,
@@ -250,6 +258,7 @@ impl HarnessFeatures {
             object_object_hint: false,
             numbered_experience: false,
             text_pictures: false,
+            text_picture_models: default_text_picture_models(),
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
             handoff_soft_remind_percent: None,
@@ -300,6 +309,12 @@ impl HarnessFeatures {
         *self = serde_json::from_value(Value::Object(mine)).expect("merged features stay valid");
     }
 
+    /// Whether a model gets large texts as pictures. The names of a model with a larger window (`[1m]`) and of a dated
+    /// release are names of the same model.
+    pub fn sends_pictures_to(&self, model: &str) -> bool {
+        self.text_pictures && self.text_picture_models.iter().any(|chosen| base_model(chosen) == base_model(model))
+    }
+
     /// Whether the window of a running turn may change. Otherwise the next window begins with the next turn.
     pub fn changes_window_in_turn(&self) -> bool {
         self.enable_skeletal_handoff && self.enable_in_turn_handoff
@@ -318,6 +333,18 @@ impl HarnessFeatures {
 impl Default for HarnessFeatures {
     fn default() -> Self {
         Self::ultra_saver()
+    }
+}
+
+pub fn default_text_picture_models() -> BTreeSet<String> {
+    ["claude-opus-5-6", "claude-sonnet-5-6"].map(String::from).into()
+}
+
+fn base_model(id: &str) -> &str {
+    let id = id.split('[').next().unwrap_or(id);
+    match id.rsplit_once('-') {
+        Some((base, date)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => id,
     }
 }
 

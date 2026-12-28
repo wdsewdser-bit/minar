@@ -180,8 +180,7 @@ impl Step {
         let features = plan.store.as_ref().and_then(|store| session_features(store, &self.ids.session).ok().flatten());
         let pictures = visible
             && plan.channel.is_claude()
-            && features.is_some_and(|features| features.text_pictures)
-            && crate::text_picture::is_read_by(&request.model_id);
+            && features.is_some_and(|features| features.sends_pictures_to(&request.model_id));
         plan.bridge_mcp.set_text_pictures(&self.ids.session, pictures);
     }
 

@@ -6,6 +6,10 @@ This file lists what changed in each version of Minar, the newest first. The for
 
 ## Unreleased
 
+### Added
+
+- Experiment, off by default: large results and the overview of a new context window go to the model as pictures, which costs less than half of the text. In our two tasks this made Opus 5.6 about 15 and 37 percent cheaper with nearly the same score. You choose the models it applies to; at first these are Opus 5.6 and Sonnet 5.6. Works with the Claude subscription only.
+
 ### Changed
 
 - ChatGPT: answers start sooner, above all in long conversations. Minar keeps a connection open and only sends what is new, and an answer no longer waits for the summary of the thinking.

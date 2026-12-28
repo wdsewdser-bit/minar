@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { displayAutomationName } from "../../src/features/automations/automationName.ts";
 import { FEATURE_FLAGS_META } from "../../src/features/settings/featureMeta.ts";
 import { PRESET_FEATURES } from "../../src/state/features.ts";
+import type { ModelPoolItem } from "../../src/types.ts";
 import { htmlOf } from "../helpers/html.ts";
 import { ssrServer } from "../helpers/viteServer.ts";
 
@@ -82,6 +83,23 @@ test("every section shows its cards", () => {
   const featuresHtml = htmlOf(() => Settings({ ...baseProps, section: "features" }));
   for (const flag of FEATURE_FLAGS_META)
     assert.ok((featuresHtml + advancedHtml).includes(flag.about.replaceAll("<", "&lt;")), `${flag.key} is explained`);
+
+  const withPictures = (text_pictures: boolean) =>
+    htmlOf(() =>
+      Settings({
+        ...baseProps,
+        section: "advanced",
+        features: { ...PRESET_FEATURES.ultra_saver, text_pictures },
+        availableModels: [
+          { provider_id: "claude-bridge", model_id: "claude-haiku-5-5[1m]" },
+          { provider_id: "other", model_id: "some-model" },
+        ] as ModelPoolItem[],
+      }),
+    );
+  assert.ok(!withPictures(false).includes("Models that get pictures"), "asked only when pictures are on");
+  const boxes = withPictures(true).match(/<input[^>]*type="checkbox"[^>]*>[^<]*/g) ?? [];
+  assert.equal(boxes.length, 3, "the models of the Claude bridge and the chosen ones");
+  assert.equal(boxes.filter((box) => / checked/.test(box)).length, 2);
 
   const decisionHtml = htmlOf(() => Settings({ ...baseProps, section: "decision" }));
   assert.ok(decisionHtml.includes("Scheduled tasks"));

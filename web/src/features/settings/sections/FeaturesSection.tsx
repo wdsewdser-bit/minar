@@ -1,11 +1,12 @@
-import { For, type JSX, Show } from "solid-js";
+import { createMemo, For, type JSX, Show } from "solid-js";
 import { LoadError } from "../../../components/LoadError.tsx";
 import { Select } from "../../../components/Select.tsx";
 import { NumberRow, SettingsCard, SettingsRow } from "../../../components/SettingsCard.tsx";
 import { Toggle } from "../../../components/Toggle.tsx";
 import { t } from "../../../i18n/translate.ts";
 import { validateHandoffThresholds } from "../../../state/features.ts";
-import type { HarnessFeatures } from "../../../types.ts";
+import type { HarnessFeatures, ModelPoolItem } from "../../../types.ts";
+import { modelLabel } from "../../providers/providerStatus.ts";
 import { CacheKeepaliveCard } from "../cards/CacheKeepaliveCard.tsx";
 import type { FeatureDraft } from "../drafts/createFeatureDraft.ts";
 import type { KeepaliveDraft } from "../drafts/createKeepaliveDraft.ts";
@@ -25,6 +26,7 @@ export interface FeaturesSectionProps extends CardProps {
   maxOutput: TokenLimitDraft;
   overrides: SessionOverrideDraft;
   keepalive: KeepaliveDraft;
+  models: ModelPoolItem[];
   saving: boolean;
 }
 
@@ -34,7 +36,7 @@ const OTHER_ROWS: Record<FeatureCategory, readonly SettingsRowId[]> = {
   tooling: ["tool_surface_mode"],
   routing: ["anti_slump_mode"],
   subagents: ["session_subagents"],
-  experimental: [],
+  experimental: ["text_picture_models"],
 };
 
 const flagsOf = (category: FeatureCategory, query: string) =>
@@ -289,6 +291,45 @@ function RoutingCard(props: CardProps) {
   );
 }
 
+/** The models that get large texts as pictures. Only the Claude bridge can send them. */
+function PictureModels(props: { features: FeatureDraft; models: ModelPoolItem[] }) {
+  const chosen = () => props.features.current().text_picture_models;
+  // A larger window (`[1m]`) and a dated release are the same model.
+  const names = createMemo(() => {
+    const offered = props.models.filter((model) => model.provider_id === "claude-bridge");
+    return [...new Set([...offered.map((model) => model.model_id.replace(/(-\d{8})?(\[.*)?$/, "")), ...chosen()])];
+  });
+  const choose = (name: string, on: boolean) => {
+    const others = chosen().filter((other) => other !== name);
+    props.features.edit({ text_picture_models: on ? [...others, name].sort() : others });
+  };
+  return (
+    <SettingsRow
+      stack
+      title={t("Models that get pictures")}
+      desc={t(
+        "Opus 5.6 and Sonnet 5.6 read the pictures reliably. Others may mix up lines and digits, so choose them only to try it.",
+      )}
+    >
+      <div class="settings-checks" role="group" aria-label={t("Models that get pictures")}>
+        <For each={names()}>
+          {(name) => (
+            <label>
+              <input
+                type="checkbox"
+                checked={chosen().includes(name)}
+                disabled={props.features.unsupported()}
+                onChange={(e) => choose(name, e.currentTarget.checked)}
+              />
+              {modelLabel(name, props.models, "claude-bridge")}
+            </label>
+          )}
+        </For>
+      </div>
+    </SettingsRow>
+  );
+}
+
 function SessionOverrides(props: { overrides: SessionOverrideDraft; locked: boolean }) {
   const { session, flags, loading, failed, retry, edit } = props.overrides;
   return (
@@ -348,6 +389,8 @@ function FeatureFacts(props: { features: FeatureDraft }) {
         <dd>{features().anti_slump_mode ?? "subagent"}</dd>
         <dt>tool_surface_mode</dt>
         <dd>{features().tool_surface_mode}</dd>
+        <dt>text_picture_models</dt>
+        <dd>{features().text_picture_models.join(", ")}</dd>
         <dt>image_ttl_turns</dt>
         <dd>{String(features().image_ttl_turns)}</dd>
         <dt>handoff_soft_remind_percent</dt>
@@ -391,6 +434,9 @@ export function FeaturesSection(props: FeaturesSectionProps) {
       </Show>
       <FeatureCard category="experimental" query={props.query}>
         <FlagRows {...props} category="experimental" />
+        <Show when={props.features.current().text_pictures && showsRow(props.query, "text_picture_models")}>
+          <PictureModels features={props.features} models={props.models} />
+        </Show>
       </FeatureCard>
       <FeatureFacts features={props.features} />
     </div>

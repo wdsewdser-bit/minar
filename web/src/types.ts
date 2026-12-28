@@ -43,6 +43,7 @@ export interface HarnessFeatures {
   object_object_hint: boolean;
   numbered_experience: boolean;
   text_pictures: boolean;
+  text_picture_models: string[];
   image_ttl_turns: number;
   handoff_soft_remind_percent: number | null;
   handoff_force_percent: number | null;

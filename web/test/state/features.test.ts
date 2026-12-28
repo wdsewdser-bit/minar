@@ -176,3 +176,14 @@ test("thresholds are checked, and going back to automatic sends null", () => {
   assert.ok(validateHandoffThresholds(5, 90) !== null);
   assert.ok(validateHandoffThresholds(70, 100) !== null);
 });
+
+test("the models that get pictures are compared by their names", () => {
+  const saved = normalizeFeatures({});
+  assert.deepEqual(
+    featureSaveRequest(saved, normalizeFeatures({ text_picture_models: [...saved.text_picture_models] }), null),
+    null,
+  );
+  const none = { ...saved, text_picture_models: [] };
+  assert.deepEqual(featureSaveRequest(saved, none, null), { kind: "patch", patch: { text_picture_models: [] } });
+  assert.equal(detectPreset(none), null);
+});

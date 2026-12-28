@@ -32,6 +32,12 @@ function jsonValue(rust: string): unknown {
   if (rust === "None") return null;
   const constant = features.match(new RegExp(`const ${rust}: \\w+ = (\\d+);`));
   if (constant) return Number(constant[1]);
+  const list = rust.match(/^(\w+)\(\)$/)?.[1];
+  if (list) {
+    const body = features.split(`fn ${list}() -> BTreeSet<String> {`)[1]?.split(/^}/m)[0];
+    assert.ok(body, rust);
+    return Array.from(body.matchAll(/"([^"]+)"/g), (m) => m[1]);
+  }
   // An enum: AntiSlumpMode::Subagent is "subagent", ToolSurfaceMode::Compact2 is "compact_2".
   const variant = rust.match(/^\w+::(\w+)$/)?.[1];
   assert.ok(variant, rust);
@@ -42,7 +48,7 @@ for (const [name, preset] of Object.entries(PRESET_FEATURES)) {
   test(`the page and the server mean the same settings by the preset ${name}`, () => {
     const body = features.split(`pub fn ${name}() -> Self {`)[1]?.split(/^ {4}}/m)[0];
     assert.ok(body, name);
-    const values = Array.from(body.matchAll(/^ +(\w+): ([\w:]+),$/gm), (m) => [m[1], jsonValue(m[2])]);
+    const values = Array.from(body.matchAll(/^ +(\w+): ([\w:]+(?:\(\))?),$/gm), (m) => [m[1], jsonValue(m[2])]);
     assert.deepEqual(preset, Object.fromEntries(values));
   });
 }

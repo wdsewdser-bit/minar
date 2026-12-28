@@ -1,7 +1,7 @@
 import { count, t } from "../../i18n/translate.ts";
 import { errorText } from "../../lib/errors.ts";
 import type { SaveItem } from "../../lib/fieldDrafts.ts";
-import { applyPreset, normalizeFeatures } from "../../state/features.ts";
+import { applyPreset, normalizeFeatures, sameFeature } from "../../state/features.ts";
 import type { FeaturePreset, HarnessFeatures } from "../../types.ts";
 
 /** Settings that are edited as a draft and saved with the bar at the bottom of the page. */
@@ -93,7 +93,7 @@ export function featurePatch(saved: HarnessFeatures, draft: HarnessFeatures): Pa
   const d = normalizeFeatures(draft);
   const patch: Record<string, unknown> = {};
   for (const key of Object.keys(d) as Array<keyof HarnessFeatures>) {
-    if (d[key] !== s[key]) patch[key] = d[key];
+    if (!sameFeature(d, s, key)) patch[key] = d[key];
   }
   return patch as Partial<HarnessFeatures>;
 }

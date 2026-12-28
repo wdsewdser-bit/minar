@@ -680,6 +680,24 @@
   gap: 5px;
 }
 
+.settings-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+}
+
+.settings-checks label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-checks input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--ac);
+}
+
 /* System Health Overview Grid */
 .settings-health-grid {
   display: grid;

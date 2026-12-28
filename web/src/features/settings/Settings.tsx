@@ -178,6 +178,7 @@ export function Settings(props: SettingsProps) {
                 maxOutput={maxOutput}
                 overrides={overrides}
                 keepalive={keepalive}
+                models={props.availableModels}
                 saving={saving()}
               />
             </Show>

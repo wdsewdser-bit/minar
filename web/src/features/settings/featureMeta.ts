@@ -334,7 +334,7 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
     key: "text_pictures",
     name: t("Large texts as pictures"),
     about: t(
-      "The newest Claude models get large results and the overview of a new window as pictures, which costs less than half of the text. What is easy to misread goes along as text.",
+      "The chosen Claude models get large results and the overview of a new window as pictures, which costs less than half of the text. What is easy to misread goes along as text.",
     ),
     group: "experimental",
     category: "experimental",

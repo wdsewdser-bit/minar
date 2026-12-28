@@ -99,6 +99,7 @@ const ROWS = {
     t("Limits for a new window"),
     t("reminder automatic handoff_soft_remind_percent handoff_force_percent"),
   ],
+  text_picture_models: [t("Models that get pictures"), "text_picture_models text_pictures"],
   image_ttl_turns: [t("Turns that keep their images"), t("image_ttl_turns images TTL")],
   tool_surface_mode: [t("Tool surface"), "tool_surface_mode compact_2 classic_tools run_code"],
   anti_slump_mode: [t("How the low tier gets help"), t("anti-slump anti_slump_mode subagent borrow")],

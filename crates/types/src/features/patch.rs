@@ -1,5 +1,7 @@
 //! Partial changes to the settings, as the clients send them.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use super::{AntiSlumpMode, HarnessFeatures, ToolSurfaceMode};
@@ -88,6 +90,9 @@ impl HarnessFeatures {
         if let Some(v) = patch.text_pictures {
             self.text_pictures = v;
         }
+        if let Some(v) = &patch.text_picture_models {
+            self.text_picture_models = v.clone();
+        }
         if let Some(v) = patch.enable_tier2_preflight {
             self.enable_tier2_preflight = v;
         }
@@ -163,6 +168,8 @@ pub struct HarnessFeaturesPatch {
     pub numbered_experience: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_text_pictures")]
     pub text_pictures: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_picture_models: Option<BTreeSet<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_tier2_preflight: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -251,6 +258,33 @@ mod tests {
         assert!(serde_json::to_value(&features).unwrap().get(old).is_none(), "written by its new name only");
         features.apply_patch(&serde_json::from_value(json!({ old: true })).unwrap());
         assert!(features.enable_in_turn_handoff);
+    }
+
+    #[test]
+    fn only_the_chosen_models_get_pictures() {
+        let mut stored = serde_json::to_value(HarnessFeatures::default()).unwrap();
+        stored.as_object_mut().unwrap().remove("text_picture_models");
+        let mut features: HarnessFeatures = serde_json::from_value(stored).unwrap();
+        assert_eq!(features, HarnessFeatures::default(), "settings from before the choice of models");
+        assert!(!features.sends_pictures_to("claude-opus-5-6"), "off by default");
+
+        let patch = |value| serde_json::from_value::<HarnessFeaturesPatch>(value).unwrap();
+        features.apply_patch(&patch(json!({"text_pictures": true})));
+        for (model, gets) in [
+            ("claude-opus-5-6", true),
+            ("claude-opus-5-6[1m]", true),
+            ("claude-sonnet-5-6-20261130", true),
+            ("claude-opus-5", false),
+            ("claude-haiku-5-5", false),
+        ] {
+            assert_eq!(features.sends_pictures_to(model), gets, "{model}");
+        }
+
+        features.apply_patch(&patch(json!({"text_picture_models": ["claude-haiku-5-5"]})));
+        assert!(features.sends_pictures_to("claude-haiku-5-5-20260901"));
+        assert!(!features.sends_pictures_to("claude-opus-5-6"));
+        features.apply_patch(&patch(json!({"text_picture_models": []})));
+        assert!(!features.sends_pictures_to("claude-haiku-5-5"));
     }
 
     #[test]

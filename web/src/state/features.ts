@@ -10,6 +10,9 @@ import type {
   UltraRole,
 } from "../types.ts";
 
+/** The models that read text in pictures reliably. */
+const PICTURE_MODELS = ["claude-opus-5-6", "claude-sonnet-5-6"];
+
 export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
   ultra_saver: {
     enable_browser: true,
@@ -40,6 +43,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     object_object_hint: false,
     numbered_experience: false,
     text_pictures: false,
+    text_picture_models: PICTURE_MODELS,
     image_ttl_turns: 3,
     handoff_soft_remind_percent: null,
     handoff_force_percent: null,
@@ -74,6 +78,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     object_object_hint: false,
     numbered_experience: false,
     text_pictures: false,
+    text_picture_models: PICTURE_MODELS,
     image_ttl_turns: 3,
     handoff_soft_remind_percent: null,
     handoff_force_percent: null,
@@ -108,6 +113,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     object_object_hint: false,
     numbered_experience: false,
     text_pictures: false,
+    text_picture_models: PICTURE_MODELS,
     image_ttl_turns: 3,
     handoff_soft_remind_percent: null,
     handoff_force_percent: null,
@@ -161,12 +167,17 @@ export function normalizeFeatures(raw: Partial<HarnessFeatures>): HarnessFeature
     object_object_hint: raw.object_object_hint ?? false,
     numbered_experience: raw.numbered_experience ?? false,
     text_pictures: raw.text_pictures ?? false,
+    text_picture_models: raw.text_picture_models ?? PICTURE_MODELS,
     image_ttl_turns: imageTtl,
     handoff_soft_remind_percent: softRemind,
     handoff_force_percent: forcePercent,
     tool_surface_mode: raw.tool_surface_mode ?? "compact_2",
   };
 }
+
+/** Whether a feature has the same value in both. The server keeps the names of a list in order. */
+export const sameFeature = (a: HarnessFeatures, b: HarnessFeatures, key: keyof HarnessFeatures): boolean =>
+  String(a[key]) === String(b[key]);
 
 export function applyPreset(preset: FeaturePreset): HarnessFeatures {
   return { ...PRESET_FEATURES[preset] };
@@ -176,7 +187,7 @@ export function detectPreset(features: HarnessFeatures): FeaturePreset | null {
   const norm = normalizeFeatures(features);
   for (const preset of ["ultra_saver", "balanced", "vanilla_classic"] as FeaturePreset[]) {
     const ref = PRESET_FEATURES[preset];
-    const allMatch = (Object.keys(ref) as (keyof HarnessFeatures)[]).every((k) => norm[k] === ref[k]);
+    const allMatch = (Object.keys(ref) as (keyof HarnessFeatures)[]).every((k) => sameFeature(norm, ref, k));
     if (allMatch) return preset;
   }
   return null;

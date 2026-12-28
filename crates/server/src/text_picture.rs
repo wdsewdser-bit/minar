@@ -27,11 +27,6 @@ const GREY: u8 = 7;
 const RED_ON_YELLOW: u8 = 10;
 const YELLOW: u8 = 13;
 
-/// The other models copy the line beside the right one, or make up digits.
-pub(crate) fn is_read_by(model: &str) -> bool {
-    model.contains("opus-5-6") || model.contains("sonnet-5-6")
-}
-
 pub(crate) struct Drawn {
     /// How to read the pictures, and the text of the numbered pieces.
     pub legend: String,
