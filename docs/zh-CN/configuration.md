@@ -1,4 +1,4 @@
-<!-- source: docs/configuration.md 5bc20a9349ad -->
+<!-- source: docs/configuration.md 09a77918a5ee -->
 
 [English](../configuration.md)
 
@@ -60,7 +60,7 @@
 | `object_object_hint`<br>`脚本对象序列化提示` | 脚本输出里反复出现 `[object Object]` 时给出提示。在我们的评测里没有好处 |
 | `numbered_experience`<br>`经验逐条编号保存` | 带进新窗口的工作经验逐条编号、原样保存，不再由模型每次整段重写 |
 | `text_pictures`<br>`大段文字画成图片` | 把大段工具结果和换窗概要画成图片。Claude 看图的花费不到文字的一半，GPT 约为三分之二；Gemini 每张图价格固定，所以只画长文本。容易看错的部分仍附文字。每个能收图的通道都生效，接口拒收图片时自动改发文字 |
-| `program_pictures`<br>`写过的程序也画成图片` | 实验选项，默认关。开启 `text_pictures` 时，所选模型写给 `run_code` 的 5,000 个字符以上的程序也会在下一次请求读到它之前画成图片，放在运行输出的上方；历史里保留文字。结果出错的程序保持文字。Claude 订阅（Agent SDK）通道需要开启轮内换窗；交互式 Claude CLI、其命令行备用通道、Codex 和 AGY 自己保存历史，保持原样 |
+| `program_pictures`<br>`写过的程序也画成图片` | 实验选项，默认关；目前在长任务里还没测出明显省钱。开启 `text_pictures` 时，所选模型写给 `run_code` 的 5,000 个字符以上的程序也会在下一次请求读到它之前画成图片，放在运行输出的上方；历史里保留文字。结果出错的程序保持文字。Claude 订阅（Agent SDK）通道需要开启轮内换窗；交互式 Claude CLI、其命令行备用通道、Codex 和 AGY 自己保存历史，保持原样 |
 | `text_picture_models`<br>`使用图片的模型` | `text_pictures` 对哪些模型生效，默认 `claude-opus-5-6` 和 `claude-sonnet-5-6`。其他模型看图可能串行、认错数字 |
 
 ## `config.json`
