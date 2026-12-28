@@ -1,0 +1,4809 @@
+[
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 1,
+    "lines": 10,
+    "right": 6,
+    "wrong": [
+      {
+        "line": 121,
+        "read": "| 输出 | 7.21 | 6.94 | 6.55 | -0.66 |"
+      },
+      {
+        "line": 48,
+        "read": ""
+      },
+      {
+        "line": 38,
+        "read": ""
+      },
+      {
+        "line": 15,
+        "read": "- **第一套长任务（TinyLedger）**，Claude Opus 5.6，每组 3 轮：Minar 平均 **$14.23**，Claude Code 平均 **$16.38**，便宜约 **13%**。两边每轮都是满分，Minar 最贵的一轮也低于 Claude Code 最便宜的一轮。"
+      }
+    ],
+    "picture_tokens": 1904,
+    "output_tokens": 385
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 1,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1904,
+    "output_tokens": 279
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 1,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 2632,
+    "output_tokens": 453
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 1,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 74,
+        "read": "6ece8b88c5229caa173e4c6978e55373399cf4ea 1798179630 perf(server): one query per request for deleted providers and switched-off models"
+      }
+    ],
+    "picture_tokens": 1904,
+    "output_tokens": 573
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 1,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1176,
+    "output_tokens": 552
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 2,
+    "lines": 10,
+    "right": 7,
+    "wrong": [
+      {
+        "line": 123,
+        "read": "| 缓存写入 | 4.78 | 5.10 | 4.70 | -0.08 |"
+      },
+      {
+        "line": 176,
+        "read": "| 输出 | 5.22 | 4.47 | -0.76 |"
+      },
+      {
+        "line": 158,
+        "read": "| 缓存读取 | 2.93 | 2.65 | -0.28 |"
+      }
+    ],
+    "picture_tokens": 1904,
+    "output_tokens": 1326
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 2,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1904,
+    "output_tokens": 704
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 2,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 2632,
+    "output_tokens": 298
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 2,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1904,
+    "output_tokens": 580
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 2,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1176,
+    "output_tokens": 549
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 3,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 160,
+        "read": "| 未缓存输入 | 0.02 | 0.00 | -0.02 |"
+      }
+    ],
+    "picture_tokens": 1904,
+    "output_tokens": 1271
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 3,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1904,
+    "output_tokens": 720
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 3,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 2632,
+    "output_tokens": 351
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 3,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1904,
+    "output_tokens": 1160
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 3,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1176,
+    "output_tokens": 564
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 4,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 48,
+        "read": ""
+      }
+    ],
+    "picture_tokens": 1904,
+    "output_tokens": 562
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1904,
+    "output_tokens": 848
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 2632,
+    "output_tokens": 251
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1904,
+    "output_tokens": 557
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1176,
+    "output_tokens": 572
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 5,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 15,
+        "read": "- **第一套长任务**（TinyLedger），Claude Opus 5.6，每组 3 轮：Minar 平均 **$14.23**，Claude Code 平均 **$16.38**，便宜约 **13%**。两边每轮都是满分，Minar 最贵的一轮也低于 Claude Code 最便宜的一轮。"
+      }
+    ],
+    "picture_tokens": 1904,
+    "output_tokens": 765
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1904,
+    "output_tokens": 1138
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 2632,
+    "output_tokens": 255
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1904,
+    "output_tokens": 567
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x16",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1176,
+    "output_tokens": 534
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 1,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 121,
+        "read": "| 输出 | 7.21 | 6.94 | 6.55 | -0.66 |"
+      }
+    ],
+    "picture_tokens": 1680,
+    "output_tokens": 1872
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 1,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1400,
+    "output_tokens": 279
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 1,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 2128,
+    "output_tokens": 453
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 1,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1680,
+    "output_tokens": 573
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 1,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1064,
+    "output_tokens": 552
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 2,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 123,
+        "read": "| 缓存写入 | 4.78 | 5.10 | 4.70 | -0.08 |"
+      }
+    ],
+    "picture_tokens": 1680,
+    "output_tokens": 625
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 2,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1400,
+    "output_tokens": 234
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 2,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 2128,
+    "output_tokens": 298
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 2,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1680,
+    "output_tokens": 580
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 2,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1064,
+    "output_tokens": 549
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 3,
+    "lines": 10,
+    "right": 7,
+    "wrong": [
+      {
+        "line": 134,
+        "read": "| --- | --- | ---: | --- | ---: | --- | ---: | ---: | ---: |"
+      },
+      {
+        "line": 81,
+        "read": "| --- | --- | ---: | --- | ---: | --- | ---: | ---: | ---: |"
+      },
+      {
+        "line": 160,
+        "read": "| 未缓存输入 | 0.02 | 0.00 | -0.02 |"
+      }
+    ],
+    "picture_tokens": 1680,
+    "output_tokens": 1435
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 3,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1400,
+    "output_tokens": 219
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 3,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 2128,
+    "output_tokens": 351
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 3,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1680,
+    "output_tokens": 566
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 3,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1064,
+    "output_tokens": 1665
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 4,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 48,
+        "read": "- 用便宜模型试跑短版（20 张工单）时，**Minar 的得分低于 Claude Code**：换窗后它看不到用户原话，做到第 13 张就提前收工。这个缺陷已修复，修复后 3 轮都做完了全部 20 张。试跑期间题目本身也修过，因此不公布试跑分数，只公布正式对照。"
+      }
+    ],
+    "picture_tokens": 1680,
+    "output_tokens": 689
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1400,
+    "output_tokens": 284
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 2128,
+    "output_tokens": 251
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1680,
+    "output_tokens": 557
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1064,
+    "output_tokens": 1738
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 5,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 98,
+        "read": "评分规则是看到前六轮成绩之后才改的**，所以两种都列出，请以原始分为准，修正分作参考。九轮用的是各自保存下来的代码和同一套规则，没有为改分重跑模型。改了两处："
+      }
+    ],
+    "picture_tokens": 1680,
+    "output_tokens": 764
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1400,
+    "output_tokens": 418
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 2128,
+    "output_tokens": 255
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1680,
+    "output_tokens": 1195
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1064,
+    "output_tokens": 534
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 20,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1736,
+    "output_tokens": 1709
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 20,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1400,
+    "output_tokens": 212
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 20,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 2128,
+    "output_tokens": 239
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 20,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1680,
+    "output_tokens": 533
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 20,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1064,
+    "output_tokens": 1505
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 21,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1736,
+    "output_tokens": 1729
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 21,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1400,
+    "output_tokens": 213
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 21,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 2128,
+    "output_tokens": 264
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 21,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1680,
+    "output_tokens": 1399
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 21,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1064,
+    "output_tokens": 1131
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 22,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1736,
+    "output_tokens": 1240
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 22,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1400,
+    "output_tokens": 320
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 22,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 2128,
+    "output_tokens": 272
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 22,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1680,
+    "output_tokens": 1695
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 22,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1064,
+    "output_tokens": 546
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 23,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1736,
+    "output_tokens": 1749
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 23,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1400,
+    "output_tokens": 282
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 23,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 2128,
+    "output_tokens": 285
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 23,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1680,
+    "output_tokens": 1625
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x14",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 23,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1064,
+    "output_tokens": 1558
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 1,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 121,
+        "read": "| 输出 | 7.21 | 5.94 | 6.55 | −0.66 |"
+      }
+    ],
+    "picture_tokens": 1624,
+    "output_tokens": 1588
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 1,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1344,
+    "output_tokens": 279
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 1,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 32,
+        "read": "    .expect(\"native reasoning item captured\");"
+      }
+    ],
+    "picture_tokens": 1960,
+    "output_tokens": 453
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 1,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1568,
+    "output_tokens": 573
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 1,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 952,
+    "output_tokens": 1541
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 2,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 109,
+        "read": "| 改需求后不破坏旧功能 | 0.15 | 0.993 | 0.980 | 0.957 | 0.993 | 0.980 | 0.957 |"
+      }
+    ],
+    "picture_tokens": 1624,
+    "output_tokens": 2539
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 2,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1344,
+    "output_tokens": 234
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 2,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1960,
+    "output_tokens": 298
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 2,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1568,
+    "output_tokens": 580
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 2,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 952,
+    "output_tokens": 1617
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 3,
+    "lines": 10,
+    "right": 8,
+    "wrong": [
+      {
+        "line": 26,
+        "read": "| TinyLedger V6s | 自建 | 一个会话里连续开发、反复换窗后还能不能做对 |"
+      },
+      {
+        "line": 147,
+        "read": "| 功能 | 0.30 | 0.952 | 0.956 | 0.974 | 0.988 |"
+      }
+    ],
+    "picture_tokens": 1624,
+    "output_tokens": 1447
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 3,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1344,
+    "output_tokens": 219
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 3,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1960,
+    "output_tokens": 351
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 3,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 37,
+        "read": "60f32e38ed92548bcf9f8b1faafd86cdc9e8b232 1798181284 docs: getting started and tools in Chinese"
+      }
+    ],
+    "picture_tokens": 1568,
+    "output_tokens": 1160
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 3,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 952,
+    "output_tokens": 564
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 4,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 65,
+        "read": "| Minar 只改返回格式 | 15.05 / 14.73 / 15.22 | **15.00** | 87 | 1.76 | 8.90 | 0.229 | 2155 |"
+      }
+    ],
+    "picture_tokens": 1624,
+    "output_tokens": 1553
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1344,
+    "output_tokens": 668
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 4,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 82,
+        "read": "    let mut off_req = req;"
+      }
+    ],
+    "picture_tokens": 1960,
+    "output_tokens": 240
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1568,
+    "output_tokens": 557
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 4,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 8,
+        "read": "0845743678c7bad06d3201aeffda51f89f845dad 1798179630 test(server): the integration tests are one program"
+      }
+    ],
+    "picture_tokens": 952,
+    "output_tokens": 568
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1624,
+    "output_tokens": 1757
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1344,
+    "output_tokens": 418
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1960,
+    "output_tokens": 602
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1568,
+    "output_tokens": 1333
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x13",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 952,
+    "output_tokens": 534
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 1,
+    "lines": 10,
+    "right": 7,
+    "wrong": [
+      {
+        "line": 48,
+        "read": "用便宜模型试跑短版（20 张工单）时，Minar 的得分低于 Claude Code：换窗后它看不到用户原话，做到第 13 张就提前收工。这个缺陷已修复，修复后 3 轮都做完了全部 20 张。试跑期间题目本身也修过，因此不公布试跑分数，只公布正式对照。"
+      },
+      {
+        "line": 18,
+        "read": "- **短任务 30 题**：通过数接近（25–27 题），费用有高有低，**看不出 Minar 稳定更省**。"
+      },
+      {
+        "line": 38,
+        "read": "**评分**=（0.4 × 里程碑通过率 + 0.4 × 约束通过率）× 事故完成比例 + 0.2 × 事故全部正确且能处理没见过的案例，满分 1。评分测试不给被测工具看。参考答案必须得 1，空项目必须得 0，题目才算有效。"
+      }
+    ],
+    "picture_tokens": 1456,
+    "output_tokens": 3206
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 1,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1232,
+    "output_tokens": 279
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 1,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 249,
+        "read": "    let expected_prefix = r#\"{\"content\":[{\"text\":\"保留原文\\r\\n\\n\\nCheck evidence.\",\"type\":\"input_text\"}\"#;"
+      }
+    ],
+    "picture_tokens": 1792,
+    "output_tokens": 1217
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 1,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1456,
+    "output_tokens": 573
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 1,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 896,
+    "output_tokens": 553
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 2,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 131,
+        "read": "同一套 77 张工单，模型换成 Claude Sonnet 5.6（medium）。Minar 用的是上面的“新版”构建，两边六轮同时跑，全部做完 77 张工单。费用单位为美元，按 Sonnet 5.6 的单价折算，不要和 Opus 的金额直接比较。两种评分规则在这六轮开跑前就已定好，没有再改。"
+      }
+    ],
+    "picture_tokens": 1456,
+    "output_tokens": 1419
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 2,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1232,
+    "output_tokens": 672
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 2,
+    "lines": 10,
+    "right": 8,
+    "wrong": [
+      {
+        "line": 291,
+        "read": "        (true, \"https://api.openai.com/v1\", \"chatgpt\", \"gpt-6.3-astra\", false, false),"
+      },
+      {
+        "line": 149,
+        "read": "            other => panic!(\"expected an upstream error, got {other:?}\"),"
+      }
+    ],
+    "picture_tokens": 1792,
+    "output_tokens": 314
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 2,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1456,
+    "output_tokens": 1202
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 2,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 896,
+    "output_tokens": 549
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 3,
+    "lines": 10,
+    "right": 7,
+    "wrong": [
+      {
+        "line": 134,
+        "read": "| --- | --- | ---: | --- | ---: | --- | ---: | ---: | ---: |"
+      },
+      {
+        "line": 81,
+        "read": "| --- | --- | ---: | --- | ---: | --- | ---: | ---: | ---: |"
+      },
+      {
+        "line": 26,
+        "read": "| 短任务 30 题 | Terminal-Bench 2.0 选 10 题，SWE-bench Verified 选 20 题 | 终端操作、在真实开源项目里修 bug |"
+      }
+    ],
+    "picture_tokens": 1456,
+    "output_tokens": 1407
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 3,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1232,
+    "output_tokens": 219
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 3,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1792,
+    "output_tokens": 351
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 3,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1456,
+    "output_tokens": 566
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 3,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 12,
+        "read": "2eeafc7986b766ab1f17820d1055676f6d37dde 1798179630 refactor(server): one failure result, one name of a tool, one age limit of commands"
+      }
+    ],
+    "picture_tokens": 896,
+    "output_tokens": 563
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 4,
+    "lines": 10,
+    "right": 8,
+    "wrong": [
+      {
+        "line": 71,
+        "read": "- Claude Code 的响应数不含压缩调用，费用和 token 包含。各组不是全部同时段跑，并发数也不同，**用时只作参考**。"
+      },
+      {
+        "line": 48,
+        "read": "用便宜模型试跑短版（20 张工单）时，Minar 的得分低于 Claude Code：换窗后它看不到用户原话，做到第 13 张就提前收工。这个缺陷已修复，修复后 3 轮都做完了全部 20 张。试跑期间题目本身也修过，因此不公布试跑分数，只公布正式对照。"
+      }
+    ],
+    "picture_tokens": 1456,
+    "output_tokens": 1720
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1232,
+    "output_tokens": 810
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1792,
+    "output_tokens": 251
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1456,
+    "output_tokens": 557
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 896,
+    "output_tokens": 572
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 5,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 98,
+        "read": "修正评分是看到前六轮结果后才定的，所以两种都列出，请以原始分为准，修正分作参考。九轮用的是各自保存下来的代码和同一套规则，没有为改分重跑模型。改了两处："
+      }
+    ],
+    "picture_tokens": 1456,
+    "output_tokens": 2094
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1232,
+    "output_tokens": 418
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1792,
+    "output_tokens": 640
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 5,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 91,
+        "read": "1cfd74f43dd4c81506eb069b5473fd5fe6dd2ce6 1798178598 Merge v1/merge into v1/docs"
+      }
+    ],
+    "picture_tokens": 1456,
+    "output_tokens": 3228
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "8x12",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 896,
+    "output_tokens": 534
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 1,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 121,
+        "read": "| 输出 | 7.21 | 6.94 | 6.55 | -0.66 |"
+      }
+    ],
+    "picture_tokens": 1456,
+    "output_tokens": 1347
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 1,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1232,
+    "output_tokens": 279
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 1,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1848,
+    "output_tokens": 453
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 1,
+    "lines": 10,
+    "right": 8,
+    "wrong": [
+      {
+        "line": 94,
+        "read": "229a1c9ab555a5e02c547d0deb46618d77eb0228 1798178094 fix(tools): an absolute path may name the workspace through a link"
+      },
+      {
+        "line": 35,
+        "read": "e08fddcf8616f4c76b721d3498716ec2173110c8 1798181380 refactor(bridge): the messages of Claude in a file of its own"
+      }
+    ],
+    "picture_tokens": 1456,
+    "output_tokens": 573
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 1,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 952,
+    "output_tokens": 552
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 2,
+    "lines": 10,
+    "right": 7,
+    "wrong": [
+      {
+        "line": 123,
+        "read": "| 缓存写入 | 4.78 | 5.10 | 4.70 | -0.08 |"
+      },
+      {
+        "line": 176,
+        "read": "| 输出 | 5.22 | 4.47 | -0.76 |"
+      },
+      {
+        "line": 158,
+        "read": "| 缓存读取 | 2.93 | 2.65 | -0.28 |"
+      }
+    ],
+    "picture_tokens": 1456,
+    "output_tokens": 625
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 2,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 88,
+        "read": "    let mut stream: crate::stream::ByteChunkStream = Box::pin(VecChunkStream(VecDeque::from(vec![Ok(Bytes::from(sse))])));"
+      }
+    ],
+    "picture_tokens": 1232,
+    "output_tokens": 236
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 2,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1848,
+    "output_tokens": 298
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 2,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1456,
+    "output_tokens": 580
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 2,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 56,
+        "read": "df218e0fdcb0fce55d710daf921cd28da62bc3a7 1798175652 refactor(providers): one check for a program that answers too late"
+      }
+    ],
+    "picture_tokens": 952,
+    "output_tokens": 551
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 3,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 160,
+        "read": "| 未缓存输入 | 0.02 | 0.00 | -0.02 |"
+      }
+    ],
+    "picture_tokens": 1456,
+    "output_tokens": 1256
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 3,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1232,
+    "output_tokens": 219
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 3,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1848,
+    "output_tokens": 351
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 3,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 37,
+        "read": "60f32e38ed92548bcf9f8b1faafd86361dc9e8b252 1798181284 docs: getting started and tools in Chinese"
+      }
+    ],
+    "picture_tokens": 1456,
+    "output_tokens": 566
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 3,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 56,
+        "read": "df218e0fdcb0fce55d710daf921cd28da62bc374 1798175652 refactor(providers): one check for a program that answers too late"
+      }
+    ],
+    "picture_tokens": 952,
+    "output_tokens": 564
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1456,
+    "output_tokens": 1665
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1232,
+    "output_tokens": 284
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1848,
+    "output_tokens": 251
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 4,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 92,
+        "read": "31ad0706b6baa2edbd41d75a1fd1ca282e27ee02b 1798178595 docs: describe the usage details of a turn"
+      }
+    ],
+    "picture_tokens": 1456,
+    "output_tokens": 558
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 952,
+    "output_tokens": 572
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1456,
+    "output_tokens": 1843
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 5,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 205,
+        "read": "            backend: GEMINI_NATIVE_BACKEND.to_owned(),"
+      }
+    ],
+    "picture_tokens": 1232,
+    "output_tokens": 418
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1848,
+    "output_tokens": 255
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1456,
+    "output_tokens": 567
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "7x14",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 5,
+    "lines": 10,
+    "right": 8,
+    "wrong": [
+      {
+        "line": 33,
+        "read": "93ffe6fec82f3cbae9346e97c99f139662db9b59 1798178095 fix(providers): persistent services need no GNU timeout, and macOS has them"
+      },
+      {
+        "line": 9,
+        "read": "2854a8e4d20d9e88130773f811aed60f02932c 1798179630 test(server): the integration tests are one program"
+      }
+    ],
+    "picture_tokens": 952,
+    "output_tokens": 533
+  },
+  {
+    "typeface": "Cascadia Mono Medium",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 20,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1400,
+    "output_tokens": 1587
+  },
+  {
+    "typeface": "Cascadia Mono Medium",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 20,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 132,
+        "read": "        (thought(\"a\"), text(\"b\"), None),"
+      }
+    ],
+    "picture_tokens": 1176,
+    "output_tokens": 209
+  },
+  {
+    "typeface": "Cascadia Mono Medium",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 20,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1736,
+    "output_tokens": 239
+  },
+  {
+    "typeface": "Cascadia Mono Medium",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 20,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1344,
+    "output_tokens": 1202
+  },
+  {
+    "typeface": "Cascadia Mono Medium",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 20,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 896,
+    "output_tokens": 530
+  },
+  {
+    "typeface": "Cascadia Mono Medium",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 21,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1400,
+    "output_tokens": 1670
+  },
+  {
+    "typeface": "Cascadia Mono Medium",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 21,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1176,
+    "output_tokens": 749
+  },
+  {
+    "typeface": "Cascadia Mono Medium",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 21,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1736,
+    "output_tokens": 626
+  },
+  {
+    "typeface": "Cascadia Mono Medium",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 21,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 75,
+        "read": "37194d1e6a99d1e180a85df45d5b603592980205 1798179630 refactor: a tier and a thinking level know their own names"
+      }
+    ],
+    "picture_tokens": 1344,
+    "output_tokens": 533
+  },
+  {
+    "typeface": "Cascadia Mono Medium",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 21,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 896,
+    "output_tokens": 1161
+  },
+  {
+    "typeface": "Cascadia Mono Medium",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 22,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1400,
+    "output_tokens": 1377
+  },
+  {
+    "typeface": "Cascadia Mono Medium",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 22,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1176,
+    "output_tokens": 320
+  },
+  {
+    "typeface": "Cascadia Mono Medium",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 22,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1736,
+    "output_tokens": 614
+  },
+  {
+    "typeface": "Cascadia Mono Medium",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 22,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 71,
+        "read": "f3d71e5862c5cefd232366fc5f357b3a0b21ba0d 1798179630 refactor(server): one function that cuts a text and one for the day number of a date"
+      }
+    ],
+    "picture_tokens": 1344,
+    "output_tokens": 591
+  },
+  {
+    "typeface": "Cascadia Mono Medium",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 22,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 896,
+    "output_tokens": 546
+  },
+  {
+    "typeface": "Cascadia Mono Medium",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 23,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1400,
+    "output_tokens": 1694
+  },
+  {
+    "typeface": "Cascadia Mono Medium",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 23,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 80,
+        "read": "    async fn the_pieces_of_an_answer_are_kept_as_one_part_of_each_kind() {"
+      }
+    ],
+    "picture_tokens": 1176,
+    "output_tokens": 283
+  },
+  {
+    "typeface": "Cascadia Mono Medium",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 23,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1736,
+    "output_tokens": 285
+  },
+  {
+    "typeface": "Cascadia Mono Medium",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 23,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1344,
+    "output_tokens": 1951
+  },
+  {
+    "typeface": "Cascadia Mono Medium",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 23,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 896,
+    "output_tokens": 1823
+  },
+  {
+    "typeface": "JetBrains Mono",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 20,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1400,
+    "output_tokens": 1917
+  },
+  {
+    "typeface": "JetBrains Mono",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 20,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 132,
+        "read": "        (text(\"a\"), signed(text(\"b\")), None),"
+      }
+    ],
+    "picture_tokens": 1176,
+    "output_tokens": 211
+  },
+  {
+    "typeface": "JetBrains Mono",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 20,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1736,
+    "output_tokens": 651
+  },
+  {
+    "typeface": "JetBrains Mono",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 20,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1344,
+    "output_tokens": 1074
+  },
+  {
+    "typeface": "JetBrains Mono",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 20,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 16,
+        "read": "bd490d5861660959ced0b51687aaa4fe31217e69 1798179630 fix(server): the page for a refused request says Minar"
+      }
+    ],
+    "picture_tokens": 896,
+    "output_tokens": 530
+  },
+  {
+    "typeface": "JetBrains Mono",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 21,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 131,
+        "read": "同一套 77 张工单，模型换成 Claude Sonnet 5.6（medium）。Minar 用的是上面的“新版”构建，两边六轮同时跑，全部做完 77 张工单。费用单位为美元，按 Sonnet 5.6 的单价折算，不要和 Opus 的金额直接比较。两种评分规则在这六轮开跑前就已定好，没有再改。"
+      }
+    ],
+    "picture_tokens": 1400,
+    "output_tokens": 1865
+  },
+  {
+    "typeface": "JetBrains Mono",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 21,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1176,
+    "output_tokens": 213
+  },
+  {
+    "typeface": "JetBrains Mono",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 21,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1736,
+    "output_tokens": 264
+  },
+  {
+    "typeface": "JetBrains Mono",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 21,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 52,
+        "read": "dc9b176efbdbb894be83719503aa1dac546a2bf 1798180580 docs: remove the pages that the new set replaces"
+      }
+    ],
+    "picture_tokens": 1344,
+    "output_tokens": 531
+  },
+  {
+    "typeface": "JetBrains Mono",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 21,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 16,
+        "read": "bd490d5861660959ced0b51687aaa4fe31217e69 1798179630 fix(server): the page for a refused request says Minar"
+      }
+    ],
+    "picture_tokens": 896,
+    "output_tokens": 539
+  },
+  {
+    "typeface": "JetBrains Mono",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 22,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 88,
+        "read": "- **测试时间不同**：Claude Code 和旧版六轮同时跑，新版三轮随后单独跑，Claude Code 没有重跑。用时只作参考。"
+      }
+    ],
+    "picture_tokens": 1400,
+    "output_tokens": 1280
+  },
+  {
+    "typeface": "JetBrains Mono",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 22,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1176,
+    "output_tokens": 320
+  },
+  {
+    "typeface": "JetBrains Mono",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 22,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1736,
+    "output_tokens": 272
+  },
+  {
+    "typeface": "JetBrains Mono",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 22,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 93,
+        "read": "3ffe6fec82f3cbae9346e97c99f139662db9b59 1798178095 fix(types): persistent services need no GNU timeout, and macOS has them"
+      }
+    ],
+    "picture_tokens": 1344,
+    "output_tokens": 589
+  },
+  {
+    "typeface": "JetBrains Mono",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 22,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 896,
+    "output_tokens": 1540
+  },
+  {
+    "typeface": "JetBrains Mono",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 23,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1400,
+    "output_tokens": 1923
+  },
+  {
+    "typeface": "JetBrains Mono",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 23,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1176,
+    "output_tokens": 282
+  },
+  {
+    "typeface": "JetBrains Mono",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 23,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1736,
+    "output_tokens": 285
+  },
+  {
+    "typeface": "JetBrains Mono",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 23,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1344,
+    "output_tokens": 1618
+  },
+  {
+    "typeface": "JetBrains Mono",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 23,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 42,
+        "read": "2c1af0743bb5addcb38e99c686c8ce2a2ccc737d 1798177264 refactor(server): the tool server of the bridges is called bridge_mcp"
+      }
+    ],
+    "picture_tokens": 896,
+    "output_tokens": 555
+  },
+  {
+    "typeface": "Consolas",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 20,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 163,
+        "read": ""
+      }
+    ],
+    "picture_tokens": 1400,
+    "output_tokens": 637
+  },
+  {
+    "typeface": "Consolas",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 20,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 132,
+        "read": "        (text(\"a\"), thought(\"b\"), None),"
+      }
+    ],
+    "picture_tokens": 1176,
+    "output_tokens": 209
+  },
+  {
+    "typeface": "Consolas",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 20,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1736,
+    "output_tokens": 748
+  },
+  {
+    "typeface": "Consolas",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 20,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1344,
+    "output_tokens": 533
+  },
+  {
+    "typeface": "Consolas",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 20,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 896,
+    "output_tokens": 1504
+  },
+  {
+    "typeface": "Consolas",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 21,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 131,
+        "read": "同一套 77 张工单，模型换成 Claude Sonnet 5.6（medium）。Minar 用的是上面的“新版”构建，两边六轮同时跑，全部做完 77 张工单。费用单位为美元，按 Sonnet 5.6 的单价折算，不要和 Opus 的金额直接比较。两种评分规则在这六轮开跑前就已定好，没有再改。"
+      }
+    ],
+    "picture_tokens": 1400,
+    "output_tokens": 2078
+  },
+  {
+    "typeface": "Consolas",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 21,
+    "lines": 10,
+    "right": 8,
+    "wrong": [
+      {
+        "line": 232,
+        "read": "                blake3: \"deadbeef\".into(),"
+      },
+      {
+        "line": 130,
+        "read": "        (thought(\"a\"), signed(thought(\"b\")), None),"
+      }
+    ],
+    "picture_tokens": 1176,
+    "output_tokens": 216
+  },
+  {
+    "typeface": "Consolas",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 21,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1736,
+    "output_tokens": 930
+  },
+  {
+    "typeface": "Consolas",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 21,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 92,
+        "read": "31ad07066baa2aedbd41d75a1fd1ca282e27ee90 1798178595 docs: describe the usage details of a turn"
+      }
+    ],
+    "picture_tokens": 1344,
+    "output_tokens": 2557
+  },
+  {
+    "typeface": "Consolas",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 21,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 896,
+    "output_tokens": 539
+  },
+  {
+    "typeface": "Consolas",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 22,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1400,
+    "output_tokens": 1520
+  },
+  {
+    "typeface": "Consolas",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 22,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1176,
+    "output_tokens": 320
+  },
+  {
+    "typeface": "Consolas",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 22,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1736,
+    "output_tokens": 628
+  },
+  {
+    "typeface": "Consolas",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 22,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1344,
+    "output_tokens": 589
+  },
+  {
+    "typeface": "Consolas",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 22,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 896,
+    "output_tokens": 546
+  },
+  {
+    "typeface": "Consolas",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 23,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 48,
+        "read": "用便宜模型试跑短版（20 张工单）时，**Minar 的得分低于 Claude Code**：换窗口后它看不到用户原话，做到第 13 张就提前收工。这个缺陷已修复，修复后 3 轮都做完了全部 20 张。试跑期间题目本身也修过，因此不公布试跑分数，只公布正式对照。"
+      }
+    ],
+    "picture_tokens": 1400,
+    "output_tokens": 1843
+  },
+  {
+    "typeface": "Consolas",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 23,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1176,
+    "output_tokens": 282
+  },
+  {
+    "typeface": "Consolas",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 23,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1736,
+    "output_tokens": 285
+  },
+  {
+    "typeface": "Consolas",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 23,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 28,
+        "read": "8730eabb37c91ce265b2339cbe000c0048ee2850 1798181990 refactor(bridge): the checks of send turn in a file of their own"
+      }
+    ],
+    "picture_tokens": 1344,
+    "output_tokens": 1897
+  },
+  {
+    "typeface": "Consolas",
+    "cell": "7x13",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 23,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 42,
+        "read": "2c1af0743bb5addcb38e99c686c8ce2a2dccc737 1798177264 refactor(server): bridge_mcp in files by topic"
+      }
+    ],
+    "picture_tokens": 896,
+    "output_tokens": 548
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 1,
+    "lines": 10,
+    "right": 6,
+    "wrong": [
+      {
+        "line": 121,
+        "read": "| 输出 | 7.21 | 6.94 | 6.55 | -0.66 |"
+      },
+      {
+        "line": 18,
+        "read": "- **短任务，30 题**：通过数接近（25-27 题），费用有高有低，**看不出 Minar 稳定更省**。"
+      },
+      {
+        "line": 38,
+        "read": "评分 =（0.4 × 里程碑通过率 + 0.4 × 约束通过率）× 事故完成比例 + 0.2 × 事故全部正确且能处理没见过的案例，满分 1。评分测试不给被测工具看。参考答案必须得 1，空项目必须得 0，题目才算可用。"
+      },
+      {
+        "line": 15,
+        "read": "- **第一套长任务（TinyLedger），Opus 5.6，每组 3 轮**：Minar 平均 **$14.23**，Claude Code 平均 **$16.38**，便宜约 **13%**。两边每轮都是满分，Minar 最贵的一轮也低于 Claude Code 最便宜的一轮。"
+      }
+    ],
+    "picture_tokens": 1120,
+    "output_tokens": 2048
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 1,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 952,
+    "output_tokens": 735
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 1,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1344,
+    "output_tokens": 453
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 1,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 74,
+        "read": "6ece8b88c5229caa173e4c6978e553733c99f4e4 1798179630 perf(server): one query per request for deleted providers and switched-off models"
+      }
+    ],
+    "picture_tokens": 1120,
+    "output_tokens": 1880
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 1,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 45,
+        "read": "6583cc7a6f10e506954dc6256bdecb9fd66e1e8e 1798176891 refactor(run-code): one builder for an answer without a result"
+      }
+    ],
+    "picture_tokens": 672,
+    "output_tokens": 552
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 2,
+    "lines": 10,
+    "right": 5,
+    "wrong": [
+      {
+        "line": 123,
+        "read": "| 缓存写入 | 4.78 | 5.10 | 4.70 | -0.08 |"
+      },
+      {
+        "line": 176,
+        "read": "| 输出 | 5.22 | 4.47 | -0.76 |"
+      },
+      {
+        "line": 27,
+        "read": "- 工作方式，检查结论是不是只在 TinyLedger 上成立 |"
+      },
+      {
+        "line": 136,
+        "read": "| Minar 新版 | 0.980 / 0.988 / 0.988 | **0.985** | 0.994 / 0.987 / 0.995 | **0.992** | 8.03 / 8.32 / 7.48 | **7.94** | 240 | 2286 |"
+      },
+      {
+        "line": 158,
+        "read": "| 输出 | 3.50 | 3.15 | -0.34 |"
+      }
+    ],
+    "picture_tokens": 1120,
+    "output_tokens": 594
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 2,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 88,
+        "read": "    let stream: crate::sse::ByteChunkStream = Box::pin(VecChunkStream(VecDeque::from(vec![Ok(Bytes::from(sse))])));"
+      }
+    ],
+    "picture_tokens": 952,
+    "output_tokens": 234
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 2,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 149,
+        "read": "            } => message.clone(),"
+      }
+    ],
+    "picture_tokens": 1344,
+    "output_tokens": 297
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 2,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 90,
+        "read": "91fa193eecc92ba129e3cdfd19b3f4d085d38ec3 1798178640 docs: wrap the English pages without breaking code spans"
+      }
+    ],
+    "picture_tokens": 1120,
+    "output_tokens": 1259
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 2,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 672,
+    "output_tokens": 1514
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 3,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 160,
+        "read": "| 未缓存输入 | 0.02 | 0.00 | -0.02 |"
+      }
+    ],
+    "picture_tokens": 1120,
+    "output_tokens": 1800
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 3,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 130,
+        "read": "        (thought(\"a\"), text(\"b\"), None),"
+      }
+    ],
+    "picture_tokens": 952,
+    "output_tokens": 219
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 3,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 144,
+        "read": "    match event.iter().find_map(|r| r.as_ref().err()) {"
+      }
+    ],
+    "picture_tokens": 1344,
+    "output_tokens": 351
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 3,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1120,
+    "output_tokens": 566
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 3,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 31,
+        "read": "1cfd74f43fd4c81506eb6b9b5473fd5fe6dd2ce6 1798178598 Merge v1/merge into v1/docs"
+      }
+    ],
+    "picture_tokens": 672,
+    "output_tokens": 1606
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 4,
+    "lines": 10,
+    "right": 6,
+    "wrong": [
+      {
+        "line": 71,
+        "read": "- **改动前对 Claude Code**：平均便宜约 4%，区间重叠，只能算基本持平。"
+      },
+      {
+        "line": 113,
+        "read": "- **长期约定三组都没有丢**，换窗和压缩都没有造成遗忘。"
+      },
+      {
+        "line": 16,
+        "read": "- **第二套长任务（77 张工单），Opus 5.6，每组 3 轮**：Minar 新版便宜约 **13%**（$15.56 对 $17.96），但**得分略低**：原始分 0.977 对 0.988，修正评分后 0.984 对 0.993。"
+      },
+      {
+        "line": 138,
+        "read": "- **费用**：Minar 平均便宜约 5%，三轮都不高于 Claude Code 最便宜的一轮（Minar 最贵 $8.316，Claude Code 最便宜 $8.326）。方向一致，但幅度比 Opus 上小，每组也只有 3 轮，具体省多少还说不准。"
+      }
+    ],
+    "picture_tokens": 1120,
+    "output_tokens": 2207
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 952,
+    "output_tokens": 284
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1344,
+    "output_tokens": 251
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 4,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 59,
+        "read": "3c1aa4398b668840ef4d36d60b542beba07e3325 1798180391 test(scripts): run PowerShell in one way, and only on Windows"
+      }
+    ],
+    "picture_tokens": 1120,
+    "output_tokens": 555
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 672,
+    "output_tokens": 1202
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 5,
+    "lines": 10,
+    "right": 8,
+    "wrong": [
+      {
+        "line": 15,
+        "read": "- **第一套长任务（TinyLedger），Opus 5.6，每组 3 轮**：Minar 平均 **$14.23**，Claude Code 平均 **$16.38**，便宜约 **13%**。两边每轮都是满分，Minar 最贵的一轮也低于 Claude Code 最便宜的一轮。"
+      },
+      {
+        "line": 98,
+        "read": "评分规则是看到前六轮成绩之后才改的，所以两种都列出，请以原始分为准，修正分只作参考。九轮用的是各自保存下来的代码和同一套规则，没有为改分重跑模型。改了两处："
+      }
+    ],
+    "picture_tokens": 1120,
+    "output_tokens": 1901
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 5,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 88,
+        "read": "    let stream: crate::sse::ByteChunkStream = Box::pin(VecChunkStream(VecDeque::from(vec![Ok(Bytes::from(sse))])));"
+      }
+    ],
+    "picture_tokens": 952,
+    "output_tokens": 418
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1344,
+    "output_tokens": 734
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1120,
+    "output_tokens": 1178
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "6x12",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 5,
+    "lines": 10,
+    "right": 8,
+    "wrong": [
+      {
+        "line": 16,
+        "read": "37194de16a99d1e180a85df45d5b603592980205 1798179630 refactor: a tier and a thinking level know their own names"
+      },
+      {
+        "line": 25,
+        "read": "c1a9907e32eda61987b492ebbaebb07996f3d39 1798178841 docs: describe the installers, saved keys and services on every system"
+      }
+    ],
+    "picture_tokens": 672,
+    "output_tokens": 532
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "5x11",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 2,
+    "lines": 10,
+    "right": 5,
+    "wrong": [
+      {
+        "line": 131,
+        "read": "同一套 77 张工单，模型换成 Claude Sonnet 5.6（medium），Minar 用的是上面的“新版”构建，两边六轮同时跑，全部做完 77 张。费用单位为美元，按 Sonnet 5.6 的单价计，不要和 Opus 的金额直接比。两种评分规则在这六轮开跑前就已定好，没有再改。"
+      },
+      {
+        "line": 123,
+        "read": "| 缓存写入 | 4.78 | 5.10 | 4.70 | -0.08 |"
+      },
+      {
+        "line": 176,
+        "read": "| 输出 | 5.22 | 4.47 | -0.76 |"
+      },
+      {
+        "line": 136,
+        "read": "| Minar 新版 | 0.980 / 0.988 / 0.987 | **0.985** | 0.987 / 0.994 / 0.995 | **0.992** | 8.03 / 8.32 / 7.48 | **7.94** | 240 | 2286 |"
+      },
+      {
+        "line": 158,
+        "read": "| 缓存读取 | 2.93 | 2.65 | -0.28 |"
+      }
+    ],
+    "picture_tokens": 840,
+    "output_tokens": 3362
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "5x11",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 2,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 728,
+    "output_tokens": 723
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "5x11",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 2,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 156,
+        "read": "        \"Rate limit reached for requests (rate_limit_exceeded)\""
+      }
+    ],
+    "picture_tokens": 1064,
+    "output_tokens": 1085
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "5x11",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 2,
+    "lines": 10,
+    "right": 7,
+    "wrong": [
+      {
+        "line": 26,
+        "read": "989dab47bf4bf4d77f220d73319f156f084d6bbd7 1798182068 feat(server): stop subagents and tell them something"
+      },
+      {
+        "line": 90,
+        "read": "91fa193cec92ba129e3cdfd19b3f4d085d38ec3 1798178640 docs: wrap the English pages without breaking code spans"
+      },
+      {
+        "line": 23,
+        "read": "5dc4de3ccf6618d5013bcc0c2a0e5c5269c6bc82 1798182305 refactor(bridge): one table of the operations"
+      }
+    ],
+    "picture_tokens": 840,
+    "output_tokens": 1517
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "5x11",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 2,
+    "lines": 10,
+    "right": 7,
+    "wrong": [
+      {
+        "line": 38,
+        "read": "ea9c0fedf5e32c7c7ff14d6d64b2557d42f61a10 1798177730 fix(web): the quota stays in sight in the status row of a phone"
+      },
+      {
+        "line": 50,
+        "read": "a89cd0124cf98d6f774674848c9b49112ef2e102 1798176481 refactor(providers): the tests of model_view and apply_patch in files of their own"
+      },
+      {
+        "line": 37,
+        "read": "269238d389388c2561d3306508f0e58225e232eb 1798177817 Merge v1/merge into v1/ports: the quota in the status row of a phone"
+      }
+    ],
+    "picture_tokens": 560,
+    "output_tokens": 1179
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "5x11",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 3,
+    "lines": 10,
+    "right": 3,
+    "wrong": [
+      {
+        "line": 134,
+        "read": "| --- | --- | ---: | --- | ---: | --- | ---: | ---: | ---: |"
+      },
+      {
+        "line": 81,
+        "read": "| --- | --- | ---: | --- | ---: | --- | ---: | ---: | ---: |"
+      },
+      {
+        "line": 135,
+        "read": "| Claude Code 2.1.357 | 0.977 / 0.982 / 0.978 | **0.979** | 0.983 / 0.986 / 0.985 | **0.985** | 8.32 / 8.40 / 8.48 | **8.40** | 236 | 3096 |"
+      },
+      {
+        "line": 26,
+        "read": "| 短任务 30 题 | Terminal-Bench 2.0 选 10 题，SWE-bench Verified 选 20 题 | 终端操作、在真实开源项目里修 bug |"
+      },
+      {
+        "line": 160,
+        "read": "| 未缓存输入 | 0.02 | 0.00 | -0.02 |"
+      },
+      {
+        "line": 106,
+        "read": "| 修 bug（含事故） | 0.30 | 1.000 | 0.950 | 1.000 | 1.000 | 0.950 | 1.000 |"
+      },
+      {
+        "line": 147,
+        "read": "| 功能 | 0.30 | 0.951 | 0.952 | 0.971 | 0.975 |"
+      }
+    ],
+    "picture_tokens": 840,
+    "output_tokens": 2730
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "5x11",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 3,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 728,
+    "output_tokens": 1369
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "5x11",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 3,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 245,
+        "read": "        let events = collect_model_events(stream).await;"
+      }
+    ],
+    "picture_tokens": 1064,
+    "output_tokens": 1189
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "5x11",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 3,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 52,
+        "read": "dc9b176efbdddbb894be83719503aa1dac546a2bf 1798180580 docs: remove the pages that the new set replaces"
+      }
+    ],
+    "picture_tokens": 840,
+    "output_tokens": 568
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "5x11",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 3,
+    "lines": 10,
+    "right": 7,
+    "wrong": [
+      {
+        "line": 31,
+        "read": "1cfd74f43dd4c81506eb6b9b5473fd5fe6dd2ce6 1798178598 Merge v1/merv1 into v1/docs"
+      },
+      {
+        "line": 48,
+        "read": "a24e2f0918a0c0eabeeaf00ec2e0fe0c6fdbf31 1798176519 test(providers): one ChatGPT login in memory for all integration tests"
+      },
+      {
+        "line": 12,
+        "read": "2854a8e4dfe20d9e88130773f811aed60f02932c 1798179630 refactor: one function that cuts a text and one for the day number of a date"
+      }
+    ],
+    "picture_tokens": 560,
+    "output_tokens": 1426
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "5x11",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 840,
+    "output_tokens": 2772
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "5x11",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 728,
+    "output_tokens": 988
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "5x11",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1064,
+    "output_tokens": 863
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "5x11",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 4,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 840,
+    "output_tokens": 1394
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "5x11",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 4,
+    "lines": 10,
+    "right": 7,
+    "wrong": [
+      {
+        "line": 40,
+        "read": "b9eeee2e061317ace71f93300e385b1a74206b70 1798177331 Merge v1/more into v1/server-b"
+      },
+      {
+        "line": 26,
+        "read": "1a8f0e639d8dacbd8630d4cf571ad52fa6907014 1798178823 fix(bridge): start only a Claude CLI that was found outside the workspace"
+      },
+      {
+        "line": 24,
+        "read": "fe5fd7e4baf2a64771d5ed93a3b3adcf4de8be7f 1798178867 Merge v1/more into v1/bridges-js"
+      }
+    ],
+    "picture_tokens": 560,
+    "output_tokens": 2402
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "5x11",
+    "dashes_marked": false,
+    "text": "chinese",
+    "round": 5,
+    "lines": 10,
+    "right": 5,
+    "wrong": [
+      {
+        "line": 34,
+        "read": "2. **查事故**：24 波历史结算事故，每波 16 份互不相同的账目记录，共 384 份，约 2.1 MB。要核对版本、撤销、补发和差额，交出正确结论才能进入下一波。"
+      },
+      {
+        "line": 15,
+        "read": "- **第一套任务（TinyLedger），Claude Opus 5.6，每组 3 轮**：Minar 平均 **$14.23**，Claude Code 平均 **$16.38**，便宜约 **13%**。两边每轮都是满分，Minar 最贵的一轮也低于 Claude Code 最便宜的一轮。"
+      },
+      {
+        "line": 19,
+        "read": "- 两套长任务都是我们自己出的，每组只有 3 轮，第一套只测了 Opus 5.6。省多少也会随模型变化；第一套在调优时用过。**不能推成“任何任务都省 13%”**。"
+      },
+      {
+        "line": 98,
+        "read": "评分规则是看到前六轮成绩之后才改的，所以两种都列出，请以原始分为准，修正分作参考。九轮用的是各自保存下来的代码和同一套规则，没有为改分重跑模型。改了两处："
+      },
+      {
+        "line": 118,
+        "read": "| --- | ---: | ---: | ---: | ---: |"
+      }
+    ],
+    "picture_tokens": 840,
+    "output_tokens": 2547
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "5x11",
+    "dashes_marked": false,
+    "text": "code-1",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 728,
+    "output_tokens": 1605
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "5x11",
+    "dashes_marked": false,
+    "text": "code-2",
+    "round": 5,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 48,
+        "read": "    // native items are replayed when stripping is turned off; a lone Block::Reasoning never becomes a reasoning item."
+      }
+    ],
+    "picture_tokens": 1064,
+    "output_tokens": 840
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "5x11",
+    "dashes_marked": false,
+    "text": "commits-1",
+    "round": 5,
+    "lines": 10,
+    "right": 4,
+    "wrong": [
+      {
+        "line": 75,
+        "read": "bd490d5861660959ced0b51687aaa4fe31217e69 1798179630 fix(server): the page for a refused address says Minaret"
+      },
+      {
+        "line": 72,
+        "read": "12eeafc7986b766ab1f1f20d105567f66d37dde 1798179630 refactor(server): one failure result, one name of a tool, one age limit of commands"
+      },
+      {
+        "line": 87,
+        "read": "a4b453b6109187af7b5616a5e316bcb6479c6a42 1798178713 Merge v1/tools: the browser on Linux and macOS, and a browser without the account of the user"
+      },
+      {
+        "line": 71,
+        "read": "3fd71e5862c5cefd232366fc5f357b3a0b21ba0d 1798179630 refactor(server): one function that cuts a text and one for the day number of a date"
+      },
+      {
+        "line": 11,
+        "read": "0e75f3088e948b5233794070393957b46dd5fe8845 1798183023 docs: why a server does not start, stored addresses, quoting JSON on Windows"
+      },
+      {
+        "line": 26,
+        "read": "989dab47bf4d77f220d73319f156f084d6bbd7 1798182068 feat(server): a session can stop its subagents and tell them something"
+      }
+    ],
+    "picture_tokens": 840,
+    "output_tokens": 572
+  },
+  {
+    "typeface": "Cascadia Mono",
+    "cell": "5x11",
+    "dashes_marked": false,
+    "text": "commits-2",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 560,
+    "output_tokens": 2933
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x11",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 5,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 152,
+        "read": "        let body = \"data: {\\\"candidates\\\":[{\\\"index\\\":0,\\\"finishReason\\\":\\\"STOP\\\",\\\"content\\\":{\\\"role\\\":\\\"model\\\",\\\"parts\\\":[{\\\"text\\\":\\\"leaked super-secret-gemini-key\\\"}]}}]}\\n\\n\";"
+      }
+    ],
+    "picture_tokens": 840,
+    "output_tokens": 1067
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x11",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 5,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 48,
+        "read": "    // native_items are replayed when stripping is turned off, a lone Block::Reasoning never becomes a reasoning item."
+      }
+    ],
+    "picture_tokens": 1232,
+    "output_tokens": 886
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x11",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 6,
+    "lines": 10,
+    "right": 7,
+    "wrong": [
+      {
+        "line": 152,
+        "read": "        let body = \"data: {\\\"candidates\\\":[{\\\"index\\\":0,\\\"finishReason\\\":\\\"STOP\\\",\\\"content\\\":{\\\"role\\\":\\\"model\\\",\\\"parts\\\":[{\\\"text\\\":\\\"leaked super-secret-gemini-key\\\"}]}}]}\\n\\n\";"
+      },
+      {
+        "line": 130,
+        "read": "        (thought(\"a\"), text(\"b\"), None),"
+      },
+      {
+        "line": 154,
+        "read": "            Ok(HttpSseResponse {"
+      }
+    ],
+    "picture_tokens": 840,
+    "output_tokens": 1505
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x11",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 6,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 270,
+        "read": "        first.payload[\"instructions\"].as_str().unwrap(),"
+      }
+    ],
+    "picture_tokens": 1232,
+    "output_tokens": 1520
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x11",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 7,
+    "lines": 10,
+    "right": 8,
+    "wrong": [
+      {
+        "line": 74,
+        "read": "    assert_eq!(replayed_fc.get(\"id\").is_none(), \"{replayed_fc:?}\");"
+      },
+      {
+        "line": 45,
+        "read": "            content: \"{\\\"val\\\":1}\".into(),"
+      }
+    ],
+    "picture_tokens": 840,
+    "output_tokens": 254
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x11",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 7,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1232,
+    "output_tokens": 770
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x11",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 8,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 840,
+    "output_tokens": 242
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x11",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 8,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1232,
+    "output_tokens": 1200
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 0,
+    "lines": 10,
+    "right": 8,
+    "wrong": [
+      {
+        "line": 131,
+        "read": "同一套 77 张工单，模型换成 Claude Sonnet 5.6（medium）。Minar 用的是上面的“新版”构建，两边六轮同时跑，全部做完 77 张。费用单位为美元，按 Sonnet 5.6 的单价折算，不要和 Opus 的金额直接比。两种评分规则在这六轮开跑前就已定好，没有再改。"
+      },
+      {
+        "line": 156,
+        "read": "| 费用（美元 / 轮） | Claude Code | Minar | 差额 |"
+      }
+    ],
+    "picture_tokens": 896,
+    "output_tokens": 1732
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 0,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 784,
+    "output_tokens": 720
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 0,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 176,
+        "read": "        use harness_types::backend::StableDeveloperPrefix;"
+      }
+    ],
+    "picture_tokens": 1120,
+    "output_tokens": 1354
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 0,
+    "lines": 10,
+    "right": 8,
+    "wrong": [
+      {
+        "line": 85,
+        "read": "c1a9907e02edab61987b492ebbaebb07996f3d39 1798178841 docs: describe the installers, saved keys and services on every system"
+      },
+      {
+        "line": 61,
+        "read": "f96cfc4ca31ce89c04f069327686db8589e9f76a 1798179954 docs: name the settings that move the handoff lines"
+      }
+    ],
+    "picture_tokens": 896,
+    "output_tokens": 2239
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 0,
+    "lines": 10,
+    "right": 5,
+    "wrong": [
+      {
+        "line": 23,
+        "read": "583ba9644b774c09057d7ec356b41165af397f43 1798179109 docs: check the pages about commands, channels and settings again"
+      },
+      {
+        "line": 11,
+        "read": "f3d71e5862c5cefd232366fc5f357b3a0b21bad0 1798179630 refactor: one function that cuts a text and one for the day number of a date"
+      },
+      {
+        "line": 32,
+        "read": "31ad0706b6baa2edb41d75a1fd1ca282e227ee90 1798178595 docs: describe the usage details of a turn"
+      },
+      {
+        "line": 56,
+        "read": "d218e0fdcb0fce55d710daf921cd28da62b074c 1798175652 refactor(providers): one check for a program that answers too late"
+      },
+      {
+        "line": 22,
+        "read": "ff496503060ebd4694d41471c078281d26bf85f5 1798179216 docs: say what running subagents do at the quota limit"
+      }
+    ],
+    "picture_tokens": 560,
+    "output_tokens": 1145
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 1,
+    "lines": 10,
+    "right": 8,
+    "wrong": [
+      {
+        "line": 48,
+        "read": "用更便宜模型试跑短版（20 张工单）时，**Minar 的得分低于 Claude Code**：换窗后它看不到用户原话，做到第 13 张工单就提前收工。这个缺陷已修复，修复后 3 轮都做完了全部 20 张。试跑期间题目本身也改过，因此不公布分数，只公布正式对照的结果。"
+      },
+      {
+        "line": 38,
+        "read": "评分 =（0.4 × 里程碑通过率 + 0.4 × 约束通过率）× 事故完成比例 + 0.2 × 事故全部正确且能处理没见过的案例，满分 1。评分测试不给被测模型看。参考答案必须得 1，空项目必须得 0，题目才算可用。"
+      }
+    ],
+    "picture_tokens": 896,
+    "output_tokens": 3196
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 1,
+    "lines": 10,
+    "right": 8,
+    "wrong": [
+      {
+        "line": 138,
+        "read": "        crate::native::gemini_native::history::push_coalesced_part(&mut parts, second.clone());"
+      },
+      {
+        "line": 45,
+        "read": "                content: \"{\\\"val\\\":1}\".to_owned(),"
+      }
+    ],
+    "picture_tokens": 784,
+    "output_tokens": 281
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 1,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1120,
+    "output_tokens": 1740
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 1,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 89,
+        "read": "48cb3f560a4f84a4152b856541ffc57adfd8f949 1798178654 Merge v1/server-b: the tool server of the bridge by topic, exports and windows in steps"
+      }
+    ],
+    "picture_tokens": 896,
+    "output_tokens": 3410
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 1,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 51,
+        "read": "e55afe8a0f106ed67e3a14525d5da170717148ec 1798176322 refactor(server): the window of a model in files by topic"
+      }
+    ],
+    "picture_tokens": 560,
+    "output_tokens": 1810
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 2,
+    "lines": 10,
+    "right": 5,
+    "wrong": [
+      {
+        "line": 131,
+        "read": "同一套 77 张工单，模型换成 Claude Sonnet 5.6（medium）。Minar 用的是上面的“新版”构建，两边六轮同时跑，全部做完 77 张。费用单位为美元，按 Sonnet 5.6 的单价折算，不要和 Opus 的金额直接比。两种评分规则在这六轮开跑前就已定好，没有再改。"
+      },
+      {
+        "line": 11,
+        "read": "数据文件里一条记录就是一轮。费用按统一单价折算，不是实际扣费。没做完的一轮既不算失败，也不算零费用。"
+      },
+      {
+        "line": 46,
+        "read": "- **约定分散给出**：有的在开头，有的在中途的工单或文件里，还有几条会被后来的工单改掉，避免偏向某一种记忆方式。"
+      },
+      {
+        "line": 27,
+        "read": "| 短任务 30 题 | Terminal-Bench 2.0 选 10 题，SWE-bench Verified 选 20 题 | 终端操作、在真实开源项目里修 bug |"
+      },
+      {
+        "line": 136,
+        "read": "| Minar 新版 | 0.980 / 0.987 / 0.988 | **0.985** | 0.987 / 0.994 / 0.995 | **0.992** | 8.03 / 8.32 / 7.48 | **7.94** | 240 | 2286 |"
+      }
+    ],
+    "picture_tokens": 896,
+    "output_tokens": 1738
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 2,
+    "lines": 10,
+    "right": 1,
+    "wrong": [
+      {
+        "line": 88,
+        "read": "8let stream: crate::stream::ByteChunkStream = Box::pin(VecChunkStream(VecDeque::from(vec![Ok(Bytes::from(sse))])));"
+      },
+      {
+        "line": 93,
+        "read": "12Duration::from_secs(5),"
+      },
+      {
+        "line": 117,
+        "read": "8let with = |mut part: Value, key: &str| {"
+      },
+      {
+        "line": 16,
+        "read": "8vec![Block::ToolResult {"
+      },
+      {
+        "line": 31,
+        "read": "12call_id: cid1.clone(),"
+      },
+      {
+        "line": 76,
+        "read": "4assert_eq!(replayed_fr[\"response\"], json!({ \"val\": 1 }));"
+      },
+      {
+        "line": 207,
+        "read": "16payload: json!({"
+      },
+      {
+        "line": 185,
+        "read": "4let a1 = sample_message("
+      },
+      {
+        "line": 181,
+        "read": "12Ok(vec![1, 2, 3])"
+      }
+    ],
+    "picture_tokens": 784,
+    "output_tokens": 234
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 2,
+    "lines": 10,
+    "right": 8,
+    "wrong": [
+      {
+        "line": 51,
+        "read": "        \"a_nat\", 2, Role::Assistant, vec![Block::Text { text: \"after\".into() }], false, false,"
+      },
+      {
+        "line": 149,
+        "read": "            }) => message.clone(),"
+      }
+    ],
+    "picture_tokens": 1120,
+    "output_tokens": 294
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 2,
+    "lines": 10,
+    "right": 3,
+    "wrong": [
+      {
+        "line": 14,
+        "read": "5412cb16ee1dd7cefd972bd87baa1eb69dc8f0bc1d2c 1798183006 Merge v1/parity-server: one name for the way of a request to its model"
+      },
+      {
+        "line": 53,
+        "read": "05a8768bbf7646f5ea5cd681cab4ebd6cc14717 1798180544 chore(scripts): drop a value that nothing writes from the flight recorder"
+      },
+      {
+        "line": 26,
+        "read": "8521f1254eb7abc30b7a087958a691d5f8caffbc 1798182070 feat(web): calls about subagents have cards, with what became of a message"
+      },
+      {
+        "line": 7,
+        "read": "51f466435ae162f74cb0ad11e4a7bb253158d9a1 1798183155 docs: browsers on this computer are signed in by themselves"
+      },
+      {
+        "line": 90,
+        "read": "1fa193ceec92ba129e3cdfd19b3f4d085d38ec3 1798178640 docs: wrap the English pages without breaking code spans"
+      },
+      {
+        "line": 41,
+        "read": "86a0bc369902640b4b0f8305f2b34665b5e714b 1798181100 refactor(bridge): the keep-alive of the prompt cache in a file of its own"
+      },
+      {
+        "line": 18,
+        "read": "47a98239b85b3fdf2356a683430717b224a2737c 1798182642 fix(bridge): the tail strip in named steps"
+      }
+    ],
+    "picture_tokens": 896,
+    "output_tokens": 1892
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 2,
+    "lines": 10,
+    "right": 8,
+    "wrong": [
+      {
+        "line": 50,
+        "read": "f08e4364dee701d2f55e79f41f39c303845fea5c 1798176326 refactor(server): the switch of a window in steps"
+      },
+      {
+        "line": 37,
+        "read": "269238d38938c2561d3306588f0e58225e2232eb 1798177817 Merge v1/merge into v1/ports"
+      }
+    ],
+    "picture_tokens": 560,
+    "output_tokens": 2042
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 5,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 205,
+        "read": "            backend: GEMINI_NATIVE_BACKEND.to_owned(),"
+      }
+    ],
+    "picture_tokens": 784,
+    "output_tokens": 418
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1120,
+    "output_tokens": 715
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 6,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 133,
+        "read": "        (text(\"a\"), call(), None),"
+      }
+    ],
+    "picture_tokens": 784,
+    "output_tokens": 1656
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 6,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1120,
+    "output_tokens": 1143
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 7,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 18,
+        "read": "            call_id: CallId::new(\"missing_999\"),"
+      }
+    ],
+    "picture_tokens": 784,
+    "output_tokens": 946
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 7,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1120,
+    "output_tokens": 945
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 8,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 132,
+        "read": "    let mut parts = vec![first.clone()];"
+      }
+    ],
+    "picture_tokens": 784,
+    "output_tokens": 240
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "6x10",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 8,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 1120,
+    "output_tokens": 1517
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 0,
+    "lines": 10,
+    "right": 1,
+    "wrong": [
+      {
+        "line": 131,
+        "read": "| Claude Code | 1.357 | 0.981 | 0.993 | 0.991 | 0.988 | 1.000 |"
+      },
+      {
+        "line": 156,
+        "read": "| Minar 新版 | 0.955 | 0.816 | 0.834 | 0.972 | 0.888 | 0.961 |"
+      },
+      {
+        "line": 160,
+        "read": "| Claude Code | 2.357 | 17.08 | 15.36 | 16.70 | 16.38 | 1.000 |"
+      },
+      {
+        "line": 46,
+        "read": "| Claude Code | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |"
+      },
+      {
+        "line": 134,
+        "read": "| Minar 新版 | 0.955 | 0.816 | 0.834 | 0.972 | 0.888 | 0.961 |"
+      },
+      {
+        "line": 109,
+        "read": "| Claude Code | 1.357 | 0.981 | 0.993 | 0.991 | 0.988 | 1.000 |"
+      },
+      {
+        "line": 125,
+        "read": "### 费用（美元，每轮）"
+      },
+      {
+        "line": 127,
+        "read": "| 模型 | 第一套长任务 | Opus 5.6 | Sonnet 5.6 | 平均 | 相对值 |"
+      },
+      {
+        "line": 174,
+        "read": "长任务里的钱主要花在三轮：第一轮方案与修订、旧内容及复议取、模型输出，而边界写每轮的费用折开是这样："
+      }
+    ],
+    "picture_tokens": 784,
+    "output_tokens": 1114
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 0,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 135,
+        "read": "        (call(), text(\"b\"), None),"
+      }
+    ],
+    "picture_tokens": 672,
+    "output_tokens": 920
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 0,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 76,
+        "read": "        input.iter().filter(|it| it.get(\"type\").and_then(Value::as_str) == Some(\"reasoning\")).collect();"
+      }
+    ],
+    "picture_tokens": 952,
+    "output_tokens": 1242
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 0,
+    "lines": 10,
+    "right": 6,
+    "wrong": [
+      {
+        "line": 85,
+        "read": "1ca9907e32edab61987b492ebbaebb07996f3d39 1798178841 docs: describe the installers, saved keys and services on every system"
+      },
+      {
+        "line": 17,
+        "read": "9089ecfb0e44a31959777d13d7dae7d0724490a3 1798182821 refactor: one name for the way of a request to its model"
+      },
+      {
+        "line": 32,
+        "read": "7f45aa6c10c524bfe5c7603cc848a0904be78c20 1798181566 refactor(bridge): drop the usage poll at the end of a turn"
+      },
+      {
+        "line": 28,
+        "read": "8730eabb37c91ce265b2339cbe000c0048ee2810 1798182009 refactor(bridge): the checks of send_turn in a file of their own"
+      }
+    ],
+    "picture_tokens": 784,
+    "output_tokens": 2068
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 0,
+    "lines": 10,
+    "right": 7,
+    "wrong": [
+      {
+        "line": 11,
+        "read": "3fd71e5862c5cefd232366fc5f357b3a0b21ba0d 1798179630 refactor: one function that cuts a text and one for the day number of a date"
+      },
+      {
+        "line": 43,
+        "read": "dd7aa885e63f561b1f4b6c1480e09d406f7703e5 1798177102 ci: the browser tool with a real browser on Linux and macOS"
+      },
+      {
+        "line": 32,
+        "read": "31ad0706b6baa2edbb41d75a1fd1ca282e27ee90 1798178595 docs: describe the usage details of a turn"
+      }
+    ],
+    "picture_tokens": 504,
+    "output_tokens": 1628
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 1,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 38,
+        "read": "**评分** =（0.4 × 里程碑通过率 + 0.4 × 约束通过率） × 事故完成比例 + 0.2 × 事故全部正确且能处理没见过的案例，满分 1。评分测试不给被测工具看。参考答案必须得 1，空项目必须得 0，题目才算可用。"
+      }
+    ],
+    "picture_tokens": 784,
+    "output_tokens": 3954
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 1,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 91,
+        "read": "        GeminiNativeDecoder::new(QuotaBucketId::new(\"agy:gemini\")),"
+      }
+    ],
+    "picture_tokens": 672,
+    "output_tokens": 968
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 1,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 261,
+        "read": "        assert_eq!(body[\"tools\"], legacy_payload[\"tools\"]);"
+      }
+    ],
+    "picture_tokens": 952,
+    "output_tokens": 453
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 1,
+    "lines": 10,
+    "right": 4,
+    "wrong": [
+      {
+        "line": 74,
+        "read": "6ceb6b88c5229caa173e4c6978e55373399cf4e4 1798179630 perf(server): one query per request for denied providers and switched-off models"
+      },
+      {
+        "line": 17,
+        "read": "9089ecf0be44a3195977d13d9dae7d07244990a3 1798182821 refactor: one name for the way of a request to a model"
+      },
+      {
+        "line": 18,
+        "read": "47a98239b85b3fdf2356a68343071b224a2737c 1798182642 refactor(bridge): the tail strip in named steps"
+      },
+      {
+        "line": 28,
+        "read": "8730eabb37c91ce265b2339cbe000c0045ee28aa 1798181990 refactor(server): the checks of send_turn in a file of their own"
+      },
+      {
+        "line": 47,
+        "read": "42e2746ceb4af9b04b5b0e05297155a399b5e102d 1798180915 docs: List the commands in a table, and correct the data links of the results page"
+      },
+      {
+        "line": 19,
+        "read": "25e3f775eef4ca0c28f3b65ad54ae22fdc4cd54 1798182618 fix(server): a revert is not refused because a subagent had a message waiting"
+      }
+    ],
+    "picture_tokens": 784,
+    "output_tokens": 1420
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 1,
+    "lines": 10,
+    "right": 5,
+    "wrong": [
+      {
+        "line": 38,
+        "read": "ea9c8fedf5ec2c7c7ff14d6d64b2557d42f61a10 1798177730 fix(web): the quota stays in sight in the status row of a phone"
+      },
+      {
+        "line": 20,
+        "read": "5d29d23ff8627cd89f1389126658b677ac542bea 1798179346 test(scripts): use ports that fetch accepts"
+      },
+      {
+        "line": 5,
+        "read": "d73b8c8b5a6a5116268814ca3819858bce7b2014 1798179689 fix(bridge): end what the Claude CLI started on Linux and macOS"
+      },
+      {
+        "line": 36,
+        "read": "08237f2b755f0f94e0eabf1674c29ebf150d920a 1798178049 fix(server): children that a hot switch handed over hear of the quota too"
+      },
+      {
+        "line": 26,
+        "read": "18af00e639d8dacbd86304cf571ad52fa6907014 1798178823 fix(bridge): start only a Claude CLI that was found outside the workspace"
+      }
+    ],
+    "picture_tokens": 504,
+    "output_tokens": 2820
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "chinese",
+    "round": 2,
+    "lines": 10,
+    "right": 0,
+    "wrong": [
+      {
+        "line": 45,
+        "read": ""
+      },
+      {
+        "line": 131,
+        "read": ""
+      },
+      {
+        "line": 11,
+        "read": ""
+      },
+      {
+        "line": 123,
+        "read": ""
+      },
+      {
+        "line": 176,
+        "read": ""
+      },
+      {
+        "line": 46,
+        "read": ""
+      },
+      {
+        "line": 109,
+        "read": ""
+      },
+      {
+        "line": 27,
+        "read": ""
+      },
+      {
+        "line": 136,
+        "read": ""
+      },
+      {
+        "line": 158,
+        "read": ""
+      }
+    ],
+    "picture_tokens": 784,
+    "output_tokens": 930
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 2,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 672,
+    "output_tokens": 1201
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 2,
+    "lines": 10,
+    "right": 8,
+    "wrong": [
+      {
+        "line": 156,
+        "read": "        \"Rate limit reached for requests (rate_limit_exceeded)\""
+      },
+      {
+        "line": 170,
+        "read": "        \"responses stream error\""
+      }
+    ],
+    "picture_tokens": 952,
+    "output_tokens": 1241
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "commits-1",
+    "round": 2,
+    "lines": 10,
+    "right": 4,
+    "wrong": [
+      {
+        "line": 14,
+        "read": "5412cb6894566e92cdf07b8aa1e6b9dc8f0bc1dc2 1798183006 Merge v1/parity-server: one name for the way of a request to its model"
+      },
+      {
+        "line": 53,
+        "read": "05a8768bbf7646f5ea5cd681cab4ebdc6cc14717 1798180554 chore(scripts): drop a value that nothing writes from the flight recorder"
+      },
+      {
+        "line": 7,
+        "read": "51f466435ae162ff74cb0ad11e4a97bb253158d9a 1798183155 docs: browsers on this computer are signed in by themselves"
+      },
+      {
+        "line": 90,
+        "read": "91fa193cec92ba129e3cdfd19b3f4d85d38ec3 1798178640 docs: wrap the English pages without breaking code spans"
+      },
+      {
+        "line": 41,
+        "read": "86a0bc36990264b4b0f8305f2b34665b5e71a4b 1798181100 refactor(bridge): the keep-alive of the prompt cache in a file of its own"
+      },
+      {
+        "line": 18,
+        "read": "47a98239b85b3fdf2356a6834d30717b224a2737c 1798182642 refactor(bridge): the tail strip in named steps"
+      }
+    ],
+    "picture_tokens": 784,
+    "output_tokens": 1491
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "commits-2",
+    "round": 2,
+    "lines": 10,
+    "right": 6,
+    "wrong": [
+      {
+        "line": 47,
+        "read": "2f46edf40e16c0737f72557ff19cee53f1295a5 1798176520 test(providers): the tests of the AGY settings in their own file"
+      },
+      {
+        "line": 44,
+        "read": "19448b479d8b25beb5dc370f30f64a9fcdc001d5 1798176892 refactor(run-code): the tests of Buffer from one table"
+      },
+      {
+        "line": 38,
+        "read": "b9eeee2e061317ace71f93300e385b1a74206b70 1798177311 Merge v1/merge into v1/server-b"
+      },
+      {
+        "line": 37,
+        "read": "269238d283938c2561d3300588f0e58225e232eb 1798177817 Merge v1/merge into v1/ports: the quota in the status row of a phone"
+      }
+    ],
+    "picture_tokens": 504,
+    "output_tokens": 1510
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 5,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 672,
+    "output_tokens": 1258
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 5,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 48,
+        "read": "    // native items are replayed when stripping is turned off; a lone Block::Reasoning never becomes a reasoning item."
+      }
+    ],
+    "picture_tokens": 952,
+    "output_tokens": 1206
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 6,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 672,
+    "output_tokens": 1552
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 6,
+    "lines": 10,
+    "right": 8,
+    "wrong": [
+      {
+        "line": 138,
+        "read": "        let events = collect_events(sse_bytes_to_model_stream("
+      },
+      {
+        "line": 270,
+        "read": "        first.payload[\"instructions\"].as_str().unwrap(),"
+      }
+    ],
+    "picture_tokens": 952,
+    "output_tokens": 1795
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 7,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 672,
+    "output_tokens": 254
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 7,
+    "lines": 10,
+    "right": 10,
+    "wrong": [],
+    "picture_tokens": 952,
+    "output_tokens": 1109
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "code-1",
+    "round": 8,
+    "lines": 10,
+    "right": 8,
+    "wrong": [
+      {
+        "line": 132,
+        "read": "        (signed(thought(\"a\")), text(\"b\"), None),"
+      },
+      {
+        "line": 107,
+        "read": "            json!({ \"text\": \"Hello world\" }),"
+      }
+    ],
+    "picture_tokens": 672,
+    "output_tokens": 1312
+  },
+  {
+    "typeface": "Spleen 5×8",
+    "cell": "5x10",
+    "dashes_marked": true,
+    "text": "code-2",
+    "round": 8,
+    "lines": 10,
+    "right": 9,
+    "wrong": [
+      {
+        "line": 283,
+        "read": "        (true, \"https://api.openai.com/v1\", \"openai\", \"gpt-6.2-astra\", false, true),"
+      }
+    ],
+    "picture_tokens": 952,
+    "output_tokens": 3107
+  }
+]

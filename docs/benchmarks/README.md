@@ -6,7 +6,8 @@ What do long coding tasks cost with Minar, and are they solved as well as with C
 where the difference comes from.
 
 Data files: [first long task](./tinyledger-results.json) · [second long task](./tickets-results.json) · [RoadmapBench](./roadmapbench-results.json) ·
-[second long task, Sonnet 5.6](./kiln-results-sonnet56.json) · [short tasks](./short-results.json) · [first long task, early runs](./long-results.json)
+[second long task, Sonnet 5.6](./kiln-results-sonnet56.json) · [short tasks](./short-results.json) · [first long task, early runs](./long-results.json) ·
+[reading pictures](./picture-reading-results.json)
 
 > One entry in the data files is one run. Costs are estimates at one price list, not charges. A run that did not finish is neither a failure nor a run
 > without cost.
@@ -284,6 +285,52 @@ node scripts/bench/picture-reading/run.mjs --cli codex --model gpt-6.3-astra --e
 ```
 
 It prints the score of each round and every line that the model got wrong. The texts and pictures are in `scripts/bench/picture-reading`.
+
+### Why the letters are not smaller
+
+A page with smaller letters costs fewer tokens. So Claude Opus 5.6 (medium) also read the same five texts in smaller cells and other typefaces. Here it
+copies ten lines of each text in a round, with the spaces at the start, and other lines in every round. All drawings of one round got the same lines. The
+first table has four rounds of the drawing with cells of 8×14 pixels against three typefaces that are clear at a width of 7:
+
+| Cell | Typeface | Picture tokens | Code | Commits | Chinese | All |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 8×14 | Cascadia Mono | 8,008 | 80/80 | 80/80 | 40/40 | **200/200** |
+| 7×13 | Cascadia Mono Medium | 6,552 | 78/80 | 78/80 | 40/40 | **196/200** |
+| 7×13 | JetBrains Mono | 6,552 | 79/80 | 75/80 | 38/40 | **192/200** |
+| 7×13 | Consolas | 6,552 | 77/80 | 77/80 | 37/40 | **191/200** |
+
+The three smaller drawings cost 18% less, about 3% to 4% of the cost of a whole task. But the model swaps or loses characters of a hash, or reads
+`request` for `address`, and nothing tells it that it is wrong. One wrong name in a program costs more than that. So Minar stays at 8×14.
+
+The first rounds, before dashes and minus signs were marked in the pictures (8×16 also draws every space, the others draw a long run of them as a
+number):
+
+| Cell | Typeface | Picture tokens | Code | Commits | Chinese | All |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 8×16 | Cascadia Mono | 9,520 | 100/100 | 99/100 | 40/50 | **239/250** |
+| 8×14 | Cascadia Mono | 7,952 | 100/100 | 100/100 | 43/50 | **243/250** |
+| 7×14 | Cascadia Mono | 6,944 | 98/100 | 92/100 | 45/50 | **235/250** |
+| 6×12 | Cascadia Mono | 5,208 | 95/100 | 93/100 | 34/50 | **222/250** |
+| 5×11 | Cascadia Mono | 4,032 | 77/80 | 61/80 | 23/40 | **161/200** |
+
+Five of the seven lines that 8×14 lost here are a minus sign read as a hyphen or a row of dashes in a table. Over both tables, 8×14 has every line of code
+and every commit right (360 of 360). 8×16 missed one of 200, which is no real difference.
+
+More drawings with the dashes marked. They had other rounds, so compare them only roughly with the tables above:
+
+| Cell | Typeface | Picture tokens | Code | Commits | Chinese | All |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 8×13 | Cascadia Mono | 7,448 | 98/100 | 98/100 | 45/50 | **241/250** |
+| 8×12 | Cascadia Mono | 6,832 | 97/100 | 98/100 | 40/50 | **235/250** |
+| 6×11 | Spleen 5×8 | — | 72/80 | — | — | **72/80** |
+| 6×10 | Spleen 5×8 | 4,256 | 122/140 | 42/60 | 21/30 | **185/230** |
+| 5×10 | Spleen 5×8 | 3,696 | 128/140 | 32/60 | 10/30 | **170/230** |
+
+Spleen 5×8 is the typeface that [pxpipe](https://github.com/teamchong/pxpipe) draws with. This is a test of the letters and not of pxpipe, which also sends
+exact pieces such as hashes as text beside the picture.
+
+A script drew these pictures with the rules of Minar, so single pixels can differ from what Minar draws. The [data
+file](./picture-reading-results.json) has every call and every line that was read wrong. The texts are the ones in the folder above.
 
 ## 30 short tasks
 

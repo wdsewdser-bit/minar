@@ -1,4 +1,4 @@
-<!-- source: docs/benchmarks/README.md c8cef613e551 -->
+<!-- source: docs/benchmarks/README.md 9a391a032aa7 -->
 
 [English](../../benchmarks/README.md)
 
@@ -6,7 +6,7 @@
 
 长时间的编码任务用 Minar 做要花多少钱，做得和 Claude Code、Codex 一样好吗？这一页列出每一轮的结果、测试方法，以及差别从哪里来。
 
-数据文件：[第一套长任务](../../benchmarks/tinyledger-results.json) · [第二套长任务](../../benchmarks/tickets-results.json) · [RoadmapBench](../../benchmarks/roadmapbench-results.json) · [第二套长任务，Sonnet 5.6](../../benchmarks/kiln-results-sonnet56.json) · [短任务](../../benchmarks/short-results.json) · [第一套长任务，早期各轮](../../benchmarks/long-results.json)
+数据文件：[第一套长任务](../../benchmarks/tinyledger-results.json) · [第二套长任务](../../benchmarks/tickets-results.json) · [RoadmapBench](../../benchmarks/roadmapbench-results.json) · [第二套长任务，Sonnet 5.6](../../benchmarks/kiln-results-sonnet56.json) · [短任务](../../benchmarks/short-results.json) · [第一套长任务，早期各轮](../../benchmarks/long-results.json) · [读图测试](../../benchmarks/picture-reading-results.json)
 
 > 数据文件里一条记录就是一轮。费用按统一单价折算，不是实际扣费。没做完的一轮既不算失败，也不算零费用。
 
@@ -227,6 +227,45 @@ node scripts/bench/picture-reading/run.mjs --cli codex --model gpt-6.3-astra --e
 ```
 
 它会打印每轮的得分和模型抄错的每一行。文字和图片都在 `scripts/bench/picture-reading`。
+
+### 字为什么不画得更小
+
+字越小，图片的 token 越少。所以我们让 Claude Opus 5.6（medium）用更小的字格和别的字体再读同样五份文字。这里每轮从每份文字里抄 10 行，行首空格也要对，每轮抽的行不同，同一轮的各种画法抽到的行相同。第一张表是四轮，8×14 像素的字格对三种在 7 像素宽时仍然清楚的字体：
+
+| 字格 | 字体 | 图片 token | 代码 | 提交记录 | 中文 | 合计 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 8×14 | Cascadia Mono | 8,008 | 80/80 | 80/80 | 40/40 | **200/200** |
+| 7×13 | Cascadia Mono Medium | 6,552 | 78/80 | 78/80 | 40/40 | **196/200** |
+| 7×13 | JetBrains Mono | 6,552 | 79/80 | 75/80 | 38/40 | **192/200** |
+| 7×13 | Consolas | 6,552 | 77/80 | 77/80 | 37/40 | **191/200** |
+
+三种更小的画法便宜 18%，约占整个任务费用的 3%–4%。但模型会把哈希里的字符对调或漏掉，或者把 `address` 读成 `request`，而且没有任何提示告诉它读错了。程序里写错一个名字，代价就比省下的多，所以 Minar 用 8×14。
+
+更早的几轮，当时图片里还没有给破折号和减号做标记（8×16 还会把每个空格都画出来，其他画法把一长串空格画成数字）：
+
+| 字格 | 字体 | 图片 token | 代码 | 提交记录 | 中文 | 合计 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 8×16 | Cascadia Mono | 9,520 | 100/100 | 99/100 | 40/50 | **239/250** |
+| 8×14 | Cascadia Mono | 7,952 | 100/100 | 100/100 | 43/50 | **243/250** |
+| 7×14 | Cascadia Mono | 6,944 | 98/100 | 92/100 | 45/50 | **235/250** |
+| 6×12 | Cascadia Mono | 5,208 | 95/100 | 93/100 | 34/50 | **222/250** |
+| 5×11 | Cascadia Mono | 4,032 | 77/80 | 61/80 | 23/40 | **161/200** |
+
+8×14 在这里丢的七行，有五行是把减号看成连字符，或抄错表格里的一排短横。两张表合计，8×14 的代码和提交记录每一行都对（360/360）。8×16 在 200 行里错了 1 行，算不上真正的差别。
+
+另外几种画法，已给破折号做标记。它们考的轮次不同，和上面两张表只能粗略比较：
+
+| 字格 | 字体 | 图片 token | 代码 | 提交记录 | 中文 | 合计 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 8×13 | Cascadia Mono | 7,448 | 98/100 | 98/100 | 45/50 | **241/250** |
+| 8×12 | Cascadia Mono | 6,832 | 97/100 | 98/100 | 40/50 | **235/250** |
+| 6×11 | Spleen 5×8 | — | 72/80 | — | — | **72/80** |
+| 6×10 | Spleen 5×8 | 4,256 | 122/140 | 42/60 | 21/30 | **185/230** |
+| 5×10 | Spleen 5×8 | 3,696 | 128/140 | 32/60 | 10/30 | **170/230** |
+
+Spleen 5×8 是 [pxpipe](https://github.com/teamchong/pxpipe) 用的字体。这里只考字形，不是在评测 pxpipe：它还会把哈希这类需要精确的内容用文字附在图片旁边。
+
+这些图片由脚本按 Minar 的规则画出，个别像素可能和 Minar 画的不同。[数据文件](../../benchmarks/picture-reading-results.json)里有每次调用的结果和每一行读错的内容，文字就是上面那个文件夹里的五份。
 
 ## 30 道短任务
 
