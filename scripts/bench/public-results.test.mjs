@@ -262,10 +262,37 @@ function validateKiln(raw, runs = ticketRuns, model = modelOf) {
 const validateSonnet56 = () =>
   validateKiln(read("kiln-results-sonnet56.json"), { cc: 3, minar: 3 }, () => "claude-sonnet-5-6");
 
-test("public benchmark directory has only the index and five exact result matrices", () => {
+const roadmapTasks = {
+  "fbr-3.0.0-roadmap": "Fiber 3.0.0",
+  "glz-7.0.2-roadmap": "Glaze 7.0.2",
+  "mko-7.0.0-roadmap": "MikroORM 7.0.0",
+  "pyg-2.7.0-roadmap": "PyTorch Geometric 2.7.0",
+  "slt-1.14.0-roadmap": "Slint 1.14.0",
+};
+
+function validateRoadmap() {
+  const raw = read("roadmapbench-results.json");
+  const rows = JSON.parse(raw);
+  assert.equal(JSON.stringify(rows, null, 2) + "\n", raw, "noncanonical results");
+  assert.deepEqual(
+    rows.map((r) => r.task + " " + r.variant),
+    Object.keys(roadmapTasks).flatMap((task) =>
+      ["cc-r1", "cc-r2", "minar-pictures-r1", "minar-pictures-r2"].map((variant) => task + " " + variant),
+    ),
+  );
+  for (const row of rows) {
+    assert.deepEqual(Object.keys(row), usageFields, "unexpected public fields");
+    assert.ok(row.suite === "roadmapbench" && row.model === "claude-opus-5-6", "unexpected trial");
+    assert.ok(row.score >= 0 && row.score <= 1, "invalid score");
+    checkUsage(row);
+  }
+  return rows;
+}
+
+test("public benchmark directory has only the index and six exact result matrices", () => {
   const files = readdirSync(dir);
   assert.ok(
-    files.length === 6 &&
+    files.length === 7 &&
       files.every(
         (name) =>
           [
@@ -275,6 +302,7 @@ test("public benchmark directory has only the index and five exact result matric
             "tinyledger-results.json",
             "tickets-results.json",
             "kiln-results-sonnet56.json",
+            "roadmapbench-results.json",
           ].includes(name) && lstatSync(new URL(name, dir)).isFile(),
       ),
     "unexpected public file or link",
@@ -284,6 +312,7 @@ test("public benchmark directory has only the index and five exact result matric
   assert.equal(validateTinyledger(read("tinyledger-results.json")).length, 4);
   assert.equal(validateKiln(read("tickets-results.json")).length, 9);
   assert.equal(validateSonnet56().length, 6);
+  assert.equal(validateRoadmap().length, 20);
 });
 
 test("reject extra fields, paths, hidden duplicate keys, invalid scores and accidental duplicate trials", () => {
@@ -451,5 +480,26 @@ test("the tables of the second long task with Sonnet 5.6 reconcile against the p
     const [cc, minar] = ["cc", "minar"].map((id) => mean(rows, id, (r) => (r[field] * prices[r.model][field]) / 1e6));
     const delta = (minar < cc ? "−" : "+") + Math.abs(minar - cc).toFixed(2);
     has([label, cc.toFixed(2), minar.toFixed(2), delta], field);
+  }
+});
+
+test("the table of RoadmapBench reconciles against the published trials", () => {
+  const rows = validateRoadmap();
+  for (const [task, name] of Object.entries(roadmapTasks)) {
+    for (const id of ["cc", "minar-pictures"]) {
+      const group = rows.filter((r) => r.task === task && groupOf(r) === id);
+      has(
+        [
+          name,
+          agents[id],
+          group.map((r) => r.score.toFixed(3)).join(" / "),
+          group.map((r) => r.estimated_cost_usd.toFixed(2)).join(" / "),
+          "**" + mean(group, id, (r) => r.estimated_cost_usd).toFixed(2) + "**",
+          Math.round(mean(group, id, (r) => r.model_responses)),
+          Math.round(mean(group, id, (r) => r.agent_seconds)),
+        ],
+        task,
+      );
+    }
   }
 });

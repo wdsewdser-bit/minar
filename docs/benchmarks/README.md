@@ -5,8 +5,8 @@
 What do long coding tasks cost with Minar, and are they solved as well as with Claude Code and Codex? This page lists every run, how it was measured and
 where the difference comes from.
 
-Data files: [first long task](./tinyledger-results.json) · [second long task](./tickets-results.json) · [second long task, Sonnet
-5.6](./kiln-results-sonnet56.json) · [short tasks](./short-results.json) · [first long task, early runs](./long-results.json)
+Data files: [first long task](./tinyledger-results.json) · [second long task](./tickets-results.json) · [RoadmapBench](./roadmapbench-results.json) ·
+[second long task, Sonnet 5.6](./kiln-results-sonnet56.json) · [short tasks](./short-results.json) · [first long task, early runs](./long-results.json)
 
 > One entry in the data files is one run. Costs are estimates at one price list, not charges. A run that did not finish is neither a failure nor a run
 > without cost.
@@ -17,12 +17,14 @@ Data files: [first long task](./tinyledger-results.json) · [second long task](.
   Claude Code **$14.93**, all with Claude Opus 5.6. Codex with GPT-6.3 Astra costs **$38.85**. Every run has the full score.
 - **Second long task (77 tickets)**: Codex with GPT-6.3 Astra is the cheapest and fastest (**$8.43**), but has the lowest score (0.958). With Claude Opus
   5.6, Minar costs **$13.63**, with pictures **$11.58**, and Claude Code **$16.00**, and their scores are level (0.991 to 0.993).
+- **Five public tasks ([RoadmapBench](#roadmapbench-public-tasks)), two runs each**: with Claude Opus 5.6, Minar with pictures costs **$4.94** on average and
+  Claude Code **$7.78**. That is 37% less, and the scores are level (0.906 and 0.861).
 - **Pictures** are an experiment that is off by default. They save 37% on the first task, which reads a lot, and 15% on the second one.
 - **The same 77 tickets with Claude Sonnet 5.6**, measured with an earlier build of Minar: about **5%** cheaper than Claude Code ($7.94 against $8.40), and
   the scores are level.
 - **30 short tasks**: the numbers of solved tasks are close (25 to 27) and the costs go both ways. **They show no stable saving with Minar**.
-- Both long tasks are our own, and both were used while Minar was tuned. Several groups have a single run, and one configuration differs by $1 to $3 from
-  run to run. **Do not expect the same difference for every task**.
+- TinyLedger and the 77 tickets are our own, and both were used while Minar was tuned. Several groups have a single run, and one configuration differs
+  by $1 to $3 from run to run. **Do not expect the same difference for every task**.
 
 ## The tasks
 
@@ -31,6 +33,7 @@ Data files: [first long task](./tinyledger-results.json) · [second long task](.
 | 30 short tasks | 10 from Terminal-Bench 2.0, 20 from SWE-bench Verified | Work in a terminal, bug fixes in real open source projects |
 | TinyLedger V6s | Our own | Long development in one session: is the work still right after many window changes? |
 | Second long task | Our own, adapted from four public test suites | A different way of working: do the results hold outside TinyLedger? |
+| RoadmapBench | Public, 5 of its 115 tasks | Bring a real open source project to its next large version |
 
 ### TinyLedger V6s
 
@@ -73,8 +76,8 @@ corrected during the trial runs. So their scores are not published, only the fin
   together.
 - **Automatic scoring**: a separate test program scores the result. No model judges itself, and nobody changes single scores by hand. Two scoring rules of
   the second long task were corrected after results were known. So the raw score and the corrected score are both published.
-- **Every run is listed**, not only the best one. The runs took place between December 25 and 28, 2026, not all at the same time, so **the times are only a
-  hint**. All runs of Minar with Opus 5.6 used the same commit, `d1260014`.
+- **Every run is listed**, not only the best one. The runs took place between December 25 and 28, 2026, not all at the same time, so **the times are
+  only a hint**. In the two long tasks, all runs of Minar with Opus 5.6 used the same commit, `d1260014`. RoadmapBench used `603844ba`.
 - **One price list for each model**: the tokens are multiplied by the list prices, and every cache write of Claude has the price of a write for 5 minutes.
   This is not a real bill and does not show how much of a subscription was used. The extra model calls of Claude Code for compacting are included.
 
@@ -138,6 +141,40 @@ Parts of the score, mean of the runs. The first four numbers are the raw score, 
 **No run lost a long-term rule**. Neither window changes nor compacting made one of them forget.
 
 [All runs](./tickets-results.json)
+
+## RoadmapBench: public tasks
+
+[RoadmapBench](https://huggingface.co/datasets/UnipatAI/RoadmapBench) asks for the next large version of an open source project, described as a roadmap.
+It has 115 tasks. We took five, one for each language, by a rule that was fixed before the first run: the newest release whose reference solution
+changes more than 3,000 lines. Neither program was tuned with them. Each pair ran at the same time, with a limit of two hours. Costs are in US dollars.
+
+| Task | Configuration | Score of the runs | Cost of the runs | Mean cost | Mean responses | Mean time (s) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Fiber 3.0.0 | Claude Code 2.1.357 | 1.000 / 1.000 | 5.30 / 5.39 | **5.35** | 31 | 1753 |
+| Fiber 3.0.0 | Minar, pictures | 1.000 / 1.000 | 2.90 / 3.37 | **3.13** | 22 | 1474 |
+| Glaze 7.0.2 | Claude Code 2.1.357 | 1.000 / 0.500 | 6.08 / 6.07 | **6.08** | 35 | 1567 |
+| Glaze 7.0.2 | Minar, pictures | 1.000 / 1.000 | 4.84 / 4.26 | **4.55** | 26 | 1284 |
+| MikroORM 7.0.0 | Claude Code 2.1.357 | 1.000 / 1.000 | 19.43 / 22.66 | **21.05** | 115 | 5192 |
+| MikroORM 7.0.0 | Minar, pictures | 1.000 / 0.833 | 13.69 / 11.89 | **12.79** | 102 | 5690 |
+| PyTorch Geometric 2.7.0 | Claude Code 2.1.357 | 0.556 / 0.556 | 2.71 / 2.81 | **2.76** | 11 | 870 |
+| PyTorch Geometric 2.7.0 | Minar, pictures | 0.667 / 0.556 | 2.01 / 2.09 | **2.05** | 12 | 918 |
+| Slint 1.14.0 | Claude Code 2.1.357 | 1.000 / 1.000 | 3.50 / 3.84 | **3.67** | 27 | 1663 |
+| Slint 1.14.0 | Minar, pictures | 1.000 / 1.000 | 2.13 / 2.20 | **2.16** | 18 | 1491 |
+
+- **Cost**: over all ten runs, Minar with pictures costs **$49.39** and Claude Code **$77.79**, 37% less. It is cheaper in every one of the ten pairs, by 25%
+  to 41% for each task. It needs fewer requests (36 against 44 on average) and writes less (126k tokens against 163k).
+- **Score**: the means are 0.906 and 0.861, which is **level**. A task is scored in stages, and a stage counts only when all its tests pass. The 0.500 of Claude
+  Code on Glaze comes from one of 171 checks. The 0.833 of Minar on MikroORM is a real mistake in a unique constraint.
+- **Time** is level too: 36 minutes against 37 on average. On MikroORM, Minar spent more of it waiting for tests.
+- Minar without pictures did not run here. So the saving belongs to Minar with pictures as a whole, and the table does not show how much of it comes from
+  the pictures.
+- **No answers from outside**: GitHub was blocked in the containers, but the package registries were not. The logs of all runs were checked, and no run
+  downloaded the source of the new version.
+- **Two corrections**: the tests of Fiber expect the new module name `fiber/v3`, which the task does not mention, so all four runs were scored with the module
+  name of their own repository. In the second run of Claude Code on MikroORM, test processes that it had left behind blocked the scoring. They were ended, and
+  its time counts up to its answer.
+
+[All runs](./roadmapbench-results.json)
 
 ## Second long task: Sonnet 5.6
 
@@ -236,8 +273,8 @@ of commits with hashes of 40 characters. The model copies 30 lines that were dra
 | Claude Opus 5.6 | 30/30 | 30/30 | 30/30 | **90/90** |
 | GPT-6.3 Astra | 26/30 | 25/30 | 27/30 | **78/90** |
 
-GPT-6.3 Astra swaps characters inside numbers and hashes, leaves out a part of a path, or copies the line beside the right one. So Minar does not send it
-pictures.
+GPT-6.3 Astra swaps characters inside numbers and hashes, leaves out a part of a path, or copies the line beside the right one. So Minar sends it
+pictures only if you add it to `text_picture_models`.
 
 You can repeat the test with your own model. It needs the Claude Code CLI or the Codex CLI, signed in, and a round is five calls:
 
@@ -311,7 +348,7 @@ add up the entries first and then round to four digits. The two kinds of tasks h
 | US dollars per million tokens | Uncached input | Cache write | Cache read | Output |
 | --- | ---: | ---: | ---: | ---: |
 | Short tasks | 2 | 2.5 | 0.10 | 10 |
-| Both long tasks, with Opus 5.6 too | 4 | 5 | 0.20 | 20 |
+| Both long tasks and RoadmapBench, Opus 5.6 | 4 | 5 | 0.20 | 20 |
 | Both long tasks, GPT-6.3 Astra | 10 | — | 0.40 | 40 |
 | Second long task, Sonnet 5.6 | 2 | 2.5 | 0.10 | 10 |
 

@@ -80,11 +80,13 @@ We gave the same long coding tasks to Claude Code, Minar and Codex, all at mediu
 | TinyLedger, score | 1.000 | 1.000 | 1.000 | 1.000 |
 | 77 tickets, cost | $16.00 | $13.63 | $11.58 | $8.43 |
 | 77 tickets, score | 0.992 | 0.993 | 0.991 | 0.958 |
+| RoadmapBench, 5 public tasks, mean cost | $7.78 | — | $4.94 | — |
+| RoadmapBench, 5 public tasks, mean score | 0.861 | — | 0.906 | — |
 
-Large texts as pictures are an experiment that is off by default. Some of the numbers come from a single run.
+Large texts as pictures are an experiment that is off by default. Some of the numbers come from a single run, and — means that we did not run it.
 
-The amounts are estimated costs per run, not charges. On 30 short tasks we saw no stable saving. Both long tasks are our own, so do not expect the same
-difference for every task. [Benchmark results](docs/benchmarks/README.md) has all runs, the method and the reasons.
+The amounts are estimated costs per run, not charges. On 30 short tasks we saw no stable saving. TinyLedger and the tickets are our own, so do not
+expect the same difference for every task. [Benchmark results](docs/benchmarks/README.md) has all runs, the method and the reasons.
 
 ## More
 
