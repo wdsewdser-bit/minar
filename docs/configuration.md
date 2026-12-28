@@ -60,6 +60,7 @@ Experiments. They are off in every preset:
 | `object_object_hint`<br>`Hint about [object Object]` | Point out repeated `[object Object]` in script output. No gain in our benchmark |
 | `numbered_experience`<br>`Numbered notes of experience` | Keep the experience carried into new windows as numbered notes, word for word, instead of one paragraph the model rewrites |
 | `text_pictures`<br>`Large texts as pictures` | Send large tool results and the overview of a new window as pictures. A picture costs Claude less than half of the text and GPT about two thirds; Gemini gets only long texts as pictures, because each one costs it the same. What is easy to misread goes along as text. Works on every channel that takes images; an address that refuses them gets the text |
+| `program_pictures`<br>`Own programs as pictures` | Experimental, off by default. With `text_pictures`, the long programs that a chosen model writes for `run_code` are also drawn above what they printed, before the next request reads them; the history keeps the text. Programs whose result is an error stay text. On a Claude subscription (Agent SDK) this needs the context window to change within a turn; the interactive Claude CLI, its command-line fallback, Codex and AGY keep their own history and are unchanged |
 | `text_picture_models`<br>`Models that get pictures` | The models `text_pictures` applies to, by default `claude-opus-5-6` and `claude-sonnet-5-6`. Others may mix up lines and digits in the pictures |
 
 ## `config.json`

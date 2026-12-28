@@ -133,6 +133,10 @@ pub struct HarnessFeatures {
     /// beside the right one, or make up digits.
     #[serde(default = "default_text_picture_models")]
     pub text_picture_models: BTreeSet<String>,
+    /// With `text_pictures`, the long programs that the model wrote are shown to it as pictures with their results,
+    /// before the next request reads them (experimental, default off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_program_pictures")]
+    pub program_pictures: bool,
     /// Enable Tier 2 compile/typecheck silent preflight (requires enable_silent_preflight, default off).
     #[serde(default)]
     pub enable_tier2_preflight: bool,
@@ -181,6 +185,7 @@ impl HarnessFeatures {
             numbered_experience: false,
             text_pictures: false,
             text_picture_models: default_text_picture_models(),
+            program_pictures: false,
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
             handoff_soft_remind_percent: None,
@@ -220,6 +225,7 @@ impl HarnessFeatures {
             numbered_experience: false,
             text_pictures: false,
             text_picture_models: default_text_picture_models(),
+            program_pictures: false,
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
             handoff_soft_remind_percent: None,
@@ -259,6 +265,7 @@ impl HarnessFeatures {
             numbered_experience: false,
             text_pictures: false,
             text_picture_models: default_text_picture_models(),
+            program_pictures: false,
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
             handoff_soft_remind_percent: None,

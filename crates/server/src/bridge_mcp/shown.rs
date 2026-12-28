@@ -38,6 +38,11 @@ impl Shown {
         rules
     }
 
+    /// The next pictures say their rules again.
+    pub(super) fn forget_rules(&mut self) {
+        self.rules.clear();
+    }
+
     /// Takes in a result, and returns how many of its lines stand in passages that the window already holds.
     pub(super) fn repeated(&mut self, text: &str) -> Option<usize> {
         let hasher = BuildHasherDefault::<DefaultHasher>::default();

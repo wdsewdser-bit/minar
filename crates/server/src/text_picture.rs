@@ -164,6 +164,20 @@ pub(crate) const WORK_FROM_MEMORY: &str =
     that no longer fits writes nothing, and the error shows the current lines. Let the same program run the checks \
     and, once they pass, take the step after them; a check that fails stops it there.";
 
+/// What stands in the place of a program that is shown as pictures with its result.
+pub(crate) const PROGRAM_IN_PICTURES: &str = "[shown as a picture at the top of the result]";
+
+/// What a model reads beside the pictures of a program that it wrote, and between them and what the program printed.
+pub(crate) const PROGRAM_NOTE: &str = "The pictures below first show the program that you wrote for this call.";
+pub(crate) const PRINTED_NOTE: &str = "What it printed:";
+
+/// A program that the model wrote for a call, as pictures.
+pub(crate) fn draw_program(code: &str, billing: Billing) -> Option<Drawn> {
+    let mut drawn = draw(code, billing)?;
+    drawn.rules.insert(0, WORK_FROM_PICTURES);
+    Some(drawn)
+}
+
 /// The text of a tool result as pictures, and what the host says about a program, which stays text.
 pub(crate) fn draw_result(text: &str, billing: Billing) -> Option<(Drawn, &str)> {
     let is_note = |line: &str| line.starts_with("[run_code]") || line.starts_with("[harness_hint:");

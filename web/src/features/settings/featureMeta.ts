@@ -339,6 +339,15 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
     group: "experimental",
     category: "experimental",
   },
+  {
+    key: "program_pictures",
+    name: t("Own programs as pictures"),
+    about: t(
+      "With large texts as pictures, the long programs that the chosen models write are also drawn, above what they printed, before the next request reads them. On a Claude subscription this needs the context window to change within a turn.",
+    ),
+    group: "experimental",
+    category: "experimental",
+  },
 ];
 
 export const TIER_ORDER: Tier[] = ["low", "med", "high", "xhigh"];

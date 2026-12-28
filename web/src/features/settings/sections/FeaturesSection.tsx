@@ -57,7 +57,12 @@ function FeatureCard(props: { category: FeatureCategory; query: string; children
 
 function FlagRows(props: CardProps & { category: FeatureCategory }) {
   return (
-    <For each={flagsOf(props.category, props.query)}>
+    <For
+      each={flagsOf(props.category, props.query).filter(
+        // Without pictures there is nothing to choose here.
+        (flag) => flag.key !== "program_pictures" || props.features.current().text_pictures,
+      )}
+    >
       {(flag) => (
         <SettingsRow
           title={

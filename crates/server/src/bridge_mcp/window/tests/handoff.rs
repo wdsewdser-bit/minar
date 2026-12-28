@@ -535,3 +535,24 @@ async fn a_new_window_gets_a_long_overview_as_pictures() {
     assert!(plain.contains("result 3") && !drawn.contains("result 3"));
     assert!(drawn.contains("the other half"), "the ledger stays text");
 }
+
+#[tokio::test]
+async fn long_programs_are_drawn_only_with_the_option_and_the_rules_are_said_once() {
+    let (_dir, turn, mut reg, finish) = active_window_fixture().await;
+    turn.observe(&json!({"native": "old", "request": "m0", "tokens": 100})).await.unwrap();
+    let code = "    let range_text = &before_text[range_start..line_offsets[hunk.end]];\n".repeat(100);
+    let ask = json!({"op": "draw_programs", "native": "old",
+        "programs": [{"id": "long", "code": code}, {"id": "short", "code": "print(1)"}]});
+    reg.text_pictures = Some(crate::text_picture::Billing::Claude);
+    assert_eq!(turn.control(&reg, ask.clone()).await.unwrap()["programs"], json!([]));
+
+    reg.program_pictures = true;
+    let first = turn.control(&reg, ask.clone()).await.unwrap();
+    assert_eq!(first["programs"].as_array().unwrap().len(), 1);
+    assert_eq!(first["programs"][0]["blocks"][1]["source"]["media_type"], "image/png");
+    assert_ne!(first["rules"], "");
+    assert_eq!(turn.control(&reg, ask.clone()).await.unwrap()["rules"], "");
+    turn.control(&reg, json!({"op": "drop_programs"})).await.unwrap();
+    assert_eq!(turn.control(&reg, ask).await.unwrap()["rules"], first["rules"]);
+    finish.await;
+}

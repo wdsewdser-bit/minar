@@ -93,6 +93,9 @@ impl HarnessFeatures {
         if let Some(v) = &patch.text_picture_models {
             self.text_picture_models = v.clone();
         }
+        if let Some(v) = patch.program_pictures {
+            self.program_pictures = v;
+        }
         if let Some(v) = patch.enable_tier2_preflight {
             self.enable_tier2_preflight = v;
         }
@@ -170,6 +173,8 @@ pub struct HarnessFeaturesPatch {
     pub text_pictures: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_picture_models: Option<BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_program_pictures")]
+    pub program_pictures: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_tier2_preflight: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -258,6 +263,17 @@ mod tests {
         assert!(serde_json::to_value(&features).unwrap().get(old).is_none(), "written by its new name only");
         features.apply_patch(&serde_json::from_value(json!({ old: true })).unwrap());
         assert!(features.enable_in_turn_handoff);
+    }
+
+    #[test]
+    fn programs_as_pictures_are_off_until_chosen() {
+        assert!(!HarnessFeatures::ultra_saver().program_pictures);
+        assert!(!HarnessFeatures::balanced().program_pictures);
+        let stored = serde_json::to_value(HarnessFeatures::default()).unwrap();
+        assert!(stored.get("program_pictures").is_none(), "settings without it are read as off");
+        let mut features: HarnessFeatures = serde_json::from_value(stored).unwrap();
+        features.apply_patch(&serde_json::from_value(json!({"program_pictures": true})).unwrap());
+        assert!(features.program_pictures);
     }
 
     #[test]

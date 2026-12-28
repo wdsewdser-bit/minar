@@ -81,8 +81,11 @@ test("every section shows its cards", () => {
   assert.ok(advancedHtml.includes("Turns whose images are kept"));
   assert.ok(!/make\.?fun|autofun/i.test(advancedHtml), "advanced Settings must never render make.fun/autofun");
   const featuresHtml = htmlOf(() => Settings({ ...baseProps, section: "features" }));
+  // Some flags are only offered when another one is on.
+  const allOffered = { ...PRESET_FEATURES.ultra_saver, text_pictures: true };
+  const offeredHtml = htmlOf(() => Settings({ ...baseProps, section: "advanced", features: allOffered }));
   for (const flag of FEATURE_FLAGS_META)
-    assert.ok((featuresHtml + advancedHtml).includes(flag.about.replaceAll("<", "&lt;")), `${flag.key} is explained`);
+    assert.ok((featuresHtml + advancedHtml + offeredHtml).includes(flag.about.replaceAll("<", "&lt;")), `${flag.key} is explained`);
 
   const withPictures = (text_pictures: boolean) =>
     htmlOf(() =>
@@ -99,6 +102,8 @@ test("every section shows its cards", () => {
       }),
     );
   assert.ok(!withPictures(false).includes("Models that get pictures"), "asked only when pictures are on");
+  assert.ok(!withPictures(false).includes("Own programs as pictures"), "offered only when pictures are on");
+  assert.ok(withPictures(true).includes("Own programs as pictures"));
   const boxes = withPictures(true).match(/<input[^>]*type="checkbox"[^>]*>[^<]*/g) ?? [];
   assert.equal(boxes.length, 5, "the models of every channel that see images, and the chosen ones");
   assert.equal(boxes.filter((box) => / checked/.test(box)).length, 2);
