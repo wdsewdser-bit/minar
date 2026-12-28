@@ -354,11 +354,13 @@ fn as_pictures(mut content: Vec<Value>) -> Vec<Value> {
 const PICTURES_NOTE: &str =
     "The pictures below are the text of this result. Work from them as from text, also many steps later.";
 
-/// The model recalls code from old pictures exactly, but out of habit it reads the file again before it edits. It leaves
-/// that only if it is told so right before its next step, not beside the picture or in the tool description.
+/// The model recalls code from old pictures exactly, but out of habit it reads the file again before it edits, and stops
+/// after a change to look at a result that its checks already passed. It leaves both only if it is told so right before
+/// its next step, not beside the picture or in the tool description.
 const WORK_FROM_MEMORY: &str = "[harness] Files shown earlier in this window, also as pictures, can be quoted exactly \
     from memory. Write the next edits from them now, without reading them again: if a file has changed, an old text \
-    that no longer fits writes nothing, and the error shows the current lines.";
+    that no longer fits writes nothing, and the error shows the current lines. Let the same program run the checks \
+    and, once they pass, take the step after them; a check that fails stops it there.";
 
 /// What the host has to say about a result. The model wrote the reason of its own stop itself, and the output of a soft
 /// reject says everything already.
