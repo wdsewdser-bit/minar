@@ -122,7 +122,7 @@ pub(crate) struct WindowTurn {
     /// Native API channel: the actor asks this controller at each tool boundary.
     in_turn: bool,
     child: bool,
-    budget_exhausted: Arc<std::sync::atomic::AtomicBool>,
+    budget_exhausted: Arc<AtomicBool>,
     exhausted_rollovers: Arc<AtomicU64>,
     /// Shared by the controllers of one turn: a tool call may still use the old one when a new one takes over.
     state: Arc<tokio::sync::Mutex<State>>,
