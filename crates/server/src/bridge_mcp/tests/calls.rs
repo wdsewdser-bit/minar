@@ -155,7 +155,7 @@ async fn a_large_result_goes_as_pictures_only_where_the_model_reads_them() {
     let result = ToolExecResult::ok_readonly(output);
     let content = |tool: &'static str, result: ToolExecResult| {
         let reg = srv.inner.sessions.lock().unwrap().get("s").unwrap().clone();
-        async move { call::model_content(&reg, tool, &result, None).await }
+        async move { call::model_content(&reg, tool, &result, None, None).await }
     };
     let types = |blocks: &[Value]| blocks.iter().map(|b| b["type"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
     assert_eq!(types(&content("run_code", result.clone()).await), ["text"], "off");
@@ -172,6 +172,26 @@ async fn a_large_result_goes_as_pictures_only_where_the_model_reads_them() {
 }
 
 #[tokio::test]
+async fn a_result_that_the_window_already_holds_comes_whole_and_with_a_note() {
+    let srv = BridgeMcpServer::new();
+    srv.register_session("s", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
+    let logs: Vec<_> = (0..80).map(|n| format!("def function_number_{n}(first, second): return first")).collect();
+    let result = ToolExecResult::ok_readonly(json!({"ok":true,"logs":logs}).to_string());
+    let content = |window: Option<&'static str>, tool: &'static str| {
+        let (reg, result) = (srv.inner.sessions.lock().unwrap().get("s").unwrap().clone(), result.clone());
+        async move { call::model_content(&reg, tool, &result, window, None).await }
+    };
+    let first = content(Some("one"), "run_code").await;
+    assert_eq!(first.len(), 1);
+    let again = content(Some("one"), "run_code").await;
+    assert_eq!(again[0], first[0], "nothing is held back");
+    assert!(again[1]["text"].as_str().unwrap().starts_with("[harness] 80 lines above were already shown"));
+    assert_eq!(content(Some("one"), "history").await.len(), 1);
+    assert_eq!(content(Some("two"), "run_code").await.len(), 1, "a new window");
+    assert_eq!(content(None, "run_code").await.len(), 1, "the window is not known");
+}
+
+#[tokio::test]
 async fn after_the_first_pictures_a_text_result_says_to_edit_from_memory() {
     let srv = BridgeMcpServer::new();
     srv.register_session("s", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
@@ -183,14 +203,14 @@ async fn after_the_first_pictures_a_text_result_says_to_edit_from_memory() {
     let reminds =
         |blocks: &[Value]| blocks.iter().any(|b| b["text"].as_str().is_some_and(|t| t.contains("from memory")));
 
-    assert!(!reminds(&call::model_content(&reg, "run_code", &result(1), None).await), "nothing was drawn yet");
-    let drawn = call::model_content(&reg, "run_code", &result(400), None).await;
+    assert!(!reminds(&call::model_content(&reg, "run_code", &result(1), None, None).await), "nothing was drawn yet");
+    let drawn = call::model_content(&reg, "run_code", &result(400), None, None).await;
     assert!(drawn.iter().any(|b| b["type"] == "image") && !reminds(&drawn));
 
     // The next call gets a new copy of the registration.
     let reg = srv.inner.sessions.lock().unwrap().get("s").unwrap().clone();
-    let blocks = call::model_content(&reg, "run_code", &result(1), None).await;
+    let blocks = call::model_content(&reg, "run_code", &result(1), None, None).await;
     assert!(blocks[0]["text"].as_str().unwrap().contains("first + second"));
     assert!(reminds(&blocks[1..]));
-    assert!(!reminds(&call::model_content(&reg, "history", &result(1), None).await));
+    assert!(!reminds(&call::model_content(&reg, "history", &result(1), None, None).await));
 }

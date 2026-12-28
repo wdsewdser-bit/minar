@@ -30,7 +30,7 @@ impl BridgeMcpServer {
                 image_store: None,
                 vision: false,
                 text_pictures: false,
-                pictures_shown: Default::default(),
+                shown: Default::default(),
                 team_dispatcher: None,
                 team_job: None,
                 team_news: None,

@@ -421,6 +421,12 @@ impl WindowTurn {
         self
     }
 
+    /// Changes when the model gets a new window.
+    pub(super) async fn window_id(&self) -> String {
+        let state = self.state.lock().await;
+        format!("{}/{}", state.window.native, state.rollovers)
+    }
+
     pub(crate) async fn bridge_options(&self, endpoint: &str, native: Option<&str>) -> Value {
         let mut options = json!({"catalog_id":self.catalog,"endpoint":endpoint.replace("/mcp/tool","/mcp/window"),"nonce":self.nonce,
             "after_turn":self.after_turn.as_ref().is_some_and(|wake| !wake.by_actor),"on_resume":self.rollover_budget.is_some()});

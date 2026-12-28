@@ -86,7 +86,12 @@ pub(super) async fn execute_mcp_tool(
     }
     watch_for_a_loop(reg, &tool, &recorded_input, &mut result);
 
-    let mut content = model_content(reg, &tool, &result, window.as_deref().zip(batch.as_ref())).await;
+    let window_id = match &window {
+        Some(window) => Some(window.window_id().await),
+        None => None,
+    };
+    let batch = window.as_deref().zip(batch.as_ref());
+    let mut content = model_content(reg, &tool, &result, window_id.as_deref(), batch).await;
     if let Some(window) = &window {
         let detached = by_server && !rights.window_tool && !rights.team_tool;
         let receipts = window.finish_tool(&tool, recorded_input, &result, detached).await;
@@ -295,6 +300,7 @@ pub(super) async fn model_content(
     reg: &SessionMcpRegistration,
     tool: &str,
     result: &ToolExecResult,
+    window_id: Option<&str>,
     batch: Option<(&WindowTurn, &(String, String))>,
 ) -> Vec<Value> {
     let (store, vision) = (reg.image_store.clone(), reg.vision);
@@ -315,18 +321,35 @@ pub(super) async fn model_content(
             content[0]["text"] = json!(text);
         }
     }
+    let shown = || reg.shown.lock().expect("shown lines");
+    shown().enter(window_id);
+    let text = content.first().and_then(|block| block["text"].as_str());
+    let repeated = text.filter(|_| window_id.is_some() && !result.is_error).and_then(|text| shown().repeated(text));
     // These tools give what was drawn before word for word.
     let is_exact = window::tool(tool);
+    let mut from_memory = false;
     if reg.text_pictures && !result.is_error && !is_exact {
         let before = content.len();
         content = off_thread(move || as_pictures(content)).await;
-        if content.len() > before {
-            reg.pictures_shown.store(true, Ordering::Relaxed);
-        } else if tool == "run_code" && reg.pictures_shown.load(Ordering::Relaxed) {
-            content.push(text_block(WORK_FROM_MEMORY.to_owned()));
-        }
+        let drawn = content.len() > before;
+        shown().pictures |= drawn;
+        from_memory = !drawn && tool == "run_code" && shown().pictures;
+    }
+    if let Some(lines) = repeated.filter(|_| tool == "run_code") {
+        content.push(text_block(already_shown(lines)));
+    }
+    if from_memory {
+        content.push(text_block(WORK_FROM_MEMORY.to_owned()));
     }
     content
+}
+
+/// The text is there all the same: a model that has to ask for it once more pays more than the text costs.
+fn already_shown(lines: usize) -> String {
+    format!(
+        "[harness] {lines} lines above were already shown in this window and have not changed since. What you have seen, \
+         code and documents alike, you can work from; print only what is new to you."
+    )
 }
 
 /// The first text of a result as pictures, if that is much cheaper. What the host says about a program stays text.

@@ -39,8 +39,11 @@ process.exit(1);
     let desc = harness_types::features::RUN_CODE_DESCRIPTION;
     let mut blocks: Vec<&str> = desc.split("```js\n").skip(1).map(|b| b.split("\n```").next().unwrap()).collect();
     assert_eq!(blocks.len(), 2, "description examples changed; update this test");
-    blocks.push("console.log(await load('failed')())");
-    let expect = ["2: export async function b() {}", "the next task", "FAILED tests/test_old.py::test_old"];
+    blocks.push(
+        "await h.edit('tests/test_config.py', [{ old: '== 60', new: '== 70' }]);
+        console.log(await load('finish')(() => 'the next task'));",
+    );
+    let expect = ["2: export async function b() {}", "the next task", "FAILED tests/test_config.py::test_timeout"];
     for (i, code) in blocks.iter().enumerate() {
         let res = runner
             .execute(
@@ -52,6 +55,7 @@ process.exit(1);
             .await;
         assert!(!res.is_error, "example {} failed: {}", i + 1, res.output);
         assert!(res.output.contains(expect[i]), "example {} output: {}", i + 1, res.output);
+        assert_eq!(res.output.contains("the next task"), i == 1, "a new failure stops it: {}", res.output);
     }
     assert!(std::fs::read_to_string(root.join("src/config.py")).unwrap().contains("timeout = 60"));
 }
