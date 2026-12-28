@@ -1,4 +1,4 @@
-<!-- source: docs/configuration.md 6b51db132d81 -->
+<!-- source: docs/configuration.md 9ef6ebcc1dd2 -->
 
 [English](../configuration.md)
 
@@ -59,7 +59,7 @@
 | `compact_edit_ack`<br>`精简文件写入回执` | 缩短写文件的回执。在我们的评测里多用了几轮，得分没有提高 |
 | `object_object_hint`<br>`脚本对象序列化提示` | 脚本输出里反复出现 `[object Object]` 时给出提示。在我们的评测里没有好处 |
 | `numbered_experience`<br>`经验逐条编号保存` | 带进新窗口的工作经验逐条编号、原样保存，不再由模型每次整段重写 |
-| `text_pictures`<br>`大段文字画成图片` | 把大段工具结果和换窗概要画成图片，花费不到文字的一半；容易看错的部分仍附文字。目前只在 Claude 桥接上生效 |
+| `text_pictures`<br>`大段文字画成图片` | 把大段工具结果和换窗概要画成图片。Claude 看图的花费不到文字的一半，GPT 约为三分之二；Gemini 每张图价格固定，所以只画长文本。容易看错的部分仍附文字。每个能收图的通道都生效，接口拒收图片时自动改发文字 |
 | `text_picture_models`<br>`使用图片的模型` | `text_pictures` 对哪些模型生效，默认 `claude-opus-5-6` 和 `claude-sonnet-5-6`。其他模型看图可能串行、认错数字 |
 
 ## `config.json`

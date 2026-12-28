@@ -57,6 +57,7 @@ async fn real_run_code_results_read_as_text_and_keep_problems() {
         path: "a.png".into(),
         width: 1,
         height: 1,
+        drawn: None,
     });
     let content = mcp_content(Some(&f.service.store), &res, false).unwrap();
     let view = harness_tools::run_code_model_text(content[0]["text"].as_str().unwrap()).unwrap();

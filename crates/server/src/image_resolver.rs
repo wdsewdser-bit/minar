@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 pub struct StoreImageResolver(pub Store);
 impl ImageResolver for StoreImageResolver {
     fn resolve(&self, blob: &BlobRef) -> Result<Vec<u8>, ProviderError> {
+        if let Some(page) = crate::text_picture::request::page(blob) {
+            return Ok(page);
+        }
         let bytes = self
             .0
             .get_blob(&blob.blake3)

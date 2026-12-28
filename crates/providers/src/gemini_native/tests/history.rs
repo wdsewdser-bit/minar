@@ -437,6 +437,7 @@ fn function_response_turn_stays_isolated_from_user_notes_and_nests_tool_images()
                 path: "shot.png".into(),
                 width: 1,
                 height: 1,
+                drawn: None,
             }],
             artifact_ref: None,
         }],

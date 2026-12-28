@@ -34,11 +34,22 @@ impl OptionalPart {
         Self { remove, refuses, refused_by: Arc::default() }
     }
 
+    /// Whether the model of a request refused the part before.
+    pub fn is_refused(&self, body: &Value) -> bool {
+        self.refused_by.lock().expect("refused parts lock").contains(model_of(body))
+    }
+
     /// Takes the part out of a request to a model that refused it before.
     pub fn leave_out_if_refused(&self, body: &mut Value) {
-        if self.refused_by.lock().expect("refused parts lock").contains(model_of(body)) {
+        if self.is_refused(body) {
             (self.remove)(body);
         }
+    }
+
+    /// For a part that cannot be taken out of a finished body: `without` is the request written without it.
+    pub fn write_both(&self, body: &Value, without: Option<Value>) -> (RequestBody, Option<WithoutPart>) {
+        let without = without.map(|body| WithoutPart { part: self.clone(), body, headers: None });
+        (RequestBody::new(body), without)
     }
 
     /// Writes a request body, and keeps what it takes to send the request again without the part.

@@ -21,11 +21,12 @@ use crate::support::recorded_streams::{collect_model_events, in_chunks, recorded
 async fn chat_answers_although_the_model_takes_no_pictures() {
     let blob = BlobRef::from_bytes(b"pixels", "image/png");
     let resolver = MapImageResolver::with_blob(&blob, b"pixels");
-    let screenshot = harness_types::ToolImage { blob, path: "shot.png".into(), width: 8, height: 4 };
+    let screenshot = harness_types::ToolImage { blob, path: "shot.png".into(), width: 8, height: 4, drawn: None };
+    let page = harness_types::ToolImage { drawn: Some("Read the picture.".into()), ..screenshot.clone() };
     let mut result = tool_result(3, Role::Tool);
-    if let Block::ToolResult { images, .. } = &mut result.blocks[0] {
-        images.push(screenshot);
-    }
+    let Block::ToolResult { images, content, .. } = &mut result.blocks[0] else { panic!("a result") };
+    images.extend([page, screenshot]);
+    let text = content.clone();
     let mut req = base_prepared_request("custom", "some-model");
     req.messages = vec![user_text(1), reasoning_step(2, "custom"), result];
 
@@ -48,6 +49,15 @@ async fn chat_answers_although_the_model_takes_no_pictures() {
     let sent: Vec<_> = transport.requests().iter().map(|request| roles(&request.body.json())).collect();
     let text_only = vec!["system", "user", "assistant", "tool"];
     assert_eq!(sent, [[text_only.clone(), vec!["user"]].concat(), text_only.clone()]);
+    let told = |body: &Value| body["messages"][3]["content"].as_str().unwrap().to_owned();
+    let sent = transport.requests();
+    assert!(told(&sent[0].body.json()).starts_with("Read the picture.\n截图已保存：shot.png"));
+    let without = told(&sent[1].body.json());
+    assert!(
+        without.starts_with(&text)
+            && without.ends_with("模型不可见")
+            && without.lines().count() == text.lines().count() + 1
+    );
     assert_eq!(roles(&provider.prepare(req.clone()).unwrap().payload), text_only, "remembered for this model");
     req.model_id = "other-model".into();
     assert_eq!(roles(&provider.prepare(req).unwrap().payload).len(), 5, "another model is asked first");

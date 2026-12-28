@@ -61,7 +61,7 @@ pub fn load_report_images(workspace_root: &Path, store: &Store, paths: &[String]
         };
         let blob =
             store.put_blob(&bytes, media_type).map_err(|e| format!("REPORT_IMAGE_STORE_FAILED: '{path}': {e}"))?;
-        out.push(ToolImage { blob, path: resolved.to_string_lossy().into_owned(), width, height });
+        out.push(ToolImage { blob, path: resolved.to_string_lossy().into_owned(), width, height, drawn: None });
     }
     Ok(out)
 }

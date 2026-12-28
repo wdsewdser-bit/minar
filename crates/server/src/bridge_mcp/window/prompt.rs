@@ -75,23 +75,6 @@ pub(super) const OVERVIEW_LABEL: &str =
     "The pictures show the other messages, the summaries and the recent actions of \
     the work so far. For the exact words read the history by its #number.";
 
-/// The tower in two parts: what the user said and what is pinned, which the next window needs word for word, and the
-/// rest, which is an overview.
-pub(super) fn split_tower(tower: &str) -> (String, String) {
-    let (mut kept, mut rest) = (String::new(), String::new());
-    let mut is_exact = false;
-    for line in tower.lines() {
-        // The messages are the last part of the tower, and each begins with its number and who wrote it.
-        if let Some((speaker, _)) = line.strip_prefix("[#").and_then(|line| line.split_once(']')) {
-            is_exact = speaker.ends_with(" USER");
-        }
-        let part = if is_exact || line.starts_with("- 📌") { &mut kept } else { &mut rest };
-        part.push_str(line);
-        part.push('\n');
-    }
-    (kept, rest)
-}
-
 // Never truncate JSON or split a decision/anchor. A protected set that alone
 // exceeds the soft budget wins over size; the durable ledger stays unchanged.
 pub(super) fn budgeted_ledger(entries: Vec<Value>) -> String {

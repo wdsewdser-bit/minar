@@ -21,6 +21,7 @@ async fn typed_tool_images_reach_followup_request_and_remain_blob_refs() {
         path: "saved.png".into(),
         width: 100,
         height: 50,
+        drawn: None,
     });
     tools.push_result(result);
     backend.push_scripts([

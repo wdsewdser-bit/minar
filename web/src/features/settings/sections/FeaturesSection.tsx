@@ -291,14 +291,17 @@ function RoutingCard(props: CardProps) {
   );
 }
 
-/** The models that get large texts as pictures. Only the Claude bridge can send them. */
+/** The models that get large texts as pictures, on every channel. */
 function PictureModels(props: { features: FeatureDraft; models: ModelPoolItem[] }) {
   const chosen = () => props.features.current().text_picture_models;
-  // A larger window (`[1m]`) and a dated release are the same model.
+  // A larger window (`[1m]`) and a dated release are the same model, and so is one that several channels offer.
+  const baseName = (id: string) => id.replace(/(-\d{8})?(\[.*)?$/, "");
   const names = createMemo(() => {
-    const offered = props.models.filter((model) => model.provider_id === "claude-bridge");
-    return [...new Set([...offered.map((model) => model.model_id.replace(/(-\d{8})?(\[.*)?$/, "")), ...chosen()])];
+    const offered = props.models.filter((model) => model.supports_vision && model.enabled !== false);
+    return [...new Set([...offered.map((model) => baseName(model.model_id)), ...chosen()])];
   });
+  const label = (name: string) =>
+    modelLabel(name, props.models, props.models.find((model) => baseName(model.model_id) === name)?.provider_id);
   const choose = (name: string, on: boolean) => {
     const others = chosen().filter((other) => other !== name);
     props.features.edit({ text_picture_models: on ? [...others, name].sort() : others });
@@ -321,7 +324,7 @@ function PictureModels(props: { features: FeatureDraft; models: ModelPoolItem[] 
                 disabled={props.features.unsupported()}
                 onChange={(e) => choose(name, e.currentTarget.checked)}
               />
-              {modelLabel(name, props.models, "claude-bridge")}
+              {label(name)}
             </label>
           )}
         </For>

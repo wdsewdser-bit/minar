@@ -8,6 +8,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+pub(crate) mod request;
+
 const WIDTH: usize = 1568;
 const MARGIN: usize = 4;
 const CELL: usize = 8;
@@ -17,8 +19,6 @@ const PAGE_LINES: usize = 45;
 
 /// A shorter text stays text. So the model gets the exact characters of a few lines when it prints only those.
 const MIN_TOKENS: f64 = 600.0;
-/// The share of its tokens that a text costs at most as a picture.
-const MAX_SHARE: f64 = 0.6;
 
 const BACKGROUND: u8 = 0;
 const BLACK: u8 = 1;
@@ -26,6 +26,68 @@ const BLUE: u8 = 4;
 const GREY: u8 = 7;
 const RED_ON_YELLOW: u8 = 10;
 const YELLOW: u8 = 13;
+
+/// How a model counts what it reads. For the texts it is what a character of each kind costs, measured on the files of
+/// this repository; for the pictures it is what the providers document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Billing {
+    Claude,
+    Gpt,
+    Gemini,
+    /// Reckons with the cheapest text and the dearest picture.
+    Unknown,
+}
+
+impl Billing {
+    pub fn of(model: &str) -> Self {
+        let model = model.to_ascii_lowercase();
+        let is = |family: &str| model.contains(family);
+        match () {
+            () if is("claude") => Self::Claude,
+            () if is("gpt") => Self::Gpt,
+            () if is("gemini") => Self::Gemini,
+            () => Self::Unknown,
+        }
+    }
+
+    fn text(self, text: &str) -> f64 {
+        let [letter, digit, blank, line_end, wide, other] = match self {
+            Self::Claude => [0.343, 0.93, 0.04, 1.09, 1.29, 1.063],
+            Self::Gpt | Self::Unknown => [0.205, 1.041, 0.064, 1.17, 0.805, 0.444],
+            Self::Gemini => [0.253, 0.944, 0.136, 1.089, 0.662, 0.526],
+        };
+        let price = |c: char| match c {
+            'a'..='z' | 'A'..='Z' => letter,
+            '0'..='9' => digit,
+            ' ' | '\t' => blank,
+            '\n' => line_end,
+            c if is_wide(c) => wide,
+            _ => other,
+        };
+        text.chars().map(price).sum()
+    }
+
+    fn page(self, height: usize) -> f64 {
+        let squares = |side: usize| (WIDTH.div_ceil(side) * height.div_ceil(side)) as f64;
+        match self {
+            Self::Claude => squares(28),
+            Self::Gpt => squares(32) * 1.2,
+            // Whatever its size.
+            Self::Gemini => 1120.0,
+            Self::Unknown => squares(28).max(1120.0),
+        }
+    }
+
+    /// The share of its tokens that a text costs at most as a picture. GPT counts so few tokens for a text that a full
+    /// page of code saves a third.
+    fn max_share(self) -> f64 {
+        if self == Self::Gpt {
+            0.75
+        } else {
+            0.6
+        }
+    }
+}
 
 pub(crate) struct Drawn {
     /// How to read the pictures. Each rule holds for all pictures, so a window needs it once.
@@ -43,8 +105,8 @@ impl Drawn {
 }
 
 /// `None`: the text is short, or as pictures it would not cost much less.
-pub(crate) fn draw(text: &str) -> Option<Drawn> {
-    let cost = tokens(text);
+pub(crate) fn draw(text: &str, billing: Billing) -> Option<Drawn> {
+    let cost = billing.text(text);
     if cost < MIN_TOKENS {
         return None;
     }
@@ -55,25 +117,53 @@ pub(crate) fn draw(text: &str) -> Option<Drawn> {
     }
     let mut drawn = Drawn { rules: rules(text, &pieces), pieces: pieces.list(), pages: Vec::new() };
     let pages: Vec<_> = canvas.rows.chunks(PAGE_LINES * LINE).collect();
-    let pictures: usize = pages.iter().map(|rows| WIDTH.div_ceil(28) * (rows.len() + 2 * MARGIN).div_ceil(28)).sum();
-    if pictures as f64 + tokens(&drawn.legend()) > cost * MAX_SHARE {
+    let pictures: f64 = pages.iter().map(|rows| billing.page(rows.len() + 2 * MARGIN)).sum();
+    if pictures + billing.text(&drawn.legend()) > cost * billing.max_share() {
         return None;
     }
     drawn.pages = pages.into_iter().map(png).collect();
     Some(drawn)
 }
 
-/// What Claude counts for a text, from the measured price of each kind of character.
-fn tokens(text: &str) -> f64 {
-    let price = |c: char| match c {
-        'a'..='z' | 'A'..='Z' => 0.343,
-        '0'..='9' => 0.93,
-        ' ' | '\t' => 0.04,
-        '\n' => 1.09,
-        c if is_wide(c) => 1.29,
-        _ => 1.063,
-    };
-    text.chars().map(price).sum()
+/// The tower in two parts: what the user said and what is pinned, which the next window needs word for word, and the
+/// rest, which is an overview.
+pub(crate) fn split_tower(tower: &str) -> (String, String) {
+    let (mut kept, mut rest) = (String::new(), String::new());
+    let mut is_exact = false;
+    for line in tower.lines() {
+        // The messages are the last part of the tower, and each begins with its number and who wrote it.
+        if let Some((speaker, _)) = line.strip_prefix("[#").and_then(|line| line.split_once(']')) {
+            is_exact = speaker.ends_with(" USER");
+        }
+        let part = if is_exact || line.starts_with("- 📌") { &mut kept } else { &mut rest };
+        part.push_str(line);
+        part.push('\n');
+    }
+    (kept, rest)
+}
+
+/// What a model reads beside the pictures of a result, before the rules that its window does not hold yet.
+pub(crate) const RESULT_NOTE: &str = "The pictures below are the text of this result.";
+
+/// The tool description says that an edit may be written from a picture seen long ago.
+const WORK_FROM_PICTURES: &str = "Work from them as from text, also many steps later.";
+
+/// The model recalls code from old pictures exactly, but out of habit it reads the file again before it edits, and stops
+/// after a change to look at a result that its checks already passed. It leaves both only if it is told so right before
+/// its next step, not beside the picture or in the tool description.
+pub(crate) const WORK_FROM_MEMORY: &str =
+    "[harness] Files shown earlier in this window, also as pictures, can be quoted exactly \
+    from memory. Write the next edits from them now, without reading them again: if a file has changed, an old text \
+    that no longer fits writes nothing, and the error shows the current lines. Let the same program run the checks \
+    and, once they pass, take the step after them; a check that fails stops it there.";
+
+/// The text of a tool result as pictures, and what the host says about a program, which stays text.
+pub(crate) fn draw_result(text: &str, billing: Billing) -> Option<(Drawn, &str)> {
+    let is_note = |line: &str| line.starts_with("[run_code]") || line.starts_with("[harness_hint:");
+    let body: usize = text.split_inclusive('\n').take_while(|line| !is_note(line)).map(str::len).sum();
+    let mut drawn = draw(&text[..body], billing)?;
+    drawn.rules.insert(0, WORK_FROM_PICTURES);
+    Some((drawn, &text[body..]))
 }
 
 fn is_wide(c: char) -> bool {

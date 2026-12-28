@@ -29,6 +29,7 @@ impl RequestProvider for Model {
             model_id: request.model_id,
             wire_hash: "test".into(),
             payload: json!({}),
+            without_pictures: None,
         })
     }
     fn start(

@@ -186,6 +186,7 @@ impl RequestProvider for KeeperRecorder {
             model_id: req.model_id,
             wire_hash: "fixture".into(),
             payload,
+            without_pictures: None,
         })
     }
     fn start(
@@ -235,6 +236,7 @@ async fn builtin_chatgpt_replays_complete_prefix_one_token_without_history() {
         model_id: "gpt-test".into(),
         wire_hash: "identity".into(),
         payload: payload.clone(),
+        without_pictures: None,
     };
     let registry = &f.service.registry;
     let (_, registration) = registry.provider_registration("chatgpt").unwrap();
@@ -295,6 +297,7 @@ async fn cache_keepalive_reports_observed_outcome_without_reinterpreting_legacy_
                 model_id: req.model_id.clone(),
                 wire_hash: "fake".into(),
                 payload: json!({"input":"unchanged fake prefix","max_output_tokens":1024}),
+                without_pictures: None,
             },
         );
         let result = registry.keeper_probe(req, CancellationToken::new()).await;

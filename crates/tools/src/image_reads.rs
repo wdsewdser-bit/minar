@@ -52,7 +52,7 @@ impl ToolGateway {
             return Ok(None);
         };
         let blob = self.store.put_blob(&bytes, media_type)?;
-        Ok(Some(ToolImage { blob, path: resolved.to_string_lossy().into_owned(), width, height }))
+        Ok(Some(ToolImage { blob, path: resolved.to_string_lossy().into_owned(), width, height, drawn: None }))
     }
 
     fn uploaded_file(&self, path: &Path) -> Result<Option<std::path::PathBuf>, ToolsError> {

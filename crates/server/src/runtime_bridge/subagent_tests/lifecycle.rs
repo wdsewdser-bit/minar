@@ -346,6 +346,7 @@ async fn subagent_idle_timeout_resets_on_activity_and_fires_on_silence() {
                 model_id: request.model_id,
                 payload: json!({}),
                 wire_hash: "paced".into(),
+                without_pictures: None,
             })
         }
         fn start(

@@ -89,7 +89,7 @@ struct SessionMcpRegistration {
     image_store: Option<harness_store::Store>,
     vision: bool,
     /// The model reads a large text as pictures.
-    text_pictures: bool,
+    text_pictures: Option<crate::text_picture::Billing>,
     shown: Arc<Mutex<shown::Shown>>,
     team_dispatcher: Option<crate::Dispatcher>,
     team_job: Option<String>,

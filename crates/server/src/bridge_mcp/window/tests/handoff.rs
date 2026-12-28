@@ -510,7 +510,7 @@ async fn the_next_window_learns_what_the_programs_have_stored() {
 #[test]
 fn the_words_of_the_user_and_the_pins_stay_text_when_the_overview_is_drawn() {
     let tower = "### pins\n- 📌 [PIN:rule] keep: exact\n- [note:x] an idea\n\n### recent\n[#3 USER] first\n- a point\n# a heading\n[#4 ASSISTANT] done\nmore\n[#5 USER] go on";
-    let (kept, rest) = split_tower(tower);
+    let (kept, rest) = crate::text_picture::split_tower(tower);
     assert_eq!(kept, "- 📌 [PIN:rule] keep: exact\n[#3 USER] first\n- a point\n# a heading\n[#5 USER] go on\n");
     assert_eq!(rest, "### pins\n- [note:x] an idea\n\n### recent\n[#4 ASSISTANT] done\nmore\n");
 }
@@ -528,7 +528,7 @@ async fn a_new_window_gets_a_long_overview_as_pictures() {
     }
     let plain = turn.control(&reg, json!({"op": "prepare", "native": "old"})).await.unwrap();
     assert_eq!(plain["pictures"], json!([]));
-    reg.text_pictures = true;
+    reg.text_pictures = Some(crate::text_picture::Billing::Claude);
     let drawn = turn.control(&reg, json!({"op": "prepare", "native": "old"})).await.unwrap();
     assert_eq!(drawn["pictures"][1]["source"]["media_type"], "image/png");
     let (plain, drawn) = (plain["prompt"].as_str().unwrap(), drawn["prompt"].as_str().unwrap());

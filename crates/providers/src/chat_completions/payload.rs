@@ -17,6 +17,17 @@ pub fn build_chat_completions_payload_with_options(
     table: &CapabilityTable,
     image_resolver: Option<&dyn ImageResolver>,
 ) -> Result<Value, ProviderError> {
+    build_payload(req, config, table, image_resolver, true)
+}
+
+/// `tool_images`: whether a model that takes pictures gets those of tool results.
+pub(super) fn build_payload(
+    req: &PreparedRequest,
+    config: &ChatCompletionsConfig,
+    table: &CapabilityTable,
+    image_resolver: Option<&dyn ImageResolver>,
+    tool_images: bool,
+) -> Result<Value, ProviderError> {
     let mut payload = Map::new();
     payload.insert("model".to_owned(), json!(req.model_id));
     let max_tokens_field = match config.dialect {
@@ -56,7 +67,8 @@ pub fn build_chat_completions_payload_with_options(
         payload.insert("prompt_cache_key".to_owned(), json!(prompt_cache_key(req.session_id.as_str())));
     }
 
-    let shows_tool_images = config.dialect == ChatCompletionsDialect::OpenAi
+    let shows_tool_images = tool_images
+        && config.dialect == ChatCompletionsDialect::OpenAi
         && table.supports_vision(req.provider_id.as_str(), "openai", &req.model_id);
     let messages = convert_chat_messages(req, config, shows_tool_images, image_resolver)?;
     payload.insert("messages".to_owned(), Value::Array(messages));

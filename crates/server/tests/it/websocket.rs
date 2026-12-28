@@ -71,6 +71,7 @@ async fn assert_usage_refresh_does_not_block(f: &mut Fixture) {
                 model_id: r.model_id,
                 wire_hash: "test".into(),
                 payload: json!({}),
+                without_pictures: None,
             })
         }
         fn start(

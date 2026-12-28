@@ -112,6 +112,7 @@ impl ChatGptProvider {
             model_id: request.model_id.clone(),
             wire_hash: String::new(),
             payload,
+            without_pictures: None,
         })
     }
 

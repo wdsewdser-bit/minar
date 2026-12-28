@@ -92,6 +92,7 @@ impl RequestProvider for RecordingSubagentProvider {
             model_id: request.model_id,
             wire_hash: cache_read.to_string(),
             payload: json!({"tier": request.tier, "cache_read": cache_read, "fixture_sid":request.session_id}),
+            without_pictures: None,
         })
     }
 

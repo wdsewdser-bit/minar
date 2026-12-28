@@ -29,7 +29,7 @@ pub use sandwich::{
     AssembledContext, BridgeOverheadReport, LayerBudgetUsage, SandwichInput,
 };
 pub use skeletal_tower::{
-    build_skeletal_tower, compress_messages_to_chapter_card, dehydrate_long_code_blocks, fold_expired_images,
+    build_skeletal_tower, compress_messages_to_chapter_card, dehydrate_long_code_blocks, fold_expired_images, is_tower,
     ChapterCard, HotFileEntry, LedgerNoteEntry, PinnedItem, SkeletalTower, SkeletalTowerInput, TowerBudget,
     DEFAULT_IMAGE_TTL_TURNS, STANDING_LABEL,
 };

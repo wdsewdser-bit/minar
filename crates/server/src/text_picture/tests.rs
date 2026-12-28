@@ -13,8 +13,8 @@ fn pixels(page: &[u8]) -> (usize, usize, Vec<u8>) {
 #[test]
 fn a_large_text_becomes_pages_and_a_short_one_stays_text() {
     let line = "    let range_text = &before_text[range_start..line_offsets[hunk.end]];\n";
-    assert!(draw(&line.repeat(12)).is_none());
-    let drawn = draw(&line.repeat(300)).unwrap();
+    assert!(draw(&line.repeat(12), Billing::Claude).is_none());
+    let drawn = draw(&line.repeat(300), Billing::Claude).unwrap();
     assert_eq!(drawn.pages.len(), 3);
     let (width, height, raw) = pixels(&drawn.pages[0]);
     assert_eq!((width, height, raw.len()), (1568, 728, 728 * 785));
@@ -26,7 +26,7 @@ fn a_large_text_becomes_pages_and_a_short_one_stays_text() {
 #[test]
 fn what_is_easy_to_misread_goes_along_as_text() {
     let text = "开关 `自动记错笔记` 已打开，见 config（默认）；完成 😀👍 然后, 结束 ```\n".repeat(80);
-    let legend = draw(&text).unwrap().legend();
+    let legend = draw(&text, Billing::Claude).unwrap().legend();
     for piece in ["‹1›`自动记错笔记`\n", "›g（\n", "›😀👍\n", "›后,\n", "›```"] {
         assert!(legend.contains(piece), "{piece} in {legend}");
     }
@@ -38,8 +38,30 @@ fn what_is_easy_to_misread_goes_along_as_text() {
 fn a_text_that_would_not_get_cheaper_stays_text() {
     // Every line has another piece without a glyph.
     let text: String = (0..900u32).map(|i| format!("{}\n", char::from_u32(0x1f300 + i % 700).unwrap())).collect();
-    assert!(tokens(&text) > 1500.0);
-    assert!(draw(&text.repeat(2)).is_none());
+    assert!(Billing::Claude.text(&text) > 1500.0);
+    assert!(draw(&text.repeat(2), Billing::Claude).is_none());
+}
+
+#[test]
+fn each_model_counts_in_its_own_way() {
+    for (model, billing) in [
+        ("claude-opus-5-6[1m]", Billing::Claude),
+        ("gpt-6.3-astra", Billing::Gpt),
+        ("gemini-4-hydrogen", Billing::Gemini),
+        ("qwen-max", Billing::Unknown),
+    ] {
+        assert_eq!(Billing::of(model), billing);
+    }
+    let page = |billing: Billing| billing.page(728).ceil();
+    assert_eq!([Billing::Claude, Billing::Gpt, Billing::Gemini].map(page), [1456.0, 1353.0, 1120.0]);
+
+    let drawn = |text: &str| {
+        [Billing::Claude, Billing::Gpt, Billing::Gemini, Billing::Unknown].map(|billing| draw(text, billing).is_some())
+    };
+    let code = "    let range_text = &before_text[range_start..line_offsets[hunk.end]];\n";
+    assert_eq!(drawn(&code.repeat(60)), [true, true, false, false], "a short page costs Gemini as much as a full one");
+    assert_eq!(drawn(&code.repeat(300)), [true, true, true, false]);
+    assert_eq!(drawn(&"把大段文字画成图片可以省下很多输入。".repeat(900)), [true; 4]);
 }
 
 #[test]
@@ -56,7 +78,7 @@ fn every_common_character_has_a_glyph() {
 #[ignore = "writes files"]
 fn pictures_of_a_file() {
     let (from, to) = (std::env::var("TEXT_PICTURE_IN").unwrap(), std::env::var("TEXT_PICTURE_OUT").unwrap());
-    let drawn = draw(&std::fs::read_to_string(from).unwrap()).unwrap();
+    let drawn = draw(&std::fs::read_to_string(from).unwrap(), Billing::Claude).unwrap();
     std::fs::write(format!("{to}/legend.txt"), drawn.legend()).unwrap();
     for (i, page) in drawn.pages.iter().enumerate() {
         std::fs::write(format!("{to}/page{i}.png"), page).unwrap();

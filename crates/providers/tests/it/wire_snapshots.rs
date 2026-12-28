@@ -167,7 +167,7 @@ fn tool_results(seq: u64, call_seq: u64, images: Vec<ToolImage>) -> Message {
 
 /// The conversation shapes whose encoding differs between the adapters.
 fn conversations() -> Vec<(&'static str, Vec<Message>)> {
-    let screenshot = ToolImage { blob: blob(), path: "shot.png".to_owned(), width: 8, height: 4 };
+    let screenshot = ToolImage { blob: blob(), path: "shot.png".to_owned(), width: 8, height: 4, drawn: None };
     vec![
         (
             "first_turn_with_image",

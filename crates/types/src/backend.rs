@@ -259,6 +259,9 @@ pub struct WireRequest {
     pub model_id: String,
     pub wire_hash: String,
     pub payload: Value,
+    /// The payload without the pictures of tool results, for an endpoint that may refuse them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub without_pictures: Option<Value>,
 }
 
 /// Control command sent to a running session backend.

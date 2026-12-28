@@ -90,6 +90,7 @@ async fn restored_history_images_state_their_origin() {
             path: "shots/first.png".into(),
             width: 1,
             height: 1,
+            drawn: None,
         }],
     };
     let messages = vec![

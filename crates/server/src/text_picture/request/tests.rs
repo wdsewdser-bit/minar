@@ -1,0 +1,132 @@
+use harness_types::{CallId, ProviderId, QuotaBucketId, RunId, SessionId, StepId, ThinkingLevel, Tier};
+use serde_json::json;
+
+use super::*;
+
+const CODE: &str = "    let range_text = &before_text[range_start..line_offsets[hunk.end]];\n";
+
+fn message(role: Role, blocks: Vec<Block>) -> Message {
+    Message {
+        id: MessageId::new("m"),
+        seq: 1,
+        role,
+        blocks,
+        extracted_notes: vec![],
+        skeletal_summary: String::new(),
+        canonical_bytes_ref: None,
+        source: Provenance::CoreSynthetic,
+        is_pinned: false,
+        complete: true,
+        native_items: vec![],
+    }
+}
+
+fn request(calls: &[(&str, String)]) -> PreparedRequest {
+    let mut messages = vec![message(Role::User, vec![Block::Text { text: "Go.".into() }])];
+    for (n, (tool, content)) in calls.iter().enumerate() {
+        let call_id = CallId::new(format!("call-{n}"));
+        let call = Block::ToolUse { call_id: call_id.clone(), name: (*tool).into(), input: json!({}), rationale: None };
+        let result = Block::ToolResult {
+            call_id,
+            content: content.clone(),
+            is_error: *tool == "fails",
+            artifact_ref: None,
+            images: vec![],
+        };
+        messages.extend([message(Role::Assistant, vec![call]), message(Role::Tool, vec![result])]);
+    }
+    PreparedRequest {
+        session_id: SessionId::new("s"),
+        run_id: RunId::new("r"),
+        step_id: StepId::new("step"),
+        provider_id: ProviderId::new("p"),
+        model_id: "claude-opus-5-6".into(),
+        tier: Tier::Med,
+        thinking: ThinkingLevel::Medium,
+        quota_bucket_id: QuotaBucketId::new("q"),
+        system_layers: vec!["The rules.".into()],
+        messages,
+        tools_schema: json!({"tools": []}),
+        max_output_tokens: 256,
+    }
+}
+
+fn draw(mut request: PreparedRequest, window: u64) -> PreparedRequest {
+    draw_texts(&mut request, Billing::Claude, Some(window), |tool| tool == "history");
+    request
+}
+
+/// What each result says beside its pictures, and how many it has.
+fn results(request: &PreparedRequest) -> Vec<(String, usize)> {
+    let blocks = request.messages.iter().flat_map(|message| &message.blocks);
+    let result = blocks.filter_map(|block| match block {
+        Block::ToolResult { content, images, .. } => {
+            let beside = images.first().and_then(|image| image.drawn.as_deref()).unwrap_or(content);
+            Some((beside.to_owned(), images.len()))
+        }
+        _ => None,
+    });
+    result.collect()
+}
+
+#[test]
+fn large_results_become_pictures_and_the_history_keeps_their_text() {
+    let long = CODE.repeat(100);
+    let calls = [
+        ("run_code", "short".to_owned()),
+        ("run_code", format!("{long}[run_code] return: 7")),
+        ("read", long.clone()),
+        ("run_code", "short".to_owned()),
+        ("history", long.clone()),
+        ("fails", long.clone()),
+    ];
+    let drawn = draw(request(&calls), 1_000_000);
+    let told = results(&drawn);
+    assert_eq!(told[0], ("short".into(), 0));
+    assert!(told[1].0.starts_with(RESULT_NOTE) && told[1].0.contains("A grey ¶"));
+    assert!(told[1].0.ends_with("\n[run_code] return: 7"));
+    assert_eq!(told[2], (RESULT_NOTE.into(), 1), "each rule once");
+    assert_eq!(told[3], (format!("short\n{WORK_FROM_MEMORY}"), 0));
+    assert_eq!(told[4..], [(long.clone(), 0), (long.clone(), 0)]);
+    let Block::ToolResult { content, images, .. } = &drawn.messages[6].blocks[0] else { panic!("a result") };
+    assert_eq!(content, &long, "for a model that gets no pictures");
+    assert_eq!(images[0].path, "text of call-2, page 1");
+    let png = page(&images[0].blob).unwrap();
+    assert_eq!(BlobRef::from_bytes(&png, "image/png"), images[0].blob);
+}
+
+#[test]
+fn a_longer_request_begins_with_the_same_messages() {
+    let long = |n: usize| format!("{n}\n{}", CODE.repeat(100));
+    let mut calls: Vec<_> = (0..6).map(|n| ("read", long(n))).collect();
+    let before = draw(request(&calls), 1_000_000);
+    calls.push(("read", long(6)));
+    let after = draw(request(&calls), 1_000_000);
+    assert_eq!(after.messages[..before.messages.len()], before.messages);
+}
+
+#[test]
+fn what_no_longer_fits_stays_text() {
+    let calls: Vec<_> = (0..100).map(|n| ("read", format!("{n}\n{}", CODE.repeat(60)))).collect();
+    let pages = |window| results(&draw(request(&calls), window)).iter().map(|(_, pages)| pages).sum::<usize>();
+    assert_eq!((pages(200_000), pages(400_000)), (80, 100));
+}
+
+#[test]
+fn the_overview_of_a_window_becomes_its_first_message() {
+    let said = "[#7 USER] Keep the exact words.";
+    let tower =
+        format!("[L3.1 notes]\n- 📌 [PIN:1] pinned\n{}{said}\n", "[#5 ASSISTANT] read and changed files\n".repeat(200));
+    let mut request = request(&[("read", CODE.repeat(100))]);
+    request.system_layers.push(tower);
+    let drawn = draw(request, 1_000_000);
+    let layer = &drawn.system_layers[1];
+    assert!(layer.contains(said) && layer.contains("pinned") && layer.ends_with(OVERVIEW_IN_PICTURES));
+    assert!(!layer.contains("ASSISTANT"));
+    let [Block::Text { text }, Block::Image { blob, .. }, ..] = &drawn.messages[0].blocks[..] else {
+        panic!("{:?}", drawn.messages[0])
+    };
+    assert!(text.starts_with(OVERVIEW_LABEL) && text.contains("A grey ¶"));
+    assert!(page(blob).is_some());
+    assert_eq!(results(&drawn)[0].0.matches('¶').count(), 0, "the overview told how to read pictures");
+}

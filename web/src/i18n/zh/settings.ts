@@ -579,8 +579,8 @@ export const settings = {
   "What the assistant learned is kept note by note and word for word for the next window. It adds and removes notes instead of writing one paragraph again each time.":
     "换窗时的工作经验由程序逐条原样保存并编号，助手只增删，不再每次整段重写。",
   "Large texts as pictures": "大段文字画成图片",
-  "The chosen Claude models get large results and the overview of a new window as pictures, which costs less than half of the text. What is easy to misread goes along as text.":
-    "选中的 Claude 模型收到的大段结果和换窗概要改用图片，花费不到文字的一半。容易看错的部分仍附文字。",
+  "The chosen models get large results and the overview of a new window as pictures, on every channel that takes images. A picture costs Claude less than half of the text, and GPT about two thirds. What is easy to misread goes along as text.":
+    "所选模型在每个能收图的通道上，都以图片收到大段结果和新窗口的概要。Claude 看图的花费不到文字的一半，GPT 约为三分之二；容易看错的部分仍附文字。",
   "Models that get pictures": "使用图片的模型",
   "Opus 5.6 and Sonnet 5.6 read the pictures reliably. Others may mix up lines and digits, so choose them only to try it.":
     "Opus 5.6 和 Sonnet 5.6 读图可靠。其他模型可能看串行、认错数字，只建议试用时勾选。",

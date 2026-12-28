@@ -91,14 +91,16 @@ test("every section shows its cards", () => {
         section: "advanced",
         features: { ...PRESET_FEATURES.ultra_saver, text_pictures },
         availableModels: [
-          { provider_id: "claude-bridge", model_id: "claude-haiku-5-5[1m]" },
-          { provider_id: "other", model_id: "some-model" },
+          { provider_id: "claude-bridge", model_id: "claude-haiku-5-5[1m]", supports_vision: true },
+          { provider_id: "other", model_id: "some-model", supports_vision: true },
+          { provider_id: "chatgpt", model_id: "gpt-6.3-astra", supports_vision: true },
+          { provider_id: "deepseek", model_id: "deepseek-flash", supports_vision: false },
         ] as ModelPoolItem[],
       }),
     );
   assert.ok(!withPictures(false).includes("Models that get pictures"), "asked only when pictures are on");
   const boxes = withPictures(true).match(/<input[^>]*type="checkbox"[^>]*>[^<]*/g) ?? [];
-  assert.equal(boxes.length, 3, "the models of the Claude bridge and the chosen ones");
+  assert.equal(boxes.length, 5, "the models of every channel that see images, and the chosen ones");
   assert.equal(boxes.filter((box) => / checked/.test(box)).length, 2);
 
   const decisionHtml = htmlOf(() => Settings({ ...baseProps, section: "decision" }));

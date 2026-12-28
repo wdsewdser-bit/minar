@@ -393,6 +393,7 @@ fn wire() -> WireRequest {
         model_id: "gpt-4.1".into(),
         wire_hash: "h".into(),
         payload: serde_json::json!({}),
+        without_pictures: None,
     }
 }
 #[tokio::test]

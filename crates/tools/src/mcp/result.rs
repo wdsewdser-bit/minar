@@ -56,6 +56,7 @@ pub(super) fn decode_mcp_call_result(server: &str, tool: &str, result: Value, st
                                     path: format!("mcp://{server}/{tool}/{idx}.{ext}"),
                                     width,
                                     height,
+                                    drawn: None,
                                 });
                             }
                         }

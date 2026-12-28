@@ -67,6 +67,11 @@ impl LineTokenTracker {
     }
 }
 
+/// Whether a layer of the system prompt is the tower: it begins with the header of a tier.
+pub fn is_tower(layer: &str) -> bool {
+    layer.starts_with("[L3.")
+}
+
 /// Build the 3-level skeletal memory tower (pure & byte-deterministic).
 pub fn build_skeletal_tower(input: &SkeletalTowerInput, features: &HarnessFeatures) -> SkeletalTower {
     build_skeletal_tower_with_live_pins(input, features, &BTreeSet::new())

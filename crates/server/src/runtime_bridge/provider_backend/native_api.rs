@@ -18,6 +18,7 @@ pub(super) async fn start(
     step.remember_parent(&request, None, None);
     // Only the real request has the rule: no fork of it, no transcript of a bridge and no shadow consultation.
     let constrained = step.rule.take().map(|rule| rule.attach(&mut request)).is_some();
+    let mut request = step.draw_texts(request).await?;
     request.model_id = step.plan.expanded_model.clone();
     let plan = &step.plan;
     let mut wire = match (plan.channel, stable_prefix) {

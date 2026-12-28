@@ -17,7 +17,7 @@ pub(crate) fn anthropic(
     if images.is_empty() || !vision {
         return Ok(json!(fallback(text, images)));
     }
-    let mut content = vec![json!({ "type": "text", "text": text })];
+    let mut content = vec![json!({ "type": "text", "text": beside(text, images) })];
     for image in images {
         let data = resolve_image_base64(resolver, &image.blob)?;
         let source = json!({ "type": "base64", "media_type": image.blob.media_type, "data": data });
@@ -35,7 +35,7 @@ pub(crate) fn responses(
     if images.is_empty() || !vision {
         return Ok(json!(fallback(text, images)));
     }
-    let mut content = vec![json!({ "type": "input_text", "text": text })];
+    let mut content = vec![json!({ "type": "input_text", "text": beside(text, images) })];
     for image in images {
         content.push(responses_image(resolver, &image.blob)?);
     }
@@ -48,14 +48,23 @@ pub(crate) fn responses_image(resolver: Option<&dyn ImageResolver>, blob: &BlobR
 
 /// The text of a tool result for a model that does not get its pictures.
 pub(crate) fn fallback(text: &str, images: &[ToolImage]) -> String {
-    with_lines(text, images.iter().map(ToolImage::placeholder))
+    with_lines(text, not_drawn(images).map(ToolImage::placeholder))
 }
 
-/// The text of a tool result on Chat Completions, where a tool message is text only. It stays true when the pictures
-/// are taken out again.
+/// The text of a tool result for a model that sees its pictures.
+pub(crate) fn beside<'a>(text: &'a str, images: &'a [ToolImage]) -> &'a str {
+    images.iter().find_map(|image| image.drawn.as_deref()).unwrap_or(text)
+}
+
+/// The pictures that are not only the text of the result once more.
+fn not_drawn(images: &[ToolImage]) -> impl Iterator<Item = &ToolImage> {
+    images.iter().filter(|image| image.drawn.is_none())
+}
+
+/// The text of a tool result on Chat Completions, where a tool message is text only.
 pub(crate) fn chat_result(text: &str, images: &[ToolImage]) -> String {
     let line = |image: &ToolImage| format!("{}；图片附在这批工具结果之后，没有附上则模型不可见", image.caption());
-    with_lines(text, images.iter().map(line))
+    with_lines(beside(text, images), not_drawn(images).map(line))
 }
 
 /// Shows the pictures of a batch of tool results. Belongs right behind the last of them.
@@ -74,17 +83,6 @@ pub(crate) fn chat_message(
 
 pub(crate) fn chat_image(resolver: Option<&dyn ImageResolver>, blob: &BlobRef) -> Result<Value, ProviderError> {
     Ok(json!({ "type": "image_url", "image_url": { "url": data_uri(resolver, blob)? } }))
-}
-
-/// Takes the messages of `chat_message` out of a request and tells whether there were any.
-pub(crate) fn remove_chat_messages(body: &mut Value) -> bool {
-    let Some(messages) = body["messages"].as_array_mut() else { return false };
-    let mark = format!("<harness_note source=\"{CHAT_NOTE_SOURCE}\">");
-    let shows_pictures =
-        |message: &Value| message["content"][0]["text"].as_str().is_some_and(|text| text.starts_with(&mark));
-    let before = messages.len();
-    messages.retain(|message| !shows_pictures(message));
-    messages.len() != before
 }
 
 /// Servers word this in too many ways to list them, so every rejected request counts. Some answer with a server error

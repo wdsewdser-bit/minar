@@ -8,6 +8,10 @@ pub struct ToolImage {
     pub path: String,
     pub width: u32,
     pub height: u32,
+    /// The picture shows the text of the result: what a model that sees it reads in place of that text. The stored
+    /// history never has such a picture.
+    #[serde(skip)]
+    pub drawn: Option<std::sync::Arc<str>>,
 }
 
 impl ToolImage {

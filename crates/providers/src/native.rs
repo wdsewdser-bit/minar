@@ -48,6 +48,16 @@ pub trait NativeProtocol: Sized + Send + Sync + 'static {
 
     fn payload(&self, request: &PreparedRequest, context: PayloadContext<'_>) -> Result<Value, ProviderError>;
 
+    /// The same request without the pictures of tool results, where an endpoint may refuse them.
+    fn payload_without_pictures(
+        &self,
+        _request: &PreparedRequest,
+        _context: PayloadContext<'_>,
+        _payload: &Value,
+    ) -> Result<Option<Value>, ProviderError> {
+        Ok(None)
+    }
+
     /// The HTTP request for a written payload. What has to run before it, like a gateway on this machine, starts here.
     fn request(
         &self,
@@ -132,13 +142,21 @@ impl<P: NativeProtocol> NativeProvider<P> {
 
     fn write(&self, request: PreparedRequest, context: PayloadContext<'_>) -> Result<WireRequest, ProviderError> {
         let payload = self.protocol.payload(&request, context)?;
+        let without_pictures = self.protocol.payload_without_pictures(&request, context, &payload)?;
         let model_id = self.protocol.wire_model(&request.model_id);
         let request_key = build_request_key(&request);
         let wire_hash = compute_wire_hash(&payload)?;
         let named = Some(&request.quota_bucket_id);
         let bucket = resolve_quota_bucket(&request.provider_id, &model_id, named, Some(self.protocol.default_bucket()));
         self.buckets.insert(&request_key, &wire_hash, bucket);
-        Ok(WireRequest { request_key, provider_id: request.provider_id, model_id, wire_hash, payload })
+        Ok(WireRequest {
+            request_key,
+            provider_id: request.provider_id,
+            model_id,
+            wire_hash,
+            payload,
+            without_pictures,
+        })
     }
 }
 

@@ -14,7 +14,13 @@ impl ImageResolver for Resolver {
 }
 
 fn screenshot(path: &str) -> ToolImage {
-    ToolImage { blob: BlobRef::from_bytes(b"pixels", "image/png"), path: path.into(), width: 160, height: 120 }
+    ToolImage {
+        blob: BlobRef::from_bytes(b"pixels", "image/png"),
+        path: path.into(),
+        width: 160,
+        height: 120,
+        drawn: None,
+    }
 }
 
 fn result(call: &str, images: Vec<ToolImage>) -> Block {

@@ -1,6 +1,7 @@
 //! One tool call of a bridge, from the check of its rights to the reply.
 
 use super::*;
+use crate::text_picture;
 use harness_runtime::OpenToolCall;
 use window::WindowTurn;
 
@@ -328,22 +329,22 @@ pub(super) async fn model_content(
     // These tools give what was drawn before word for word.
     let is_exact = window::tool(tool);
     let mut from_memory = false;
-    if reg.text_pictures && !result.is_error && !is_exact {
+    if let Some(billing) = reg.text_pictures.filter(|_| !result.is_error && !is_exact) {
         let rules;
-        (content, rules) = off_thread(move || as_pictures(content)).await;
+        (content, rules) = off_thread(move || as_pictures(content, billing)).await;
         if rules.is_empty() {
             from_memory = tool == "run_code" && shown().pictures;
         } else {
             let rules = shown().new_rules(rules);
             let pieces = content[0]["text"].as_str().unwrap_or_default();
-            content[0]["text"] = json!([&[PICTURES_NOTE], &rules[..]].concat().join(" ") + pieces);
+            content[0]["text"] = json!([&[text_picture::RESULT_NOTE], &rules[..]].concat().join(" ") + pieces);
         }
     }
     if let Some(lines) = repeated.filter(|_| tool == "run_code") {
         content.push(text_block(already_shown(lines)));
     }
     if from_memory {
-        content.push(text_block(WORK_FROM_MEMORY.to_owned()));
+        content.push(text_block(text_picture::WORK_FROM_MEMORY.to_owned()));
     }
     content
 }
@@ -357,41 +358,20 @@ fn already_shown(lines: usize) -> String {
 }
 
 /// The first text of a result as pictures, if that is much cheaper, and the rules for reading them. Before the pictures
-/// stand the pieces that go along as text. What the host says about a program stays text.
-fn as_pictures(mut content: Vec<Value>) -> (Vec<Value>, Vec<&'static str>) {
-    let Some(text) = content.first().and_then(|block| block["text"].as_str()) else { return (content, Vec::new()) };
-    let is_note = |line: &str| line.starts_with("[run_code]") || line.starts_with("[harness_hint:");
-    let body: usize = text.split_inclusive('\n').take_while(|line| !is_note(line)).map(str::len).sum();
-    let Some(drawn) = crate::text_picture::draw(&text[..body]) else { return (content, Vec::new()) };
-    let notes = text[body..].to_owned();
+/// stand the pieces that go along as text.
+fn as_pictures(mut content: Vec<Value>, billing: text_picture::Billing) -> (Vec<Value>, Vec<&'static str>) {
+    let text = content.first().and_then(|block| block["text"].as_str()).unwrap_or_default();
+    let Some((drawn, notes)) = text_picture::draw_result(text, billing) else { return (content, Vec::new()) };
+    let page =
+        |png: &Vec<u8>| json!({"type":"image","mimeType":"image/png","data":harness_providers::encode_base64(png)});
     let mut blocks = vec![text_block(drawn.pieces)];
-    blocks.extend(
-        drawn
-            .pages
-            .iter()
-            .map(|page| json!({"type":"image","mimeType":"image/png","data":harness_providers::encode_base64(page)})),
-    );
+    blocks.extend(drawn.pages.iter().map(page));
     if !notes.is_empty() {
-        blocks.push(text_block(notes));
+        blocks.push(text_block(notes.to_owned()));
     }
     content.splice(..1, blocks);
-    let mut rules = vec![WORK_FROM_PICTURES];
-    rules.extend(drawn.rules);
-    (content, rules)
+    (content, drawn.rules)
 }
-
-const PICTURES_NOTE: &str = "The pictures below are the text of this result.";
-
-/// The tool description says that an edit may be written from a picture seen long ago.
-const WORK_FROM_PICTURES: &str = "Work from them as from text, also many steps later.";
-
-/// The model recalls code from old pictures exactly, but out of habit it reads the file again before it edits, and stops
-/// after a change to look at a result that its checks already passed. It leaves both only if it is told so right before
-/// its next step, not beside the picture or in the tool description.
-const WORK_FROM_MEMORY: &str = "[harness] Files shown earlier in this window, also as pictures, can be quoted exactly \
-    from memory. Write the next edits from them now, without reading them again: if a file has changed, an old text \
-    that no longer fits writes nothing, and the error shows the current lines. Let the same program run the checks \
-    and, once they pass, take the step after them; a check that fails stops it there.";
 
 /// What the host has to say about a result. The model wrote the reason of its own stop itself, and the output of a soft
 /// reject says everything already.

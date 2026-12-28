@@ -14,7 +14,7 @@ use std::fmt;
 use std::future::ready;
 
 use harness_types::{
-    PreparedRequest, ProviderError, QuotaBucketId, RequestCapabilities, ThinkingTextAvailability, WireRequest,
+    Block, PreparedRequest, ProviderError, QuotaBucketId, RequestCapabilities, ThinkingTextAvailability, WireRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -29,6 +29,7 @@ use crate::{resolve_v1_endpoint, tool_images, BoxFuture};
 
 pub use decoder::ChatCompletionsStreamDecoder;
 pub use payload::build_chat_completions_payload_with_options;
+use payload::build_payload;
 
 #[cfg(test)]
 mod tests;
@@ -126,7 +127,7 @@ impl NativeProtocol for ChatCompletions {
     type Config = ChatCompletionsConfig;
 
     fn new(config: ChatCompletionsConfig) -> Self {
-        let tool_images = OptionalPart::new(tool_images::remove_chat_messages, tool_images::may_refuse_images);
+        let tool_images = OptionalPart::new(|_| false, tool_images::may_refuse_images);
         Self { config, tool_images }
     }
 
@@ -157,10 +158,26 @@ impl NativeProtocol for ChatCompletions {
     }
 
     fn payload(&self, request: &PreparedRequest, context: PayloadContext<'_>) -> Result<Value, ProviderError> {
-        let mut payload =
-            build_chat_completions_payload_with_options(request, &self.config, context.table, context.images)?;
-        self.tool_images.leave_out_if_refused(&mut payload);
+        let write = |pictures| build_payload(request, &self.config, context.table, context.images, pictures);
+        let payload = write(true)?;
+        if self.tool_images.is_refused(&payload) {
+            return write(false);
+        }
         Ok(payload)
+    }
+
+    fn payload_without_pictures(
+        &self,
+        request: &PreparedRequest,
+        context: PayloadContext<'_>,
+        payload: &Value,
+    ) -> Result<Option<Value>, ProviderError> {
+        let shows = |block: &Block| matches!(block, Block::ToolResult { images, .. } if !images.is_empty());
+        if !request.messages.iter().flat_map(|message| &message.blocks).any(shows) {
+            return Ok(None);
+        }
+        let without = build_payload(request, &self.config, context.table, context.images, false)?;
+        Ok((without != *payload).then_some(without))
     }
 
     fn request(
@@ -176,7 +193,7 @@ impl NativeProtocol for ChatCompletions {
         };
         let request = required_key(&config.api_key, channel).map(|key| {
             let url = resolve_v1_endpoint(&config.base_url, "chat/completions");
-            let (body, without_part) = self.tool_images.write(wire.payload);
+            let (body, without_part) = self.tool_images.write_both(&wire.payload, wire.without_pictures);
             let spec = HttpRequestSpec { url, headers: bearer_headers(key), body };
             NativeRequest {
                 timeouts: config.http_timeouts,

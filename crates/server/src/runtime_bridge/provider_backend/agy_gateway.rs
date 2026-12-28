@@ -39,6 +39,7 @@ pub(super) async fn start(
     if let Some(rule) = step.rule.take() {
         rule.attach(&mut request);
     }
+    let request = step.draw_texts(request).await?;
     let provider: Arc<dyn RequestProvider> = gateway;
     let wire = provider.prepare_with_capability_table(request, &step.plan.cap_table)?;
     let prompt = harness_providers::wire_system_prompt(&wire.payload);

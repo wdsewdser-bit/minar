@@ -137,6 +137,7 @@ impl RequestProvider for FakeModel {
             model_id: request.model_id,
             wire_hash: "fake-wire-hash".to_owned(),
             payload,
+            without_pictures: None,
         })
     }
 

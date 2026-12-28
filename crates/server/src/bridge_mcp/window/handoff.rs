@@ -485,11 +485,11 @@ impl WindowTurn {
             _ => 0,
         };
         let mut pictures = Vec::new();
-        if reg.text_pictures {
-            let (kept, rest) = split_tower(&tower);
+        if let Some(billing) = reg.text_pictures {
+            let (kept, rest) = crate::text_picture::split_tower(&tower);
             let actions = packet.actions.as_array().into_iter().flatten().map(|action| format!("\n{action}"));
             let overview = format!("{rest}\nRecent actions:{}", actions.collect::<String>());
-            let drawn = tokio::task::spawn_blocking(move || crate::text_picture::draw(&overview));
+            let drawn = tokio::task::spawn_blocking(move || crate::text_picture::draw(&overview, billing));
             if let Some(drawn) = drawn.await.map_err(|e| e.to_string())? {
                 tower = format!("{kept}\n{OVERVIEW_IN_PICTURES}");
                 packet.actions = json!("in the pictures");

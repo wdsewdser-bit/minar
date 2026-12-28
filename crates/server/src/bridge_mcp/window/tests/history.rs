@@ -235,7 +235,13 @@ async fn review_history_read_reattaches_trusted_screenshot_blob() {
     let bytes = b"fixture screenshot bytes";
     let blob = turn.store.put_blob(bytes, "image/png").unwrap();
     let mut tool = ToolExecResult::ok_readonly("captured");
-    tool.images.push(harness_types::ToolImage { blob, path: "capture.png".into(), width: 100, height: 50 });
+    tool.images.push(harness_types::ToolImage {
+        blob,
+        path: "capture.png".into(),
+        width: 100,
+        height: 50,
+        drawn: None,
+    });
     let lines = turn.finish_tool("run_code", json!({}), &tool, false).await;
     let seq: u64 = lines[0].trim_start_matches("[#").trim_end_matches(']').parse().unwrap();
     let recalled = turn.execute(&reg, "history", json!({"action":"read","seq":seq})).await;

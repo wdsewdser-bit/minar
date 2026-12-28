@@ -48,8 +48,13 @@ fn text(text: &str) -> Block {
 #[test]
 fn pictures_of_results_stand_behind_all_results_and_before_the_next_message() {
     let result = |id: &str| {
-        let picture =
-            ToolImage { blob: BlobRef::from_bytes(&[1], "image/png"), path: "a.png".into(), width: 1, height: 1 };
+        let picture = ToolImage {
+            blob: BlobRef::from_bytes(&[1], "image/png"),
+            path: "a.png".into(),
+            width: 1,
+            height: 1,
+            drawn: None,
+        };
         let (call_id, content) = (id.into(), "ok".into());
         let block = Block::ToolResult { images: vec![picture], call_id, content, is_error: false, artifact_ref: None };
         message(Role::Tool, vec![block])

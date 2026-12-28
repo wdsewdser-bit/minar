@@ -8,7 +8,7 @@ This file lists what changed in each version of Minar, the newest first. The for
 
 ### Added
 
-- Experiment, off by default: large results and the overview of a new context window go to the model as pictures, which costs less than half of the text. In our two tasks this made Opus 5.6 about 15 and 37 percent cheaper with nearly the same score. You choose the models it applies to; at first these are Opus 5.6 and Sonnet 5.6. Works with the Claude subscription only.
+- Experiment, off by default: large results and the overview of a new context window go to the model as pictures. A picture costs Claude less than half of the text, and GPT about two thirds. In our two tasks this made Opus 5.6 about 15 and 37 percent cheaper with nearly the same score. You choose the models it applies to; at first these are Opus 5.6 and Sonnet 5.6. Works on every channel that takes images.
 
 ### Changed
 

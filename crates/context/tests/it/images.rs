@@ -105,6 +105,7 @@ fn tool_screenshots_keep_cached_prefix_and_only_fold_at_transition() {
         path: "saved.png".into(),
         width: 100,
         height: 200,
+        drawn: None,
     };
     let result = Block::ToolResult {
         call_id: CallId::new("c"),
@@ -175,6 +176,7 @@ fn notes_do_not_age_images_and_folding_them_saves_tokens() {
         path: "ui.png".into(),
         width: 800,
         height: 600,
+        drawn: None,
     };
     let tool_block = Block::ToolResult {
         call_id: CallId::new("shot"),

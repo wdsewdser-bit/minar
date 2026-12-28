@@ -29,7 +29,7 @@ impl BridgeMcpServer {
                 api_window: None,
                 image_store: None,
                 vision: false,
-                text_pictures: false,
+                text_pictures: None,
                 shown: Default::default(),
                 team_dispatcher: None,
                 team_job: None,
@@ -117,8 +117,8 @@ impl BridgeMcpServer {
         self.change(session, |reg| (reg.image_store, reg.vision) = (store, vision));
     }
 
-    pub(crate) fn set_text_pictures(&self, session: &str, on: bool) {
-        self.change(session, |reg| reg.text_pictures = on);
+    pub(crate) fn set_text_pictures(&self, session: &str, billing: Option<crate::text_picture::Billing>) {
+        self.change(session, |reg| reg.text_pictures = billing);
     }
 
     pub(crate) fn set_team_dispatcher(&self, session: &str, dispatcher: &crate::Dispatcher) {

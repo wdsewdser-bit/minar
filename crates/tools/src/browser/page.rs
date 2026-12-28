@@ -539,6 +539,7 @@ impl Browser {
                 path: path.to_string_lossy().into_owned(),
                 width,
                 height,
+                drawn: None,
             });
         }
         Ok(

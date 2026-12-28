@@ -126,6 +126,7 @@ impl ToolRunner for ImageProducingTools {
                     path: "ui/panel.png".into(),
                     width: 1024,
                     height: 768,
+                    drawn: None,
                 }];
                 return res.with_hot_files(vec![touched("src/app.rs", "r1")]);
             }
