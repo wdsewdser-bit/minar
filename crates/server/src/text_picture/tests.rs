@@ -13,7 +13,7 @@ fn pixels(page: &[u8]) -> (usize, usize, Vec<u8>) {
 #[test]
 fn a_large_text_becomes_pages_and_a_short_one_stays_text() {
     let line = "    let range_text = &before_text[range_start..line_offsets[hunk.end]];\n";
-    assert!(draw(&line.repeat(20)).is_none());
+    assert!(draw(&line.repeat(12)).is_none());
     let drawn = draw(&line.repeat(300)).unwrap();
     assert_eq!(drawn.pages.len(), 3);
     let (width, height, raw) = pixels(&drawn.pages[0]);

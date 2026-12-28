@@ -16,7 +16,7 @@ const LINE: usize = 16;
 const PAGE_LINES: usize = 45;
 
 /// A shorter text stays text. So the model gets the exact characters of a few lines when it prints only those.
-const MIN_TOKENS: f64 = 1000.0;
+const MIN_TOKENS: f64 = 600.0;
 /// The share of its tokens that a text costs at most as a picture.
 const MAX_SHARE: f64 = 0.6;
 
