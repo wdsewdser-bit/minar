@@ -85,7 +85,10 @@ test("every section shows its cards", () => {
   const allOffered = { ...PRESET_FEATURES.ultra_saver, text_pictures: true };
   const offeredHtml = htmlOf(() => Settings({ ...baseProps, section: "advanced", features: allOffered }));
   for (const flag of FEATURE_FLAGS_META)
-    assert.ok((featuresHtml + advancedHtml + offeredHtml).includes(flag.about.replaceAll("<", "&lt;")), `${flag.key} is explained`);
+    assert.ok(
+      (featuresHtml + advancedHtml + offeredHtml).includes(flag.about.replaceAll("<", "&lt;")),
+      `${flag.key} is explained`,
+    );
 
   const withPictures = (text_pictures: boolean) =>
     htmlOf(() =>
