@@ -169,6 +169,28 @@ async fn a_large_result_goes_as_pictures_only_where_the_model_reads_them() {
 
     assert_eq!(types(&content("history", result.clone()).await), ["text"], "the exact words");
     assert_eq!(types(&content("run_code", ToolExecResult { is_error: true, ..result }).await), ["text"]);
-    let short = ToolExecResult::ok_readonly(json!({"ok":true,"logs":["one line"]}).to_string());
-    assert_eq!(types(&content("run_code", short).await), ["text"]);
+}
+
+#[tokio::test]
+async fn after_the_first_pictures_a_text_result_says_to_edit_from_memory() {
+    let srv = BridgeMcpServer::new();
+    srv.register_session("s", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
+    srv.set_text_pictures("s", true);
+    let reg = srv.inner.sessions.lock().unwrap().get("s").unwrap().clone();
+    let result = |lines: usize| {
+        ToolExecResult::ok_readonly(json!({"ok":true,"logs":vec!["let total = first + second;"; lines]}).to_string())
+    };
+    let reminds =
+        |blocks: &[Value]| blocks.iter().any(|b| b["text"].as_str().is_some_and(|t| t.contains("from memory")));
+
+    assert!(!reminds(&call::model_content(&reg, "run_code", &result(1), None).await), "nothing was drawn yet");
+    let drawn = call::model_content(&reg, "run_code", &result(400), None).await;
+    assert!(drawn.iter().any(|b| b["type"] == "image") && !reminds(&drawn));
+
+    // The next call gets a new copy of the registration.
+    let reg = srv.inner.sessions.lock().unwrap().get("s").unwrap().clone();
+    let blocks = call::model_content(&reg, "run_code", &result(1), None).await;
+    assert!(blocks[0]["text"].as_str().unwrap().contains("first + second"));
+    assert!(reminds(&blocks[1..]));
+    assert!(!reminds(&call::model_content(&reg, "history", &result(1), None).await));
 }

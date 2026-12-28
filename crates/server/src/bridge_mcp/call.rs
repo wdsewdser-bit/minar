@@ -318,7 +318,13 @@ pub(super) async fn model_content(
     // These tools give what was drawn before word for word.
     let is_exact = window::tool(tool);
     if reg.text_pictures && !result.is_error && !is_exact {
+        let before = content.len();
         content = off_thread(move || as_pictures(content)).await;
+        if content.len() > before {
+            reg.pictures_shown.store(true, Ordering::Relaxed);
+        } else if tool == "run_code" && reg.pictures_shown.load(Ordering::Relaxed) {
+            content.push(text_block(WORK_FROM_MEMORY.to_owned()));
+        }
     }
     content
 }
@@ -347,6 +353,12 @@ fn as_pictures(mut content: Vec<Value>) -> Vec<Value> {
 /// The tool description says that an edit may be written from a picture seen long ago.
 const PICTURES_NOTE: &str =
     "The pictures below are the text of this result. Work from them as from text, also many steps later.";
+
+/// The model recalls code from old pictures exactly, but out of habit it reads the file again before it edits. It leaves
+/// that only if it is told so right before its next step, not beside the picture or in the tool description.
+const WORK_FROM_MEMORY: &str = "[harness] Files shown earlier in this window, also as pictures, can be quoted exactly \
+    from memory. Write the next edits from them now, without reading them again: if a file has changed, an old text \
+    that no longer fits writes nothing, and the error shows the current lines.";
 
 /// What the host has to say about a result. The model wrote the reason of its own stop itself, and the output of a soft
 /// reject says everything already.

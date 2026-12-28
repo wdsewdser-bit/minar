@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
@@ -89,6 +89,8 @@ struct SessionMcpRegistration {
     vision: bool,
     /// The model reads a large text as pictures.
     text_pictures: bool,
+    /// Whether a result has gone out as pictures.
+    pictures_shown: Arc<AtomicBool>,
     team_dispatcher: Option<crate::Dispatcher>,
     team_job: Option<String>,
     /// For a program that has no other way to get news of its team between two requests.
