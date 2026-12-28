@@ -255,15 +255,16 @@ test("hot handoff resends only after keeper verdict; JSON-RPC id is not the key"
   let status = "switched",
     polls = 0,
     disposition = "reattach";
-  const keeper = net.createServer((s) =>
+  const keeper = net.createServer((s) => {
+    s.on("error", () => {});
     s.once("data", (chunk) => {
       assert.deepEqual(JSON.parse(chunk), { op: "keeper_status", deploy_id: 42 });
       s.end(
         JSON.stringify({ ok: true, status: { status: ++polls === 1 ? "queued" : status, reason: "both failed" } }) +
           "\n",
       );
-    }),
-  );
+    });
+  });
   // Keeper and brain use different sockets. This synthetic peer exercises the real
   // line protocol over a loopback stream; the CLI e2e uses a real named pipe.
   await new Promise((resolve, reject) => keeper.once("error", reject).listen(0, "127.0.0.1", resolve));
@@ -518,6 +519,8 @@ test("bounded timeouts abort hung tool calls and stuck waitForHandoff loops", { 
 
   // Stuck keeper always returning 'queued' must time out with HOT_HANDOFF_TIMEOUT
   const keeper = net.createServer((s) => {
+    // A caller that runs out of time drops its connection, which can arrive here as a reset.
+    s.on("error", () => {});
     s.once("data", () => {
       s.end(JSON.stringify({ ok: true, status: { status: "queued" } }) + "\n");
     });
