@@ -271,8 +271,10 @@ of commits with hashes of 40 characters. The model copies 30 lines that were dra
 
 | Model, medium effort | Round 1 | Round 2 | Round 3 | Total |
 | --- | ---: | ---: | ---: | ---: |
-| Claude Opus 5.6 | 30/30 | 30/30 | 30/30 | **90/90** |
-| GPT-6.3 Astra | 26/30 | 25/30 | 27/30 | **78/90** |
+| Claude Opus 5.6 | 29/30 | 30/30 | 30/30 | **89/90** |
+| GPT-6.3 Astra | 22/30 | 21/30 | 23/30 | **66/90** |
+
+The one line that Opus lost is in the Chinese page: a path without its `benchmarks/`. Code and commits are all right.
 
 GPT-6.3 Astra swaps characters inside numbers and hashes, leaves out a part of a path, or copies the line beside the right one. So Minar sends it
 pictures only if you add it to `text_picture_models`.

@@ -1,4 +1,4 @@
-<!-- source: docs/benchmarks/README.md 9a391a032aa7 -->
+<!-- source: docs/benchmarks/README.md 8ed83fc08318 -->
 
 [English](../../benchmarks/README.md)
 
@@ -214,8 +214,10 @@
 
 | 模型（medium） | 第 1 轮 | 第 2 轮 | 第 3 轮 | 合计 |
 | --- | ---: | ---: | ---: | ---: |
-| Claude Opus 5.6 | 30/30 | 30/30 | 30/30 | **90/90** |
-| GPT-6.3 Astra | 26/30 | 25/30 | 27/30 | **78/90** |
+| Claude Opus 5.6 | 29/30 | 30/30 | 30/30 | **89/90** |
+| GPT-6.3 Astra | 22/30 | 21/30 | 23/30 | **66/90** |
+
+Opus 丢的一行在中文页里：抄路径时漏了 `benchmarks/`。代码和提交记录全对。
 
 GPT-6.3 Astra 会把数字和哈希里的字符写错位、漏掉一段路径，或者抄成旁边的一行，所以只有你把它加进 `text_picture_models`，Minar 才会给它发图片。
 
