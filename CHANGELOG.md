@@ -27,6 +27,7 @@ This file lists what changed in each version of Minar, the newest first. The for
 
 ### Fixed
 
+- `harness run` waits for the jobs and subagents that the model left in the background, and for its answer to their results. Before, it ended with the turn, although the model had only stopped to be woken by them.
 - Sometimes a model gets stuck while it writes a tool call and only repeats itself. Minar now cuts such an answer off soon and the model sends the call again. Before, it went on up to the output limit, which could take most of an hour.
 - A notice that a restart of the server had cut a turn short stayed below the output for good, even when the turn had gone on. It now goes away as soon as the turn goes on.
 - Some calls were refused although it was clear what they meant: patches whose lines are in the file more than once although only one place fits their order, patches that lack a plus sign in a new file, shell names such as `powershell` and `bash`, and waiting times that are too long. They now work, so the model does not have to try again.
