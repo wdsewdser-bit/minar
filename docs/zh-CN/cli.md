@@ -1,4 +1,4 @@
-<!-- source: docs/cli.md d18c34c53b7d -->
+<!-- source: docs/cli.md a8a48f86f7c5 -->
 
 [English](../cli.md)
 

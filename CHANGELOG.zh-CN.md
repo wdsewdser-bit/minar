@@ -1,4 +1,4 @@
-<!-- source: CHANGELOG.md 072212a5b3c6 -->
+<!-- source: CHANGELOG.md 533b57834956 -->
 
 [English](CHANGELOG.md)
 
