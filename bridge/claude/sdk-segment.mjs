@@ -7,6 +7,7 @@ import { AsyncInputQueue } from "./pending.mjs";
 import { quotaSampleOrder, usageWindows } from "./quota.mjs";
 import { SessionState } from "./states.mjs";
 import { teamUpdates } from "./team-updates.mjs";
+import { PLAIN_IMAGES } from "./tool-images.mjs";
 import { waitForToolResults } from "./transcript.mjs";
 
 const CANDIDATE_START_MS = 90_000;
@@ -128,7 +129,11 @@ export class SdkSegment {
       titles: !session.titlesRefused,
       abortController: this.#abort,
       ...(!this.#interactive && {
-        hooks: { ...this.#control?.hooks, PostToolBatch: [{ hooks: [(input) => this.#afterBatch(input)] }] },
+        hooks: {
+          ...this.#control?.hooks,
+          PostToolUse: [PLAIN_IMAGES],
+          PostToolBatch: [{ hooks: [(input) => this.#afterBatch(input)] }],
+        },
       }),
       stderr: (chunk) => {
         if (!this.#detached && chunk?.trim()) session.emit("stderr", { text: chunk });

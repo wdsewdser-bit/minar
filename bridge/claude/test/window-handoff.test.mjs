@@ -255,7 +255,7 @@ test("a failed resume switch sends the original turn to the old window", async (
 test("disabled in-turn handoff retains the original query and MCP catalog with only the input batch hook", async () => {
   const { calls, ops } = await exercise({ enabled: false });
   assert.equal(calls.length, 1);
-  assert.deepEqual(Object.keys(calls[0].hooks), ["PostToolBatch"]);
+  assert.deepEqual(Object.keys(calls[0].hooks), ["PostToolUse", "PostToolBatch"]);
   assert.deepEqual(await calls[0].hooks.PostToolBatch[0].hooks[0]({ session_id: "old-native" }), {});
   assert.equal(calls[0].mcpServers.harness.env.HARNESS_MCP_CATALOG, "base");
   assert.deepEqual(ops, []);
