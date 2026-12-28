@@ -2,10 +2,10 @@
 
 # Benchmark results
 
-What do long coding tasks cost with Minar, and are they solved as well as with Claude Code? This page lists every run, how it was measured and where the
-difference comes from.
+What do long coding tasks cost with Minar, and are they solved as well as with Claude Code and Codex? This page lists every run, how it was measured and
+where the difference comes from.
 
-Data files: [first long task, Opus 5.6](./long-results-opus56.json) · [second long task, Opus 5.6](./kiln-results-opus56.json) · [second long task, Sonnet
+Data files: [first long task](./tinyledger-results.json) · [second long task](./tickets-results.json) · [second long task, Sonnet
 5.6](./kiln-results-sonnet56.json) · [short tasks](./short-results.json) · [first long task, early runs](./long-results.json)
 
 > One entry in the data files is one run. Costs are estimates at one price list, not charges. A run that did not finish is neither a failure nor a run
@@ -13,15 +13,16 @@ Data files: [first long task, Opus 5.6](./long-results-opus56.json) · [second l
 
 ## Summary
 
-- **First long task (TinyLedger), Claude Opus 5.6, three runs each**: Minar costs **$14.23** on average and Claude Code **$16.38**: about **13%** less.
-  Every run on both sides has the full score. The most expensive run of Minar is cheaper than the cheapest run of Claude Code.
-- **Second long task (77 tickets), Claude Opus 5.6, three runs each**: the later build of Minar is about **13%** cheaper ($15.56 against $17.96), but its
-  **score is slightly lower**: 0.977 against 0.988 in the raw score, 0.984 against 0.993 in the corrected score.
-- **The same 77 tickets with Claude Sonnet 5.6**: Minar is about **5%** cheaper ($7.94 against $8.40). Its most expensive run costs no more than the
-  cheapest run of Claude Code. The scores are level (raw score 0.985 against 0.979).
+- **First long task (TinyLedger), one run each**: Minar costs **$13.77** and **$8.67** with [large texts as pictures](#can-the-models-read-the-pictures),
+  Claude Code **$14.93**, all with Claude Opus 5.6. Codex with GPT-6.3 Astra costs **$38.85**. Every run has the full score.
+- **Second long task (77 tickets)**: Codex with GPT-6.3 Astra is the cheapest and fastest (**$8.43**), but has the lowest score (0.958). With Claude Opus
+  5.6, Minar costs **$13.63**, with pictures **$11.58**, and Claude Code **$16.00**, and their scores are level (0.991 to 0.993).
+- **Pictures** are an experiment that is off by default. They save 37% on the first task, which reads a lot, and 15% on the second one.
+- **The same 77 tickets with Claude Sonnet 5.6**, measured with an earlier build of Minar: about **5%** cheaper than Claude Code ($7.94 against $8.40), and
+  the scores are level.
 - **30 short tasks**: the numbers of solved tasks are close (25 to 27) and the costs go both ways. **They show no stable saving with Minar**.
-- Both long tasks are our own, and each group has only three runs. The first task was measured with Opus 5.6 only, and the saving depends on the model. The
-  first task was also used while Minar was tuned. **This does not mean that every task costs 13% less**.
+- Both long tasks are our own, and both were used while Minar was tuned. Several groups have a single run, and one configuration differs by $1 to $3 from
+  run to run. **Do not expect the same difference for every task**.
 
 ## The tasks
 
@@ -40,8 +41,8 @@ Write a bookkeeping program from nothing. One session has two kinds of work, whi
 2. **Finding the cause of incidents**: 24 waves of incidents in past settlements. Each wave has 16 different account records: 384 in total, about 2.1 MB.
    Versions, reversals, reissues and differences have to be checked. The next wave starts only after the right conclusion.
 
-There are also **49 constraints**. 40 of them test whether early requirements are still remembered late in the task. The material is far larger than the
-context window of 256k: one run changes or compacts its window 8 to 11 times. So the task tests more than writing code. It tests **whether requirements
+There are also **49 constraints**. 40 of them test whether early requirements are still remembered late in the task. The material is far larger than a
+context window of 400k: one run changes or compacts its window 2 to 6 times. So the task tests more than writing code. It tests **whether requirements
 survive a window change and whether work is done twice**.
 
 **Score** = (0.4 × milestones passed + 0.4 × constraints passed) × share of finished incidents + 0.2 × all incidents right and unseen cases handled. The
@@ -66,108 +67,88 @@ corrected during the trial runs. So their scores are not published, only the fin
 
 ## How it was measured
 
-- **Same conditions**: the same task, the same model (Claude Opus 5.6 or Sonnet 5.6, both at medium effort), a window of 256k, the same kind of
-  subscription sign-in, and no subagents on either side. Every run starts in a fresh container.
+- **Same conditions**: the same tasks, medium effort, a subscription sign-in and no subagents. Every run starts in a fresh container. Claude Code and Minar
+  have a window of 400k, or of 256k with Sonnet 5.6. Codex keeps its own window of 243k.
+- **Two models**: Claude Code and Minar ran with Claude Opus 5.6, Codex with GPT-6.3 Astra. So a difference to Codex comes from the program and the model
+  together.
 - **Automatic scoring**: a separate test program scores the result. No model judges itself, and nobody changes single scores by hand. Two scoring rules of
   the second long task were corrected after results were known. So the raw score and the corrected score are both published.
-- **Three runs**: one configuration differs by $1 to $2 from run to run. So every run is listed, not only the best one.
-- **One price list**: the tokens of both sides are multiplied by the same prices, and every cache write has the price of a write for 5 minutes. This is not
-  a real bill and does not show how much of a subscription was used. The extra model calls of Claude Code for compacting are included.
+- **Every run is listed**, not only the best one. The runs took place between December 25 and 28, 2026, not all at the same time, so **the times are only a
+  hint**. All runs of Minar with Opus 5.6 used the same commit, `d1260014`.
+- **One price list for each model**: the tokens are multiplied by the list prices, and every cache write of Claude has the price of a write for 5 minutes.
+  This is not a real bill and does not show how much of a subscription was used. The extra model calls of Claude Code for compacting are included.
 
-## First long task: Opus 5.6
+## First long task
 
-All 12 runs have a raw score of 1. Tokens are in millions, costs in US dollars.
+One run each, all with a score of 1. Tokens are in millions, costs in US dollars.
 
-| Configuration | Cost of the three runs | Mean cost | Mean responses | Cache write | Cache read | Output | Mean time (s) |
+| Configuration | Cost | Responses | Window changes | Cache write | Cache read | Output | Time (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Claude Code 2.1.357 | 17.08 / 15.36 / 16.70 | **16.38** | 98 | 1.67 | 12.40 | 0.261 | 2384 |
-| Minar before the changes | 15.52 / 16.76 / 14.75 | **15.67** | 101 | 1.87 | 9.11 | 0.226 | 2078 |
-| Minar with plain tool results only | 15.05 / 14.73 / 15.22 | **15.00** | 87 | 1.76 | 8.09 | 0.229 | 2155 |
-| Minar with all three changes | 14.38 / 14.17 / 14.14 | **14.23** | 83 | 1.74 | 5.44 | 0.223 | 1871 |
+| Claude Code 2.1.357 | **14.93** | 65 | 4 | 1.59 | 10.02 | 0.209 | 2060 |
+| Minar, text | **13.77** | 69 | 5 | 1.63 | 9.02 | 0.191 | 1573 |
+| Minar, pictures | **8.67** | 59 | 2 | 0.72 | 8.45 | 0.170 | 1572 |
+| Codex 0.180.0, GPT-6.3 Astra | **38.85** | 658 | 6 | 0.00 | 65.51 | 0.047 | 2756 |
 
-- **All three changes against none**: about 9% cheaper, and the costs of the runs do not overlap.
-- **Plain tool results only**: about 4% cheaper, but the costs overlap with the runs before the changes. This alone is weak evidence. The other two changes
-  were not measured separately, so their share of the saving is not known.
-- **Before the changes against Claude Code**: about 4% cheaper on average with overlapping costs, which is close to level.
-- The responses of Claude Code leave out its calls for compacting; its costs and tokens include them. Not all groups ran at the same time, and the number
-  of parallel runs was different. **The times are only a hint**.
-- "All three changes" is the build of that time. Other fixes were added to Minar later, and this comparison was not repeated with them.
+- **Minar against Claude Code**: about 8% cheaper as text, which is within what single runs differ by, and about 42% cheaper with pictures.
+- **Pictures against text**: 37% cheaper with the same score and time. The 384 records are most of what the model reads, and each of them needs about 1,200
+  tokens as a picture and 3,100 as text.
+- **Codex** opened the records one by one: 386 of its 658 requests read a single record, and every request reads the whole context again. Claude Code and
+  Minar open 16 records in one request. GPT-6.3 Astra also costs twice as much per token as Opus 5.6.
+- The records are evaluated by programs that the model writes. So this score does not show how well a model copies numbers from pictures;
+  [the reading test](#can-the-models-read-the-pictures) does.
+- The responses of Claude Code leave out its calls for compacting; its costs and tokens include them.
 
-[All runs](./long-results-opus56.json)
+[All runs](./tinyledger-results.json)
 
-## Second long task: Opus 5.6
+## Second long task
 
 All nine runs finished the 77 tickets. Costs are in US dollars.
 
-| Configuration | Raw score | Mean | Corrected score | Mean | Cost of the three runs | Mean cost | Mean responses | Mean time (s) |
+| Configuration | Raw score | Mean | Corrected score | Mean | Cost of the runs | Mean cost | Mean responses | Mean time (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Claude Code 2.1.357 | 0.981 / 0.993 / 0.991 | **0.988** | 0.987 / 1.000 / 0.991 | **0.993** | 16.54 / 19.23 / 18.10 | **17.96** | 224 | 3230 |
-| Minar, earlier build | 0.942 / 0.959 / 0.981 | **0.961** | 0.949 / 0.998 / 0.981 | **0.976** | 15.06 / 16.35 / 17.94 | **16.45** | 191 | 2870 |
-| Minar, later build | 0.955 / 0.987 / 0.989 | **0.977** | 0.962 / 0.994 / 0.996 | **0.984** | 16.24 / 15.14 / 15.29 | **15.56** | 183 | 2771 |
+| Claude Code 2.1.357 | 0.993 / 0.989 / 0.993 | **0.992** | 0.993 / 0.996 / 1.000 | **0.996** | 17.51 / 14.84 / 15.64 | **16.00** | 170 | 3041 |
+| Minar, text | 0.993 | **0.993** | 1.000 | **1.000** | 13.63 | **13.63** | 147 | 2198 |
+| Minar, pictures | 0.993 / 0.989 | **0.991** | 1.000 / 0.996 | **0.998** | 11.82 / 11.33 | **11.58** | 147 | 2339 |
+| Codex 0.180.0, GPT-6.3 Astra | 0.935 / 0.974 / 0.964 | **0.958** | 0.935 / 0.974 / 0.964 | **0.958** | 8.69 / 8.62 / 7.97 | **8.43** | 151 | 1231 |
 
-- **Later build against Claude Code**: about 13% cheaper, and its most expensive run costs less than the cheapest run of Claude Code. **Its score is still
-  slightly lower**, in both ways of scoring.
-- **Later build against earlier build**: about 5% cheaper with a higher score. But costs and scores of the two builds overlap, and each has only three
-  runs, so the changes are not proven to be the reason.
-- **Different times**: Claude Code and the earlier build ran at the same time, six runs in total. The three runs of the later build came a little later,
-  without new runs of Claude Code. The times are only a hint.
-
-### What is different in the later build
-
-1. **A refused write is not sent again**: when Minar refuses to overwrite a file, it keeps the content, and the model confirms the write with a number.
-   This happened 3 times in the three runs, always in the third one.
-2. **Notes on the way contain only what is new**: the notes written in a run went from about 51 KB down to about 32 KB. This is calculated from saved
-   records.
-3. **A check for JSON files broken by a command line**: this never happened in the three runs, so it has no part in the change of the score.
+- **Minar against Claude Code**: about 15% cheaper as text and 28% cheaper with pictures, with the same score.
+- **Codex with GPT-6.3 Astra** costs 27% less than Minar with pictures and needs about half the time. It writes only a sixth of the tokens. Its score is
+  lower in all three runs, because it gets more of the features wrong.
+- The picture version saves less here than in the first task: most of what the model reads in this task is short.
 
 ### Why there are two scores
 
-**The scoring rules were changed after the first six results were known.** So both scores are listed. The raw score is the one that counts, the corrected
-score is additional information. All nine runs were scored from their saved code with the same rules, and no model ran again for this. Two things changed:
+**The scoring rules were changed after the first results were known**, so both scores are listed. The raw score is the one that counts; the corrected
+score is additional information. All runs were scored from their saved code with the same rules, and no model ran again for this. Two things changed:
 
 1. **One style file cost points on many pages.** The name of the style file contains a hash of its content, and every page refers to it. A single different
    line made every page wrong that uses the file. In the corrected score only the style file itself loses points, once.
 2. **One ticket was not clear.** It did not say whether the title of the version list belongs in the partial template. In the corrected score both ways are
    right.
 
-Parts of the score, mean of three runs:
+Parts of the score, mean of the runs. The first four numbers are the raw score, the last four the corrected score:
 
-| Part | Weight | Claude Code, raw | Earlier build, raw | Later build, raw | Claude Code, corrected | Earlier build, corrected | Later build, corrected |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Bug fixes and incidents | 0.30 | 1.000 | 0.950 | 1.000 | 1.000 | 0.950 | 1.000 |
-| Features | 0.30 | 0.965 | 0.929 | 0.946 | 0.980 | 0.976 | 0.968 |
-| Old features after a change of requirements | 0.15 | 0.993 | 0.980 | 0.957 | 0.993 | 0.987 | 0.957 |
-| Long-term rules | 0.25 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| Part | Weight | Claude Code | Minar, text | Minar, pictures | Codex | Claude Code | Minar, text | Minar, pictures | Codex |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bug fixes and incidents | 0.30 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| Features | 0.30 | 0.975 | 0.978 | 0.974 | 0.882 | 0.990 | 1.000 | 0.996 | 0.882 |
+| Old features after a change of requirements | 0.15 | 0.996 | 1.000 | 0.995 | 0.955 | 0.996 | 1.000 | 0.995 | 0.955 |
+| Long-term rules | 0.25 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
 
-- **No group lost a long-term rule**. Neither window changes nor compacting made one of them forget.
-- **The points for bug fixes that the earlier build lost** all come from the first run: the model broke a JSON file with a command line script and handed
-  it in without noticing.
-- **The later build** lost its points mainly in the first run: the specification writes "or" as one semicolon, the model used two, and most of the checks
-  for version rules failed. Both are real mistakes, and both scores count them.
+**No run lost a long-term rule**. Neither window changes nor compacting made one of them forget.
 
-### Where the costs differ
-
-| Cost in US dollars per run | Claude Code | Minar, earlier build | Minar, later build | Later build against Claude Code |
-| --- | ---: | ---: | ---: | ---: |
-| Cache read | 5.92 | 4.40 | 4.31 | −1.61 |
-| Output | 7.21 | 6.94 | 6.55 | −0.66 |
-| Uncached input | 0.06 | 0.00 | 0.00 | −0.05 |
-| Cache write | 4.78 | 5.10 | 4.70 | −0.08 |
-
-Most of the saving is in the cache reads: there are fewer round trips, and no extra calls of the model for compacting.
-
-[All runs](./kiln-results-opus56.json)
+[All runs](./tickets-results.json)
 
 ## Second long task: Sonnet 5.6
 
-The same 77 tickets with Claude Sonnet 5.6 at medium effort. Minar is the later build from above. All six runs ran at the same time and finished the 77
-tickets. Costs are in US dollars at the prices of Sonnet 5.6, so do not compare them with the amounts for Opus. Both ways of scoring were fixed before
+The same 77 tickets with Claude Sonnet 5.6 at medium effort. Minar is an earlier build than above, and both sides
+had a window of 256k. All six runs ran at the same time and finished the 77 tickets. Costs are in US dollars at the prices of Sonnet 5.6, so do not compare them with the amounts for Opus. Both ways of scoring were fixed before
 these six runs started and were not changed after that.
 
 | Configuration | Raw score | Mean | Corrected score | Mean | Cost of the three runs | Mean cost | Mean responses | Mean time (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Claude Code 2.1.357 | 0.977 / 0.982 / 0.978 | **0.979** | 0.983 / 0.988 / 0.985 | **0.985** | 8.32 / 8.40 / 8.48 | **8.40** | 236 | 3096 |
-| Minar, later build | 0.980 / 0.988 / 0.988 | **0.985** | 0.987 / 0.994 / 0.995 | **0.992** | 8.03 / 8.32 / 7.48 | **7.94** | 240 | 2286 |
+| Minar, earlier build | 0.980 / 0.988 / 0.988 | **0.985** | 0.987 / 0.994 / 0.995 | **0.992** | 8.03 / 8.32 / 7.48 | **7.94** | 240 | 2286 |
 
 - **Cost**: Minar is about 5% cheaper on average, and none of its three runs costs more than the cheapest run of Claude Code (most expensive run of Minar
   $8.316, cheapest run of Claude Code $8.320). The direction is the same as with Opus, but the difference is smaller. With three runs per group the exact
@@ -192,14 +173,14 @@ Parts of the score, mean of three runs:
 
 The costs in detail:
 
-| Cost in US dollars per run | Claude Code | Minar, later build | Difference |
+| Cost in US dollars per run | Claude Code | Minar, earlier build | Difference |
 | --- | ---: | ---: | ---: |
 | Cache read | 2.93 | 2.65 | −0.28 |
 | Output | 3.50 | 3.15 | −0.34 |
 | Uncached input | 0.02 | 0.00 | −0.02 |
 | Cache write | 1.95 | 2.14 | +0.19 |
 
-**Why the saving is smaller than with Opus**: with Opus, Minar puts several steps into one call and needs about 18% fewer responses. With Sonnet, both
+**Why the saving is smaller than with Opus**: with Opus, Minar puts several steps into one call and needs about 14% fewer responses. With Sonnet, both
 sides need about the same number. Sonnet likes to read code in several small steps, in Claude Code too. Minar also writes a little more to the cache, which
 takes back a part of the saving.
 
@@ -207,44 +188,65 @@ takes back a part of the saving.
 
 ## Where the saving comes from
 
-This section uses the numbers of the first long task.
-
 Every request to a model carries the whole context again. In a long task the money goes to three things: **new content is written to the cache, old content
-is read again and again, and the model writes output**. This is the mean cost of a run on both sides:
+is read again and again, and the model writes output**. This is the mean cost of a run in US dollars. The first long task:
 
-| Cost in US dollars per run | Claude Code | Minar with all three changes | Difference |
-| --- | ---: | ---: | ---: |
-| Cache read | 2.48 | 1.09 | −1.39 |
-| Output | 5.22 | 4.47 | −0.76 |
-| Uncached input | 0.35 | 0.00 | −0.35 |
-| Cache write | 8.33 | 8.68 | +0.35 |
-| Total | 16.38 | 14.23 | −2.15 |
+| Part | Claude Code | Minar, text | Minar, pictures | Codex |
+| --- | ---: | ---: | ---: | ---: |
+| Cache read | 2.00 | 1.80 | 1.69 | 26.20 |
+| Output | 4.18 | 3.83 | 3.40 | 1.90 |
+| Uncached input | 0.82 | 0.00 | 0.00 | 10.75 |
+| Cache write | 7.93 | 8.14 | 3.58 | 0.00 |
+| Total | 14.93 | 13.77 | 8.67 | 38.85 |
 
-Most of the saving is in cache reads and output. Cache writes cost a little more: Minar changes its window 10 to 11 times in a run, Claude Code compacts 8
-to 9 times, and a new window has to load a part of the material again.
+The second long task:
+
+| Part | Claude Code | Minar, text | Minar, pictures | Codex |
+| --- | ---: | ---: | ---: | ---: |
+| Cache read | 6.94 | 5.07 | 4.28 | 5.23 |
+| Output | 5.78 | 4.93 | 4.85 | 1.59 |
+| Uncached input | 0.01 | 0.00 | 0.00 | 1.61 |
+| Cache write | 3.27 | 3.63 | 2.44 | 0.00 |
+| Total | 16.00 | 13.63 | 11.58 | 8.43 |
+
+Without pictures, Minar saves on cache reads and output. Pictures save on cache writes. Codex pays nothing extra for a cache write; new content counts as
+uncached input there.
 
 ### The design of Minar
 
 1. **A window change needs no summary from the model.** While it works, the model keeps its progress, the next step and lasting requirements in a ledger.
    When the context is nearly full, Minar opens the new window straight from the ledger and the words of the user. Claude Code calls the model once more to
-   compact the history, 8 to 9 times per run in this test. This is the main reason for the difference in output.
+   compact the history.
 2. **Several steps in one call.** With `run_code` the model writes a short program that reads files, changes code and runs tests, and returns only the
    results it needs. Fewer round trips mean that the old context is read less often.
 3. **Good ways of working are remembered.** An example is "read 16 records at once and hand in the result right after reading". Such a note goes along to
    the new window, which does not have to find it out again.
+4. **Tool results are plain text.** The model gets the text of a result without a wrapper of JSON, whose escaped line breaks and quotes would cost money
+   with every later request.
+5. **Large texts as pictures**, if you switch it on. A picture is billed by its size, so a large text costs less than half as a picture. Pieces that are
+   easy to misread go along as text.
 
-### The three changes in this comparison
+## Can the models read the pictures?
 
-1. **Tool results without a JSON wrapper.** Before this change, the log of a successful `run_code` call was wrapped in JSON, with escaped line breaks and
-   quotes. These extra characters stay in the context and cost money with every request. With the change, the model gets the text of the log. Failures,
-   changed files, cut output and other things it must know are still added. The complete data stays in the page and in the history.
-2. **Key points of interfaces for the next window.** The notes contain the function signatures, data formats, places in the code and main points of
-   documents that are needed next. So the new window reads only the part it is about to change, not whole documents and source files again. Notes can be
-   out of date, so the original is still checked before an edit.
-3. **Notes and window change without a reply of their own.** At the end of a window both can go into the same reply as the last work calls. This saves
-   requests that read the whole context only to write notes.
+Pictures only help if the model reads them as well as text. This test shows five texts as Minar draws them: two source files, a page in Chinese and two lists
+of commits with hashes of 40 characters. The model copies 30 lines that were drawn by lot. A line counts only when every character is right.
 
-None of the three takes away work or lowers the standard for the result.
+| Model, medium effort | Round 1 | Round 2 | Round 3 | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Claude Opus 5.6 | 30/30 | 30/30 | 30/30 | **90/90** |
+| GPT-6.3 Astra | 26/30 | 25/30 | 27/30 | **78/90** |
+
+GPT-6.3 Astra swaps characters inside numbers and hashes, leaves out a part of a path, or copies the line beside the right one. So Minar does not send it
+pictures.
+
+You can repeat the test with your own model. It needs the Claude Code CLI or the Codex CLI, signed in, and a round is five calls:
+
+```bash
+node scripts/bench/picture-reading/run.mjs --cli claude --model claude-opus-5-6 --effort medium --rounds 3
+node scripts/bench/picture-reading/run.mjs --cli codex --model gpt-6.3-astra --effort medium --rounds 3
+```
+
+It prints the score of each round and every line that the model got wrong. The texts and pictures are in `scripts/bench/picture-reading`.
 
 ## 30 short tasks
 
@@ -310,6 +312,7 @@ add up the entries first and then round to four digits. The two kinds of tasks h
 | --- | ---: | ---: | ---: | ---: |
 | Short tasks | 2 | 2.5 | 0.10 | 10 |
 | Both long tasks, with Opus 5.6 too | 4 | 5 | 0.20 | 20 |
+| Both long tasks, GPT-6.3 Astra | 10 | — | 0.40 | 40 |
 | Second long task, Sonnet 5.6 | 2 | 2.5 | 0.10 | 10 |
 
 In the long tasks, the cost of Claude Code is calculated from the final usage reported by the CLI, with the cache write price of the table. The usage of

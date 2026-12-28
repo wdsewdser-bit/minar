@@ -1,0 +1,61 @@
+1|f96cfc4a31cae89c04f069327686db8589e9f76a 1798179954 docs: name the settings that move the handoff lines
+2|0e0efb80d755eb53e7da1fc1345d6265c8f8861b 1798179852 docs: check the architecture and the Claude bridge protocol again
+3|d7e2a58388a8a2193cb05775aad4eefc4f2dc005 1798179794 fix(deploy): a keeper is gone when another program has its number
+4|805a730a453f9b1ef00eab841928dec5f30e1710 1798179692 Merge v1/merge into v1/server-b
+5|d73b8c8b5a6a5116266814ca3819858bce7b2014 1798179689 fix(bridge): end what the Claude CLI started on Linux and macOS
+6|80f0636ed421c6602ddd587852706279fc4bd256 1798179688 feat(bridge): name a Node.js that is too old
+7|607c80426b6d9fb8e900a6b9ad22528ff61a3eb3 1798179631 test(server): the streaming test counts rows instead of seconds
+8|0845743678c7bad06d3201aeffda51f89f845dad 1798179630 test(server): the tests of the wire in files by topic
+9|2854a8e4dfe20d9e88130773f811aed60f02932c 1798179630 test(server): the integration tests are one program
+10|b95326ae40280486b67e89779c9c3fdbbd721867 1798179630 refactor(server): the kind of a window has a name
+11|f3d71e5862c5cefd232366fc5f357b3a0b21ba0d 1798179630 refactor: one function that cuts a text and one for the day number of a date
+12|2eeafc7986bb766ab1f17820d1055676f6d37dde 1798179630 refactor(server): one failure result, one name of a tool, one age limit of commands
+13|5c09678911be0b60180bc8bc8535dc89f98fa0e4 1798179630 refactor(server): the scheduler of all automations is not called makefun
+14|6ece8b88c5229caa173e4c6978e55373399cf4e4 1798179630 perf(server): one query per request for deleted providers and switched-off models
+15|37194de16a99d1e180a85df45d5b603592980205 1798179630 refactor: a tier and a thinking level know their own names
+16|bd490d5861660959ced0b51687aaa4fe31217e69 1798179630 fix(server): the page for a refused address says Minar
+17|7c40dc8c9cfe6a521b8f77890fb7c694c90d27d0 1798179619 docs: describe the CI jobs and the release workflow
+18|82c8737a5dcaafb2497185fe00df5d7ae00f6263 1798179533 docs: say where copies, saved keys and sign-ins are kept
+19|b46b516b58d25a2a1e70f24a242cb40848ebf251 1798179439 test(scripts): a model chosen for one turn gives advice
+20|5d29423ff8627cd89f1389126658b677ac542bea 1798179346 test(scripts): use ports that fetch accepts
+21|1e12814a0c67ae3ecd7f3dec4f376d890b426bfa 1798179257 test(bridge): stop the processes of a failed test
+22|ff49650306ebdb4694d41471c078281d26bf85f5 1798179216 docs: say what running subagents do at the quota limit
+23|583ba9644b774c09057d7ec356b441165af39743 1798179109 docs: check the pages about commands, channels and settings again
+24|fe5fd7e4baf2a64771d5ed93a3b3adcf4de8be7f 1798178867 Merge v1/merge into v1/bridges-js
+25|c1a9907e32edab61987b492ebbaebb07996f3d39 1798178841 docs: describe the installers, saved keys and services on every system
+26|1a8f00e639d8dacbd86304cf571ad52fa6907014 1798178823 fix(bridge): start only a Claude CLI that was found outside the workspace
+27|ba453b6109187af7b5616a5e316bcb6479c6ca42 1798178713 Merge v1/tools: the browser on Linux and macOS, and a browser without the account of the user
+28|dac7eaa001c38eb04af50d850583ece2dbb1bc62 1798178693 Merge v1/ports: the browser tool runs in the CI of Linux and macOS
+29|48cb3f560a4f8a4152b856541ffc57dadfd8f949 1798178654 Merge v1/server-b: the tool server of the bridges by topic, exports and windows in steps
+30|91fa193ceec92ba129e3cdfd19b3f4d085d38ec3 1798178640 docs: wrap the English pages without breaking code spans
+31|1cfd74f43dd4c81506eb6b9b5473fd5fe6dd2ce6 1798178598 Merge v1/merge into v1/docs
+32|31ad0706b6baa2edbd41d75a1fd1ca282e27ee90 1798178595 docs: describe the usage details of a turn
+33|93ffe6fec82f3cbae9346e97c99f139662db9b59 1798178095 fix(types): persistent services need no GNU timeout, and macOS has them
+34|229a1c9ab555a5e02c547d0deb46618d77eb026a 1798178094 fix(tools): an absolute path may name the workspace through a link
+35|d1b1cf46a810e23e9f001806e4d30950889e123c 1798178093 fix(tools): a command that a signal ended has an exit code
+36|08237f2b755f0f94e0abf1674c29ebf150dd920a 1798178049 fix(server): children that a hot switch handed over hear of the quota too
+37|269238d389388c2561d3306588f0e58225e232eb 1798177817 Merge v1/merge into v1/ports: the quota in the status row of a phone
+38|ea9c8fedf5e32c7c7ff14d6d64b2557d42f61a10 1798177730 fix(web): the quota stays in sight in the status row of a phone
+39|b9eeee2e061317ace71f93300e385b1a74206b70 1798177331 Merge v1/merge into v1/server-b
+40|73618ea7ecb33bf96d1e6166b2d0fa4291c6eed8 1798177265 refactor(server): a tool call of a bridge in steps, with its database work off the shared threads
+41|8260f95b033b1d23a983fbb8a88603b9ff480e43 1798177264 refactor(server): bridge_mcp in files by topic
+42|2c1af0743bb5addcb38e99c686c8ce2a2dccc737 1798177264 refactor(server): the tool server of the bridges is called bridge_mcp
+43|dd7a885e63f561b1f4b6c1480e09d4406f7703e5 1798177102 ci: the browser tool with a real browser on Linux and macOS
+44|19448b479d8b25beb5dc370f30f64a9fcdc801d5 1798176892 refactor(run-code): the numbers of a Buffer from one table
+45|6583cc7a6f10e506954dc6256bdecb9fd66e1e8e 1798176791 refactor(run-code): one builder for an answer without a result
+46|6bb0ba5239da2ea23a819bcda65440153b3426f3 1798176640 perf(run-code): no walk through the workspace for a command that only prints JSON
+47|42f46edf40e16c0737f72557ff19cee5341295a5 1798176520 test(providers): the tests of the AGY settings in their own file
+48|4a24e2f0918a0c0eabeeaf00ec2e0fe0c6fdbf31 1798176519 test(providers): one ChatGPT login in memory for all integration tests
+49|a89cd0124cf98d6f774674848c9b49112ef2e102 1798176481 refactor(tools): the tests of model_view and apply_patch in files of their own
+50|f08e4364dee701d2f55e79f41f39c303845fea5c 1798176326 refactor(server): the tools and the switch of a window in steps
+51|e55afe8a0f106ed67e3a14525d5da170717148ec 1798176326 refactor(server): the window of a model in files by topic
+52|b814e8c50c3473136166417c4905f0b0563f302c 1798176319 fix(tools): the browser on Linux and macOS
+53|3851c4a7b96d484e99f16ccb746d858fb8ebcb21 1798176317 fix(tools): the browser profile follows the home of the instance
+54|339781124589db8180c740cfd0589a53c39a2e94 1798176035 refactor(cli): the backup check asks no tables that were never written
+55|3232badde3f57de9a1c0f017049063ac22ca3bc4 1798175861 Merge v1/merge into v1/providers
+56|df218e0fdcb0fce55d710daf921cd28da62b074c 1798175652 refactor(providers): one check for a program that answers too late
+57|abdcd400bf4a2a78ed2866f0763ca2286b12b8d2 1798175649 fix(tools): the browser gets neither the account nor the extensions of the user
+58|630ca1ba3c57584364d7247faf8aca30fd5d4a47 1798175622 refactor(export): one statement less that writes the meta table by hand
+59|15145a529980cc5aa0036f3f4a46ce8cd6574b1c 1798175622 docs(export): the comments of the makefun export in English
+60|0b7552fb4dd7a9d5b6760c73203ab24a64842288 1798175622 refactor(export): a Claude transcript in steps
+61|

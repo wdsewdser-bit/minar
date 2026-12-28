@@ -1,4 +1,4 @@
-<!-- source: README.md 921836c39ed7 -->
+<!-- source: README.md 2b17bda7d96d -->
 
 [English](README.md)
 
@@ -64,13 +64,16 @@ Minar 以你的权限在电脑上运行命令。审批能防止失误，但 Mina
 
 ## 评测
 
-我们让 Minar 和 Claude Code 做同样的长编码任务，每个任务各做三轮：
+我们让 Claude Code、Minar 和 Codex 做同样的长编码任务，思考强度都是 medium：
 
-| 任务与模型 | Claude Code | Minar | 结果 |
-|---|---:|---:|---|
-| TinyLedger，Claude Opus 5.6 | $16.38 | $14.23 | 双方都是满分 |
-| 77 张工单，Claude Opus 5.6 | $17.96 | $15.56 | Minar 的分数略低：0.977 对 0.988 |
-| 77 张工单，Claude Sonnet 5.6 | $8.40 | $7.94 | 分数持平 |
+| 任务 | Claude Code，Opus 5.6 | Minar，Opus 5.6 | Minar 图片版，Opus 5.6 | Codex，GPT-6.3 Astra |
+|---|---:|---:|---:|---:|
+| TinyLedger，费用 | $14.93 | $13.77 | $8.67 | $38.85 |
+| TinyLedger，得分 | 1.000 | 1.000 | 1.000 | 1.000 |
+| 77 张工单，费用 | $16.00 | $13.63 | $11.58 | $8.43 |
+| 77 张工单，得分 | 0.992 | 0.993 | 0.991 | 0.958 |
+
+图片版是默认关闭的实验功能。有些数字只来自一轮。
 
 金额是每轮的估算费用，不是实际扣费。在 30 道短任务上，我们没有看到稳定的节省。两套长任务都是我们自己出的，不要指望每个任务都有同样的差别。[评测结果](docs/zh-CN/benchmarks/README.md)列出了全部轮次、方法和原因。
 

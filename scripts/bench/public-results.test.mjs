@@ -171,14 +171,20 @@ function validate(raw, long) {
   return rows;
 }
 
-const opus56Groups = {
+const agents = {
   cc: "Claude Code 2.1.357",
-  "minar-base": "Minar before the changes",
-  "minar-text-output": "Minar with plain tool results only",
-  "minar-all-three": "Minar with all three changes",
+  "minar-text": "Minar, text",
+  "minar-pictures": "Minar, pictures",
+  codex: "Codex 0.180.0, GPT-6.3 Astra",
 };
-const opus56Prices = { uncached_input_tokens: 4, cache_write_tokens: 5, cache_read_tokens: 0.2, output_tokens: 20 };
-const opus56Fields = [
+const tinyledgerRuns = { cc: 1, "minar-text": 1, "minar-pictures": 1, codex: 1 };
+const ticketRuns = { cc: 3, "minar-text": 1, "minar-pictures": 2, codex: 3 };
+const prices = {
+  "claude-opus-5-6": { uncached_input_tokens: 4, cache_write_tokens: 5, cache_read_tokens: 0.2, output_tokens: 20 },
+  "claude-sonnet-5-6": { uncached_input_tokens: 2, cache_write_tokens: 2.5, cache_read_tokens: 0.1, output_tokens: 10 },
+  "gpt-6.3-astra": { uncached_input_tokens: 10, cache_write_tokens: 0, cache_read_tokens: 0.4, output_tokens: 40 },
+};
+const usageFields = [
   "suite",
   "task",
   "model",
@@ -188,35 +194,44 @@ const opus56Fields = [
   "model_responses",
   "context_switches",
   "agent_seconds",
-  ...Object.keys(opus56Prices),
+  ...Object.keys(prices["claude-opus-5-6"]),
 ];
 
-function validateOpus56(raw) {
+const modelOf = (variant) => (variant.startsWith("codex") ? "gpt-6.3-astra" : "claude-opus-5-6");
+const groupOf = (row) => row.variant.replace(/-r\d$/, "");
+
+function checkRuns(raw, runs) {
   const rows = JSON.parse(raw);
   assert.ok(Array.isArray(rows) && JSON.stringify(rows, null, 2) + "\n" === raw, "noncanonical results");
   assert.deepEqual(
     rows.map((r) => r.variant),
-    Object.keys(opus56Groups).flatMap((g) => [1, 2, 3].map((n) => g + "-r" + n)),
+    Object.entries(runs).flatMap(([g, count]) => Array.from({ length: count }, (_, i) => g + "-r" + (i + 1))),
   );
+  return rows;
+}
+
+function checkUsage(row) {
+  for (const field of usageFields.slice(6)) {
+    // Codex reports no cache writes, and a run can fit into one window.
+    const least = ["cache_write_tokens", "context_switches"].includes(field) ? 0 : 1;
+    assert.ok(Number.isSafeInteger(row[field]) && row[field] >= least, "invalid count");
+  }
+  const cost = Object.entries(prices[row.model]).reduce((n, [field, price]) => n + row[field] * price, 0) / 1e6;
+  assert.ok(Math.abs(cost - row.estimated_cost_usd) < 1e-6, "cost does not match tokens");
+}
+
+function validateTinyledger(raw) {
+  const rows = checkRuns(raw, tinyledgerRuns);
   for (const row of rows) {
-    assert.deepEqual(Object.keys(row), opus56Fields, "unexpected public fields");
-    assert.ok(
-      row.suite === "tinyledger" && row.task === "tinyledger-v6s" && row.model === "claude-opus-5-6" && row.score === 1,
-      "unexpected trial",
-    );
-    assert.ok(
-      opus56Fields.slice(6).every((field) => countOk(row[field])),
-      "invalid count",
-    );
-    const cost = Object.entries(opus56Prices).reduce((n, [field, price]) => n + row[field] * price, 0) / 1e6;
-    assert.ok(Math.abs(cost - row.estimated_cost_usd) < 1e-6, "cost does not match tokens");
+    assert.deepEqual(Object.keys(row), usageFields, "unexpected public fields");
+    assert.ok(row.suite === "tinyledger" && row.task === "tinyledger-v6s" && row.score === 1, "unexpected trial");
+    assert.equal(row.model, modelOf(row.variant));
+    checkUsage(row);
   }
   return rows;
 }
 
-const kilnGroups = { cc: "Claude Code 2.1.357", minar: "Minar, earlier build", "minar-new": "Minar, later build" };
-const sonnet56Groups = { cc: "Claude Code 2.1.357", minar: "Minar, later build" };
-const sonnet56Prices = { uncached_input_tokens: 2, cache_write_tokens: 2.5, cache_read_tokens: 0.1, output_tokens: 10 };
+const sonnet56Groups = { cc: "Claude Code 2.1.357", minar: "Minar, earlier build" };
 const kilnParts = { feature: 0.3, bugfix: 0.3, noreg: 0.15, memory: 0.25 };
 const kilnScores = [
   "score",
@@ -224,18 +239,13 @@ const kilnScores = [
   ...Object.keys(kilnParts),
   ...Object.keys(kilnParts).map((p) => p + "_adjusted"),
 ];
-const kilnFields = [...opus56Fields.slice(0, 4), ...kilnScores, ...opus56Fields.slice(5)];
+const kilnFields = [...usageFields.slice(0, 4), ...kilnScores, ...usageFields.slice(5)];
 
-function validateKiln(raw, model = "claude-opus-5-6", groups = kilnGroups, prices = opus56Prices) {
-  const rows = JSON.parse(raw);
-  assert.ok(Array.isArray(rows) && JSON.stringify(rows, null, 2) + "\n" === raw, "noncanonical results");
-  assert.deepEqual(
-    rows.map((r) => r.variant),
-    Object.keys(groups).flatMap((g) => [1, 2, 3].map((n) => g + "-r" + n)),
-  );
+function validateKiln(raw, runs = ticketRuns, model = modelOf) {
+  const rows = checkRuns(raw, runs);
   for (const row of rows) {
     assert.deepEqual(Object.keys(row), kilnFields, "unexpected public fields");
-    assert.ok(row.suite === "kiln" && row.task === "kiln-77" && row.model === model, "unexpected trial");
+    assert.ok(row.suite === "kiln" && row.task === "kiln-77" && row.model === model(row.variant), "unexpected trial");
     assert.ok(
       kilnScores.every((f) => Number.isFinite(row[f]) && row[f] >= 0 && row[f] <= 1),
       "invalid score",
@@ -244,18 +254,13 @@ function validateKiln(raw, model = "claude-opus-5-6", groups = kilnGroups, price
       const total = Object.entries(kilnParts).reduce((n, [part, weight]) => n + row[part + suffix] * weight, 0);
       assert.ok(Math.abs(total - row["score" + suffix]) < 2e-4, "score does not match its parts");
     }
-    assert.ok(
-      opus56Fields.slice(6).every((field) => countOk(row[field])),
-      "invalid count",
-    );
-    const cost = Object.entries(prices).reduce((n, [field, price]) => n + row[field] * price, 0) / 1e6;
-    assert.ok(Math.abs(cost - row.estimated_cost_usd) < 1e-6, "cost does not match tokens");
+    checkUsage(row);
   }
   return rows;
 }
 
 const validateSonnet56 = () =>
-  validateKiln(read("kiln-results-sonnet56.json"), "claude-sonnet-5-6", sonnet56Groups, sonnet56Prices);
+  validateKiln(read("kiln-results-sonnet56.json"), { cc: 3, minar: 3 }, () => "claude-sonnet-5-6");
 
 test("public benchmark directory has only the index and five exact result matrices", () => {
   const files = readdirSync(dir);
@@ -267,8 +272,8 @@ test("public benchmark directory has only the index and five exact result matric
             "README.md",
             "short-results.json",
             "long-results.json",
-            "long-results-opus56.json",
-            "kiln-results-opus56.json",
+            "tinyledger-results.json",
+            "tickets-results.json",
             "kiln-results-sonnet56.json",
           ].includes(name) && lstatSync(new URL(name, dir)).isFile(),
       ),
@@ -276,8 +281,8 @@ test("public benchmark directory has only the index and five exact result matric
   );
   assert.equal(validate(read("short-results.json"), false).length, 270);
   assert.equal(validate(read("long-results.json"), true).length, 7);
-  assert.equal(validateOpus56(read("long-results-opus56.json")).length, 12);
-  assert.equal(validateKiln(read("kiln-results-opus56.json")).length, 9);
+  assert.equal(validateTinyledger(read("tinyledger-results.json")).length, 4);
+  assert.equal(validateKiln(read("tickets-results.json")).length, 9);
   assert.equal(validateSonnet56().length, 6);
 });
 
@@ -355,99 +360,96 @@ test("published call totals match the independently reconciled cohorts", () => {
   );
 });
 
-test("the Opus 5.6 tables reconcile against the published trials", () => {
-  const lines = read("README.md").split("\n");
-  const rows = validateOpus56(read("long-results-opus56.json"));
-  const group = (id) => rows.filter((r) => r.variant.replace(/-r\d$/, "") === id);
-  const mean = (id, field) => group(id).reduce((n, r) => n + r[field], 0) / 3;
-  const million = (id, field, digits = 2) => (mean(id, field) / 1e6).toFixed(digits);
-  for (const [id, name] of Object.entries(opus56Groups)) {
-    const cells = [
-      name,
-      group(id)
-        .map((r) => r.estimated_cost_usd.toFixed(2))
-        .join(" / "),
-      "**" + mean(id, "estimated_cost_usd").toFixed(2) + "**",
-      Math.round(mean(id, "model_responses")),
-      million(id, "cache_write_tokens"),
-      million(id, "cache_read_tokens"),
-      million(id, "output_tokens", 3),
-      Math.round(mean(id, "agent_seconds")),
-    ];
-    assert.ok(lines.includes("| " + cells.join(" | ") + " |"), "summary out of date: " + id);
+/** Whether the page has a table line with exactly these cells. */
+function has(cells, what) {
+  const line = "| " + cells.join(" | ") + " |";
+  assert.ok(read("README.md").split("\n").includes(line), what + " out of date: " + line);
+}
+
+const costLabels = {
+  cache_read_tokens: "Cache read",
+  output_tokens: "Output",
+  uncached_input_tokens: "Uncached input",
+  cache_write_tokens: "Cache write",
+};
+const mean = (rows, id, value) => {
+  const group = rows.filter((r) => groupOf(r) === id);
+  return group.reduce((n, r) => n + value(r), 0) / group.length;
+};
+
+function reconcileCosts(rows) {
+  const ids = Object.keys(agents);
+  for (const [field, label] of Object.entries(costLabels)) {
+    const cost = (row) => (row[field] * prices[row.model][field]) / 1e6;
+    has([label, ...ids.map((id) => mean(rows, id, cost).toFixed(2))], field);
   }
-  const labels = {
-    cache_read_tokens: "Cache read",
-    output_tokens: "Output",
-    uncached_input_tokens: "Uncached input",
-    cache_write_tokens: "Cache write",
-  };
-  for (const [field, label] of Object.entries(labels)) {
-    const [cc, minar] = ["cc", "minar-all-three"].map((id) => (mean(id, field) * opus56Prices[field]) / 1e6);
-    const delta = (minar < cc ? "−" : "+") + Math.abs(minar - cc).toFixed(2);
-    assert.ok(
-      lines.includes("| " + [label, cc.toFixed(2), minar.toFixed(2), delta].join(" | ") + " |"),
-      "breakdown out of date: " + field,
+  has(["Total", ...ids.map((id) => mean(rows, id, (r) => r.estimated_cost_usd).toFixed(2))], "total");
+}
+
+test("the tables of the first long task reconcile against the published trials", () => {
+  const rows = validateTinyledger(read("tinyledger-results.json"));
+  for (const row of rows) {
+    has(
+      [
+        agents[groupOf(row)],
+        "**" + row.estimated_cost_usd.toFixed(2) + "**",
+        row.model_responses,
+        row.context_switches,
+        (row.cache_write_tokens / 1e6).toFixed(2),
+        (row.cache_read_tokens / 1e6).toFixed(2),
+        (row.output_tokens / 1e6).toFixed(3),
+        row.agent_seconds,
+      ],
+      row.variant,
     );
   }
+  reconcileCosts(rows);
 });
 
-function reconcileKiln(rows, groups, prices) {
-  const lines = read("README.md").split("\n");
-  const group = (id) => rows.filter((r) => r.variant.replace(/-r\d$/, "") === id);
-  const mean = (id, field) => group(id).reduce((n, r) => n + r[field], 0) / 3;
+const kilnLabels = {
+  bugfix: "Bug fixes and incidents",
+  feature: "Features",
+  noreg: "Old features after a change of requirements",
+  memory: "Long-term rules",
+};
+
+function reconcileKiln(rows, groups) {
   const ids = Object.keys(groups);
-  const has = (cells, what) => assert.ok(lines.includes("| " + cells.join(" | ") + " |"), what + " out of date");
   for (const [id, name] of Object.entries(groups)) {
+    const group = rows.filter((r) => groupOf(r) === id);
     has(
       [
         name,
         ...["score", "score_adjusted"].flatMap((f) => [
-          group(id)
-            .map((r) => r[f].toFixed(3))
-            .join(" / "),
-          "**" + mean(id, f).toFixed(3) + "**",
+          group.map((r) => r[f].toFixed(3)).join(" / "),
+          "**" + mean(rows, id, (r) => r[f]).toFixed(3) + "**",
         ]),
-        group(id)
-          .map((r) => r.estimated_cost_usd.toFixed(2))
-          .join(" / "),
-        "**" + mean(id, "estimated_cost_usd").toFixed(2) + "**",
-        Math.round(mean(id, "model_responses")),
-        Math.round(mean(id, "agent_seconds")),
+        group.map((r) => r.estimated_cost_usd.toFixed(2)).join(" / "),
+        "**" + mean(rows, id, (r) => r.estimated_cost_usd).toFixed(2) + "**",
+        Math.round(mean(rows, id, (r) => r.model_responses)),
+        Math.round(mean(rows, id, (r) => r.agent_seconds)),
       ],
       "summary",
     );
   }
-  const parts = {
-    bugfix: "Bug fixes and incidents",
-    feature: "Features",
-    noreg: "Old features after a change of requirements",
-    memory: "Long-term rules",
-  };
-  for (const [field, label] of Object.entries(parts)) {
-    has(
-      [
-        label,
-        kilnParts[field].toFixed(2),
-        ...["", "_adjusted"].flatMap((s) => ids.map((id) => mean(id, field + s).toFixed(3))),
-      ],
-      field,
-    );
-  }
-  const labels = {
-    cache_read_tokens: "Cache read",
-    output_tokens: "Output",
-    uncached_input_tokens: "Uncached input",
-    cache_write_tokens: "Cache write",
-  };
-  for (const [field, label] of Object.entries(labels)) {
-    const costs = ids.map((id) => (mean(id, field) * prices[field]) / 1e6);
-    const delta = costs.at(-1) - costs[0];
-    has([label, ...costs.map((c) => c.toFixed(2)), (delta < 0 ? "−" : "+") + Math.abs(delta).toFixed(2)], field);
+  for (const [field, label] of Object.entries(kilnLabels)) {
+    const scores = ["", "_adjusted"].flatMap((s) => ids.map((id) => mean(rows, id, (r) => r[field + s]).toFixed(3)));
+    has([label, kilnParts[field].toFixed(2), ...scores], field);
   }
 }
 
-test("the second long-task tables reconcile against the published trials", () => {
-  reconcileKiln(validateKiln(read("kiln-results-opus56.json")), kilnGroups, opus56Prices);
-  reconcileKiln(validateSonnet56(), sonnet56Groups, sonnet56Prices);
+test("the tables of the second long task reconcile against the published trials", () => {
+  const rows = validateKiln(read("tickets-results.json"));
+  reconcileKiln(rows, agents);
+  reconcileCosts(rows);
+});
+
+test("the tables of the second long task with Sonnet 5.6 reconcile against the published trials", () => {
+  const rows = validateSonnet56();
+  reconcileKiln(rows, sonnet56Groups);
+  for (const [field, label] of Object.entries(costLabels)) {
+    const [cc, minar] = ["cc", "minar"].map((id) => mean(rows, id, (r) => (r[field] * prices[r.model][field]) / 1e6));
+    const delta = (minar < cc ? "−" : "+") + Math.abs(minar - cc).toFixed(2);
+    has([label, cc.toFixed(2), minar.toFixed(2), delta], field);
+  }
 });

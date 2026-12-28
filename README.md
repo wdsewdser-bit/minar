@@ -72,13 +72,16 @@ devices.
 
 ## Benchmarks
 
-We gave long coding tasks to Minar and to Claude Code, three runs each:
+We gave the same long coding tasks to Claude Code, Minar and Codex, all at medium effort:
 
-| Task and model | Claude Code | Minar | Result |
-|---|---:|---:|---|
-| TinyLedger, Claude Opus 5.6 | $16.38 | $14.23 | Full score on both sides |
-| 77 tickets, Claude Opus 5.6 | $17.96 | $15.56 | Minar's score is slightly lower: 0.977 against 0.988 |
-| 77 tickets, Claude Sonnet 5.6 | $8.40 | $7.94 | Scores are level |
+| Task | Claude Code, Opus 5.6 | Minar, Opus 5.6 | Minar with pictures, Opus 5.6 | Codex, GPT-6.3 Astra |
+|---|---:|---:|---:|---:|
+| TinyLedger, cost | $14.93 | $13.77 | $8.67 | $38.85 |
+| TinyLedger, score | 1.000 | 1.000 | 1.000 | 1.000 |
+| 77 tickets, cost | $16.00 | $13.63 | $11.58 | $8.43 |
+| 77 tickets, score | 0.992 | 0.993 | 0.991 | 0.958 |
+
+Large texts as pictures are an experiment that is off by default. Some of the numbers come from a single run.
 
 The amounts are estimated costs per run, not charges. On 30 short tasks we saw no stable saving. Both long tasks are our own, so do not expect the same
 difference for every task. [Benchmark results](docs/benchmarks/README.md) has all runs, the method and the reasons.

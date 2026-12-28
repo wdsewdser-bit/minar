@@ -1,0 +1,267 @@
+1|        }
+2|        (call_id.expect("tool call"), native)
+3|    };
+4|
+5|    let (cid1, native1) = collect_once().await;
+6|    let (cid2, _native2) = collect_once().await;
+7|    assert!(cid1.as_str().starts_with("gemini_call_"));
+8|    assert!(cid2.as_str().starts_with("gemini_call_"));
+9|    assert_ne!(cid1, cid2, "synthetic call IDs across separate streams must never collide");
+10|
+11|    // Replay a part without an id, its result, and a tool result without a functionCall
+12|    let orphan_tool = sample_message(
+13|        "t_orphan",
+14|        1,
+15|        Role::Tool,
+16|        vec![Block::ToolResult {
+17|            images: Vec::new(),
+18|            call_id: CallId::new("missing_call_999"),
+19|            content: "stale result".to_owned(),
+20|            is_error: false,
+21|            artifact_ref: None,
+22|        }],
+23|        Vec::new(),
+24|    );
+25|    let user_msg = sample_message("u1", 2, Role::User, vec![Block::Text { text: "go".to_owned() }], Vec::new());
+26|    let assistant_no_id = sample_message(
+27|        "a1",
+28|        3,
+29|        Role::Assistant,
+30|        vec![Block::ToolUse {
+31|            call_id: cid1.clone(),
+32|            name: "probe".to_owned(),
+33|            input: json!({ "n": 1 }),
+34|            rationale: None,
+35|        }],
+36|        native1,
+37|    );
+38|    let paired_tool = sample_message(
+39|        "t1",
+40|        4,
+41|        Role::Tool,
+42|        vec![Block::ToolResult {
+43|            images: Vec::new(),
+44|            call_id: cid1,
+45|            content: "{\"val\":1}".to_owned(),
+46|            is_error: false,
+47|            artifact_ref: None,
+48|        }],
+49|        Vec::new(),
+50|    );
+51|
+52|    let req = sample_prepared(
+53|        "gemini-4-hydrogen",
+54|        ThinkingLevel::Low,
+55|        vec![orphan_tool, user_msg, assistant_no_id, paired_tool],
+56|        json!([]),
+57|    );
+58|    let payload = build_gemini_native_payload(&req, &GeminiNativeConfig::agy_gateway()).unwrap();
+59|    let contents = payload["contents"].as_array().unwrap();
+60|
+61|    // 1) The result without a call becomes text, never a functionResponse without a partner
+62|    assert!(contents[0]["parts"][0].get("functionResponse").is_none());
+63|    assert!(contents[0]["parts"][0]["text"]
+64|        .as_str()
+65|        .unwrap()
+66|        .contains("[earlier tool result missing_call_999 (ok): stale result]"));
+67|
+68|    // 2) The part has no id: neither the replayed functionCall nor its functionResponse gets one
+69|    let replayed_fc = &contents[1]["parts"][0]["functionCall"];
+70|    assert!(replayed_fc.get("id").is_none(), "{replayed_fc:?}");
+71|    assert_eq!(replayed_fc["name"], "probe");
+72|
+73|    let replayed_fr = &contents[2]["parts"][0]["functionResponse"];
+74|    assert!(replayed_fr.get("id").is_none(), "{replayed_fr:?}");
+75|    assert_eq!(replayed_fr["name"], "probe");
+76|    assert_eq!(replayed_fr["response"], json!({ "val": 1 }));
+77|}
+78|
+79|#[tokio::test]
+80|async fn the_pieces_of_an_answer_are_kept_as_one_part_of_each_kind() {
+81|    let sse = concat!(
+82|            "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Think A \",\"thought\":true}]}}]}\n\n",
+83|            "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Think B\",\"thought\":true,\"thoughtSignature\":\"sig_t\"}]}}]}\n\n",
+84|            "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hello \"}]}}]}\n\n",
+85|            "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"world!\"}]}}]}\n\n",
+86|            "data: {\"candidates\":[{\"index\":0,\"finishReason\":\"STOP\",\"content\":{\"role\":\"model\",\"parts\":[]}}]}\n\n"
+87|        );
+88|    let stream: crate::stream::ByteChunkStream = Box::pin(VecChunkStream(VecDeque::from(vec![Ok(Bytes::from(sse))])));
+89|    let mut model_stream = sse_bytes_to_model_stream_with_idle_timeout(
+90|        stream,
+91|        GeminiNativeStreamDecoder::new(QuotaBucketId::new("agy:gemini")),
+92|        CancellationToken::new(),
+93|        Duration::from_secs(5),
+94|    );
+95|    let mut captured = Vec::new();
+96|    while let Some(ev) = next_event(&mut model_stream).await {
+97|        if let ModelEvent::NativeItemCaptured { item } = ev.unwrap() {
+98|            if item.kind == GEMINI_CONTENT_PART_KIND {
+99|                captured.push(item.payload);
+100|            }
+101|        }
+102|    }
+103|    assert_eq!(
+104|        captured,
+105|        vec![
+106|            json!({ "text": "Think A Think B", "thought": true, "thoughtSignature": "sig_t" }),
+107|            json!({ "text": "Hello world!" }),
+108|        ]
+109|    );
+110|}
+111|
+112|/// A signature belongs to exactly the part it came with.
+113|#[test]
+114|fn only_parts_of_the_same_kind_are_joined() {
+115|    let text = |text: &str| json!({ "text": text });
+116|    let thought = |text: &str| json!({ "text": text, "thought": true });
+117|    let with = |mut part: Value, key: &str| {
+118|        part[key] = json!("s");
+119|        part
+120|    };
+121|    let signed = |part| with(part, "thoughtSignature");
+122|    let call = || json!({ "functionCall": { "name": "f" } });
+123|    for (first, second, joined) in [
+124|        (text("a"), text("b"), Some(text("ab"))),
+125|        (thought("a"), thought("b"), Some(thought("ab"))),
+126|        (thought("a"), signed(thought("b")), Some(signed(thought("ab")))),
+127|        (text("a"), signed(text("b")), None),
+128|        (signed(text("a")), text("b"), None),
+129|        (signed(thought("a")), thought("b"), None),
+130|        (text("a"), thought("b"), None),
+131|        (thought("a"), text("b"), None),
+132|        (signed(text("a")), thought("b"), None),
+133|        (thought("a"), with(thought("b"), "new"), None),
+134|        (text("a"), call(), None),
+135|        (call(), call(), None),
+136|    ] {
+137|        let mut parts = vec![first.clone()];
+138|        crate::gemini_native::history::push_coalesced_part(&mut parts, second.clone());
+139|        assert_eq!(parts, joined.map_or(vec![first, second], |part| vec![part]));
+140|    }
+141|}
+142|
+143|#[tokio::test]
+144|async fn an_answer_that_repeats_the_key_is_cut_off() {
+145|    struct EchoKeyTransport;
+146|    impl HttpTransport for EchoKeyTransport {
+147|        fn post_sse(
+148|            &self,
+149|            _req: HttpRequestSpec,
+150|            _cancel: CancellationToken,
+151|        ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
+152|            let body = "data: {\"candidates\":[{\"index\":0,\"finishReason\":\"STOP\",\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"leaked super-secret-gemini-key\"}]}}]}\n\n";
+153|            Box::pin(async move {
+154|                Ok(HttpSseResponse {
+155|                    status: 200,
+156|                    stream: Box::pin(VecChunkStream(VecDeque::from(vec![Ok(Bytes::from(body))]))),
+157|                })
+158|            })
+159|        }
+160|    }
+161|    let mut cfg = GeminiNativeConfig::agy_gateway();
+162|    cfg.api_key = Some("super-secret-gemini-key".to_owned());
+163|    let provider = GeminiNativeProvider::with_transport(cfg, Arc::new(EchoKeyTransport));
+164|    let req = sample_prepared(
+165|        "gemini-4-hydrogen",
+166|        ThinkingLevel::Low,
+167|        vec![sample_message("u", 1, Role::User, vec![Block::Text { text: "hi".into() }], vec![])],
+168|        json!([]),
+169|    );
+170|    let wire = provider.prepare(req).unwrap();
+171|    let mut st = provider.start(wire, CancellationToken::new()).await.unwrap();
+172|    let first = next_event(&mut st).await.expect("error event");
+173|    assert!(matches!(first, Err(ProviderError::Protocol { message }) if message.contains("echoed a credential")));
+174|}
+175|
+176|#[test]
+177|fn function_response_turn_stays_isolated_from_user_notes_and_nests_tool_images() {
+178|    struct StubImageResolver;
+179|    impl ImageResolver for StubImageResolver {
+180|        fn resolve(&self, _blob: &harness_types::BlobRef) -> Result<Vec<u8>, ProviderError> {
+181|            Ok(vec![1, 2, 3])
+182|        }
+183|    }
+184|    let u1 = sample_message("u1", 1, Role::User, vec![Block::Text { text: "inspect".into() }], vec![]);
+185|    let a1 = sample_message(
+186|        "a1",
+187|        2,
+188|        Role::Assistant,
+189|        vec![
+190|            Block::ToolUse {
+191|                call_id: CallId::new("fc_1"),
+192|                name: "run_code".into(),
+193|                input: json!({"code": "1"}),
+194|                rationale: None,
+195|            },
+196|            Block::ToolUse {
+197|                call_id: CallId::new("fc_2"),
+198|                name: "run_code".into(),
+199|                input: json!({"code": "2"}),
+200|                rationale: None,
+201|            },
+202|        ],
+203|        vec![
+204|            NativeItem {
+205|                backend: GEMINI_NATIVE_BACKEND.to_owned(),
+206|                kind: GEMINI_CONTENT_PART_KIND.to_owned(),
+207|                payload: json!({
+208|                    "functionCall": { "id": "fc_1", "name": "run_code", "args": {"code": "1"} },
+209|                    "thoughtSignature": "sig_1"
+210|                }),
+211|            },
+212|            NativeItem {
+213|                backend: GEMINI_NATIVE_BACKEND.to_owned(),
+214|                kind: GEMINI_CONTENT_PART_KIND.to_owned(),
+215|                payload: json!({
+216|                    "functionCall": { "id": "fc_2", "name": "run_code", "args": {"code": "2"} },
+217|                    "thoughtSignature": "sig_2"
+218|                }),
+219|            },
+220|        ],
+221|    );
+222|    let t1 = sample_message(
+223|        "t1",
+224|        3,
+225|        Role::Tool,
+226|        vec![Block::ToolResult {
+227|            call_id: CallId::new("fc_1"),
+228|            content: r#"{"ok":true}"#.into(),
+229|            is_error: false,
+230|            images: vec![harness_types::ToolImage {
+231|                blob: harness_types::BlobRef {
+232|                    blake3: "deadbeef".into(),
+233|                    rev_short: "deadbeef".into(),
+234|                    bytes: 3,
+235|                    media_type: "image/png".into(),
+236|                },
+237|                path: "shot.png".into(),
+238|                width: 1,
+239|                height: 1,
+240|            }],
+241|            artifact_ref: None,
+242|        }],
+243|        vec![],
+244|    );
+245|    let t2 = sample_message(
+246|        "t2",
+247|        4,
+248|        Role::Tool,
+249|        vec![Block::ToolResult {
+250|            call_id: CallId::new("fc_2"),
+251|            content: r#"{"ok":true}"#.into(),
+252|            is_error: false,
+253|            images: vec![],
+254|            artifact_ref: None,
+255|        }],
+256|        vec![],
+257|    );
+258|    let note = sample_message(
+259|        "n1",
+260|        5,
+261|        Role::User,
+262|        vec![Block::HarnessNote { source: "history".into(), text: "run_code [#68896]".into() }],
+263|        vec![],
+264|    );
+265|    let queued = sample_message("u2", 6, Role::User, vec![Block::Text { text: "also check tests".into() }], vec![]);
+266|
+267|    let req = sample_prepared("gemini-4-neon", ThinkingLevel::High, vec![u1, a1, t1, t2, note, queued], json!([]));

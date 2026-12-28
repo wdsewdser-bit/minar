@@ -1,0 +1,1 @@
+A grey ¶ ends a line, and long lines wrap at the edge. Every mark belongs to the text, also the backticks around a word and a comma at the end of a line.
