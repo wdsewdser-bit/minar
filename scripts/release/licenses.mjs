@@ -11,7 +11,16 @@ import { fileURLToPath } from "node:url";
 import { isMain } from "../../bridge/is-main.mjs";
 
 /** Licences that ask for nothing more than this notice. A new one is a decision, not a matter of adding a line. */
-const ALLOWED = new Set(["Apache-2.0", "BSD-3-Clause", "CDLA-Permissive-2.0", "ISC", "MIT", "Unicode-3.0", "Zlib"]);
+const ALLOWED = new Set([
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "OFL-1.1",
+  "Unicode-3.0",
+  "Zlib",
+]);
 
 /** Whether an SPDX expression can be met with the allowed licences. Old packages write "/" instead of OR. */
 export function isAllowed(expression) {
@@ -74,6 +83,13 @@ function webPackages(root) {
   });
 }
 
+/** The characters of the pictures that Minar draws. */
+function glyphs(root) {
+  const source = "https://github.com/microsoft/cascadia-code, https://github.com/notofonts/noto-cjk";
+  const dir = join(root, "crates/server/src/text_picture");
+  return { name: "Cascadia Mono and Noto Sans SC", version: "bitmaps", license: "OFL-1.1", source, dir };
+}
+
 /** One list of all packages, then every licence text once, with the packages that it belongs to. */
 export function render(packages) {
   const refused = packages.filter((item) => !item.license || !isAllowed(item.license));
@@ -111,7 +127,7 @@ if (isMain(import.meta.url)) {
   const metadata = JSON.parse(
     execFileSync("cargo", ["metadata", "--format-version", "1", "--locked"], { cwd: root, maxBuffer: 1 << 28 }),
   );
-  const packages = [...shippedCrates(metadata), ...webPackages(root)].sort((a, b) =>
+  const packages = [...shippedCrates(metadata), ...webPackages(root), glyphs(root)].sort((a, b) =>
     a.name.localeCompare(b.name, "en"),
   );
   writeFileSync(file, render(packages));
