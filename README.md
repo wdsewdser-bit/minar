@@ -76,8 +76,8 @@ We gave the same long coding tasks to Claude Code, Minar and Codex, all at mediu
 
 | Task | Claude Code, Opus 5.6 | Minar, Opus 5.6 | Minar with pictures, Opus 5.6 | Codex, GPT-6.3 Astra |
 |---|---:|---:|---:|---:|
-| TinyLedger, cost | $14.93 | $13.77 | $8.67 | $38.85 |
-| TinyLedger, score | 1.000 | 1.000 | 1.000 | 1.000 |
+| TinyLedger, cost | $14.93 | $13.77 | $8.67 | $37.27 |
+| TinyLedger, score | 1.000 | 1.000 | 1.000 | 0.996 |
 | 77 tickets, cost | $16.00 | $13.63 | $11.58 | $8.43 |
 | 77 tickets, score | 0.992 | 0.993 | 0.991 | 0.958 |
 | RoadmapBench, 5 public tasks, mean cost | $7.78 | — | $4.94 | — |
