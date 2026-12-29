@@ -400,6 +400,38 @@ These calls are not in the data file below.
 A script drew these pictures with the rules of Minar, so single pixels can differ from what Minar draws. The [data
 file](./picture-reading-results.json) has every call and every line that was read wrong. The texts are the ones in the folder above.
 
+### Two sizes on one page
+
+Then we mixed two sizes. Most words are small, about 5 pixels for a letter, in the narrowest design of Noto Sans. Words with a digit, such as hashes and
+versions, and longer names of several parts, such as `payload_of`, keep the cells of 8×14 pixels. A row with every character stands above each half of a page.
+Such pictures cost 23% fewer tokens than 8×14.
+
+Lines drawn by lot are harder to copy than what a task needs. There, a model mostly quotes a passage that it wants to change. So the models quoted passages
+from the output of real programs, the way an edit needs them. Here the mix is nearly as good as 8×14:
+
+| Lines quoted wrong | 8×14 | Small letters only | Two sizes |
+| --- | ---: | ---: | ---: |
+| Claude Opus 5.6, of 4,373 | 9 (0.21%) | 27 (0.62%) | 15 (0.34%) |
+| Claude Sonnet 5.6, of 3,345 | 6 (0.18%) | — | 13 (0.39%) |
+
+**But no whole task got cheaper.** These are our runs of the [second long task](#second-long-task-1) with Claude Opus 5.6, pictures and a window of 400k:
+
+| | 8×14, six runs | Two sizes, four runs |
+| --- | ---: | ---: |
+| Cost | $10.9 to $12.3, mean **$11.7** | $11.9 to $12.6, mean **$12.2** |
+| Requests | 120 to 152, mean **139** | 155 to 193, mean **182** |
+| Requests that only look again at a file from the same window | 11 to 24, mean **19** | 26 to 47, mean **36** |
+| Score | 0.987 to 0.993 | 0.977 to 0.993 |
+
+With small letters the model goes back to files that it has already seen, about twice as often. Every request reads the whole window again, and that costs
+as much as the smaller pictures save. On the first long task there is no clear difference either: $7.3 to $8.6 in three runs with two sizes, $7.8 to $8.7 in
+three runs with 8×14. So a test of copying alone does not show which size is cheaper, and Minar stays at 8×14.
+
+- The first two of the four runs had an earlier mix, without the row of characters and with small longer names. The other two also had new instructions for
+  programs, which were meant to save requests and did not.
+- **A list of the longer names as text** beside the pictures helps, but costs more than to draw these names large.
+- **No help:** a sample of the print beside its text, a warning about the usual mistakes, and telling the model how well it reads the pictures.
+
 ## Run the two long tasks yourself
 
 Both long tasks are [public](https://github.com/wdsewdser-bit/minar/releases/tag/bench-tasks-1), with the scoring program and the reference solution. You need Linux (or WSL), Docker and
