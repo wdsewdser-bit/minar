@@ -372,6 +372,31 @@ More drawings with the dashes marked. They had other rounds, so compare them onl
 Spleen 5×8 is the typeface that [pxpipe](https://github.com/teamchong/pxpipe) draws with. This is a test of the letters and not of pxpipe, which also sends
 exact pieces such as hashes as text beside the picture.
 
+### A larger test with real tool output
+
+The five texts above are clean. So we compared more than 40 other drawings on 39 texts: three of the five, and 36 pieces of what Minar had drawn in real
+tasks (code, test logs, file lists, tables). A call copies 30 lines of one text. Of 12 of these texts Opus also copied 720 lines from plain text, all of them
+right, so the mistakes below come from the pictures.
+
+The best smaller drawing gives each letter its own width, about 6 pixels on average, in Atkinson Hyperlegible Next, and uses it only for texts with few
+digits. Those texts then cost 24% fewer picture tokens:
+
+| Model | Lines wrong, 8×14 | Lines wrong, smaller |
+| --- | ---: | ---: |
+| Claude Opus 5.6 | 19 of 1,680 (1.1%) | 45 of 1,650 (2.7%) |
+| Claude Sonnet 5.6 | 17 of 840 (2.0%) | 30 of 840 (3.6%) |
+
+That would save about 3% of a whole task and makes about twice as many mistakes, so Minar stays at 8×14. What we learned on the way:
+
+- **Most mistakes are not a wrong letter.** The model takes the line beside the right one, leaves out a word, or completes a line the way such lines
+  usually go. A clearer typeface does not help with that. The more characters a picture token holds, the more often it happens.
+- **A row with the whole alphabet at the top** helps letters of 5 pixels a lot (56 wrong lines of 630 without it, 16 with it) and letters of 6 pixels not
+  at all.
+- **Characters as patterns of dots, with a table that explains them,** cannot be read: 0 of 20 lines, also at twice the size.
+- **No help:** bolder letters, narrower pages, colored digits, a colored first word, `‹=×40›` for a long row of the same mark, and no margin around the text.
+
+These calls are not in the data file below.
+
 A script drew these pictures with the rules of Minar, so single pixels can differ from what Minar draws. The [data
 file](./picture-reading-results.json) has every call and every line that was read wrong. The texts are the ones in the folder above.
 
