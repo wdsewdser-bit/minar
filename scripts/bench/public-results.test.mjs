@@ -177,7 +177,11 @@ const agents = {
   "minar-pictures": "Minar, pictures",
   codex: "Codex 0.180.0, GPT-6.3 Astra",
 };
-const tinyledgerRuns = { cc: 1, "minar-text": 1, "minar-pictures": 1, codex: 1 };
+const tinyledgerRuns = {
+  "claude-opus-5-6": { cc: 1, "minar-text": 1, "minar-pictures": 1 },
+  "gpt-6.3-astra": { codex: 2 },
+  "claude-sonnet-5-6": { cc: 1, "minar-text": 1, "minar-pictures": 1 },
+};
 const ticketRuns = { cc: 3, "minar-text": 1, "minar-pictures": 2, codex: 3 };
 const prices = {
   "claude-opus-5-6": { uncached_input_tokens: 4, cache_write_tokens: 5, cache_read_tokens: 0.2, output_tokens: 20 },
@@ -200,12 +204,15 @@ const usageFields = [
 const modelOf = (variant) => (variant.startsWith("codex") ? "gpt-6.3-astra" : "claude-opus-5-6");
 const groupOf = (row) => row.variant.replace(/-r\d$/, "");
 
-function checkRuns(raw, runs) {
+const variantsOf = (runs) =>
+  Object.entries(runs).flatMap(([g, count]) => Array.from({ length: count }, (_, i) => g + "-r" + (i + 1)));
+
+function checkRuns(raw, variants) {
   const rows = JSON.parse(raw);
   assert.ok(Array.isArray(rows) && JSON.stringify(rows, null, 2) + "\n" === raw, "noncanonical results");
   assert.deepEqual(
     rows.map((r) => r.variant),
-    Object.entries(runs).flatMap(([g, count]) => Array.from({ length: count }, (_, i) => g + "-r" + (i + 1))),
+    variants,
   );
   return rows;
 }
@@ -221,17 +228,26 @@ function checkUsage(row) {
 }
 
 function validateTinyledger(raw) {
-  const rows = checkRuns(raw, tinyledgerRuns);
-  for (const row of rows) {
+  const models = Object.entries(tinyledgerRuns).flatMap(([model, runs]) => variantsOf(runs).map(() => model));
+  const rows = checkRuns(raw, Object.values(tinyledgerRuns).flatMap(variantsOf));
+  for (const [i, row] of rows.entries()) {
     assert.deepEqual(Object.keys(row), usageFields, "unexpected public fields");
-    assert.ok(row.suite === "tinyledger" && row.task === "tinyledger-v6s" && row.score === 1, "unexpected trial");
-    assert.equal(row.model, modelOf(row.variant));
+    assert.ok(row.suite === "tinyledger" && row.task === "tinyledger-v6s", "unexpected trial");
+    assert.ok(row.score >= 0.99 && row.score <= 1, "the page says that all scores are between 0.992 and 1");
+    assert.equal(row.model, models[i]);
     checkUsage(row);
   }
   return rows;
 }
 
 const sonnet56Groups = { cc: "Claude Code 2.1.357", minar: "Minar, earlier build" };
+const sonnet56Wide = {
+  "cc-400k": "Claude Code 2.1.357",
+  "minar-earlier-400k": "Minar, earlier build",
+  "minar-text-400k": "Minar, text",
+  "minar-pictures-400k": "Minar, pictures",
+};
+const sonnet56Runs = { cc: 3, minar: 3, ...Object.fromEntries(Object.keys(sonnet56Wide).map((id) => [id, 1])) };
 const kilnParts = { feature: 0.3, bugfix: 0.3, noreg: 0.15, memory: 0.25 };
 const kilnScores = [
   "score",
@@ -241,10 +257,10 @@ const kilnScores = [
 ];
 const kilnFields = [...usageFields.slice(0, 4), ...kilnScores, ...usageFields.slice(5)];
 
-function validateKiln(raw, runs = ticketRuns, model = modelOf) {
-  const rows = checkRuns(raw, runs);
+function validateKiln(raw, runs = ticketRuns, model = modelOf, fields = kilnFields) {
+  const rows = checkRuns(raw, variantsOf(runs));
   for (const row of rows) {
-    assert.deepEqual(Object.keys(row), kilnFields, "unexpected public fields");
+    assert.deepEqual(Object.keys(row), fields, "unexpected public fields");
     assert.ok(row.suite === "kiln" && row.task === "kiln-77" && row.model === model(row.variant), "unexpected trial");
     assert.ok(
       kilnScores.every((f) => Number.isFinite(row[f]) && row[f] >= 0 && row[f] <= 1),
@@ -259,8 +275,12 @@ function validateKiln(raw, runs = ticketRuns, model = modelOf) {
   return rows;
 }
 
-const validateSonnet56 = () =>
-  validateKiln(read("kiln-results-sonnet56.json"), { cc: 3, minar: 3 }, () => "claude-sonnet-5-6");
+function validateSonnet56() {
+  const fields = [...kilnFields, "window"];
+  const rows = validateKiln(read("kiln-results-sonnet56.json"), sonnet56Runs, () => "claude-sonnet-5-6", fields);
+  for (const row of rows) assert.equal(row.window, groupOf(row) in sonnet56Wide ? 400000 : 256000);
+  return rows;
+}
 
 const roadmapTasks = {
   "fbr-3.0.0-roadmap": "Fiber 3.0.0",
@@ -310,9 +330,9 @@ test("public benchmark directory has only the index and seven exact result matri
   );
   assert.equal(validate(read("short-results.json"), false).length, 270);
   assert.equal(validate(read("long-results.json"), true).length, 7);
-  assert.equal(validateTinyledger(read("tinyledger-results.json")).length, 4);
+  assert.equal(validateTinyledger(read("tinyledger-results.json")).length, 8);
   assert.equal(validateKiln(read("tickets-results.json")).length, 9);
-  assert.equal(validateSonnet56().length, 6);
+  assert.equal(validateSonnet56().length, 10);
   assert.equal(validateRoadmap().length, 20);
 });
 
@@ -416,24 +436,29 @@ function reconcileCosts(rows) {
   has(["Total", ...ids.map((id) => mean(rows, id, (r) => r.estimated_cost_usd).toFixed(2))], "total");
 }
 
+/** The cells from the cost to the time, as the mean of the runs of one configuration. */
+function usageCells(rows, id) {
+  const value = (field) => mean(rows, id, (r) => r[field]);
+  return [
+    "**" + value("estimated_cost_usd").toFixed(2) + "**",
+    Math.round(value("model_responses")),
+    Math.round(value("context_switches")),
+    (value("cache_write_tokens") / 1e6).toFixed(2),
+    (value("cache_read_tokens") / 1e6).toFixed(2),
+    (value("output_tokens") / 1e6).toFixed(3),
+    Math.round(value("agent_seconds")),
+  ];
+}
+
 test("the tables of the first long task reconcile against the published trials", () => {
   const rows = validateTinyledger(read("tinyledger-results.json"));
-  for (const row of rows) {
-    has(
-      [
-        agents[groupOf(row)],
-        "**" + row.estimated_cost_usd.toFixed(2) + "**",
-        row.model_responses,
-        row.context_switches,
-        (row.cache_write_tokens / 1e6).toFixed(2),
-        (row.cache_read_tokens / 1e6).toFixed(2),
-        (row.output_tokens / 1e6).toFixed(3),
-        row.agent_seconds,
-      ],
-      row.variant,
-    );
+  const sonnet = rows.filter((r) => r.model === "claude-sonnet-5-6");
+  const others = rows.filter((r) => r.model !== "claude-sonnet-5-6");
+  for (const id of Object.keys(agents)) has([agents[id], ...usageCells(others, id)], id);
+  for (const row of sonnet) {
+    has([agents[groupOf(row)], row.score.toFixed(3), ...usageCells(sonnet, groupOf(row))], "Sonnet, " + row.variant);
   }
-  reconcileCosts(rows);
+  reconcileCosts(others);
 });
 
 const kilnLabels = {
@@ -481,6 +506,10 @@ test("the tables of the second long task with Sonnet 5.6 reconcile against the p
     const [cc, minar] = ["cc", "minar"].map((id) => mean(rows, id, (r) => (r[field] * prices[r.model][field]) / 1e6));
     const delta = (minar < cc ? "−" : "+") + Math.abs(minar - cc).toFixed(2);
     has([label, cc.toFixed(2), minar.toFixed(2), delta], field);
+  }
+  for (const [id, name] of Object.entries(sonnet56Wide)) {
+    const scores = ["score", "score_adjusted"].map((f) => mean(rows, id, (r) => r[f]).toFixed(3));
+    has([name, ...scores, ...usageCells(rows, id)], id);
   }
 });
 

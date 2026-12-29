@@ -34,8 +34,8 @@ Data files: [first long task](./tinyledger-results.json) · [second long task](.
 | Tasks | Source | What they test |
 | --- | --- | --- |
 | 30 short tasks | 10 from Terminal-Bench 2.0, 20 from SWE-bench Verified | Work in a terminal, bug fixes in real open source projects |
-| TinyLedger V6s | Our own | Long development in one session: is the work still right after many window changes? |
-| Second long task | Our own, adapted from four public test suites | A different way of working: do the results hold outside TinyLedger? |
+| TinyLedger V6s | Our own, [public](#run-the-two-long-tasks-yourself) | Long development in one session: is the work still right after many window changes? |
+| Second long task | Our own, adapted from four public test suites, [public](#run-the-two-long-tasks-yourself) | A different way of working: do the results hold outside TinyLedger? |
 | RoadmapBench | Public, 5 of its 115 tasks | Bring a real open source project to its next large version |
 
 ### TinyLedger V6s
@@ -94,7 +94,7 @@ With Claude Opus 5.6 one run each, all with a score of 1. With Codex the mean of
 | Claude Code 2.1.357 | **14.93** | 65 | 4 | 1.59 | 10.02 | 0.209 | 2060 |
 | Minar, text | **13.77** | 69 | 5 | 1.63 | 9.02 | 0.191 | 1573 |
 | Minar, pictures | **8.67** | 59 | 2 | 0.72 | 8.45 | 0.170 | 1572 |
-| Codex 0.180.0, GPT-6.3 Astra | **37.27** | 621 | 6 | 0.00 | 61.21 | 0.051 | 2742 |
+| Codex 0.180.0, GPT-6.3 Astra | **37.27** | 621 | 6 | 0.00 | 61.21 | 0.051 | 2743 |
 
 - **Minar against Claude Code**: about 8% cheaper as text, which is within what single runs differ by, and about 42% cheaper with pictures.
 - **Pictures against text**: 37% cheaper with the same score and time. The 384 records are most of what the model reads, and each of them needs about 1,200
@@ -372,6 +372,48 @@ exact pieces such as hashes as text beside the picture.
 A script drew these pictures with the rules of Minar, so single pixels can differ from what Minar draws. The [data
 file](./picture-reading-results.json) has every call and every line that was read wrong. The texts are the ones in the folder above.
 
+## Run the two long tasks yourself
+
+Both long tasks are [public](https://github.com/wdsewdser-bit/minar/releases/tag/bench-tasks-1), with the scoring program and the reference solution. You need Linux (or WSL), Docker and
+[Harbor](https://github.com/harbor-framework/harbor); the published runs used Harbor 0.28.0. **One run with Claude Opus 5.6 costs about $9 to $16** at API
+prices and takes up to an hour.
+
+```bash
+base=https://github.com/wdsewdser-bit/minar/releases/download/bench-tasks-1
+curl -fLO $base/minar-bench-tinyledger-v6s.tar.gz -fLO $base/minar-bench-kiln-77.tar.gz -fLO $base/SHA256SUMS
+sha256sum -c SHA256SUMS && tar xzf minar-bench-tinyledger-v6s.tar.gz && tar xzf minar-bench-kiln-77.tar.gz
+
+# Costs nothing: the reference solution must get 1, doing nothing 0.02 (in TinyLedger 0)
+harbor run -p kiln -a oracle -n 1 -o jobs
+harbor run -p kiln -a nop -n 1 -o jobs
+```
+
+**Claude Code**, with the settings used here (`claude setup-token` prints the token of a subscription):
+
+```bash
+harbor run -p kiln -a claude-code -m anthropic/claude-opus-5-6 -n 1 -o jobs \
+  --ak version=2.1.357 --ak reasoning_effort=medium --ak disallowed_tools=Agent,Task \
+  --ae CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_CODE_OAUTH_TOKEN" --ae CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000
+```
+
+**Minar**, in a clone of this repository. The first command makes a folder with a published version of Minar, Node.js and the Claude Code CLI. The
+credential is a file that only you can read; its content does not get into the job folder:
+
+```bash
+bash scripts/bench/minarbench/build_pack.sh ~/minar-pack
+(umask 077; printf %s "$CLAUDE_CODE_OAUTH_TOKEN" > ~/minar-token)
+
+export MINAR_PACK=~/minar-pack MINAR_AUTH=oauth MINAR_AUTH_FILE=~/minar-token JOBS_DIR=$PWD/jobs
+bash scripts/bench/run_minar_main.sh path/to/kiln deny -n 1 \
+  --ak route_model=claude-opus-5-6 --ak route_effort=medium --ak context_window=400000
+```
+
+- For an API key, put the key into the file and set `MINAR_AUTH=apikey`. For the pictures, add `--ak 'extra_features={"text_pictures":true}'`.
+- The score is in `verifier/reward.json` of the run. Minar writes its tokens to `agent/usage.json`; the prices are [below](#prices-and-scope-of-the-data).
+- **The packages contain the answers.** Do not let the tested model see `tests` and `solution`, and do not train on them.
+- The runs on this page used builds between 1.0.0 and 1.0.1, so a run with a published version is not exactly the same program.
+- The second task is in Chinese: the instruction, the tickets and the documents. Its package gives the raw score; a file for the corrected score is included.
+
 ## 30 short tasks
 
 The short tasks and the early runs of the long task below used older models and older builds. Do not compare them with the results of Opus 5.6 and Sonnet
@@ -400,7 +442,7 @@ run per task, and the best runs of different configurations are not combined.
 ## Early runs of TinyLedger V6s
 
 All runs of the same long task, one by one. The score is the raw score of the scoring program (maximum 1); a part of the points is not turned into passed
-or failed. The material of the task is not published with the results.
+or failed.
 
 | Configuration and run | Raw score | Estimated cost (US dollars) | Model responses | Output (k) | Cache read (k) | Cache write (k) | Responses that read records |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -447,7 +489,8 @@ responses in its own log, Minar by checked responses of the SDK, `freehand` by t
 log), and `pi` by the visible turns in its client. The same column does not mean the same way of counting. `minar-verify-receipt` and `minar-edit-local`
 have no count that was checked task by task, so it is empty. The file of the long task also has checked token totals (`*_tokens_k`, in thousands), the
 responses that read records, and the scope of the cost. In the short tasks, `passed` and `failed` stand for 1 and 0, and `incomplete` has `null` for score
-and cost. In the long task, `scored` means that there is a raw score. Task texts, logs and test material are not included.
+and cost. In the long task, `scored` means that there is a raw score. Task texts, logs and test material are not included; the two long tasks are
+a separate download, see [Run the two long tasks yourself](#run-the-two-long-tasks-yourself).
 
 `node --test scripts/bench/public-results.test.mjs`, run in the main folder of the repository, checks the fields, tasks, configurations and table totals
 offline. It does not repeat the benchmarks.

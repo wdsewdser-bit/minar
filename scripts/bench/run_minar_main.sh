@@ -7,7 +7,8 @@ unset LD_LIBRARY_PATH
 BENCH_HOME=${MINAR_BENCH_HOME:-${HOME:-~}}
 export PATH="/usr/local/bin:/usr/bin:/bin:$BENCH_HOME/.local/bin:$BENCH_HOME/.cargo/bin"
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-STAGE=$BENCH_HOME/minar-pack-batch-main/stage/opt/minar
+# The folder made by minarbench/build_pack.sh.
+STAGE=${MINAR_PACK:-$BENCH_HOME/minar-pack-batch-main/stage/opt/minar}
 AUTH=${MINAR_AUTH:-oauth}
 case "$AUTH" in
   oauth)
@@ -35,8 +36,8 @@ done
 [[ -x "$STAGE/bin/harness" && -x "$STAGE/node/bin/node" ]] || { echo 'Minar stage not ready' >&2; exit 2; }
 # One protected file convention for OAuth and API. Do not pass its contents to
 # Harbor: options and environment metadata can be stored in job artifacts.
-[[ $FILE == /* && ! -L "$FILE" && -f "$FILE" && -s "$FILE" && -r "$FILE" && $(stat -c '%a:%u' "$FILE") == 600:0 ]] || {
-  echo 'A nonempty, root-owned credential file with mode 600 is required' >&2; exit 2;
+[[ $FILE == /* && ! -L "$FILE" && -f "$FILE" && -s "$FILE" && -r "$FILE" && $(stat -c '%a:%u' "$FILE") == 600:$(id -u) ]] || {
+  echo 'A nonempty credential file of your own with mode 600 is required' >&2; exit 2;
 }
 unset CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY
 export PYTHONPATH="$HERE${TLG_RUNNER_DIR:+:$TLG_RUNNER_DIR}${PYTHONPATH:+:$PYTHONPATH}"
