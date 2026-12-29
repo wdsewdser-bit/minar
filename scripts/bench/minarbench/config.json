@@ -1,0 +1,57 @@
+{
+  "schema_version": 20,
+  "providers": [
+    {
+      "id": "claude-bridge",
+      "kind": "claude-bridge",
+      "base_url": "cli://claude",
+      "api_key_env": "",
+      "models": ["claude-opus-5-6"]
+    }
+  ],
+  "tiers": {
+    "low": {
+      "primary": {
+        "provider_id": "claude-bridge",
+        "model_id": "claude-opus-5-6",
+        "default_thinking": "medium"
+      },
+      "fallback": null
+    },
+    "med": {
+      "primary": {
+        "provider_id": "claude-bridge",
+        "model_id": "claude-opus-5-6",
+        "default_thinking": "medium"
+      },
+      "fallback": null
+    },
+    "high": {
+      "primary": {
+        "provider_id": "claude-bridge",
+        "model_id": "claude-opus-5-6",
+        "default_thinking": "medium"
+      },
+      "fallback": null
+    },
+    "xhigh": {
+      "primary": {
+        "provider_id": "claude-bridge",
+        "model_id": "claude-opus-5-6",
+        "default_thinking": "medium"
+      },
+      "fallback": null
+    }
+  },
+  "decision_api": {
+    "api_key_env": "",
+    "api_keys_encrypted": [],
+    "prefetch_backend": "low",
+    "prefetch_mode": "local",
+    "prefetch_locate": "local",
+    "prefetch_next": false,
+    "early_stop": false,
+    "auto_tier": false,
+    "auto_tier_shadow": false
+  }
+}

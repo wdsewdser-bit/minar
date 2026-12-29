@@ -1,4 +1,4 @@
-<!-- source: docs/benchmarks/README.md db3c6fb3cee8 -->
+<!-- source: docs/benchmarks/README.md 3c7f741c5dde -->
 
 [English](../../benchmarks/README.md)
 
@@ -25,8 +25,8 @@
 | 题库 | 来源 | 主要考什么 |
 | --- | --- | --- |
 | 短任务 30 题 | Terminal-Bench 2.0 选 10 题，SWE-bench Verified 选 20 题 | 终端操作、在真实开源项目里修 bug |
-| TinyLedger V6s | 自建 | 一个会话里连续开发，反复换窗后还能不能做对 |
-| 第二套长任务 | 自建，改编自四个公开测试集 | 换一种工作方式，检查结论是不是只在 TinyLedger 上成立 |
+| TinyLedger V6s | 自建，[已公开](#自己跑这两套长任务) | 一个会话里连续开发，反复换窗后还能不能做对 |
+| 第二套长任务 | 自建，改编自四个公开测试集，[已公开](#自己跑这两套长任务) | 换一种工作方式，检查结论是不是只在 TinyLedger 上成立 |
 | RoadmapBench | 公开题库，115 题里选 5 题 | 把真实的开源项目升级到下一个大版本 |
 
 ### TinyLedger V6s
@@ -67,7 +67,7 @@
 | Claude Code 2.1.357 | **14.93** | 65 | 4 | 1.59 | 10.02 | 0.209 | 2060 |
 | Minar 文字版 | **13.77** | 69 | 5 | 1.63 | 9.02 | 0.191 | 1573 |
 | Minar 图片版 | **8.67** | 59 | 2 | 0.72 | 8.45 | 0.170 | 1572 |
-| Codex 0.180.0（GPT-6.3 Astra） | **37.27** | 621 | 6 | 0.00 | 61.21 | 0.051 | 2742 |
+| Codex 0.180.0（GPT-6.3 Astra） | **37.27** | 621 | 6 | 0.00 | 61.21 | 0.051 | 2743 |
 
 - **Minar 对 Claude Code**：文字版便宜约 8%，单轮之间本来就会差这么多；图片版便宜约 42%。
 - **图片版对文字版**：便宜 37%，得分和用时一样。模型读的内容大部分是那 384 份记录，每份画成图片约 1200 token，用文字约 3100 token。
@@ -299,6 +299,45 @@ Spleen 5×8 是 [pxpipe](https://github.com/teamchong/pxpipe) 用的字体。这
 
 这些图片由脚本按 Minar 的规则画出，个别像素可能和 Minar 画的不同。[数据文件](../../benchmarks/picture-reading-results.json)里有每次调用的结果和每一行读错的内容，文字就是上面那个文件夹里的五份。
 
+## 自己跑这两套长任务
+
+两套长任务都[已公开](https://github.com/wdsewdser-bit/minar/releases/tag/bench-tasks-1)，包含评分程序和参考答案。需要 Linux（或 WSL）、Docker 和 [Harbor](https://github.com/harbor-framework/harbor)，这里的各轮用的是 Harbor 0.28.0。**用 Claude Opus 5.6 跑一轮，按 API 单价约 $9–16**，最长约一小时。
+
+```bash
+base=https://github.com/wdsewdser-bit/minar/releases/download/bench-tasks-1
+curl -fLO $base/minar-bench-tinyledger-v6s.tar.gz -fLO $base/minar-bench-kiln-77.tar.gz -fLO $base/SHA256SUMS
+sha256sum -c SHA256SUMS && tar xzf minar-bench-tinyledger-v6s.tar.gz && tar xzf minar-bench-kiln-77.tar.gz
+
+# 不花钱：参考答案必须得 1，什么都不做得 0.02（TinyLedger 是 0）
+harbor run -p kiln -a oracle -n 1 -o jobs
+harbor run -p kiln -a nop -n 1 -o jobs
+```
+
+**Claude Code**，设置和这里一致（`claude setup-token` 会输出订阅用的 token）：
+
+```bash
+harbor run -p kiln -a claude-code -m anthropic/claude-opus-5-6 -n 1 -o jobs \
+  --ak version=2.1.357 --ak reasoning_effort=medium --ak disallowed_tools=Agent,Task \
+  --ae CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_CODE_OAUTH_TOKEN" --ae CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000
+```
+
+**Minar**，在本仓库的克隆里运行。第一条命令会建一个文件夹，放好已发布的 Minar、Node.js 和 Claude Code CLI。凭证放在只有你能读的文件里，内容不会进入任务目录：
+
+```bash
+bash scripts/bench/minarbench/build_pack.sh ~/minar-pack
+(umask 077; printf %s "$CLAUDE_CODE_OAUTH_TOKEN" > ~/minar-token)
+
+export MINAR_PACK=~/minar-pack MINAR_AUTH=oauth MINAR_AUTH_FILE=~/minar-token JOBS_DIR=$PWD/jobs
+bash scripts/bench/run_minar_main.sh path/to/kiln deny -n 1 \
+  --ak route_model=claude-opus-5-6 --ak route_effort=medium --ak context_window=400000
+```
+
+- 用 API key 时，把 key 写进这个文件，并设 `MINAR_AUTH=apikey`。要打开图片版，加上 `--ak 'extra_features={"text_pictures":true}'`。
+- 得分在该轮的 `verifier/reward.json`。Minar 的 token 用量在 `agent/usage.json`，单价见[下文](#计价与数据范围)。
+- **压缩包里有答案。** 不要让被测模型看到 `tests` 和 `solution`，也不要拿去训练。
+- 本页各轮用的是 1.0.0 到 1.0.1 之间的构建，用已发布的版本跑，程序不完全相同。
+- 第二套题的说明、工单和文档都是中文。压缩包给的是原始分，另附一个文件可以算修正分。
+
 ## 30 道短任务
 
 下面的短任务和长任务早期各轮用的是较早的模型和构建，不要和上面的 Opus 5.6、Sonnet 5.6 结果直接比较。
@@ -322,7 +361,7 @@ Spleen 5×8 是 [pxpipe](https://github.com/teamchong/pxpipe) 用的字体。这
 
 ## TinyLedger V6s 早期各轮
 
-同一套长任务的每一轮单独列出。分数是评分程序给出的原始分（满分 1），部分得分不折算成通过或失败。任务材料不随结果发布。
+同一套长任务的每一轮单独列出。分数是评分程序给出的原始分（满分 1），部分得分不折算成通过或失败。
 
 | 配置与轮次 | 原始分 | 折算费用（美元） | 模型响应 | 输出（k） | 缓存读（k） | 缓存写（k） | 读记录的响应 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -353,6 +392,6 @@ Spleen 5×8 是 [pxpipe](https://github.com/teamchong/pxpipe) 用的字体。这
 
 长任务里，Claude Code 的费用按 CLI 最后报告的用量计算，缓存写入用表中的统一单价。`pi` 的用量在另一个位置计量，不要把它的网关事件数当作模型请求数或计费笔数。
 
-逐题数据文件里还有 `model_responses` 和 `response_count_basis`。短任务里，Claude Code 数的是自身日志中看得到的响应，Minar 数的是核对过的 SDK 响应，`freehand` 数的是已完成请求的用量记录（不用客户端日志的 239 行），`pi` 数的是客户端里看得到的回合。同一列不代表同一种数法。`minar-verify-receipt` 和 `minar-edit-local` 没有逐题核对过的响应数，所以留空。长任务的数据文件另有核对过的 token 总量（`*_tokens_k`，单位为千）、读记录的响应数和费用的覆盖范围。短任务的 `passed` 和 `failed` 对应 1 和 0，`incomplete` 的分数和费用都是 `null`。长任务的 `scored` 表示有原始分。题目原文、执行记录和测试素材不包含在内。
+逐题数据文件里还有 `model_responses` 和 `response_count_basis`。短任务里，Claude Code 数的是自身日志中看得到的响应，Minar 数的是核对过的 SDK 响应，`freehand` 数的是已完成请求的用量记录（不用客户端日志的 239 行），`pi` 数的是客户端里看得到的回合。同一列不代表同一种数法。`minar-verify-receipt` 和 `minar-edit-local` 没有逐题核对过的响应数，所以留空。长任务的数据文件另有核对过的 token 总量（`*_tokens_k`，单位为千）、读记录的响应数和费用的覆盖范围。短任务的 `passed` 和 `failed` 对应 1 和 0，`incomplete` 的分数和费用都是 `null`。长任务的 `scored` 表示有原始分。题目原文、执行记录和测试素材不包含在内；两套长任务要另外下载，见[自己跑这两套长任务](#自己跑这两套长任务)。
 
 在仓库根目录运行 `node --test scripts/bench/public-results.test.mjs`，可以离线核对字段、题目、配置和表格汇总，不会重跑评测。

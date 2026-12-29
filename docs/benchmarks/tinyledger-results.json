@@ -109,7 +109,7 @@
     "task": "tinyledger-v6s",
     "model": "claude-sonnet-5-6",
     "variant": "minar-pictures-r1",
-    "score": 1.0,
+    "score": 1,
     "estimated_cost_usd": 4.415617,
     "model_responses": 109,
     "context_switches": 3,
