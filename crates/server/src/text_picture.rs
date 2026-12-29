@@ -20,6 +20,11 @@ const PAGE_LINES: usize = (728 - 2 * MARGIN) / LINE;
 /// A shorter text stays text. So the model gets the exact characters of a few lines when it prints only those.
 const MIN_TOKENS: f64 = 600.0;
 
+/// How many digits a text has for each letter at least, to count as a table of numbers. Such a text stays text: a model
+/// that copied tables of coordinates got one value in 200 wrong from pictures, and none from text. Code has far fewer
+/// digits, and so have logs and lists of records with names.
+const DIGITS_PER_LETTER: f64 = 1.5;
+
 const BACKGROUND: u8 = 0;
 const BLACK: u8 = 1;
 const BLUE: u8 = 4;
@@ -111,10 +116,10 @@ impl Drawn {
     }
 }
 
-/// `None`: the text is short, or as pictures it would not cost much less.
+/// `None`: the text is short or a table of numbers, or as pictures it would not cost much less.
 pub(crate) fn draw(text: &str, billing: Billing) -> Option<Drawn> {
     let cost = billing.text(text);
-    if cost < MIN_TOKENS {
+    if cost < MIN_TOKENS || is_mostly_numbers(text) {
         return None;
     }
     let mut canvas = Canvas::default();
@@ -203,6 +208,11 @@ pub(crate) fn draw_result(text: &str, billing: Billing) -> Option<(Drawn, &str)>
     let mut drawn = draw(&text[..body], billing)?;
     drawn.rules.insert(0, WORK_FROM_PICTURES);
     Some((drawn, &text[body..]))
+}
+
+fn is_mostly_numbers(text: &str) -> bool {
+    let count = |is_kind: fn(char) -> bool| text.chars().filter(|&c| is_kind(c)).count() as f64;
+    count(|c| c.is_ascii_digit()) >= count(char::is_alphabetic) * DIGITS_PER_LETTER
 }
 
 fn is_wide(c: char) -> bool {
