@@ -11,6 +11,7 @@ const content = createLazyPage(() => import("./InspectorContent.tsx"));
 /** The inspector beside the chat, joined to the open session. The tabs and their numbers are there at once. */
 export function InspectorDock() {
   const {
+    activeSession,
     automations,
     closeInspector,
     docked,
@@ -28,8 +29,10 @@ export function InspectorDock() {
     ledger: ledgerCount(),
     auto: automations.enabledCount(),
   }));
+  // The start page has no session these tabs could show.
+  const nothingToShow = () => docked() && !activeSession() && !["context", "auto"].includes(inspectorTabPref());
   return (
-    <Show when={inspectorOpenPref()}>
+    <Show when={inspectorOpenPref() && !nothingToShow()}>
       <InspectorShell
         docked={docked()}
         active={inspectorTabPref()}

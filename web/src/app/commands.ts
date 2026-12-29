@@ -12,6 +12,7 @@ import type { AppModel } from "./context.ts";
 /** Everything the command palette offers right now. */
 export function commandItems(app: AppModel): CommandPaletteItem[] {
   const {
+    activeSession,
     activeSessions,
     historySearchAvailable,
     leaveSettings,
@@ -49,14 +50,6 @@ export function commandItems(app: AppModel): CommandPaletteItem[] {
       onSelect: () => setSidebarCollapsed(!sidebarCollapsed()),
     },
     {
-      id: "toggle-inspector",
-      category: t("Actions"),
-      label: inspectorOpenPref() ? t("Hide the inspector") : t("Show the inspector"),
-      hint: shortcut("Ctrl+J"),
-      keywords: "inspector panel right",
-      onSelect: () => setInspectorOpenPref(!inspectorOpenPref()),
-    },
-    {
       id: "open-settings",
       category: t("Actions"),
       label: view() === "settings" ? t("Go to the conversation") : t("Open the settings"),
@@ -68,48 +61,42 @@ export function commandItems(app: AppModel): CommandPaletteItem[] {
       id: "tab-diff",
       category: t("Inspector"),
       label: t("Changed files and going back"),
-      hint: "Inspector · Diff",
-      keywords: "diff revert blake3",
+      keywords: "inspector diff revert blake3",
       onSelect: () => showInspectorTab("diff"),
     },
     {
       id: "tab-context",
       category: t("Inspector"),
       label: t("What the context holds, and the cache"),
-      hint: "Inspector · Context",
-      keywords: "context cache window health",
+      keywords: "inspector context cache window health",
       onSelect: () => showInspectorTab("context"),
     },
     {
       id: "tab-jobs",
       category: t("Inspector"),
       label: t("Background jobs and services"),
-      hint: "Inspector · Jobs",
-      keywords: "jobs daemon",
+      keywords: "inspector jobs daemon",
       onSelect: () => showInspectorTab("jobs"),
     },
     {
       id: "tab-agents",
       category: t("Inspector"),
       label: t("Subagents and teams"),
-      hint: "Inspector · Agents",
-      keywords: "subagent team agents",
+      keywords: "inspector subagent team agents",
       onSelect: () => showInspectorTab("agents"),
     },
     {
       id: "tab-ledger",
       category: t("Inspector"),
       label: t("Ledger and pinned rules"),
-      hint: "Inspector · Ledger",
-      keywords: "ledger pin note tower",
+      keywords: "inspector ledger pin note tower",
       onSelect: () => showInspectorTab("ledger"),
     },
     {
       id: "tab-auto",
       category: t("Inspector"),
       label: t("Scheduled tasks"),
-      hint: "Inspector · Auto",
-      keywords: "automation schedule cron interval",
+      keywords: "inspector automation schedule cron interval",
       onSelect: () => showInspectorTab("auto"),
     },
     {
@@ -137,6 +124,16 @@ export function commandItems(app: AppModel): CommandPaletteItem[] {
       onSelect: () => setThemePref("light"),
     },
   ];
+  if (activeSession()) {
+    items.splice(3, 0, {
+      id: "toggle-inspector",
+      category: t("Actions"),
+      label: inspectorOpenPref() ? t("Hide the inspector") : t("Show the inspector"),
+      hint: shortcut("Ctrl+J"),
+      keywords: "inspector panel right",
+      onSelect: () => setInspectorOpenPref(!inspectorOpenPref()),
+    });
+  }
   if (historySearchAvailable()) {
     items.splice(2, 0, {
       id: "history-search",

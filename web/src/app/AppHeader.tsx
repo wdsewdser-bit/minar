@@ -191,20 +191,22 @@ export function AppHeader() {
             onOpen={toggleSubagentList}
           />
         </Show>
-        <button
-          type="button"
-          class={`top-pill desktop-only insp-toggle${inspectorOpenPref() ? " active" : ""}`}
-          aria-pressed={inspectorOpenPref()}
-          aria-label={t("Show or hide the inspector")}
-          title={t("Inspector: changes, context, jobs, ledger, automation ({key})", { key: shortcut("Ctrl+J") })}
-          onClick={() => setInspectorOpenPref(!inspectorOpenPref())}
-        >
-          <Show when={inspectorData.totalDiffStats().count > 0}>
-            <span class="mono diff-add-num">+{inspectorData.totalDiffStats().add}</span>
-            <span class="mono diff-del-num">-{inspectorData.totalDiffStats().del}</span>
-          </Show>
-          <Icon name="panel" size={14} />
-        </button>
+        <Show when={activeSession()}>
+          <button
+            type="button"
+            class={`top-pill desktop-only insp-toggle${inspectorOpenPref() ? " active" : ""}`}
+            aria-pressed={inspectorOpenPref()}
+            aria-label={t("Show or hide the inspector")}
+            title={t("Inspector: changes, context, jobs, ledger, automation ({key})", { key: shortcut("Ctrl+J") })}
+            onClick={() => setInspectorOpenPref(!inspectorOpenPref())}
+          >
+            <Show when={inspectorData.totalDiffStats().count > 0}>
+              <span class="mono diff-add-num">+{inspectorData.totalDiffStats().add}</span>
+              <span class="mono diff-del-num">-{inspectorData.totalDiffStats().del}</span>
+            </Show>
+            <Icon name="panel" size={14} />
+          </button>
+        </Show>
         <button
           type="button"
           class="icon-btn touch mobile-only"

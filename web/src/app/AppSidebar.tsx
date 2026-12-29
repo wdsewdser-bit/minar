@@ -30,13 +30,13 @@ export function SidebarFrame(props: {
 
 /** The column with the sessions, or with the sections of the settings. */
 export function AppSidebar() {
-  const { authSession, leaveSettings, ready, setCmdOpen, setSettingsSection, settingsSection, state, view } = useApp();
+  const { authSession, leaveSettings, ready, setSettingsSection, settingsSection, state, view } = useApp();
   return (
     <SidebarFrame authSession={authSession} ready={ready}>
       <aside class="sidebar" aria-label={t("Sidebar with the sessions")}>
         <div class="brand">
           <span class="logo" aria-hidden="true">
-            M
+            <Icon name="tower" size={16} />
           </span>
           <span class="brand-name">Minar</span>
           <span
@@ -47,15 +47,6 @@ export function AppSidebar() {
           />
           <span class="spacer" />
           <Show when={view() === "chat"}>
-            <button
-              type="button"
-              class="icon-btn"
-              aria-label={t("Command palette")}
-              title={t("Command palette ({key})", { key: shortcut("Ctrl+K") })}
-              onClick={() => setCmdOpen(true)}
-            >
-              <Icon name="search" size={15} />
-            </button>
             <button
               type="button"
               class="icon-btn"

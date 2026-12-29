@@ -95,22 +95,26 @@ export function CommandPalette(props: { items: CommandPaletteItem[]; onClose: ()
         <div ref={listEl} class="cmd-list" role="listbox" aria-label={t("List of commands")}>
           <For each={filtered()} fallback={<div class="cmd-empty">{t("No command or session matches")}</div>}>
             {(item, idx) => (
-              <button
-                type="button"
-                role="option"
-                aria-selected={cursor() === idx()}
-                class={`cmd-item${cursor() === idx() ? " active" : ""}`}
-                onMouseMove={() => setCursor(idx())}
-                onClick={() => runItem(item)}
-              >
-                <span class="cmd-item-main">
-                  <span class="cmd-cat">{item.category}</span>
-                  <span>{item.label}</span>
-                </span>
-                <Show when={item.hint}>
-                  <span class="hint mono">{item.hint}</span>
+              <div role="presentation">
+                <Show when={item.category !== filtered()[idx() - 1]?.category}>
+                  <div class="cmd-group">{item.category}</div>
                 </Show>
-              </button>
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={cursor() === idx()}
+                  class={`cmd-item${cursor() === idx() ? " active" : ""}`}
+                  onMouseMove={() => setCursor(idx())}
+                  onClick={() => runItem(item)}
+                >
+                  <span class="cmd-item-main">
+                    <span>{item.label}</span>
+                  </span>
+                  <Show when={item.hint}>
+                    <span class="hint mono">{item.hint}</span>
+                  </Show>
+                </button>
+              </div>
             )}
           </For>
         </div>

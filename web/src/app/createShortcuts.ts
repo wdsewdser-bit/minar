@@ -39,7 +39,7 @@ export function createShortcuts(deps: {
       return true;
     },
     j: () => {
-      if (inChat()) setInspectorOpenPref(!inspectorOpenPref());
+      if (inChat() && deps.activeSessionId()) setInspectorOpenPref(!inspectorOpenPref());
       return true;
     },
   };

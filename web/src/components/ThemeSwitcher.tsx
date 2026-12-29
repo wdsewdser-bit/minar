@@ -3,9 +3,9 @@ import { setThemePref, shownTheme } from "../lib/prefs.ts";
 import { Choices } from "./Choices.tsx";
 
 const STUDIO_THEMES = {
-  dark: { label: t("Obsidian (dark)"), bg: "#0f1117", dot: "#2dd4bf" },
-  charcoal: { label: t("Charcoal (dark)"), bg: "#1c1b19", dot: "#e88b5a" },
-  light: { label: t("Ivory (light)"), bg: "#f5f5f4", dot: "#0f766e" },
+  dark: { label: t("Obsidian (dark)"), bg: "#141517", dot: "#4cc9ae" },
+  charcoal: { label: t("Charcoal (dark)"), bg: "#1a1917", dot: "#e88b5a" },
+  light: { label: t("Ivory (light)"), bg: "#fdfdfc", dot: "#0f766e" },
 };
 
 export function ThemeSwitcher() {

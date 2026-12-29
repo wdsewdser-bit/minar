@@ -1,6 +1,18 @@
 import { createEffect, For, Show } from "solid-js";
+import { Icon, type IconName } from "../../components/Icon.tsx";
 import { t } from "../../i18n/translate.ts";
 import { SETTINGS_SECTIONS, type SettingsSection } from "./settingsIndex.ts";
+
+const ICONS: Record<SettingsSection, IconName> = {
+  features: "sliders",
+  tiers: "cpu",
+  providers: "server",
+  devices: "phone",
+  appearance: "sun",
+  advanced: "gear",
+  decision: "clock",
+  mcp: "plug",
+};
 
 export function SettingsNav(props: {
   section: SettingsSection;
@@ -39,7 +51,8 @@ export function SettingsNav(props: {
               aria-current={props.section === id ? "page" : undefined}
               onClick={() => props.onSection(id)}
             >
-              {title}
+              <Icon name={ICONS[id]} size={15} />
+              <span>{title}</span>
             </button>
           </>
         )}

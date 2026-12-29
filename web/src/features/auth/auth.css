@@ -12,6 +12,10 @@
   align-items: flex-start;
 }
 
+.device-panel .row-d {
+  font-weight: 400;
+}
+
 .pair-grid {
   display: flex;
   flex-wrap: wrap;

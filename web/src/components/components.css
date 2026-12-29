@@ -131,7 +131,6 @@
   width: 100%;
   min-height: 0;
   background: var(--side);
-  border-right: 1px solid var(--line);
 }
 
 .markdown-body p {
@@ -280,7 +279,7 @@
 .markdown-body blockquote {
   margin: 0 0 10px;
   padding-left: 12px;
-  border-left: 3px solid var(--line);
+  border-left: 2px solid var(--line-strong);
   color: var(--sub);
 }
 
@@ -295,14 +294,15 @@
 
 .md-table th,
 .md-table td {
-  border: 1px solid var(--line);
-  padding: 4px 10px;
+  border-bottom: 1px solid var(--line);
+  padding: 7px 16px 7px 0;
   text-align: left;
   vertical-align: top;
 }
 
 .md-table th {
-  background: var(--hover);
+  color: var(--sub);
+  font-size: var(--fs-sm);
   font-weight: 600;
 }
 
@@ -358,18 +358,15 @@
 .theme-switch {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 3px 4px;
-  border-radius: var(--r1);
-  background: var(--hover);
-  border: 1px solid var(--line);
+  gap: 6px;
+  padding: 0 8px;
   flex: none;
 }
 
 .theme-dot {
-  width: 19px;
-  height: 19px;
-  border-radius: var(--r0);
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
   display: inline-flex;
   align-items: center;
   justify-content: center;

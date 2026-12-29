@@ -1,3 +1,7 @@
+.subagent-done > summary {
+  margin-inline: 0;
+}
+
 .cs-ledger.ledger {
   gap: var(--s4);
 }

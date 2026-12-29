@@ -7,13 +7,13 @@ import { ACCENTS, shownTheme, type ThemePref } from "../../../lib/prefs.ts";
 import type { AppearanceDraft } from "../drafts/createAppearanceDraft.ts";
 
 const THEME_CARDS = {
-  dark: { label: t("Obsidian Dark"), sub: "Obsidian Dark", bg: "#0b0d12", surface: "#161a23", dot: "#2dd4bf" },
-  light: { label: t("Ivory Light"), sub: "Ivory Light", bg: "#faf9f5", surface: "#ffffff", dot: "#0f766e" },
-  charcoal: { label: t("Charcoal Dark"), sub: "Charcoal Dark", bg: "#171614", surface: "#22201d", dot: "#e08a5f" },
+  dark: { label: t("Obsidian Dark"), sub: "Obsidian Dark", bg: "#141517", surface: "#2c3035", dot: "#4cc9ae" },
+  light: { label: t("Ivory Light"), sub: "Ivory Light", bg: "#fdfdfc", surface: "#e1e1dd", dot: "#0f766e" },
+  charcoal: { label: t("Charcoal Dark"), sub: "Charcoal Dark", bg: "#1a1917", surface: "#34312d", dot: "#e88b5a" },
   system: {
     label: t("Same as the system"),
     sub: "Auto",
-    bg: "linear-gradient(135deg,#0b0d12 50%,#faf9f5 50%)",
+    bg: "linear-gradient(135deg,#141517 50%,#fdfdfc 50%)",
     surface: "#8b93f8",
     dot: "#8b93f8",
   },
