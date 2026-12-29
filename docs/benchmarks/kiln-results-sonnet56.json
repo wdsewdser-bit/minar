@@ -21,7 +21,8 @@
     "uncached_input_tokens": 9102,
     "cache_write_tokens": 780919,
     "cache_read_tokens": 28868327,
-    "output_tokens": 346255
+    "output_tokens": 346255,
+    "window": 256000
   },
   {
     "suite": "kiln",
@@ -45,7 +46,8 @@
     "uncached_input_tokens": 12854,
     "cache_write_tokens": 780767,
     "cache_read_tokens": 29888064,
-    "output_tokens": 343827
+    "output_tokens": 343827,
+    "window": 256000
   },
   {
     "suite": "kiln",
@@ -69,7 +71,8 @@
     "uncached_input_tokens": 8518,
     "cache_write_tokens": 780783,
     "cache_read_tokens": 29269022,
-    "output_tokens": 358630
+    "output_tokens": 358630,
+    "window": 256000
   },
   {
     "suite": "kiln",
@@ -93,7 +96,8 @@
     "uncached_input_tokens": 478,
     "cache_write_tokens": 919586,
     "cache_read_tokens": 25885574,
-    "output_tokens": 314367
+    "output_tokens": 314367,
+    "window": 256000
   },
   {
     "suite": "kiln",
@@ -117,7 +121,8 @@
     "uncached_input_tokens": 516,
     "cache_write_tokens": 864795,
     "cache_read_tokens": 28353889,
-    "output_tokens": 331713
+    "output_tokens": 331713,
+    "window": 256000
   },
   {
     "suite": "kiln",
@@ -141,6 +146,107 @@
     "uncached_input_tokens": 444,
     "cache_write_tokens": 782125,
     "cache_read_tokens": 25343182,
-    "output_tokens": 299165
+    "output_tokens": 299165,
+    "window": 256000
+  },
+  {
+    "suite": "kiln",
+    "task": "kiln-77",
+    "model": "claude-sonnet-5-6",
+    "variant": "cc-400k-r1",
+    "score": 0.9497,
+    "score_adjusted": 0.9563,
+    "feature": 0.8838,
+    "bugfix": 1.0,
+    "noreg": 0.8967,
+    "memory": 1.0,
+    "feature_adjusted": 0.9061,
+    "bugfix_adjusted": 1.0,
+    "noreg_adjusted": 0.8967,
+    "memory_adjusted": 1.0,
+    "estimated_cost_usd": 7.90828,
+    "model_responses": 182,
+    "context_switches": 1,
+    "agent_seconds": 2483,
+    "uncached_input_tokens": 6802,
+    "cache_write_tokens": 616093,
+    "cache_read_tokens": 33622236,
+    "output_tokens": 299222,
+    "window": 400000
+  },
+  {
+    "suite": "kiln",
+    "task": "kiln-77",
+    "model": "claude-sonnet-5-6",
+    "variant": "minar-earlier-400k-r1",
+    "score": 0.9872,
+    "score_adjusted": 0.9872,
+    "feature": 0.9654,
+    "bugfix": 1.0,
+    "noreg": 0.9837,
+    "memory": 1.0,
+    "feature_adjusted": 0.9654,
+    "bugfix_adjusted": 1.0,
+    "noreg_adjusted": 0.9837,
+    "memory_adjusted": 1.0,
+    "estimated_cost_usd": 7.91496,
+    "model_responses": 185,
+    "context_switches": 1,
+    "agent_seconds": 2393,
+    "uncached_input_tokens": 370,
+    "cache_write_tokens": 650353,
+    "cache_read_tokens": 33251370,
+    "output_tokens": 296320,
+    "window": 400000
+  },
+  {
+    "suite": "kiln",
+    "task": "kiln-77",
+    "model": "claude-sonnet-5-6",
+    "variant": "minar-text-400k-r1",
+    "score": 0.9786,
+    "score_adjusted": 0.9853,
+    "feature": 0.9688,
+    "bugfix": 1.0,
+    "noreg": 0.9891,
+    "memory": 0.9583,
+    "feature_adjusted": 0.991,
+    "bugfix_adjusted": 1.0,
+    "noreg_adjusted": 0.9891,
+    "memory_adjusted": 0.9583,
+    "estimated_cost_usd": 7.630955,
+    "model_responses": 220,
+    "context_switches": 2,
+    "agent_seconds": 2029,
+    "uncached_input_tokens": 440,
+    "cache_write_tokens": 661378,
+    "cache_read_tokens": 31471101,
+    "output_tokens": 282952,
+    "window": 400000
+  },
+  {
+    "suite": "kiln",
+    "task": "kiln-77",
+    "model": "claude-sonnet-5-6",
+    "variant": "minar-pictures-400k-r1",
+    "score": 0.9912,
+    "score_adjusted": 0.9979,
+    "feature": 0.9734,
+    "bugfix": 1.0,
+    "noreg": 0.9946,
+    "memory": 1.0,
+    "feature_adjusted": 0.9956,
+    "bugfix_adjusted": 1.0,
+    "noreg_adjusted": 0.9946,
+    "memory_adjusted": 1.0,
+    "estimated_cost_usd": 7.884955,
+    "model_responses": 256,
+    "context_switches": 1,
+    "agent_seconds": 2398,
+    "uncached_input_tokens": 512,
+    "cache_write_tokens": 492006,
+    "cache_read_tokens": 36276061,
+    "output_tokens": 302631,
+    "window": 400000
   }
 ]
