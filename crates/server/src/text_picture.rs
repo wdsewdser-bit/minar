@@ -266,12 +266,12 @@ impl Pieces {
     }
 }
 
-/// Wide text in backticks, a full-width bracket beside ASCII, an ASCII mark behind wide text, quotes in a row, and the
-/// dashes and the minus that look like a hyphen.
+/// Wide text in backticks, a full-width bracket beside ASCII, an ASCII mark behind wide text or before a full-width mark
+/// (`;；` looks like `;;`), quotes in a row, and the dashes and the minus that look like a hyphen.
 static MISREAD: LazyLock<Regex> = LazyLock::new(|| {
     let wide = r"\x{2e80}-\x{9fff}\x{ff00}-\x{ffef}";
     Regex::new(&format!(
-        "`[^`]{{0,40}}[{wide}][^`]{{0,40}}`|[!-~]\\s?[（）]|[（）]\\s?[!-~]|[{wide}][,:;!?()]|[`\"']{{3,}}|`[\"']|[\"']`|[\\x{{2010}}-\\x{{2015}}\\x{{2212}}]+"
+        "`[^`]{{0,40}}[{wide}][^`]{{0,40}}`|[!-~]\\s?[（）]|[（）]\\s?[!-~]|[{wide}][,:;!?()]|[,:;!?][\\x{{ff01}}-\\x{{ff5e}}]|[`\"']{{3,}}|`[\"']|[\"']`|[\\x{{2010}}-\\x{{2015}}\\x{{2212}}]+"
     ))
     .expect("pattern of the misread pieces")
 });

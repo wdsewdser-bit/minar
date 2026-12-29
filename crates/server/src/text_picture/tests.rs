@@ -25,9 +25,11 @@ fn a_large_text_becomes_pages_and_a_short_one_stays_text() {
 
 #[test]
 fn what_is_easy_to_misread_goes_along_as_text() {
-    let text = "开关 `自动记错笔记` 已打开，见 config（默认）；完成 😀👍 然后, 结束 ``` −0.66\n".repeat(80);
+    let text =
+        "开关 `自动记错笔记` 已打开，见 config（默认）；完成 😀👍 然后, 结束 ``` −0.66 写作 ;；出现\n".repeat(80);
     let legend = draw(&text, Billing::Claude).unwrap().legend();
-    for piece in ["‹1›`自动记错笔记`\n", "›g（\n", "›😀👍\n", "›后,\n", "›```\n", "›−"] {
+    for piece in ["‹1›`自动记错笔记`\n", "›g（\n", "›😀👍\n", "›后,\n", "›```\n", "›−", "›;；"]
+    {
         assert!(legend.contains(piece), "{piece} in {legend}");
     }
     assert_eq!(legend.matches("自动记错笔记").count(), 1, "equal pieces have one number");
