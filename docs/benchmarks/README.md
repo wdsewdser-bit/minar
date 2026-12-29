@@ -15,7 +15,7 @@ Data files: [first long task](./tinyledger-results.json) · [second long task](.
 ## Summary
 
 - **First long task (TinyLedger)**: Minar costs **$13.77** and **$8.67** with [large texts as pictures](#can-the-models-read-the-pictures),
-  Claude Code **$14.93**, all with Claude Opus 5.6. Codex with GPT-6.3 Astra costs **$37.27** (mean of two runs).
+  Claude Code **$14.93**, all with Claude Opus 5.6. With GPT-6.3 Astra, Minar costs **$20.92** and Codex **$37.27** (mean of two runs).
   With Claude Sonnet 5.6, Minar costs **$6.61**, with pictures **$4.42**, and Claude Code **$7.57**. All scores are between 0.992 and 1.
 - **Second long task (77 tickets)**: Codex with GPT-6.3 Astra is the cheapest and fastest (**$8.43**), but has the lowest score (0.958). With Claude Opus
   5.6, Minar costs **$13.63**, with pictures **$11.58**, and Claude Code **$16.00**, and their scores are level (0.991 to 0.993).
@@ -87,7 +87,7 @@ corrected during the trial runs. So their scores are not published, only the fin
 
 ## First long task
 
-With Claude Opus 5.6 one run each, all with a score of 1. With Codex the mean of two runs, which scored 1 and 0.992. Tokens are in millions, costs in US dollars.
+With Claude Opus 5.6 one run each, all with a score of 1. With Codex the mean of two runs, which scored 1 and 0.992. Minar with GPT-6.3 Astra is one run with a score of 1. Tokens are in millions, costs in US dollars.
 
 | Configuration | Cost | Responses | Window changes | Cache write | Cache read | Output | Time (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -95,12 +95,15 @@ With Claude Opus 5.6 one run each, all with a score of 1. With Codex the mean of
 | Minar, text | **13.77** | 69 | 5 | 1.63 | 9.02 | 0.191 | 1573 |
 | Minar, pictures | **8.67** | 59 | 2 | 0.72 | 8.45 | 0.170 | 1572 |
 | Codex 0.180.0, GPT-6.3 Astra | **37.27** | 621 | 6 | 0.00 | 61.21 | 0.051 | 2743 |
+| Minar, text, GPT-6.3 Astra | **20.92** | 221 | 5 | 0.00 | 19.06 | 0.046 | 1952 |
 
 - **Minar against Claude Code**: about 8% cheaper as text, which is within what single runs differ by, and about 42% cheaper with pictures.
 - **Pictures against text**: 37% cheaper with the same score and time. The 384 records are most of what the model reads, and each of them needs about 1,200
   tokens as a picture and 3,100 as text.
 - **Codex** opened the records one by one: in its first run, 386 of 658 requests read a single record, and every request reads the whole context again. Claude Code and
   Minar open 16 records in one request. GPT-6.3 Astra also costs twice as much per token as Opus 5.6.
+- **Minar against Codex, both with GPT-6.3 Astra**: 44% cheaper and 29% faster, because Minar needs 221 requests instead of 621 and so reads the old
+  context less often. Minar has a window of 256k here, Codex one of 243k. It is a single run of Minar.
 - The records are evaluated by programs that the model writes. So this score does not show how well a model copies numbers from pictures;
   [the reading test](#can-the-models-read-the-pictures) does.
 - The responses of Claude Code leave out its calls for compacting; its costs and tokens include them.
