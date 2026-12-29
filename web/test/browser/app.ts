@@ -151,7 +151,7 @@ test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
       assert.deepEqual(
         await evaluate(`[...document.querySelectorAll(".brand button")].map((button) =>
           button.getBoundingClientRect().right <= document.querySelector(".sidebar").getBoundingClientRect().right)`),
-        [true, true],
+        [true],
       );
     });
 
@@ -236,15 +236,15 @@ test("the App in a browser", { timeout: SCENARIO_MS }, async (t) => {
 
       await evaluate("document.querySelector('.search input').focus()");
       await keyboard.press("Tab");
-      assert.equal(await focused(), "All (on)");
+      assert.equal(await focused(), "By time (on)");
+      await keyboard.press("Tab");
+      assert.equal(await focused(), "All (on)", "Tab leaves the group");
       await keyboard.press("ArrowRight");
       assert.equal(await focused(), "Active (on)");
       await keyboard.press("End");
       assert.equal(await focused(), "Auto (on)");
       await keyboard.press("ArrowRight");
       assert.equal(await focused(), "All (on)", "from the last choice to the first");
-      await keyboard.press("Tab");
-      assert.equal(await focused(), "By time (on)", "Tab leaves the group");
 
       // A change of the thinking level goes to the server, so passing over a level must not choose it.
       const updates = "backend.calls.filter((call) => call.method === 'session.update').length";

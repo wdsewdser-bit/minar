@@ -9,6 +9,7 @@ mod backup_verify;
 mod browser;
 mod build_identity;
 mod files;
+mod help;
 mod hot;
 mod hot_brain;
 mod hot_bridge;
@@ -22,6 +23,7 @@ mod paths;
 mod serve;
 mod shutdown;
 
+use client::style::Paint;
 use std::{error::Error, fmt, future::Future, path::PathBuf, pin::Pin, process::ExitCode};
 
 type CliResult = Result<(), Box<dyn Error>>;
@@ -45,14 +47,19 @@ pub async fn run_program(mut args: impl Iterator<Item = String>) -> ExitCode {
     match run(command, args.collect()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("harness: {error}");
+            eprintln!("{} {error}", Paint::stderr().bad("harness:"));
             ExitCode::from(if error.is::<Usage>() { 2 } else { 1 })
         }
     }
 }
 
 async fn run(command: Option<String>, args: Vec<String>) -> CliResult {
+    let asks_for_help = matches!(args.as_slice(), [flag] if flag == "--help" || flag == "-h");
     match command.as_deref() {
+        Some(name @ ("vacuum" | "deploy" | "build-commit" | "serve")) if asks_for_help => {
+            print!("{}", help::command(name, Paint::stdout()).unwrap_or_default());
+            Ok(())
+        }
         Some("backup") => std::process::exit(backup_verify::entry(&args)),
         Some("vacuum") => match args.as_slice() {
             [flag, dir] if flag == "--data-dir" && !dir.is_empty() => {

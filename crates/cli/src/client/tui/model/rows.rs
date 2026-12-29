@@ -65,6 +65,8 @@ impl Session {
         if let Some(new) = text.strip_prefix(shown.as_str()) {
             shown.push_str(new);
             self.append(message, new, seq);
+        } else if finalized && shown.trim_end().ends_with(text.trim_end()) {
+            // The whole message has only its last step; the rows show all of them.
         } else if finalized || !shown.starts_with(text) {
             text.clone_into(shown);
             let mut rows = self.rows.iter_mut().filter(|row| is_part_of(&row.id, message));

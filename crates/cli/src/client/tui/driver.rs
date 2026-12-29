@@ -14,6 +14,7 @@ use std::{
 
 /// A second Ctrl+C this soon after the first one ends the client.
 const EXIT_CONFIRM_WINDOW: Duration = Duration::from_secs(2);
+const NOTICE_TIME: Duration = Duration::from_secs(10);
 const DIRECTORY_LIMIT: u64 = 100;
 const DIRECTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -31,6 +32,8 @@ pub struct Driver {
     /// The first Ctrl+C: the session on the screen and the time.
     pub(super) exit_armed: Option<(Option<String>, Instant)>,
     pub(super) exiting_by_interrupt: bool,
+    /// The notice on the screen and since when it is there.
+    shown_notice: (String, Instant),
     pending_stop: PendingStop,
 }
 
@@ -52,6 +55,7 @@ impl Driver {
             last_directory_refresh: Instant::now(),
             exit_armed: None,
             exiting_by_interrupt: false,
+            shown_notice: (String::new(), Instant::now()),
             pending_stop: PendingStop::default(),
         };
         driver.refresh_directory().await?;
@@ -100,6 +104,15 @@ impl Driver {
         self.sync_subscription().await
     }
 
+    /// Takes a notice off the screen when there was time to read it.
+    pub(super) fn expire_notice(&mut self, now: Instant) {
+        if self.shown_notice.0 != self.state.notice {
+            self.shown_notice = (self.state.notice.clone(), now);
+        } else if self.state.connected && now.duration_since(self.shown_notice.1) >= NOTICE_TIME {
+            self.state.notice.clear();
+        }
+    }
+
     pub async fn new_session(&mut self) -> Result<String> {
         let path = std::fs::canonicalize(&self.cwd)?;
         let result = self.rpc.mutate("session.create", json!({"workspace_path": path, "title": "TUI"})).await?;
@@ -141,19 +154,30 @@ impl Driver {
         self.pending_stop.sent(&session, &string(&result, "input_id"));
         self.exit_armed = None;
         self.state.scroll = 0;
-        self.state.notice = "Sent / queued (Ctrl+C interrupts selected turn)".into();
+        if self.state.current().is_some_and(|session| session.run.is_some()) {
+            self.state.notice = "Queued: it is sent when this turn is over".into();
+        }
         Ok(())
     }
 
     /// Changes a setting of the session on the screen.
     pub async fn change(&mut self, field: &str, value: &str) -> Result<()> {
-        let id = self.state.selected.clone().ok_or_else(|| Error::client("Create/select a session first"))?;
+        let id = self
+            .state
+            .selected
+            .clone()
+            .ok_or_else(|| Error::client("No session is open: press Ctrl+N for a new one"))?;
         let summary = self.rpc.call("session.get", json!({"session_id": id})).await?;
         let mut patch = json!({});
         patch[field] = json!(value);
         let params = json!({"session_id": id, "expected_seq": summary["view_revision"], "patch": patch});
         self.rpc.mutate("session.update", params).await?;
-        self.state.notice = format!("{field}: {value} (applied by server)");
+        let name = match field {
+            "thinking" => "Thinking effort",
+            "baseline_tier" => "Tier",
+            _ => "Model",
+        };
+        self.state.notice = format!("{name} is now {value}");
         self.directory_dirty = true;
         Ok(())
     }
@@ -164,10 +188,10 @@ impl Driver {
             .current()
             .and_then(|session| session.approvals.values().next())
             .cloned()
-            .ok_or_else(|| Error::client("No pending approval"))?;
+            .ok_or_else(|| Error::client("No permission is waiting"))?;
         reply(&mut self.rpc, &approval, choice).await?;
         // Only the authoritative permission.resolved event removes the card on every client.
-        self.state.notice = "Approval submitted".into();
+        self.state.notice.clear();
         Ok(())
     }
 
@@ -266,7 +290,7 @@ impl Driver {
                     self.state.live_delta(&delta);
                 }
             }
-            "server.warning" => self.state.notice = "Server warning; inspect daemon logs".into(),
+            "server.warning" => self.state.notice = "The server reports a problem: see its log".into(),
             _ => {}
         }
         Ok(())

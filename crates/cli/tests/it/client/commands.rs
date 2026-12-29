@@ -10,14 +10,28 @@ async fn help_the_version_and_wrong_arguments_need_no_server() {
     let commit = include_str!(concat!(env!("OUT_DIR"), "/build_commit.txt"));
     let version = client.run(&["--version"], "").await;
     assert_eq!(version.output.trim(), format!("harness {} ({commit})", env!("CARGO_PKG_VERSION")));
-    for args in [&["--help"][..], &["help", "settings"], &["settings", "--help"]] {
+    for (args, text) in [
+        (&["--help"][..], "Harness CLI\n"),
+        (&["help"], "harness settings"),
+        (&["help", "settings"], "harness settings [SECTION]"),
+        (&["settings", "--help"], "harness settings [SECTION]"),
+        (&["serve", "--help"], "--port PORT"),
+        (&["vacuum", "--help"], "harness vacuum --data-dir DIR"),
+    ] {
         let help = client.run(args, "").await;
-        assert_eq!(help.code, Some(0), "{args:?}");
-        assert!(help.output.starts_with("Harness CLI\n") && help.output.contains("harness settings"), "{args:?}");
+        assert_eq!(help.code, Some(0), "{args:?}: {}", help.notices);
+        assert!(help.output.contains(text) && !help.output.contains('\u{1b}'), "{args:?}: {}", help.output);
     }
-    for args in
-        [&["run"][..], &["settings", "nonexistent"], &["settings", "--session", "s1"], &["keeper", "nonexistent"]]
-    {
+    let prompt = client.run(&["run", "--no-autostart", "--", "--help"], "").await;
+    assert_eq!((prompt.code, &*prompt.output), (Some(1), ""), "a prompt after -- is no option");
+    for args in [
+        &["run"][..],
+        &["frob"],
+        &["help", "frob"],
+        &["settings", "nonexistent"],
+        &["settings", "--session", "s1"],
+        &["keeper", "nonexistent"],
+    ] {
         let refused = client.run(args, "").await;
         assert_eq!(refused.code, Some(2), "{args:?}: {}", refused.notices);
     }

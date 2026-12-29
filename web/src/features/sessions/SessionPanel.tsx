@@ -21,6 +21,8 @@ export interface SessionPanelProps extends SessionListSource, SessionRowActions 
   onCreate: () => void;
 }
 
+const groupText = (id: "time" | "project") => (id === "time" ? t("By time") : t("By project"));
+
 /** The list of sessions: new, search, grouping by time or project; the archived ones sit behind one row at the end. */
 export function SessionPanel(props: SessionPanelProps) {
   const list = createSessionList(props);
@@ -48,47 +50,57 @@ export function SessionPanel(props: SessionPanelProps) {
       <Show when={props.createUnsupported}>
         <p class="hint warn-text">{t("This server cannot create sessions")}</p>
       </Show>
-      <label class="search">
-        <Icon name="search" size={15} />
-        <input
-          type="search"
-          data-session-search
-          aria-label={t("Search sessions")}
-          placeholder={t("Search sessions or folders…")}
-          title={t("Search sessions")}
-          value={list.query()}
-          onInput={(e) => list.setQuery(e.currentTarget.value)}
-        />
-      </label>
-      <Show when={!list.archived()}>
-        <Choices
-          label={t("Filter of the sessions")}
-          class="filter-strip"
-          optionClass="filter-pill"
-          onClass="active"
-          options={PILL_IDS}
-          value={list.pill()}
-          onChange={list.setPill}
-        >
-          {(id) => list.pillText(id)}
-        </Choices>
-      </Show>
-      <div class="side-head">
-        <Show when={list.archived()} fallback={<span>{t("Sessions")}</span>}>
-          <button type="button" class="archived-back" onClick={() => props.onFilter("active")}>
-            <Icon name="back" size={13} />
-            <span>{t("Archived")}</span>
-          </button>
-        </Show>
+      <div class="side-find">
+        <label class="search">
+          <Icon name="search" size={15} />
+          <input
+            type="search"
+            data-session-search
+            aria-label={t("Search sessions")}
+            placeholder={t("Search sessions or folders…")}
+            title={t("Search sessions")}
+            value={list.query()}
+            onInput={(e) => list.setQuery(e.currentTarget.value)}
+          />
+        </label>
         <Choices
           label={t("Grouping of the sessions")}
-          class="segmented mini"
+          class="group-switch"
           options={["time", "project"]}
           value={sessionGroupPref()}
           onChange={setSessionGroupPref}
+          attrs={(id) => ({ title: groupText(id) })}
         >
-          {(id) => (id === "time" ? t("By time") : t("By project"))}
+          {(id) => (
+            <>
+              <Icon name={id === "time" ? "clock" : "folder"} size={14} />
+              <span class="sr-only">{groupText(id)}</span>
+            </>
+          )}
         </Choices>
+      </div>
+      <div class="side-head">
+        <Show
+          when={!list.archived()}
+          fallback={
+            <button type="button" class="archived-back" onClick={() => props.onFilter("active")}>
+              <Icon name="back" size={13} />
+              <span>{t("Archived")}</span>
+            </button>
+          }
+        >
+          <Choices
+            label={t("Filter of the sessions")}
+            class="filter-strip"
+            optionClass="filter-pill"
+            onClass="active"
+            options={PILL_IDS}
+            value={list.pill()}
+            onChange={list.setPill}
+          >
+            {(id) => list.pillText(id)}
+          </Choices>
+        </Show>
       </div>
       <div class="session-list" role="navigation" aria-label={t("List of sessions")}>
         <For each={list.ids()} fallback={<p class="empty-hint">{list.emptyText()}</p>}>

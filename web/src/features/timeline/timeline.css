@@ -100,7 +100,7 @@
   overflow-wrap: anywhere;
   background: var(--bg-user-bubble, var(--surface));
   color: var(--text-user, var(--text));
-  border: 1px solid var(--line);
+  border: 1px solid transparent;
   border-radius: var(--r3) var(--r3) var(--r0) var(--r3);
   padding: 10px 15px;
 }
@@ -545,6 +545,7 @@ details.nested > summary {
   .fold.subagent-card > summary .s {
     order: 6;
     flex: 0 0 100%;
+    padding-left: calc(var(--act-dot-col) + var(--act-gap));
   }
 
   .sa-open {
@@ -678,8 +679,7 @@ details.nested > summary {
 }
 
 .turn-usage .usage-hi {
-  color: var(--ok);
-  font-weight: 500;
+  color: var(--sub);
 }
 
 .turn-usage .usage-sep {

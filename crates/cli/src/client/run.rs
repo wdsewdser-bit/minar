@@ -1,16 +1,18 @@
 //! `harness run`: one prompt, followed until its run has ended.
 
 use super::{
-    approval::{approval_command, approval_prompt},
+    approval::{approval_command, approval_prompt, approval_resolved},
     clean,
     ctrl_c::CtrlC,
     endpoint::RunEndpoint,
     input::Input,
     live_blocks::LiveBlocks,
-    messages::full_message_of_run,
+    messages::{full_message_of_run, run_outcome, tool_detail},
     one_line,
     rpc::Rpc,
     string,
+    style::{notice, stderr_is_terminal, stdout_is_terminal, terminal_width, Paint},
+    text::fit,
     wake::WakeWatch,
     Error, Result,
 };
@@ -29,14 +31,47 @@ pub(super) struct Output {
     denied: bool,
     stopped: bool,
     terminal: Option<i32>,
+    /// The text on the last line goes on.
+    pub(super) is_open: bool,
 }
 impl Output {
+    /// Begins a new line for a notice when a terminal shows it below unfinished text.
+    pub(super) fn end_line(&mut self) {
+        if std::mem::take(&mut self.is_open) && stderr_is_terminal() {
+            eprintln!();
+        }
+    }
+
+    /// Says on a terminal which tool works, and later when it failed. Returns whether the tool is a new one.
+    pub(super) fn tool(&mut self, data: &Value) -> bool {
+        let call = string(data, "call_id");
+        self.end_line();
+        let is_new = self.tools.insert(call.clone());
+        let name = one_line(&string(data, "name"));
+        if stderr_is_terminal() {
+            let paint = Paint::stderr();
+            if is_new {
+                let detail = tool_detail(data).unwrap_or_default();
+                eprintln!("{}", paint.dim(fit(&format!("  • {name}  {detail}"), terminal_width() - 1).trim_end()));
+            }
+            if data["state"] == "failed" && self.tools.insert(format!("{call} failed")) {
+                let error = string(data, "error");
+                let error = one_line(error.trim().lines().next().unwrap_or(""));
+                eprintln!("{}", paint.bad(fit(&format!("  ✗ {name}  {error}"), terminal_width() - 1).trim_end()));
+            }
+        }
+        is_new
+    }
+
     pub(super) fn render(&mut self, id: &str, text: &str) -> Result<()> {
         let old = self.rendered.entry(id.to_owned()).or_default();
         if let Some(suffix) = text.strip_prefix(old.as_str()) {
             print!("{}", clean(suffix));
         } else if text != old {
             print!("\n{}", clean(text));
+        }
+        if text != old {
+            self.is_open = !text.ends_with('\n');
         }
         *old = text.to_owned();
         std::io::stdout().flush()?;
@@ -163,6 +198,9 @@ pub(super) async fn turn(
                     output.wake.note(&kind);
                     if output.wake.settled(&kind, tokio::time::Instant::now()) { break; }
                     match kind.as_str() {
+                        "tool.state" if !json_output => {
+                            output.tool(data);
+                        }
                         "permission.requested" => {
                             if input.eof || output.stopped { output.denied |= endpoint.reply(rpc, data, "reject").await?; }
                             else { if approvals.is_empty() { approval_prompt(data); } approvals.push_back(data.clone()); }
@@ -172,7 +210,7 @@ pub(super) async fn turn(
                             let before = approvals.len();
                             approvals.retain(|a| a["permission_id"] != data["permission_id"]);
                             if before != approvals.len() {
-                                eprintln!("[approval resolved: {} ({})]", one_line(&string(data,"permission_id")), one_line(&string(data,"decision")));
+                                approval_resolved(data);
                                 if let Some(next) = approvals.front() { approval_prompt(next); }
                             }
                         }
@@ -185,7 +223,8 @@ pub(super) async fn turn(
                             if code == 4 {
                                 eprintln!("Run paused for quota recovery; a resume is scheduled. Do not resubmit the task.");
                             } else if data["status"] != "succeeded" {
-                                eprintln!("Run {}: {}", one_line(&string(data,"status")), one_line(&string(data,"reason")));
+                                let plain = format!("Run {}: {}", one_line(&string(data, "status")), one_line(&string(data, "reason")));
+                                notice(&plain, |paint| paint.bad(&run_outcome(data).unwrap_or_else(|| plain.clone())));
                             }
                             output.wake.note_finish(data);
                             if !output.wake.finished(code == 0, tokio::time::Instant::now()) { break; }
@@ -219,7 +258,10 @@ pub(super) async fn turn(
         }
     }
     if !json_output {
-        println!("{}", output.last_reply);
+        println!(
+            "{}",
+            if stdout_is_terminal() { format!("\n{}", clean(&output.last_reply)) } else { output.last_reply }
+        );
     }
     Ok(output.terminal.unwrap_or(1))
 }

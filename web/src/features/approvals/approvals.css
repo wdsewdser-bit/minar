@@ -28,8 +28,7 @@
 .approvals {
   max-height: 42vh;
   overflow-y: auto;
-  background: var(--attn-soft);
-  border-bottom: 1px solid var(--attn-line);
+  border-bottom: 1px solid var(--line);
   border-radius: calc(var(--r3) - 1px) calc(var(--r3) - 1px) 0 0;
 }
 
@@ -40,7 +39,8 @@
 }
 
 .approval {
-  padding: 12px 14px;
+  padding: 14px 16px;
+  box-shadow: inset 3px 0 0 var(--attn);
   animation: arrive 0.25s ease-out;
 }
 
@@ -89,10 +89,10 @@
 .approval-preview {
   max-height: max(160px, calc(42vh - 140px));
   margin: var(--s2) 0 0;
-  padding: 8px 10px;
+  padding: 10px 12px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  background: var(--surface);
+  background: var(--sunken);
   border: 1px solid var(--line);
   border-radius: var(--r1);
 }

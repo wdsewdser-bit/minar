@@ -1,8 +1,21 @@
 //! The commands that ask the server once and print the answer.
 
 use super::{
-    auth, chat::chat, ctrl_c::CtrlC, endpoint::RunEndpoint, input::Input, one_line, options::Options, rpc::Rpc,
-    run::turn, session::execute_session, settings, string, Error, Result,
+    auth,
+    chat::chat,
+    ctrl_c::CtrlC,
+    endpoint::RunEndpoint,
+    fields,
+    input::Input,
+    one_line,
+    options::Options,
+    rpc::Rpc,
+    run::turn,
+    session::execute_session,
+    settings, string,
+    style::{stdout_is_terminal, terminal_width, Paint},
+    text::{pad, width},
+    Error, Result,
 };
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -63,20 +76,29 @@ pub(super) async fn execute(options: Options, token: &str, rpc: &mut Rpc, input:
 async fn answer(options: Options, rpc: &mut Rpc) -> Result<i32> {
     if options.command == "cache-keepalive" {
         let value = if let Some(raw) = options.prompt {
-            let config: Value = serde_json::from_str(&raw)
-                .map_err(|_| Error::usage("cache-keepalive expects a JSON settings patch"))?;
+            let config: Value = serde_json::from_str(&raw).map_err(|_| {
+                Error::usage("cache-keepalive takes a JSON object, for example '{\"max_idle_keepalives\":0}'")
+            })?;
             rpc.call("cache.keepalive.set", json!({"config":config})).await?
         } else {
             rpc.call("cache.keepalive.get", json!({})).await?
         };
-        println!("{}", serde_json::to_string_pretty(&value).map_err(|e| Error::client(e.to_string()))?);
+        if stdout_is_terminal() {
+            print!("{}", fields::text(&fields::json_fields(&value), Paint::stdout(), terminal_width()));
+        } else {
+            println!("{}", serde_json::to_string_pretty(&value).map_err(|e| Error::client(e.to_string()))?);
+        }
         return Ok(0);
     }
     if options.command == "chatgpt" {
         let action = options.prompt.as_deref().unwrap_or("status");
         if action != "login" {
             let result = rpc.call(&format!("chatgpt.{action}"), json!({})).await?;
-            println!("{}", result);
+            if stdout_is_terminal() {
+                print!("{}", fields::text(&fields::json_fields(&result), Paint::stdout(), terminal_width()));
+            } else {
+                println!("{}", result);
+            }
             return Ok(0);
         }
         let device = options.device || !auth::is_loopback(&options.url);
@@ -124,7 +146,7 @@ async fn answer(options: Options, rpc: &mut Rpc) -> Result<i32> {
                 serde_json::to_string_pretty(&snap.to_json(section)).map_err(|e| Error::client(e.to_string()))?
             );
         } else {
-            print!("{}", snap.to_text(section));
+            print!("{}", settings::for_terminal(&snap.to_text(section)));
         }
         return Ok(0);
     }
@@ -132,23 +154,112 @@ async fn answer(options: Options, rpc: &mut Rpc) -> Result<i32> {
         return execute_session(options, rpc).await;
     }
     let list = rpc.call("session.list", json!({"limit":MOST_SESSIONS})).await?;
-    println!("SESSION	STATE	ARCHIVED	LAST ACTIVE	TITLE	WORKSPACE");
-    // The server sorts by last_active_at_ms and event gseq (not creation time).
-    for item in list["items"].as_array().into_iter().flatten() {
-        let last_active =
-            item["last_active_at_ms"].as_i64().map(settings::format_timestamp_ms).unwrap_or_else(|| "-".into());
-        println!(
-            "{}	{}	{}	{}	{}	{}",
-            one_line(&string(item, "session_id")),
-            one_line(&string(item, "state")),
-            item["archived"],
-            last_active,
-            one_line(&string(item, "title")),
-            one_line(&string(item, "workspace_path"))
-        );
+    if stdout_is_terminal() {
+        let items = list["items"].as_array().map_or(&[][..], Vec::as_slice);
+        print!("{}", session_table(items, terminal_width(), Paint::stdout()));
+    } else {
+        println!("SESSION	STATE	ARCHIVED	LAST ACTIVE	TITLE	WORKSPACE");
+        // The server sorts by last_active_at_ms and event gseq (not creation time).
+        for item in list["items"].as_array().into_iter().flatten() {
+            let last_active =
+                item["last_active_at_ms"].as_i64().map(settings::format_timestamp_ms).unwrap_or_else(|| "-".into());
+            println!(
+                "{}	{}	{}	{}	{}	{}",
+                one_line(&string(item, "session_id")),
+                one_line(&string(item, "state")),
+                item["archived"],
+                last_active,
+                one_line(&string(item, "title")),
+                one_line(&string(item, "workspace_path"))
+            );
+        }
     }
     if list["items"].as_array().is_some_and(|items| items.len() >= MOST_SESSIONS) {
         eprintln!("Only the {MOST_SESSIONS} sessions used last are listed. The web page finds older ones.");
     }
     Ok(0)
+}
+
+fn session_table(sessions: &[Value], cells: usize, paint: Paint) -> String {
+    const HEAD: [&str; 5] = ["TITLE", "STATE", "LAST ACTIVE (UTC)", "ID", "DIRECTORY"];
+    if sessions.is_empty() {
+        return "No sessions yet. Start one with harness, harness chat or harness run \"PROMPT\"\n".into();
+    }
+    let rows: Vec<[String; 5]> = sessions
+        .iter()
+        .map(|item| {
+            let state = if item["archived"] == true { "archived".into() } else { one_line(&string(item, "state")) };
+            let active = item["last_active_at_ms"].as_i64().map(settings::format_timestamp_ms);
+            let active =
+                active.map_or_else(|| "-".into(), |time| time.chars().take("2026-01-31 12:00".len()).collect());
+            let text = |key| one_line(&string(item, key));
+            [text("title"), state, active, text("session_id"), text("workspace_path")]
+        })
+        .collect();
+    let mut widths: [usize; 5] =
+        std::array::from_fn(|c| rows.iter().map(|row| width(&row[c])).max().unwrap_or(0).max(HEAD[c].len()));
+    // The ID is there to be copied, so the others make room for it.
+    let fixed = widths[1] + widths[2] + widths[3] + 8;
+    if cells < fixed + 21 {
+        let title = cells.saturating_sub(widths[1] + widths[2] + 5);
+        let row = |row: &[String; 5]| {
+            let [name, state, active, id, _] = row;
+            let name = paint.bold(&pad(name, title));
+            format!("{name}  {}  {active}\n  {}\n", paint.dim(&pad(state, widths[1])), paint.dim(id))
+        };
+        return rows.iter().map(row).collect();
+    }
+    widths[0] = widths[0].min(cells.saturating_sub(fixed + 1).clamp(12, 44));
+    widths[4] = widths[4].min(cells.saturating_sub(fixed + widths[0] + 1));
+    if widths[4] < HEAD[4].len() {
+        widths[4] = 0;
+    }
+    let line = |row: [&str; 5], styles: [fn(Paint, &str) -> String; 5]| {
+        let columns = (0..5).filter(|c| widths[*c] > 0).map(|c| styles[c](paint, &pad(row[c], widths[c])));
+        columns.collect::<Vec<_>>().join("  ").trim_end().to_owned() + "\n"
+    };
+    let mut table = line(HEAD, [Paint::dim; 5]);
+    for row in &rows {
+        let state = match row[1].as_str() {
+            "running" => Paint::accent,
+            _ => Paint::dim,
+        };
+        table +=
+            &line(std::array::from_fn(|c| row[c].as_str()), [Paint::bold, state, Paint::dim, Paint::same, Paint::dim]);
+    }
+    table
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sessions_line_up_and_keep_their_whole_id() {
+        let session = |id: &str, title: &str, state: &str, archived: bool| {
+            json!({"session_id": id, "title": title, "state": state, "archived": archived,
+                "last_active_at_ms": 1_700_000_000_000_i64, "workspace_path": "/home/me/project"})
+        };
+        let sessions = [
+            session("ses_0123456789", "修复登录流程和其他很多很多的问题", "running", false),
+            session("ses_1", "Notes", "idle", true),
+        ];
+        for (cells, title, directory) in
+            [(70, "修复登录流程和其他很…", false), (120, "修复登录流程和其他很多很多的问题", true)]
+        {
+            let table = session_table(&sessions, cells, Paint::plain());
+            let lines: Vec<&str> = table.lines().collect();
+            assert!(lines.iter().all(|line| width(line) <= cells), "{table}");
+            assert!(lines[1].starts_with(title) && lines[1].contains("ses_0123456789"), "{table}");
+            assert_eq!(lines[1].contains("/home/me/project"), directory, "{table}");
+            let place = |line: &str, text: &str| width(&line[..line.find(text).unwrap()]);
+            assert_eq!(place(lines[0], "STATE"), place(lines[1], "running"), "{table}");
+            assert_eq!(place(lines[1], "running"), place(lines[2], "archived"), "{table}");
+        }
+        assert_eq!(
+            session_table(&sessions[1..], 40, Paint::plain()),
+            "Notes       archived  2023-11-14 22:13\n  ses_1\n"
+        );
+        assert!(session_table(&[], 80, Paint::plain()).starts_with("No sessions yet"));
+    }
 }

@@ -72,7 +72,7 @@
 }
 
 .insp-head {
-  height: 50px;
+  height: 44px;
   padding: 0 8px 0 6px;
   border-bottom: 1px solid var(--line);
   display: flex;
@@ -177,11 +177,10 @@
 }
 
 .panel-card {
-  padding: 12px;
+  padding: 14px;
   border-radius: var(--r2);
   background: var(--surface);
   border: 1px solid var(--line);
-  box-shadow: var(--inset-shine);
   display: flex;
   flex-direction: column;
   gap: 9px;
@@ -401,7 +400,7 @@
 .insp-form select,
 .insp-form textarea {
   font-size: var(--fs-sm);
-  background: var(--sunken);
+  background-color: var(--sunken);
 }
 
 .insp-form-actions {

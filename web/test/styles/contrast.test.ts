@@ -60,6 +60,13 @@ test("secondary text can be read on every surface in every theme", () => {
   assert.deepEqual(low, []);
 });
 
+test("the tints follow the accent", () => {
+  for (const theme of THEMES)
+    for (const accent of ["teal", "indigo", "terra", "graphite"])
+      for (const tint of ["--ac-soft", "--ac-border"])
+        assert.match(variables(theme, accent)[tint], /var\(--ac\)/, `${theme}/${accent} ${tint}`);
+});
+
 test("the text of a filled button can be read in every theme and accent, also under the mouse", () => {
   const low = new Set<string>();
   for (const theme of THEMES)

@@ -42,6 +42,7 @@
 .app {
   display: grid;
   grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+  background: var(--side);
   height: 100vh;
   /* biome-ignore lint/suspicious/noDuplicateProperties: 100vh is the fallback for browsers without dvh */
   height: 100dvh;
@@ -64,9 +65,9 @@ fieldset.auth-controls {
   font-weight: 650;
   letter-spacing: 0.01em;
   flex: none;
-  height: 50px;
-  padding: 0 8px 0 12px;
-  gap: 6px;
+  height: 60px;
+  padding: 4px 10px 0 16px;
+  gap: 9px;
 }
 
 .brand .status-dot {
@@ -80,21 +81,18 @@ fieldset.auth-controls {
   width: 24px;
   height: 24px;
   border-radius: var(--r1);
-  background: linear-gradient(135deg, var(--ac), color-mix(in srgb, var(--ac) 62%, #6366f1));
+  background: var(--ac);
   color: var(--on-ac);
-  font: 800 var(--fs-sm) / 1 var(--font);
-  box-shadow: 0 2px 10px var(--ac-soft);
   flex: none;
 }
 
 /* Sidebar footer with 3-theme switcher */
 .global-actions {
   flex: none;
-  border-top: 1px solid var(--line);
   display: flex;
   flex-direction: column;
-  padding: 8px 10px 10px;
-  gap: 6px;
+  padding: 8px 10px 12px;
+  gap: 4px;
 }
 
 .back-link {
@@ -121,28 +119,23 @@ fieldset.auth-controls {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   border-bottom: 1px solid var(--line);
   min-width: 0;
-  height: 50px;
-  padding: 0 16px 0 18px;
-  background: color-mix(in srgb, var(--bg) 88%, transparent);
-  backdrop-filter: blur(12px);
+  height: var(--topbar-h);
+  padding: 0 12px 0 20px;
   z-index: 10;
 }
 
 .topbar .side-expand {
-  margin-left: -10px;
+  margin-left: -8px;
 }
 
 .top-ws {
   display: inline-block;
   height: 24px;
   line-height: 24px;
-  padding: 0 var(--s2);
-  border-radius: var(--r1);
-  background: var(--sunken);
-  color: var(--sub);
+  color: var(--mute);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -168,6 +161,20 @@ fieldset.auth-controls {
 .top-alert.attn {
   background: var(--attn-soft);
   color: var(--attn);
+}
+
+/* The page lies on the window like a sheet; the sidebar is the window itself. */
+@media (min-width: 768px) {
+  .app > fieldset[data-region="main"] {
+    margin: 8px 8px 8px 0;
+    border: 1px solid var(--line);
+    border-radius: var(--r2);
+    overflow: hidden;
+  }
+
+  .app.side-collapsed > fieldset[data-region="main"] {
+    margin-left: 8px;
+  }
 }
 
 /* Banners */
@@ -203,6 +210,7 @@ fieldset.auth-controls {
   position: relative;
   flex: 1;
   overflow-y: auto;
+  scrollbar-gutter: stable both-edges;
   overflow-x: hidden;
   overflow-anchor: none;
   min-height: 0;
@@ -236,9 +244,10 @@ fieldset.auth-controls {
 }
 
 .home-title {
-  font-size: 26px;
-  font-weight: 650;
-  letter-spacing: -0.01em;
+  font-size: 30px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
   color: var(--text);
 }
 
@@ -266,7 +275,9 @@ fieldset.auth-controls {
   }
 
   .chat-col.is-home .home {
-    padding: 0 0 var(--s3);
+    align-items: center;
+    text-align: center;
+    padding: 0 0 var(--s5);
   }
 }
 
@@ -274,6 +285,9 @@ fieldset.auth-controls {
 /* Fused Composer + Approval Dock */
 .composer-dock {
   flex: none;
+  /* As wide as the messages, which leave room for a scrollbar on both sides. */
+  max-width: calc(var(--col-w) + 12px);
+  padding-inline: calc(var(--s6) + 6px);
   padding-top: var(--s2);
   padding-bottom: 10px;
   background: linear-gradient(180deg, transparent, var(--bg) 20%);
@@ -333,11 +347,12 @@ fieldset.auth-controls {
 
 .login-card {
   width: min(420px, calc(100% - 32px));
-  margin: 12vh auto var(--s8);
-  padding: var(--s6);
+  margin: 14vh auto var(--s8);
+  padding: 28px;
   border: 1px solid var(--line);
-  border-radius: var(--r2);
-  background: var(--panel);
+  border-radius: var(--r3);
+  background: var(--surface);
+  box-shadow: var(--shadow);
   display: flex;
   flex-direction: column;
   gap: var(--s3);
@@ -411,8 +426,13 @@ fieldset.auth-controls {
     padding-top: var(--s4);
   }
 
+  .messages-scroll {
+    scrollbar-gutter: auto;
+  }
+
   /* The nav owns the safe area. */
   .composer-dock {
+    padding-inline: var(--s3);
     padding-bottom: var(--s2);
   }
 
@@ -504,6 +524,7 @@ fieldset.auth-controls {
 
   .bottom-nav-item[aria-current="page"] {
     color: var(--text);
+    font-weight: 600;
   }
 
   .bottom-nav-item[aria-current="page"] svg {
@@ -567,19 +588,10 @@ fieldset.auth-controls {
   border-radius: var(--r1);
 }
 
-.crumb-dir {
-  background: var(--hover);
-  color: var(--sub);
-  border-radius: var(--r1);
-  padding: 0 8px;
-  font-size: var(--fs-xs);
-}
-
 .crumb-sep {
   color: var(--mute);
   opacity: 0.6;
   font-size: var(--fs-xs);
-  margin: 0 -4px;
 }
 
 .live-chip {
@@ -597,12 +609,11 @@ fieldset.auth-controls {
 }
 
 .top-pill {
-  height: 28px;
+  height: 32px;
   padding: 0 10px;
   border-radius: var(--r1);
-  font-size: var(--fs-xs);
+  font-size: var(--fs-sm);
   color: var(--sub);
-  background: var(--hover);
   border: 1px solid transparent;
   display: inline-flex;
   align-items: center;
@@ -616,15 +627,13 @@ fieldset.auth-controls {
 }
 
 .top-pill:hover:not(:disabled) {
-  background: var(--surface);
-  border-color: var(--line-strong);
+  background: var(--hover);
   color: var(--text);
 }
 
 .top-pill.active {
-  background: var(--ac-soft);
-  border-color: var(--ac-border);
-  color: var(--ac-text);
+  background: var(--hover);
+  color: var(--text);
 }
 
 .insp-toggle {
@@ -674,9 +683,9 @@ fieldset.auth-controls {
 .cmd-dialog {
   position: relative;
   width: 100%;
-  max-width: 560px;
-  border-radius: calc(var(--r3) - 1px);
-  background: var(--surface);
+  max-width: 600px;
+  border-radius: var(--r3);
+  background: var(--raised);
   border: 1px solid var(--line-strong);
   box-shadow: var(--shadow-modal);
   overflow: hidden;
@@ -685,7 +694,7 @@ fieldset.auth-controls {
 }
 
 .cmd-top {
-  padding: 12px 14px;
+  padding: 14px 16px;
   border-bottom: 1px solid var(--line);
   display: flex;
   align-items: center;
@@ -714,9 +723,9 @@ fieldset.auth-controls {
 }
 
 .cmd-list {
-  max-height: 360px;
+  max-height: min(52vh, 440px);
   overflow-y: auto;
-  padding: 6px;
+  padding: 0 8px 8px;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -741,10 +750,6 @@ fieldset.auth-controls {
   background: var(--hover);
 }
 
-.cmd-item.active {
-  box-shadow: inset 2px 0 0 var(--ac);
-}
-
 .cmd-item-main {
   display: inline-flex;
   align-items: center;
@@ -755,14 +760,10 @@ fieldset.auth-controls {
   white-space: nowrap;
 }
 
-.cmd-cat {
-  font-size: var(--fs-2xs);
-  padding: 1px 6px;
-  border-radius: var(--r0);
-  background: var(--ac-soft);
-  color: var(--ac-text);
-  font-weight: 600;
-  flex: none;
+.cmd-group {
+  padding: 12px 11px 4px;
+  font-size: var(--fs-xs);
+  color: var(--mute);
 }
 
 .cmd-item .hint {
@@ -789,11 +790,10 @@ fieldset.auth-controls {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 6px 10px;
+  padding: 6px 8px;
   border-radius: var(--r1);
-  background: var(--surface);
-  border: 1px solid var(--line);
-  font-size: var(--fs-2xs);
+  border: 1px solid transparent;
+  font-size: var(--fs-xs);
   color: var(--sub);
   text-align: left;
   transition:
@@ -803,7 +803,6 @@ fieldset.auth-controls {
 }
 
 .health-dock:hover {
-  border-color: var(--line-strong);
   background: var(--hover);
   color: var(--text);
 }

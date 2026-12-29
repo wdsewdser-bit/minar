@@ -4,32 +4,6 @@ use super::{auth, clean, settings, Error, Result};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-pub(super) const USAGE: &str = "Harness CLI
-  harness ops list | clean [--keep N] [--yes] | rollback COMMIT  (Windows)
-  harness [tui] [--session ID | --new [--cwd DIR]] [--url URL]
-  harness serve [server options]
-  harness backup verify --snapshot-db FILE --session-id ID  (offline; no restore)
-  harness chat [--session ID | --new [--cwd DIR]] [--url URL]
-  harness run \"prompt\" [--session ID] [--json [--no-stream]] [--url URL]
-  harness sessions [--url URL]
-  harness session create [--cwd DIR] [--title TITLE] [--features k=v] [--features-json JSON] [--tier TIER] [--effort EFFORT] [--policy POLICY] [--no-auto-tier] [--json] [--url URL] [--no-autostart]
-  harness session set <ID> [--title TITLE] [--tier TIER] [--effort EFFORT] [--policy POLICY] [--no-auto-tier] [--features k=v] [--features-json JSON] [--json] [--url URL] [--no-autostart]
-  harness session get <ID> [--json] [--url URL] [--no-autostart]
-  harness settings [SECTION] [--json] [--url URL] [--no-autostart]
-    Sections: features, tiers, decision, providers, mcp, devices, usage, appearance
-  harness cache-keepalive [JSON_PATCH] [--url URL] [--no-autostart]
-  harness chatgpt login [--device] [--url URL] [--no-autostart]
-  harness chatgpt status|import|logout [--url URL]
-  harness help [COMMAND] | <COMMAND> --help
-  harness --version | -V
-
-URL: --url > HARNESS_URL > http://127.0.0.1:8787
-Auth: automatic local login; remote addresses require a pairing code.
-Local serve starts automatically when absent; --no-autostart disables this.
-Home: HARNESS_HOME or ~/.harness; default port: HARNESS_PORT or 8787
-Approval: /approve once | always | reject (or /approve 1 | 2 | 3). EOF rejects.
-Ctrl+C: stop current turn; again exits. /help and /settings in chat; /exit leaves chat.
-Exit: 0 success, 1 failure, 2 usage, 3 permission denied, 4 quota paused (resume scheduled), 130 interrupted.";
 #[derive(Debug)]
 pub(super) struct Options {
     pub(super) command: String,
@@ -51,6 +25,10 @@ pub(super) struct Options {
     pub(super) no_autostart: bool,
     pub(super) url: String,
 }
+pub(super) fn unknown_command(name: &str) -> Error {
+    Error::usage(format!("Unknown command {name}. harness --help lists the commands"))
+}
+
 impl Options {
     pub(super) fn parse(command: Option<String>, args: Vec<String>) -> Result<Self> {
         let command = command.unwrap_or_else(|| "tui".into());
@@ -58,7 +36,7 @@ impl Options {
             command.as_str(),
             "tui" | "chat" | "run" | "sessions" | "session" | "settings" | "chatgpt" | "cache-keepalive"
         ) {
-            return Err(Error::usage(USAGE));
+            return Err(unknown_command(&command));
         }
         let mut options = Self {
             command,
@@ -132,7 +110,7 @@ impl Options {
                     }
                     _ => {
                         return Err(Error::usage(format!(
-                            "Unknown option {arg} of harness {}; use harness --help",
+                            "Unknown option {arg} of harness {0}; harness {0} --help lists the options",
                             options.command
                         )))
                     }
@@ -144,19 +122,20 @@ impl Options {
             } else if options.command == "session" && options.target_id.is_none() {
                 options.target_id = Some(arg);
             } else {
-                return Err(Error::usage(format!("Unexpected argument {arg}")));
+                let hint = if options.command == "run" { "; put a prompt of several words in quotes" } else { "" };
+                return Err(Error::usage(format!("Unexpected argument {arg}{hint}")));
             }
         }
         if options.no_stream && !options.json {
-            return Err(Error::usage("--no-stream requires --json"));
+            return Err(Error::usage("--no-stream only works together with --json"));
         }
         if options.command == "run" && options.prompt.as_ref().is_none_or(|p| p.trim().is_empty()) {
-            return Err(Error::usage("run requires a nonempty prompt"));
+            return Err(Error::usage("What is the task? For example: harness run \"Find out why the tests fail\""));
         }
         if options.session.is_some() && options.new
             || (options.cwd.is_some() && options.command != "session" && !options.new)
         {
-            return Err(Error::usage("Use --session ID or --new [--cwd DIR]"));
+            return Err(Error::usage("Use either --session ID or --new. --cwd DIR goes with --new"));
         }
         if options.command == "settings" {
             if let Some(sec) = options.prompt.as_deref() {
@@ -175,7 +154,10 @@ impl Options {
             return Err(Error::usage("Use harness chatgpt login [--device] | status | import | logout"));
         }
         if options.command == "session" {
-            let sub = options.prompt.as_deref().ok_or_else(|| Error::usage("Use harness session create|set|get"))?;
+            let sub = options
+                .prompt
+                .as_deref()
+                .ok_or_else(|| Error::usage("What should be done? Use harness session create, set ID or get ID"))?;
             match sub {
                 "create" => {
                     if options.session.is_some() || options.target_id.is_some() {
@@ -190,7 +172,7 @@ impl Options {
                         return Err(Error::usage("Pass session ID once (positional or --session)"));
                     }
                     if options.session.is_none() && options.target_id.is_none() {
-                        return Err(Error::usage("session set|get requires a session ID"));
+                        return Err(Error::usage("Which session? harness sessions lists the IDs"));
                     }
                     if sub == "get"
                         && (options.title.is_some()
@@ -204,7 +186,7 @@ impl Options {
                         return Err(Error::usage("session get does not accept update flags"));
                     }
                 }
-                _ => return Err(Error::usage("Use harness session create|set|get")),
+                _ => return Err(Error::usage("Use harness session create, set ID or get ID")),
             }
         }
         let url = server_url(url, std::env::var("HARNESS_URL").ok(), crate::paths::default_url)?;
@@ -267,12 +249,12 @@ mod tests {
     #[test]
     fn a_wrong_option_is_named_in_the_error() {
         for (args, message) in [
-            (vec!["hi", "--frob"], "Unknown option --frob of harness run; use harness --help"),
+            (vec!["hi", "--frob"], "Unknown option --frob of harness run; harness run --help lists the options"),
             (vec!["hi", "--url"], "--url needs a value"),
             (vec!["hi", "--url", "--json"], "--url needs a value"),
             (vec!["hi", "--json", "--json"], "--json is given twice"),
             (vec!["hi", "--title", "x"], "--title does not belong to harness run"),
-            (vec!["hi", "there"], "Unexpected argument there"),
+            (vec!["hi", "there"], "Unexpected argument there; put a prompt of several words in quotes"),
         ] {
             let error = parse_arguments("run", &args).unwrap_err();
             assert_eq!((error.code, &*error.message), (2, message));

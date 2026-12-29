@@ -99,7 +99,9 @@ pub async fn credential(url: &str, input: &mut Input, renew: bool) -> Result<Str
         .send()
         .await
         .map_err(|_| {
-            Error::client(if local { "Local login connection failed" } else { "Pairing connection failed" })
+            let hint =
+                if local { "Start it with harness serve, or leave out --no-autostart" } else { "Check the address" };
+            Error::client(format!("Cannot reach the server at {url}. {hint}"))
         })?;
     if !response.status().is_success() {
         return Err(Error::client(format!(

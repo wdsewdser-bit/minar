@@ -1,6 +1,11 @@
 //! The text in the input, and the texts that wait in the other sessions.
 
 use super::State;
+use crate::client::{
+    one_line,
+    text::{first_grapheme, last_grapheme, shown, width},
+};
+use std::{ops::Range, sync::atomic::Ordering};
 
 impl State {
     pub fn insert_input(&mut self, text: &str) {
@@ -10,19 +15,87 @@ impl State {
 
     /// Puts in a text from the clipboard. Terminals on Linux and macOS send its line ends as carriage returns.
     pub fn paste(&mut self, text: &str) {
-        self.insert_input(&text.replace("\r\n", "\n").replace('\r', "\n"));
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        match &mut self.chooser {
+            Some(choice) => choice.set_filter(format!("{}{}", choice.filter, one_line(&text))),
+            None => self.insert_input(&text),
+        }
     }
 
+    // A character may be several code points: a letter with its accent, an emoji with its modifiers.
     pub fn move_input_left(&mut self) {
-        if let Some((i, _)) = self.input[..self.input_cursor].char_indices().next_back() {
-            self.input_cursor = i;
-        }
+        let line = self.input[..self.input_cursor].rsplit('\n').next().unwrap_or("");
+        self.input_cursor = self.input_cursor.saturating_sub(last_grapheme(line).max(1));
     }
 
     pub fn move_input_right(&mut self) {
-        if let Some(c) = self.input[self.input_cursor..].chars().next() {
-            self.input_cursor += c.len_utf8();
+        self.input_cursor += self.next_grapheme();
+    }
+
+    /// How long the character at the cursor is. A line end counts as one.
+    fn next_grapheme(&self) -> usize {
+        let rest = &self.input[self.input_cursor..];
+        let line = rest.split('\n').next().unwrap_or("");
+        first_grapheme(line).max(usize::from(!rest.is_empty()))
+    }
+
+    /// The lines of the input as they are drawn, as places in its text. Each leaves a cell for the cursor.
+    pub(in crate::client::tui) fn input_lines(&self, cells: usize) -> Vec<Range<usize>> {
+        let limit = cells.saturating_sub(1).max(2);
+        let mut lines = Vec::new();
+        let mut start = 0;
+        for line in self.input.split('\n') {
+            let end = start + line.len();
+            let (mut at, mut word, mut used, mut before_is_wide) = (start, start, 0, false);
+            while at < end {
+                let length = first_grapheme(&self.input[at..end]).max(1);
+                let symbol = &self.input[at..at + length];
+                let cells = width(&shown(symbol));
+                if before_is_wide || cells > 1 || self.input[..at].ends_with(' ') {
+                    word = at;
+                }
+                if used + cells > limit && symbol != " " {
+                    let cut = if word > start { word } else { at };
+                    lines.push(start..cut);
+                    start = cut;
+                    used = width(&shown(&self.input[cut..at]));
+                }
+                used += cells;
+                before_is_wide = cells > 1;
+                at += length;
+            }
+            lines.push(start..end);
+            start = end + 1;
         }
+        lines
+    }
+
+    /// The line and the cell of the cursor among these lines.
+    pub(in crate::client::tui) fn cursor_place(&self, lines: &[Range<usize>]) -> (usize, usize) {
+        let line = lines.iter().rposition(|line| line.start <= self.input_cursor).unwrap_or(0);
+        (line, width(&shown(&self.input[lines[line].start..self.input_cursor])))
+    }
+
+    /// Moves the cursor this many drawn lines, or to the end of the text when there is no such line.
+    pub(in crate::client::tui) fn move_input_line(&mut self, offset: isize) {
+        let lines = self.input_lines(self.input_width.load(Ordering::Relaxed).into());
+        let (line, cell) = self.cursor_place(&lines);
+        let Some(target) = line.checked_add_signed(offset).filter(|line| *line < lines.len()) else {
+            self.input_cursor = if offset < 0 { 0 } else { self.input.len() };
+            return;
+        };
+        let Range { start, end } = lines[target];
+        let mut at = start;
+        while at < end {
+            let next = at + first_grapheme(&self.input[at..end]).max(1);
+            // The end of a line that goes on is the start of the next one.
+            let is_next_line = next == end && lines.get(target + 1).is_some_and(|line| line.start == end);
+            if width(&shown(&self.input[start..next])) > cell || is_next_line {
+                break;
+            }
+            at = next;
+        }
+        self.input_cursor = at;
     }
 
     pub fn move_input_to_line_start(&mut self) {
@@ -35,9 +108,8 @@ impl State {
     }
 
     pub fn delete_input(&mut self) {
-        if self.input_cursor < self.input.len() {
-            self.input.remove(self.input_cursor);
-        }
+        let end = self.input_cursor + self.next_grapheme();
+        self.input.replace_range(self.input_cursor..end, "");
     }
 
     pub fn backspace_input(&mut self) {

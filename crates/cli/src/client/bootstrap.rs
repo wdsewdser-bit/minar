@@ -123,12 +123,15 @@ pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
             }
         }
         if child.as_mut().is_some_and(|p| p.try_wait().ok().flatten().is_some()) {
-            return Err(Error::client("Local serve exited; inspect logs/cli-serve.err"));
+            let log = home.join("logs/cli-serve.err");
+            return Err(Error::client(format!("The local server ended at once. The reason is in {}", log.display())));
         }
         if Instant::now() >= deadline {
-            return Err(Error::client(
-                "Local serve startup timed out; inspect logs/cli-serve.err (or stale cli-start lock)",
-            ));
+            return Err(Error::client(format!(
+                "The local server did not answer within a minute. See {}. When no server is starting, delete {}",
+                home.join("logs/cli-serve.err").display(),
+                lock_path.display()
+            )));
         }
         tokio::select! {
             _=tokio::time::sleep(Duration::from_millis(100))=>{},

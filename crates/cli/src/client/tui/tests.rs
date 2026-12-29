@@ -5,6 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{backend::TestBackend, Terminal};
 use serde_json::{json, Value};
 
+mod boxes;
 mod conversation;
 mod drafts;
 mod hydration;

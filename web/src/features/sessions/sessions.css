@@ -12,15 +12,14 @@
   gap: var(--s2);
   color: var(--text);
   font-weight: 500;
-  margin: 4px 12px 8px;
-  height: 34px;
-  padding: 0 11px;
-  border-radius: var(--r2);
+  margin: 2px 12px 8px;
+  height: 36px;
+  padding: 0 8px 0 11px;
+  border-radius: var(--r1);
   justify-content: space-between;
   background: var(--surface);
   border: 1px solid var(--line-strong);
-  box-shadow: var(--inset-shine);
-  font-size: var(--fs-sm);
+  font-size: var(--fs-ui);
   transition:
     border-color 0.14s,
     background 0.14s;
@@ -31,24 +30,36 @@
   background: var(--hover);
 }
 
+.side-find {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 12px 6px;
+}
+
+.side-find .search {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+
 .side-head {
   flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--s2);
-  min-height: 28px;
-  padding: 0 10px 4px 16px;
-  font-size: var(--fs-xs);
-  color: var(--mute);
+  gap: var(--s1);
+  min-height: 32px;
+  padding: 0 12px 4px;
 }
 
 .archived-back {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  margin-left: -6px;
   padding: 3px 8px 3px 4px;
+  font-size: var(--fs-sm);
   border-radius: var(--r1);
   color: var(--sub);
 }
@@ -69,7 +80,7 @@
 .group-label {
   font-size: var(--fs-xs);
   color: var(--mute);
-  padding: var(--s3) var(--s2) var(--s1);
+  padding: var(--s4) 10px 6px;
 }
 
 .session-list > .group-label:first-child {
@@ -80,7 +91,7 @@
   position: relative;
   display: flex;
   align-items: center;
-  border-radius: var(--r2);
+  border-radius: var(--r1);
   transition: background 0.12s;
 }
 
@@ -90,18 +101,16 @@
 }
 
 .session-row.on {
-  background: var(--surface);
-  box-shadow: inset 0 0 0 1px var(--line);
+  background: var(--hover);
 }
 
 .session-main {
   flex: 1;
   min-width: 0;
   display: grid;
-  grid-template-columns: 14px minmax(0, 1fr) auto;
-  column-gap: 6px;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
-  padding: 7px 8px;
+  padding: 7px 10px;
   text-align: left;
   border-radius: var(--r1);
 }
@@ -119,13 +128,15 @@
 }
 
 .session-when {
+  margin-left: 10px;
   font-size: var(--fs-xs);
   color: var(--mute);
   white-space: nowrap;
 }
 
 .session-meta {
-  grid-column: 2 / 4;
+  order: 2;
+  grid-column: 1 / -1;
   margin-top: 1px;
   font-size: var(--fs-xs);
   color: var(--mute);
@@ -140,6 +151,16 @@
 
 .session-meta .run {
   color: var(--ac-text);
+}
+
+/* A session at rest needs no mark. */
+.session-main .s-dot {
+  order: 1;
+  margin-left: 10px;
+}
+
+.session-main .s-dot:not(.run-dot, .attn) {
+  display: none;
 }
 
 /* Hollow, running, waiting on you. */
@@ -173,10 +194,6 @@
   transform: translateY(-50%);
   opacity: 0;
   background: var(--hover);
-}
-
-.session-row.on .row-more {
-  background: var(--surface);
 }
 
 .session-row:hover .row-more,
@@ -258,8 +275,10 @@
     min-height: 44px;
   }
 
-  .side-head .segmented.mini button {
-    min-height: 32px;
+  .side-head button,
+  .side-find .group-switch button {
+    min-width: 40px;
+    min-height: 40px;
   }
 }
 
@@ -270,6 +289,10 @@
 
   .sheet .new-session {
     height: 44px;
+  }
+
+  .sheet .new-session .kbd {
+    display: none;
   }
 }
 
@@ -305,17 +328,40 @@ fieldset[data-region="sidebar"][data-offline] .new-session {
 
 .filter-strip {
   display: flex;
-  gap: 2px;
-  padding: 3px;
-  margin: 0 12px 8px;
-  border-radius: var(--r1);
-  background: var(--hover);
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.group-switch {
+  display: flex;
   flex: none;
 }
 
+.group-switch button {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 26px;
+  border-radius: var(--r1);
+  color: var(--mute);
+}
+
+.group-switch button:hover,
+.group-switch button.on {
+  color: var(--text);
+}
+
+.group-switch button.on {
+  background: var(--hover);
+}
+
 .filter-pill {
-  flex: 1;
-  height: 24px;
+  flex: none;
+  height: 26px;
+  padding: 0 7px;
   border-radius: var(--r1);
   font-size: var(--fs-xs);
   color: var(--sub);
@@ -334,21 +380,9 @@ fieldset[data-region="sidebar"][data-offline] .new-session {
 }
 
 .filter-pill.active {
-  background: var(--surface);
+  background: var(--hover);
   color: var(--text);
   font-weight: 600;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
-}
-
-.session-row.on::before {
-  content: "";
-  position: absolute;
-  left: 2px;
-  top: 8px;
-  bottom: 8px;
-  width: 2.5px;
-  border-radius: var(--r-pill);
-  background: var(--ac);
 }
 
 .origin-tag {

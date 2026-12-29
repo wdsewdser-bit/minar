@@ -59,9 +59,6 @@
 
 .composer:focus-within {
   border-color: var(--ac-border);
-  box-shadow:
-    0 0 0 3px var(--ac-soft),
-    var(--shadow);
 }
 
 .composer textarea {
@@ -163,8 +160,8 @@
   width: 32px;
   height: 32px;
   border-radius: 50%;
-  background: var(--text);
-  color: var(--bg);
+  background: var(--ac);
+  color: var(--on-ac);
   display: grid;
   place-items: center;
   flex: none;
@@ -182,11 +179,11 @@
 }
 
 .send-btn:hover:not(:disabled) {
-  filter: brightness(0.9);
+  background: var(--ac-hover);
 }
 
 .send-btn:disabled {
-  background: var(--line-strong);
+  background: var(--hover);
   opacity: 1;
   color: var(--mute);
 }
@@ -351,10 +348,4 @@
   width: 100%;
   box-sizing: border-box;
   resize: vertical;
-}
-
-.composer > .approvals:not(:empty) {
-  background: linear-gradient(180deg, var(--attn-soft), color-mix(in srgb, var(--attn-soft) 30%, var(--surface)));
-  border-bottom: 1px solid var(--attn-line);
-  border-radius: calc(var(--r3) - 1px) calc(var(--r3) - 1px) 0 0;
 }

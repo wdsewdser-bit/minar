@@ -1,4 +1,5 @@
 import { Show } from "solid-js";
+import { Icon } from "../components/Icon.tsx";
 import { isLanEntry } from "../features/auth/pairing.ts";
 import { serverText } from "../i18n/serverText.ts";
 import { t } from "../i18n/translate.ts";
@@ -14,7 +15,7 @@ export function LoginPage() {
       <form class="login-card" onSubmit={handlePair}>
         <div class="brand">
           <span class="logo" aria-hidden="true">
-            M
+            <Icon name="tower" size={16} />
           </span>
           Minar
         </div>

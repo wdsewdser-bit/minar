@@ -19,7 +19,9 @@ mod rows;
 /// The stream of the events that belong to no session.
 const GLOBAL: &str = "global";
 /// The role of a notice of the server, and the kind of its row.
-const NOTICE: &str = "system_notification";
+pub(super) const NOTICE: &str = "system_notification";
+/// The kind of the row that says how a turn ended, when it did not succeed.
+pub(super) const OUTCOME: &str = "outcome";
 
 /// One block of the conversation: a prompt, an answer or the part of it between two tools, a tool, a notice.
 #[derive(Clone, Debug, Default)]
@@ -29,6 +31,18 @@ pub struct Row {
     pub text: String,
     pub reasoning: String,
     pub finalized: bool,
+    /// How a tool or a turn stands.
+    pub state: String,
+    /// What a tool works on.
+    pub detail: String,
+    pub error: String,
+}
+
+impl Row {
+    /// Whether the client made this row itself. No message of the conversation belongs to it.
+    pub(super) fn is_note(&self) -> bool {
+        matches!(self.kind.as_str(), "tool" | OUTCOME)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -40,6 +54,7 @@ pub struct Session {
     pub tier: String,
     pub archived: bool,
     pub run: Option<String>,
+    pub(super) run_started_ms: Option<i64>,
     pub rows: Vec<Row>,
     pub approvals: BTreeMap<String, Value>,
     /// The text of each answer that its rows show together.
@@ -48,6 +63,7 @@ pub struct Session {
     part_texts: BTreeMap<String, String>,
     part_reasonings: BTreeMap<String, String>,
     part_last_step: BTreeMap<String, String>,
+    runs_in_parts: HashSet<String>,
     row_seqs: BTreeMap<String, u64>,
     /// Every row there was, also those that a revert took off the screen.
     history_rows: Vec<Row>,
@@ -67,7 +83,8 @@ pub struct State {
     pub connected: bool,
     pub show_thinking: bool,
     /// How many rows the conversation is scrolled up from its end.
-    pub scroll: u16,
+    pub scroll: usize,
+    pub(super) held: Option<Held>,
     pub chooser: Option<Choice>,
     pub help_open: bool,
     pub(super) settings: Option<SettingsOverlay>,
@@ -75,15 +92,28 @@ pub struct State {
     pub synced: bool,
     /// The approval card that Tab focused; its keys answer that card only.
     pub approval_focus: Option<String>,
+    /// The place in the open box, and the last one there is, as it was drawn.
+    pub(super) box_scroll: u16,
+    pub(super) box_scroll_end: AtomicU16,
+    /// Counts the pictures of a moving mark.
+    pub(super) frame: usize,
+    pub(super) input_width: AtomicU16,
     pub(super) viewport_width: AtomicU16,
     pub(super) viewport_height: AtomicU16,
 }
 
-/// The settings on the screen: one section, from this line on.
+/// The last line on the screen of a conversation that is scrolled up.
+pub(super) struct Held {
+    pub session: String,
+    pub row: String,
+    pub line: usize,
+    pub scroll: usize,
+}
+
+/// The settings on the screen, one section of them.
 #[derive(Clone)]
 pub(super) struct SettingsOverlay {
     pub(super) section_idx: usize,
-    pub(super) scroll: u16,
     pub(super) snapshot: SettingsSnapshot,
 }
 
@@ -98,23 +128,14 @@ impl SettingsOverlay {
         Self::tabs().get(self.section_idx).copied().unwrap_or(SettingsSection::All)
     }
 
-    /// Never scrolls past the last line.
-    pub(super) fn scroll_down(&mut self, lines: u16) {
-        let count = self.snapshot.to_text(self.current_section()).lines().count();
-        let max = u16::try_from(count.saturating_sub(1)).unwrap_or(u16::MAX);
-        self.scroll = self.scroll.saturating_add(lines).min(max);
-    }
-
     pub(super) fn next_section(&mut self) {
         let len = Self::tabs().len();
         self.section_idx = (self.section_idx + 1) % len;
-        self.scroll = 0;
     }
 
     pub(super) fn prev_section(&mut self) {
         let len = Self::tabs().len();
         self.section_idx = if self.section_idx == 0 { len - 1 } else { self.section_idx - 1 };
-        self.scroll = 0;
     }
 }
 
@@ -124,7 +145,42 @@ pub struct Choice {
     pub title: &'static str,
     pub field: &'static str,
     pub items: Vec<String>,
+    /// What each item stands for, when it is not its own text.
+    pub(super) ids: Vec<String>,
     pub selected: usize,
+    pub(super) current: Option<usize>,
+    pub(super) filter: String,
+}
+
+impl Choice {
+    /// The items that have every word of the filter.
+    pub(super) fn matches(&self) -> Vec<usize> {
+        let filter = self.filter.to_lowercase();
+        let has_all = |item: &String| filter.split_whitespace().all(|word| item.to_lowercase().contains(word));
+        (0..self.items.len()).filter(|i| has_all(&self.items[*i])).collect()
+    }
+
+    pub(super) fn step(&mut self, offset: isize) {
+        let matches = self.matches();
+        let at = matches.iter().position(|i| *i == self.selected).unwrap_or(0);
+        if let Some(next) = matches.get(at.saturating_add_signed(offset).min(matches.len().saturating_sub(1))) {
+            self.selected = *next;
+        }
+    }
+
+    pub(super) fn set_filter(&mut self, filter: String) {
+        self.filter = filter;
+        let matches = self.matches();
+        if !matches.contains(&self.selected) {
+            self.selected = matches.first().copied().unwrap_or(self.selected);
+        }
+    }
+
+    pub(super) fn value(&self) -> Option<&String> {
+        self.matches()
+            .contains(&self.selected)
+            .then(|| self.ids.get(self.selected).unwrap_or(&self.items[self.selected]))
+    }
 }
 
 impl State {
@@ -149,14 +205,37 @@ impl State {
 
     /// Scroll up (older history) clamped to the actual rendered content height so no
     /// unbounded scroll debt accumulates past the top of the conversation.
-    pub fn scroll_up(&mut self, lines: u16) {
+    pub fn scroll_up(&mut self, lines: usize) {
         let desired = self.scroll.saturating_add(lines);
         self.scroll = super::render::clamp_scroll(self, desired);
     }
 
+    /// Keeps the same lines on the screen while the text below them grows.
+    pub(super) fn hold_view(&mut self) {
+        let held =
+            self.held.take().filter(|held| held.scroll == self.scroll && Some(&held.session) == self.selected.as_ref());
+        if self.scroll == 0 {
+            return;
+        }
+        if let Some(below) = held.and_then(|held| super::render::lines_below(self, &held)) {
+            self.scroll = below;
+        }
+        self.held = super::render::last_line(self);
+    }
+
+    /// A screen of the conversation less two lines, so that the eye finds its place again.
+    pub(super) fn page(&self) -> usize {
+        usize::from(self.viewport().1).saturating_sub(2).max(1)
+    }
+
+    pub(super) fn scroll_box(&mut self, lines: i32) {
+        let end = i32::from(self.box_scroll_end.load(Ordering::Relaxed));
+        self.box_scroll = u16::try_from((i32::from(self.box_scroll) + lines).clamp(0, end)).unwrap_or(0);
+    }
+
     /// Scroll down (newer history) from the clamped current position so one PageDown
     /// always moves immediately even after resizing or reverting.
-    pub fn scroll_down(&mut self, lines: u16) {
+    pub fn scroll_down(&mut self, lines: usize) {
         let current = super::render::clamp_scroll(self, self.scroll);
         self.scroll = current.saturating_sub(lines);
     }

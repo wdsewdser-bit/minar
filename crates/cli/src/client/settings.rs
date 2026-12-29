@@ -3,7 +3,11 @@
 mod format;
 mod redact;
 
-use super::rpc::Rpc;
+use super::{
+    clean, fields,
+    rpc::Rpc,
+    style::{stdout_is_terminal, terminal_width, Paint},
+};
 pub(super) use format::format_timestamp_ms;
 use redact::{sanitize_mcp, sanitize_value};
 use serde_json::{json, Map, Value};
@@ -80,6 +84,15 @@ impl SettingsSection {
             Self::Usage => "Usage & Quota",
             Self::Appearance => "Appearance & Language",
         }
+    }
+}
+
+/// The text of the settings as standard output shows it.
+pub(super) fn for_terminal(text: &str) -> String {
+    if stdout_is_terminal() {
+        fields::text(&fields::settings_fields(&clean(text)), Paint::stdout(), terminal_width())
+    } else {
+        text.to_owned()
     }
 }
 
