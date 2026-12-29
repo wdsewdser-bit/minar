@@ -1,7 +1,10 @@
 //! The events of the log, applied to the sessions.
 
-use super::{message_id, seq, Session, State, GLOBAL, NOTICE};
-use crate::client::string;
+use super::{message_id, rows::is_part_of, seq, Session, State, GLOBAL, NOTICE, OUTCOME};
+use crate::client::{
+    messages::{run_outcome, tool_detail},
+    string,
+};
 use serde_json::Value;
 
 impl State {
@@ -22,7 +25,14 @@ impl State {
             }
             "session.listed" if stream == GLOBAL => self.list_session(data),
             _ if stream == GLOBAL => {}
-            kind => self.session(stream).event(kind, event),
+            kind => {
+                // The keys go to the input again when a permission is asked for: what covers its card closes.
+                if kind == "permission.requested" && self.selected.as_deref() == Some(stream) {
+                    self.help_open = false;
+                    self.settings = None;
+                }
+                self.session(stream).event(kind, event);
+            }
         }
         true
     }
@@ -59,21 +69,40 @@ impl Session {
                 self.model = string(data, "model");
                 self.thinking = string(data, "thinking");
                 self.tier = string(data, "tier");
+                self.run_started_ms = event["at_ms"].as_i64();
             }
             "run.finished" => {
                 if self.run.as_deref() == event["run_id"].as_str().or_else(|| data["run_id"].as_str()) {
                     self.run = None;
+                }
+                if let Some(outcome) = run_outcome(data) {
+                    let run = event["run_id"].as_str().or_else(|| data["run_id"].as_str()).unwrap_or("");
+                    let id = format!("run:{run}");
+                    self.set_row(&id, OUTCOME, &outcome, true, seq);
+                    if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
+                        row.state = string(data, "status");
+                    }
                 }
             }
             "input.enqueued" => {
                 let kind = if data["role"] == NOTICE { NOTICE } else { "user" };
                 self.set_row(&message_id(data), kind, &string(data, "text"), true, seq);
             }
-            "message.part" => self.message_part(data, seq),
-            "message.finalized" => self.message_finalized(data, seq),
+            "message.part" => {
+                self.runs_in_parts.insert(string(event, "run_id"));
+                self.message_part(data, seq);
+            }
+            "message.finalized" => self.message_finalized(data, seq, &string(event, "run_id")),
             "tool.state" => {
-                let text = format!("{} [{}]", string(data, "name"), string(data, "state"));
-                self.set_row(&format!("tool:{}", string(data, "call_id")), "tool", &text, false, seq);
+                let id = format!("tool:{}", string(data, "call_id"));
+                self.set_row(&id, "tool", &string(data, "name"), false, seq);
+                if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
+                    row.state = string(data, "state");
+                    row.error = string(data, "error");
+                    if let Some(detail) = tool_detail(data) {
+                        row.detail = detail;
+                    }
+                }
             }
             "permission.requested" => {
                 self.approvals.insert(string(data, "permission_id"), data.clone());
@@ -102,11 +131,17 @@ impl Session {
         }
     }
 
-    fn message_finalized(&mut self, data: &Value, seq: Option<u64>) {
+    fn message_finalized(&mut self, data: &Value, seq: Option<u64>, run: &str) {
         let id = message_id(data);
         let text = string(data, "text");
         match data["role"].as_str().unwrap_or("") {
             role @ ("user" | NOTICE) => self.set_row(&id, role, &text, true, seq),
+            // A step of an answer that came in parts: they show it already.
+            "assistant"
+                if data["order_source"] == "legacy_aggregated"
+                    && !run.is_empty()
+                    && self.runs_in_parts.contains(run)
+                    && !self.rows.iter().any(|row| is_part_of(&row.id, &id)) => {}
             "assistant" => {
                 let mut reasoning = string(data, "reasoning");
                 if data["reasoning_deferred"] == true {

@@ -24,8 +24,6 @@ use std::{
 
 type Fallible<T> = Result<T, Box<dyn Error>>;
 
-const USAGE: &str = "Usage: harness serve [--port PORT] [--data-dir DIR] [--auth-dir DIR] [--config FILE] [--keeper-ipc LOCAL-ENDPOINT] [--web-dist DIR] [--host HOST] [--origin ORIGIN] [--lan] [--lan-address IP] [--save-lan] [--no-open]";
-
 /// What the keeper hands to a server that it started and can replace while it runs.
 pub(crate) struct Brain {
     pub(crate) mode: String,
@@ -148,7 +146,7 @@ fn port_number(text: &str) -> Result<u16, Usage> {
 
 pub(crate) async fn serve(args: Vec<String>, mut brain: Option<Brain>) -> CliResult {
     let Some(mut options) = ServeOptions::parse(args)? else {
-        println!("{USAGE}");
+        print!("{}", crate::help::command("serve", crate::client::style::Paint::stdout()).unwrap_or_default());
         return Ok(());
     };
     let port = options.port;

@@ -143,3 +143,32 @@ fn a_squash_keeps_what_the_user_wrote() {
     activate(&mut state, 6, "rewind_squash", Some(5), &["a2"]);
     assert_eq!(ids(&state), ["u1", "u2", "tool:c2", "a2"]);
 }
+
+#[test]
+fn an_answer_of_several_steps_is_shown_once() {
+    let mut state = after([("input.enqueued", json!({"message_id": "u", "text": "write it"}))]);
+    let part = |step: &str, text: &str| json!({"message_id": "m", "step_id": step, "kind": "text", "text": text});
+    let whole = |id: &str, text: &str, source: &str| json!({"message_id": id, "role": "assistant", "text": text, "order_source": source});
+    for (seq, (kind, data)) in [
+        ("message.part", part("1", "I will write it.")),
+        ("tool.state", json!({"call_id": "c", "name": "write", "state": "completed"})),
+        ("message.part", part("2", "It is there.\n")),
+        ("message.finalized", whole("step-1", "I will write it.", "legacy_aggregated")),
+        ("message.finalized", whole("m", "It is there.\n", "durable_parts")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut event = event("s", 2 + seq as u64, kind, data);
+        event["run_id"] = json!("r");
+        state.event(&event);
+    }
+    let texts: Vec<&str> = rows(&state).iter().map(|row| row.text.trim_end()).collect();
+    assert_eq!(texts, ["write it", "I will write it.", "write", "It is there."]);
+    assert!(row(&state, "m").finalized);
+    // A run without parts shows each of its messages.
+    let mut old = event("s", 9, "message.finalized", whole("other", "An old answer", "legacy_aggregated"));
+    old["run_id"] = json!("before");
+    state.event(&old);
+    assert_eq!(rows(&state).last().unwrap().text, "An old answer");
+}

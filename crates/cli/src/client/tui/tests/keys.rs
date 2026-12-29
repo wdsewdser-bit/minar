@@ -20,7 +20,10 @@ fn a_digit_that_is_typed_as_a_request_comes_in_goes_to_the_input() {
     let mut state = asked();
     assert_eq!(approval_key(&mut state, KeyCode::Char('2')), ApprovalKey::Pass);
     let image = picture(&state, 110, 24);
-    assert!(image.contains("1 Allow once") && image.contains("Press Tab to answer"), "{image}");
+    assert!(
+        image.contains("1 Allow once") && image.contains("Press Tab to answer") && image.contains("文档.md"),
+        "{image}"
+    );
 }
 
 #[test]

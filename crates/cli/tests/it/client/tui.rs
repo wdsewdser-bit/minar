@@ -63,7 +63,7 @@ async fn a_question_from_the_terminal_shows_up_in_the_browser_with_its_answer() 
     tui.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).await.unwrap();
     until(&mut tui, |session| answered(session, "default-part1 default-part2")).await;
     let screen = screen(&tui.state);
-    assert!(screen.contains("default-part1 default-part2") && screen.contains("model: model-b"), "{screen}");
+    assert!(screen.contains("default-part1 default-part2") && screen.contains("model-b"), "{screen}");
 
     let turn = browser.finish("reject").await;
     assert_eq!(turn.all("input.enqueued")[0]["data"]["text"], "A question from the terminal");

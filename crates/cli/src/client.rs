@@ -6,6 +6,7 @@ mod chat;
 mod commands;
 mod ctrl_c;
 mod endpoint;
+mod fields;
 mod input;
 mod live_blocks;
 mod messages;
@@ -14,15 +15,12 @@ mod rpc;
 mod run;
 mod session;
 mod settings;
+pub(crate) mod style;
+mod text;
 pub mod tui;
 mod wake;
 
-use self::{
-    commands::execute,
-    input::Input,
-    options::{Options, USAGE},
-    rpc::Rpc,
-};
+use self::{commands::execute, input::Input, options::Options, rpc::Rpc};
 use serde_json::Value;
 use std::fmt;
 
@@ -40,7 +38,7 @@ enum ErrorKind {
     Rpc(i64),
 }
 impl Error {
-    fn transport(message: &str) -> Self {
+    fn transport(message: impl Into<String>) -> Self {
         Self { kind: ErrorKind::Transport, ..Self::client(message) }
     }
     fn client(message: impl Into<String>) -> Self {
@@ -75,11 +73,27 @@ pub async fn entry(command: Option<String>, args: Vec<String>) -> i32 {
         println!("harness {} ({})", env!("CARGO_PKG_VERSION"), harness_server::backend_build_commit());
         return 0;
     }
-    if command.as_deref().is_some_and(|s| matches!(s, "--help" | "-h" | "help"))
-        || args.iter().any(|s| s == "--help" || s == "-h")
-    {
-        println!("{USAGE}");
-        return 0;
+    let is_help = |word: &str| matches!(word, "--help" | "-h");
+    let about = match command.as_deref() {
+        Some("help") => Some(args.first().map(String::as_str)),
+        Some(word) if is_help(word) => Some(None),
+        // The words behind "--" are a prompt, whatever they say.
+        _ if args.iter().take_while(|word| *word != "--").any(|word| is_help(word)) => Some(command.as_deref()),
+        _ => None,
+    };
+    if let Some(name) = about {
+        let paint = style::Paint::stdout();
+        let text = match name {
+            Some(name) => crate::help::command(name, paint).ok_or_else(|| options::unknown_command(name)),
+            None => Ok(crate::help::all(paint)),
+        };
+        return match text {
+            Ok(text) => {
+                print!("{text}");
+                0
+            }
+            Err(error) => report(&error),
+        };
     }
     let result = async {
         let options = Options::parse(command, args)?;
@@ -107,12 +121,15 @@ pub async fn entry(command: Option<String>, args: Vec<String>) -> i32 {
     .await;
     match result {
         Ok(code) => code,
-        Err(error) => {
-            eprintln!("harness: {}", clean(&error.message));
-            error.code
-        }
+        Err(error) => report(&error),
     }
 }
+/// Writes the error and returns its exit code.
+fn report(error: &Error) -> i32 {
+    eprintln!("{} {}", style::Paint::stderr().bad("harness:"), clean(&error.message));
+    error.code
+}
+
 fn clean(text: &str) -> String {
     text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
 }

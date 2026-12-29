@@ -1,4 +1,4 @@
-<!-- source: docs/cli.md a8a48f86f7c5 -->
+<!-- source: docs/cli.md 5275924c6cd3 -->
 
 [English](../cli.md)
 
@@ -22,8 +22,10 @@
 | `harness ops` | 列出、清理或退回部署过的版本（Windows） |
 | `harness deploy --hot` | 切换到准备好的版本 |
 | `harness keeper` | 部署好的服务背后的看管进程，由脚本启动 |
-| `harness --help` | 简短的帮助 |
+| `harness --help` | 帮助。`harness help COMMAND` 显示某个命令的选项 |
 | `harness --version` | 版本号 |
+
+在终端里，输出会对齐并带颜色。把 `NO_COLOR` 设成任意值就不用颜色。输出到管道或文件时没有颜色，每行的格式也保持脚本熟悉的样子。
 
 ## 使用哪个服务
 
@@ -78,6 +80,8 @@ Stop-Process -Id (Get-Content ~/.harness/logs/cli-serve-8787.pid)   # Windows
 
 全屏终端界面。不带选项时打开最近的会话。在脚本或管道里请用 `run` 或 `chat`。
 
+对话占大部分位置。终端至少有 90 列宽时，会话列在旁边；更窄时按 F7 列出会话。最后两行显示会话的状态和当前可用的按键。回答里的标题、列表、表格和代码都会排好版。每个工具前有一个标记：`✓` 完成，`✗` 失败，`–` 已停止，运行时标记会动。
+
 和服务的连接断开时，屏幕内容和草稿都会保留，客户端会自己重新连接。
 
 | 选项 | 作用 |
@@ -90,14 +94,17 @@ Stop-Process -Id (Get-Content ~/.harness/logs/cli-serve-8787.pid)   # Windows
 |---|---|
 | Enter | 发送。一轮正在进行时，消息排队等待 |
 | Shift+Enter、Alt+Enter、Ctrl+J | 换行。Linux 和 macOS 上的很多终端把 Shift+Enter 当作普通的 Enter，在那里请用另外两个 |
+| Up、Down | 在输入框的各行之间移动 |
 | Alt+Up、Alt+Down | 切换会话 |
 | Ctrl+N | 新建会话 |
-| Page Up、Page Down | 滚动 |
+| Page Up、Page Down | 滚动一页。回答变长时，正在看的内容留在原处 |
 | F1 | 帮助 |
 | F2 | 显示或隐藏思考内容 |
 | F3、F4、F5 | 选择模型、思考强度、档位 |
 | F6 | 显示设置（只读） |
-| Tab，然后按 1、2 或 3 | 回答审批：允许一次、总是允许、拒绝 |
+| F7 | 查找会话 |
+| Tab，然后按 1、2 或 3 | 回答审批：允许一次、总是允许、拒绝。Up 和 Down 滚动请求的内容 |
+| 在列表里输入文字 | 筛选列表。用 Up、Down 和 Enter 选择 |
 | Esc | 关闭打开的对话框 |
 | Ctrl+C | 停止这一轮。再按一次退出 |
 | Ctrl+Q | 退出 |
@@ -151,7 +158,7 @@ harness run "Summarize the open changes" --json --no-stream
 
 ## `harness sessions`
 
-列出会话，每行一个，用制表符分隔，最近用过的在前。第一行是列名：ID、状态、是否归档、最后活动时间、标题和目录。最多列出 500 个会话，更早的可以在网页界面里找到。
+在终端里显示会话表格，最近用过的在前。输出到管道或文件时，每行一个会话，用制表符分隔，第一行是列名：ID、状态、是否归档、最后活动时间、标题和目录。最多列出 500 个会话，更早的可以在网页界面里找到。
 
 ## `harness session`
 
@@ -194,12 +201,12 @@ harness settings providers --json
 |---|---|
 | `chatgpt login` | 用浏览器登录。`--device` 显示一个代码，在另一台设备上输入；对远程服务总是用这种方式 |
 | `chatgpt import` | 从服务所在电脑的 `~/.codex/auth.json` 复制 Codex CLI 的登录 |
-| `chatgpt status` | 显示账号和登录状态 |
+| `chatgpt status` | 显示账号和登录状态。输出到管道或文件时是 JSON |
 | `chatgpt logout` | 退出登录 |
 
 ## `harness cache-keepalive`
 
-不带参数时，输出[缓存保活](context.md#缓存保活)的设置。带一个 JSON 对象时，修改里面给出的字段：
+不带参数时，输出[缓存保活](context.md#缓存保活)的设置，输出到管道或文件时是 JSON。带一个 JSON 对象时，修改里面给出的字段：
 
 ```bash
 harness cache-keepalive '{"max_idle_keepalives":0}'

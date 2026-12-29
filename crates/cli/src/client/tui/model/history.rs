@@ -42,7 +42,7 @@ impl Session {
         };
         let active: HashSet<&str> = ids.iter().filter_map(Value::as_str).collect();
         if handoff {
-            let messages = self.rows.iter().filter(|row| row.kind != "tool").map(|row| message_of(&row.id));
+            let messages = self.rows.iter().filter(|row| !row.is_note()).map(|row| message_of(&row.id));
             self.folded_message_ids.extend(messages.filter(|id| !active.contains(id)).map(str::to_owned));
             return;
         }
@@ -52,12 +52,12 @@ impl Session {
             let message = message_of(&row.id);
             active.contains(message) || (self.folded_message_ids.contains(message) && before_cut(row))
         };
-        let last_shown = self.history_rows.iter().rposition(|row| row.kind != "tool" && is_shown(row));
+        let last_shown = self.history_rows.iter().rposition(|row| !row.is_note() && is_shown(row));
         // A squash takes answers away, but nothing that the user wrote.
         let keeps_prompts = reason == "rewind_squash";
         let stays = |(index, row): &(usize, &Row)| match (row.kind.as_str(), cut) {
-            ("tool", Some(cut)) => self.row_seqs.get(&row.id).is_some_and(|seq| *seq <= cut),
-            ("tool", None) => last_shown.is_some_and(|last| *index <= last),
+            (_, Some(cut)) if row.is_note() => self.row_seqs.get(&row.id).is_some_and(|seq| *seq <= cut),
+            (_, None) if row.is_note() => last_shown.is_some_and(|last| *index <= last),
             (kind, _) => is_shown(row) || (keeps_prompts && kind == "user" && before_cut(row)),
         };
         self.rows = self.history_rows.iter().enumerate().filter(stays).map(|(_, row)| row.clone()).collect();
@@ -66,7 +66,7 @@ impl Session {
 
     fn forget_other_messages(&mut self) {
         let kept: HashSet<&str> =
-            self.rows.iter().filter(|row| row.kind != "tool").map(|row| message_of(&row.id)).collect();
+            self.rows.iter().filter(|row| !row.is_note()).map(|row| message_of(&row.id)).collect();
         for texts in [&mut self.texts, &mut self.part_texts, &mut self.part_reasonings, &mut self.part_last_step] {
             texts.retain(|id, _| kept.contains(id.as_str()));
         }

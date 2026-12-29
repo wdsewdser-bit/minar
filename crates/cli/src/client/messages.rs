@@ -1,6 +1,10 @@
 //! The text of finished messages. The server sends a long one in pages.
 
-use super::{endpoint::RunEndpoint, rpc::Rpc, rpc::RpcClient, string, Error, Result};
+use super::{endpoint::RunEndpoint, one_line, rpc::Rpc, rpc::RpcClient, string, Error, Result};
+use harness_runtime::actor::{
+    RUN_FINISHED_REASON_BLOCKER_PREFIX, RUN_FINISHED_REASON_QUOTA_PAUSED, RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX,
+    RUN_FINISHED_REASON_TRUNCATED,
+};
 use serde_json::{json, Value};
 
 /// The text of a message whose event may have only its start.
@@ -24,6 +28,39 @@ pub(super) async fn full_message_of_run(
     let mut pages = Pages::new(sid, &string(data, "message_id"), None);
     while pages.add(&endpoint.call(rpc, "message.content", pages.next()).await?)? {}
     Ok(pages.text)
+}
+
+/// How a turn ended, when the user should know more than that it is over.
+pub(super) fn run_outcome(data: &Value) -> Option<String> {
+    let reason = one_line(&string(data, "reason"));
+    if let Some(question) = reason.strip_prefix(RUN_FINISHED_REASON_BLOCKER_PREFIX) {
+        return Some(format!("The model needs your help: {question}"));
+    }
+    if let Some(why) = reason.strip_prefix(RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX) {
+        return Some(format!("The model stopped for safety: {why}"));
+    }
+    let because = if reason.is_empty() { String::new() } else { format!(": {reason}") };
+    let text = match (string(data, "status").as_str(), reason.as_str()) {
+        ("succeeded" | "cancelled", RUN_FINISHED_REASON_QUOTA_PAUSED) => {
+            "Paused until the quota is back. The turn goes on by itself; do not send it again.".into()
+        }
+        ("succeeded", RUN_FINISHED_REASON_TRUNCATED) => {
+            "The answer was cut off at the output limit of the model".into()
+        }
+        ("cancelled", "user_steered") | ("succeeded" | "", _) => return None,
+        ("cancelled" | "interrupted", _) => "Stopped".into(),
+        ("partial", _) => format!("The answer is there, but a later step failed{because}"),
+        ("uncertain", _) => {
+            format!("It is not known how this turn ended{because}. Check the result before you send it again.")
+        }
+        _ => format!("The turn failed{because}"),
+    };
+    Some(text)
+}
+
+/// What a tool works on, from its event. Only the event of its start has it.
+pub(super) fn tool_detail(data: &Value) -> Option<String> {
+    ["command_summary", "rationale"].iter().map(|key| one_line(&string(data, key))).find(|text| !text.is_empty())
 }
 
 /// The whole text of a message, or another field of it.

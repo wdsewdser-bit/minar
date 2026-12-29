@@ -71,7 +71,7 @@ impl RpcClient {
         let (tx, rx) = oneshot::channel();
         match &mut *self.pending.lock().unwrap() {
             Calls::Waiting(calls) => calls.insert(id, tx),
-            Calls::Closed(reason) => return Err(Error::transport(reason)),
+            Calls::Closed(reason) => return Err(Error::transport(*reason)),
         };
         let _guard = PendingGuard { pending: self.pending.clone(), id };
         let frame = Message::Text(
@@ -147,7 +147,9 @@ impl Rpc {
                 {
                     Error::client("LOCAL_AUTH_REQUIRED")
                 }
-                _ => Error::transport("Cannot connect/authenticate; check serve, URL and saved token"),
+                _ => Error::transport(format!(
+                    "Cannot connect to {url}. Check the address and that the server runs: harness serve"
+                )),
             })?;
         if response.headers().get("Sec-WebSocket-Protocol").and_then(|h| h.to_str().ok()) != Some("harness.rpc.v1") {
             return Err(Error::client("Server did not negotiate harness.rpc.v1"));

@@ -199,7 +199,7 @@ pub(super) async fn execute_session(options: Options, rpc: &mut Rpc) -> Result<i
             println!("{}", serde_json::to_string_pretty(&result).map_err(|e| Error::client(e.to_string()))?);
             Ok(0)
         }
-        _ => Err(Error::usage("Use harness session create|set|get")),
+        _ => Err(Error::usage("Use harness session create, set ID or get ID")),
     }
 }
 

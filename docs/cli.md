@@ -21,8 +21,11 @@ the web interface too: all clients work on the same sessions.
 | `harness ops` | List, clean or roll back releases (Windows) |
 | `harness deploy --hot` | Switch to a prepared release |
 | `harness keeper` | The process behind managed deployments; the scripts start it |
-| `harness --help` | Short help |
+| `harness --help` | Help. `harness help COMMAND` shows the options of one command |
 | `harness --version` | Version |
+
+In a terminal the output is aligned and coloured. Set `NO_COLOR` to any value to turn the colours off. In a pipe or a
+file there are no colours, and the lines stay as scripts know them.
 
 ## Which server is used
 
@@ -82,6 +85,10 @@ network and [Security](../SECURITY.md) before you open the server to other machi
 
 Full-screen terminal interface. Without options it opens the most recent session. In a script or a pipe use `run` or `chat`.
 
+The conversation has most of the room. The sessions stand beside it from 90 columns on; in a narrower terminal F7 lists
+them. The last two lines show how the session stands and the keys that work at the moment. Answers are shown with their
+headings, lists, tables and code. A tool has a mark: `✓` done, `✗` failed, `–` stopped, and a moving one while it works.
+
 If the connection to the server is lost, the screen and your draft stay, and the client connects again by itself.
 
 | Option | What it does |
@@ -94,14 +101,17 @@ If the connection to the server is lost, the screen and your draft stay, and the
 |---|---|
 | Enter | Send. During a turn the message waits in the queue |
 | Shift+Enter, Alt+Enter, Ctrl+J | New line. Many terminals on Linux and macOS send a plain Enter for Shift+Enter: use one of the other two there |
+| Up, Down | Move between the lines of the input |
 | Alt+Up, Alt+Down | Switch session |
 | Ctrl+N | New session |
-| Page Up, Page Down | Scroll |
+| Page Up, Page Down | Scroll by a page. The lines you read stay in place while the answer grows |
 | F1 | Help |
 | F2 | Show or hide thinking |
 | F3, F4, F5 | Choose model, thinking effort, tier |
 | F6 | Show the settings (read-only) |
-| Tab, then 1, 2 or 3 | Answer an approval: once, always, reject |
+| F7 | Find a session |
+| Tab, then 1, 2 or 3 | Answer an approval: once, always, reject. Up and Down scroll what it is for |
+| Letters, in a list | Filter the list. Up, Down and Enter choose |
 | Esc | Close the open box |
 | Ctrl+C | Stop the turn. Press again to quit |
 | Ctrl+Q | Quit |
@@ -159,8 +169,8 @@ and `stream.delta` carry the text while it is written.
 
 ## `harness sessions`
 
-Prints the sessions as tab-separated lines, the one used last first. The first line names the columns: ID, state, archived, last active, title and
-directory. The list ends after 500 sessions; the web interface finds older ones.
+In a terminal: a table of the sessions, the one used last first. In a pipe or a file: tab-separated lines, and the first
+line names the columns: ID, state, archived, last active, title and directory. The list ends after 500 sessions; the web interface finds older ones.
 
 ## `harness session`
 
@@ -204,12 +214,13 @@ Shows the settings of the server; it changes nothing, and keys are hidden. Secti
 |---|---|
 | `chatgpt login` | Sign in with the browser. `--device` shows a code to enter on another device; this is always used for a remote server |
 | `chatgpt import` | Copy the sign-in of the Codex CLI from `~/.codex/auth.json` on the computer of the server |
-| `chatgpt status` | Show the accounts and the state of the sign-in |
+| `chatgpt status` | Show the accounts and the state of the sign-in. In a pipe or a file: as JSON |
 | `chatgpt logout` | Sign out |
 
 ## `harness cache-keepalive`
 
-Without an argument it prints the settings of the [cache keep-alive](context.md#cache-keepalive). With a JSON object it changes the given fields:
+Without an argument it prints the settings of the [cache keep-alive](context.md#cache-keepalive). In a pipe or a
+file the answer is JSON. With a JSON object it changes the given fields:
 
 ```bash
 harness cache-keepalive '{"max_idle_keepalives":0}'

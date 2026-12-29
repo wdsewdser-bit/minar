@@ -60,7 +60,9 @@ impl Drop for Screen {
 
 pub(super) async fn terminal(rpc: Rpc, selected: Option<String>, new: bool, cwd: Option<PathBuf>) -> Result<i32> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return Err(Error::usage("TUI requires an interactive terminal; use harness chat/run for pipes"));
+        return Err(Error::usage(
+            "The full-screen interface needs a terminal. In a pipe or a script use harness run or harness chat",
+        ));
     }
     let mut driver = Driver::new(rpc, selected, cwd).await?;
     if new || driver.state.selected.is_none() {
@@ -71,8 +73,12 @@ pub(super) async fn terminal(rpc: Rpc, selected: Option<String>, new: bool, cwd:
     let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut picture = tokio::time::interval(Duration::from_millis(120));
+    picture.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut reconnect: Option<Reconnect> = None;
     loop {
+        driver.state.hold_view();
+        driver.expire_notice(std::time::Instant::now());
         terminal.draw(|frame| render::draw(frame, &driver.state))?;
         tokio::select! {
             biased;
@@ -118,6 +124,9 @@ pub(super) async fn terminal(rpc: Rpc, selected: Option<String>, new: bool, cwd:
                 if let Err(error) = driver.tick().await {
                     driver.state.notice = error.to_string();
                 }
+            }
+            _ = picture.tick(), if driver.state.current().is_some_and(|session| session.run.is_some()) => {
+                driver.state.frame += 1;
             }
         }
     }
