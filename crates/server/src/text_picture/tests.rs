@@ -58,6 +58,21 @@ fn a_text_that_would_not_get_cheaper_stays_text() {
 }
 
 #[test]
+fn a_table_of_numbers_stays_text() {
+    let is_drawn = |line: &str| draw(&line.repeat(120), Billing::Claude).is_some();
+    let stones =
+        "  ['gate', 2, 'roll', 92, 63, [[-0.99,0.13],[1.19,0.18]], [[1,1.06,0.5],[0,0.44,0.2],[1,-0.37,-0.57]]],\n";
+    assert!(!is_drawn(stones));
+    for line in [
+        "S13-ba0642b76988-0278|1|assets:travel-clearing|-675045|posted\n",
+        "2026-03-01T00:45:32Z retention_remove run=k000475 pkg=lotus-gateway ver=1.1.0-rc.3 worker=w4\n",
+        "105:    let at = 24 + self.rows.len() * 14; // 14 pixels for each line\n",
+    ] {
+        assert!(is_drawn(line), "{line}");
+    }
+}
+
+#[test]
 fn each_model_counts_in_its_own_way() {
     for (model, billing) in [
         ("claude-opus-5-6[1m]", Billing::Claude),
