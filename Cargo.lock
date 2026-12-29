@@ -621,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "harness-cli"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -649,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "harness-context"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "blake3",
  "harness-types",
@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "harness-fixture-test"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "quote",
  "syn 2.0.119",
@@ -668,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "harness-process"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "rustix 1.1.6",
  "serde",
@@ -678,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "harness-providers"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -707,7 +707,7 @@ dependencies = [
 
 [[package]]
 name = "harness-runtime"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "blake3",
  "futures-core",
@@ -727,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "harness-server"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -760,7 +760,7 @@ dependencies = [
 
 [[package]]
 name = "harness-server-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "axum",
  "blake3",
@@ -778,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "harness-server-export"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "blake3",
  "harness-context",
@@ -798,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "harness-store"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "blake3",
  "flate2",
@@ -814,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "harness-tools"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -839,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "harness-types"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "blake3",
  "serde",

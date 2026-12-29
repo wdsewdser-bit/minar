@@ -4,11 +4,11 @@
 
 This file lists what changed in each version of Minar, the newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), the version numbers follow [Semantic Versioning](https://semver.org).
 
-## Unreleased
+## 1.0.1
 
 ### Added
 
-- Experiment, off by default: large results and the overview of a new context window go to the model as pictures. A picture costs Claude less than half of the text, and GPT about two thirds. In our two tasks this made Opus 5.6 about 15 and 37 percent cheaper with nearly the same score. On five public tasks, Minar with pictures cost 37 percent less than Claude Code. You choose the models it applies to; at first these are Opus 5.6 and Sonnet 5.6. Works on every channel that takes images.
+- Experiment, off by default: large results and the overview of a new context window go to the model as pictures. A picture costs Claude less than half of the text, and GPT about two thirds. In our two tasks this made Opus 5.6 about 15 and 37 percent cheaper with nearly the same score. On five public tasks, Minar with pictures cost 37 percent less than Claude Code. You choose the models it applies to; at first these are Opus 5.6 and Sonnet 5.6. A result that is mostly numbers stays text, because models misread long rows of numbers in a picture. Works on every channel that takes images.
 
 ### Changed
 
@@ -20,6 +20,8 @@ This file lists what changed in each version of Minar, the newest first. The for
 - The output of a successful command is shown to the model whole up to 4 KB, and a longer one with its beginning and its end. Before, only the last three lines were left of anything longer than six lines, and models often ran the command again.
 - A program can store a small function or a command, and later programs of the session load it instead of writing it again. It is still there after a restart, in the next context window and in a branch of the session.
 - A change to a file takes just the old text and the new one. Before, the model had to name the lines and the version of the file, or write a patch. The switch `edit_by_string` is gone, because this now always works.
+- An old text with a few wrong characters still finds its place, as long as only one place is close. When the text is not in the file, the model sees the closest lines. Before, every slip cost another reading of the file.
+- The model reads up to 16,000 characters of what a program prints. Before, it was 8,000 unless the model asked for more.
 - What the model reads after a program is shorter: one line for all the files it changed, and for a command that failed only its place in the program and its exit code. Before, every file had a line of its own and a failed command a whole record, and the model read them again with every later step.
 - A model prints what a tool returns as it is and reads plain text: a file with its line numbers, the matches of a search by file, the output of a command. Before, every program picked out the fields and put the lines together itself. What a program that failed says is plain text now, too.
 - When half of a context window is used, the model only hears how full it is. Before, it was also asked to keep the ledger current, and wrote entries that nothing needed.
@@ -34,6 +36,8 @@ This file lists what changed in each version of Minar, the newest first. The for
 - When the assistant cancelled a background job, the notice of its end still woke the session for one more turn. The assistant now sees the end in the answer to its cancellation.
 - Two changes to a file in one call were refused when the texts they looked for shared a word, even if neither changed it. They are now both made. Only changes of the same text are still refused.
 - A program that called `h.edit` with an empty list of changes crashed, and in some sessions no program and no tool worked again until the next start of the server. The call is now refused, and a crash inside a tool ends only the call it happens in.
+- OpenAI models had to fill in every optional parameter of a tool, and often chose waiting times and time limits that were far too short. These parameters are now optional for them, too.
+- Compatible services that send the thinking of their models without a signature did not get it back, so the model began to think from scratch at every step. The model that wrote it now gets it back.
 
 ## 1.0.0
 
