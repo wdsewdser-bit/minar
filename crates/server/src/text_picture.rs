@@ -11,11 +11,16 @@ use regex::Regex;
 
 pub(crate) mod request;
 
-const WIDTH: usize = 1568;
+/// The widest picture that every model reads without scaling it down.
+const MAX_WIDTH: usize = 1568;
 /// What stays empty at the left and at the right.
-const MARGIN: usize = 4;
+const MARGIN: usize = 2;
 const CELL: usize = 8;
 const GLYPH_HEIGHT: usize = 14;
+/// A blank needs less room than a letter.
+const BLANK: usize = 6;
+/// Two of these lines fill a square of GPT, and the line below a full-width mark fits into one.
+const ROOMY_LINE: usize = 16;
 
 /// A shorter text stays text. So the model gets the exact characters of a few lines when it prints only those.
 const MIN_TOKENS: f64 = 600.0;
@@ -25,21 +30,30 @@ const MIN_TOKENS: f64 = 600.0;
 /// digits, and so have logs and lists of records with names.
 const DIGITS_PER_LETTER: f64 = 1.5;
 
-const BACKGROUND: u8 = 0;
-const BLACK: u8 = 1;
-const BLUE: u8 = 4;
-const GREY: u8 = 7;
-const RED_ON_YELLOW: u8 = 10;
-const YELLOW: u8 = 13;
-/// The only shade between the two, because a pixel has 4 bits.
-const WHITE_ON_GREEN: u8 = 14;
-const GREEN: u8 = 15;
+/// Paper and ink, of which a glyph has four levels: the first is the paper. An ink is the place of its paper in the palette.
+const COLORS: [([u32; 3], [u32; 3]); 7] = [
+    (WHITE, [0; 3]),
+    ([253, 233, 249], [103, 12, 78]),
+    (WHITE, [150; 3]),
+    ([255, 232, 120], [200, 0, 0]),
+    ([0, 110, 60], WHITE),
+    ([25, 58, 105], WHITE),
+    ([255, 244, 214], [148, 38, 17]),
+];
+const WHITE: [u32; 3] = [255; 3];
+const BLACK: u8 = 0;
+const PURPLE_ON_PINK: u8 = 4;
+const GREY: u8 = 8;
+const RED_ON_YELLOW: u8 = 12;
+const WHITE_ON_GREEN: u8 = 16;
+const WHITE_ON_NAVY: u8 = 20;
+const RED_ON_CREAM: u8 = 24;
+/// The two rows of the line below a full-width mark: one is solid, and of the other every second pixel is colored.
+const UNDERLINES: [[u8; 3]; 2] = [[137, 20, 95], [218, 168, 203]];
+const UNDERLINE: u8 = 28;
 
-/// A blank between two words in a compact picture.
-const NARROW_BLANK: usize = 4;
-/// Black marks that leave most of their cell empty. In a compact picture they take the columns of their ink and one more on
-/// each side. Letters and digits keep their cells: when those came closer together, Sonnet 5.6 got twice as many lines wrong.
-const NARROW_MARKS: &str = ".,:;!|()[]{}`'\"¶";
+/// The longest number at the start of a line that gets a box.
+const MAX_LABEL: usize = 9;
 /// A longer run of blanks is drawn as its length. As text it costs next to nothing, as blank cells as much as letters.
 const MAX_BLANKS: usize = 2;
 /// Keeps that length apart from a number behind it. Without the gap, and in green on grey, Sonnet 5.6 read three blanks
@@ -86,15 +100,30 @@ impl Billing {
         text.chars().map(price).sum()
     }
 
-    fn page(self, height: usize) -> f64 {
-        let squares = |side: usize| (WIDTH.div_ceil(side) * height.div_ceil(side)) as f64;
+    /// The side of the squares that a model takes a picture apart into, in pixels.
+    fn square(self) -> usize {
+        if self == Self::Gpt {
+            32
+        } else {
+            28
+        }
+    }
+
+    fn page(self, page: &Page) -> f64 {
+        let squares = (page.width.div_ceil(self.square()) * page.height.div_ceil(self.square())) as f64;
         match self {
-            Self::Claude => squares(28),
-            Self::Gpt => squares(32) * 1.2,
+            Self::Claude => squares,
+            Self::Gpt => squares * 1.2,
             // Whatever its size.
             Self::Gemini => 1120.0,
-            Self::Unknown => squares(28).max(1120.0),
+            Self::Unknown => squares.max(1120.0),
         }
+    }
+
+    /// The widths that a picture can have, from the widest on.
+    fn widths(self) -> impl Iterator<Item = usize> {
+        let most = MAX_WIDTH / self.square();
+        (most * 2 / 5..=most).rev().step_by(4).map(move |squares| squares * self.square())
     }
 
     /// The height of the largest picture that the model reads without scaling it down.
@@ -138,20 +167,18 @@ impl Reader {
 /// What the styles differ in.
 #[derive(Clone, Copy)]
 struct Layout {
-    /// From the top of a line to the top of the next one, in pixels.
+    /// From the top of a line to the top of the next one at least, in pixels.
     line: usize,
-    /// What stays empty above the first line and below the last one.
-    margin: usize,
-    /// Whether blanks and small marks take only the room that they need.
-    is_narrow: bool,
+    /// How the ASCII characters look that are hard to take for another one.
+    letters: Face,
 }
 
 impl From<PictureStyle> for Layout {
     fn from(style: PictureStyle) -> Self {
         match style {
-            PictureStyle::Roomy => Self { line: 16, margin: 0, is_narrow: false },
-            PictureStyle::Standard => Self { line: GLYPH_HEIGHT, margin: 4, is_narrow: false },
-            PictureStyle::Compact => Self { line: GLYPH_HEIGHT, margin: 0, is_narrow: true },
+            PictureStyle::Roomy => Self { line: ROOMY_LINE, letters: Face::Narrow },
+            PictureStyle::Standard => Self { line: GLYPH_HEIGHT, letters: Face::Narrow },
+            PictureStyle::Compact => Self { line: GLYPH_HEIGHT, letters: Face::Narrowest },
         }
     }
 }
@@ -178,20 +205,24 @@ pub(crate) fn draw(text: &str, reader: Reader) -> Option<Drawn> {
     if cost < MIN_TOKENS || is_mostly_numbers(text) {
         return None;
     }
-    let layout = Layout::from(reader.style);
-    let mut canvas = Canvas::new(layout);
+    let mut strip = Strip::new(reader.style.into());
     let mut pieces = Pieces::default();
-    for line in text.lines() {
-        canvas.line(line.trim_end(), &mut pieces);
+    let lines: Vec<_> = text.lines().map(|line| Line::from(line.trim_end())).collect();
+    for (i, line) in lines.iter().enumerate() {
+        let is_end_clear = line.label.is_some() && lines.get(i + 1).is_none_or(|next| next.label.is_some());
+        strip.line(line, is_end_clear, &mut pieces);
     }
-    let mut drawn = Drawn { rules: rules(text, &pieces), pieces: pieces.list(), pages: Vec::new() };
-    let page_lines = (billing.max_height() - 2 * layout.margin) / layout.line;
-    let pages: Vec<_> = canvas.rows.chunks(page_lines * layout.line).collect();
-    let pictures: f64 = pages.iter().map(|rows| billing.page(rows.len() + 2 * layout.margin)).sum();
-    if pictures + billing.text(&drawn.legend()) > cost * billing.max_share() {
+    let mut drawn = Drawn { rules: rules(text, &lines, &pieces), pieces: pieces.list(), pages: Vec::new() };
+    let price = |pages: &[Page]| pages.iter().map(|page| billing.page(page)).sum::<f64>();
+    let pages = billing
+        .widths()
+        .map(|width| strip.pages(width, billing))
+        .min_by(|a, b| price(a).total_cmp(&price(b)))
+        .expect("a width");
+    if price(&pages) + billing.text(&drawn.legend()) > cost * billing.max_share() {
         return None;
     }
-    drawn.pages = pages.into_iter().map(|rows| png(rows, layout.margin)).collect();
+    drawn.pages = pages.iter().map(|page| png(page.width, &strip.pixels(page))).collect();
     Some(drawn)
 }
 
@@ -281,11 +312,42 @@ fn is_full_width_mark(c: char) -> bool {
     matches!(c, '\u{ff01}'..='\u{ff5e}')
 }
 
-fn rules(text: &str, pieces: &Pieces) -> Vec<&'static str> {
-    let mut rules = vec![
-        "A grey ¶ ends a line, and long lines wrap at the edge. Every mark belongs to the text, also the backticks \
-         around a word and a comma at the end of a line.",
-    ];
+/// A line of the text, and the number in front of it, as in a file with line numbers or in the results of a search. The
+/// number goes into a box. Before it did, most lines that Sonnet 5.6 got wrong were the line above or below the right one.
+struct Line<'a> {
+    label: Option<&'a str>,
+    text: &'a str,
+}
+
+impl<'a> From<&'a str> for Line<'a> {
+    fn from(line: &'a str) -> Self {
+        let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+        let (label, rest) = line.split_at(digits);
+        let text = match rest {
+            ":" => Some(""),
+            rest => rest.strip_prefix('|').or_else(|| rest.strip_prefix(": ")),
+        };
+        match text {
+            Some(text) if (1..=MAX_LABEL).contains(&digits) => Self { label: Some(label), text },
+            _ => Self { label: None, text: line },
+        }
+    }
+}
+
+fn rules(text: &str, lines: &[Line], pieces: &Pieces) -> Vec<&'static str> {
+    let mut rules = Vec::new();
+    if lines.iter().all(|line| line.label.is_none()) {
+        rules.push("A grey ¶ ends a line, and long lines wrap at the edge.");
+    } else {
+        rules.push(
+            "A white number on a navy box is the number at the start of a line, with the mark behind it left out. The \
+             line goes on up to the next box, also where it wraps at the edge.",
+        );
+        if lines.iter().skip(1).any(|line| line.label.is_none()) {
+            rules.push("Lines without a number end with a grey ¶.");
+        }
+    }
+    rules.push("Every mark belongs to the text, also the backticks around a word and a comma at the end of a line.");
     if text.contains(&" ".repeat(MAX_BLANKS + 1)) {
         rules.push("A white number on a green box stands for that many spaces, it is not part of the text.");
     }
@@ -293,7 +355,10 @@ fn rules(text: &str, pieces: &Pieces) -> Vec<&'static str> {
         rules.push("A grey → is a tab.");
     }
     if text.contains(is_full_width_mark) {
-        rules.push("Full-width marks (，：；（）！？) are blue, ASCII ones are black.");
+        rules.push("Full-width marks (，：；（）！？) are pink with an underline, ASCII ones are black.");
+    }
+    if text.contains(MINUS) {
+        rules.push("A long red minus is the character − (U+2212), not a hyphen.");
     }
     if !pieces.texts.is_empty() {
         rules.push(
@@ -324,38 +389,79 @@ impl Pieces {
     }
 }
 
-/// Wide text in backticks, a full-width bracket beside ASCII, an ASCII mark behind wide text or before a full-width mark
-/// (`;；` looks like `;;`), quotes in a row, and the dashes and the minus that look like a hyphen.
+/// Quotes in a row, and the dashes that look like a hyphen.
 static MISREAD: LazyLock<Regex> = LazyLock::new(|| {
-    let wide = r"\x{2e80}-\x{9fff}\x{ff00}-\x{ffef}";
-    Regex::new(&format!(
-        "`[^`]{{0,40}}[{wide}][^`]{{0,40}}`|[!-~]\\s?[（）]|[（）]\\s?[!-~]|[{wide}][,:;!?()]|[,:;!?][\\x{{ff01}}-\\x{{ff5e}}]|[`\"']{{3,}}|`[\"']|[\"']`|[\\x{{2010}}-\\x{{2015}}\\x{{2212}}]+"
-    ))
-    .expect("pattern of the misread pieces")
+    Regex::new(r#"[`"']{3,}|`["']|["']`|[\x{2010}-\x{2015}]+"#).expect("pattern of the misread pieces")
 });
+const MINUS: char = '\u{2212}';
 
-/// A canvas grows by one line of text at a time. A pixel is an index into the palette.
-struct Canvas {
-    rows: Vec<[u8; WIDTH]>,
-    x: usize,
-    /// A glyph stands at the top of its line.
+/// A character, a blank or the edge of a box.
+#[derive(Clone, Copy)]
+struct Mark {
+    /// The pixels of a glyph. Without them it is only paper.
+    bits: &'static [u8],
+    ink: u8,
+    width: usize,
+    /// What stays empty behind it, also where that no longer fits into the picture.
+    gap: usize,
+    /// Whether it stays on the line of the mark before it.
+    is_joined: bool,
+}
+
+impl Mark {
+    fn height(&self) -> usize {
+        if self.ink == PURPLE_ON_PINK {
+            ROOMY_LINE
+        } else {
+            GLYPH_HEIGHT
+        }
+    }
+}
+
+struct Row {
+    marks: Range<usize>,
+    width: usize,
+    height: usize,
+}
+
+struct Page {
+    rows: Vec<Row>,
+    width: usize,
+    height: usize,
+}
+
+/// A text as one endless line, which is broken once the width of the pictures is known.
+struct Strip {
+    marks: Vec<Mark>,
     layout: Layout,
 }
 
-impl Canvas {
+impl Strip {
     fn new(layout: Layout) -> Self {
-        Self { rows: Vec::new(), x: 0, layout }
+        Self { marks: Vec::new(), layout }
     }
 
-    fn line(&mut self, line: &str, pieces: &mut Pieces) {
+    /// `is_end_clear`: this line and the next one have a number in a box, or it is the last one. So it needs no mark at
+    /// its end.
+    fn line(&mut self, line: &Line, is_end_clear: bool, pieces: &mut Pieces) {
+        let text = line.text;
+        if let Some(label) = line.label {
+            self.boxed(label, WHITE_ON_NAVY);
+            // The box of a run of blanks comes next.
+            self.gap(if text.starts_with(&" ".repeat(MAX_BLANKS + 1)) { GAP } else { 2 });
+        }
         let mut from = 0;
-        for piece in MISREAD.find_iter(line) {
-            self.plain(&line[from..piece.start()], pieces);
+        for piece in MISREAD.find_iter(text) {
+            self.plain(&text[from..piece.start()], pieces);
             self.numbered(piece.as_str(), pieces);
             from = piece.end();
         }
-        self.plain(&line[from..], pieces);
-        self.glyph('¶', GREY);
+        self.plain(&text[from..], pieces);
+        if is_end_clear {
+            self.gap(3);
+        } else {
+            self.glyph('¶', GREY);
+        }
     }
 
     fn plain(&mut self, text: &str, pieces: &mut Pieces) {
@@ -368,7 +474,7 @@ impl Canvas {
             }
             self.blanks(std::mem::take(&mut blanks), Some(c));
             let joins = !missing.is_empty() && matches!(c, '\u{fe0f}' | '\u{200d}');
-            if joins || !(matches!(c, ' ' | '\t') || GLYPHS.places.contains_key(&(c, false))) {
+            if joins || !(matches!(c, ' ' | '\t') || GLYPHS.places.contains_key(&(c, Face::Regular))) {
                 missing.push(c);
                 continue;
             }
@@ -376,8 +482,10 @@ impl Canvas {
                 self.numbered(&std::mem::take(&mut missing), pieces);
             }
             match c {
+                ' ' => self.blanks(1, None),
                 '\t' => self.glyph('→', GREY),
-                c if is_full_width_mark(c) => self.glyph(c, BLUE),
+                MINUS => self.glyph(c, RED_ON_CREAM),
+                c if is_full_width_mark(c) => self.glyph(c, PURPLE_ON_PINK),
                 c => self.glyph(c, BLACK),
             }
         }
@@ -389,80 +497,144 @@ impl Canvas {
 
     fn blanks(&mut self, count: usize, next: Option<char>) {
         if count <= MAX_BLANKS {
-            let width = if self.layout.is_narrow { NARROW_BLANK } else { CELL };
-            for _ in 0..count {
-                self.room(width);
-                self.x += width;
-            }
+            (0..count).for_each(|_| self.push(&[], BLACK, BLANK));
             return;
         }
-        self.edge();
-        count.to_string().chars().for_each(|digit| self.glyph(digit, WHITE_ON_GREEN));
-        self.edge();
+        self.boxed(&count.to_string(), WHITE_ON_GREEN);
         if next.is_some_and(|c| c.is_ascii_digit()) {
-            self.x += GAP;
+            self.gap(GAP);
         }
     }
 
     fn numbered(&mut self, piece: &str, pieces: &mut Pieces) {
-        for c in format!("‹{}›", pieces.number(piece)).chars() {
-            self.glyph(c, RED_ON_YELLOW);
-        }
+        let start = self.marks.len();
+        format!("‹{}›", pieces.number(piece)).chars().for_each(|c| self.glyph(c, RED_ON_YELLOW));
+        self.join_from(start);
+    }
+
+    /// Digits on colored paper, with one more column of it on each side. A digit fills its cell, so without them the white
+    /// would run into the page.
+    fn boxed(&mut self, digits: &str, ink: u8) {
+        let start = self.marks.len();
+        self.push(&[], ink, 1);
+        digits.chars().for_each(|digit| self.glyph(digit, ink));
+        self.push(&[], ink, 1);
+        self.join_from(start);
+    }
+
+    /// Two halves of a number would read as two numbers.
+    fn join_from(&mut self, start: usize) {
+        self.marks[start + 1..].iter_mut().for_each(|mark| mark.is_joined = true);
     }
 
     fn glyph(&mut self, c: char, ink: u8) {
-        let paper = match ink {
-            RED_ON_YELLOW => Some(YELLOW),
-            WHITE_ON_GREEN => Some(GREEN),
-            _ => None,
+        let face = match ink {
+            RED_ON_YELLOW | WHITE_ON_GREEN => Face::Bold,
+            BLACK => self.layout.letters,
+            _ => Face::Regular,
         };
-        let bits = GLYPHS.places.get(&(c, paper.is_some())).map(|place| &GLYPHS.bits[place.clone()]);
-        let width = bits.map_or(CELL, |bits| bits.len() * 4 / GLYPH_HEIGHT);
-        let level = |x: usize, y: usize| {
-            let at = y * width + x;
-            bits.map_or(0, |bits| bits[at / 4] >> (6 - at % 4 * 2) & 3)
-        };
-        let mut columns = 0..width;
-        if self.layout.is_narrow && paper.is_none() && NARROW_MARKS.contains(c) {
-            let is_empty = |&x: &usize| (0..GLYPH_HEIGHT).all(|y| level(x, y) == 0);
-            columns.start = (0..width).take_while(is_empty).count().saturating_sub(1);
-            columns.end = width - (0..width).rev().take_while(is_empty).count().saturating_sub(1);
+        let place = GLYPHS.places.get(&(c, face)).or_else(|| GLYPHS.places.get(&(c, Face::Regular)));
+        let bits = place.map_or(&[][..], |place| &GLYPHS.bits[place.clone()]);
+        self.push(bits, ink, if bits.is_empty() { CELL } else { bits.len() * 4 / GLYPH_HEIGHT });
+    }
+
+    fn push(&mut self, bits: &'static [u8], ink: u8, width: usize) {
+        self.marks.push(Mark { bits, ink, width, gap: 0, is_joined: false });
+    }
+
+    fn gap(&mut self, width: usize) {
+        if let Some(mark) = self.marks.last_mut() {
+            mark.gap += width;
         }
-        let top = self.room(columns.len());
-        for (y, row) in self.rows[top..top + GLYPH_HEIGHT].iter_mut().enumerate() {
-            for (x, pixel) in columns.clone().zip(&mut row[self.x..]) {
-                let level = level(x, y);
-                if level > 0 {
-                    *pixel = if ink == WHITE_ON_GREEN && level > 1 { BACKGROUND } else { ink + level - 1 };
-                } else if let Some(paper) = paper.filter(|_| y < GLYPH_HEIGHT - 1) {
-                    *pixel = paper;
+    }
+
+    fn rows(&self, width: usize) -> Vec<Row> {
+        let mut rows: Vec<Row> = Vec::new();
+        let mut x = width;
+        for (i, mark) in self.marks.iter().enumerate() {
+            let joined = self.marks[i + 1..].iter().take_while(|next| next.is_joined);
+            if !mark.is_joined && x + mark.width + joined.map(|next| next.width).sum::<usize>() > width - MARGIN {
+                rows.push(Row { marks: i..i, width: 0, height: self.layout.line });
+                x = MARGIN;
+            }
+            x += mark.width;
+            let row = rows.last_mut().expect("the first mark is not joined");
+            row.marks.end = i + 1;
+            row.width = x + MARGIN;
+            row.height = row.height.max(mark.height());
+            x += mark.gap;
+        }
+        rows
+    }
+
+    /// Pictures of at most this width. One whose lines are all shorter is as wide as they need.
+    fn pages(&self, width: usize, billing: Billing) -> Vec<Page> {
+        let mut pages: Vec<Page> = Vec::new();
+        for row in self.rows(width) {
+            let row_width = row.width.next_multiple_of(billing.square());
+            match pages.last_mut().filter(|page| page.height + row.height <= billing.max_height()) {
+                Some(page) => {
+                    page.width = page.width.max(row_width);
+                    page.height += row.height;
+                    page.rows.push(row);
                 }
+                None => pages.push(Page { width: row_width, height: row.height, rows: vec![row] }),
             }
         }
-        self.x += columns.len();
+        pages
     }
 
-    /// One more pixel of the green box. A digit fills its cell, so without it the white would run into the page.
-    fn edge(&mut self) {
-        let top = self.room(1);
-        self.rows[top..top + GLYPH_HEIGHT - 1].iter_mut().for_each(|row| row[self.x] = GREEN);
-        self.x += 1;
-    }
-
-    /// The top of the row where the next `width` pixels go, which is a new one when they do not fit any more.
-    fn room(&mut self, width: usize) -> usize {
-        if self.rows.is_empty() || self.x + width > WIDTH - MARGIN {
-            self.rows.resize(self.rows.len() + self.layout.line, [BACKGROUND; WIDTH]);
-            self.x = MARGIN;
+    /// A pixel is an index into the palette.
+    fn pixels(&self, page: &Page) -> Vec<u8> {
+        let mut pixels = vec![BLACK; page.width * page.height];
+        let mut top = 0;
+        for row in &page.rows {
+            let mut x = MARGIN;
+            for mark in &self.marks[row.marks.clone()] {
+                let mut lines =
+                    pixels[top * page.width..].chunks_mut(page.width).map(|line| &mut line[x..][..mark.width]);
+                for (y, line) in lines.by_ref().take(GLYPH_HEIGHT).enumerate() {
+                    for (at, pixel) in (y * mark.width..).zip(line) {
+                        let level = mark.bits.get(at / 4).map_or(0, |bits| bits >> (6 - at % 4 * 2) & 3);
+                        if level > 0 || y < paper_height(mark.ink) {
+                            *pixel = mark.ink + level;
+                        }
+                    }
+                }
+                if mark.ink == PURPLE_ON_PINK {
+                    lines.next().expect("a solid row").fill(UNDERLINE);
+                    lines.next().expect("a dotted row").iter_mut().step_by(2).for_each(|pixel| *pixel = UNDERLINE + 1);
+                }
+                x += mark.width + mark.gap;
+            }
+            top += row.height;
         }
-        self.rows.len() - self.layout.line
+        pixels
     }
+}
+
+/// How many rows of a line the paper of an ink colors. White paper is there already.
+fn paper_height(ink: u8) -> usize {
+    match ink {
+        RED_ON_YELLOW | WHITE_ON_GREEN => GLYPH_HEIGHT - 1,
+        BLACK | GREY => 0,
+        _ => GLYPH_HEIGHT,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Face {
+    Regular,
+    Bold,
+    /// 7 pixels wide. Only the ASCII characters have it that are hard to take for another one.
+    Narrow,
+    /// The same at 6 pixels.
+    Narrowest,
 }
 
 struct Glyphs {
     bits: Vec<u8>,
-    /// By character and whether it is bold.
-    places: HashMap<(char, bool), Range<usize>>,
+    places: HashMap<(char, Face), Range<usize>>,
 }
 
 /// `scripts/fonts/glyphs.py` writes the file and says what is in it.
@@ -474,32 +646,37 @@ static GLYPHS: LazyLock<Glyphs> = LazyLock::new(|| {
     let mut at = 0;
     while at < bits.len() {
         let head = u32::from_le_bytes(bits[at..at + 4].try_into().expect("four bytes"));
-        let char = char::from_u32(head & 0x3fff_ffff).expect("a character");
-        let size = if head & 1 << 30 == 0 { GLYPH_HEIGHT * 2 } else { GLYPH_HEIGHT * 4 };
-        places.insert((char, head >> 31 == 1), at + 4..at + 4 + size);
+        let char = char::from_u32(head & 0x0fff_ffff).expect("a character");
+        let (face, width) = match head >> 28 {
+            0b1000 => (Face::Bold, CELL),
+            0b0100 => (Face::Regular, 2 * CELL),
+            0b0010 => (Face::Narrowest, 6),
+            0b0001 => (Face::Narrow, 7),
+            _ => (Face::Regular, CELL),
+        };
+        let size = (GLYPH_HEIGHT * width).div_ceil(4);
+        places.insert((char, face), at + 4..at + 4 + size);
         at += 4 + size;
     }
     Glyphs { bits, places }
 });
 
-fn png(rows: &[[u8; WIDTH]], margin: usize) -> Vec<u8> {
-    let height = rows.len() + 2 * margin;
-    let blank = [BACKGROUND; WIDTH];
-    let margin = || std::iter::repeat_n(&blank, margin);
-    let mut pixels = Vec::with_capacity(height * (WIDTH / 2 + 1));
-    for row in margin().chain(rows).chain(margin()) {
-        pixels.push(0);
-        pixels.extend(row.chunks(2).map(|pair| pair[0] << 4 | pair[1]));
+fn png(width: usize, pixels: &[u8]) -> Vec<u8> {
+    let height = pixels.len() / width;
+    let mut lines = Vec::with_capacity(height * (width + 1));
+    for line in pixels.chunks(width) {
+        lines.push(0);
+        lines.extend(line);
     }
     let mut packed = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
-    packed.write_all(&pixels).expect("memory takes every write");
+    packed.write_all(&lines).expect("memory takes every write");
     let packed = packed.finish().expect("memory takes every write");
 
     let mut header = Vec::new();
-    header.extend((WIDTH as u32).to_be_bytes());
+    header.extend((width as u32).to_be_bytes());
     header.extend((height as u32).to_be_bytes());
-    // 4 bits for each pixel, which is an index into the palette.
-    header.extend([4, 3, 0, 0, 0]);
+    // 8 bits for each pixel, which is an index into the palette.
+    header.extend([8, 3, 0, 0, 0]);
     let mut file = b"\x89PNG\r\n\x1a\n".to_vec();
     for (name, data) in [(b"IHDR", &header), (b"PLTE", &palette()), (b"IDAT", &packed), (b"IEND", &Vec::new())] {
         file.extend((data.len() as u32).to_be_bytes());
@@ -513,19 +690,15 @@ fn png(rows: &[[u8; WIDTH]], margin: usize) -> Vec<u8> {
     file
 }
 
-/// The background, three shades of each ink, the yellow behind the numbers of the pieces, and the green behind the
-/// numbers of blanks.
 fn palette() -> Vec<u8> {
-    const WHITE: [u32; 3] = [255; 3];
-    const MARKED: [u32; 3] = [255, 232, 120];
-    let inks = [(WHITE, [0; 3]), (WHITE, [0, 60, 230]), (WHITE, [150; 3]), (MARKED, [200, 0, 0])];
-    let mut colors = WHITE.to_vec();
-    for (paper, ink) in inks {
-        colors.extend((1..=3).flat_map(|level| (0..3).map(move |i| (paper[i] * (3 - level) + ink[i] * level) / 3)));
+    let mut colors = Vec::new();
+    for (paper, ink) in COLORS {
+        colors.extend((0..=3).flat_map(|level| (0..3).map(move |i| (paper[i] * (3 - level) + ink[i] * level) / 3)));
     }
-    colors.extend(MARKED);
-    colors.extend([110, 170, 140, 0, 110, 60]);
-    colors.into_iter().map(|value| value as u8).collect()
+    // The digits on green are bold. Their edges are lighter, and the rest is all white.
+    let green = usize::from(WHITE_ON_GREEN + 1) * 3;
+    colors.splice(green..green + 6, [110, 170, 140, 255, 255, 255]);
+    colors.into_iter().map(|value| value as u8).chain(UNDERLINES.into_iter().flatten()).collect()
 }
 
 #[cfg(test)]

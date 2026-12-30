@@ -17,12 +17,11 @@ fn a_large_text_becomes_pages_and_a_short_one_stays_text() {
     let line = "    let range_text = &before_text[range_start..line_offsets[hunk.end]];\n";
     assert!(draw(&line.repeat(12), CLAUDE).is_none());
     let drawn = draw(&line.repeat(300), CLAUDE).unwrap();
-    assert_eq!(drawn.pages.len(), 3);
     let (width, height, raw) = pixels(&drawn.pages[0]);
-    assert_eq!((width, height, raw.len()), (1568, 722, 722 * 785));
-    let (_, last, _) = pixels(&drawn.pages[2]);
-    assert!(last < 722, "the last page ends below its text");
-    assert!(!drawn.legend().contains('‹') && !drawn.legend().contains("blue") && !drawn.legend().contains("tab"));
+    assert_eq!((width % 28, height, raw.len()), (0, 728, 728 * (width + 1)));
+    let (_, last, _) = pixels(drawn.pages.last().unwrap());
+    assert!(last < 728, "the last page ends below its text");
+    assert!(!drawn.legend().contains('‹') && !drawn.legend().contains("pink") && !drawn.legend().contains("tab"));
 }
 
 #[test]
@@ -30,30 +29,56 @@ fn no_line_of_gpt_lies_across_two_of_its_squares() {
     let line = "    let range_text = &before_text[range_start..line_offsets[hunk.end]];\n";
     let drawn = draw(&line.repeat(300), Reader::new("gpt-6.3-astra", None)).unwrap();
     let (width, height, raw) = pixels(&drawn.pages[0]);
-    assert_eq!((width, height), (1568, 23 * 32));
-    let is_blank = |y: usize| raw[y * 785..][1..785].iter().all(|&pair| pair == 0);
+    assert_eq!((width % 32, height), (0, 23 * 32));
+    let is_blank = |y: usize| raw[y * (width + 1)..][1..=width].iter().all(|&pixel| pixel == 0);
     assert!((0..height).filter(|y| y % 16 > 13).all(is_blank));
     assert!((0..height / 16).all(|line| (0..14).any(|y| !is_blank(line * 16 + y))));
 }
 
 #[test]
 fn what_is_easy_to_misread_goes_along_as_text() {
-    let text =
-        "开关 `自动记错笔记` 已打开，见 config（默认）；完成 😀👍 然后, 结束 ``` −0.66 写作 ;；出现\n".repeat(80);
+    let text = "开关 `自动记错笔记` 已打开，见 config（默认）；完成 😀👍 然后, 结束 ``` 写作 — 出现\n".repeat(80);
     let legend = draw(&text, CLAUDE).unwrap().legend();
-    for piece in ["‹1›`自动记错笔记`\n", "›g（\n", "›😀👍\n", "›后,\n", "›```\n", "›−", "›;；"]
-    {
+    for piece in ["\n‹1›😀👍\n", "\n‹2›```\n", "\n‹3›—"] {
         assert!(legend.contains(piece), "{piece} in {legend}");
     }
-    assert_eq!(legend.matches("自动记错笔记").count(), 1, "equal pieces have one number");
-    assert!(legend.contains("are blue"));
+    assert!(!legend.contains("‹4›"), "equal pieces have one number, and the rest is only in the picture");
 }
 
-/// Where a line ends, with its end mark.
-fn end_of(line: &str, style: PictureStyle) -> usize {
-    let mut canvas = Canvas::new(style.into());
-    canvas.line(line, &mut Pieces::default());
-    canvas.x
+/// The ink of the first line of a text, from its first to its last row.
+fn first_line(text: &str) -> Vec<Vec<u8>> {
+    let strip = strip(text, CLAUDE);
+    let page = &strip.pages(MAX_WIDTH, Billing::Claude)[0];
+    strip.pixels(page).chunks(page.width).take(page.rows[0].height).map(<[u8]>::to_vec).collect()
+}
+
+#[test]
+fn marks_that_look_like_ascii_ones_stand_out() {
+    let is_in = |row: &[u8], ink: u8| row.iter().any(|&pixel| (ink..ink + 4).contains(&pixel));
+    let mark = first_line("a，b");
+    assert_eq!(mark.len(), ROOMY_LINE, "the line below the mark needs room");
+    assert!(mark[..GLYPH_HEIGHT].iter().all(|row| is_in(row, PURPLE_ON_PINK)));
+    let count = |row: &[u8], color: u8| row.iter().filter(|&&pixel| pixel == color).count();
+    assert_eq!([count(&mark[14], UNDERLINE), count(&mark[15], UNDERLINE + 1)], [16, 8]);
+    assert_eq!(first_line("a,b").len(), GLYPH_HEIGHT);
+
+    let minus = first_line("−0.5");
+    assert!(minus.iter().all(|row| is_in(row, RED_ON_CREAM)));
+    assert_eq!(count(&minus[6], RED_ON_CREAM + 3), 12, "it is longer than a hyphen");
+
+    let legend = draw(&"开关已打开，温度是 −0.66 度\n".repeat(80), CLAUDE).unwrap().legend();
+    assert!(legend.contains("are pink with an underline") && legend.contains("A long red minus"), "{legend}");
+}
+
+fn strip(line: &str, reader: Reader) -> Strip {
+    let mut strip = Strip::new(reader.style.into());
+    strip.line(&line.into(), false, &mut Pieces::default());
+    strip
+}
+
+/// How much room a line takes, with its end mark.
+fn length(line: &str, reader: Reader) -> usize {
+    strip(line, reader).marks.iter().map(|mark| mark.width + mark.gap).sum()
 }
 
 #[test]
@@ -65,38 +90,116 @@ fn a_model_gets_its_usual_style_unless_the_user_chose_another() {
 }
 
 #[test]
-fn the_styles_give_the_same_letters_more_or_less_room() {
-    let room = |line: &str, style| end_of(line, style) - end_of("", style);
-    for style in [PictureStyle::Roomy, PictureStyle::Standard, PictureStyle::Compact] {
-        assert_eq!(room("hash42", style), 6 * CELL, "{style:?}");
+fn the_styles_give_letters_and_lines_more_or_less_room() {
+    let reader = |style| Reader::new("claude-opus-5-6", Some(style));
+    let room = |line: &str, style| length(line, reader(style)) - length("", reader(style));
+    for (style, width) in [(PictureStyle::Roomy, 7), (PictureStyle::Standard, 7), (PictureStyle::Compact, 6)] {
+        assert_eq!(room("abc", style), 3 * width, "{style:?}");
+        assert_eq!(room("Il1O0{;}", style), 8 * CELL, "{style:?}: these are easy to take for each other");
+        assert_eq!(room("a b", style), 2 * width + BLANK, "{style:?}");
+        assert_eq!(room("中文", style), 4 * CELL, "{style:?}");
     }
-    let call = "a.b(c, d);";
-    assert_eq!(room(call, PictureStyle::Roomy), room(call, PictureStyle::Standard));
-    assert_eq!(room("a b", PictureStyle::Compact), 2 * CELL + NARROW_BLANK);
-    for mark in ".,:;!|)]}`'\"".chars() {
-        assert!(room(&mark.to_string(), PictureStyle::Compact) < CELL, "{mark}");
-    }
-
     let code = "    let range_text = &before_text[range_start..line_offsets[hunk.end]];\n".repeat(300);
-    let height = |style| {
-        let pages = draw(&code, Reader::new("claude-opus-5-6", Some(style))).unwrap().pages;
-        assert!(pages.iter().all(|page| pixels(page).1 <= 728), "{style:?}");
-        pages.iter().map(|page| pixels(page).1).sum::<usize>()
+    let area = |style| {
+        let pages = draw(&code, reader(style)).unwrap().pages;
+        let sizes = pages.iter().map(|page| pixels(page));
+        sizes.map(|(width, height, _)| if height > 728 { panic!("{style:?}") } else { width * height }).sum::<usize>()
     };
-    let [roomy, standard, compact] = [PictureStyle::Roomy, PictureStyle::Standard, PictureStyle::Compact].map(height);
+    let [roomy, standard, compact] = [PictureStyle::Roomy, PictureStyle::Standard, PictureStyle::Compact].map(area);
     assert!(compact < standard && standard < roomy, "{compact} {standard} {roomy}");
 }
 
 #[test]
 fn a_long_run_of_blanks_takes_the_place_of_its_length() {
-    let end = |line: &str| end_of(line, PictureStyle::Standard);
-    assert_eq!(["a  b", "a   b", "a            b"].map(|line| (end(line) - MARGIN) / CELL - 1), [4, 3, 4]);
-    assert_eq!(end("a   7"), end("a   b") + GAP, "beside it, the length would look like a part of the 7");
+    let room = |line: &str| length(line, CLAUDE) - length("ab", CLAUDE);
+    assert_eq!(["a  b", "a   b", "a            b"].map(room), [2 * BLANK, CELL + 2, 2 * CELL + 2]);
+    // An 8 has no narrow glyph.
+    assert_eq!(length("a   8", CLAUDE), length("a   Q", CLAUDE) + GAP, "the length would look like a part of the 8");
     let rule = "stands for that many spaces";
     let code = "if a {\n            b();\n}\n".repeat(200);
     assert!(draw(&code, CLAUDE).unwrap().legend().contains(rule));
     let flat = "let range = before[start..end]; // the hunk\n".repeat(200);
     assert!(!draw(&flat, CLAUDE).unwrap().legend().contains(rule));
+}
+
+#[test]
+fn a_number_at_the_start_of_a_line_gets_a_box() {
+    let label = |line| Line::from(line).label;
+    for line in ["105:     let at = 1;", "105|    let at = 1;", "105:", "105|"] {
+        assert_eq!(label(line), Some("105"), "{line}");
+    }
+    for line in ["", "105", "105 files", "10:42 started", "src/a.rs:105: let", " 105: x", "1766000000000: x"] {
+        assert_eq!(label(line), None, "{line}");
+        assert_eq!(Line::from(line).text, line);
+    }
+
+    let legend = |text: String| draw(&text, CLAUDE).unwrap().legend();
+    let numbered = legend((1..200).map(|i| format!("{i}: let range = before[start..end]; // the hunk\n")).collect());
+    assert!(numbered.contains("navy box") && !numbered.contains('¶'));
+    let mixed =
+        legend((1..100).map(|i| format!("{i}: let range = before[start..end];\nthe hunk of a file\n")).collect());
+    assert!(mixed.contains("navy box") && mixed.contains("Lines without a number end with a grey ¶."));
+    let plain = legend("let range = before[start..end]; // the hunk\n".repeat(200));
+    assert!(!plain.contains("navy box") && plain.contains("A grey ¶ ends a line"));
+
+    // White digits on navy fill the start of each line, and the last column of the box is still navy.
+    let drawn = draw(&"105: let range = before[start..end]; // the hunk\n".repeat(200), CLAUDE).unwrap();
+    let (page_width, _, raw) = pixels(&drawn.pages[0]);
+    let row = &raw[(page_width + 1) * 5 + 1..][MARGIN..];
+    let width = 3 * CELL + 2;
+    assert!(row[..width].iter().all(|&pixel| pixel >= WHITE_ON_NAVY) && row[width - 1] == WHITE_ON_NAVY);
+    assert_eq!(row[width], 0);
+}
+
+#[test]
+fn an_empty_line_between_numbered_ones_has_an_end_mark() {
+    let text =
+        |between: &str| format!("1: let range = before[start..end];\n{between}2: the hunk of a file\n").repeat(100);
+    let legend = draw(&text("\n"), CLAUDE).unwrap().legend();
+    assert!(legend.contains("Lines without a number end with a grey ¶."));
+    let greys = |text: String| {
+        let pages = draw(&text, CLAUDE).unwrap().pages;
+        pages.iter().flat_map(|page| pixels(page).2).filter(|pixel| (GREY + 1..GREY + 4).contains(pixel)).count()
+    };
+    assert_eq!(greys(text("")), 0);
+    assert!(greys(text("\n")) > 0);
+}
+
+#[test]
+fn a_number_in_a_box_is_never_split_at_the_edge() {
+    let width = MAX_WIDTH;
+    for boxed in ["            b", "```"] {
+        for free in 0..2 {
+            // An `O` has no narrow glyph.
+            let line = format!("{}{boxed}", "O".repeat((width - 2 * MARGIN) / CELL - free));
+            let strip = strip(&line, CLAUDE);
+            let rows = strip.rows(width);
+            let is_colored = |row: &Row| strip.marks[row.marks.clone()].iter().any(|mark| mark.ink >= RED_ON_YELLOW);
+            assert_eq!([&rows[0], &rows[1]].map(is_colored), [false, true], "{boxed:?} with {free} cells left");
+            assert!(rows.iter().all(|row| row.width <= width));
+        }
+    }
+}
+
+#[test]
+fn a_picture_is_as_wide_as_it_is_cheapest() {
+    let line = "    let range_text = &before_text[range_start..line_offsets[hunk.end]];\n";
+    for model in ["claude-opus-5-6", "gpt-6.3-astra"] {
+        let reader = Reader::new(model, None);
+        let mut strip = Strip::new(reader.style.into());
+        (0..100).for_each(|_| strip.line(&line.into(), false, &mut Pieces::default()));
+        let price =
+            |width| strip.pages(width, reader.billing).iter().map(|page| reader.billing.page(page)).sum::<f64>();
+        let drawn = draw(&line.repeat(100), reader).unwrap();
+        let paid: f64 = drawn
+            .pages
+            .iter()
+            .map(|page| pixels(page))
+            .map(|(width, height, _)| reader.billing.page(&Page { rows: Vec::new(), width, height }))
+            .sum();
+        assert!(reader.billing.widths().all(|width| width <= MAX_WIDTH && price(width) >= paid), "{model}");
+        assert!(price(MAX_WIDTH) > paid, "{model}: its last picture would be mostly empty");
+    }
 }
 
 #[test]
@@ -132,14 +235,14 @@ fn each_model_counts_in_its_own_way() {
     ] {
         assert_eq!(Billing::of(model), billing);
     }
-    let page = |billing: Billing| billing.page(728).ceil();
+    let page = |billing: Billing| billing.page(&Page { rows: Vec::new(), width: 1568, height: 728 }).ceil();
     assert_eq!([Billing::Claude, Billing::Gpt, Billing::Gemini].map(page), [1456.0, 1353.0, 1120.0]);
 
     let drawn =
         |text: &str| ["claude", "gpt", "gemini", "qwen"].map(|model| draw(text, Reader::new(model, None)).is_some());
     let code = "    let range_text = &before_text[range_start..line_offsets[hunk.end]];\n";
     assert_eq!(drawn(&code.repeat(60)), [true, true, false, false], "a short page costs Gemini as much as a full one");
-    assert_eq!(drawn(&code.repeat(300)), [true, true, true, false]);
+    assert_eq!(drawn(&code.repeat(300)), [true; 4]);
     assert_eq!(drawn(&"把大段文字画成图片可以省下很多输入。".repeat(900)), [true; 4]);
 }
 
@@ -147,9 +250,13 @@ fn each_model_counts_in_its_own_way() {
 fn every_common_character_has_a_glyph() {
     for c in "azAZ09~|\u{b6}→─├│…“”，。；：（）！？、《》中文繁體鍵盤かな‹›".chars()
     {
-        assert!(GLYPHS.places.contains_key(&(c, false)), "{c}");
+        assert!(GLYPHS.places.contains_key(&(c, Face::Regular)), "{c}");
     }
-    assert!("‹›0123456789".chars().all(|c| GLYPHS.places.contains_key(&(c, true))));
+    assert!("‹›0123456789".chars().all(|c| GLYPHS.places.contains_key(&(c, Face::Bold))));
+    assert!(('!'..='~').all(|c| GLYPHS.places.contains_key(&(c, Face::Regular))));
+    for face in [Face::Narrow, Face::Narrowest] {
+        assert!("aekz347~_".chars().all(|c| GLYPHS.places.contains_key(&(c, face))));
+    }
 }
 
 /// Writes the pictures of a file, to look at them: TEXT_PICTURE_IN=code.txt TEXT_PICTURE_OUT=folder/code

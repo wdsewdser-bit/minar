@@ -272,12 +272,10 @@ fn sheet(kind: Kind, text: &str, reader: Reader) -> Option<Arc<Sheet>> {
         Kind::Program => super::draw_program(text, reader).map(|drawn| (drawn, "")),
     };
     let sheet = drawn.map(|(Drawn { rules, pieces, pages }, notes)| {
-        let page = |png: Vec<u8>| Page {
-            blob: BlobRef::from_bytes(&png, "image/png"),
-            width: super::WIDTH as u32,
+        let page = |png: Vec<u8>| {
             // The header of a PNG file.
-            height: u32::from_be_bytes(png[20..24].try_into().expect("four bytes")),
-            png: Arc::new(png),
+            let side = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().expect("four bytes"));
+            Page { blob: BlobRef::from_bytes(&png, "image/png"), width: side(16), height: side(20), png: Arc::new(png) }
         };
         Arc::new(Sheet { rules, pieces, notes: notes.to_owned(), pages: pages.into_iter().map(page).collect() })
     });

@@ -585,15 +585,15 @@ export const settings = {
   "Own programs as pictures": "写过的程序也画成图片",
   "With large texts as pictures, the long programs that the chosen models write are also drawn, above what they printed, before the next request reads them. On a Claude subscription this needs the context window to change within a turn.":
     "开启“大段文字画成图片”后，所选模型写的长程序也会在下一次请求读到它之前画成图片，放在运行输出的上方。Claude 订阅通道还需要开启轮内换窗。",
-  "Opus 5.6 and Sonnet 5.6 read the pictures reliably, GPT-6.3 Astra a little less so. Others may mix up lines and digits, so choose them only to try it. Each model can have its own style. Roomy has more space between the lines, which GPT needs. Compact costs less, but about twice as many lines are misread. Automatic is roomy for GPT and standard for the others.":
-    "Opus 5.6 和 Sonnet 5.6 读图可靠，GPT-6.3 Astra 稍差一些。其他模型可能看串行、认错数字，只建议试用时勾选。每个模型可以单独选画法：“宽松”行距更大，GPT 需要它；“紧凑”更便宜，但看错的行约多一倍；“自动”是 GPT 用宽松，其他模型用标准。",
+  "Opus 5.6 and Sonnet 5.6 read the pictures reliably, GPT-6.3 Astra a little less so. Others may mix up lines and digits, so choose them only to try it. Each model can have its own style. Roomy has more space between the lines, which GPT needs. Compact costs less: it suits Sonnet, but Opus and GPT misread about twice as many lines. Automatic is roomy for GPT and standard for the others.":
+    "Opus 5.6 和 Sonnet 5.6 读图可靠，GPT-6.3 Astra 稍差一些。其他模型可能看串行、认错数字，只建议试用时勾选。每个模型可以单独选画法：“宽松”行距更大，GPT 需要它；“紧凑”更便宜，适合 Sonnet，但 Opus 和 GPT 看错的行约多一倍；“自动”是 GPT 用宽松，其他模型用标准。",
   "Style of the pictures": "图片的画法",
   "Style of the pictures for {model}": "{model} 的图片画法",
   Roomy: "宽松",
-  "12% larger": "图大 12%",
+  "15% larger": "图大 15%",
   Standard: "标准",
   Compact: "紧凑",
-  "12% smaller": "图小 12%",
+  "8% smaller": "图小 8%",
   "text_picture_models text_picture_styles text_pictures style roomy standard compact":
     "text_picture_models text_picture_styles text_pictures 图片 画法 宽松 标准 紧凑",
   Lead: "组长",

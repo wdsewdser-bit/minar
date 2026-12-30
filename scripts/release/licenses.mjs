@@ -85,9 +85,16 @@ function webPackages(root) {
 
 /** The characters of the pictures that Minar draws. */
 function glyphs(root) {
-  const source = "https://github.com/microsoft/cascadia-code, https://github.com/notofonts/noto-cjk";
+  const source =
+    "https://github.com/microsoft/cascadia-code, https://github.com/notofonts/noto-cjk, https://github.com/liberationfonts/liberation-fonts";
   const dir = join(root, "crates/server/src/text_picture");
-  return { name: "Cascadia Mono and Noto Sans SC", version: "bitmaps", license: "OFL-1.1", source, dir };
+  return {
+    name: "Cascadia Mono, Noto Sans SC and Liberation Mono",
+    version: "bitmaps",
+    license: "OFL-1.1",
+    source,
+    dir,
+  };
 }
 
 /** One list of all packages, then every licence text once, with the packages that it belongs to. */

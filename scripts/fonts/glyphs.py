@@ -1,8 +1,9 @@
-"""Writes crates/server/src/text_picture/glyphs.bin: the characters that Minar can draw, from two fonts under the OFL.
+"""Writes crates/server/src/text_picture/glyphs.bin: the characters that Minar can draw, from three fonts under the OFL.
 
-Usage: python scripts/fonts/glyphs.py CascadiaMono.ttf NotoSansSC-VF.ttf
-Needs Pillow and fontTools. A record is the code point (u32, little endian; bit 31: bold, bit 30: 16 pixels wide, not 8)
-and 14 rows of pixels with 2 bits each. The file is one zlib stream of records.
+Usage: python scripts/fonts/glyphs.py CascadiaMono.ttf NotoSansSC-VF.ttf LiberationMono-Regular.ttf
+Needs Pillow and fontTools. A record is the code point (u32, little endian; bit 31: bold, bit 30: 16 pixels wide,
+bit 29: 6 pixels wide, bit 28: 7 pixels wide, not 8) and 14 rows of pixels with 2 bits each, filled up to a whole byte. The file is one zlib stream of
+records.
 """
 
 import struct
@@ -14,6 +15,8 @@ from fontTools.ttLib import TTFont
 from PIL import Image, ImageDraw, ImageFont
 
 HEIGHT = 14
+# The ASCII characters that are easy to take for another one. They have no narrow glyph.
+ALIKE = set("Il1jJOo0QqS5B8Z2G6g9-/\\.[]{}()\"';:|,<>%$#@=+*`!?")
 
 
 def font(path, size, weight):
@@ -22,13 +25,31 @@ def font(path, size, weight):
     return face
 
 
+def pack(pixels):
+    pixels = [*pixels, *[0] * (-len(pixels) % 4)]
+    return bytes(a << 6 | b << 4 | c << 2 | d for a, b, c, d in zip(*[iter(pixels)] * 4))
+
+
+def narrow(face, char, width):
+    """An ASCII character at 13 pixels, pressed to a width. Cascadia Mono gets hard to read when it is narrow."""
+    image = Image.new("L", (22, 22))
+    ImageDraw.Draw(image).text((2, 14), char, font=face, anchor="ls", fill=255)
+    left, top, right, bottom = image.getbbox()
+    cell = (min(2, left), min(3, top), max(2 + round(face.getlength("0")), right), max(17, bottom))
+    image = image.crop(cell).resize((width, HEIGHT), Image.Resampling.LANCZOS)
+    return [round(v * 3 / 255) for v in image.tobytes()]
+
+
 def main():
-    mono_path, han_path = sys.argv[1:3]
+    mono_path, han_path, narrow_path = sys.argv[1:4]
     mono, bold, han = font(mono_path, 13, 400), font(mono_path, 13, 700), font(han_path, 14, 450)
     in_mono = set(TTFont(mono_path).getBestCmap())
     in_han = set(TTFont(han_path).getBestCmap())
 
     def bitmap(char, use_bold):
+        if char == "\u2212":
+            # Twice as long as a hyphen.
+            return 16, [3 if 6 <= y < 8 and 2 <= x < 14 else 0 for y in range(HEIGHT) for x in range(16)]
         if ord(char) in in_mono and mono.getlength(char) <= 9:
             face, width, left, base = bold if use_bold else mono, 8, 0, 11
         elif ord(char) in in_han and han.getlength(char) >= 12:
@@ -60,10 +81,14 @@ def main():
             continue
         width, pixels = drawn
         records += struct.pack("<I", code | use_bold << 31 | (width == 16) << 30)
-        for i in range(0, len(pixels), 4):
-            a, b, c, d = pixels[i : i + 4]
-            records.append(a << 6 | b << 4 | c << 2 | d)
+        records += pack(pixels)
         count += 1
+    narrow_face = ImageFont.truetype(narrow_path, 13)
+    for flag, width in ((1 << 29, 6), (1 << 28, 7)):
+        for code in range(0x21, 0x7F):
+            if chr(code) not in ALIKE:
+                records += struct.pack("<I", code | flag) + pack(narrow(narrow_face, chr(code), width))
+                count += 1
     target = Path(__file__).parents[2] / "crates/server/src/text_picture/glyphs.bin"
     target.write_bytes(zlib.compress(bytes(records), 9))
     print(count, "characters,", target.stat().st_size, "bytes")

@@ -298,9 +298,9 @@ function RoutingCard(props: CardProps) {
 
 const PICTURE_STYLES: SelectOption[] = [
   { value: "auto", label: t("Automatic") },
-  { value: "roomy", label: t("Roomy"), hint: t("12% larger") },
+  { value: "roomy", label: t("Roomy"), hint: t("15% larger") },
   { value: "standard", label: t("Standard") },
-  { value: "compact", label: t("Compact"), hint: t("12% smaller") },
+  { value: "compact", label: t("Compact"), hint: t("8% smaller") },
 ];
 
 /** The models that get large texts as pictures, on every channel, and how the pictures are drawn for each of them. */
@@ -329,7 +329,7 @@ function PictureModels(props: { features: FeatureDraft; models: ModelPoolItem[] 
       stack
       title={t("Models that get pictures")}
       desc={t(
-        "Opus 5.6 and Sonnet 5.6 read the pictures reliably, GPT-6.3 Astra a little less so. Others may mix up lines and digits, so choose them only to try it. Each model can have its own style. Roomy has more space between the lines, which GPT needs. Compact costs less, but about twice as many lines are misread. Automatic is roomy for GPT and standard for the others.",
+        "Opus 5.6 and Sonnet 5.6 read the pictures reliably, GPT-6.3 Astra a little less so. Others may mix up lines and digits, so choose them only to try it. Each model can have its own style. Roomy has more space between the lines, which GPT needs. Compact costs less: it suits Sonnet, but Opus and GPT misread about twice as many lines. Automatic is roomy for GPT and standard for the others.",
       )}
     >
       <div class="settings-checks" role="group" aria-label={t("Models that get pictures")}>
