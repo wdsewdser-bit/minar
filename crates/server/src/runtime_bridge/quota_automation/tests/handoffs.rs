@@ -497,8 +497,14 @@ async fn persistent_quota_only_an_acknowledged_ultra_root_wrap_allows_the_bounda
     f.shutdown().await;
 }
 
-/// Persistent run bound to a full account; returns (quota_notice rows, wait reset) after one tick.
-async fn credits_persistent_tick(fallback: bool, credits: bool, alternate: bool, switch: bool) -> (i64, Option<i64>) {
+/// Persistent run bound to an account with little or no quota left; returns (quota_notice rows, wait reset) after one tick.
+async fn credits_persistent_tick(
+    used: u8,
+    fallback: bool,
+    credits: bool,
+    alternate: bool,
+    switch: bool,
+) -> (i64, Option<i64>) {
     let f = Fixture::new();
     let rt = &f.service;
     let reg = rt.registry.clone();
@@ -514,7 +520,7 @@ async fn credits_persistent_tick(fallback: bool, credits: bool, alternate: bool,
     reg.chatgpt.test_quota().lock().unwrap().observe_usage(
         &json!({
             "credits":{"has_credits":credits,"unlimited":false,"balance":"5"},
-            "rate_limit":{"primary_window":{"used_percent":100,"limit_window_seconds":18000,"reset_at":reset/1000}}
+            "rate_limit":{"primary_window":{"used_percent":used,"limit_window_seconds":18000,"reset_at":reset/1000}}
         }),
         now,
     );
@@ -535,15 +541,17 @@ async fn credits_persistent_tick(fallback: bool, credits: bool, alternate: bool,
 }
 
 #[harness_fixture_test::test]
-async fn persistent_run_on_credits_stays_until_subscription_recovers() {
-    // Switch off: a full account stops the run exactly as before, credits or not.
-    assert_eq!(credits_persistent_tick(false, true, false, false).await.0, 1);
-    // Switch on, credits, no subscription account with quota: keep running on credits.
-    assert_eq!(credits_persistent_tick(true, true, false, false).await, (0, None));
-    // Switch on but credits unknown/none: the run stops.
-    assert_eq!(credits_persistent_tick(true, false, false, false).await.0, 1);
-    // Switch on, on credits, a subscription account recovered: wrap up for a switch-back.
-    let (rows, wait) = credits_persistent_tick(true, true, true, true).await;
-    assert_eq!(rows, 1);
-    assert!(wait.is_some());
+async fn persistent_run_with_credits_stays_until_a_subscription_has_quota() {
+    // At the threshold, before any credit is used, and when the quota is used up.
+    for used in [91, 100] {
+        let tick =
+            |fallback, credits, alternate, switch| credits_persistent_tick(used, fallback, credits, alternate, switch);
+        assert_eq!(tick(false, true, false, false).await.0, 1, "{used}: without the switch, credits change nothing");
+        assert_eq!(tick(true, false, false, false).await.0, 1, "{used}: without credits the run stops");
+        assert_eq!(tick(true, true, false, false).await, (0, None), "{used}: the run goes on with credits");
+        assert_eq!(tick(true, true, true, false).await, (0, None), "{used}: the other account has too little quota");
+        let (rows, wait) = tick(true, true, true, true).await;
+        assert_eq!(rows, 1, "{used}: the run moves to a subscription account");
+        assert!(wait.is_some());
+    }
 }

@@ -58,6 +58,16 @@ impl ChatGptSession {
         accounts.active().is_some_and(|a| Self::on_credits(&accounts, a, now))
     }
 
+    /// Work goes on without a break when the quota of the active account ends: the switch is on, and it has credits.
+    pub fn active_can_go_on_with_credits(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        if self.test_account.lock().unwrap().is_some() {
+            return self.test_has_credits();
+        }
+        let accounts = self.accounts.lock().unwrap();
+        accounts.credits_fallback && accounts.active().is_some_and(|a| a.credits_ok(quota_now_ms()))
+    }
+
     /// On credits and a subscription account has quota again: a persistent run should wrap up and switch back.
     pub fn credits_switch_back_ready(&self) -> bool {
         #[cfg(feature = "test-support")]
@@ -72,11 +82,14 @@ impl ChatGptSession {
     }
 
     #[cfg(feature = "test-support")]
-    fn test_on_credits(&self) -> bool {
+    fn test_has_credits(&self) -> bool {
         let quota = self.test_quota.lock().unwrap();
-        self.accounts.lock().unwrap().credits_fallback
-            && quota.credits.as_ref().is_some_and(|c| c.usable())
-            && quota.windows.iter().any(|w| w.used_percent >= 100.0)
+        self.accounts.lock().unwrap().credits_fallback && quota.credits.as_ref().is_some_and(|c| c.usable())
+    }
+
+    #[cfg(feature = "test-support")]
+    fn test_on_credits(&self) -> bool {
+        self.test_has_credits() && self.test_quota.lock().unwrap().windows.iter().any(|w| w.used_percent >= 100.0)
     }
 
     /// A quota rejection although credits were reported: stop trusting them until the estimated recovery.

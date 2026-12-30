@@ -75,6 +75,17 @@ struct Target {
 /// The windows past the threshold, by account.
 type NearlyUsed = HashMap<QuotaAccount, Vec<Window>>;
 
+/// A session that moves to another account wraps up at the next safe boundary and resumes there: the five-hour window
+/// carries this switch.
+fn switch_with_five_hours(windows: &mut Vec<Window>) -> Option<()> {
+    if !windows.iter().any(|w| w.period == Period::FiveHour) {
+        let used = windows.iter().map(|w| w.used).fold(0.0, f64::max);
+        let reset = windows.iter().map(|w| w.reset).min()?;
+        windows.push(Window { period: Period::FiveHour, used, reset });
+    }
+    Some(())
+}
+
 impl RuntimeService {
     pub fn quota_automation_get(&self) -> Result<Value> {
         Ok(json!({"config": self.quota_settings()?}))
@@ -116,7 +127,7 @@ impl RuntimeService {
         if !config.enabled {
             return Ok(());
         }
-        let nearly_used = self.nearly_used(config, now)?;
+        let nearly_used = self.nearly_used(config, now, switch_account)?;
         if !nearly_used.is_empty() {
             let children = self.running_children()?;
             self.tell_active_sessions(&nearly_used, now, switch_account)?;
@@ -128,7 +139,7 @@ impl RuntimeService {
         self.quota_deliver_due(now)
     }
 
-    fn nearly_used(&self, config: Settings, now: i64) -> Result<NearlyUsed> {
+    fn nearly_used(&self, config: Settings, now: i64, switch_account: Option<&QuotaAccount>) -> Result<NearlyUsed> {
         // Every AGY quota probe starts a process of about 200 MB, so look only while an AGY turn is open.
         let open: Vec<String> = self.store.read_with(|c| {
             let mut q = c.prepare(
@@ -147,30 +158,19 @@ impl RuntimeService {
         let accounts = accounts.into_iter().flatten().filter_map(|account| {
             let mut windows = cached_windows(&self.registry, &account, now);
             windows.retain(|w| w.used >= f64::from(config.threshold_percent));
-            if config.credits_fallback
-                && is_chatgpt_route(&self.registry, "chatgpt", &account)
-                && self.registry.chatgpt.active_on_credits()
+            // The user chose to go on with credits. So nothing wraps up at the threshold, or later while credits are
+            // being used, unless a session moves to a subscription account with quota left.
+            if is_chatgpt_route(&self.registry, "chatgpt", &account)
+                && self.registry.chatgpt.active_can_go_on_with_credits()
             {
-                self.end_of_credits(&mut windows)?;
+                if switch_account != Some(&account) {
+                    return None;
+                }
+                switch_with_five_hours(&mut windows)?;
             }
             (!windows.is_empty()).then_some((account, windows))
         });
         Ok(accounts.collect())
-    }
-
-    /// A session that runs on credits by choice is not wrapped up at the threshold of the subscription, unless a
-    /// subscription account has quota again. Then it wraps up at the next safe boundary and resumes on that account:
-    /// the five-hour window carries this switch.
-    fn end_of_credits(&self, windows: &mut Vec<Window>) -> Option<()> {
-        if !self.registry.chatgpt.credits_switch_back_ready() {
-            return None;
-        }
-        if !windows.iter().any(|w| w.period == Period::FiveHour) {
-            let used = windows.iter().map(|w| w.used).fold(0.0, f64::max);
-            let reset = windows.iter().map(|w| w.reset).min()?;
-            windows.push(Window { period: Period::FiveHour, used, reset });
-        }
-        Some(())
     }
 
     /// The subagents that run now, with the route of their turn.
