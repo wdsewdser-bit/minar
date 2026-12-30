@@ -373,6 +373,10 @@ texts in each style, GPT 600 lines from ten of these texts. Within a model, all 
 - **Shared starts once is the newest, and only for Opus so far.** The pictures of the 37 texts are 11% smaller than with standard. Search results save the most, up
   to 41%, prose and ledgers almost nothing. Opus copied 397 lines and got 8 wrong, and 7 of the same lines with proportional. In the 281 lines with a 〃 it never
   lost or mixed up the start. This test ran in another way than those above, so its numbers do not compare with them. Sonnet and GPT were not tried.
+- **Claude gets short results as pictures too.** A result of 200 to 600 tokens costs about 370 tokens as text and 93 as a picture. Opus copied 268 lines of such
+  results and got 3 wrong, and none from text. One of the three was a hash with one wrong character, so a short result with a long hash stays text. After such a
+  picture the model opened the source file again in 3 of 3 tries, but in none of 4 with a reminder behind the picture that it can edit from memory. So the
+  output of a program gets this reminder. These are small samples, and only Opus was tried.
 - **Only letters can move closer.** In earlier trials Sonnet got far more lines wrong when marks lost their room too, or when the lines stood closer.
 - **Many of the other mistakes are corrections.** The model writes what is usual or what a line nearby has, such as `text not null` for `text null`. A
   sentence beside the pictures that asked it to go by what is printed did not help.

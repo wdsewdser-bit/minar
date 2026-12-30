@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-use harness_types::{BlobRef, Block, Message, MessageId, PreparedRequest, Provenance, Role, ToolImage};
+use harness_types::{BesidePictures, BlobRef, Block, Message, MessageId, PreparedRequest, Provenance, Role, ToolImage};
 
 use super::{
     split_tower, Drawn, Reader, PRINTED_NOTE, PROGRAM_IN_PICTURES, PROGRAM_NOTE, RESULT_NOTE, WORK_FROM_MEMORY,
@@ -112,7 +112,9 @@ pub(crate) fn draw_texts(
                         (None, Some(beside)) => beside,
                         (None, None) => continue,
                     };
-                    let beside: Arc<str> = beside.into();
+                    let is_short = result.as_ref().is_some_and(|sheet| sheet.is_short);
+                    let below = (is_short && tool == "run_code").then_some(WORK_FROM_MEMORY);
+                    let beside = Arc::new(BesidePictures { above: beside, below });
                     let pages = |sheet: &Option<Arc<Sheet>>, what: &str| -> Vec<ToolImage> {
                         let pages = sheet.iter().flat_map(|sheet| &sheet.pages).enumerate();
                         pages
@@ -190,6 +192,7 @@ struct Sheet {
     /// What the host says about a program.
     notes: String,
     pages: Vec<Page>,
+    is_short: bool,
 }
 
 struct Page {
@@ -271,13 +274,14 @@ fn sheet(kind: Kind, text: &str, reader: Reader) -> Option<Arc<Sheet>> {
         Kind::Overview => super::draw(text, reader).map(|drawn| (drawn, "")),
         Kind::Program => super::draw_program(text, reader).map(|drawn| (drawn, "")),
     };
-    let sheet = drawn.map(|(Drawn { rules, pieces, pages }, notes)| {
+    let sheet = drawn.map(|(Drawn { rules, pieces, pages, is_short }, notes)| {
         let page = |png: Vec<u8>| {
             // The header of a PNG file.
             let side = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().expect("four bytes"));
             Page { blob: BlobRef::from_bytes(&png, "image/png"), width: side(16), height: side(20), png: Arc::new(png) }
         };
-        Arc::new(Sheet { rules, pieces, notes: notes.to_owned(), pages: pages.into_iter().map(page).collect() })
+        let pages = pages.into_iter().map(page).collect();
+        Arc::new(Sheet { rules, pieces, notes: notes.to_owned(), pages, is_short })
     });
     RECENT.lock().expect("recent pictures").keep(key, sheet.clone());
     sheet

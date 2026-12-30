@@ -129,7 +129,8 @@ async fn a_large_result_goes_as_pictures_on_every_channel_to_the_chosen_models()
                     images.first().is_none_or(|page| page.height == 45 * 16),
                     "{channel:?}: not in the chosen style"
                 );
-                let drawn = images.first().and_then(|image| image.drawn.as_deref()).unwrap_or(&content);
+                let drawn =
+                    images.first().and_then(|image| image.drawn.as_deref()).map_or(&content, |drawn| &drawn.above);
                 (images.len(), drawn.to_owned())
             };
             assert_eq!(pictures > 0, chosen, "{channel:?}");

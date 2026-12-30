@@ -5,7 +5,7 @@ pub mod browser;
 pub mod channel;
 pub mod clock;
 pub mod tool_images;
-pub use tool_images::ToolImage;
+pub use tool_images::{BesidePictures, ToolImage};
 pub mod auto_tier;
 pub mod early_stop;
 pub mod errors;

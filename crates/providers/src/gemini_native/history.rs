@@ -244,7 +244,11 @@ impl HistoryBuilder<'_> {
         // Without a resolver no picture can be sent: the text says where it is saved.
         let (text, pictures) = if self.image_resolver.is_some() {
             let pictures = images.iter().map(|image| self.inline_image(&image.blob)).collect::<Result<Vec<_>, _>>()?;
-            (Cow::Borrowed(crate::tool_images::beside(content, images)), pictures)
+            let above = crate::tool_images::beside(content, images);
+            // A function response has one text, which stands before its pictures.
+            let text = crate::tool_images::below(images)
+                .map_or(Cow::Borrowed(above), |below| Cow::Owned(format!("{above}\n{below}")));
+            (text, pictures)
         } else if images.is_empty() {
             (Cow::Borrowed(content), Vec::new())
         } else {

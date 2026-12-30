@@ -11,7 +11,14 @@ pub struct ToolImage {
     /// The picture shows the text of the result: what a model that sees it reads in place of that text. The stored
     /// history never has such a picture.
     #[serde(skip)]
-    pub drawn: Option<std::sync::Arc<str>>,
+    pub drawn: Option<std::sync::Arc<BesidePictures>>,
+}
+
+/// The words that go along with the pictures of a text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BesidePictures {
+    pub above: String,
+    pub below: Option<&'static str>,
 }
 
 impl ToolImage {

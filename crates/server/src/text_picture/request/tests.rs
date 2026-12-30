@@ -140,7 +140,7 @@ fn results(request: &PreparedRequest) -> Vec<(String, usize)> {
     let blocks = request.messages.iter().flat_map(|message| &message.blocks);
     let result = blocks.filter_map(|block| match block {
         Block::ToolResult { content, images, .. } => {
-            let beside = images.first().and_then(|image| image.drawn.as_deref()).unwrap_or(content);
+            let beside = images.first().and_then(|image| image.drawn.as_deref()).map_or(content, |drawn| &drawn.above);
             Some((beside.to_owned(), images.len()))
         }
         _ => None,
@@ -172,6 +172,20 @@ fn large_results_become_pictures_and_the_history_keeps_their_text() {
     assert_eq!(images[0].path, "text of call-2, page 1");
     let png = page(&images[0].blob).unwrap();
     assert_eq!(BlobRef::from_bytes(&png, "image/png"), images[0].blob);
+}
+
+#[test]
+fn behind_the_pictures_of_a_short_output_stands_to_edit_from_memory() {
+    let (short, long) = (CODE.repeat(12), CODE.repeat(100));
+    let drawn = draw(request(&[("run_code", short.clone()), ("read", short), ("run_code", long)]), 1_000_000);
+    let blocks = drawn.messages.iter().flat_map(|message| &message.blocks);
+    let below: Vec<_> = blocks
+        .filter_map(|block| match block {
+            Block::ToolResult { images, .. } => Some(images[0].drawn.as_ref().expect("a drawn text").below),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(below, [Some(WORK_FROM_MEMORY), None, None]);
 }
 
 #[test]

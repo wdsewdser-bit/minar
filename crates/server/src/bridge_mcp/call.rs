@@ -330,12 +330,11 @@ pub(super) async fn model_content(
     let is_exact = window::tool(tool);
     let mut from_memory = false;
     if let Some(reader) = reg.text_pictures.filter(|_| !result.is_error && !is_exact) {
-        let rules;
-        (content, rules) = off_thread(move || as_pictures(content, reader)).await;
-        if rules.is_empty() {
-            from_memory = tool == "run_code" && shown().pictures;
-        } else {
-            let rules = shown().new_rules(rules);
+        let drawn;
+        (content, drawn) = off_thread(move || as_pictures(content, reader)).await;
+        from_memory = tool == "run_code" && drawn.as_ref().map_or_else(|| shown().pictures, |drawn| drawn.is_short);
+        if let Some(drawn) = drawn {
+            let rules = shown().new_rules(drawn.rules);
             let pieces = content[0]["text"].as_str().unwrap_or_default();
             content[0]["text"] = json!([&[text_picture::RESULT_NOTE], &rules[..]].concat().join(" ") + pieces);
         }
@@ -357,20 +356,20 @@ fn already_shown(lines: usize) -> String {
     )
 }
 
-/// The first text of a result as pictures, if that is much cheaper, and the rules for reading them. Before the pictures
-/// stand the pieces that go along as text.
-fn as_pictures(mut content: Vec<Value>, reader: text_picture::Reader) -> (Vec<Value>, Vec<&'static str>) {
+/// The first text of a result as pictures, if that is much cheaper, and what was drawn. Before the pictures stand the
+/// pieces that go along as text.
+fn as_pictures(mut content: Vec<Value>, reader: text_picture::Reader) -> (Vec<Value>, Option<text_picture::Drawn>) {
     let text = content.first().and_then(|block| block["text"].as_str()).unwrap_or_default();
-    let Some((drawn, notes)) = text_picture::draw_result(text, reader) else { return (content, Vec::new()) };
+    let Some((drawn, notes)) = text_picture::draw_result(text, reader) else { return (content, None) };
     let page =
         |png: &Vec<u8>| json!({"type":"image","mimeType":"image/png","data":harness_providers::encode_base64(png)});
-    let mut blocks = vec![text_block(drawn.pieces)];
+    let mut blocks = vec![text_block(drawn.pieces.clone())];
     blocks.extend(drawn.pages.iter().map(page));
     if !notes.is_empty() {
         blocks.push(text_block(notes.to_owned()));
     }
     content.splice(..1, blocks);
-    (content, drawn.rules)
+    (content, Some(drawn))
 }
 
 /// What the host has to say about a result. The model wrote the reason of its own stop itself, and the output of a soft

@@ -93,6 +93,32 @@ fn responses_function_output_contains_typed_input_image() {
     assert_eq!(item["output"][1]["image_url"], "data:image/png;base64,cGl4ZWxz");
 }
 #[test]
+fn what_belongs_below_the_pictures_of_a_text_comes_last() {
+    let with_text = |provider: &str, model: &str| {
+        let beside = Arc::new(BesidePictures { above: "above".into(), below: Some("below") });
+        let page = ToolImage { drawn: Some(beside), ..screenshot("page") };
+        let mut req = request(provider, model);
+        req.messages = vec![message(Role::Tool, vec![result("call", vec![page, screenshot("screenshot.png")])])];
+        req
+    };
+    let told = |content: &Value| -> Vec<String> {
+        let parts = content.as_array().unwrap().iter();
+        parts.map(|part| part["text"].as_str().unwrap_or("picture").to_owned()).collect()
+    };
+    let order = ["above", "picture", "picture", "below"];
+
+    let anthropic = AnthropicProvider::new(AnthropicConfig::default()).with_image_resolver(Arc::new(Resolver));
+    let sent = anthropic.build_payload(&with_text("anthropic", "claude-opus-5-6")).unwrap();
+    assert_eq!(told(&sent["messages"][0]["content"][0]["content"]), order);
+    let responses = ResponsesProvider::new(ResponsesConfig::default()).with_image_resolver(Arc::new(Resolver));
+    let sent = responses.build_payload(&with_text("openai", "gpt-5")).unwrap();
+    assert_eq!(told(&sent["input"][0]["output"]), order);
+    let sent = chat(ChatCompletionsConfig::default()).build_payload(&with_text("openai", "gpt-5")).unwrap();
+    let pictures = sent["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(told(&pictures["content"])[1..], order[1..]);
+}
+
+#[test]
 fn missing_resolver_is_explicit_not_silent() {
     assert!(AnthropicProvider::new(AnthropicConfig::default())
         .build_payload(&request("anthropic", "claude-haiku-5-5"))

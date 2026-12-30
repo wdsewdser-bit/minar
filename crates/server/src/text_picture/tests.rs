@@ -358,3 +358,21 @@ fn pictures_of_a_file() {
         std::fs::write(format!("{to}.page{i}.png"), page).unwrap();
     }
 }
+
+#[test]
+fn claude_gets_short_results_as_pictures_but_not_their_hashes() {
+    let line = "let range = before[start..end];\n";
+    let short = line.repeat(20);
+    assert!((MIN_RESULT_TOKENS_OF_CLAUDE..MIN_TOKENS).contains(&Billing::Claude.text(&short)));
+    let (drawn, _) = draw_result(&short, CLAUDE).unwrap();
+    assert!(drawn.is_short && !draw_result(&line.repeat(300), CLAUDE).unwrap().0.is_short);
+    assert!(draw_result(&line.repeat(8), CLAUDE).is_none(), "a few lines");
+    assert!(draw(&short, CLAUDE).is_none(), "not a result");
+    let gpt = Reader::new("gpt-6.3-astra", None);
+    assert!(draw_result(&line.repeat(30), gpt).is_none() && draw_result(&line.repeat(300), gpt).is_some());
+
+    let hash = "8322cf3c1e24322e7f58c6d60f253084a27c440c";
+    assert!(draw_result(&format!("{short}{hash}\n"), CLAUDE).is_none());
+    assert!(draw_result(&format!("{short}{}\n", &hash[..12]), CLAUDE).is_some());
+    assert!(draw_result(&format!("{}{hash}\n", line.repeat(300)), CLAUDE).is_some(), "as before");
+}

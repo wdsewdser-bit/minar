@@ -241,4 +241,12 @@ async fn after_the_first_pictures_a_text_result_says_to_edit_from_memory() {
     assert!(blocks[0]["text"].as_str().unwrap().contains("first + second"));
     assert!(reminds(&blocks[1..]));
     assert!(!reminds(&call::model_content(&reg, "history", &result(1), None, None).await));
+
+    // Behind the pictures of a short output too, but not of another tool.
+    let types = |blocks: &[Value]| blocks.iter().map(|b| b["type"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let short = call::model_content(&reg, "run_code", &result(25), None, None).await;
+    assert_eq!(types(&short), ["text", "image", "text"]);
+    assert!(reminds(&short[2..]));
+    let read = ToolExecResult::ok_readonly("let total = first + second;\n".repeat(25));
+    assert_eq!(types(&call::model_content(&reg, "read", &read, None, None).await), ["text", "image"]);
 }
