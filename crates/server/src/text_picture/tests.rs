@@ -100,13 +100,18 @@ fn the_styles_give_letters_and_lines_more_or_less_room() {
         assert_eq!(room("中文", style), 4 * CELL, "{style:?}");
     }
     let code = "    let range_text = &before_text[range_start..line_offsets[hunk.end]];\n".repeat(300);
+    // An `i` is narrow and an `m` is wide, while `I`, `l`, digits and marks look as in the standard style.
+    let book = |line| room(line, PictureStyle::Proportional);
+    assert!(book("i") < book("n") && book("n") < book("m"));
+    assert_eq!(book("Il10{;}37~_ 中"), room("Il10{;}37~_ 中", PictureStyle::Standard));
     let area = |style| {
         let pages = draw(&code, reader(style)).unwrap().pages;
         let sizes = pages.iter().map(|page| pixels(page));
         sizes.map(|(width, height, _)| if height > 728 { panic!("{style:?}") } else { width * height }).sum::<usize>()
     };
-    let [roomy, standard, compact] = [PictureStyle::Roomy, PictureStyle::Standard, PictureStyle::Compact].map(area);
-    assert!(compact < standard && standard < roomy, "{compact} {standard} {roomy}");
+    let [roomy, standard] = [PictureStyle::Roomy, PictureStyle::Standard].map(area);
+    let [proportional, compact] = [PictureStyle::Proportional, PictureStyle::Compact].map(area);
+    assert!(standard < roomy && proportional.max(compact) < standard, "{roomy} {standard} {proportional} {compact}");
 }
 
 #[test]
@@ -270,6 +275,8 @@ fn every_common_character_has_a_glyph() {
     for face in [Face::Narrow, Face::Narrowest] {
         assert!("aekz347~_".chars().all(|c| GLYPHS.places.contains_key(&(c, face))));
     }
+    let letters = ('!'..='~').filter(|&c| GLYPHS.places.contains_key(&(c, Face::Proportional)));
+    assert!(letters.eq(('A'..='Z').chain('a'..='z').filter(|&c| c != 'I' && c != 'l')));
 }
 
 /// Writes the pictures of a file, to look at them: TEXT_PICTURE_IN=code.txt TEXT_PICTURE_OUT=folder/code

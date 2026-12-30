@@ -321,7 +321,7 @@ the [style](#which-style-to-choose) that Minar uses for it by default:
 | Claude Sonnet 5.6 | standard | 30/30 | 30/30 | 30/30 | **90/90** |
 | GPT-6.3 Astra | roomy | 28/30 | 26/30 | 27/30 | **81/90** |
 
-The Claude models saw the pictures as they are drawn now. The run of GPT-6.3 Astra is older, with letters of one width and without boxes around the line
+The Claude models saw the standard pictures before the box of a number moved close to its own line. The run of GPT-6.3 Astra is older, with letters of one width and without boxes around the line
 numbers. It copied all lines of code right. Seven of its nine wrong lines are in the Chinese page, where it left out a word, a column of a table or a space.
 It still reads worse than Claude, so Minar sends GPT pictures only if you add the model to `text_picture_models`.
 
@@ -333,7 +333,7 @@ node scripts/bench/picture-reading/run.mjs --cli codex --model gpt-6.3-astra --e
 ```
 
 It prints the score of each round and every line that the model got wrong. The texts and pictures are in `scripts/bench/picture-reading`. Add
-`--style roomy`, `--style standard` or `--style compact` to try a style before you choose it for your model.
+`--style roomy`, `--style standard`, `--style proportional` or `--style compact` to try a style before you choose it for your model.
 
 ### Which style to choose
 
@@ -342,6 +342,8 @@ easy to take for another one, such as `I`, `l`, `1`, `0` and all brackets, are 8
 
 - **Roomy**: the other letters are 7 pixels wide, with 16 pixels from one line to the next.
 - **Standard**: 7 pixels wide, with 14 pixels from one line to the next.
+- **Proportional**: like standard, but each letter is only as wide as its shape needs, as in a book: an `i` takes 3 pixels and an `m` 11. Digits, marks, `I`
+  and `l` stay as they are.
 - **Compact**: 6 pixels wide, with 14 pixels from one line to the next.
 
 To compare the styles, the models copied lines from real tool output: code, test logs, file lists and tables. The Claude models copied 2,220 lines from 37
@@ -363,6 +365,10 @@ texts in each style, GPT 600 lines from ten of these texts. Within a model, all 
 - **For Claude the box stands close to its own line since.** The gap before a box is 10 pixels wide and the one behind it 1 pixel, which makes the pictures
   1.7% larger. In 5,550 lines Sonnet then copied the line above 10 times instead of 19, and got 34 lines wrong instead of 47. In 3,330 lines Opus got 20 wrong
   instead of 24, which may be chance. The table and the first reading test show the pictures before this change. GPT was not tried and keeps its gaps.
+- **Proportional came later and had a shorter test.** Its pictures are 7% smaller. The models copied ten lines of each of the 37 texts, those that other ways
+  of drawing had got wrong most often, so these numbers do not compare with the table. Of these 370 lines, Opus got 7 wrong with proportional and 7 with
+  standard, Sonnet 11 and 8. That shows no clear loss, but the test is too short to rule out a small one. GPT was not tried.
+- **Only letters can move closer.** In earlier trials Sonnet got far more lines wrong when marks lost their room too, or when the lines stood closer.
 - **Many of the other mistakes are corrections.** The model writes what is usual or what a line nearby has, such as `text not null` for `text null`. A
   sentence beside the pictures that asked it to go by what is printed did not help.
 

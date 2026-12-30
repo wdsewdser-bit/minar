@@ -50,8 +50,8 @@ pub enum AntiSlumpMode {
     Borrow,
 }
 
-/// How large texts are drawn for a model. In every style, the ASCII characters that are easy to take for another one are
-/// 8 pixels wide.
+/// How large texts are drawn for a model. In every style, the ASCII marks and digits that are easy to take for another
+/// one are 8 pixels wide.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PictureStyle {
@@ -59,6 +59,8 @@ pub enum PictureStyle {
     Roomy,
     /// 7 pixels wide.
     Standard,
+    /// As `Standard`, but each letter is as wide as its shape needs, except `I` and `l`.
+    Proportional,
     /// 6 pixels wide.
     Compact,
 }
