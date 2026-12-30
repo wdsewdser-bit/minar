@@ -179,7 +179,7 @@ const agents = {
 };
 const tinyledgerRuns = {
   "claude-opus-5-6": { cc: 1, "minar-text": 1, "minar-pictures": 1 },
-  "gpt-6.3-astra": { codex: 2, "minar-astra": 1 },
+  "gpt-6.3-astra": { codex: 2, "minar-astra": 1, "minar-astra-pictures": 1 },
   "claude-sonnet-5-6": { cc: 1, "minar-text": 1, "minar-pictures": 1 },
 };
 const ticketRuns = { cc: 3, "minar-text": 1, "minar-pictures": 2, codex: 3 };
@@ -330,7 +330,7 @@ test("public benchmark directory has only the index and seven exact result matri
   );
   assert.equal(validate(read("short-results.json"), false).length, 270);
   assert.equal(validate(read("long-results.json"), true).length, 7);
-  assert.equal(validateTinyledger(read("tinyledger-results.json")).length, 9);
+  assert.equal(validateTinyledger(read("tinyledger-results.json")).length, 10);
   assert.equal(validateKiln(read("tickets-results.json")).length, 9);
   assert.equal(validateSonnet56().length, 10);
   assert.equal(validateRoadmap().length, 20);
@@ -456,6 +456,7 @@ test("the tables of the first long task reconcile against the published trials",
   const others = rows.filter((r) => r.model !== "claude-sonnet-5-6");
   for (const id of Object.keys(agents)) has([agents[id], ...usageCells(others, id)], id);
   has(["Minar, text, GPT-6.3 Astra", ...usageCells(others, "minar-astra")], "minar-astra");
+  has(["Minar, pictures, GPT-6.3 Astra", ...usageCells(others, "minar-astra-pictures")], "minar-astra-pictures");
   for (const row of sonnet) {
     has([agents[groupOf(row)], row.score.toFixed(3), ...usageCells(sonnet, groupOf(row))], "Sonnet, " + row.variant);
   }

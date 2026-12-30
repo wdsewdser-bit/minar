@@ -24,6 +24,17 @@ fn a_large_text_becomes_pages_and_a_short_one_stays_text() {
 }
 
 #[test]
+fn no_line_of_gpt_lies_across_two_of_its_squares() {
+    let line = "    let range_text = &before_text[range_start..line_offsets[hunk.end]];\n";
+    let drawn = draw(&line.repeat(300), Billing::Gpt).unwrap();
+    let (width, height, raw) = pixels(&drawn.pages[0]);
+    assert_eq!((width, height), (1568, 23 * 32));
+    let is_blank = |y: usize| raw[y * 785..][1..785].iter().all(|&pair| pair == 0);
+    assert!((0..height).filter(|y| y % 16 > 13).all(is_blank));
+    assert!((0..height / 16).all(|line| (0..14).any(|y| !is_blank(line * 16 + y))));
+}
+
+#[test]
 fn what_is_easy_to_misread_goes_along_as_text() {
     let text =
         "开关 `自动记错笔记` 已打开，见 config（默认）；完成 😀👍 然后, 结束 ``` −0.66 写作 ;；出现\n".repeat(80);
@@ -39,7 +50,7 @@ fn what_is_easy_to_misread_goes_along_as_text() {
 #[test]
 fn a_long_run_of_blanks_takes_the_place_of_its_length() {
     let width = |line: &str| {
-        let mut canvas = Canvas::default();
+        let mut canvas = Canvas::new(GLYPH_HEIGHT);
         canvas.line(line, &mut Pieces::default());
         (canvas.x - MARGIN) / CELL - 1
     };
@@ -105,12 +116,13 @@ fn every_common_character_has_a_glyph() {
     assert!("‹›0123456789".chars().all(|c| GLYPHS.places.contains_key(&(c, true))));
 }
 
-/// Writes the pictures of a file, to look at them: TEXT_PICTURE_IN=file TEXT_PICTURE_OUT=folder.
+/// Writes the pictures of a file, to look at them: TEXT_PICTURE_IN=file TEXT_PICTURE_OUT=folder TEXT_PICTURE_MODEL=claude.
 #[test]
 #[ignore = "writes files"]
 fn pictures_of_a_file() {
     let (from, to) = (std::env::var("TEXT_PICTURE_IN").unwrap(), std::env::var("TEXT_PICTURE_OUT").unwrap());
-    let drawn = draw(&std::fs::read_to_string(from).unwrap(), Billing::Claude).unwrap();
+    let billing = Billing::of(&std::env::var("TEXT_PICTURE_MODEL").unwrap());
+    let drawn = draw(&std::fs::read_to_string(from).unwrap(), billing).unwrap();
     std::fs::write(format!("{to}/legend.txt"), drawn.legend()).unwrap();
     for (i, page) in drawn.pages.iter().enumerate() {
         std::fs::write(format!("{to}/page{i}.png"), page).unwrap();

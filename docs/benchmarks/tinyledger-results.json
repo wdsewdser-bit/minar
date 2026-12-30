@@ -92,6 +92,21 @@
   {
     "suite": "tinyledger",
     "task": "tinyledger-v6s",
+    "model": "gpt-6.3-astra",
+    "variant": "minar-astra-pictures-r1",
+    "score": 1,
+    "estimated_cost_usd": 11.406184,
+    "model_responses": 191,
+    "context_switches": 2,
+    "agent_seconds": 1680,
+    "uncached_input_tokens": 456067,
+    "cache_write_tokens": 0,
+    "cache_read_tokens": 13260185,
+    "output_tokens": 38536
+  },
+  {
+    "suite": "tinyledger",
+    "task": "tinyledger-v6s",
     "model": "claude-sonnet-5-6",
     "variant": "cc-r1",
     "score": 0.9918,
