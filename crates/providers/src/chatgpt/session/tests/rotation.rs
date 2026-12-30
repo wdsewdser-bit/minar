@@ -389,3 +389,16 @@ async fn disabled_rotation_leaves_active_and_cooldown_unchanged() {
     assert_eq!(index.active, Some(ChatGptSession::key(&tokens("alice"))));
     assert!(index.accounts.iter().all(|a| a.cooldown.is_none()));
 }
+
+#[tokio::test]
+async fn the_window_that_codex_uses_by_default_is_not_the_limit_of_a_model() {
+    let (s, _) = fixture(vec![]).await;
+    let catalog = json!({"models":[
+        {"slug": "gpt-6.3-astra", "context_window": 272_000, "max_context_window": 872_000},
+        {"slug": "gpt-6-luna", "context_window": 272_000}
+    ]});
+    s.discover_with(|_| async { Ok(catalog) }).await.unwrap();
+    let models = s.thinking_capabilities();
+    assert_eq!(models["gpt-6.3-astra"]["context_window"], 872_000);
+    assert_eq!(models["gpt-6-luna"]["context_window"], 272_000, "without a larger one it is all that is known");
+}
