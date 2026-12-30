@@ -157,38 +157,36 @@ where
         (target, self.next_step_routing_mode)
     }
 
-    /// wait/list or a resume can settle a child while a tool batch is in flight. Drop queued
-    /// notices that are now stale, so a run never ends for an input that will not start the next one.
-    pub(super) fn drop_read_reports(&mut self, control: &crate::TurnInputControl) {
-        while let Some(head) = self.pending_turns.front() {
-            let request = &head.request;
-            if !request.job_notification_meta.as_ref().is_some_and(|m| m["kind"] == "job.subagent") {
+    /// Drops queued job notices that will not start a run: the turn took them along with the user's message, or the
+    /// model read them while a tool batch was in flight. A run must not end for such an input. After the turn, the
+    /// session is woken again for the ones that are still due then.
+    pub(super) fn drop_known_notices(&mut self, turn: &ActiveTurn) {
+        while let Some(head) = self.pending_turns.front_mut() {
+            let (sid, request) = (self.session_id.as_str(), &mut head.request);
+            if !request.job_notification_meta.as_ref().is_some_and(reports_job) {
                 break;
             }
-            let pending = self.pending_turns.front_mut().is_some_and(|head| {
-                let request = &mut head.request;
-                prune_read_reports(&self.store, self.session_id.as_str(), request).is_ok()
-                    && self
-                        .store
-                        .read_with(|db| {
-                            harness_store::job_notifications::job_wake_allowed(
-                                db,
-                                self.session_id.as_str(),
-                                &request.job_notification_ids,
-                                None,
-                                false,
-                                clock::now_ms(),
-                            )
-                        })
-                        .unwrap_or(true)
-            });
-            if pending {
+            let is_due = prune_known_notices(&self.store, sid, request, turn.carried_notices()).is_ok()
+                && self
+                    .store
+                    .read_with(|db| {
+                        harness_store::job_notifications::job_wake_allowed(
+                            db,
+                            sid,
+                            &request.job_notification_ids,
+                            None,
+                            false,
+                            clock::now_ms(),
+                        )
+                    })
+                    .unwrap_or(true);
+            if is_due {
                 break;
             }
             let stale = self.pending_turns.pop_front().expect("checked front");
             let _ = stale.reply.send(Err(RuntimeError::JobWakeDeferred));
             if self.pending_turns.is_empty() {
-                control.clear_queue_waiting();
+                turn.input_control.clear_queue_waiting();
             }
             self.job_wake_deferred = true;
         }
@@ -199,7 +197,7 @@ where
     /// or one that exceeds the byte budget or misses the live next-step route).
     /// Such an input must not wait for the whole run, so the run ends here and it starts the next one.
     pub(super) fn queued_input_needs_its_own_run(&mut self, turn: &ActiveTurn) -> bool {
-        self.drop_read_reports(&turn.input_control);
+        self.drop_known_notices(turn);
         let ends_for_input = !self.pending_turns.is_empty()
             && !turn.cancel.is_cancelled()
             && self.in_turn_rollover_limit.is_none()
@@ -314,10 +312,7 @@ pub(super) fn can_join_next_step(
     if next_routing_mode != RoutingMode::InPlace {
         return None;
     }
-    if turn.request.job_notification_meta.is_some()
-        || turn.deferred_job_receipts.as_ref().is_some_and(|(_, ids)| !ids.is_empty())
-        || !has_tower
-    {
+    if turn.request.job_notification_meta.is_some() || !turn.carried_notices().is_empty() || !has_tower {
         return None;
     }
     let input = head.deferred.as_ref()?;

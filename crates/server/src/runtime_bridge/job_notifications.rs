@@ -3,6 +3,7 @@
 use super::*;
 use crate::bridge_mcp::window::{AutoHandoff, AUTO_WAKE_KIND, AUTO_WAKE_PROMPT, AUTO_WAKE_VALID};
 use harness_store::event_log::{append_in_tx, NewEvent};
+pub(super) use harness_store::job_notifications::delivers_at_tool_boundary;
 use harness_store::{meta, JobNotificationRecord};
 use harness_types::{
     tiers::{ModelSelector, OverrideDuration},
@@ -143,11 +144,6 @@ enum Scope {
     Urgent,
     /// A job finished while a turn is running: only notices that follow its next tool boundary.
     Running,
-}
-
-/// Completions, including child results, may follow the current tool batch.
-pub(super) fn delivers_at_tool_boundary(kind: &str) -> bool {
-    kind == "daemon" || kind.starts_with("job.")
 }
 
 impl NotificationWorker {

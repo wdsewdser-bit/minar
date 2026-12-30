@@ -121,7 +121,7 @@ pub(super) async fn handle_input_boundary(
     if !blocked && control.is_some_and(|control| control.state().waiting) {
         if let Some(actor) = reg.actor.as_ref().and_then(|actor| actor.upgrade()) {
             // The bridge gives up after a second; without an answer the waiting flag stands.
-            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), actor.drop_read_reports()).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), actor.drop_known_notices()).await;
         }
     }
     let state = control.map(|control| control.state());

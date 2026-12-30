@@ -220,7 +220,7 @@ where
             && turn.step_routing_mode == RoutingMode::InPlace
             && !turn.cancel.is_cancelled()
             && turn.request.job_notification_meta.is_none()
-            && turn.deferred_job_receipts.as_ref().is_none_or(|(_, ids)| ids.is_empty())
+            && turn.carried_notices().is_empty()
             && self.steps_take_input(&active.provider_id)
             && self.tower_engine.is_some()
     }

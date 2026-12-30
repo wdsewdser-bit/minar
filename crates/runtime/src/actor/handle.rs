@@ -170,9 +170,14 @@ impl SessionActorHandle {
         self.request(|reply| ActorCommand::ReadyForJobWake { reply }).await
     }
 
-    /// Forget queued child reports the running turn has already read, before it ends for them.
-    pub async fn drop_read_reports(&self) -> Result<(), RuntimeError> {
-        self.request(|reply| ActorCommand::DropReadReports { reply }).await
+    /// Forget queued notices that the running turn already has, before it ends for them.
+    pub async fn drop_known_notices(&self) -> Result<(), RuntimeError> {
+        self.request(|reply| ActorCommand::DropKnownNotices { reply }).await
+    }
+
+    /// The notices that the running turn took along with the user's message.
+    pub async fn carried_notices(&self) -> Result<Vec<String>, RuntimeError> {
+        self.request(|reply| ActorCommand::CarriedNotices { reply }).await
     }
 
     pub async fn snapshot(&self) -> Result<SessionActorSnapshot, RuntimeError> {

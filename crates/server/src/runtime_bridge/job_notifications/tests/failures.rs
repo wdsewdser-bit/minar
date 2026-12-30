@@ -607,3 +607,65 @@ async fn a_failed_wake_is_tried_again_after_a_restart() {
     assert_second_try_worked(&f, &sid).await;
     f.shutdown().await;
 }
+
+/// A user's turn that took the held notice `child` along. It waits in its first step, which calls a tool.
+async fn user_turn_with_the_held_notice(f: &Fixture, sid: &str) -> Arc<tokio::sync::Notify> {
+    let release = Arc::new(tokio::sync::Notify::new());
+    *f.model.pause_after_first.lock().unwrap() = Some(release.clone());
+    let read = ModelEvent::ToolCall {
+        call_id: CallId::new("read-missing"),
+        name: "read".into(),
+        input: json!({"path":"missing-file"}),
+    };
+    f.model.scripts.lock().unwrap().push_back(vec![read]);
+    script_reply(f);
+    let content = json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"go on"}]});
+    f.service.turn_send(&f.admin, test_support::command("user-goes-on", content)).await.unwrap();
+    f.until("the model to call the tool", || f.model.paused_streams.load(Ordering::SeqCst) == 1).await;
+    assert!(latest_deferred_notes(f).iter().any(|note| note.contains("CHILD_RESULT")));
+    release
+}
+
+/// The turn went on after its tool, and nothing is left to deliver.
+async fn assert_turn_was_not_cut(f: &Fixture, sid: &str) {
+    runs_finish(f, sid, 2).await;
+    assert_eq!(f.events(sid, "run.finished")[1]["reason"], "succeeded", "a notice it carries must not end the turn");
+    assert!(delivered(f, "child").await.delivered_at.is_some());
+    assert_eq!(f.events(sid, "run.started").len(), 2, "the notice needs no turn of its own");
+}
+
+#[harness_fixture_test::test]
+async fn the_end_of_the_pause_does_not_queue_a_notice_that_the_running_turn_carries() {
+    let (f, sid) = session_with_a_failed_wake().await;
+    let release = user_turn_with_the_held_notice(&f, &sid).await;
+    let handle = f.service.ensure_session(&sid).unwrap();
+    end_pause_soon(&f, &sid);
+    worker_state(&f.service, &sid).0.wake_notifications();
+    f.until("the pause to end", || wake_retry_at(&f, &sid).is_none()).await;
+    for _ in 0..100 {
+        assert_eq!(handle.snapshot().await.unwrap().pending_turns, 0);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    release.notify_one();
+    assert_turn_was_not_cut(&f, &sid).await;
+    f.shutdown().await;
+}
+
+/// The notice can also be in the queue already when the user's turn before it begins and takes it along.
+#[harness_fixture_test::test]
+async fn a_turn_does_not_end_for_a_queued_notice_that_it_carries() {
+    let (f, sid) = session_with_a_failed_wake().await;
+    let release = user_turn_with_the_held_notice(&f, &sid).await;
+    let handle = f.service.ensure_session(&sid).unwrap();
+    let store = &f.service.store;
+    let pause = format!("job_wake_paused:{sid}");
+    store.write_with(move |tx, _| meta::delete(tx, &pause)).unwrap();
+    let row = store.get_job_notification("child").unwrap().unwrap();
+    let notice = accept_notification(store, &f.service.dispatcher, &row).unwrap().unwrap();
+    let notice = handle.submit_turn_channel(notice).await.unwrap();
+    assert_eq!(handle.snapshot().await.unwrap().pending_turns, 1);
+    release.notify_one();
+    assert_turn_was_not_cut(&f, &sid).await;
+    assert!(matches!(notice.await.unwrap(), Err(RuntimeError::JobWakeDeferred)));
+    f.shutdown().await;
+}
