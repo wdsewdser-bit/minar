@@ -173,7 +173,14 @@ test("an upstream that breaks off mid-body ends the relayed response instead of 
   }
 });
 
-test("idle timer resets on every upstream chunk and clears on finish without timing out", async () => {
+/** Lets the mocked time pass, after the stream has handed on what was written before. */
+async function pass(t, ms) {
+  await new Promise((r) => setImmediate(r));
+  t.mock.timers.tick(ms);
+}
+
+test("idle timer resets on every upstream chunk and clears on finish without timing out", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const res = new EventEmitter();
   const job = { child: 303, abort: () => {} };
   let timeouts = 0;
@@ -189,7 +196,7 @@ test("idle timer resets on every upstream chunk and clears on finish without tim
   })();
   // 4 chunks spaced 35ms apart = ~140ms total, well past the 70ms idle threshold
   for (const tok of ["a", "b", "c", "d"]) {
-    await new Promise((r) => setTimeout(r, 35));
+    await pass(t, 35);
     stream.write(
       "data: " + JSON.stringify({ response: { candidates: [{ content: { parts: [{ text: tok }] } }] } }) + "\n\n",
     );
@@ -199,12 +206,13 @@ test("idle timer resets on every upstream chunk and clears on finish without tim
   res.writableFinished = true;
   res.emit("finish");
   // Waiting past the idle interval after finish must not fire the timer
-  await new Promise((r) => setTimeout(r, 100));
+  await pass(t, 100);
   assert.equal(timeouts, 0);
   assert.deepEqual(received, ["a", "b", "c", "d"]);
 });
 
-test("idle timer fires AGY_TIMEOUT after idle expiry, aborts upstream, and kills child", async () => {
+test("idle timer fires AGY_TIMEOUT after idle expiry, aborts upstream, and kills child", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const res = new EventEmitter();
   const actions = [];
   const stream = new PassThrough();
@@ -234,13 +242,12 @@ test("idle timer fires AGY_TIMEOUT after idle expiry, aborts upstream, and kills
     } catch {}
   })();
   // Emit one chunk at 35ms to reset the 60ms idle timer, then go silent
-  await new Promise((r) => setTimeout(r, 35));
+  await pass(t, 35);
   stream.write("data: " + JSON.stringify({ response: { n: 1 } }) + "\n\n");
-  // At +40ms from start (5ms after chunk), timeout must NOT have fired yet
-  await new Promise((r) => setTimeout(r, 30));
+  // 94 ms from the start, 59 ms after the chunk: it must not have fired yet
+  await pass(t, 59);
   assert.deepEqual(actions, []);
-  // Wait for idle expiry (~60ms after chunk at 35ms)
-  await new Promise((r) => setTimeout(r, 80));
+  await pass(t, 1);
   await consume;
   assert.equal(job.timedOut, true);
   assert.deepEqual(actions, ["abort", ["kill", 404], ["fail", 504, "AGY_TIMEOUT"]]);
