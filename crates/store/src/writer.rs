@@ -14,7 +14,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, Transaction};
 use serde::{Deserialize, Serialize};
 
-use self::checkpoint::{checkpoint_truncate, run_periodic_checkpoint, WAL_LIMITS, WRITER_CHECKPOINT_PAGES};
+use self::checkpoint::{checkpoint_at_shutdown, run_periodic_checkpoint, WAL_LIMITS, WRITER_CHECKPOINT_PAGES};
 use self::queue::{reopen_writer, writer_loop, StoreCommand, StreamWrite};
 use self::read_pool::ReadPool;
 use self::slow_log::{report_slow, slow_write_line};
@@ -247,7 +247,7 @@ impl Store {
                 let _ = checkpoint_handle.join();
                 if let Some(ack) = shutdown {
                     let result = match &conn {
-                        Some(conn) if write_permission.load(Ordering::Acquire) => checkpoint_truncate(conn),
+                        Some(conn) if write_permission.load(Ordering::Acquire) => checkpoint_at_shutdown(conn),
                         Some(_) => Ok(()),
                         None => Err(StoreError::ChannelClosed),
                     };

@@ -145,7 +145,8 @@ fn shutdown_drains_writes_and_reports_errors_and_panics() {
         assert_eq!(stored, expected_keys);
     }
 
-    // 2. Active external reader blocking wal_checkpoint(TRUNCATE) must propagate error on shutdown().
+    // 2. A reader that keeps the log from being cut does not fail the shutdown: a hot deployment hands the database
+    // over with this call. The next process finds every commit, also while the reader is still there.
     {
         let tmp = TempDir::new().expect("tempdir busy");
         let store = Store::open(StoreConfig::new(tmp.path())).expect("open");
@@ -154,10 +155,20 @@ fn shutdown_drains_writes_and_reports_errors_and_panics() {
         ext.execute_batch("BEGIN; SELECT COUNT(*) FROM stream;").expect("hold read snapshot");
 
         // Perform a write so WAL has frames that cannot be truncated while ext holds snapshot.
-        store.put_blob(b"wal", "text/plain").expect("write");
+        store
+            .write_with(|tx, _| Ok(tx.execute("INSERT INTO meta(key, value_json) VALUES('handed-over', '1')", [])?))
+            .expect("write");
 
-        let shut_err = store.shutdown().expect_err("blocked wal_checkpoint(TRUNCATE) must propagate error");
-        assert!(matches!(shut_err, StoreError::Sqlite(_)));
+        store.shutdown().expect("a reader does not fail the shutdown");
+        drop(store);
+        let next = Store::open(StoreConfig::new(tmp.path())).expect("the next process opens the database");
+        let found: i64 = next
+            .read_with(|conn| {
+                Ok(conn.query_row("SELECT COUNT(*) FROM meta WHERE key = 'handed-over'", [], |r| r.get(0))?)
+            })
+            .expect("read");
+        assert_eq!(found, 1);
+        next.write_with(|_, _| Ok(())).expect("the next process can write");
     }
 
     // 3. A recovered worker panic must not poison the final checkpoint.

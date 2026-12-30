@@ -56,6 +56,18 @@ pub(super) fn checkpoint_truncate(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// The last checkpoint, before the database closes. A reader that outlasts the busy timeout only keeps the log from being
+/// cut: every commit is on disk in it, and the next process that opens the database reads it from there.
+pub(super) fn checkpoint_at_shutdown(conn: &Connection) -> Result<(), StoreError> {
+    match checkpoint_truncate(conn) {
+        Err(StoreError::Sqlite(e)) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+            eprintln!("Store closed with its write-ahead log in place: {e}");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 /// Copy the log back without taking the write lock. Commits may arrive meanwhile, so a few passes chase the end.
 fn copy_back(conn: &Connection) -> Result<(), StoreError> {
     let mut seen = None;
