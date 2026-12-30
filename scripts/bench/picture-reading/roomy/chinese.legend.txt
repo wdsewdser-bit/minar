@@ -1,0 +1,18 @@
+A grey ¶ ends a line, and long lines wrap at the edge. Every mark belongs to the text, also the backticks around a word and a comma at the end of a line. Full-width marks (，：；（）！？) are blue, ASCII ones are black. A red number ‹3› on yellow stands for a piece of the text that is given here: read the piece in its place, never the number.
+‹1›（T
+‹2›r）
+‹3›（7
+‹4›*（
+‹5›6）
+‹6›0）
+‹7›9）
+‹8›（2
+‹9›–
+‹10›=（
+‹11›（C
+‹12›m）
+‹13›） |
+‹14›g（
+‹15›−
+‹16›6（
+‹17›（M

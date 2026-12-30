@@ -312,22 +312,18 @@ uncached input there.
 ## Can the models read the pictures?
 
 Pictures only help if the model reads them as well as text. This test shows five texts as Minar draws them: two source files, a page in Chinese and two lists
-of commits with hashes of 40 characters. The model copies 30 lines that were drawn by lot. A line counts only when every character is right.
+of commits with hashes of 40 characters. The model copies 30 lines that were drawn by lot. A line counts only when every character is right. Each model gets
+the [style](#which-style-to-choose) that Minar uses for it by default:
 
-| Model, medium effort | Round 1 | Round 2 | Round 3 | Total |
-| --- | ---: | ---: | ---: | ---: |
-| Claude Opus 5.6 | 29/30 | 30/30 | 30/30 | **89/90** |
-| Claude Sonnet 5.6 | 29/30 | 29/30 | 30/30 | **88/90** |
-| GPT-6.3 Astra | 22/30 | 21/30 | 23/30 | **66/90** |
+| Model, medium effort | Style | Round 1 | Round 2 | Round 3 | Total |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Claude Opus 5.6 | standard | 30/30 | 30/30 | 30/30 | **90/90** |
+| Claude Sonnet 5.6 | standard | 30/30 | 30/30 | 30/30 | **90/90** |
+| GPT-6.3 Astra | roomy | 28/30 | 26/30 | 27/30 | **81/90** |
 
-The one line that Opus lost is in the Chinese page: a path without its `benchmarks/`. Code and commits are all right.
-Sonnet copied the line beside the right one twice, and no single character wrong.
-
-GPT-6.3 Astra swaps characters inside numbers and hashes, leaves out a part of a path, or copies the line beside the right one. The table shows it
-with the pictures for Claude, whose lines are 14 pixels apart. GPT takes a picture apart into squares of 32 pixels, and it misreads a line twice as
-often when an edge between two squares cuts through it. So Minar now draws the lines for GPT 16 pixels apart, two to a square. In 600 lines from ten
-other texts, this left 2.5% of the lines wrong instead of 6.2%; as text, 0.3% were wrong. That is still worse than Claude, so Minar sends GPT pictures
-only if you add the model to `text_picture_models`.
+GPT-6.3 Astra copied all lines of code right. Seven of its nine wrong lines are in the Chinese page, where it left out a word, a column of a table or a
+space. The other two are commits: one wrong character in a hash, and one line that goes on with the text of the next. With standard pictures it had only
+66 of 90 lines right. It still reads worse than Claude, so Minar sends GPT pictures only if you add the model to `text_picture_models`.
 
 You can repeat the test with your own model. It needs the Claude Code CLI or the Codex CLI, signed in, and a round is five calls:
 
@@ -336,7 +332,34 @@ node scripts/bench/picture-reading/run.mjs --cli claude --model claude-opus-5-6 
 node scripts/bench/picture-reading/run.mjs --cli codex --model gpt-6.3-astra --effort medium --rounds 3
 ```
 
-It prints the score of each round and every line that the model got wrong. The texts and pictures are in `scripts/bench/picture-reading`.
+It prints the score of each round and every line that the model got wrong. The texts and pictures are in `scripts/bench/picture-reading`. Add
+`--style roomy`, `--style standard` or `--style compact` to try a style before you choose it for your model.
+
+### Which style to choose
+
+In the settings you can choose for each model how its pictures are drawn. The letters are the same in every style. What differs is the room around them:
+
+- **Roomy**: 16 pixels from one line to the next.
+- **Standard**: 14 pixels from one line to the next.
+- **Compact**: like standard, but blanks and punctuation are narrower, and there is no margin at the top and the bottom.
+
+To compare the styles, the models copied lines from real tool output: code, test logs, file lists and tables. The Claude models copied about 2,200 lines from
+37 texts in each style, GPT 600 lines from ten of these texts. Within a model, all styles got the same lines:
+
+| Style | Size of the pictures | Lines wrong, Opus 5.6 | Lines wrong, Sonnet 5.6 | Lines wrong, GPT-6.3 Astra |
+| --- | ---: | ---: | ---: | ---: |
+| Roomy | 112% | 16 (0.7%) | 58 (2.6%) | 25 (4.2%) |
+| Standard | 100% | 13 (0.6%) | 48 (2.2%) | 41 (6.8%) |
+| Compact | 88% | 29 (1.3%) | 95 (4.3%) | 66 (11.0%) |
+
+- **Claude does best with standard.** Roomy pictures cost more, and it reads them no better.
+- **GPT needs roomy.** It takes a picture apart into squares of 32 pixels, and it misreads a line twice as often when an edge between two squares cuts through
+  it. Two roomy lines fill a square exactly. From plain text it got 0.3% of the lines wrong.
+- **Compact saves little.** Pictures are about a fifth of what a long task costs, so pictures that are 12% smaller save 2% to 3% of it. In return about twice
+  as many lines are misread.
+
+A line is wrong here when a character is wrong or the model copied another line. Ten of the 25 lines that GPT got wrong with roomy are in one answer, which wrote `|` for every `│`. Mistakes only in the number of spaces, in the length of a row of equal marks
+or in the color codes of a terminal are left out. The size is that of 259 large results of real work. These calls are not in the data file below.
 
 ### Why the letters are not smaller
 
@@ -402,7 +425,7 @@ That would save about 3% of a whole task and makes about twice as many mistakes,
 - **A row with the whole alphabet at the top** helps letters of 5 pixels a lot (56 wrong lines of 630 without it, 16 with it) and letters of 6 pixels not
   at all.
 - **Characters as patterns of dots, with a table that explains them,** cannot be read: 0 of 20 lines, also at twice the size.
-- **No help:** bolder letters, narrower pages, colored digits, a colored first word, `‹=×40›` for a long row of the same mark, and no margin around the text.
+- **No help:** bolder letters, narrower pages, colored digits, a colored first word, and `‹=×40›` for a long row of the same mark.
 
 These calls are not in the data file below.
 

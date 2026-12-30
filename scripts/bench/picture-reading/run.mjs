@@ -2,6 +2,9 @@
 //
 //   node scripts/bench/picture-reading/run.mjs --cli claude --model claude-opus-5-6 --effort medium --rounds 3
 //   node scripts/bench/picture-reading/run.mjs --cli codex --model gpt-6.3-astra --effort medium --rounds 3
+//   node scripts/bench/picture-reading/run.mjs --cli claude --model claude-opus-5-6 --style compact
+//
+// Without --style, GPT gets roomy pictures and every other model standard ones, as in Minar.
 //
 // Needs the Claude Code CLI or the Codex CLI, signed in: the calls use your subscription or key. A round is five calls.
 // Each call shows the pictures of one text of this folder and asks for six of its lines. A line counts when every
@@ -15,6 +18,9 @@ import { parseArgs } from "node:util";
 import { isMain } from "../../../bridge/is-main.mjs";
 
 const dir = import.meta.dirname;
+
+/** How the pictures of a style were drawn. Each style has a folder of its own. */
+export const STYLES = { roomy: "gpt", standard: "claude", compact: "claude" };
 
 /** The lines that a model has to copy. They were drawn by lot before the first run. */
 export const QUESTIONS = {
@@ -43,8 +49,8 @@ export function grade(name, answer) {
   return { right: lines.filter((l) => l.read === l.text).length, wrong: lines.filter((l) => l.read !== l.text) };
 }
 
-export function question(name) {
-  const legend = readFileSync(join(dir, name + ".legend.txt"), "utf8");
+export function question(name, style) {
+  const legend = readFileSync(join(dir, style, name + ".legend.txt"), "utf8");
   return (
     "The pictures show a text, page after page. " +
     legend +
@@ -55,11 +61,11 @@ export function question(name) {
   );
 }
 
-export const pictures = (name) =>
-  readdirSync(dir)
+export const pictures = (name, style) =>
+  readdirSync(join(dir, style))
     .filter((file) => file.startsWith(name + ".page"))
     .sort()
-    .map((file) => join(dir, file));
+    .map((file) => join(dir, style, file));
 
 function call(command, args, input, cwd) {
   // On Windows npm installs a .cmd file, which only a shell can start.
@@ -85,12 +91,12 @@ const events = (out) =>
     .map((line) => JSON.parse(line));
 
 const ASK = {
-  async claude(name, { model, effort }, cwd) {
+  async claude(name, { model, effort, style }, cwd) {
     const image = (file) => {
       const source = { type: "base64", media_type: "image/png", data: readFileSync(file, "base64") };
       return { type: "image", source };
     };
-    const content = [...pictures(name).map(image), { type: "text", text: question(name) }];
+    const content = [...pictures(name, style).map(image), { type: "text", text: question(name, style) }];
     const args = ["-p", "--model", model, "--effort", effort, "--tools", "", "--setting-sources", "", "--verbose"];
     args.push("--strict-mcp-config", "--no-session-persistence", "--system-prompt", "You answer the question.");
     args.push("--input-format", "stream-json", "--output-format", "stream-json");
@@ -98,11 +104,11 @@ const ASK = {
     const result = events(await call("claude", args, input, cwd)).findLast((event) => event.type === "result");
     return { answer: result.result ?? "", output: result.usage.output_tokens };
   },
-  async codex(name, { model, effort }, cwd) {
+  async codex(name, { model, effort, style }, cwd) {
     const args = ["exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "--json"];
     args.push("-m", model, "-c", "model_reasoning_effort=" + effort, "-C", cwd);
-    for (const file of pictures(name)) args.push("-i", file);
-    const all = events(await call("codex", [...args, "--", "-"], question(name), cwd));
+    for (const file of pictures(name, style)) args.push("-i", file);
+    const all = events(await call("codex", [...args, "--", "-"], question(name, style), cwd));
     const answer = all.findLast((event) => event.item?.type === "agent_message")?.item.text ?? "";
     return { answer, output: all.findLast((event) => event.usage)?.usage.output_tokens };
   },
@@ -115,11 +121,14 @@ async function main() {
       model: { type: "string", default: "claude-opus-5-6" },
       effort: { type: "string", default: "medium" },
       rounds: { type: "string", default: "1" },
+      style: { type: "string" },
       save: { type: "string" },
     },
   });
   const ask = ASK[values.cli];
   if (!ask) throw new Error("--cli is claude or codex");
+  values.style ??= values.cli === "codex" ? "roomy" : "standard";
+  if (!Object.hasOwn(STYLES, values.style)) throw new Error("--style is " + Object.keys(STYLES).join(", "));
   const names = Object.keys(QUESTIONS);
   const cwd = mkdtempSync(join(tmpdir(), "picture-reading-"));
   const saved = [];
