@@ -50,7 +50,7 @@ use self::step_collector::{collect_step, StepLinks};
 use self::stream_runner::{
     execute_backend_step, execute_shadow_consult, poll_inflight, recv_cache_observation, StepDelivery,
 };
-use self::tool_batch::{prune_read_reports, ToolBatch};
+use self::tool_batch::{prune_known_notices, reports_job, ToolBatch};
 use self::tool_runner::ReportedStop;
 use self::turn_seal::compute_exploration_tokens;
 use self::turn_state::{

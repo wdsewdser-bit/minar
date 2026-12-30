@@ -44,7 +44,7 @@ where
         let sid = self.session_id.to_string();
         let now = clock::now_ms();
         let checked = tokio::task::spawn_blocking(move || {
-            prune_read_reports(&store, &sid, &mut request)?;
+            prune_known_notices(&store, &sid, &mut request, &[])?;
             let is_resume = request.job_notification_meta.as_ref().is_some_and(|m| m["kind"] == "quota.resume");
             let route = request.job_notification_route.as_ref().map(|(a, p, m)| (a.as_str(), p.as_str(), m.as_str()));
             let allowed = store.read_with(|c| {

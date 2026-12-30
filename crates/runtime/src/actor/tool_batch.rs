@@ -386,7 +386,7 @@ pub(super) fn record_tool_result(
 }
 
 #[test]
-fn partial_receipt_prunes_only_delivered_child() {
+fn a_batch_keeps_only_the_notices_that_are_new_to_the_model() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
     store.write_with(|tx,_| {
@@ -394,27 +394,39 @@ fn partial_receipt_prunes_only_delivered_child() {
             INSERT INTO stream(id,kind) VALUES('s','session');
             INSERT INTO session(id,workspace_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
             VALUES('s','w','test','test','one','{}','{}','{}','running',1,1);
-            INSERT INTO job_notification(id,session_id,kind,payload,created_at,delivered_at) VALUES ('a','s','job.subagent','{}',1,2),('b','s','job.subagent','{}',1,NULL);")?;
+            INSERT INTO job_notification(id,session_id,kind,payload,created_at,delivered_at) VALUES ('a','s','job.exec','{}',1,2),('b','s','job.exec','{}',1,NULL),('c','s','job.exec','{}',1,NULL);")?;
         Ok(())
     }).unwrap();
-    let mut req = TurnRequest::new("A</task-notification>\nB</task-notification>\nhint");
-    req.job_notification_ids = vec!["a".into(), "b".into()];
+    let mut req = TurnRequest::new("A</task-notification>\nB</task-notification>\nC</task-notification>\nhint");
+    req.job_notification_ids = vec!["a".into(), "b".into(), "c".into()];
     req.job_notification_meta = Some(
-        serde_json::json!({"kind":"job.subagent","jobs":[{"summary":"A"},{"summary":"B","applied_file_changes":2}]}),
+        serde_json::json!({"kind":"job.exec","jobs":[{"summary":"A"},{"summary":"B","applied_file_changes":2},{"summary":"C"}]}),
     );
-    prune_read_reports(&store, "s", &mut req).unwrap();
+    // The first is delivered, and the running turn carries the last.
+    prune_known_notices(&store, "s", &mut req, &["c".into()]).unwrap();
     assert_eq!(req.job_notification_ids, vec!["b"]);
     assert_eq!(req.user_input, "B</task-notification>\nhint");
-    assert_eq!(req.job_notification_meta.unwrap()["applied_file_changes"], 2);
+    assert_eq!(req.job_notification_meta.as_ref().unwrap()["applied_file_changes"], 2);
+    let known = prune_known_notices(&store, "s", &mut req, &["b".into()]);
+    assert!(matches!(known, Err(RuntimeError::JobWakeDeferred)));
 }
 
-pub(super) fn prune_read_reports(store: &Store, sid: &str, request: &mut TurnRequest) -> Result<(), RuntimeError> {
+pub(super) fn reports_job(notice: &Value) -> bool {
+    notice["kind"].as_str().is_some_and(harness_store::job_notifications::delivers_at_tool_boundary)
+}
+
+/// Takes the job notices out of a queued request that the model already has: it read them in the meantime, or the
+/// running turn carries them.
+pub(super) fn prune_known_notices(
+    store: &Store,
+    sid: &str,
+    request: &mut TurnRequest,
+    carried: &[String],
+) -> Result<(), RuntimeError> {
     let ids = &mut request.job_notification_ids;
-    let Some(meta) = request.job_notification_meta.as_mut().filter(|m| m["kind"] == "job.subagent" && ids.len() > 1)
-    else {
-        return Ok(());
-    };
-    let keep = store.read_with(|c| harness_store::job_notifications::pending_receipt_indices(c, sid, ids))?;
+    let Some(meta) = request.job_notification_meta.as_mut().filter(|meta| reports_job(meta)) else { return Ok(()) };
+    let mut keep = store.read_with(|c| harness_store::job_notifications::pending_receipt_indices(c, sid, ids))?;
+    keep.retain(|&i| !carried.contains(&ids[i]));
     if keep.len() == ids.len() {
         return Ok(());
     }

@@ -157,6 +157,11 @@ macro_rules! active_turn {
                 ActiveProgress { $( $field: self.$field.clone(), )* }
             }
 
+    /// The notices that came along with the user's message. They count as delivered only when the turn ends.
+    pub(super) fn carried_notices(&self) -> &[String] {
+        self.deferred_job_receipts.as_ref().map_or(&[], |(_, ids)| ids)
+    }
+
             /// The turn goes on in another window. A later failed step would report the sizes measured in the old one.
             pub(super) fn forget_window_samples(&mut self) {
                 self.context_sample.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -520,7 +525,10 @@ pub(super) fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
         ActorCommand::Snapshot { reply } => {
             let _ = reply.send(Err(error));
         }
-        ActorCommand::DropReadReports { reply } => {
+        ActorCommand::DropKnownNotices { reply } => {
+            let _ = reply.send(Err(error));
+        }
+        ActorCommand::CarriedNotices { reply } => {
             let _ = reply.send(Err(error));
         }
         ActorCommand::ReadyForJobWake { reply } => {

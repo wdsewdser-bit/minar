@@ -92,9 +92,12 @@ pub(super) enum ActorCommand {
     Snapshot {
         reply: Reply<SessionActorSnapshot>,
     },
-    /// A native run is at a tool-batch boundary: forget queued notices it has already read.
-    DropReadReports {
+    /// A native run is at a tool-batch boundary: forget queued notices that it already has.
+    DropKnownNotices {
         reply: Reply<()>,
+    },
+    CarriedNotices {
+        reply: Reply<Vec<String>>,
     },
     ReadyForJobWake {
         reply: Reply<bool>,
@@ -156,11 +159,16 @@ where
             ActorCommand::DeleteNote { note_id, reply } => answer(reply, self.delete_note(note_id).await),
             ActorCommand::ContextSnapshot { reply } => answer(reply, Ok(self.build_context_snapshot())),
             ActorCommand::Snapshot { reply } => answer(reply, Ok(self.snapshot())),
-            ActorCommand::DropReadReports { reply } => {
-                if let Some(control) = self.active_turn.as_ref().map(|turn| Arc::clone(&turn.input_control)) {
-                    self.drop_read_reports(&control);
+            ActorCommand::DropKnownNotices { reply } => {
+                if let Some(turn) = self.active_turn.take() {
+                    self.drop_known_notices(&turn);
+                    self.active_turn = Some(turn);
                 }
                 answer(reply, Ok(()));
+            }
+            ActorCommand::CarriedNotices { reply } => {
+                let carried = self.active_turn.as_ref().map(|turn| turn.carried_notices().to_vec());
+                answer(reply, Ok(carried.unwrap_or_default()));
             }
             ActorCommand::ReadyForJobWake { reply } => {
                 let ready = self.is_idle();

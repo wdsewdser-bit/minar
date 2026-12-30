@@ -128,7 +128,7 @@ pub fn job_wake_allowed(
         if quota_only && !kind.starts_with("quota.") {
             return Ok(false);
         }
-        receipt |= kind == "daemon" || kind.starts_with("job.");
+        receipt |= delivers_at_tool_boundary(&kind);
     }
     // route = (account, provider, model). A session's own rejection covers its account; a peer's only the same model.
     if let Some((account, provider, model)) = route {
@@ -189,6 +189,11 @@ pub fn fence_stopped_job_wakes_in_tx(
         [sid],
     )?;
     Ok(())
+}
+
+/// Whether the notice reports a background job. Such a notice may follow the current tool batch, child results included.
+pub fn delivers_at_tool_boundary(kind: &str) -> bool {
+    kind == "daemon" || kind.starts_with("job.")
 }
 
 /// A notice about a message between a session and one of its children, apart from the results of children.

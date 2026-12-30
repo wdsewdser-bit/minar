@@ -299,8 +299,11 @@ impl Drain {
         if is_resume_cue(&lead.kind) && !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? {
             return Ok(self.not_yet(&lead, "not_ready"));
         }
+        // The user's message took the notices of a pause along, and they stay undelivered until its turn ends. Queued
+        // again, they would end that turn early and then start none of their own.
+        let carried = self.handle.carried_notices().await.map_err(runtime_rpc_error)?;
         // The gate goes along: a round that is aborted here must not store a card after the gate is free again.
-        let (gate, admission) = self.blocking(move |drain| Ok((gate, drain.admit(scope, &lead)?))).await?;
+        let (gate, admission) = self.blocking(move |drain| Ok((gate, drain.admit(scope, &lead, &carried)?))).await?;
         let turn = match admission {
             Admission::Turn(turn) => *turn,
             Admission::NoTurn(end) => return Ok(end),
@@ -334,7 +337,7 @@ impl Drain {
     }
 
     /// The checks and the durable admission of one turn. The caller holds the admission gate.
-    fn admit(&self, scope: Scope, lead: &JobNotificationRecord) -> Result<Admission> {
+    fn admit(&self, scope: Scope, lead: &JobNotificationRecord, carried: &[String]) -> Result<Admission> {
         let (store, sid) = (&self.store, &self.sid);
         if lead.kind == "deploy.continue" {
             let payload: Value = serde_json::from_str(&lead.payload)?;
@@ -344,7 +347,7 @@ impl Drain {
                 return Ok(Admission::NoTurn(Delivery::Done));
             }
         }
-        let rows = self.batch(scope, lead)?;
+        let rows = self.batch(scope, lead, carried)?;
         let Some(first) = rows.first() else {
             self.log_skipped(lead, "inflight_or_gone");
             return Ok(Admission::NoTurn(Delivery::Done));
@@ -374,8 +377,14 @@ impl Drain {
     }
 
     /// The notices that go out with `lead` now. They are read again because the turns before this one took time: one may
-    /// be delivered or read by now, which would refuse the whole batch, and new ones join.
-    fn batch(&self, scope: Scope, lead: &JobNotificationRecord) -> Result<Vec<JobNotificationRecord>> {
+    /// be delivered or read by now, which would refuse the whole batch, and new ones join. The ones that the running turn
+    /// carries stay out.
+    fn batch(
+        &self,
+        scope: Scope,
+        lead: &JobNotificationRecord,
+        carried: &[String],
+    ) -> Result<Vec<JobNotificationRecord>> {
         let (store, sid) = (&self.store, &self.sid);
         // Before the read: a notice leaves this set only after it is marked as delivered.
         let inflight = self.inflight.lock().unwrap().clone();
@@ -404,7 +413,7 @@ impl Drain {
             }
             _ => store.get_job_notification(&lead.id)?.filter(|row| row.delivered_at.is_none()).into_iter().collect(),
         };
-        rows.retain(|row| !inflight.contains(&row.id));
+        rows.retain(|row| !inflight.contains(&row.id) && !carried.contains(&row.id));
         Ok(rows)
     }
 
