@@ -53,7 +53,10 @@ def main():
         if ord(char) in in_mono and mono.getlength(char) <= 9:
             face, width, left, base = bold if use_bold else mono, 8, 0, 11
         elif ord(char) in in_han and han.getlength(char) >= 12:
-            face, width, left, base = han, 16, (16 - han.getlength(char)) / 2, 11
+            # One pixel lower than the letters, or most Han characters lose the top of a stroke. The full-width marks stay
+            # above their underline.
+            base = 11 if 0xFF01 <= ord(char) <= 0xFF5E else 12
+            face, width, left = han, 16, (16 - han.getlength(char)) / 2
         elif ord(char) in in_han and han.getlength(char) <= 9:
             face, width, left, base = han, 8, (8 - han.getlength(char)) / 2, 11
         else:
