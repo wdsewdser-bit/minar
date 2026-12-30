@@ -110,10 +110,11 @@ impl ChatGptSession {
                 let supports_vision =
                     model["input_modalities"].as_array().map(|a| a.iter().any(|v| v.as_str() == Some("image")));
                 let display_name = model["display_name"].as_str().or_else(|| model["title"].as_str());
-                let context_window = model["context_window"]
-                    .as_u64()
-                    .or_else(|| model["max_context_tokens"].as_u64())
-                    .or_else(|| model["context_length"].as_u64());
+                // Codex fills `context_window` unless the user sets another one, up to `max_context_window`: 1M less the longest
+                // answer. Here the user always sets one, so only the second is a limit.
+                let context_window = ["max_context_window", "context_window", "max_context_tokens", "context_length"]
+                    .iter()
+                    .find_map(|key| model[key].as_u64().filter(|&tokens| tokens > 0));
                 let max_output_tokens = model["max_output_tokens"].as_u64();
                 let default_thinking =
                     model["default_reasoning_level"].as_str().map(|s| if s == "none" { "off" } else { s });
