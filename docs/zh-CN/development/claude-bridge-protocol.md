@@ -1,4 +1,4 @@
-<!-- source: docs/development/claude-bridge-protocol.md 52d92bc55bfb -->
+<!-- source: docs/development/claude-bridge-protocol.md 92efdd31a4d8 -->
 
 [English](../../development/claude-bridge-protocol.md)
 
@@ -159,7 +159,7 @@
 | `last_assistant_uuid` | 回答的最后一条 |
 | `safe_rewind_anchor` | 能回到的最后一条 |
 
-打开 `context_handoff.draw_programs` 后，一批工具调用结束时，桥接会向服务端要这批 `run_code` 程序的图片（`draw_programs`）。如果有图片，就让 CLI 停在这一批，把图片写进对话文件、放在结果前面，再用一句很短的提示接着同一段对话。这仍算同一轮，也不会发送 `window_handoff`。交互式通道和命令行传输不这样做。
+打开 `context_handoff.draw_programs` 后，一批工具调用结束时，桥接会向服务端要这批 `run_code` 程序的图片（`draw_programs`）。如果有图片，就让 CLI 停在这一批，把图片写进对话文件、放在结果前面，再用一句很短的提示接着同一段对话。CLI 停下时还会写一行“被钩子叫停”，Claude 会在下一次请求前读到它，所以桥接把这一行删掉。这仍算同一轮，也不会发送 `window_handoff`。交互式通道和命令行传输不这样做。
 
 ## 回退
 

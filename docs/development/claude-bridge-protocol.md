@@ -164,7 +164,7 @@ The most important fields of `turn_completed`:
 | `last_assistant_uuid` | The last entry of the answer |
 | `safe_rewind_anchor` | The last entry one can go back to |
 
-With `context_handoff.draw_programs`, the bridge asks the server after a batch of tool calls for pictures of the `run_code` programs (`draw_programs`). If there are any, it stops the CLI at that batch, writes the pictures into the transcript in front of the results, and resumes the same conversation with a short prompt. The turn stays one turn and no `window_handoff` is sent. The interactive channel and the command-line transport do not do this.
+With `context_handoff.draw_programs`, the bridge asks the server after a batch of tool calls for pictures of the `run_code` programs (`draw_programs`). If there are any, it stops the CLI at that batch, writes the pictures into the transcript in front of the results, and resumes the same conversation with a short prompt. The CLI has then also written a line that a hook stopped it. The bridge removes this line, because Claude would read it before its next request. The turn stays one turn and no `window_handoff` is sent. The interactive channel and the command-line transport do not do this.
 
 ## Going back
 

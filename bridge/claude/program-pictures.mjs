@@ -1,10 +1,7 @@
 // Puts pictures of the programs that the model just wrote into the transcript of the CLI, before its next request reads
 // them. Only that batch is changed, which no cache holds yet.
 
-import fs from "node:fs";
-import { replaceFile } from "./tail-strip/files.mjs";
-import { withStripLock } from "./tail-strip/lock.mjs";
-import { waitForToolResults } from "./transcript.mjs";
+import { rewriteAfterBatch } from "./transcript-rewrite.mjs";
 
 export const PROGRAM_TOOL = "mcp__harness__run_code";
 
@@ -12,12 +9,9 @@ export const PROGRAM_TOOL = "mcp__harness__run_code";
  * Changes the calls of `programs` (id to blocks of pictures) that succeeded, and returns how many. The other lines keep
  * every byte. `note` takes the place of a program; `rules` for reading the pictures go to the first one.
  */
-export async function showPrograms({ file, ids, programs, note, rules, timeoutMs, beforeRename }) {
-  if (!(await waitForToolResults(file, ids, timeoutMs)))
-    throw new Error("The transcript does not have the results of the batch");
-  return withStripLock(file, fs, () => {
-    const before = fs.statSync(file);
-    const lines = fs.readFileSync(file, "utf8").split("\n");
+export async function showPrograms({ programs, note, rules, ...batch }) {
+  let count = 0;
+  await rewriteAfterBatch({ ...batch, kind: "programs" }, (lines) => {
     const rows = new Map(); // line number to the parsed line of one of these calls
     for (const [i, line] of lines.entries()) {
       if (![...programs.keys()].some((id) => line.includes(id))) continue;
@@ -35,7 +29,8 @@ export async function showPrograms({ file, ids, programs, note, rules, timeoutMs
         .map((b) => b.tool_use_id)
         .filter((id) => programs.has(id)),
     );
-    if (!shown.size) return 0;
+    if (!shown.size) return null;
+    count = shown.size;
     let unsaid = rules;
     for (const [i, row] of rows) {
       let changed = false;
@@ -55,16 +50,7 @@ export async function showPrograms({ file, ids, programs, note, rules, timeoutMs
       }
       if (changed) lines[i] = JSON.stringify(row);
     }
-    replaceFile(file, lines.join("\n"), {
-      fsOps: fs,
-      kind: "programs",
-      beforeRename: () => {
-        beforeRename?.();
-        const now = fs.statSync(file);
-        if (now.mtimeMs !== before.mtimeMs || now.size !== before.size)
-          throw new Error("The transcript changed while it was rewritten");
-      },
-    });
-    return shown.size;
+    return lines;
   });
+  return count;
 }
