@@ -30,9 +30,10 @@ async fn credits_fallback_uses_credit_account_then_returns_to_subscription() {
     }
     sample_credits(&entries[1], json!({"has_credits": true, "unlimited": false, "balance": "12"}));
     assert!(s.has_available_account());
+    assert!(!s.active_can_go_on_with_credits(), "alice has none");
     assert!(start(&s).await.is_ok());
     assert_eq!(*http.sent.lock().unwrap(), ["bob"]);
-    assert!(s.active_on_credits());
+    assert!(s.active_on_credits() && s.active_can_go_on_with_credits());
     let status = s.status().await.unwrap();
     assert_eq!(status["accounts"][1]["using_credits"], true);
     // Still no subscription headroom: stay on the credit account.

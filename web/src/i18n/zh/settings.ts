@@ -273,8 +273,8 @@ export const settings = {
   "At the limit of the 5-hour quota the work is wrapped up, at the limit of the weekly quota a handover is asked for. After wrapping up or a refusal, work goes on 90 seconds after the reset. After a failure of the provider nothing wakes up.":
     "5 小时额度达到阈值时安排收尾，周额度达到阈值时请求交接；收尾或额度被拒后，在重置 90 秒后恢复。供应商故障暂停时不唤醒。",
   "90% by default, for the 5-hour and the weekly quota alike.": "默认 90%，同时适用于 5 小时和周额度。",
-  "When the quota of all accounts is used up, work goes on with an account that has credits, and uses them. Once there is quota again, it switches back. Off by default.":
-    "所有账号订阅额度都用完时，改用有积分的账号继续（会消耗积分）；订阅额度恢复后自动切回。默认关闭。",
+  "When the quota of all accounts is used up, work goes on with an account that has credits, and uses them. Work does not pause at the limit above while the account in use has credits. Once there is quota again, it switches back. Off by default.":
+    "所有账号订阅额度都用完时，改用有积分的账号继续（会消耗积分）。当前账号还有积分时，到了上面的阈值也不会暂停。订阅额度恢复后自动切回。默认关闭。",
   "No key is set up, or the decision API is not set up": "未配置 key / 决策 API 未配置",
   "The last {n} prefetches cost more than they saved (net {net}), so the decision API was switched off for prefetch":
     "近 {n} 轮预取净收益为负（净收益 {net}），已自动将决策 API 分流降级为关闭",

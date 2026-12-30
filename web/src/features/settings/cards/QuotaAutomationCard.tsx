@@ -49,7 +49,7 @@ export function QuotaAutomationCard(props: { state: ReturnType<typeof createQuot
             <SettingsRow
               title={t("Use credits when the quota of the subscription is used up")}
               desc={t(
-                "When the quota of all accounts is used up, work goes on with an account that has credits, and uses them. Once there is quota again, it switches back. Off by default.",
+                "When the quota of all accounts is used up, work goes on with an account that has credits, and uses them. Work does not pause at the limit above while the account in use has credits. Once there is quota again, it switches back. Off by default.",
               )}
             >
               <Toggle

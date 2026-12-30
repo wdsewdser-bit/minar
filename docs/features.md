@@ -161,7 +161,8 @@ For the subscriptions of Claude and ChatGPT. It is on by default; the settings a
 - Running subagents are told too: they save or write down what is unfinished and end. When one still works after five minutes, the page says so. Minar does
   not stop it by force.
 - `Limit for the used quota (%)` changes the 90%.
-- `Use credits when the quota of the subscription is used up` lets Minar use paid credits when all accounts are used up. Off by default.
+- `Use credits when the quota of the subscription is used up` lets Minar use paid credits when all accounts are used up. While the account in use has
+  credits, sessions do not pause at the limit above. Off by default.
 
 A session that is paused like this needs nothing from you: do not send the task again.
 
