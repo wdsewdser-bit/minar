@@ -38,12 +38,13 @@ fn what_is_easy_to_misread_goes_along_as_text() {
 
 #[test]
 fn a_long_run_of_blanks_takes_the_place_of_its_length() {
-    let width = |line: &str| {
+    let end = |line: &str| {
         let mut canvas = Canvas::default();
         canvas.line(line, &mut Pieces::default());
-        (canvas.x - MARGIN) / CELL - 1
+        canvas.x
     };
-    assert_eq!(["a  b", "a   b", "a            b"].map(width), [4, 3, 4]);
+    assert_eq!(["a  b", "a   b", "a            b"].map(|line| (end(line) - MARGIN) / CELL - 1), [4, 3, 4]);
+    assert_eq!(end("a   7"), end("a   b") + GAP, "beside it, the length would look like a part of the 7");
     let rule = "stands for that many spaces";
     let code = "if a {\n            b();\n}\n".repeat(200);
     assert!(draw(&code, Billing::Claude).unwrap().legend().contains(rule));

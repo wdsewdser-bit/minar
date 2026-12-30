@@ -31,13 +31,15 @@ const BLUE: u8 = 4;
 const GREY: u8 = 7;
 const RED_ON_YELLOW: u8 = 10;
 const YELLOW: u8 = 13;
-/// Has two shades only, because a pixel has 4 bits.
-const GREEN_ON_GREY: u8 = 14;
-/// The lightest shade of the grey ink.
-const LIGHT_GREY: u8 = GREY;
+/// The only shade between the two, because a pixel has 4 bits.
+const WHITE_ON_GREEN: u8 = 14;
+const GREEN: u8 = 15;
 
 /// A longer run of blanks is drawn as its length. As text it costs next to nothing, as blank cells as much as letters.
 const MAX_BLANKS: usize = 2;
+/// Keeps that length apart from a number behind it. Without the gap, and in green on grey, Sonnet 5.6 read three blanks
+/// and `49` as 349: so in 30 of 194 such lines, and in none of them since.
+const GAP: usize = 6;
 
 /// How a model counts what it reads. For the texts it is what a character of each kind costs, measured on the files of
 /// this repository; for the pictures it is what the providers document.
@@ -229,7 +231,7 @@ fn rules(text: &str, pieces: &Pieces) -> Vec<&'static str> {
          around a word and a comma at the end of a line.",
     ];
     if text.contains(&" ".repeat(MAX_BLANKS + 1)) {
-        rules.push("A green number on a grey box stands for that many spaces, it is not part of the text.");
+        rules.push("A white number on a green box stands for that many spaces, it is not part of the text.");
     }
     if text.contains('\t') {
         rules.push("A grey → is a tab.");
@@ -303,7 +305,7 @@ impl Canvas {
                 blanks += 1;
                 continue;
             }
-            self.blanks(std::mem::take(&mut blanks));
+            self.blanks(std::mem::take(&mut blanks), Some(c));
             let joins = !missing.is_empty() && matches!(c, '\u{fe0f}' | '\u{200d}');
             if joins || !(matches!(c, ' ' | '\t') || GLYPHS.places.contains_key(&(c, false))) {
                 missing.push(c);
@@ -318,17 +320,22 @@ impl Canvas {
                 c => self.glyph(c, BLACK),
             }
         }
-        self.blanks(blanks);
+        self.blanks(blanks, None);
         if !missing.is_empty() {
             self.numbered(&missing, pieces);
         }
     }
 
-    fn blanks(&mut self, count: usize) {
+    fn blanks(&mut self, count: usize, next: Option<char>) {
         if count <= MAX_BLANKS {
             (0..count).for_each(|_| self.glyph(' ', BLACK));
-        } else {
-            count.to_string().chars().for_each(|digit| self.glyph(digit, GREEN_ON_GREY));
+            return;
+        }
+        self.edge();
+        count.to_string().chars().for_each(|digit| self.glyph(digit, WHITE_ON_GREEN));
+        self.edge();
+        if next.is_some_and(|c| c.is_ascii_digit()) {
+            self.x += GAP;
         }
     }
 
@@ -341,29 +348,40 @@ impl Canvas {
     fn glyph(&mut self, c: char, ink: u8) {
         let paper = match ink {
             RED_ON_YELLOW => Some(YELLOW),
-            GREEN_ON_GREY => Some(LIGHT_GREY),
+            WHITE_ON_GREEN => Some(GREEN),
             _ => None,
         };
-        let shades = if ink == GREEN_ON_GREY { 2 } else { 3 };
         let bits = GLYPHS.places.get(&(c, paper.is_some())).map(|place| &GLYPHS.bits[place.clone()]);
         let width = bits.map_or(CELL, |bits| bits.len() * 4 / LINE);
-        if self.rows.is_empty() || self.x + width > WIDTH - MARGIN {
-            self.rows.resize(self.rows.len() + LINE, [BACKGROUND; WIDTH]);
-            self.x = MARGIN;
-        }
-        let top = self.rows.len() - LINE;
+        let top = self.room(width);
         for (y, row) in self.rows[top..].iter_mut().enumerate() {
             for (x, pixel) in row[self.x..self.x + width].iter_mut().enumerate() {
                 let at = y * width + x;
                 let level = bits.map_or(0, |bits| bits[at / 4] >> (6 - at % 4 * 2) & 3);
                 if level > 0 {
-                    *pixel = ink + level.min(shades) - 1;
+                    *pixel = if ink == WHITE_ON_GREEN && level > 1 { BACKGROUND } else { ink + level - 1 };
                 } else if let Some(paper) = paper.filter(|_| y < LINE - 1) {
                     *pixel = paper;
                 }
             }
         }
         self.x += width;
+    }
+
+    /// One more pixel of the green box. A digit fills its cell, so without it the white would run into the page.
+    fn edge(&mut self) {
+        let top = self.room(1);
+        self.rows[top..top + LINE - 1].iter_mut().for_each(|row| row[self.x] = GREEN);
+        self.x += 1;
+    }
+
+    /// The top of the row where the next `width` pixels go, which is a new one when they do not fit any more.
+    fn room(&mut self, width: usize) -> usize {
+        if self.rows.is_empty() || self.x + width > WIDTH - MARGIN {
+            self.rows.resize(self.rows.len() + LINE, [BACKGROUND; WIDTH]);
+            self.x = MARGIN;
+        }
+        self.rows.len() - LINE
     }
 }
 
@@ -421,7 +439,8 @@ fn png(rows: &[[u8; WIDTH]]) -> Vec<u8> {
     file
 }
 
-/// The background, three shades of each ink, the yellow behind the numbers of the pieces, and the green of the blanks.
+/// The background, three shades of each ink, the yellow behind the numbers of the pieces, and the green behind the
+/// numbers of blanks.
 fn palette() -> Vec<u8> {
     const WHITE: [u32; 3] = [255; 3];
     const MARKED: [u32; 3] = [255, 232, 120];
@@ -431,7 +450,7 @@ fn palette() -> Vec<u8> {
         colors.extend((1..=3).flat_map(|level| (0..3).map(move |i| (paper[i] * (3 - level) + ink[i] * level) / 3)));
     }
     colors.extend(MARKED);
-    colors.extend([110, 165, 140, 0, 110, 60]);
+    colors.extend([110, 170, 140, 0, 110, 60]);
     colors.into_iter().map(|value| value as u8).collect()
 }
 

@@ -1,2 +1,2 @@
-A grey ¶ ends a line, and long lines wrap at the edge. Every mark belongs to the text, also the backticks around a word and a comma at the end of a line. A green number on a grey box stands for that many spaces, it is not part of the text. A red number ‹3› on yellow stands for a piece of the text that is given here: read the piece in its place, never the number.
+A grey ¶ ends a line, and long lines wrap at the edge. Every mark belongs to the text, also the backticks around a word and a comma at the end of a line. A white number on a green box stands for that many spaces, it is not part of the text. A red number ‹3› on yellow stands for a piece of the text that is given here: read the piece in its place, never the number.
 ‹1›🔍
