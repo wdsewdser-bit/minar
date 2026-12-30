@@ -360,6 +360,11 @@ texts in each style, GPT 600 lines from ten of these texts. Within a model, all 
 - **GPT needs roomy.** It takes a picture apart into squares of 32 pixels, and it misread a line twice as often when an edge between two squares cut through
   it. Two roomy lines fill a square exactly. From plain text it got 0.3% of the lines wrong.
 - **The boxes help Sonnet and GPT most.** Before, most lines that Sonnet got wrong were the line above or below the right one.
+- **For Claude the box stands close to its own line since.** The gap before a box is 10 pixels wide and the one behind it 1 pixel, which makes the pictures
+  1.7% larger. In 5,550 lines Sonnet then copied the line above 10 times instead of 19, and got 34 lines wrong instead of 47. In 3,330 lines Opus got 20 wrong
+  instead of 24, which may be chance. The table and the first reading test show the pictures before this change. GPT was not tried and keeps its gaps.
+- **Many of the other mistakes are corrections.** The model writes what is usual or what a line nearby has, such as `text not null` for `text null`. A
+  sentence beside the pictures that asked it to go by what is printed did not help.
 
 A line is wrong here when a character is wrong or the model copied another line. Mistakes only in the number of spaces, in the length of a row of equal marks
 or in the color codes of a terminal are left out. The pictures of this comparison were drawn by a script. Those of Minar leave a little more room between a
