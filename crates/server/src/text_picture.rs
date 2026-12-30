@@ -164,22 +164,40 @@ impl Reader {
     }
 }
 
-/// What the styles differ in.
+/// The gaps around the box of a line number, in pixels.
+#[derive(Clone, Copy)]
+struct NumberGaps {
+    before: usize,
+    after: usize,
+    /// Between the box and the length of a run of blanks.
+    before_blanks: usize,
+}
+
+/// How the text looks for a reader.
 #[derive(Clone, Copy)]
 struct Layout {
     /// From the top of a line to the top of the next one at least, in pixels.
     line: usize,
     /// How the ASCII characters look that are hard to take for another one.
     letters: Face,
+    number: NumberGaps,
 }
 
-impl From<PictureStyle> for Layout {
-    fn from(style: PictureStyle) -> Self {
-        match style {
-            PictureStyle::Roomy => Self { line: ROOMY_LINE, letters: Face::Narrow },
-            PictureStyle::Standard => Self { line: GLYPH_HEIGHT, letters: Face::Narrow },
-            PictureStyle::Compact => Self { line: GLYPH_HEIGHT, letters: Face::Narrowest },
-        }
+impl From<Reader> for Layout {
+    fn from(reader: Reader) -> Self {
+        let (line, letters) = match reader.style {
+            PictureStyle::Roomy => (ROOMY_LINE, Face::Narrow),
+            PictureStyle::Standard => (GLYPH_HEIGHT, Face::Narrow),
+            PictureStyle::Compact => (GLYPH_HEIGHT, Face::Narrowest),
+        };
+        // With about the same gap on both sides, Sonnet 5.6 took a number for that of the line before it: it copied the
+        // line above in 19 of 5,550 lines, and in 10 once the box stood close to its own line. Only Claude was tried.
+        let number = if reader.billing == Billing::Claude {
+            NumberGaps { before: 10, after: 1, before_blanks: 4 }
+        } else {
+            NumberGaps { before: 3, after: 2, before_blanks: GAP }
+        };
+        Self { line, letters, number }
     }
 }
 
@@ -205,7 +223,7 @@ pub(crate) fn draw(text: &str, reader: Reader) -> Option<Drawn> {
     if cost < MIN_TOKENS || is_mostly_numbers(text) {
         return None;
     }
-    let mut strip = Strip::new(reader.style.into());
+    let mut strip = Strip::new(reader.into());
     let mut pieces = Pieces::default();
     let lines: Vec<_> = text.lines().map(|line| Line::from(line.trim_end())).collect();
     for (i, line) in lines.iter().enumerate() {
@@ -447,8 +465,8 @@ impl Strip {
         let text = line.text;
         if let Some(label) = line.label {
             self.boxed(label, WHITE_ON_NAVY);
-            // The box of a run of blanks comes next.
-            self.gap(if text.starts_with(&" ".repeat(MAX_BLANKS + 1)) { GAP } else { 2 });
+            let NumberGaps { after, before_blanks, .. } = self.layout.number;
+            self.gap(if text.starts_with(&" ".repeat(MAX_BLANKS + 1)) { before_blanks } else { after });
         }
         let mut from = 0;
         for piece in MISREAD.find_iter(text) {
@@ -458,7 +476,7 @@ impl Strip {
         }
         self.plain(&text[from..], pieces);
         if is_end_clear {
-            self.gap(3);
+            self.gap(self.layout.number.before);
         } else {
             self.glyph('¶', GREY);
         }

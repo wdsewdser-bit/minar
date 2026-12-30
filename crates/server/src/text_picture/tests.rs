@@ -71,7 +71,7 @@ fn marks_that_look_like_ascii_ones_stand_out() {
 }
 
 fn strip(line: &str, reader: Reader) -> Strip {
-    let mut strip = Strip::new(reader.style.into());
+    let mut strip = Strip::new(reader.into());
     strip.line(&line.into(), false, &mut Pieces::default());
     strip
 }
@@ -152,6 +152,19 @@ fn a_number_at_the_start_of_a_line_gets_a_box() {
 }
 
 #[test]
+fn for_claude_a_number_stands_closer_to_its_own_line_than_to_the_one_before() {
+    let gaps = |text: &str, model| {
+        let mut strip = Strip::new(Reader::new(model, None).into());
+        strip.line(&Line::from(text), true, &mut Pieces::default());
+        let gaps: Vec<_> = strip.marks.iter().map(|mark| mark.gap).filter(|&gap| gap > 0).collect();
+        gaps
+    };
+    assert_eq!(gaps("105: abc", "claude-opus-5-6"), [1, 10]);
+    assert_eq!(gaps("105:     abc", "claude-opus-5-6"), [4, 10]);
+    assert_eq!(gaps("105: abc", "gpt-6.3-astra"), [2, 3]);
+}
+
+#[test]
 fn an_empty_line_between_numbered_ones_has_an_end_mark() {
     let text =
         |between: &str| format!("1: let range = before[start..end];\n{between}2: the hunk of a file\n").repeat(100);
@@ -186,7 +199,7 @@ fn a_picture_is_as_wide_as_it_is_cheapest() {
     let line = "    let range_text = &before_text[range_start..line_offsets[hunk.end]];\n";
     for model in ["claude-opus-5-6", "gpt-6.3-astra"] {
         let reader = Reader::new(model, None);
-        let mut strip = Strip::new(reader.style.into());
+        let mut strip = Strip::new(reader.into());
         (0..100).for_each(|_| strip.line(&line.into(), false, &mut Pieces::default()));
         let price =
             |width| strip.pages(width, reader.billing).iter().map(|page| reader.billing.page(page)).sum::<f64>();
