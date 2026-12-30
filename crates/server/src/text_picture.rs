@@ -27,6 +27,10 @@ const ROOMY_LINE: usize = 16;
 
 /// A shorter text stays text. So the model gets the exact characters of a few lines when it prints only those.
 const MIN_TOKENS: f64 = 600.0;
+/// Claude gets shorter results of tools as pictures too. Opus 5.6 copied 3 of 268 lines of such results wrong, and none
+/// from text. One of them was a hash, so a short text with a long hash stays text.
+const MIN_RESULT_TOKENS_OF_CLAUDE: f64 = 200.0;
+static LONG_HASH: LazyLock<Regex> = LazyLock::new(|| Regex::new("[0-9a-fA-F]{32}").expect("pattern of a long hash"));
 
 /// How many digits a text has for each letter at least, to count as a table of numbers. Such a text stays text: a model
 /// that copied tables of coordinates got one value in 200 wrong from pictures, and none from text. Code has far fewer
@@ -216,6 +220,8 @@ pub(crate) struct Drawn {
     pub pieces: String,
     /// PNG files.
     pub pages: Vec<Vec<u8>>,
+    /// Whether the text has fewer than `MIN_TOKENS`. Behind the pictures of such a result stands `WORK_FROM_MEMORY`.
+    pub is_short: bool,
 }
 
 impl Drawn {
@@ -226,9 +232,14 @@ impl Drawn {
 
 /// `None`: the text is short or a table of numbers, or as pictures it would not cost much less.
 pub(crate) fn draw(text: &str, reader: Reader) -> Option<Drawn> {
+    draw_from(MIN_TOKENS, text, reader)
+}
+
+fn draw_from(min_tokens: f64, text: &str, reader: Reader) -> Option<Drawn> {
     let billing = reader.billing;
     let cost = billing.text(text);
-    if cost < MIN_TOKENS || is_mostly_numbers(text) {
+    let is_short = cost < MIN_TOKENS;
+    if cost < min_tokens || is_mostly_numbers(text) || is_short && LONG_HASH.is_match(text) {
         return None;
     }
     let mut strip = Strip::new(reader.into());
@@ -239,14 +250,18 @@ pub(crate) fn draw(text: &str, reader: Reader) -> Option<Drawn> {
         let is_end_clear = line.label.is_some() && lines.get(i + 1).is_none_or(|next| next.label.is_some());
         strip.line(line, start, is_end_clear, &mut pieces);
     }
-    let mut drawn = Drawn { rules: rules(text, &lines, &starts, &pieces), pieces: pieces.list(), pages: Vec::new() };
+    let rules = rules(text, &lines, &starts, &pieces);
+    let mut drawn = Drawn { rules, pieces: pieces.list(), pages: Vec::new(), is_short };
     let price = |pages: &[Page]| pages.iter().map(|page| billing.page(page)).sum::<f64>();
     let pages = billing
         .widths()
         .map(|width| strip.pages(width, billing))
         .min_by(|a, b| price(a).total_cmp(&price(b)))
         .expect("a width");
-    if price(&pages) + billing.text(&drawn.legend()) > cost * billing.max_share() {
+    // A window gets each rule once. Charged to every short text, the rules would keep 29% of them text with the standard
+    // style and 58% with shared starts.
+    let beside = if is_short { billing.text(&drawn.pieces) } else { billing.text(&drawn.legend()) };
+    if price(&pages) + beside > cost * billing.max_share() {
         return None;
     }
     drawn.pages = pages.iter().map(|page| png(page.width, &strip.pixels(page))).collect();
@@ -278,12 +293,11 @@ const WORK_FROM_PICTURES: &str = "Work from them as from text, also many steps l
 
 /// The model recalls code from old pictures exactly, but out of habit it reads the file again before it edits, and stops
 /// after a change to look at a result that its checks already passed. It leaves both only if it is told so right before
-/// its next step, not beside the picture or in the tool description.
+/// its next step, not beside the picture or in the tool description. After a short result in pictures Opus 5.6 opened the
+/// file again in 3 of 3 tries without these words, and in none of 4 with them behind the pictures.
 pub(crate) const WORK_FROM_MEMORY: &str =
-    "[harness] Files shown earlier in this window, also as pictures, can be quoted exactly \
-    from memory. Write the next edits from them now, without reading them again: if a file has changed, an old text \
-    that no longer fits writes nothing, and the error shows the current lines. Let the same program run the checks \
-    and, once they pass, take the step after them; a check that fails stops it there.";
+    "[harness] Quote files shown earlier in this window, also as pictures, from memory in your next edits, and do not \
+    read them again first: an old text that no longer fits writes nothing. Let the same program run the checks and go on.";
 
 /// What stands in the place of a program that is shown as pictures with its result. A model copies what its earlier
 /// calls look like: after a bare "shown as a picture" it handed that in as its next program.
@@ -321,7 +335,8 @@ pub(crate) fn draw_program(code: &str, reader: Reader) -> Option<Drawn> {
 pub(crate) fn draw_result(text: &str, reader: Reader) -> Option<(Drawn, &str)> {
     let is_note = |line: &str| line.starts_with("[run_code]") || line.starts_with("[harness_hint:");
     let body: usize = text.split_inclusive('\n').take_while(|line| !is_note(line)).map(str::len).sum();
-    let mut drawn = draw(&text[..body], reader)?;
+    let min_tokens = if reader.billing == Billing::Claude { MIN_RESULT_TOKENS_OF_CLAUDE } else { MIN_TOKENS };
+    let mut drawn = draw_from(min_tokens, &text[..body], reader)?;
     drawn.rules.insert(0, WORK_FROM_PICTURES);
     Some((drawn, &text[body..]))
 }

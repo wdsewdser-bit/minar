@@ -23,6 +23,7 @@ pub(crate) fn anthropic(
         let source = json!({ "type": "base64", "media_type": image.blob.media_type, "data": data });
         content.push(json!({ "type": "image", "source": source }));
     }
+    content.extend(below(images).map(|text| json!({ "type": "text", "text": text })));
     Ok(json!(content))
 }
 
@@ -39,6 +40,7 @@ pub(crate) fn responses(
     for image in images {
         content.push(responses_image(resolver, &image.blob)?);
     }
+    content.extend(below(images).map(|text| json!({ "type": "input_text", "text": text })));
     Ok(json!(content))
 }
 
@@ -53,7 +55,12 @@ pub(crate) fn fallback(text: &str, images: &[ToolImage]) -> String {
 
 /// The text of a tool result for a model that sees its pictures.
 pub(crate) fn beside<'a>(text: &'a str, images: &'a [ToolImage]) -> &'a str {
-    images.iter().find_map(|image| image.drawn.as_deref()).unwrap_or(text)
+    images.iter().find_map(|image| image.drawn.as_deref()).map_or(text, |drawn| &drawn.above)
+}
+
+/// What such a model reads behind the pictures.
+pub(crate) fn below<'a>(images: impl IntoIterator<Item = &'a ToolImage>) -> Option<&'static str> {
+    images.into_iter().find_map(|image| image.drawn.as_deref()?.below)
 }
 
 /// The pictures that are not only the text of the result once more.
@@ -78,6 +85,7 @@ pub(crate) fn chat_message(
     for image in images {
         content.push(chat_image(resolver, &image.blob)?);
     }
+    content.extend(below(images.iter().copied()).map(|text| json!({ "type": "text", "text": text })));
     Ok(json!({ "role": "user", "content": content }))
 }
 

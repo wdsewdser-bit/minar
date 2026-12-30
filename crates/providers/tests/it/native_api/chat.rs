@@ -22,7 +22,8 @@ async fn chat_answers_although_the_model_takes_no_pictures() {
     let blob = BlobRef::from_bytes(b"pixels", "image/png");
     let resolver = MapImageResolver::with_blob(&blob, b"pixels");
     let screenshot = harness_types::ToolImage { blob, path: "shot.png".into(), width: 8, height: 4, drawn: None };
-    let page = harness_types::ToolImage { drawn: Some("Read the picture.".into()), ..screenshot.clone() };
+    let beside = harness_types::BesidePictures { above: "Read the picture.".into(), below: None };
+    let page = harness_types::ToolImage { drawn: Some(beside.into()), ..screenshot.clone() };
     let mut result = tool_result(3, Role::Tool);
     let Block::ToolResult { images, content, .. } = &mut result.blocks[0] else { panic!("a result") };
     images.extend([page, screenshot]);
