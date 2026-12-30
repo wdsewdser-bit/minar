@@ -22,6 +22,7 @@ const API_KEY = "sk-ant-minar-synthetic-not-a-secret";
 const TOKEN = "synthetic-team-mcp";
 const CATALOG = "fixture-catalog";
 const NONCE = "fixture";
+const READ = { name: "read", input: { path: "fixture.txt" } };
 const TOOL = "mcp__harness__read";
 const TOOL_USE = "toolu_01TESTULTRAMARKER00000001";
 const FACT = "MINAR-ULTRA-WIRE-只给下一请求";
@@ -30,9 +31,8 @@ const HANDOFF = "Continue the synthetic work in a new window.";
 
 const count = (value, part) => JSON.stringify(value).split(part).length - 1;
 
-/** The model answers its first request with a tool call and its second one with a text. */
-function modelReply(res, model, turn) {
-  const first = turn === 1;
+/** The model answers with this call of a tool, or with a text. */
+function modelReply(res, model, turn, call) {
   const emit = (event) => res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
   res.writeHead(200, { "Content-Type": "text/event-stream", "request-id": `req_minar_${turn}` });
   emit({
@@ -51,19 +51,21 @@ function modelReply(res, model, turn) {
   emit({
     type: "content_block_start",
     index: 0,
-    content_block: first ? { type: "tool_use", id: TOOL_USE, name: TOOL, input: {} } : { type: "text", text: "" },
+    content_block: call
+      ? { type: "tool_use", id: TOOL_USE.slice(0, -1) + turn, name: "mcp__harness__" + call.name, input: {} }
+      : { type: "text", text: "" },
   });
   emit({
     type: "content_block_delta",
     index: 0,
-    delta: first
-      ? { type: "input_json_delta", partial_json: '{"path":"fixture.txt"}' }
+    delta: call
+      ? { type: "input_json_delta", partial_json: JSON.stringify(call.input) }
       : { type: "text_delta", text: "complete" },
   });
   emit({ type: "content_block_stop", index: 0 });
   emit({
     type: "message_delta",
-    delta: { stop_reason: first ? "tool_use" : "end_turn", stop_sequence: null },
+    delta: { stop_reason: call ? "tool_use" : "end_turn", stop_sequence: null },
     usage: { output_tokens: 12 },
   });
   emit({ type: "message_stop" });
@@ -72,10 +74,11 @@ function modelReply(res, model, turn) {
 
 /**
  * Starts the server. `offer` is what a call for team updates gets until the bridge reports one as sent, `onTool` runs
- * while the tool does, `onWindow` answers the calls about a new window. With `refusesTitles` the model calls no tool.
- * Returns what the server has seen.
+ * while the tool does, `onWindow` answers the calls about a new window. The model makes the `call` in its first `calls`
+ * answers, and none with `refusesTitles`. Returns what the server has seen.
  */
-async function playServer(t, { offerCall = "offer", offer, onTool, onWindow, refusesTitles = false }) {
+async function playServer(t, options) {
+  const { offerCall = "offer", offer, onTool, onWindow, refusesTitles = false, call = READ, calls = 1 } = options;
   const seen = { requests: [], refused: 0, teamCalls: [], toolCalls: 0, failures: [] };
   const reply = (res, value, status = 200) =>
     res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(value));
@@ -96,13 +99,15 @@ async function playServer(t, { offerCall = "offer", offer, onTool, onWindow, ref
     },
     "GET /mcp/tool"(req, res) {
       checkAdapter(req);
-      const inputSchema = { type: "object", properties: { path: { type: "string" } }, required: ["path"] };
-      reply(res, { tools: [{ name: "read", description: "Read synthetic fixture", inputSchema }] });
+      const required = Object.keys(call.input);
+      const properties = Object.fromEntries(required.map((name) => [name, { type: "string" }]));
+      const inputSchema = { type: "object", properties, required };
+      reply(res, { tools: [{ name: call.name, description: "Read synthetic fixture", inputSchema }] });
     },
     async "POST /mcp/tool"(req, res, body) {
       checkAdapter(req);
-      assert.equal(body.name, "read");
-      assert.deepEqual(body.arguments, { path: "fixture.txt" });
+      assert.equal(body.name, call.name);
+      assert.deepEqual(body.arguments, call.input);
       seen.toolCalls += 1;
       await onTool?.(req.headers["x-harness-sdk-tool-use-id"]);
       reply(res, { ok: true, output: "tool result fixture" });
@@ -116,8 +121,9 @@ async function playServer(t, { offerCall = "offer", offer, onTool, onWindow, ref
         return reply(res, { type: "error", error }, 400);
       }
       seen.requests.push(body);
-      assert.ok(seen.requests.length <= 2, "unexpected third model request");
-      modelReply(res, body.model, refusesTitles ? 2 : seen.requests.length);
+      const turn = seen.requests.length;
+      assert.ok(turn <= calls + 1, "unexpected model request " + turn);
+      modelReply(res, body.model, turn, !refusesTitles && turn <= calls ? call : null);
     },
     "POST /v1/messages/count_tokens"(_req, res) {
       reply(res, { input_tokens: 80 });
@@ -379,6 +385,47 @@ test("a new window gets equal images once, with the origin of each", options, as
   assert.equal(images(second)[0].source.data, images(first)[0].source.data);
   for (const label of [...origins, ...references]) assert.equal(count(second.messages, label), 1);
 });
+
+test(
+  "after a rewrite the model reads the results and the word to go on, and the cache knows the rest",
+  options,
+  async (t) => {
+    const picture = { type: "text", text: "synthetic picture" };
+    const server = await playServer(t, {
+      call: { name: "run_code", input: { code: "synthetic()" } },
+      calls: 2,
+      onWindow({ op, programs }) {
+        if (op !== "draw_programs") return;
+        return { programs: programs.map(({ id }) => ({ id, blocks: [picture] })), note: "shown", rules: "" };
+      },
+    });
+    const bridge = await openBridge(t, server);
+    const endpoint = `${server.origin}/window`;
+    const context_handoff = { endpoint, nonce: NONCE, catalog_id: CATALOG, draw_programs: true };
+    const turn = await bridge.startTurn({ context_handoff, team_updates_endpoint: undefined });
+    assert.equal((await turn.completion).is_error, false);
+    assert.deepEqual(server.failures, []);
+    assert.equal(bridge.queries(), 3);
+
+    // The CLI marks the end of each request for the cache, and may send one text without a block around it.
+    const plain = ({ role, content }) => {
+      const blocks = typeof content === "string" ? [{ type: "text", text: content }] : content;
+      return { role, content: blocks.map(({ cache_control, ...block }) => block) };
+    };
+    const [first, ...later] = server.requests.map(({ messages }) => messages.map(plain));
+    assert.equal(later.length, 2);
+    let known = first;
+    for (const messages of later) {
+      assert.deepEqual(messages.slice(0, known.length), known);
+      const [called, answered, ...others] = messages.slice(known.length);
+      assert.deepEqual([called.role, called.content.map(({ input }) => input)], ["assistant", [{ code: "shown" }]]);
+      const [{ content: printed }, ...words] = answered.content;
+      assert.deepEqual(printed, [picture, { type: "text", text: "tool result fixture" }]);
+      assert.deepEqual([words, others], [[{ type: "text", text: "[harness] Go on." }], []]);
+      known = messages;
+    }
+  },
+);
 
 /** A deployment holds the turn between two model requests: when the tool has ended, or while it is still waiting. */
 async function holdForDeployment(t, { whileToolWaits }) {
