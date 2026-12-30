@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use harness_types::{BlobRef, Block, Message, MessageId, PreparedRequest, Provenance, Role, ToolImage};
 
 use super::{
-    split_tower, Billing, Drawn, PRINTED_NOTE, PROGRAM_IN_PICTURES, PROGRAM_NOTE, RESULT_NOTE, WORK_FROM_MEMORY,
+    split_tower, Drawn, Reader, PRINTED_NOTE, PROGRAM_IN_PICTURES, PROGRAM_NOTE, RESULT_NOTE, WORK_FROM_MEMORY,
 };
 
 const OVERVIEW_IN_PICTURES: &str =
@@ -32,7 +32,7 @@ const MAX_BYTES: usize = 16 * 1024 * 1024;
 /// that the model wrote for them. `is_exact`: a tool whose results the model needs word for word.
 pub(crate) fn draw_texts(
     request: &mut PreparedRequest,
-    billing: Billing,
+    reader: Reader,
     window: Option<u64>,
     programs: bool,
     is_exact: fn(&str) -> bool,
@@ -43,7 +43,7 @@ pub(crate) fn draw_texts(
         sheet.rules.iter().copied().filter(|rule| told.insert(*rule)).collect()
     };
 
-    let overview = draw_overview(request, billing, &mut room, &mut new_rules);
+    let overview = draw_overview(request, reader, &mut room, &mut new_rules);
 
     // The pictures of a program go with its result, and a result with an error can have none.
     let succeeded: HashSet<_> = request
@@ -67,7 +67,7 @@ pub(crate) fn draw_texts(
                         continue;
                     }
                     let Some(code) = input["code"].as_str().map(str::to_owned) else { continue };
-                    let Some(program) = sheet(Kind::Program, &code, billing).filter(|sheet| room.take(sheet)) else {
+                    let Some(program) = sheet(Kind::Program, &code, reader).filter(|sheet| room.take(sheet)) else {
                         continue;
                     };
                     input["code"] = PROGRAM_IN_PICTURES.into();
@@ -90,7 +90,7 @@ pub(crate) fn draw_texts(
                     let above = program
                         .as_ref()
                         .map(|sheet| [&[PROGRAM_NOTE], &new_rules(sheet)[..]].concat().join(" ") + &sheet.pieces);
-                    let result = sheet(Kind::Result, content, billing).filter(|sheet| room.take(sheet));
+                    let result = sheet(Kind::Result, content, reader).filter(|sheet| room.take(sheet));
                     let beside = result.as_ref().map(|sheet| {
                         let beside = [&[RESULT_NOTE], &new_rules(sheet)[..]].concat().join(" ") + &sheet.pieces;
                         match sheet.notes.as_str() {
@@ -140,13 +140,13 @@ pub(crate) fn draw_texts(
 /// The system prompt can hold no pictures, so they become the first message.
 fn draw_overview(
     request: &mut PreparedRequest,
-    billing: Billing,
+    reader: Reader,
     room: &mut Room,
     new_rules: &mut impl FnMut(&Sheet) -> Vec<&'static str>,
 ) -> Option<Message> {
     let tower = request.system_layers.iter_mut().find(|layer| harness_context::is_tower(layer))?;
     let (kept, rest) = split_tower(tower);
-    let sheet = sheet(Kind::Overview, &rest, billing).filter(|sheet| room.take(sheet))?;
+    let sheet = sheet(Kind::Overview, &rest, reader).filter(|sheet| room.take(sheet))?;
     *tower = format!("{kept}\n{OVERVIEW_IN_PICTURES}");
     let text = [&[OVERVIEW_LABEL], &new_rules(&sheet)[..]].concat().join(" ") + &sheet.pieces;
     let mut blocks = vec![Block::Text { text }];
@@ -212,7 +212,7 @@ enum Kind {
     Program,
 }
 
-type Key = (Kind, Billing, blake3::Hash);
+type Key = (Kind, Reader, blake3::Hash);
 
 /// What was drawn lately, because every request of a window has the texts of the one before. Also a text that stays
 /// text is in here.
@@ -261,15 +261,15 @@ impl Recent {
     }
 }
 
-fn sheet(kind: Kind, text: &str, billing: Billing) -> Option<Arc<Sheet>> {
-    let key = (kind, billing, blake3::hash(text.as_bytes()));
+fn sheet(kind: Kind, text: &str, reader: Reader) -> Option<Arc<Sheet>> {
+    let key = (kind, reader, blake3::hash(text.as_bytes()));
     if let Some(known) = RECENT.lock().expect("recent pictures").get(&key) {
         return known;
     }
     let drawn = match kind {
-        Kind::Result => super::draw_result(text, billing),
-        Kind::Overview => super::draw(text, billing).map(|drawn| (drawn, "")),
-        Kind::Program => super::draw_program(text, billing).map(|drawn| (drawn, "")),
+        Kind::Result => super::draw_result(text, reader),
+        Kind::Overview => super::draw(text, reader).map(|drawn| (drawn, "")),
+        Kind::Program => super::draw_program(text, reader).map(|drawn| (drawn, "")),
     };
     let sheet = drawn.map(|(Drawn { rules, pieces, pages }, notes)| {
         let page = |png: Vec<u8>| Page {

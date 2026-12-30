@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::bridge_mcp::http::{bind_fetch_listener, handle_input_boundary};
-use crate::text_picture::Billing;
+use crate::text_picture::Reader;
 
 #[test]
 fn mcp_listener_rebinds_when_fetch_would_reject_the_allocated_port() {
@@ -161,7 +161,7 @@ async fn a_large_result_goes_as_pictures_only_where_the_model_reads_them() {
     let types = |blocks: &[Value]| blocks.iter().map(|b| b["type"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
     assert_eq!(types(&content("run_code", result.clone()).await), ["text"], "off");
 
-    srv.set_text_pictures("s", Some(Billing::Claude));
+    srv.set_text_pictures("s", Some(Reader::new("claude-opus-5-6", None)));
     let blocks = content("run_code", result.clone()).await;
     assert_eq!(types(&blocks), ["text", "image", "image", "text"]);
     assert!(!blocks[0]["text"].as_str().unwrap().contains("first + second"));
@@ -176,7 +176,7 @@ async fn a_large_result_goes_as_pictures_only_where_the_model_reads_them() {
 async fn a_window_gets_each_rule_for_reading_pictures_once() {
     let srv = BridgeMcpServer::new();
     srv.register_session("s", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
-    srv.set_text_pictures("s", Some(Billing::Claude));
+    srv.set_text_pictures("s", Some(Reader::new("claude-opus-5-6", None)));
     let note = |window: Option<&'static str>, line: &'static str| {
         let reg = srv.inner.sessions.lock().unwrap().get("s").unwrap().clone();
         let result = ToolExecResult::ok_readonly(json!({"ok":true,"logs":vec![line; 400]}).to_string());
@@ -229,7 +229,7 @@ async fn a_result_that_the_window_already_holds_comes_whole_and_with_a_note() {
 async fn after_the_first_pictures_a_text_result_says_to_edit_from_memory() {
     let srv = BridgeMcpServer::new();
     srv.register_session("s", PathBuf::from("."), Arc::new(EchoToolRunner::default())).unwrap();
-    srv.set_text_pictures("s", Some(Billing::Claude));
+    srv.set_text_pictures("s", Some(Reader::new("claude-opus-5-6", None)));
     let reg = srv.inner.sessions.lock().unwrap().get("s").unwrap().clone();
     let result = |lines: usize| {
         ToolExecResult::ok_readonly(json!({"ok":true,"logs":vec!["let total = first + second;"; lines]}).to_string())

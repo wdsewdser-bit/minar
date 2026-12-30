@@ -1,11 +1,11 @@
 import { createMemo, For, type JSX, Show } from "solid-js";
 import { LoadError } from "../../../components/LoadError.tsx";
-import { Select } from "../../../components/Select.tsx";
+import { Select, type SelectOption } from "../../../components/Select.tsx";
 import { NumberRow, SettingsCard, SettingsRow } from "../../../components/SettingsCard.tsx";
 import { Toggle } from "../../../components/Toggle.tsx";
 import { t } from "../../../i18n/translate.ts";
 import { validateHandoffThresholds } from "../../../state/features.ts";
-import type { HarnessFeatures, ModelPoolItem } from "../../../types.ts";
+import type { HarnessFeatures, ModelPoolItem, PictureStyle } from "../../../types.ts";
 import { modelLabel } from "../../providers/providerStatus.ts";
 import { CacheKeepaliveCard } from "../cards/CacheKeepaliveCard.tsx";
 import type { FeatureDraft } from "../drafts/createFeatureDraft.ts";
@@ -296,9 +296,17 @@ function RoutingCard(props: CardProps) {
   );
 }
 
-/** The models that get large texts as pictures, on every channel. */
+const PICTURE_STYLES: SelectOption[] = [
+  { value: "auto", label: t("Automatic") },
+  { value: "roomy", label: t("Roomy"), hint: t("12% larger") },
+  { value: "standard", label: t("Standard") },
+  { value: "compact", label: t("Compact"), hint: t("12% smaller") },
+];
+
+/** The models that get large texts as pictures, on every channel, and how the pictures are drawn for each of them. */
 function PictureModels(props: { features: FeatureDraft; models: ModelPoolItem[] }) {
   const chosen = () => props.features.current().text_picture_models;
+  const styles = () => props.features.current().text_picture_styles;
   // A larger window (`[1m]`) and a dated release are the same model, and so is one that several channels offer.
   const baseName = (id: string) => id.replace(/(-\d{8})?(\[.*)?$/, "");
   const names = createMemo(() => {
@@ -311,26 +319,42 @@ function PictureModels(props: { features: FeatureDraft; models: ModelPoolItem[] 
     const others = chosen().filter((other) => other !== name);
     props.features.edit({ text_picture_models: on ? [...others, name].sort() : others });
   };
+  const draw = (name: string, style: string) => {
+    const { [name]: _, ...others } = styles();
+    const next = style === "auto" ? others : { ...others, [name]: style as PictureStyle };
+    props.features.edit({ text_picture_styles: Object.fromEntries(Object.entries(next).sort()) });
+  };
   return (
     <SettingsRow
       stack
       title={t("Models that get pictures")}
       desc={t(
-        "Opus 5.6 and Sonnet 5.6 read the pictures reliably. Others may mix up lines and digits, so choose them only to try it.",
+        "Opus 5.6 and Sonnet 5.6 read the pictures reliably, GPT-6.3 Astra a little less so. Others may mix up lines and digits, so choose them only to try it. Each model can have its own style. Roomy has more space between the lines, which GPT needs. Compact costs less, but about twice as many lines are misread. Automatic is roomy for GPT and standard for the others.",
       )}
     >
       <div class="settings-checks" role="group" aria-label={t("Models that get pictures")}>
         <For each={names()}>
           {(name) => (
-            <label>
-              <input
-                type="checkbox"
-                checked={chosen().includes(name)}
-                disabled={props.features.unsupported()}
-                onChange={(e) => choose(name, e.currentTarget.checked)}
-              />
-              {label(name)}
-            </label>
+            <div class="settings-check">
+              <label>
+                <input
+                  type="checkbox"
+                  checked={chosen().includes(name)}
+                  disabled={props.features.unsupported()}
+                  onChange={(e) => choose(name, e.currentTarget.checked)}
+                />
+                {label(name)}
+              </label>
+              <Show when={chosen().includes(name)}>
+                <Select
+                  ariaLabel={t("Style of the pictures for {model}", { model: label(name) })}
+                  value={styles()[name] ?? "auto"}
+                  options={PICTURE_STYLES}
+                  disabled={props.features.unsupported()}
+                  onChange={(style) => draw(name, style)}
+                />
+              </Show>
+            </div>
           )}
         </For>
       </div>
@@ -399,6 +423,8 @@ function FeatureFacts(props: { features: FeatureDraft }) {
         <dd>{features().tool_surface_mode}</dd>
         <dt>text_picture_models</dt>
         <dd>{features().text_picture_models.join(", ")}</dd>
+        <dt>text_picture_styles</dt>
+        <dd>{JSON.stringify(features().text_picture_styles)}</dd>
         <dt>image_ttl_turns</dt>
         <dd>{String(features().image_ttl_turns)}</dd>
         <dt>handoff_soft_remind_percent</dt>

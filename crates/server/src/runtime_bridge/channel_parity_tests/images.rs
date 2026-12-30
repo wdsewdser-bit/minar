@@ -92,7 +92,8 @@ async fn a_large_result_goes_as_pictures_on_every_channel_to_the_chosen_models()
         for chosen in [true, false] {
             let sid = channels.open(channel, &format!("pictures-{chosen}"), false).await;
             let models: &[&str] = if chosen { &["claude-opus-5-5", "gemini-4-hydrogen"] } else { &["claude-opus-5-6"] };
-            let patch = json!({"text_pictures": true, "text_picture_models": models});
+            let styles = json!({"claude-opus-5-5": "roomy"});
+            let patch = json!({"text_pictures": true, "text_picture_models": models, "text_picture_styles": styles});
             let patch = json!({"scope": "session", "id": sid, "patch": patch});
             f.service.features_set(&f.admin, command(&format!("{sid}-on"), patch)).await.unwrap();
             if channel == AgyGateway {
@@ -124,6 +125,10 @@ async fn a_large_result_goes_as_pictures_on_every_channel_to_the_chosen_models()
                 });
                 let (content, images) = result.next_back().unwrap();
                 assert!(content.contains(LINE), "{channel:?}: an address that refuses pictures needs the text");
+                assert!(
+                    images.first().is_none_or(|page| page.height == 45 * 16),
+                    "{channel:?}: not in the chosen style"
+                );
                 let drawn = images.first().and_then(|image| image.drawn.as_deref()).unwrap_or(&content);
                 (images.len(), drawn.to_owned())
             };

@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { grade, pictures, QUESTIONS, question, truth } from "./run.mjs";
+import { grade, pictures, QUESTIONS, question, STYLES, truth } from "./run.mjs";
 
-test("every text has pictures, a legend and six lines to copy", () => {
+test("every text has pictures and a legend in each style, and six lines to copy", () => {
   for (const [name, lines] of Object.entries(QUESTIONS)) {
-    assert.ok(pictures(name).length > 0, name);
-    assert.match(question(name), /A grey ¶ ends a line/);
+    for (const style of Object.keys(STYLES)) {
+      assert.ok(pictures(name, style).length > 0, name + " " + style);
+      assert.match(question(name, style), /A grey ¶ ends a line/);
+    }
     const texts = Object.values(truth(name));
     assert.ok(texts.length === lines.length && texts.every((text) => text.length > 20), name);
   }

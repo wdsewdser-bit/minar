@@ -1,6 +1,6 @@
 //! The settings a session runs with, and their presets.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -48,6 +48,18 @@ pub enum AntiSlumpMode {
     #[default]
     Subagent,
     Borrow,
+}
+
+/// How large texts are drawn for a model. The letters have the same size in every style: with smaller ones, each model
+/// that was tried made far more mistakes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PictureStyle {
+    /// More room between the lines.
+    Roomy,
+    Standard,
+    /// Less room for blanks and small marks.
+    Compact,
 }
 
 /// Modular feature flags.
@@ -133,6 +145,9 @@ pub struct HarnessFeatures {
     /// beside the right one, or make up digits.
     #[serde(default = "default_text_picture_models")]
     pub text_picture_models: BTreeSet<String>,
+    /// How the pictures are drawn for a model, where the user chose it. For any other model the server chooses.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub text_picture_styles: BTreeMap<String, PictureStyle>,
     /// With `text_pictures`, the long programs that the model wrote are shown to it as pictures with their results,
     /// before the next request reads them (experimental, default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_program_pictures")]
@@ -185,6 +200,7 @@ impl HarnessFeatures {
             numbered_experience: false,
             text_pictures: false,
             text_picture_models: default_text_picture_models(),
+            text_picture_styles: BTreeMap::new(),
             program_pictures: false,
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
@@ -225,6 +241,7 @@ impl HarnessFeatures {
             numbered_experience: false,
             text_pictures: false,
             text_picture_models: default_text_picture_models(),
+            text_picture_styles: BTreeMap::new(),
             program_pictures: false,
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
@@ -265,6 +282,7 @@ impl HarnessFeatures {
             numbered_experience: false,
             text_pictures: false,
             text_picture_models: default_text_picture_models(),
+            text_picture_styles: BTreeMap::new(),
             program_pictures: false,
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
@@ -320,6 +338,12 @@ impl HarnessFeatures {
     /// release are names of the same model.
     pub fn sends_pictures_to(&self, model: &str) -> bool {
         self.text_pictures && self.text_picture_models.iter().any(|chosen| base_model(chosen) == base_model(model))
+    }
+
+    /// The style that the user chose for the pictures of a model.
+    pub fn picture_style(&self, model: &str) -> Option<PictureStyle> {
+        let mut styles = self.text_picture_styles.iter();
+        styles.find(|(chosen, _)| base_model(chosen) == base_model(model)).map(|(_, style)| *style)
     }
 
     /// Whether the window of a running turn may change. Otherwise the next window begins with the next turn.

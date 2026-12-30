@@ -5,6 +5,10 @@ use super::*;
 
 const CODE: &str = "    let range_text = &before_text[range_start..line_offsets[hunk.end]];\n";
 
+fn claude() -> Reader {
+    Reader::new("claude-opus-5-6", None)
+}
+
 fn message(role: Role, blocks: Vec<Block>) -> Message {
     Message {
         id: MessageId::new("m"),
@@ -52,12 +56,12 @@ fn request(calls: &[(&str, String)]) -> PreparedRequest {
 }
 
 fn draw(mut request: PreparedRequest, window: u64) -> PreparedRequest {
-    draw_texts(&mut request, Billing::Claude, Some(window), false, |tool| tool == "history");
+    draw_texts(&mut request, claude(), Some(window), false, |tool| tool == "history");
     request
 }
 
 fn draw_programs(mut request: PreparedRequest) -> PreparedRequest {
-    draw_texts(&mut request, Billing::Claude, Some(1_000_000), true, |tool| tool == "history");
+    draw_texts(&mut request, claude(), Some(1_000_000), true, |tool| tool == "history");
     request
 }
 
@@ -114,7 +118,7 @@ fn a_long_program_that_worked_is_shown_above_what_it_printed() {
 #[test]
 fn a_program_of_common_length_stays_text() {
     let common = CODE.repeat(60);
-    assert!(super::super::draw(&common, Billing::Claude).is_some(), "pictures of it would be cheaper");
+    assert!(super::super::draw(&common, claude()).is_some(), "pictures of it would be cheaper");
     assert_eq!(codes(&draw_programs(programs(&[(&common, "ok")]))), [common]);
 }
 

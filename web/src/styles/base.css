@@ -1204,6 +1204,19 @@ fieldset[data-region="main"] > .empty-state {
   .select-trigger {
     min-height: 40px;
   }
+
+  /* Beside a wide select the text would be a narrow strip, so the select goes below it. */
+  .row:has(> .select-trigger) {
+    flex-wrap: wrap;
+  }
+
+  .row:has(> .select-trigger) > .row-l {
+    flex-basis: 140px;
+  }
+
+  .row > .select-trigger {
+    min-width: 140px;
+  }
 }
 
 /*
