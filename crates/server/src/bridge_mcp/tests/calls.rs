@@ -186,20 +186,14 @@ async fn a_window_gets_each_rule_for_reading_pictures_once() {
             blocks[0]["text"].as_str().unwrap().to_owned()
         }
     };
-    let (plain, wide) = ("let total = first + second;", "合计，let total = first + second; `已完成`");
+    let (plain, wide) = ("let total = first + second;", "合计，let total = first + second; — 已完成");
     let first = note(Some("one"), plain).await;
-    assert!(first.contains("many steps later. A grey ¶") && !first.contains("blue"));
+    assert!(first.contains("many steps later. A grey ¶") && !first.contains("pink"));
     assert_eq!(note(Some("one"), plain).await, "The pictures below are the text of this result.");
     let new = note(Some("one"), wide).await;
-    assert!(
-        new.contains("are blue") && new.contains("never the number.\n‹1›`已完成`") && !new.contains("grey"),
-        "{new}"
-    );
+    assert!(new.contains("are pink") && new.contains("never the number.\n‹1›—") && !new.contains("grey"), "{new}");
     let pieces = note(Some("one"), wide).await;
-    assert_eq!(
-        pieces, "The pictures below are the text of this result.\n‹1›`已完成`",
-        "the pieces belong to the result"
-    );
+    assert_eq!(pieces, "The pictures below are the text of this result.\n‹1›—", "the pieces belong to the result");
     assert_eq!(note(Some("two"), plain).await, first, "a new window");
     assert_eq!(note(None, plain).await, first);
     assert_eq!(note(None, plain).await, first, "the window is not known");
