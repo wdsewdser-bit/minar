@@ -701,6 +701,16 @@
   gap: 8px 18px;
 }
 
+.settings-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-check .select-trigger {
+  flex: none;
+}
+
 .settings-checks label {
   display: inline-flex;
   align-items: center;

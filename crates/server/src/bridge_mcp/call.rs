@@ -329,9 +329,9 @@ pub(super) async fn model_content(
     // These tools give what was drawn before word for word.
     let is_exact = window::tool(tool);
     let mut from_memory = false;
-    if let Some(billing) = reg.text_pictures.filter(|_| !result.is_error && !is_exact) {
+    if let Some(reader) = reg.text_pictures.filter(|_| !result.is_error && !is_exact) {
         let rules;
-        (content, rules) = off_thread(move || as_pictures(content, billing)).await;
+        (content, rules) = off_thread(move || as_pictures(content, reader)).await;
         if rules.is_empty() {
             from_memory = tool == "run_code" && shown().pictures;
         } else {
@@ -359,9 +359,9 @@ fn already_shown(lines: usize) -> String {
 
 /// The first text of a result as pictures, if that is much cheaper, and the rules for reading them. Before the pictures
 /// stand the pieces that go along as text.
-fn as_pictures(mut content: Vec<Value>, billing: text_picture::Billing) -> (Vec<Value>, Vec<&'static str>) {
+fn as_pictures(mut content: Vec<Value>, reader: text_picture::Reader) -> (Vec<Value>, Vec<&'static str>) {
     let text = content.first().and_then(|block| block["text"].as_str()).unwrap_or_default();
-    let Some((drawn, notes)) = text_picture::draw_result(text, billing) else { return (content, Vec::new()) };
+    let Some((drawn, notes)) = text_picture::draw_result(text, reader) else { return (content, Vec::new()) };
     let page =
         |png: &Vec<u8>| json!({"type":"image","mimeType":"image/png","data":harness_providers::encode_base64(png)});
     let mut blocks = vec![text_block(drawn.pieces)];

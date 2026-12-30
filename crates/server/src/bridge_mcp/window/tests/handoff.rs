@@ -528,7 +528,7 @@ async fn a_new_window_gets_a_long_overview_as_pictures() {
     }
     let plain = turn.control(&reg, json!({"op": "prepare", "native": "old"})).await.unwrap();
     assert_eq!(plain["pictures"], json!([]));
-    reg.text_pictures = Some(crate::text_picture::Billing::Claude);
+    reg.text_pictures = Some(crate::text_picture::Reader::new("claude-opus-5-6", None));
     let drawn = turn.control(&reg, json!({"op": "prepare", "native": "old"})).await.unwrap();
     assert_eq!(drawn["pictures"][1]["source"]["media_type"], "image/png");
     let (plain, drawn) = (plain["prompt"].as_str().unwrap(), drawn["prompt"].as_str().unwrap());
@@ -543,7 +543,7 @@ async fn long_programs_are_drawn_only_with_the_option_and_the_rules_are_said_onc
     let code = "    let range_text = &before_text[range_start..line_offsets[hunk.end]];\n".repeat(100);
     let ask = json!({"op": "draw_programs", "native": "old",
         "programs": [{"id": "long", "code": code}, {"id": "short", "code": "print(1)"}]});
-    reg.text_pictures = Some(crate::text_picture::Billing::Claude);
+    reg.text_pictures = Some(crate::text_picture::Reader::new("claude-opus-5-6", None));
     assert_eq!(turn.control(&reg, ask.clone()).await.unwrap()["programs"], json!([]));
 
     reg.program_pictures = true;

@@ -187,3 +187,14 @@ test("the models that get pictures are compared by their names", () => {
   assert.deepEqual(featureSaveRequest(saved, none, null), { kind: "patch", patch: { text_picture_models: [] } });
   assert.equal(detectPreset(none), null);
 });
+
+test("the picture styles of the models are compared by what they say", () => {
+  const saved = normalizeFeatures({ text_picture_styles: { "gpt-6.3-astra": "roomy" } });
+  const same = normalizeFeatures({ text_picture_styles: { "gpt-6.3-astra": "roomy" } });
+  assert.equal(featureSaveRequest(saved, same, null), null);
+  const text_picture_styles = { "gpt-6.3-astra": "compact" as const };
+  const changed = { ...saved, text_picture_styles };
+  assert.deepEqual(featureSaveRequest(saved, changed, null), { kind: "patch", patch: { text_picture_styles } });
+  assert.deepEqual(normalizeFeatures({}).text_picture_styles, {});
+  assert.equal(detectPreset(changed), null);
+});

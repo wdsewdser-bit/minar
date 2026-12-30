@@ -1,10 +1,10 @@
 //! Partial changes to the settings, as the clients send them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{AntiSlumpMode, HarnessFeatures, ToolSurfaceMode};
+use super::{AntiSlumpMode, HarnessFeatures, PictureStyle, ToolSurfaceMode};
 
 impl HarnessFeatures {
     /// Apply a partial feature patch.
@@ -93,6 +93,9 @@ impl HarnessFeatures {
         if let Some(v) = &patch.text_picture_models {
             self.text_picture_models = v.clone();
         }
+        if let Some(v) = &patch.text_picture_styles {
+            self.text_picture_styles = v.clone();
+        }
         if let Some(v) = patch.program_pictures {
             self.program_pictures = v;
         }
@@ -173,6 +176,9 @@ pub struct HarnessFeaturesPatch {
     pub text_pictures: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_picture_models: Option<BTreeSet<String>>,
+    /// Takes the place of all styles that were chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_picture_styles: Option<BTreeMap<String, PictureStyle>>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_program_pictures")]
     pub program_pictures: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -301,6 +307,24 @@ mod tests {
         assert!(!features.sends_pictures_to("claude-opus-5-6"));
         features.apply_patch(&patch(json!({"text_picture_models": []})));
         assert!(!features.sends_pictures_to("claude-haiku-5-5"));
+    }
+
+    #[test]
+    fn a_model_can_have_a_picture_style_of_its_own() {
+        let mut features = HarnessFeatures::default();
+        let stored = serde_json::to_value(&features).unwrap();
+        assert!(stored.get("text_picture_styles").is_none(), "settings without it are read as no choice");
+        assert_eq!(features.picture_style("gpt-6.3-astra"), None);
+
+        let patch = |value| serde_json::from_value::<HarnessFeaturesPatch>(value);
+        let styles = json!({"text_picture_styles": {"gpt-6.3-astra": "roomy", "claude-opus-5-6": "compact"}});
+        features.apply_patch(&patch(styles).unwrap());
+        assert_eq!(features.picture_style("gpt-6.3-astra"), Some(PictureStyle::Roomy));
+        assert_eq!(features.picture_style("claude-opus-5-6[1m]"), Some(PictureStyle::Compact));
+        assert_eq!(features.picture_style("claude-sonnet-5-6"), None);
+        features.apply_patch(&patch(json!({"text_picture_styles": {}})).unwrap());
+        assert_eq!(features, HarnessFeatures::default());
+        assert!(patch(json!({"text_picture_styles": {"claude-opus-5-6": "tiny"}})).is_err());
     }
 
     #[test]

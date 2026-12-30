@@ -8,7 +8,7 @@ impl WindowTurn {
     /// them stand apart, because only the bridge knows which of the programs it shows first.
     pub(super) async fn draw_programs(&self, reg: &SessionMcpRegistration, args: &Value) -> Result<Value, String> {
         let nothing = json!({"programs": []});
-        let Some(billing) = reg.text_pictures.filter(|_| reg.program_pictures) else { return Ok(nothing) };
+        let Some(reader) = reg.text_pictures.filter(|_| reg.program_pictures) else { return Ok(nothing) };
         let text = |value: &Value| value.as_str().map(str::to_owned);
         let programs: Vec<_> = args["programs"]
             .as_array()
@@ -17,7 +17,7 @@ impl WindowTurn {
             .filter_map(|program| Some((text(&program["id"])?, text(&program["code"])?)))
             .collect();
         let draw = move || {
-            programs.into_iter().filter_map(|(id, code)| Some((id, draw_program(&code, billing)?))).collect::<Vec<_>>()
+            programs.into_iter().filter_map(|(id, code)| Some((id, draw_program(&code, reader)?))).collect::<Vec<_>>()
         };
         let drawn = tokio::task::spawn_blocking(draw).await.map_err(|e| e.to_string())?;
         if drawn.is_empty() {

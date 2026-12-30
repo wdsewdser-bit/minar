@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 use std::ops::Range;
 use std::sync::LazyLock;
 
+use harness_types::features::PictureStyle;
 use regex::Regex;
 
 pub(crate) mod request;
@@ -34,6 +35,11 @@ const YELLOW: u8 = 13;
 const WHITE_ON_GREEN: u8 = 14;
 const GREEN: u8 = 15;
 
+/// A blank between two words in a compact picture.
+const NARROW_BLANK: usize = 4;
+/// Black marks that leave most of their cell empty. In a compact picture they take the columns of their ink and one more on
+/// each side. Letters and digits keep their cells: when those came closer together, Sonnet 5.6 got twice as many lines wrong.
+const NARROW_MARKS: &str = ".,:;!|()[]{}`'\"¶";
 /// A longer run of blanks is drawn as its length. As text it costs next to nothing, as blank cells as much as letters.
 const MAX_BLANKS: usize = 2;
 /// Keeps that length apart from a number behind it. Without the gap, and in green on grey, Sonnet 5.6 read three blanks
@@ -91,13 +97,12 @@ impl Billing {
         }
     }
 
-    /// GPT takes a picture apart into squares of 32 pixels, and it got 9% of the lines wrong that an edge between two
-    /// squares cut through, but 4% of the others. So exactly two of its lines fill a square.
-    fn layout(self) -> Layout {
+    /// The height of the largest picture that the model reads without scaling it down.
+    fn max_height(self) -> usize {
         if self == Self::Gpt {
-            Layout { line: 16, margin: 0, page_lines: 46 }
+            23 * 32
         } else {
-            Layout { line: GLYPH_HEIGHT, margin: 4, page_lines: 51 }
+            728
         }
     }
 
@@ -112,14 +117,43 @@ impl Billing {
     }
 }
 
-/// Where the lines stand on a page. A full page is as high as a picture may be that no model scales down.
+/// A model that gets texts as pictures: how it counts them, and how they are drawn for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Reader {
+    billing: Billing,
+    style: PictureStyle,
+}
+
+impl Reader {
+    /// `chosen`: the style that the user wants for this model. Otherwise GPT gets roomy pictures. It takes a picture apart
+    /// into squares of 32 pixels, and it got 9% of the lines wrong that an edge between two squares cut through, but 4% of
+    /// the others. Two roomy lines fill a square.
+    pub fn new(model: &str, chosen: Option<PictureStyle>) -> Self {
+        let billing = Billing::of(model);
+        let usual = if billing == Billing::Gpt { PictureStyle::Roomy } else { PictureStyle::Standard };
+        Self { billing, style: chosen.unwrap_or(usual) }
+    }
+}
+
+/// What the styles differ in.
 #[derive(Clone, Copy)]
 struct Layout {
     /// From the top of a line to the top of the next one, in pixels.
     line: usize,
     /// What stays empty above the first line and below the last one.
     margin: usize,
-    page_lines: usize,
+    /// Whether blanks and small marks take only the room that they need.
+    is_narrow: bool,
+}
+
+impl From<PictureStyle> for Layout {
+    fn from(style: PictureStyle) -> Self {
+        match style {
+            PictureStyle::Roomy => Self { line: 16, margin: 0, is_narrow: false },
+            PictureStyle::Standard => Self { line: GLYPH_HEIGHT, margin: 4, is_narrow: false },
+            PictureStyle::Compact => Self { line: GLYPH_HEIGHT, margin: 0, is_narrow: true },
+        }
+    }
 }
 
 pub(crate) struct Drawn {
@@ -138,19 +172,21 @@ impl Drawn {
 }
 
 /// `None`: the text is short or a table of numbers, or as pictures it would not cost much less.
-pub(crate) fn draw(text: &str, billing: Billing) -> Option<Drawn> {
+pub(crate) fn draw(text: &str, reader: Reader) -> Option<Drawn> {
+    let billing = reader.billing;
     let cost = billing.text(text);
     if cost < MIN_TOKENS || is_mostly_numbers(text) {
         return None;
     }
-    let layout = billing.layout();
-    let mut canvas = Canvas::new(layout.line);
+    let layout = Layout::from(reader.style);
+    let mut canvas = Canvas::new(layout);
     let mut pieces = Pieces::default();
     for line in text.lines() {
         canvas.line(line.trim_end(), &mut pieces);
     }
     let mut drawn = Drawn { rules: rules(text, &pieces), pieces: pieces.list(), pages: Vec::new() };
-    let pages: Vec<_> = canvas.rows.chunks(layout.page_lines * layout.line).collect();
+    let page_lines = (billing.max_height() - 2 * layout.margin) / layout.line;
+    let pages: Vec<_> = canvas.rows.chunks(page_lines * layout.line).collect();
     let pictures: f64 = pages.iter().map(|rows| billing.page(rows.len() + 2 * layout.margin)).sum();
     if pictures + billing.text(&drawn.legend()) > cost * billing.max_share() {
         return None;
@@ -216,18 +252,18 @@ pub(crate) const PROGRAM_NOTE: &str = "The pictures below first show the program
 pub(crate) const PRINTED_NOTE: &str = "What it printed:";
 
 /// A long program that the model wrote for a call, as pictures.
-pub(crate) fn draw_program(code: &str, billing: Billing) -> Option<Drawn> {
+pub(crate) fn draw_program(code: &str, reader: Reader) -> Option<Drawn> {
     code.chars().nth(LONG_PROGRAM_CHARS - 1)?;
-    let mut drawn = draw(code, billing)?;
+    let mut drawn = draw(code, reader)?;
     drawn.rules.insert(0, WORK_FROM_PICTURES);
     Some(drawn)
 }
 
 /// The text of a tool result as pictures, and what the host says about a program, which stays text.
-pub(crate) fn draw_result(text: &str, billing: Billing) -> Option<(Drawn, &str)> {
+pub(crate) fn draw_result(text: &str, reader: Reader) -> Option<(Drawn, &str)> {
     let is_note = |line: &str| line.starts_with("[run_code]") || line.starts_with("[harness_hint:");
     let body: usize = text.split_inclusive('\n').take_while(|line| !is_note(line)).map(str::len).sum();
-    let mut drawn = draw(&text[..body], billing)?;
+    let mut drawn = draw(&text[..body], reader)?;
     drawn.rules.insert(0, WORK_FROM_PICTURES);
     Some((drawn, &text[body..]))
 }
@@ -302,13 +338,13 @@ static MISREAD: LazyLock<Regex> = LazyLock::new(|| {
 struct Canvas {
     rows: Vec<[u8; WIDTH]>,
     x: usize,
-    /// The height of a line. A glyph stands at the top of it.
-    line_height: usize,
+    /// A glyph stands at the top of its line.
+    layout: Layout,
 }
 
 impl Canvas {
-    fn new(line_height: usize) -> Self {
-        Self { rows: Vec::new(), x: 0, line_height }
+    fn new(layout: Layout) -> Self {
+        Self { rows: Vec::new(), x: 0, layout }
     }
 
     fn line(&mut self, line: &str, pieces: &mut Pieces) {
@@ -353,7 +389,11 @@ impl Canvas {
 
     fn blanks(&mut self, count: usize, next: Option<char>) {
         if count <= MAX_BLANKS {
-            (0..count).for_each(|_| self.glyph(' ', BLACK));
+            let width = if self.layout.is_narrow { NARROW_BLANK } else { CELL };
+            for _ in 0..count {
+                self.room(width);
+                self.x += width;
+            }
             return;
         }
         self.edge();
@@ -378,11 +418,20 @@ impl Canvas {
         };
         let bits = GLYPHS.places.get(&(c, paper.is_some())).map(|place| &GLYPHS.bits[place.clone()]);
         let width = bits.map_or(CELL, |bits| bits.len() * 4 / GLYPH_HEIGHT);
-        let top = self.room(width);
+        let level = |x: usize, y: usize| {
+            let at = y * width + x;
+            bits.map_or(0, |bits| bits[at / 4] >> (6 - at % 4 * 2) & 3)
+        };
+        let mut columns = 0..width;
+        if self.layout.is_narrow && paper.is_none() && NARROW_MARKS.contains(c) {
+            let is_empty = |&x: &usize| (0..GLYPH_HEIGHT).all(|y| level(x, y) == 0);
+            columns.start = (0..width).take_while(is_empty).count().saturating_sub(1);
+            columns.end = width - (0..width).rev().take_while(is_empty).count().saturating_sub(1);
+        }
+        let top = self.room(columns.len());
         for (y, row) in self.rows[top..top + GLYPH_HEIGHT].iter_mut().enumerate() {
-            for (x, pixel) in row[self.x..self.x + width].iter_mut().enumerate() {
-                let at = y * width + x;
-                let level = bits.map_or(0, |bits| bits[at / 4] >> (6 - at % 4 * 2) & 3);
+            for (x, pixel) in columns.clone().zip(&mut row[self.x..]) {
+                let level = level(x, y);
                 if level > 0 {
                     *pixel = if ink == WHITE_ON_GREEN && level > 1 { BACKGROUND } else { ink + level - 1 };
                 } else if let Some(paper) = paper.filter(|_| y < GLYPH_HEIGHT - 1) {
@@ -390,7 +439,7 @@ impl Canvas {
                 }
             }
         }
-        self.x += width;
+        self.x += columns.len();
     }
 
     /// One more pixel of the green box. A digit fills its cell, so without it the white would run into the page.
@@ -403,10 +452,10 @@ impl Canvas {
     /// The top of the row where the next `width` pixels go, which is a new one when they do not fit any more.
     fn room(&mut self, width: usize) -> usize {
         if self.rows.is_empty() || self.x + width > WIDTH - MARGIN {
-            self.rows.resize(self.rows.len() + self.line_height, [BACKGROUND; WIDTH]);
+            self.rows.resize(self.rows.len() + self.layout.line, [BACKGROUND; WIDTH]);
             self.x = MARGIN;
         }
-        self.rows.len() - self.line_height
+        self.rows.len() - self.layout.line
     }
 }
 

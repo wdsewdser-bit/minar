@@ -30,6 +30,7 @@ test("Rust and TypeScript feature flags have the same keys", () => {
 function jsonValue(rust: string): unknown {
   if (rust === "true" || rust === "false") return rust === "true";
   if (rust === "None") return null;
+  if (rust === "BTreeMap::new()") return {};
   const constant = features.match(new RegExp(`const ${rust}: \\w+ = (\\d+);`));
   if (constant) return Number(constant[1]);
   const list = rust.match(/^(\w+)\(\)$/)?.[1];

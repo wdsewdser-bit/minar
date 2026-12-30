@@ -118,8 +118,8 @@ impl BridgeMcpServer {
         self.change(session, |reg| (reg.image_store, reg.vision) = (store, vision));
     }
 
-    pub(crate) fn set_text_pictures(&self, session: &str, billing: Option<crate::text_picture::Billing>) {
-        self.change(session, |reg| reg.text_pictures = billing);
+    pub(crate) fn set_text_pictures(&self, session: &str, reader: Option<crate::text_picture::Reader>) {
+        self.change(session, |reg| reg.text_pictures = reader);
     }
 
     pub(crate) fn set_program_pictures(&self, session: &str, on: bool) {

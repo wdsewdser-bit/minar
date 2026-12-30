@@ -44,6 +44,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     numbered_experience: false,
     text_pictures: false,
     text_picture_models: PICTURE_MODELS,
+    text_picture_styles: {},
     program_pictures: false,
     image_ttl_turns: 3,
     handoff_soft_remind_percent: null,
@@ -80,6 +81,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     numbered_experience: false,
     text_pictures: false,
     text_picture_models: PICTURE_MODELS,
+    text_picture_styles: {},
     program_pictures: false,
     image_ttl_turns: 3,
     handoff_soft_remind_percent: null,
@@ -116,6 +118,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     numbered_experience: false,
     text_pictures: false,
     text_picture_models: PICTURE_MODELS,
+    text_picture_styles: {},
     program_pictures: false,
     image_ttl_turns: 3,
     handoff_soft_remind_percent: null,
@@ -171,6 +174,7 @@ export function normalizeFeatures(raw: Partial<HarnessFeatures>): HarnessFeature
     numbered_experience: raw.numbered_experience ?? false,
     text_pictures: raw.text_pictures ?? false,
     text_picture_models: raw.text_picture_models ?? PICTURE_MODELS,
+    text_picture_styles: raw.text_picture_styles ?? {},
     program_pictures: raw.program_pictures ?? false,
     image_ttl_turns: imageTtl,
     handoff_soft_remind_percent: softRemind,
@@ -179,9 +183,9 @@ export function normalizeFeatures(raw: Partial<HarnessFeatures>): HarnessFeature
   };
 }
 
-/** Whether a feature has the same value in both. The server keeps the names of a list in order. */
+/** Whether a feature has the same value in both. The server keeps the names of a list or of a table in order. */
 export const sameFeature = (a: HarnessFeatures, b: HarnessFeatures, key: keyof HarnessFeatures): boolean =>
-  String(a[key]) === String(b[key]);
+  JSON.stringify(a[key]) === JSON.stringify(b[key]);
 
 export function applyPreset(preset: FeaturePreset): HarnessFeatures {
   return { ...PRESET_FEATURES[preset] };

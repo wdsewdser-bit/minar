@@ -110,6 +110,8 @@ test("every section shows its cards", () => {
   const boxes = withPictures(true).match(/<input[^>]*type="checkbox"[^>]*>[^<]*/g) ?? [];
   assert.equal(boxes.length, 5, "the models of every channel that see images, and the chosen ones");
   assert.equal(boxes.filter((box) => / checked/.test(box)).length, 2);
+  const styled = withPictures(true).match(/ title="Style of the pictures for [^"]*/g) ?? [];
+  assert.equal(new Set(styled).size, 2, "a model that gets pictures has a choice of their style");
 
   const decisionHtml = htmlOf(() => Settings({ ...baseProps, section: "decision" }));
   assert.ok(decisionHtml.includes("Scheduled tasks"));

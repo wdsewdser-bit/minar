@@ -7,6 +7,8 @@ export type ThinkingLevel = "off" | "low" | "medium" | "high" | "xhigh" | "max" 
 export type ToolSurfaceMode = "compact_2" | "classic_tools";
 
 export type AntiSlumpMode = "subagent" | "borrow";
+/** How large texts are drawn for a model. The letters have the same size in every style. */
+export type PictureStyle = "roomy" | "standard" | "compact";
 
 export type FeaturePreset = "ultra_saver" | "balanced" | "vanilla_classic";
 
@@ -44,6 +46,8 @@ export interface HarnessFeatures {
   numbered_experience: boolean;
   text_pictures: boolean;
   text_picture_models: string[];
+  /** By model. The server chooses for a model that is not in it. */
+  text_picture_styles: Record<string, PictureStyle>;
   program_pictures: boolean;
   image_ttl_turns: number;
   handoff_soft_remind_percent: number | null;
