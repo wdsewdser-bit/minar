@@ -72,7 +72,7 @@ fn marks_that_look_like_ascii_ones_stand_out() {
 
 fn strip(line: &str, reader: Reader) -> Strip {
     let mut strip = Strip::new(reader.into());
-    strip.line(&line.into(), false, &mut Pieces::default());
+    strip.line(&line.into(), Start::Own, false, &mut Pieces::default());
     strip
 }
 
@@ -112,6 +112,71 @@ fn the_styles_give_letters_and_lines_more_or_less_room() {
     let [roomy, standard] = [PictureStyle::Roomy, PictureStyle::Standard].map(area);
     let [proportional, compact] = [PictureStyle::Proportional, PictureStyle::Compact].map(area);
     assert!(standard < roomy && proportional.max(compact) < standard, "{roomy} {standard} {proportional} {compact}");
+}
+
+fn starts_of(text: &str) -> Vec<Start> {
+    let lines: Vec<_> = text.lines().map(Line::from).collect();
+    starts::of(&lines, Reader { billing: Billing::Claude, style: PictureStyle::Ditto }.into())
+}
+
+#[test]
+fn a_start_that_lines_share_ends_between_two_words() {
+    let path = "crates/server/src/main.rs:";
+    let end = path.len();
+    let group = format!("{path}10: use a;\n{path}12: use b;\n{path}x: use c;\n");
+    assert_eq!(starts_of(&group), [Start::Shared(end), Start::Repeated(end), Start::Repeated(end)]);
+    // The numbers in the boxes differ, and the start is behind them.
+    let numbered = "7:     let first = 1;\n8:     let first = 2;\n";
+    let end = "    let first = ".len();
+    assert_eq!(starts_of(numbered), [Start::Shared(end), Start::Repeated(end)]);
+
+    assert_eq!(starts_of("at = 1;\nat = 2;\n"), [Start::Own; 2], "too short");
+    assert_eq!(starts_of("                a\n                b\n"), [Start::Own; 2], "only blanks");
+    assert_eq!(starts_of("internationalization\ninternationalisation\n"), [Start::Own; 2], "inside a word");
+    assert_eq!(starts_of("use std::fs;\nuse std::fs;\n"), [Start::Shared(9), Start::Repeated(9)], "something follows");
+    // No cut beside a quote, and none before a blank: in the second text it is the one behind the dot.
+    let quoted = "the file: \"a\"\nthe file: \"b\"\n";
+    assert_eq!(starts_of(quoted), [Start::Own; 2]);
+    let blanks = "src/main.rs:  a\nsrc/main.rs:   b\n";
+    assert_eq!(starts_of(blanks), [Start::Shared(9), Start::Repeated(9)]);
+}
+
+#[test]
+fn the_groups_of_lines_save_the_most_room_together() {
+    // The deeper path saves more in its own group than the shorter one in all lines.
+    let deep = |i: usize| format!("crates/server/src/text_picture/tests/fixtures/{i}.rs: found\n");
+    let flat = |i: usize| format!("crates/server/{i}.toml: found\n");
+    let text: String = (0..4).map(deep).chain((0..4).map(flat)).collect();
+    let ends = ["crates/server/src/text_picture/tests/fixtures/".len(), "crates/server/".len()];
+    let group = |end| [Start::Shared(end), Start::Repeated(end), Start::Repeated(end), Start::Repeated(end)];
+    assert_eq!(starts_of(&text), ends.map(group).concat());
+
+    let long = starts_of(&(0..900).map(deep).collect::<String>());
+    let bars: Vec<_> = (0..900).filter(|&i| matches!(long[i], Start::Shared(_))).collect();
+    assert!(bars.len() == 3 && bars.windows(2).all(|pair| pair[1] - pair[0] <= 400), "{bars:?}");
+}
+
+#[test]
+fn only_the_ditto_style_draws_a_shared_start_once() {
+    let text: String = (0..200).map(|i| format!("crates/server/src/text_picture/{i}.rs: let at = {i};\n")).collect();
+    let drawn = |style| draw(&text, Reader { billing: Billing::Claude, style }).unwrap();
+    let [ditto, proportional] = [PictureStyle::Ditto, PictureStyle::Proportional].map(drawn);
+    assert!(ditto.legend().contains("An orange box 〃") && !proportional.legend().contains("orange"));
+    let size = |drawn: &Drawn| drawn.pages.iter().map(|page| pixels(page)).map(|(w, h, _)| w * h).sum::<usize>();
+    assert!(size(&ditto) * 10 < size(&proportional) * 8);
+    let flat: String = (0..200).map(|i| format!("{i} files were found in the folder\n")).collect();
+    let flat = draw(&flat, Reader { billing: Billing::Claude, style: PictureStyle::Ditto }).unwrap();
+    assert!(!flat.legend().contains("orange"));
+
+    // The bar is 4 pixels wide and never the first mark of a row, and the box of a 〃 is 18.
+    let mut strip = Strip::new(Reader { billing: Billing::Claude, style: PictureStyle::Ditto }.into());
+    let line = "crates/server/a.rs".into();
+    for start in [Start::Shared(14), Start::Repeated(14)] {
+        strip.line(&line, start, false, &mut Pieces::default());
+    }
+    let orange: Vec<_> = strip.marks.iter().filter(|mark| mark.ink == BROWN_ON_ORANGE).collect();
+    assert_eq!(orange.iter().map(|mark| mark.width + mark.gap).collect::<Vec<_>>(), [5, 1, 16, 2]);
+    assert!(orange[0].is_joined && !orange[1].is_joined);
 }
 
 #[test]
@@ -160,7 +225,7 @@ fn a_number_at_the_start_of_a_line_gets_a_box() {
 fn for_claude_a_number_stands_closer_to_its_own_line_than_to_the_one_before() {
     let gaps = |text: &str, model| {
         let mut strip = Strip::new(Reader::new(model, None).into());
-        strip.line(&Line::from(text), true, &mut Pieces::default());
+        strip.line(&Line::from(text), Start::Own, true, &mut Pieces::default());
         let gaps: Vec<_> = strip.marks.iter().map(|mark| mark.gap).filter(|&gap| gap > 0).collect();
         gaps
     };
@@ -205,7 +270,7 @@ fn a_picture_is_as_wide_as_it_is_cheapest() {
     for model in ["claude-opus-5-6", "gpt-6.3-astra"] {
         let reader = Reader::new(model, None);
         let mut strip = Strip::new(reader.into());
-        (0..100).for_each(|_| strip.line(&line.into(), false, &mut Pieces::default()));
+        (0..100).for_each(|_| strip.line(&line.into(), Start::Own, false, &mut Pieces::default()));
         let price =
             |width| strip.pages(width, reader.billing).iter().map(|page| reader.billing.page(page)).sum::<f64>();
         let drawn = draw(&line.repeat(100), reader).unwrap();

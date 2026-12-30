@@ -61,6 +61,8 @@ pub enum PictureStyle {
     Standard,
     /// As `Standard`, but each letter is as wide as its shape needs, except `I` and `l`.
     Proportional,
+    /// As `Proportional`, but a start that lines in a row share is drawn only once.
+    Ditto,
     /// 6 pixels wide.
     Compact,
 }

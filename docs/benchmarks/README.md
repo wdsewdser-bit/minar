@@ -333,7 +333,7 @@ node scripts/bench/picture-reading/run.mjs --cli codex --model gpt-6.3-astra --e
 ```
 
 It prints the score of each round and every line that the model got wrong. The texts and pictures are in `scripts/bench/picture-reading`. Add
-`--style roomy`, `--style standard`, `--style proportional` or `--style compact` to try a style before you choose it for your model.
+`--style roomy`, `--style standard`, `--style proportional`, `--style ditto` or `--style compact` to try a style before you choose it for your model.
 
 ### Which style to choose
 
@@ -344,6 +344,8 @@ easy to take for another one, such as `I`, `l`, `1`, `0` and all brackets, are 8
 - **Standard**: 7 pixels wide, with 14 pixels from one line to the next.
 - **Proportional**: like standard, but each letter is only as wide as its shape needs, as in a book: an `i` takes 3 pixels and an `m` 11. Digits, marks, `I`
   and `l` stay as they are.
+- **Shared starts once** (`ditto`): like proportional, but when lines in a row begin with the same text, only the first of them shows it, with an orange bar
+  behind it. The others have an orange 〃 in its place.
 - **Compact**: 6 pixels wide, with 14 pixels from one line to the next.
 
 To compare the styles, the models copied lines from real tool output: code, test logs, file lists and tables. The Claude models copied 2,220 lines from 37
@@ -368,6 +370,9 @@ texts in each style, GPT 600 lines from ten of these texts. Within a model, all 
 - **Proportional came later and had a shorter test.** Its pictures are 7% smaller. The models copied ten lines of each of the 37 texts, those that other ways
   of drawing had got wrong most often, so these numbers do not compare with the table. Of these 370 lines, Opus got 7 wrong with proportional and 7 with
   standard, Sonnet 11 and 8. That shows no clear loss, but the test is too short to rule out a small one. GPT was not tried.
+- **Shared starts once is the newest, and only for Opus so far.** The pictures of the 37 texts are 11% smaller than with standard. Search results save the most, up
+  to 41%, prose and ledgers almost nothing. Opus copied 397 lines and got 8 wrong, and 7 of the same lines with proportional. In the 281 lines with a 〃 it never
+  lost or mixed up the start. This test ran in another way than those above, so its numbers do not compare with them. Sonnet and GPT were not tried.
 - **Only letters can move closer.** In earlier trials Sonnet got far more lines wrong when marks lost their room too, or when the lines stood closer.
 - **Many of the other mistakes are corrections.** The model writes what is usual or what a line nearby has, such as `text not null` for `text null`. A
   sentence beside the pictures that asked it to go by what is printed did not help.

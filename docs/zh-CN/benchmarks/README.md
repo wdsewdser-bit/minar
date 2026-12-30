@@ -1,4 +1,4 @@
-<!-- source: docs/benchmarks/README.md 7c007eb88f5f -->
+<!-- source: docs/benchmarks/README.md b79abd17c2fc -->
 
 [English](../../benchmarks/README.md)
 
@@ -260,7 +260,7 @@ node scripts/bench/picture-reading/run.mjs --cli claude --model claude-opus-5-6 
 node scripts/bench/picture-reading/run.mjs --cli codex --model gpt-6.3-astra --effort medium --rounds 3
 ```
 
-它会打印每轮的得分和模型抄错的每一行。文字和图片都在 `scripts/bench/picture-reading`。想先试再选，可以加上 `--style roomy`（宽松）、`--style standard`（标准）、`--style proportional`（比例字体）或 `--style compact`（紧凑）。
+它会打印每轮的得分和模型抄错的每一行。文字和图片都在 `scripts/bench/picture-reading`。想先试再选，可以加上 `--style roomy`（宽松）、`--style standard`（标准）、`--style proportional`（比例字体）、`--style ditto`（省略相同行首）或 `--style compact`（紧凑）。
 
 ### 选哪种画法
 
@@ -269,6 +269,7 @@ node scripts/bench/picture-reading/run.mjs --cli codex --model gpt-6.3-astra --e
 - **宽松**：其他字母 7 像素宽，行距 16 像素。
 - **标准**：7 像素宽，行距 14 像素。
 - **比例字体**：和标准一样，只是每个字母按字形需要的宽度来画，像书里那样：`i` 占 3 像素，`m` 占 11 像素。数字、标点、`I` 和 `l` 不变。
+- **省略相同行首**（`ditto`）：在比例字体的基础上，连续几行开头相同时，只有第一行写出来，后面画一条橙色竖条；其余各行用橙底的 〃 代替。
 - **紧凑**：6 像素宽，行距 14 像素。
 
 为了比较，我们让模型从真实的工具输出里抄行：代码、测试日志、文件清单、表格。Claude 的两个模型每种画法各抄 2,220 行，来自 37 份文字；GPT 抄 600 行，来自其中十份。同一个模型的几种画法抄的是同样的行：
@@ -287,6 +288,7 @@ node scripts/bench/picture-reading/run.mjs --cli codex --model gpt-6.3-astra --e
 - **行号框对 Sonnet 和 GPT 帮助最大。** 以前 Sonnet 看错的行，大多是抄成了上一行或下一行。
 - **后来给 Claude 的图里，行号框改为紧贴自己的那一行。** 框前空 10 像素，框后空 1 像素，图片因此大 1.7%。在 5,550 行里，Sonnet 抄成上一行的次数从 19 次降到 10 次，看错的行从 47 行降到 34 行。在 3,330 行里，Opus 看错的行从 24 行变成 20 行，可能只是偶然。上面的表格和前面的识图测试用的都是改动前的图。GPT 没有测过，间距不变。
 - **比例字体是后来加的，测得比较短。** 它的图小 7%。模型从 37 份文字里各抄 10 行，专挑其他画法最常看错的行，所以下面的数字不能和表格比。这 370 行里，Opus 用比例字体错 7 行，用标准也错 7 行；Sonnet 错 11 行，标准错 8 行。看不出明显变差，但题太少，排除不了略差一点的可能。GPT 没有测过。
+- **“省略相同行首”是最新加的，目前只建议给 Opus 用。** 37 份文字的图比标准小 11%。搜索结果省得最多，最多小 41%；散文和账本几乎不省。Opus 抄 397 行错 8 行，同样的行用比例字体错 7 行；其中 281 行的开头是 〃，没有一行抄漏或抄错开头。这次测试的做法和上面不同，数字不能互相比较。Sonnet 和 GPT 没有测过。
 - **只有字母可以靠近。** 之前试过把标点也排紧，或者缩小行距，Sonnet 看错的行都多了很多。
 - **其余的错，很多是模型自己“改正”的。** 它会写成常见的写法，或者附近某一行的写法，比如把 `text null` 写成 `text not null`。在图片旁边加一句“以印出来的为准”没有用。
 

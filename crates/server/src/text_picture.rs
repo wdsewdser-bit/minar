@@ -10,6 +10,9 @@ use harness_types::features::PictureStyle;
 use regex::Regex;
 
 pub(crate) mod request;
+mod starts;
+
+use starts::Start;
 
 /// The widest picture that every model reads without scaling it down.
 const MAX_WIDTH: usize = 1568;
@@ -31,7 +34,7 @@ const MIN_TOKENS: f64 = 600.0;
 const DIGITS_PER_LETTER: f64 = 1.5;
 
 /// Paper and ink, of which a glyph has four levels: the first is the paper. An ink is the place of its paper in the palette.
-const COLORS: [([u32; 3], [u32; 3]); 7] = [
+const COLORS: [([u32; 3], [u32; 3]); 8] = [
     (WHITE, [0; 3]),
     ([253, 233, 249], [103, 12, 78]),
     (WHITE, [150; 3]),
@@ -39,6 +42,7 @@ const COLORS: [([u32; 3], [u32; 3]); 7] = [
     ([0, 110, 60], WHITE),
     ([25, 58, 105], WHITE),
     ([255, 244, 214], [148, 38, 17]),
+    ([255, 196, 120], [90, 40, 0]),
 ];
 const WHITE: [u32; 3] = [255; 3];
 const BLACK: u8 = 0;
@@ -48,9 +52,10 @@ const RED_ON_YELLOW: u8 = 12;
 const WHITE_ON_GREEN: u8 = 16;
 const WHITE_ON_NAVY: u8 = 20;
 const RED_ON_CREAM: u8 = 24;
+const BROWN_ON_ORANGE: u8 = 28;
 /// The two rows of the line below a full-width mark: one is solid, and of the other every second pixel is colored.
 const UNDERLINES: [[u8; 3]; 2] = [[137, 20, 95], [218, 168, 203]];
-const UNDERLINE: u8 = 28;
+const UNDERLINE: u8 = 32;
 
 /// The longest number at the start of a line that gets a box.
 const MAX_LABEL: usize = 9;
@@ -181,6 +186,8 @@ struct Layout {
     /// How the black ASCII characters look that have a glyph in this face. The others are narrow or else regular.
     letters: Face,
     number: NumberGaps,
+    /// Whether a start that lines in a row share is drawn only once.
+    shares_starts: bool,
 }
 
 impl From<Reader> for Layout {
@@ -188,7 +195,7 @@ impl From<Reader> for Layout {
         let (line, letters) = match reader.style {
             PictureStyle::Roomy => (ROOMY_LINE, Face::Narrow),
             PictureStyle::Standard => (GLYPH_HEIGHT, Face::Narrow),
-            PictureStyle::Proportional => (GLYPH_HEIGHT, Face::Proportional),
+            PictureStyle::Proportional | PictureStyle::Ditto => (GLYPH_HEIGHT, Face::Proportional),
             PictureStyle::Compact => (GLYPH_HEIGHT, Face::Narrowest),
         };
         // With about the same gap on both sides, Sonnet 5.6 took a number for that of the line before it: it copied the
@@ -198,7 +205,7 @@ impl From<Reader> for Layout {
         } else {
             NumberGaps { before: 3, after: 2, before_blanks: GAP }
         };
-        Self { line, letters, number }
+        Self { line, letters, number, shares_starts: reader.style == PictureStyle::Ditto }
     }
 }
 
@@ -227,11 +234,12 @@ pub(crate) fn draw(text: &str, reader: Reader) -> Option<Drawn> {
     let mut strip = Strip::new(reader.into());
     let mut pieces = Pieces::default();
     let lines: Vec<_> = text.lines().map(|line| Line::from(line.trim_end())).collect();
-    for (i, line) in lines.iter().enumerate() {
+    let starts = starts::of(&lines, strip.layout);
+    for (i, (line, &start)) in lines.iter().zip(&starts).enumerate() {
         let is_end_clear = line.label.is_some() && lines.get(i + 1).is_none_or(|next| next.label.is_some());
-        strip.line(line, is_end_clear, &mut pieces);
+        strip.line(line, start, is_end_clear, &mut pieces);
     }
-    let mut drawn = Drawn { rules: rules(text, &lines, &pieces), pieces: pieces.list(), pages: Vec::new() };
+    let mut drawn = Drawn { rules: rules(text, &lines, &starts, &pieces), pieces: pieces.list(), pages: Vec::new() };
     let price = |pages: &[Page]| pages.iter().map(|page| billing.page(page)).sum::<f64>();
     let pages = billing
         .widths()
@@ -353,7 +361,7 @@ impl<'a> From<&'a str> for Line<'a> {
     }
 }
 
-fn rules(text: &str, lines: &[Line], pieces: &Pieces) -> Vec<&'static str> {
+fn rules(text: &str, lines: &[Line], starts: &[Start], pieces: &Pieces) -> Vec<&'static str> {
     let mut rules = Vec::new();
     if lines.iter().all(|line| line.label.is_none()) {
         rules.push("A grey ¶ ends a line, and long lines wrap at the edge.");
@@ -365,6 +373,13 @@ fn rules(text: &str, lines: &[Line], pieces: &Pieces) -> Vec<&'static str> {
         if lines.iter().skip(1).any(|line| line.label.is_none()) {
             rules.push("Lines without a number end with a grey ¶.");
         }
+    }
+    if starts.iter().any(|start| matches!(start, Start::Repeated(_))) {
+        rules.push(
+            "An orange bar marks the end of a start that the next lines share. An orange box 〃 at the start of a line \
+             stands for that start: the text of the nearest line above with an orange bar, from its first character, \
+             spaces too, up to the bar. Read it in place of the box. The bar is not part of the text.",
+        );
     }
     rules.push("Every mark belongs to the text, also the backticks around a word and a comma at the end of a line.");
     if text.contains(&" ".repeat(MAX_BLANKS + 1)) {
@@ -462,13 +477,39 @@ impl Strip {
 
     /// `is_end_clear`: this line and the next one have a number in a box, or it is the last one. So it needs no mark at
     /// its end.
-    fn line(&mut self, line: &Line, is_end_clear: bool, pieces: &mut Pieces) {
-        let text = line.text;
+    fn line(&mut self, line: &Line, start: Start, is_end_clear: bool, pieces: &mut Pieces) {
+        let mut text = line.text;
         if let Some(label) = line.label {
             self.boxed(label, WHITE_ON_NAVY);
             let NumberGaps { after, before_blanks, .. } = self.layout.number;
-            self.gap(if text.starts_with(&" ".repeat(MAX_BLANKS + 1)) { before_blanks } else { after });
+            let is_blank_box = !matches!(start, Start::Repeated(_)) && text.starts_with(&" ".repeat(MAX_BLANKS + 1));
+            self.gap(if is_blank_box { before_blanks } else { after });
         }
+        match start {
+            Start::Own => {}
+            Start::Shared(end) => {
+                self.text(&text[..end], pieces);
+                let bar = self.marks.len();
+                self.push(&[], BROWN_ON_ORANGE, starts::BAR);
+                self.marks[bar].is_joined = true;
+                self.gap(starts::GAP);
+                text = &text[end..];
+            }
+            Start::Repeated(end) => {
+                self.boxed("〃", BROWN_ON_ORANGE);
+                self.gap(starts::GAP);
+                text = &text[end..];
+            }
+        }
+        self.text(text, pieces);
+        if is_end_clear {
+            self.gap(self.layout.number.before);
+        } else {
+            self.glyph('¶', GREY);
+        }
+    }
+
+    fn text(&mut self, text: &str, pieces: &mut Pieces) {
         let mut from = 0;
         for piece in MISREAD.find_iter(text) {
             self.plain(&text[from..piece.start()], pieces);
@@ -476,11 +517,6 @@ impl Strip {
             from = piece.end();
         }
         self.plain(&text[from..], pieces);
-        if is_end_clear {
-            self.gap(self.layout.number.before);
-        } else {
-            self.glyph('¶', GREY);
-        }
     }
 
     fn plain(&mut self, text: &str, pieces: &mut Pieces) {
@@ -531,12 +567,12 @@ impl Strip {
         self.join_from(start);
     }
 
-    /// Digits on colored paper, with one more column of it on each side. A digit fills its cell, so without them the white
-    /// would run into the page.
-    fn boxed(&mut self, digits: &str, ink: u8) {
+    /// Digits or a 〃 on colored paper, with one more column of it on each side. A digit fills its cell, so without them
+    /// the white would run into the page.
+    fn boxed(&mut self, text: &str, ink: u8) {
         let start = self.marks.len();
         self.push(&[], ink, 1);
-        digits.chars().for_each(|digit| self.glyph(digit, ink));
+        text.chars().for_each(|c| self.glyph(c, ink));
         self.push(&[], ink, 1);
         self.join_from(start);
     }
