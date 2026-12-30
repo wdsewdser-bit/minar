@@ -11,7 +11,7 @@ for (const file of readdirSync(dir)) if (/\.page\d+\.png$|\.legend\.txt$/.test(f
 for (const name of Object.keys(QUESTIONS)) {
   const out = mkdtempSync(join(tmpdir(), "picture-reading-"));
   const args = ["test", "-p", "harness-server", "--lib", "text_picture::tests::pictures_of_a_file", "--", "--ignored"];
-  const env = { ...process.env, TEXT_PICTURE_IN: join(dir, name + ".txt"), TEXT_PICTURE_OUT: out };
+  const env = { ...process.env, TEXT_PICTURE_IN: join(dir, name + ".txt"), TEXT_PICTURE_OUT: out, TEXT_PICTURE_MODEL: "claude" };
   execFileSync("cargo", args, { env, cwd: dir, stdio: ["ignore", "ignore", "inherit"] });
   for (const file of readdirSync(out)) copyFileSync(join(out, file), join(dir, name + "." + file));
   rmSync(out, { recursive: true });
