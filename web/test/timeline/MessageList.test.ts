@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { type TestContext, test } from "node:test";
 import { renderToString } from "solid-js/web";
+import { event, runEvent } from "../helpers/events.ts";
 import { mountServer, mountWith, stubPage, textOf } from "../helpers/mountNodes.ts";
-import { sessionWith } from "../helpers/timeline.ts";
+import { sessionHtml, sessionWith } from "../helpers/timeline.ts";
 import { ssrServer } from "../helpers/viteServer.ts";
 
 const { load, nodes } = await mountServer();
@@ -70,4 +71,37 @@ test("a session whose history never loaded says so instead of loading forever", 
     /The messages of this session are not on this device yet\. They load when the connection is back\. Sessions that you opened before can still be read\./,
   );
   assert.doesNotMatch(render(true), /Loading the messages…/);
+});
+
+test("steps that only called tools do not each say how much was thought", async () => {
+  const { MessageList } = await loadHtml("/src/features/timeline/MessageList.tsx");
+  // GPT often sends no text of its thinking, and the steps of a persistent run have no other text.
+  const step = (seq: number, text = "") =>
+    runEvent(seq, "message.finalized", {
+      message_id: `a${seq}`,
+      role: "assistant",
+      text,
+      complete: true,
+      raw_thinking_tokens: 100 + seq,
+      thinking_status: "text_unavailable",
+    });
+  const usage = { input_tokens: 9000, output_tokens: 948, cache_read_tokens: 8000, cache_hit_rate: 0.89 };
+  const turn = (...steps: ReturnType<typeof step>[]) =>
+    sessionHtml(
+      MessageList,
+      [
+        event(0, "input.enqueued", { input_id: "i1", message_id: "u1" }),
+        runEvent(1, "run.started", { input_ids: ["i1"], run_id: "r1" }),
+        runEvent(2, "message.finalized", { message_id: "u1", role: "user", text: "check it", complete: true }),
+        ...steps,
+        runEvent(9, "run.finished", { run_id: "r1", status: "succeeded", usage }),
+      ],
+      null,
+    );
+  const silent = turn(step(3), step(4), step(5));
+  assert.doesNotMatch(silent, /of thinking/);
+  assert.match(silent, /948/, "the usage of the turn still stands below it");
+  const answered = turn(step(3), step(4, "All is well."));
+  assert.match(answered, /104 tokens of thinking/);
+  assert.doesNotMatch(answered, /103 tokens of thinking/);
 });

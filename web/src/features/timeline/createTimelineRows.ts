@@ -20,14 +20,14 @@ const EMPTY_EVENTS: DurableEvent[] = [];
 const EMPTY_MESSAGES: TimelineMessage[] = [];
 const NOTABLE_STATUS = new Set(["failed", "uncertain", "partial", "interrupted", "cancelled"]);
 
-/** A step that only called tools gets no block of its own: the tool rows of its turn show it. */
+/** A step that only called tools gets no block of its own: the tool rows of its turn show it, and the usage of the turn
+ *  has its thinking. So a count of thinking tokens without a text is no content. */
 function hasVisibleContent(m: TimelineMessage): boolean {
   return (
     isTurnInput(m) ||
     !!m.text.trim() ||
     !!m.reasoning ||
     !!m.reasoningDeferred ||
-    (m.rawThinkingTokens ?? 0) > 0 ||
     !!m.contentDeferred ||
     (m.failureReason !== "quota_paused" && NOTABLE_STATUS.has(m.status ?? "")) ||
     modelMismatch(m.selectedModel, m.actualModel)
