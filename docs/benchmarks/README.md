@@ -321,9 +321,9 @@ the [style](#which-style-to-choose) that Minar uses for it by default:
 | Claude Sonnet 5.6 | standard | 30/30 | 30/30 | 30/30 | **90/90** |
 | GPT-6.3 Astra | roomy | 28/30 | 26/30 | 27/30 | **81/90** |
 
-GPT-6.3 Astra copied all lines of code right. Seven of its nine wrong lines are in the Chinese page, where it left out a word, a column of a table or a
-space. The other two are commits: one wrong character in a hash, and one line that goes on with the text of the next. With standard pictures it had only
-66 of 90 lines right. It still reads worse than Claude, so Minar sends GPT pictures only if you add the model to `text_picture_models`.
+The Claude models saw the pictures as they are drawn now. The run of GPT-6.3 Astra is older, with letters of one width and without boxes around the line
+numbers. It copied all lines of code right. Seven of its nine wrong lines are in the Chinese page, where it left out a word, a column of a table or a space.
+It still reads worse than Claude, so Minar sends GPT pictures only if you add the model to `text_picture_models`.
 
 You can repeat the test with your own model. It needs the Claude Code CLI or the Codex CLI, signed in, and a round is five calls:
 
@@ -337,31 +337,39 @@ It prints the score of each round and every line that the model got wrong. The t
 
 ### Which style to choose
 
-In the settings you can choose for each model how its pictures are drawn. The letters are the same in every style. What differs is the room around them:
+In the settings you can choose for each model how its pictures are drawn. In every style the number of a line stands in a navy box, and the characters that are
+easy to take for another one, such as `I`, `l`, `1`, `0` and all brackets, are 8 pixels wide. The styles differ in the rest:
 
-- **Roomy**: 16 pixels from one line to the next.
-- **Standard**: 14 pixels from one line to the next.
-- **Compact**: like standard, but blanks and punctuation are narrower, and there is no margin at the top and the bottom.
+- **Roomy**: the other letters are 7 pixels wide, with 16 pixels from one line to the next.
+- **Standard**: 7 pixels wide, with 14 pixels from one line to the next.
+- **Compact**: 6 pixels wide, with 14 pixels from one line to the next.
 
-To compare the styles, the models copied lines from real tool output: code, test logs, file lists and tables. The Claude models copied about 2,200 lines from
-37 texts in each style, GPT 600 lines from ten of these texts. Within a model, all styles got the same lines:
+To compare the styles, the models copied lines from real tool output: code, test logs, file lists and tables. The Claude models copied 2,220 lines from 37
+texts in each style, GPT 600 lines from ten of these texts. Within a model, all styles got the same lines:
 
 | Style | Size of the pictures | Lines wrong, Opus 5.6 | Lines wrong, Sonnet 5.6 | Lines wrong, GPT-6.3 Astra |
 | --- | ---: | ---: | ---: | ---: |
-| Roomy | 112% | 16 (0.7%) | 58 (2.6%) | 25 (4.2%) |
-| Standard | 100% | 13 (0.6%) | 48 (2.2%) | 41 (6.8%) |
-| Compact | 88% | 29 (1.3%) | 95 (4.3%) | 66 (11.0%) |
+| Roomy | 115% | not tried | not tried | 14 (2.3%) |
+| Standard | 100% | 16 (0.7%) | 18 (0.8%) | not tried |
+| Compact | 92% | 41 (1.8%) | 15 (0.7%) | 28 (4.7%) |
+| Standard until version 1.0.1 | 117% | 12 (0.5%) | 45 (2.0%) | 41 (6.8%) |
+| Roomy until version 1.0.1 | 131% | 13 (0.6%) | 57 (2.6%) | 25 (4.2%) |
 
-- **Claude does best with standard.** Roomy pictures cost more, and it reads them no better.
-- **GPT needs roomy.** It takes a picture apart into squares of 32 pixels, and it misreads a line twice as often when an edge between two squares cuts through
+- **Opus does best with standard.** With compact it misreads more than twice as many lines.
+- **Sonnet can take compact.** The difference of three lines is chance, and the pictures are 8% smaller. That is 1% to 2% of what a long task costs.
+- **GPT needs roomy.** It takes a picture apart into squares of 32 pixels, and it misread a line twice as often when an edge between two squares cut through
   it. Two roomy lines fill a square exactly. From plain text it got 0.3% of the lines wrong.
-- **Compact saves little.** Pictures are about a fifth of what a long task costs, so pictures that are 12% smaller save 2% to 3% of it. In return about twice
-  as many lines are misread.
+- **The boxes help Sonnet and GPT most.** Before, most lines that Sonnet got wrong were the line above or below the right one.
 
-A line is wrong here when a character is wrong or the model copied another line. Ten of the 25 lines that GPT got wrong with roomy are in one answer, which wrote `|` for every `│`. Mistakes only in the number of spaces, in the length of a row of equal marks
-or in the color codes of a terminal are left out. The size is that of 259 large results of real work. These calls are not in the data file below.
+A line is wrong here when a character is wrong or the model copied another line. Mistakes only in the number of spaces, in the length of a row of equal marks
+or in the color codes of a terminal are left out. The pictures of this comparison were drawn by a script. Those of Minar leave a little more room between a
+line number and a number of spaces, and never break such a number at the edge. The size is that of the 37 texts for Claude. These calls are not in the data
+file below.
 
 ### Why the letters are not smaller
+
+The tests from here on are older than the styles above, and every character got narrower in them. They are the reason why only letters that are hard to take
+for another one are narrower today.
 
 A page with smaller letters costs fewer tokens. So Claude Opus 5.6 (medium) also read the same five texts in smaller cells and other typefaces. Here it
 copies ten lines of each text in a round, with the spaces at the start, and other lines in every round. All drawings of one round got the same lines. The

@@ -1,9 +1,12 @@
-glyphs.bin holds bitmaps of characters from two fonts: Cascadia Mono and Noto Sans SC.
+glyphs.bin holds bitmaps of characters from three fonts: Cascadia Mono, Noto Sans SC and Liberation Mono.
 
 Copyright (c) 2019 - Present, Microsoft Corporation,
 with Reserved Font Name Cascadia Code.
 
 Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'
+
+Digitized data copyright (c) 2010 Google Corporation with Reserved Font Arimo, Tinos and Cousine.
+Copyright (c) 2012 Red Hat, Inc. with Reserved Font Name Liberation.
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

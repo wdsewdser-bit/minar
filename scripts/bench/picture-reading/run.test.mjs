@@ -6,7 +6,7 @@ test("every text has pictures and a legend in each style, and six lines to copy"
   for (const [name, lines] of Object.entries(QUESTIONS)) {
     for (const style of Object.keys(STYLES)) {
       assert.ok(pictures(name, style).length > 0, name + " " + style);
-      assert.match(question(name, style), /A grey ¶ ends a line/);
+      assert.match(question(name, style), /A white number on a navy box is the number at the start of a line/);
     }
     const texts = Object.values(truth(name));
     assert.ok(texts.length === lines.length && texts.every((text) => text.length > 20), name);
