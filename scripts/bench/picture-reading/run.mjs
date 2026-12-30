@@ -20,7 +20,7 @@ import { isMain } from "../../../bridge/is-main.mjs";
 const dir = import.meta.dirname;
 
 /** How the pictures of a style were drawn. Each style has a folder of its own. */
-export const STYLES = { roomy: "gpt", standard: "claude", compact: "claude" };
+export const STYLES = { roomy: "gpt", standard: "claude", proportional: "claude", compact: "claude" };
 
 /** The lines that a model has to copy. They were drawn by lot before the first run. */
 export const QUESTIONS = {

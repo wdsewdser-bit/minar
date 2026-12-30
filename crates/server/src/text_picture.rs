@@ -178,7 +178,7 @@ struct NumberGaps {
 struct Layout {
     /// From the top of a line to the top of the next one at least, in pixels.
     line: usize,
-    /// How the ASCII characters look that are hard to take for another one.
+    /// How the black ASCII characters look that have a glyph in this face. The others are narrow or else regular.
     letters: Face,
     number: NumberGaps,
 }
@@ -188,6 +188,7 @@ impl From<Reader> for Layout {
         let (line, letters) = match reader.style {
             PictureStyle::Roomy => (ROOMY_LINE, Face::Narrow),
             PictureStyle::Standard => (GLYPH_HEIGHT, Face::Narrow),
+            PictureStyle::Proportional => (GLYPH_HEIGHT, Face::Proportional),
             PictureStyle::Compact => (GLYPH_HEIGHT, Face::Narrowest),
         };
         // With about the same gap on both sides, Sonnet 5.6 took a number for that of the line before it: it copied the
@@ -546,12 +547,12 @@ impl Strip {
     }
 
     fn glyph(&mut self, c: char, ink: u8) {
-        let face = match ink {
-            RED_ON_YELLOW | WHITE_ON_GREEN => Face::Bold,
-            BLACK => self.layout.letters,
-            _ => Face::Regular,
+        let faces: &[Face] = match ink {
+            RED_ON_YELLOW | WHITE_ON_GREEN => &[Face::Bold, Face::Regular],
+            BLACK => &[self.layout.letters, Face::Narrow, Face::Regular],
+            _ => &[Face::Regular],
         };
-        let place = GLYPHS.places.get(&(c, face)).or_else(|| GLYPHS.places.get(&(c, Face::Regular)));
+        let place = faces.iter().find_map(|&face| GLYPHS.places.get(&(c, face)));
         let bits = place.map_or(&[][..], |place| &GLYPHS.bits[place.clone()]);
         self.push(bits, ink, if bits.is_empty() { CELL } else { bits.len() * 4 / GLYPH_HEIGHT });
     }
@@ -648,6 +649,8 @@ enum Face {
     Narrow,
     /// The same at 6 pixels.
     Narrowest,
+    /// As wide as the shape needs, as in a book. Only the ASCII letters have it, without `I` and `l`.
+    Proportional,
 }
 
 struct Glyphs {
@@ -664,14 +667,10 @@ static GLYPHS: LazyLock<Glyphs> = LazyLock::new(|| {
     let mut at = 0;
     while at < bits.len() {
         let head = u32::from_le_bytes(bits[at..at + 4].try_into().expect("four bytes"));
-        let char = char::from_u32(head & 0x0fff_ffff).expect("a character");
-        let (face, width) = match head >> 28 {
-            0b1000 => (Face::Bold, CELL),
-            0b0100 => (Face::Regular, 2 * CELL),
-            0b0010 => (Face::Narrowest, 6),
-            0b0001 => (Face::Narrow, 7),
-            _ => (Face::Regular, CELL),
-        };
+        let char = char::from_u32(head & 0x1f_ffff).expect("a character");
+        let width = (head >> 21 & 0x1f) as usize;
+        let face =
+            [Face::Regular, Face::Bold, Face::Narrow, Face::Narrowest, Face::Proportional][(head >> 26) as usize];
         let size = (GLYPH_HEIGHT * width).div_ceil(4);
         places.insert((char, face), at + 4..at + 4 + size);
         at += 4 + size;

@@ -1,4 +1,4 @@
-<!-- source: docs/benchmarks/README.md b76fd2cd516b -->
+<!-- source: docs/benchmarks/README.md 7c007eb88f5f -->
 
 [English](../../benchmarks/README.md)
 
@@ -251,7 +251,7 @@
 | Claude Sonnet 5.6 | 标准 | 30/30 | 30/30 | 30/30 | **90/90** |
 | GPT-6.3 Astra | 宽松 | 28/30 | 26/30 | 27/30 | **81/90** |
 
-Claude 的两个模型看的是现在的画法。GPT-6.3 Astra 那次更早，当时字一样宽，行号也没有框。它抄源码全对。错的九行里有七行在中文页：漏一个字、漏表格的一列，或者少一个空格。它看图仍然不如 Claude，所以只有你把它加进 `text_picture_models`，Minar 才会给它发图片。
+Claude 的两个模型看的是标准画法，当时行号框还没有改为紧贴自己的那一行。GPT-6.3 Astra 那次更早，当时字一样宽，行号也没有框。它抄源码全对。错的九行里有七行在中文页：漏一个字、漏表格的一列，或者少一个空格。它看图仍然不如 Claude，所以只有你把它加进 `text_picture_models`，Minar 才会给它发图片。
 
 你可以用自己的模型重做这个测试。需要已经登录的 Claude Code 命令行或 Codex 命令行，一轮是五次调用：
 
@@ -260,7 +260,7 @@ node scripts/bench/picture-reading/run.mjs --cli claude --model claude-opus-5-6 
 node scripts/bench/picture-reading/run.mjs --cli codex --model gpt-6.3-astra --effort medium --rounds 3
 ```
 
-它会打印每轮的得分和模型抄错的每一行。文字和图片都在 `scripts/bench/picture-reading`。想先试再选，可以加上 `--style roomy`（宽松）、`--style standard`（标准）或 `--style compact`（紧凑）。
+它会打印每轮的得分和模型抄错的每一行。文字和图片都在 `scripts/bench/picture-reading`。想先试再选，可以加上 `--style roomy`（宽松）、`--style standard`（标准）、`--style proportional`（比例字体）或 `--style compact`（紧凑）。
 
 ### 选哪种画法
 
@@ -268,6 +268,7 @@ node scripts/bench/picture-reading/run.mjs --cli codex --model gpt-6.3-astra --e
 
 - **宽松**：其他字母 7 像素宽，行距 16 像素。
 - **标准**：7 像素宽，行距 14 像素。
+- **比例字体**：和标准一样，只是每个字母按字形需要的宽度来画，像书里那样：`i` 占 3 像素，`m` 占 11 像素。数字、标点、`I` 和 `l` 不变。
 - **紧凑**：6 像素宽，行距 14 像素。
 
 为了比较，我们让模型从真实的工具输出里抄行：代码、测试日志、文件清单、表格。Claude 的两个模型每种画法各抄 2,220 行，来自 37 份文字；GPT 抄 600 行，来自其中十份。同一个模型的几种画法抄的是同样的行：
@@ -285,6 +286,8 @@ node scripts/bench/picture-reading/run.mjs --cli codex --model gpt-6.3-astra --e
 - **GPT 要用宽松。** 它会把图片切成 32 像素见方的小块，一行字被两块的边切开时，看错的机会多一倍。宽松的行距让每块正好放两行。直接给文字时，它抄错 0.3%。
 - **行号框对 Sonnet 和 GPT 帮助最大。** 以前 Sonnet 看错的行，大多是抄成了上一行或下一行。
 - **后来给 Claude 的图里，行号框改为紧贴自己的那一行。** 框前空 10 像素，框后空 1 像素，图片因此大 1.7%。在 5,550 行里，Sonnet 抄成上一行的次数从 19 次降到 10 次，看错的行从 47 行降到 34 行。在 3,330 行里，Opus 看错的行从 24 行变成 20 行，可能只是偶然。上面的表格和前面的识图测试用的都是改动前的图。GPT 没有测过，间距不变。
+- **比例字体是后来加的，测得比较短。** 它的图小 7%。模型从 37 份文字里各抄 10 行，专挑其他画法最常看错的行，所以下面的数字不能和表格比。这 370 行里，Opus 用比例字体错 7 行，用标准也错 7 行；Sonnet 错 11 行，标准错 8 行。看不出明显变差，但题太少，排除不了略差一点的可能。GPT 没有测过。
+- **只有字母可以靠近。** 之前试过把标点也排紧，或者缩小行距，Sonnet 看错的行都多了很多。
 - **其余的错，很多是模型自己“改正”的。** 它会写成常见的写法，或者附近某一行的写法，比如把 `text null` 写成 `text not null`。在图片旁边加一句“以印出来的为准”没有用。
 
 这里说的抄错，是写错字符或者抄成了别的行。只是空格个数不对、一长串相同符号的长度不对，或者终端颜色码不对，都不算。这次对照的图片由脚本画出；Minar 自己画的图在行号和空格数之间多留一点空，也不会在行尾把这样的数字拆开。图片大小取自 Claude 抄的那 37 份文字。这些调用不在下面的数据文件里。

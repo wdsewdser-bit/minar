@@ -1,9 +1,9 @@
 """Writes crates/server/src/text_picture/glyphs.bin: the characters that Minar can draw, from three fonts under the OFL.
 
 Usage: python scripts/fonts/glyphs.py CascadiaMono.ttf NotoSansSC-VF.ttf LiberationMono-Regular.ttf
-Needs Pillow and fontTools. A record is the code point (u32, little endian; bit 31: bold, bit 30: 16 pixels wide,
-bit 29: 6 pixels wide, bit 28: 7 pixels wide, not 8) and 14 rows of pixels with 2 bits each, filled up to a whole byte. The file is one zlib stream of
-records.
+Needs Pillow and fontTools. A record is a head (u32, little endian) and 14 rows of pixels with 2 bits each, filled up to
+a whole byte. The head has the code point in its low 21 bits, then 5 bits for the width in pixels, then the face. The
+file is one zlib stream of records.
 """
 
 import struct
@@ -15,6 +15,7 @@ from fontTools.ttLib import TTFont
 from PIL import Image, ImageDraw, ImageFont
 
 HEIGHT = 14
+REGULAR, BOLD, NARROW, NARROWEST, PROPORTIONAL = range(5)
 # The ASCII characters that are easy to take for another one. They have no narrow glyph.
 ALIKE = set("Il1jJOo0QqS5B8Z2G6g9-/\\.[]{}()\"';:|,<>%$#@=+*`!?")
 
@@ -38,6 +39,16 @@ def narrow(face, char, width):
     cell = (min(2, left), min(3, top), max(2 + round(face.getlength("0")), right), max(17, bottom))
     image = image.crop(cell).resize((width, HEIGHT), Image.Resampling.LANCZOS)
     return [round(v * 3 / 255) for v in image.tobytes()]
+
+
+def proportional(face, letter):
+    """A letter that is as wide as its shape needs. The face is four times as large as the letter, and 12% too wide."""
+    width = round(face.getlength(letter) * 0.88 / 4)
+    image = Image.new("L", (120, 88))
+    ImageDraw.Draw(image).text((8, 56), letter, font=face, anchor="ls", fill=255)
+    box = (8, 12, 8 + width * 4 / 0.88, 12 + HEIGHT * 4)
+    image = image.resize((width, HEIGHT), Image.Resampling.LANCZOS, box=box)
+    return width, [min(3, round(v * 3.4 / 255)) for v in image.tobytes()]
 
 
 def main():
@@ -76,25 +87,21 @@ def main():
             wanted.append((c, False))
     wanted += [(ord(c), True) for c in "0123456789\u2039\u203a"]
 
-    records = bytearray()
-    count = 0
-    for code, use_bold in sorted(set(wanted)):
-        drawn = bitmap(chr(code), use_bold)
-        if drawn is None:
-            continue
-        width, pixels = drawn
-        records += struct.pack("<I", code | use_bold << 31 | (width == 16) << 30)
-        records += pack(pixels)
-        count += 1
-    narrow_face = ImageFont.truetype(narrow_path, 13)
-    for flag, width in ((1 << 29, 6), (1 << 28, 7)):
-        for code in range(0x21, 0x7F):
-            if chr(code) not in ALIKE:
-                records += struct.pack("<I", code | flag) + pack(narrow(narrow_face, chr(code), width))
-                count += 1
+    drawn = [(code, BOLD if use_bold else REGULAR, bitmap(chr(code), use_bold)) for code, use_bold in sorted(set(wanted))]
+    drawn = [(code, face, *glyph) for code, face, glyph in drawn if glyph]
+    ascii_marks = [chr(code) for code in range(0x21, 0x7F)]
+    narrow_font = ImageFont.truetype(narrow_path, 13)
+    for face, width in ((NARROW, 7), (NARROWEST, 6)):
+        drawn += [(ord(c), face, width, narrow(narrow_font, c, width)) for c in ascii_marks if c not in ALIKE]
+    letter_font = font(han_path, 54, 420)
+    # Without the capital I and the small l, which look the same here.
+    letters = [c for c in ascii_marks if c.isalpha() and c not in "Il"]
+    drawn += [(ord(c), PROPORTIONAL, *proportional(letter_font, c)) for c in letters]
+
+    records = b"".join(struct.pack("<I", code | width << 21 | face << 26) + pack(bits) for code, face, width, bits in drawn)
     target = Path(__file__).parents[2] / "crates/server/src/text_picture/glyphs.bin"
-    target.write_bytes(zlib.compress(bytes(records), 9))
-    print(count, "characters,", target.stat().st_size, "bytes")
+    target.write_bytes(zlib.compress(records, 9))
+    print(len(drawn), "characters,", target.stat().st_size, "bytes")
 
 
 main()
