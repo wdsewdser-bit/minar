@@ -122,7 +122,11 @@ impl RuntimeService {
             .enqueue_job_notification(&notification, sid, "deploy.continue", &payload.to_string(), auth::now_ms())
             .map_err(serr)?;
         // No committed finish means the queued cue is ineligible; the caller releases the run instead.
-        handle.hot_finish_for_continue(id).await.map_err(serr)?;
-        Ok(true)
+        match handle.hot_finish_for_continue(id).await {
+            Ok(()) => Ok(true),
+            // An input queued up since the takeover. The run ends for it by itself, and the next one starts.
+            Err(RuntimeError::SessionBusy) => Ok(false),
+            Err(error) => Err(serr(error)),
+        }
     }
 }

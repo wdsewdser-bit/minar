@@ -206,15 +206,22 @@ async fn hot_adopted_notification_turn_is_not_queued_again() {
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hot_persistent_success_queues_exactly_one_fresh_turn() {
-    exercise_persistent_hot_verdict(true).await;
+    exercise_persistent_hot_verdict(true, false).await;
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hot_persistent_failed_switch_resumes_original_turn_with_no_cue() {
-    exercise_persistent_hot_verdict(false).await;
+    exercise_persistent_hot_verdict(false, false).await;
 }
 
-async fn exercise_persistent_hot_verdict(switched: bool) {
+/// A job notice that queues up between the takeover and the verdict makes the next turn anyway. The deployment reported
+/// a failure for it, although the session went on.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_persistent_success_with_a_queued_notice_is_no_failure() {
+    exercise_persistent_hot_verdict(true, true).await;
+}
+
+async fn exercise_persistent_hot_verdict(switched: bool, notice: bool) {
     let f = Fixture::new();
     let model_id = harness_providers::chatgpt::persistent::MODEL;
     let provider = || ProviderEntry {
@@ -307,6 +314,23 @@ async fn exercise_persistent_hot_verdict(switched: bool) {
     // Production GO primes the genuine native route; keep this acceptance offline.
     new.registry.register(provider());
     assert_eq!(f.model.requests.lock().unwrap().len(), 1, "no request until the keeper verdict");
+    if notice {
+        f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "read the notice".into() }]);
+        f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "went on".into() }]);
+        let payload =
+            json!({"job_id":"hit","job_kind":"daemon","status":"succeeded","summary":"hit finished"}).to_string();
+        let queued = f.events(&sid, "input.enqueued").len();
+        new.store.enqueue_job_notification("notif-daemon-hit", &sid, "daemon", &payload, auth::now_ms()).unwrap();
+        let runner = new.sessions.lock().unwrap().get(&sid).unwrap().session_tool_runner.clone();
+        runner.jobs.wake_notifications();
+        f.until("the queued notice", || f.events(&sid, "input.enqueued").len() > queued).await;
+        new.hot_resume_native(59, Some(&sid), Some("[Deployment 59] Switched to next.")).await.unwrap();
+        f.until("the delivery of every notice", || {
+            old.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty()
+        })
+        .await;
+        return;
+    }
     let line =
         if switched { "[Deployment 59] Switched to next." } else { "[Deployment 59] Not switched: candidate refused." };
     new.hot_resume_native(59, Some(&sid), Some(line)).await.unwrap();
