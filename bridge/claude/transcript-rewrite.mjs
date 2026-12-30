@@ -9,7 +9,7 @@ import { waitForToolResults } from "./transcript.mjs";
 
 /** The CLI writes its last lines while it ends, and nobody waits for that. */
 const ATTEMPTS = 3;
-/** One of them says that a hook has stopped it. The model would read that as news, before every request that follows. */
+/** One of them says that a hook has stopped it. The model would read that before its next request, and wonder about it. */
 const STOP_NOTE = "hook_stopped_continuation";
 const STOP_NOTE_MS = 1_000;
 
@@ -39,7 +39,7 @@ function rewrite(file, { ids, kind, beforeRename, noteMayCome }, change) {
   if (!note && noteMayCome) return false;
   const changed = change(lines);
   if (!changed && !note) return true;
-  const result = note ? withoutRow(changed ?? lines, note) : changed;
+  const result = note ? silenced(changed ?? lines, note) : changed;
   replaceFile(file, result.join("\n"), {
     fsOps: fs,
     kind,
@@ -65,9 +65,15 @@ function stopNote(lines, ids) {
   return null;
 }
 
-/** What followed the row follows the one before it. */
-function withoutRow(lines, { uuid }) {
+/**
+ * An answer that the CLI shows but never sends takes the place of the note. Behind bare results the CLI would answer for
+ * the model, "No response requested.", and a model that has read this a dozen times ends its turn with the same words.
+ */
+function silenced(lines, { uuid }) {
   const at = lines.findIndex((line) => line.includes(uuid) && JSON.parse(line).uuid === uuid);
-  const { parentUuid } = JSON.parse(lines[at]);
-  return lines.toSpliced(at, 1).map((line) => line.replaceAll(uuid, parentUuid));
+  const { attachment, rendered, renderedRole, ...row } = JSON.parse(lines[at]);
+  const content = [{ type: "text", text: "[harness] The turn goes on." }];
+  const usage = { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
+  const message = { id: uuid, type: "message", role: "assistant", model: "<synthetic>", content, usage };
+  return lines.with(at, JSON.stringify({ ...row, type: "assistant", isVirtual: true, message }));
 }

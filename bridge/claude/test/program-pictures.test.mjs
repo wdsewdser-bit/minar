@@ -70,7 +70,7 @@ test("the turn stops at the batch and the same conversation goes on with the pic
   assert.equal(seen.prompts[0], "[harness] Go on.");
   assert.ok(seen.text.startsWith(OTHER + "\n"));
   assert.ok(seen.text.includes(NOTE) && seen.text.includes(pixel.source.data));
-  assert.ok(!seen.text.includes('"note"'), "the model does not hear of the stop");
+  assert.ok(!seen.text.includes("hook_stopped_continuation"), "the model does not hear of the stop");
   assert.equal(seen.usages.length, 1);
   assert.equal(seen.results[0].data.usage.input_tokens, 2 * usage.input_tokens);
   assert.equal(seen.dropped, false);
