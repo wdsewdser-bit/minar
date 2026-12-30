@@ -11,11 +11,10 @@ use regex::Regex;
 pub(crate) mod request;
 
 const WIDTH: usize = 1568;
+/// What stays empty at the left and at the right.
 const MARGIN: usize = 4;
 const CELL: usize = 8;
-const LINE: usize = 14;
-/// The lines of a full page. A page may be 728 pixels high: the largest picture that no model scales down.
-const PAGE_LINES: usize = (728 - 2 * MARGIN) / LINE;
+const GLYPH_HEIGHT: usize = 14;
 
 /// A shorter text stays text. So the model gets the exact characters of a few lines when it prints only those.
 const MIN_TOKENS: f64 = 600.0;
@@ -92,6 +91,16 @@ impl Billing {
         }
     }
 
+    /// GPT takes a picture apart into squares of 32 pixels, and it got 9% of the lines wrong that an edge between two
+    /// squares cut through, but 4% of the others. So exactly two of its lines fill a square.
+    fn layout(self) -> Layout {
+        if self == Self::Gpt {
+            Layout { line: 16, margin: 0, page_lines: 46 }
+        } else {
+            Layout { line: GLYPH_HEIGHT, margin: 4, page_lines: 51 }
+        }
+    }
+
     /// The share of its tokens that a text costs at most as a picture. GPT counts so few tokens for a text that a full
     /// page of code saves a third.
     fn max_share(self) -> f64 {
@@ -101,6 +110,16 @@ impl Billing {
             0.6
         }
     }
+}
+
+/// Where the lines stand on a page. A full page is as high as a picture may be that no model scales down.
+#[derive(Clone, Copy)]
+struct Layout {
+    /// From the top of a line to the top of the next one, in pixels.
+    line: usize,
+    /// What stays empty above the first line and below the last one.
+    margin: usize,
+    page_lines: usize,
 }
 
 pub(crate) struct Drawn {
@@ -124,18 +143,19 @@ pub(crate) fn draw(text: &str, billing: Billing) -> Option<Drawn> {
     if cost < MIN_TOKENS || is_mostly_numbers(text) {
         return None;
     }
-    let mut canvas = Canvas::default();
+    let layout = billing.layout();
+    let mut canvas = Canvas::new(layout.line);
     let mut pieces = Pieces::default();
     for line in text.lines() {
         canvas.line(line.trim_end(), &mut pieces);
     }
     let mut drawn = Drawn { rules: rules(text, &pieces), pieces: pieces.list(), pages: Vec::new() };
-    let pages: Vec<_> = canvas.rows.chunks(PAGE_LINES * LINE).collect();
-    let pictures: f64 = pages.iter().map(|rows| billing.page(rows.len() + 2 * MARGIN)).sum();
+    let pages: Vec<_> = canvas.rows.chunks(layout.page_lines * layout.line).collect();
+    let pictures: f64 = pages.iter().map(|rows| billing.page(rows.len() + 2 * layout.margin)).sum();
     if pictures + billing.text(&drawn.legend()) > cost * billing.max_share() {
         return None;
     }
-    drawn.pages = pages.into_iter().map(png).collect();
+    drawn.pages = pages.into_iter().map(|rows| png(rows, layout.margin)).collect();
     Some(drawn)
 }
 
@@ -279,13 +299,18 @@ static MISREAD: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// A canvas grows by one line of text at a time. A pixel is an index into the palette.
-#[derive(Default)]
 struct Canvas {
     rows: Vec<[u8; WIDTH]>,
     x: usize,
+    /// The height of a line. A glyph stands at the top of it.
+    line_height: usize,
 }
 
 impl Canvas {
+    fn new(line_height: usize) -> Self {
+        Self { rows: Vec::new(), x: 0, line_height }
+    }
+
     fn line(&mut self, line: &str, pieces: &mut Pieces) {
         let mut from = 0;
         for piece in MISREAD.find_iter(line) {
@@ -352,15 +377,15 @@ impl Canvas {
             _ => None,
         };
         let bits = GLYPHS.places.get(&(c, paper.is_some())).map(|place| &GLYPHS.bits[place.clone()]);
-        let width = bits.map_or(CELL, |bits| bits.len() * 4 / LINE);
+        let width = bits.map_or(CELL, |bits| bits.len() * 4 / GLYPH_HEIGHT);
         let top = self.room(width);
-        for (y, row) in self.rows[top..].iter_mut().enumerate() {
+        for (y, row) in self.rows[top..top + GLYPH_HEIGHT].iter_mut().enumerate() {
             for (x, pixel) in row[self.x..self.x + width].iter_mut().enumerate() {
                 let at = y * width + x;
                 let level = bits.map_or(0, |bits| bits[at / 4] >> (6 - at % 4 * 2) & 3);
                 if level > 0 {
                     *pixel = if ink == WHITE_ON_GREEN && level > 1 { BACKGROUND } else { ink + level - 1 };
-                } else if let Some(paper) = paper.filter(|_| y < LINE - 1) {
+                } else if let Some(paper) = paper.filter(|_| y < GLYPH_HEIGHT - 1) {
                     *pixel = paper;
                 }
             }
@@ -371,17 +396,17 @@ impl Canvas {
     /// One more pixel of the green box. A digit fills its cell, so without it the white would run into the page.
     fn edge(&mut self) {
         let top = self.room(1);
-        self.rows[top..top + LINE - 1].iter_mut().for_each(|row| row[self.x] = GREEN);
+        self.rows[top..top + GLYPH_HEIGHT - 1].iter_mut().for_each(|row| row[self.x] = GREEN);
         self.x += 1;
     }
 
     /// The top of the row where the next `width` pixels go, which is a new one when they do not fit any more.
     fn room(&mut self, width: usize) -> usize {
         if self.rows.is_empty() || self.x + width > WIDTH - MARGIN {
-            self.rows.resize(self.rows.len() + LINE, [BACKGROUND; WIDTH]);
+            self.rows.resize(self.rows.len() + self.line_height, [BACKGROUND; WIDTH]);
             self.x = MARGIN;
         }
-        self.rows.len() - LINE
+        self.rows.len() - self.line_height
     }
 }
 
@@ -401,17 +426,17 @@ static GLYPHS: LazyLock<Glyphs> = LazyLock::new(|| {
     while at < bits.len() {
         let head = u32::from_le_bytes(bits[at..at + 4].try_into().expect("four bytes"));
         let char = char::from_u32(head & 0x3fff_ffff).expect("a character");
-        let size = if head & 1 << 30 == 0 { LINE * 2 } else { LINE * 4 };
+        let size = if head & 1 << 30 == 0 { GLYPH_HEIGHT * 2 } else { GLYPH_HEIGHT * 4 };
         places.insert((char, head >> 31 == 1), at + 4..at + 4 + size);
         at += 4 + size;
     }
     Glyphs { bits, places }
 });
 
-fn png(rows: &[[u8; WIDTH]]) -> Vec<u8> {
-    let height = rows.len() + 2 * MARGIN;
+fn png(rows: &[[u8; WIDTH]], margin: usize) -> Vec<u8> {
+    let height = rows.len() + 2 * margin;
     let blank = [BACKGROUND; WIDTH];
-    let margin = || std::iter::repeat_n(&blank, MARGIN);
+    let margin = || std::iter::repeat_n(&blank, margin);
     let mut pixels = Vec::with_capacity(height * (WIDTH / 2 + 1));
     for row in margin().chain(rows).chain(margin()) {
         pixels.push(0);
