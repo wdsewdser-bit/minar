@@ -37,6 +37,7 @@ The columns show the three presets: `ultra_saver` (`Save context`, the default),
 | `enable_tier2_preflight`<br>`Silent check of types and build` | off | off | off | Also compile or type-check after a batch. Needs `enable_silent_preflight` |
 | `enable_bash_compress`<br>`Shorten long output of successful commands` | on | on | off | Show only the beginning and the end of an output of more than 4 KB if the command exits with 0. The full text stays available |
 | `enable_browser`<br>`Built-in browser` | on | on | on | Offer the built-in browser |
+| `enable_web_search`<br>`Web search` | on | on | on | Search the internet and read public pages. Needs a ChatGPT account |
 | `enable_chat_image_preview`<br>`Images and screenshots in the chat` | on | on | on | Show screenshots and images in the chat. Display only |
 | `enable_subagents`<br>`Allow subagents and teams` | on | on | on | Allow subagents and teams. Can also be set for one session |
 | `enable_anti_slump`<br>`Help when the low tier gets stuck` | on | on | off | Help the low tier when it keeps hitting the same error |

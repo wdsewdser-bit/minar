@@ -34,6 +34,8 @@ pub(super) struct SessionRunCodeHost {
     pub(super) child_runner: Option<SessionToolRunner>,
     /// Accounts for `h.image_gen`.
     pub(super) chatgpt: Option<Arc<harness_providers::chatgpt::session::ChatGptSession>>,
+    /// Accounts for `h.web_search` and `h.web_open`, which children may use, too.
+    pub(super) web: Option<Arc<harness_providers::chatgpt::session::ChatGptSession>>,
     /// Answers `h.job`. `None` where the session has no background jobs.
     pub(super) jobs: Option<harness_tools::JobRegistry>,
     pub(super) job_execution: Option<JobExecution>,
@@ -257,6 +259,9 @@ impl SessionRunCodeHost {
                 return browser::call_sync(self, args.clone(), cancel, keeper);
             }
             _ => self.check(tool, args)?,
+        }
+        if matches!(name, "web_search" | "web_open") {
+            return self.browse_web(name, args, cancel.as_ref());
         }
 
         // The script stays where it is in the middle of an approval and of a change to files.
@@ -485,6 +490,12 @@ impl SessionRunCodeHost {
             .map_err(ToolsError::InvalidArgument)?;
         self.h_summary.child_changes += changes;
         Ok(value)
+    }
+
+    fn browse_web(&self, name: &str, args: &Value, cancel: Option<&CancelToken>) -> Served {
+        let wait = self.async_cancel.child_token();
+        let _hook = cancel_with(cancel, &wait);
+        self.tokio_handle.block_on(web::call(name, self.web.as_deref(), args, &wait))
     }
 
     fn image_gen(&self, args: &Value, cancel: Option<&CancelToken>) -> Served {

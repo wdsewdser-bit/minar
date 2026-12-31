@@ -16,6 +16,7 @@ const PICTURE_MODELS = ["claude-opus-5-6", "claude-sonnet-5-6"];
 export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
   ultra_saver: {
     enable_browser: true,
+    enable_web_search: true,
     enable_chat_image_preview: true,
     enable_turn_quota: true,
     enable_subagents: true,
@@ -53,6 +54,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
   },
   balanced: {
     enable_browser: true,
+    enable_web_search: true,
     enable_chat_image_preview: true,
     enable_turn_quota: true,
     enable_subagents: true,
@@ -90,6 +92,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
   },
   vanilla_classic: {
     enable_browser: true,
+    enable_web_search: true,
     enable_chat_image_preview: true,
     enable_turn_quota: true,
     enable_subagents: true,
@@ -146,6 +149,7 @@ export function normalizeFeatures(raw: Partial<HarnessFeatures>): HarnessFeature
       : null;
   return {
     enable_browser: raw.enable_browser ?? true,
+    enable_web_search: raw.enable_web_search ?? true,
     enable_chat_image_preview: raw.enable_chat_image_preview ?? true,
     enable_turn_quota: raw.enable_turn_quota ?? true,
     enable_subagents: raw.enable_subagents ?? true,

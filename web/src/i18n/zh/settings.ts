@@ -530,6 +530,9 @@ export const settings = {
   "Built-in browser": "内置浏览器工具",
   "New sessions may browse and take screenshots with the built-in headless browser. The rights of existing sessions do not change.":
     "允许新建会话使用内置无头浏览器浏览与截图；不会改变已存在会话的权限。",
+  "Web search": "网络搜索",
+  "The assistant can search the internet and read public pages. This uses your ChatGPT account, whichever model you talk to.":
+    "助手可以搜索互联网、读取公开网页。无论用哪个模型对话，都使用你的 ChatGPT 账号。",
   "Images and screenshots in the chat": "聊天内图片与截图预览",
   "Shows screenshots of the tools as small pictures in the timeline. Point at one for a preview, click to enlarge it.":
     "在对话时间线中展示工具截图缩略图，支持悬停预览与点击放大查看。",

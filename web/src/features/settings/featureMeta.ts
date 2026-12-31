@@ -183,6 +183,15 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
     category: "tooling",
   },
   {
+    key: "enable_web_search",
+    name: t("Web search"),
+    about: t(
+      "The assistant can search the internet and read public pages. This uses your ChatGPT account, whichever model you talk to.",
+    ),
+    group: "core",
+    category: "tooling",
+  },
+  {
     key: "enable_chat_image_preview",
     name: t("Images and screenshots in the chat"),
     about: t(

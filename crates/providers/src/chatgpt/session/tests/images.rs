@@ -5,7 +5,7 @@ use crate::{HttpRequestSpec, HttpSseResponse, HttpStatusFailure, HttpTransport, 
 
 const EXHAUSTED: &str = r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":7200}}"#;
 
-struct Once(Option<bytes::Bytes>);
+pub(super) struct Once(pub(super) Option<bytes::Bytes>);
 impl futures_core::Stream for Once {
     type Item = Result<bytes::Bytes, ProviderError>;
     fn poll_next(

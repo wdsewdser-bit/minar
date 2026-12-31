@@ -122,6 +122,7 @@ impl ToolCall {
         let mut host = SessionRunCodeHost {
             child_runner: runner.child_wait_runner(self.features.enable_subagents),
             chatgpt: runner.chatgpt_accounts(),
+            web: runner.web_accounts(),
             jobs: runner.bridge_job_registry(),
             readonly_tool_access: runner.readonly_tool_access,
             managed_timeout_ms: origin.as_ref().and(timeout_ms),
