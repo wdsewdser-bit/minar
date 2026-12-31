@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import { serve } from "../../bridge/test/listen.mjs";
-import { load, powerShellOutput, windowsOnly } from "./powershell.mjs";
+import { load, powerShellOutput, quote, windowsOnly } from "./powershell.mjs";
 import { tempDir } from "./temp-dir.mjs";
 
 test("a server counts as responsive only when /healthz answers in time", windowsOnly, async (t) => {
@@ -24,6 +26,30 @@ test("a switch that is off is refused where it would be lost", windowsOnly, asyn
     try { Invoke-HarnessOutsideJob 'none.ps1' @{ RequireClaudeReady = [switch]$false } '${tempDir("instance")}' } catch { $_.Exception.Message }
   `);
   assert.match(out, /^-RequireClaudeReady:\$false does not work /);
+});
+
+test("a rerun that is gone before anyone looks for it still reports its exit code", windowsOnly, async () => {
+  const dir = tempDir("instance");
+  const script = path.join(dir, "fails.ps1");
+  writeFileSync(script, "[Console]::Error.WriteLine('the reason'); exit 3");
+  const out = await powerShellOutput(`
+    ${load("deploy/lib/instance.ps1")}
+    function QuoteArg([string]$Value) { '"' + $Value + '"' }
+    function Test-HarnessInJob { $true }
+    function Invoke-CimMethod($ClassName, $MethodName, $Arguments) {
+      $info = [Diagnostics.ProcessStartInfo]::new('cmd.exe', $Arguments.CommandLine.Substring('cmd.exe '.Length))
+      $info.UseShellExecute = $false
+      $rerun = [Diagnostics.Process]::Start($info)
+      $rerun.WaitForExit()
+      $id = $rerun.Id
+      $rerun.Dispose()
+      @{ ReturnValue = 0; ProcessId = $id }
+    }
+    $code = Invoke-HarnessOutsideJob ${quote(script)} @{} ${quote(dir)}
+    "exit code $code"
+    Get-Content (Join-Path ${quote(dir)} 'detached-*.err')
+  `);
+  assert.match(out, /exit code 3\r?\nthe reason/);
 });
 
 test("a server that ends at its start is reported with its exit code", windowsOnly, async () => {
