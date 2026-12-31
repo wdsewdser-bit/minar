@@ -18,6 +18,7 @@ export type PermissionDecision = "once" | "always" | "reject";
 
 export interface HarnessFeatures {
   enable_browser: boolean;
+  enable_web_search: boolean;
   enable_chat_image_preview: boolean;
   enable_turn_quota: boolean;
   enable_subagents: boolean;

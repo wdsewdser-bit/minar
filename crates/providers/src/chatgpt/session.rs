@@ -1,6 +1,7 @@
 //! Local accounts, cancellable browser/device attempts, vault-only persistence.
 
 mod accounts;
+mod beside_chat;
 mod catalog;
 mod handoff;
 mod images;
@@ -10,6 +11,7 @@ mod provider;
 mod rotation;
 mod usage;
 mod vault;
+mod web;
 
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -27,6 +29,7 @@ use super::{persistent, TokenSet};
 pub use super::keyring::FastMode;
 pub use handoff::{HotPersistentState, PersistentHandoff};
 pub use images::{GeneratedImage, ImageRequest, MAX_REFERENCES};
+pub use web::WebAnswer;
 
 pub struct ChatGptSession {
     accounts: Mutex<Accounts>,
@@ -52,6 +55,7 @@ pub struct ChatGptSession {
     sockets: Arc<super::socket::Sockets>,
     /// Account key -> when its image quota is back. Images are metered separately from chat.
     image_cooldowns: Mutex<std::collections::HashMap<String, i64>>,
+    web_cooldowns: Mutex<std::collections::HashMap<String, i64>>,
     oauth: Arc<NativeOAuth>,
     #[cfg(test)]
     transport: Option<Arc<dyn crate::HttpTransport>>,
@@ -82,6 +86,7 @@ impl Default for ChatGptSession {
             stream_client: OnceLock::new(),
             sockets: Default::default(),
             image_cooldowns: Default::default(),
+            web_cooldowns: Default::default(),
             oauth: Arc::new(NativeOAuth::default()),
             #[cfg(test)]
             transport: None,

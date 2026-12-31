@@ -12,7 +12,7 @@ use super::{chat_with, request_of, tool_outputs};
 use crate::support::{command, Chat, TestServer};
 
 /// Where the behaviour of each feature is tested, here with both values.
-const TESTED: [(&str, &str); 23] = [
+const TESTED: [(&str, &str); 24] = [
     ("agy_resident", "settings_that_a_component_behind_the_server_reads_are_kept"),
     ("anti_slump_mode", "anti_slump.rs"),
     ("enable_anti_slump", "anti_slump.rs"),
@@ -30,6 +30,7 @@ const TESTED: [(&str, &str); 23] = [
     ("enable_thinking_tail_strip", "the_thinking_of_the_last_turn_is_cut_off_only_when_that_is_on"),
     ("enable_tier2_preflight", "settings_that_a_component_behind_the_server_reads_are_kept"),
     ("enable_turn_quota", "settings_that_a_component_behind_the_server_reads_are_kept"),
+    ("enable_web_search", "a_program_reaches_the_web_only_when_that_is_on"),
     ("handoff_force_percent", "settings_that_a_component_behind_the_server_reads_are_kept"),
     ("handoff_soft_remind_percent", "settings_that_a_component_behind_the_server_reads_are_kept"),
     ("image_ttl_turns", "settings_that_a_component_behind_the_server_reads_are_kept"),
@@ -109,6 +110,19 @@ async fn a_broken_file_is_reported_only_when_the_check_is_on() {
         }
         let written = std::fs::read_to_string(server.workspace(&chat).join("broken.json")).unwrap();
         assert_eq!(written, "{", "the check does not undo the write");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_reaches_the_web_only_when_that_is_on() {
+    let server = TestServer::start(None).await;
+    for on in [false, true] {
+        let mut chat = chat_with(&server, &format!("web-{on}"), json!({"enable_web_search": on})).await;
+        // An address that the tool refuses by itself, so that no request leaves this computer.
+        server.model.push_call("run_code", json!({"code": "return await h.web_open('file:///c:/x');"}));
+        let output = tool_outputs(&request_of(&server, &mut chat, "read a page").await);
+        assert_eq!(output.contains("must be an http(s) address"), on, "{output}");
+        assert_eq!(output.contains("HarnessFeatures::enable_web_search = false"), !on, "{output}");
     }
 }
 

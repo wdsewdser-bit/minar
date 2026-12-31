@@ -73,6 +73,9 @@ pub struct HarnessFeatures {
     /// Browser tool availability is fixed when the session is created.
     #[serde(default = "crate::browser::default_enabled")]
     pub enable_browser: bool,
+    /// `h.web_search` and `h.web_open`, on the ChatGPT subscription.
+    #[serde(default = "crate::browser::default_enabled")]
+    pub enable_web_search: bool,
     /// Chat image preview (UI only).
     #[serde(default = "default_chat_image_preview")]
     pub enable_chat_image_preview: bool,
@@ -178,6 +181,7 @@ impl HarnessFeatures {
     pub fn ultra_saver() -> Self {
         Self {
             enable_browser: true,
+            enable_web_search: true,
             enable_chat_image_preview: true,
             enable_turn_quota: true,
             enable_prefetch: false,
@@ -219,6 +223,7 @@ impl HarnessFeatures {
     pub fn balanced() -> Self {
         Self {
             enable_browser: true,
+            enable_web_search: true,
             enable_chat_image_preview: true,
             enable_turn_quota: true,
             enable_prefetch: false,
@@ -260,6 +265,7 @@ impl HarnessFeatures {
     pub fn vanilla_classic() -> Self {
         Self {
             enable_browser: true,
+            enable_web_search: true,
             enable_chat_image_preview: true,
             enable_turn_quota: true,
             enable_prefetch: false,

@@ -1,4 +1,4 @@
-<!-- source: docs/configuration.md 6aa8fba79740 -->
+<!-- source: docs/configuration.md 7a0a2add806d -->
 
 [English](../configuration.md)
 
@@ -37,6 +37,7 @@
 | `enable_tier2_preflight`<br>`二层编译与类型静默预检` | 关 | 关 | 关 | 一批写入之后，再做编译或类型检查。需要 `enable_silent_preflight` |
 | `enable_bash_compress`<br>`成功命令长输出自动折叠` | 开 | 开 | 关 | 命令的退出码是 0 时，超过 4 KB 的输出只显示开头和结尾。全文仍然可以查看 |
 | `enable_browser`<br>`内置浏览器工具` | 开 | 开 | 开 | 提供内置浏览器 |
+| `enable_web_search`<br>`网络搜索` | 开 | 开 | 开 | 搜索互联网、读取公开网页。需要 ChatGPT 账号 |
 | `enable_chat_image_preview`<br>`聊天内图片与截图预览` | 开 | 开 | 开 | 在聊天里显示截图和图片。只影响显示 |
 | `enable_subagents`<br>`允许派发子代理与团队协作` | 开 | 开 | 开 | 允许子代理和团队。也可以只对一个会话设置 |
 | `enable_anti_slump`<br>`轻量档防滑坡保护` | 开 | 开 | 关 | 低档位反复碰到同一个错误时，帮它一把 |

@@ -232,6 +232,7 @@ impl SessionToolRunner {
             let mut host = SessionRunCodeHost {
                 child_runner: self.child_wait_runner(self.features.lock().expect("features").enable_subagents),
                 chatgpt: self.chatgpt_accounts(),
+                web: self.web_accounts(),
                 jobs: self.bridge_job_registry(),
                 readonly_tool_access: self.readonly_tool_access,
                 managed_timeout_ms: Some(cfg.timeout_ms),

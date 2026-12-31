@@ -9,6 +9,7 @@ This file lists what changed in each version of Minar, the newest first. The for
 ### Added
 
 - Experiment, off by default: large results and the overview of a new context window go to the model as pictures. A picture costs Claude less than half of the text, and GPT about two thirds. In our two tasks this made Opus 5.6 about 15 and 37 percent cheaper with nearly the same score. On five public tasks, Minar with pictures cost 37 percent less than Claude Code. You choose the models it applies to; at first these are Opus 5.6 and Sonnet 5.6. A result that is mostly numbers stays text, because models misread long rows of numbers in a picture. Works on every channel that takes images.
+- Web search: with a ChatGPT account, every model can search the internet and read public pages, in one or two seconds and without the browser. Read-only subagents can do it, too. The switch is `Web search`.
 
 ### Changed
 

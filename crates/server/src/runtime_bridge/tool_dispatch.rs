@@ -161,6 +161,12 @@ impl SessionToolRunner {
         Some(self.subagent_registry.as_ref()?.upgrade()?.chatgpt.clone())
     }
 
+    /// Unlike images, a child may search the web on them.
+    pub(super) fn web_accounts(&self) -> Option<Arc<harness_providers::chatgpt::session::ChatGptSession>> {
+        let registry = self.subagent_registry.as_ref().or(self.parent_registry.as_ref())?;
+        Some(registry.upgrade()?.chatgpt.clone())
+    }
+
     pub(super) fn tool_event_session_id(&self) -> &str {
         self.child_event_session_id.as_deref().unwrap_or(&self.session_id)
     }

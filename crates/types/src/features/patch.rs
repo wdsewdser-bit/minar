@@ -12,6 +12,9 @@ impl HarnessFeatures {
         if let Some(v) = patch.enable_browser {
             self.enable_browser = v;
         }
+        if let Some(v) = patch.enable_web_search {
+            self.enable_web_search = v;
+        }
         if let Some(v) = patch.enable_chat_image_preview {
             self.enable_chat_image_preview = v;
         }
@@ -122,6 +125,8 @@ impl HarnessFeatures {
 pub struct HarnessFeaturesPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_browser: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_web_search: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_chat_image_preview: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

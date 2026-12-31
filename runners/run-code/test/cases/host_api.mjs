@@ -110,6 +110,9 @@ const SENT = {
   'h.ledger_append({ task_id: "t", text: "done" })': { task_id: "t", text: "done" },
   "h.ledger_read()": {},
   'h.browser([{ action: "open" }])': { steps: [{ action: "open" }] },
+  'h.web_search("q", { days: 7 })': { query: "q", days: 7 },
+  'h.web_search({ query: "q" })': { query: "q" },
+  'h.web_open("https://a.example/", { find: "x" })': { url: "https://a.example/", find: "x" },
   'h.image_gen({ prompt: "p" })': { prompt: "p" },
   'h.makefun_deliver({ title: "t" })': { title: "t" },
 };

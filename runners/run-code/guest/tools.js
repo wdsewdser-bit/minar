@@ -117,6 +117,8 @@ const h = _Object_freeze({
   ledger_read: takesFields("h.ledger_read"),
 
   browser: (steps) => invokeHost("h.browser", { steps }),
+  web_search: (query, opts) => invokeHost("h.web_search", isRecord(query) ? query : { ...opts, query }),
+  web_open: (url, opts) => invokeHost("h.web_open", isRecord(url) ? url : { ...opts, url }),
   image_gen: takesFields("h.image_gen"),
   makefun_deliver: takesFields("h.makefun_deliver"),
 });

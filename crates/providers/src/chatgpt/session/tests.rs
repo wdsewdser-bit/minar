@@ -3,6 +3,7 @@ mod images;
 mod provider;
 mod rotation;
 mod usage;
+mod web;
 
 use std::sync::atomic::Ordering;
 

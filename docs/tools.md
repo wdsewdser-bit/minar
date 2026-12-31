@@ -14,6 +14,7 @@ the Minar server runs. You decide in the [approval mode](features.md#approvals) 
 | [Commands](#commands) | Run programs and tests |
 | [Background work](#background-work) | Long commands and development servers |
 | [Browser](#browser) | Open pages, click, read, take screenshots |
+| [Web search](#web-search) | Search the internet and read public pages |
 | [Images](#images) | Look at images and draw new ones |
 | [MCP servers](#mcp-servers) | Add tools of your own |
 | [Several steps at once](#several-steps-at-once) | Why you often see one script and not ten calls |
@@ -72,6 +73,16 @@ without a window and with a profile of its own: it never sees your bookmarks, co
   browser.
 - **Off switch.** `Built-in browser` (`enable_browser`) decides for new sessions. A running session keeps what it was started with.
 
+## Web search
+
+Once you are signed in to [ChatGPT](channels.md#chatgpt), the assistant can search the internet and read public pages, whichever model you talk to. Subagents
+that may only read can do it, too. A search takes one or two seconds and does not need the browser.
+
+- **It does not ask for permission.** ChatGPT fetches the pages, not your computer. Pages in your own network and pages that need a login cannot be read this
+  way.
+- **What leaves your computer:** the words of the search and the addresses of the pages go to OpenAI, also when you talk to a model of another provider.
+- **Off switch.** `Web search` (`enable_web_search`).
+
 ## Images
 
 - The assistant can look at PNG, JPEG, WebP and GIF files up to 5 MB and at the screenshots of its browser. They also appear in the chat. The switch
@@ -124,6 +135,7 @@ These names show up in such a program:
 | `h.bash`, `h.sh` | Run a command; `h.sh` returns less |
 | `h.daemon_start`, `h.daemon_logs`, `h.daemon_stop` | Start, watch and stop a background service |
 | `h.browser`, `h.image_gen` | Use the browser, create an image |
+| `h.web_search`, `h.web_open` | Search the internet, read a public page |
 | `h.verify_targets` | Run chosen tests |
 | `h.history`, `h.ledger` | Look up earlier parts of the session, read or change the ledger |
 | `h.ledger_append`, `h.ledger_read`, `h.job` | The same as the tools of these names |
