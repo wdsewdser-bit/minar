@@ -4,12 +4,34 @@
 
 This file lists what changed in each version of Minar, the newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), the version numbers follow [Semantic Versioning](https://semver.org).
 
+## 1.0.2
+
+### Added
+
+- Web search: with a ChatGPT account, every model can search the internet and read public pages, in one or two seconds and without the browser. Read-only subagents can do it, too. The switch is `Web search`.
+- Pictures of large texts (experiment, off by default): each model can have its own style. Besides the usual one there are `Roomy`, `Compact`, `Proportional` and `Shared starts once`. The last one makes the pictures about 11 percent smaller than the standard style and is so far only advised for Opus 5.6.
+- The two long tasks of our benchmarks are public, with the commands to run them yourself: [bench-tasks-1](https://github.com/wdsewdser-bit/minar/releases/tag/bench-tasks-1).
+
+### Changed
+
+- The web interface, the full-screen client (`harness tui`) and the command line have a new design. The web interface is calmer, and only sessions that run or wait for you have a dot. The full-screen client shows Markdown, the state of every tool and what a permission is for, and F7 finds a session. The help of the command line is grouped by purpose.
+- GPT models on a ChatGPT sign-in can use a context window of more than 272k tokens, if you set a larger one. Before, Minar cut it to 272k.
+- Pictures of large texts are about 14 percent smaller, and in our reading test Sonnet 5.6 and GPT-6.3 Astra misread fewer lines in them. Claude now gets results from about 200 tokens on as pictures instead of 600.
+
+### Fixed
+
+- After a lost connection, a session could stand still when a notice of a background job arrived. It now goes on.
+- With `Use credits when the quota of the subscription is used up` switched on, a GPT session was still asked to stop at 90 percent of the quota. It now goes on with credits.
+- In pictures, a number right behind a run of blanks was read as one number with it, and Han characters had lost the top of their strokes.
+- When pictures replaced the results of a program, Claude could read that a hook had stopped it, or end its turn before the work was done.
+- Full-screen client: answers of several steps were shown twice, failed or paused turns said nothing, and characters typed with AltGr were lost on Windows.
+- Hot updates on Windows: they waited for as long as a Claude session on the channel `sdk_harness` was at work, could fail because the database was being read, and reported a failure when a notice of a background job was waiting. A deployment that failed at once could also end with a message about a missing process instead of the real reason.
+
 ## 1.0.1
 
 ### Added
 
 - Experiment, off by default: large results and the overview of a new context window go to the model as pictures. A picture costs Claude less than half of the text, and GPT about two thirds. In our two tasks this made Opus 5.6 about 15 and 37 percent cheaper with nearly the same score. On five public tasks, Minar with pictures cost 37 percent less than Claude Code. You choose the models it applies to; at first these are Opus 5.6 and Sonnet 5.6. A result that is mostly numbers stays text, because models misread long rows of numbers in a picture. Works on every channel that takes images.
-- Web search: with a ChatGPT account, every model can search the internet and read public pages, in one or two seconds and without the browser. Read-only subagents can do it, too. The switch is `Web search`.
 
 ### Changed
 
