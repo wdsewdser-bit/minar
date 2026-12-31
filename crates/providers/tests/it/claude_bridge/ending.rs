@@ -361,6 +361,27 @@ async fn terminal_fault_preserves_real_error_and_next_request_rebuilds_without_o
     }
 }
 
+/// A hot switch waits for the end of every turn that is not in this list, however long that takes.
+#[tokio::test]
+async fn a_hot_switch_can_hold_the_turns_of_both_sdk_channels() {
+    for (channel, holds) in [
+        (harness_providers::ClaudeChannel::Sdk, true),
+        (harness_providers::ClaudeChannel::SdkHarness, true),
+        (harness_providers::ClaudeChannel::InteractiveCli, false),
+    ] {
+        let runner = Arc::new(ScriptedBridge::new(Arc::new(|req, emit| match req["op"].as_str().unwrap() {
+            "initialize" => answer_init(req, emit),
+            _ => accept(req, emit),
+        })));
+        let bridge = ClaudeBridge::with_runner(bridge_config(), runner);
+        bridge.set_channel(channel);
+        let cancel = CancellationToken::new();
+        let turn = bridge.run_turn("s", "r", "haiku", ".", vec![], "go", None, ThinkingLevel::Low, cancel);
+        let _still_running = turn.await.unwrap();
+        assert_eq!(!bridge.hot_active_turns().is_empty(), holds, "{channel:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_panic_in_the_task_of_a_turn_costs_this_turn_but_not_the_session() {
     struct Runner {
