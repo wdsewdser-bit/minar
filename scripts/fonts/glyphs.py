@@ -1,6 +1,7 @@
-"""Writes crates/server/src/text_picture/glyphs.bin: the characters that Minar can draw, from three fonts under the OFL.
+"""Writes crates/server/src/text_picture/glyphs.bin: the characters that Minar can draw, from four fonts under the OFL.
 
-Usage: python scripts/fonts/glyphs.py CascadiaMono.ttf NotoSansSC-VF.ttf LiberationMono-Regular.ttf
+Usage: python scripts/fonts/glyphs.py CascadiaMono.ttf NotoSansSC-VF.ttf LiberationMono-Regular.ttf \
+    NotoSans[wdth,wght].ttf
 Needs Pillow and fontTools. A record is a head (u32, little endian) and 14 rows of pixels with 2 bits each, filled up to
 a whole byte. The head has the code point in its low 21 bits, then 5 bits for the width in pixels, then the face. The
 file is one zlib stream of records.
@@ -15,7 +16,7 @@ from fontTools.ttLib import TTFont
 from PIL import Image, ImageDraw, ImageFont
 
 HEIGHT = 14
-REGULAR, BOLD, NARROW, NARROWEST, PROPORTIONAL = range(5)
+REGULAR, BOLD, NARROW, NARROWEST, PROPORTIONAL, CONDENSED = range(6)
 # The ASCII characters that are easy to take for another one. They have no narrow glyph.
 ALIKE = set("Il1jJOo0QqS5B8Z2G6g9-/\\.[]{}()\"';:|,<>%$#@=+*`!?")
 
@@ -51,8 +52,18 @@ def proportional(face, letter):
     return width, [min(3, round(v * 3.4 / 255)) for v in image.tobytes()]
 
 
+def condensed(face, char):
+    """An ASCII character of a condensed font, as wide as the font says. The face is eight times as large as the character."""
+    length = face.getlength(char)
+    width = max(3, round(length / 8))
+    image = Image.new("L", (width * 8, HEIGHT * 8))
+    ImageDraw.Draw(image).text(((width * 8 - length) / 2, 11 * 8), char, font=face, anchor="ls", fill=255)
+    image = image.resize((width, HEIGHT), Image.Resampling.BOX)
+    return width, [round((v / 255) ** 0.75 * 3) for v in image.tobytes()]
+
+
 def main():
-    mono_path, han_path, narrow_path = sys.argv[1:4]
+    mono_path, han_path, narrow_path, condensed_path = sys.argv[1:5]
     mono, bold, han = font(mono_path, 13, 400), font(mono_path, 13, 700), font(han_path, 14, 450)
     in_mono = set(TTFont(mono_path).getBestCmap())
     in_han = set(TTFont(han_path).getBestCmap())
@@ -97,6 +108,10 @@ def main():
     # Without the capital I and the small l, which look the same here.
     letters = [c for c in ascii_marks if c.isalpha() and c not in "Il"]
     drawn += [(ord(c), PROPORTIONAL, *proportional(letter_font, c)) for c in letters]
+
+    condensed_font = ImageFont.truetype(condensed_path, 14 * 8)
+    condensed_font.set_variation_by_axes([500, 62.5])  # wght, wdth
+    drawn += [(ord(c), CONDENSED, *condensed(condensed_font, c)) for c in ascii_marks]
 
     records = b"".join(struct.pack("<I", code | width << 21 | face << 26) + pack(bits) for code, face, width, bits in drawn)
     target = Path(__file__).parents[2] / "crates/server/src/text_picture/glyphs.bin"

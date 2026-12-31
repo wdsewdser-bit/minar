@@ -588,8 +588,8 @@ export const settings = {
   "Own programs as pictures": "写过的程序也画成图片",
   "With large texts as pictures, the long programs that the chosen models write are also drawn, above what they printed, before the next request reads them. On a Claude subscription this needs the context window to change within a turn.":
     "开启“大段文字画成图片”后，所选模型写的长程序也会在下一次请求读到它之前画成图片，放在运行输出的上方。Claude 订阅通道还需要开启轮内换窗。",
-  "Opus 5.6 and Sonnet 5.6 read the pictures reliably, GPT-6.3 Astra a little less so. Others may mix up lines and digits, so choose them only to try it. Each model can have its own style. Roomy has more space between the lines, which GPT needs. Proportional gives each letter only the width it needs: it costs a little less, and Opus and Sonnet read it about as well as standard. Shared starts once is proportional too, and draws the start that lines in a row share only in the first of them: it saves the most in search results, and only Opus was tried with it. Compact costs as little, but Opus and GPT misread about twice as many lines. Automatic is roomy for GPT and standard for the others.":
-    "Opus 5.6 和 Sonnet 5.6 读图可靠，GPT-6.3 Astra 稍差一些。其他模型可能看串行、认错数字，只建议试用时勾选。每个模型可以单独选画法：“宽松”行距更大，GPT 需要它；“比例字体”让每个字母只占自己需要的宽度，稍微便宜一点，Opus 和 Sonnet 看得和标准差不多准；“省略相同行首”在比例字体上，把连续几行相同的开头只画一次，搜索结果省得最多，目前只有 Opus 测过，建议只给 Opus 用；“紧凑”价格相近，但 Opus 和 GPT 看错的行约多一倍；“自动”是 GPT 用宽松，其他模型用标准。",
+  "Opus 5.6 and Sonnet 5.6 read the pictures reliably, GPT-6.3 Astra a little less so. Others may mix up lines and digits, so choose them only to try it. Each model can have its own style. Roomy has more space between the lines, which GPT needs. Proportional gives each letter only the width it needs: it costs a little less, and Opus and Sonnet read it about as well as standard. Shared starts once is proportional too, and draws the start that lines in a row share only in the first of them: it saves the most in search results, and only Opus was tried with it. Condensed makes digits and marks narrow, too: it saves the most in code, and only Opus was tried with it. Compact costs as little as proportional, but Opus and GPT misread about twice as many lines. Automatic is roomy for GPT and standard for the others.":
+    "Opus 5.6 和 Sonnet 5.6 读图可靠，GPT-6.3 Astra 稍差一些。其他模型可能看串行、认错数字，只建议试用时勾选。每个模型可以单独选画法：“宽松”行距更大，GPT 需要它；“比例字体”让每个字母只占自己需要的宽度，稍微便宜一点，Opus 和 Sonnet 看得和标准差不多准；“省略相同行首”在比例字体上，把连续几行相同的开头只画一次，搜索结果省得最多，目前只有 Opus 测过，建议只给 Opus 用；“窄字母”连数字和标点也画窄，代码省得最多，也只有 Opus 测过；“紧凑”价格和比例字体相近，但 Opus 和 GPT 看错的行约多一倍；“自动”是 GPT 用宽松，其他模型用标准。",
   "Style of the pictures": "图片的画法",
   "Style of the pictures for {model}": "{model} 的图片画法",
   Roomy: "宽松",
@@ -599,10 +599,12 @@ export const settings = {
   "7% smaller": "图小 7%",
   "Shared starts once": "省略相同行首",
   "11% smaller": "图小 11%",
+  Condensed: "窄字母",
+  "24% smaller": "图小 24%",
   Compact: "紧凑",
   "8% smaller": "图小 8%",
-  "text_picture_models text_picture_styles text_pictures style roomy standard proportional ditto compact":
-    "text_picture_models text_picture_styles text_pictures 图片 画法 宽松 标准 比例字体 省略相同行首 紧凑",
+  "text_picture_models text_picture_styles text_pictures style roomy standard proportional ditto condensed compact":
+    "text_picture_models text_picture_styles text_pictures 图片 画法 宽松 标准 比例字体 省略相同行首 窄字母 紧凑",
   Lead: "组长",
   "Member for one task": "一次性成员",
   "Lasting member": "驻留成员",

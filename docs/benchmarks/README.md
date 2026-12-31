@@ -333,12 +333,12 @@ node scripts/bench/picture-reading/run.mjs --cli codex --model gpt-6.3-astra --e
 ```
 
 It prints the score of each round and every line that the model got wrong. The texts and pictures are in `scripts/bench/picture-reading`. Add
-`--style roomy`, `--style standard`, `--style proportional`, `--style ditto` or `--style compact` to try a style before you choose it for your model.
+`--style roomy`, `--style standard`, `--style proportional`, `--style ditto`, `--style condensed` or `--style compact` to try a style before you choose it for your model.
 
 ### Which style to choose
 
-In the settings you can choose for each model how its pictures are drawn. In every style the number of a line stands in a navy box, and the characters that are
-easy to take for another one, such as `I`, `l`, `1`, `0` and all brackets, are 8 pixels wide. The styles differ in the rest:
+In the settings you can choose for each model how its pictures are drawn. In every style the number of a line stands in a navy box. In every style but condensed, the
+characters that are easy to take for another one, such as `I`, `l`, `1`, `0` and all brackets, are 8 pixels wide. The styles differ in the rest:
 
 - **Roomy**: the other letters are 7 pixels wide, with 16 pixels from one line to the next.
 - **Standard**: 7 pixels wide, with 14 pixels from one line to the next.
@@ -346,6 +346,8 @@ easy to take for another one, such as `I`, `l`, `1`, `0` and all brackets, are 8
   and `l` stay as they are.
 - **Shared starts once** (`ditto`): like proportional, but when lines in a row begin with the same text, only the first of them shows it, with an orange bar
   behind it. The others have an orange 〃 in its place.
+- **Condensed** (`condensed`): every ASCII character comes from a condensed font and is only as wide as its shape needs, also digits, marks, `I` and `l`: a digit takes 6
+  pixels, an `l` 3 and a `{` 5. A space is 5 pixels wide instead of 6. The lines stay 14 pixels apart.
 - **Compact**: 6 pixels wide, with 14 pixels from one line to the next.
 
 To compare the styles, the models copied lines from real tool output: code, test logs, file lists and tables. The Claude models copied 2,220 lines from 37
@@ -373,11 +375,16 @@ texts in each style, GPT 600 lines from ten of these texts. Within a model, all 
 - **Shared starts once is the newest, and only for Opus so far.** The pictures of the 37 texts are 11% smaller than with standard. Search results save the most, up
   to 41%, prose and ledgers almost nothing. Opus copied 397 lines and got 8 wrong, and 7 of the same lines with proportional. In the 281 lines with a 〃 it never
   lost or mixed up the start. This test ran in another way than those above, so its numbers do not compare with them. Sonnet and GPT were not tried.
+- **Condensed is for work on code, and only for Opus so far.** The pictures of the 37 texts are 24% smaller than with standard. This test was closer to real
+  work than copying: Opus read whole pages of code, then wrote 24 edits and answered 7 questions for each of 16 papers. Eight had condensed pictures and eight
+  proportional ones. None had a mistake, and Opus did not think longer. Copying hard lines word for word is its weak side: with a style that was almost the
+  same, Opus got 37 of 2,160 lines wrong, and 14 with the letters of 8×14 pixels in use before. With only 10 to 12 pixels from one line to the next the pictures
+  got smaller still, but Opus thought 4,200 to 9,900 tokens more about each paper, and at 12 pixels it read a `14` as a `4`. Sonnet and GPT were not tried.
 - **Claude gets short results as pictures too.** A result of 200 to 600 tokens costs about 370 tokens as text and 93 as a picture. Opus copied 268 lines of such
   results and got 3 wrong, and none from text. One of the three was a hash with one wrong character, so a short result with a long hash stays text. After such a
   picture the model opened the source file again in 3 of 3 tries, but in none of 4 with a reminder behind the picture that it can edit from memory. So the
   output of a program gets this reminder. These are small samples, and only Opus was tried.
-- **Only letters can move closer.** In earlier trials Sonnet got far more lines wrong when marks lost their room too, or when the lines stood closer.
+- **For Sonnet only letters can move closer.** In earlier trials it got far more lines wrong when marks lost their room too, or when the lines stood closer.
 - **Many of the other mistakes are corrections.** The model writes what is usual or what a line nearby has, such as `text not null` for `text null`. A
   sentence beside the pictures that asked it to go by what is printed did not help.
 
@@ -388,8 +395,8 @@ file below.
 
 ### Why the letters are not smaller
 
-The tests from here on are older than the styles above, and every character got narrower in them. They are the reason why only letters that are hard to take
-for another one are narrower today.
+The tests from here on are older than the styles above, and every character got narrower in them. They are the reason why, in every style but
+condensed, only letters that are hard to take for another one are narrower today.
 
 A page with smaller letters costs fewer tokens. So Claude Opus 5.6 (medium) also read the same five texts in smaller cells and other typefaces. Here it
 copies ten lines of each text in a round, with the spaces at the start, and other lines in every round. All drawings of one round got the same lines. The
