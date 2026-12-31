@@ -101,7 +101,7 @@ const ROWS = {
   ],
   text_picture_models: [
     t("Models that get pictures"),
-    t("text_picture_models text_picture_styles text_pictures style roomy standard proportional ditto compact"),
+    t("text_picture_models text_picture_styles text_pictures style roomy standard proportional ditto condensed compact"),
   ],
   image_ttl_turns: [t("Turns that keep their images"), t("image_ttl_turns images TTL")],
   tool_surface_mode: [t("Tool surface"), "tool_surface_mode compact_2 classic_tools run_code"],

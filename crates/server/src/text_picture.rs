@@ -20,8 +20,9 @@ const MAX_WIDTH: usize = 1568;
 const MARGIN: usize = 2;
 const CELL: usize = 8;
 const GLYPH_HEIGHT: usize = 14;
-/// A blank needs less room than a letter.
+/// A blank needs less room than a letter, and still less between condensed ones.
 const BLANK: usize = 6;
+const CONDENSED_BLANK: usize = 5;
 /// Two of these lines fill a square of GPT, and the line below a full-width mark fits into one.
 const ROOMY_LINE: usize = 16;
 
@@ -187,8 +188,13 @@ struct NumberGaps {
 struct Layout {
     /// From the top of a line to the top of the next one at least, in pixels.
     line: usize,
-    /// How the black ASCII characters look that have a glyph in this face. The others are narrow or else regular.
+    /// How the black ASCII characters look that have a glyph in this face. The others are narrow or else regular. If it is
+    /// `Condensed`, the digits on colored paper have it too.
     letters: Face,
+    /// The width of a blank.
+    blank: usize,
+    /// Between the length of a run of blanks and a digit behind it.
+    before_digit: usize,
     number: NumberGaps,
     /// Whether a start that lines in a row share is drawn only once.
     shares_starts: bool,
@@ -201,7 +207,12 @@ impl From<Reader> for Layout {
             PictureStyle::Standard => (GLYPH_HEIGHT, Face::Narrow),
             PictureStyle::Proportional | PictureStyle::Ditto => (GLYPH_HEIGHT, Face::Proportional),
             PictureStyle::Compact => (GLYPH_HEIGHT, Face::Narrowest),
+            // Not with less room between the lines: at 10 to 12 pixels Opus 5.6 thought 4,200 to 9,900 tokens more about
+            // a page of code than it saved, and at 12 it took a 14 for a 4.
+            PictureStyle::Condensed => (GLYPH_HEIGHT, Face::Condensed),
         };
+        let (blank, before_digit) =
+            if letters == Face::Condensed { (CONDENSED_BLANK, CONDENSED_BLANK) } else { (BLANK, GAP) };
         // With about the same gap on both sides, Sonnet 5.6 took a number for that of the line before it: it copied the
         // line above in 19 of 5,550 lines, and in 10 once the box stood close to its own line. Only Claude was tried.
         let number = if reader.billing == Billing::Claude {
@@ -209,7 +220,7 @@ impl From<Reader> for Layout {
         } else {
             NumberGaps { before: 3, after: 2, before_blanks: GAP }
         };
-        Self { line, letters, number, shares_starts: reader.style == PictureStyle::Ditto }
+        Self { line, letters, blank, before_digit, number, shares_starts: reader.style == PictureStyle::Ditto }
     }
 }
 
@@ -567,12 +578,12 @@ impl Strip {
 
     fn blanks(&mut self, count: usize, next: Option<char>) {
         if count <= MAX_BLANKS {
-            (0..count).for_each(|_| self.push(&[], BLACK, BLANK));
+            (0..count).for_each(|_| self.push(&[], BLACK, self.layout.blank));
             return;
         }
         self.boxed(&count.to_string(), WHITE_ON_GREEN);
         if next.is_some_and(|c| c.is_ascii_digit()) {
-            self.gap(GAP);
+            self.gap(self.layout.before_digit);
         }
     }
 
@@ -603,7 +614,8 @@ impl Strip {
             BLACK => &[self.layout.letters, Face::Narrow, Face::Regular],
             _ => &[Face::Regular],
         };
-        let place = faces.iter().find_map(|&face| GLYPHS.places.get(&(c, face)));
+        let condensed = Some(Face::Condensed).filter(|&face| face == self.layout.letters);
+        let place = condensed.iter().chain(faces).find_map(|&face| GLYPHS.places.get(&(c, face)));
         let bits = place.map_or(&[][..], |place| &GLYPHS.bits[place.clone()]);
         self.push(bits, ink, if bits.is_empty() { CELL } else { bits.len() * 4 / GLYPH_HEIGHT });
     }
@@ -702,7 +714,13 @@ enum Face {
     Narrowest,
     /// As wide as the shape needs, as in a book. Only the ASCII letters have it, without `I` and `l`.
     Proportional,
+    /// The same from a condensed font. All ASCII characters have it.
+    Condensed,
 }
+
+/// In the order of the numbers in `glyphs.bin`.
+const FACES: [Face; 6] =
+    [Face::Regular, Face::Bold, Face::Narrow, Face::Narrowest, Face::Proportional, Face::Condensed];
 
 struct Glyphs {
     bits: Vec<u8>,
@@ -720,8 +738,7 @@ static GLYPHS: LazyLock<Glyphs> = LazyLock::new(|| {
         let head = u32::from_le_bytes(bits[at..at + 4].try_into().expect("four bytes"));
         let char = char::from_u32(head & 0x1f_ffff).expect("a character");
         let width = (head >> 21 & 0x1f) as usize;
-        let face =
-            [Face::Regular, Face::Bold, Face::Narrow, Face::Narrowest, Face::Proportional][(head >> 26) as usize];
+        let face = FACES[(head >> 26) as usize];
         let size = (GLYPH_HEIGHT * width).div_ceil(4);
         places.insert((char, face), at + 4..at + 4 + size);
         at += 4 + size;

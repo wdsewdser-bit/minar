@@ -50,8 +50,8 @@ pub enum AntiSlumpMode {
     Borrow,
 }
 
-/// How large texts are drawn for a model. In every style, the ASCII marks and digits that are easy to take for another
-/// one are 8 pixels wide.
+/// How large texts are drawn for a model. In every style but `Condensed`, the ASCII marks and digits that are easy to
+/// take for another one are 8 pixels wide.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PictureStyle {
@@ -63,6 +63,9 @@ pub enum PictureStyle {
     Proportional,
     /// As `Proportional`, but a start that lines in a row share is drawn only once.
     Ditto,
+    /// Every ASCII character comes from a condensed font and is as wide as its shape needs, also `I`, `l`, digits and
+    /// marks.
+    Condensed,
     /// 6 pixels wide.
     Compact,
 }

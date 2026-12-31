@@ -8,7 +8,7 @@ export type ToolSurfaceMode = "compact_2" | "classic_tools";
 
 export type AntiSlumpMode = "subagent" | "borrow";
 /** How large texts are drawn for a model. The letters have the same size in every style. */
-export type PictureStyle = "roomy" | "standard" | "proportional" | "ditto" | "compact";
+export type PictureStyle = "roomy" | "standard" | "proportional" | "ditto" | "condensed" | "compact";
 
 export type FeaturePreset = "ultra_saver" | "balanced" | "vanilla_classic";
 

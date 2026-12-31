@@ -111,7 +111,29 @@ fn the_styles_give_letters_and_lines_more_or_less_room() {
     };
     let [roomy, standard] = [PictureStyle::Roomy, PictureStyle::Standard].map(area);
     let [proportional, compact] = [PictureStyle::Proportional, PictureStyle::Compact].map(area);
+    assert!(area(PictureStyle::Condensed) * 10 < proportional * 9);
     assert!(standard < roomy && proportional.max(compact) < standard, "{roomy} {standard} {proportional} {compact}");
+}
+
+#[test]
+fn the_condensed_style_has_narrow_digits_and_marks_too() {
+    let reader = |style| Reader::new("claude-opus-5-6", Some(style));
+    let widths = |line: &str, style| {
+        let marks = strip(line, reader(style)).marks;
+        marks[..marks.len() - 1].iter().map(|mark| (mark.width, mark.gap)).collect::<Vec<_>>()
+    };
+    let condensed = |line| widths(line, PictureStyle::Condensed);
+    let plain = |widths: &[usize]| widths.iter().map(|&width| (width, 0)).collect::<Vec<_>>();
+    assert_eq!(condensed("aimwl({"), plain(&[6, 3, 10, 9, 3, 4, 5]));
+    assert_eq!(condensed("0123456789"), plain(&[6; 10]));
+    assert_eq!(condensed("a b"), plain(&[6, 5, 7]));
+    assert_eq!(condensed("中文，"), widths("中文，", PictureStyle::Standard));
+    // A number in a box, a number of blanks with a digit behind it, and a numbered piece.
+    assert_eq!(condensed("12|a"), [(1, 0), (6, 0), (6, 0), (1, 1), (6, 0)]);
+    assert_eq!(condensed("    7"), [(1, 0), (6, 0), (1, 5), (6, 0)]);
+    assert_eq!(condensed("```"), plain(&[8, 6, 8]));
+    let height = |style| Layout::from(reader(style)).line;
+    assert_eq!(height(PictureStyle::Condensed), height(PictureStyle::Standard));
 }
 
 fn starts_of(text: &str) -> Vec<Start> {
@@ -340,6 +362,7 @@ fn every_common_character_has_a_glyph() {
     for face in [Face::Narrow, Face::Narrowest] {
         assert!("aekz347~_".chars().all(|c| GLYPHS.places.contains_key(&(c, face))));
     }
+    assert!(('!'..='~').all(|c| GLYPHS.places.contains_key(&(c, Face::Condensed))));
     let letters = ('!'..='~').filter(|&c| GLYPHS.places.contains_key(&(c, Face::Proportional)));
     assert!(letters.eq(('A'..='Z').chain('a'..='z').filter(|&c| c != 'I' && c != 'l')));
 }
