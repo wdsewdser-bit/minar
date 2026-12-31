@@ -33,26 +33,27 @@ function Invoke-HarnessOutsideJob([string]$Script, $Bound, [string]$LogDir) {
     $base = Join-Path $LogDir "detached-$(Get-Date -Format 'yyyyMMddTHHmmssfff')-$PID"
     $inner = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $(QuoteArg $Script) $($arguments -join ' ') -Detached"
     # Redirect to files, never a pipe back to the caller: the service would hold the pipe open forever.
-    $command = 'cmd.exe /d /s /c "chcp 65001 >nul & ' + "$inner >$(QuoteArg "$base.out") 2>$(QuoteArg "$base.err")" + '"'
+    $command = 'cmd.exe /d /s /c "chcp 65001 >nul & ' + "$inner >$(QuoteArg "$base.out") 2>$(QuoteArg "$base.err") & call echo %^errorlevel% >$(QuoteArg "$base.exit")" + '"'
     # This block replaces WMI's default environment, so the rerun sees the caller's variables
     # without secrets touching a file or a command line.
     $environment = [string[]]@([Environment]::GetEnvironmentVariables().GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" })
     $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow=[uint16]0; EnvironmentVariables=$environment}
     $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$command; CurrentDirectory=[Environment]::CurrentDirectory; ProcessStartupInformation=$startup}
     if ($created.ReturnValue -ne 0) { throw "Cannot leave the caller's job object: WMI process create returned $($created.ReturnValue)" }
-    $process = [Diagnostics.Process]::GetProcessById([int]$created.ProcessId)
-    $null = $process.Handle   # keeps ExitCode readable after exit
-    Write-Host "Running outside the caller's job object (PID $($process.Id); continues if this command is interrupted). Output: $base.out / .err"
+    # A rerun that fails at once can be gone by now, so its exit code comes from a file.
+    try { $process = [Diagnostics.Process]::GetProcessById([int]$created.ProcessId) } catch [ArgumentException] { $process = $null }
+    Write-Host "Running outside the caller's job object (PID $($created.ProcessId); continues if this command is interrupted). Output: $base.out / .err"
     $reader = $null
     do {
-        $done = $process.WaitForExit(500)
+        $done = !$process -or $process.WaitForExit(500)
         if (!$reader) { $reader = Open-HarnessLog "$base.out" }
         if ($reader) { $text = $reader.ReadToEnd(); if ($text) { Write-Host -NoNewline $text } }
     } until ($done)
     if ($reader) { $reader.Dispose() }
     $reader = Open-HarnessLog "$base.err"
     if ($reader) { $text = $reader.ReadToEnd(); $reader.Dispose(); if ($text) { [Console]::Error.Write($text) } }
-    return $process.ExitCode
+    if (!(Test-Path -LiteralPath "$base.exit")) { throw "The rerun ended without an exit code. Output: $base.out / .err" }
+    return [int](Get-Content -LiteralPath "$base.exit" -Raw)
 }
 function Test-HarnessPortInUse([int]$InstancePort) {
     foreach ($endpoint in [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()) {
