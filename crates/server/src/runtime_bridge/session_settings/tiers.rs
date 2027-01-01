@@ -146,6 +146,7 @@ impl RuntimeService {
                 && primary.model_id == harness_providers::chatgpt::persistent::MODEL
                 && self.registry.get_provider("chatgpt").is_some_and(|p| p.kind == "chatgpt")
                 && self.registry.chatgpt.native_persistent_available())
+            && !self.registry.responses_persistent(primary.provider_id.as_str(), &primary.model_id)
         {
             return Err(Error::rpc(-32019, "PERSISTENT_NATIVE_CAPABILITY_REQUIRED"));
         }

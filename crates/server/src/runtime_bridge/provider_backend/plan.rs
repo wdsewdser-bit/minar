@@ -46,11 +46,12 @@ impl StepPlan {
     ) -> StepResult<Self> {
         let persistent = request.thinking == ThinkingLevel::Persistent;
         if persistent
-            && (request.provider_id.as_str() != "chatgpt"
-                || request.model_id != harness_providers::chatgpt::persistent::MODEL)
+            && !(request.provider_id.as_str() == "chatgpt"
+                && request.model_id == harness_providers::chatgpt::persistent::MODEL)
+            && !registry.responses_persistent(request.provider_id.as_str(), &request.model_id)
         {
             return Err(ProviderError::CapabilityUnsupported {
-                capability: "Persistent requires a GPT-6.3 Astra ChatGPT subscription session".into(),
+                capability: "Persistent requires GPT-6.3 Astra on ChatGPT subscription or a Responses provider".into(),
             });
         }
         if registry.provider_deleted(request.provider_id.as_str()) {
@@ -81,7 +82,12 @@ impl StepPlan {
         let capabilities = registry.capabilities();
         let window = capabilities.resolve_context_window(&entry.id, &request.model_id);
         let cap_table = capabilities.table;
-        let expanded_model = cap_table.expand_model(&entry.id, &entry.kind, &request.model_id, request.thinking);
+        let expanded_model = if persistent && entry.kind == "responses" {
+            // Persistent is a request-body effort, never an automatic alias downgrade.
+            request.model_id.clone()
+        } else {
+            cap_table.expand_model(&entry.id, &entry.kind, &request.model_id, request.thinking)
+        };
         let channel = channel_of_step(registry, &entry.kind, request);
         Ok(Self {
             keeper_policy: registry.keeper_policy_with(&cap_table, request),

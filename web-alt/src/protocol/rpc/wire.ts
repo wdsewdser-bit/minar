@@ -180,6 +180,8 @@ export interface ProviderModelCapability {
   native_persistent?: boolean;
   /** This server also supports storing verified Persistent primary tier defaults. */
   native_persistent_tier?: boolean;
+  /** The Responses adapter can send an explicit Astra Persistent effort. */
+  responses_persistent?: boolean;
   effort_variants?: Partial<Record<ThinkingLevel, string>>;
   model_aliases?: string[];
 }

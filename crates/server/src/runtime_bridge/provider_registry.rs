@@ -284,6 +284,14 @@ impl ProviderRegistry {
         self.provider_registration(id).map(|(entry, _)| entry)
     }
 
+    /// Explicit Persistent selection for the user-configured Responses adapter.
+    /// This is a relay/API effort, not the native subscription account protocol.
+    pub(super) fn responses_persistent(&self, provider: &str, model: &str) -> bool {
+        model == harness_providers::chatgpt::persistent::MODEL
+            && provider != "chatgpt"
+            && self.get_provider(provider).is_some_and(|entry| entry.kind == "responses")
+    }
+
     pub fn list_entries(&self) -> Vec<ProviderEntry> {
         let switches = self.switches();
         self.providers
@@ -327,6 +335,9 @@ impl RuntimeService {
                         "max_output_tokens": cap.max_output_tokens,
                         "default_cache_ttl_secs": cap.default_cache_ttl_secs(),
                     });
+                    if kind == "responses" && pid != "chatgpt" && m == harness_providers::chatgpt::persistent::MODEL {
+                        info["responses_persistent"] = json!(true);
+                    }
                     if let Some(se) = checked_effort {
                         info["supports_effort"] = json!(se);
                     }
@@ -341,11 +352,14 @@ impl RuntimeService {
                     }
                     resolved.insert(cap.model_id.clone(), info.clone());
                     // Retain the discovery data and existing provider.list fields for older clients.
-                    tc.entry(cap.model_id.clone()).or_insert_with(|| {
+                    let legacy = tc.entry(cap.model_id.clone()).or_insert_with(|| {
                         let mut legacy = info;
                         legacy["supports_effort"] = json!(cap.supported_thinking_levels.len() > 1);
                         legacy
                     });
+                    if kind == "responses" && pid != "chatgpt" && m == harness_providers::chatgpt::persistent::MODEL {
+                        legacy["responses_persistent"] = json!(true);
+                    }
                 } else {
                     folded.insert(m.to_owned());
                 }

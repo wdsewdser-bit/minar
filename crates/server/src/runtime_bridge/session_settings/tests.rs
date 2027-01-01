@@ -377,7 +377,7 @@ async fn a_refused_model_override_leaves_no_trace_of_the_command() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn persistent_tier_is_explicit_native_only_and_selectable() {
+async fn persistent_tier_is_explicit_native_or_responses_and_selectable() {
     let f = Fixture::new();
     let model = harness_providers::chatgpt::persistent::MODEL;
     f.service.registry.register(ProviderEntry {
@@ -410,9 +410,24 @@ async fn persistent_tier_is_explicit_native_only_and_selectable() {
         "PERSISTENT_FALLBACK_UNSUPPORTED"
     );
     f.service.tier_set(&f.admin, command("verified", binding(&primary, Value::Null))).await.unwrap();
+    f.service.registry.register(ProviderEntry {
+        id: "relay".into(),
+        kind: "responses".into(),
+        base_url: "https://relay.example.invalid/v1".into(),
+        models: vec![model.into(), "gpt-6.2-astra".into()],
+        has_key: true,
+        provider: None,
+    });
+    let items = f.service.provider_list();
+    let p = items["items"].as_array().unwrap().iter().find(|p| p["provider_id"] == "relay").unwrap();
+    assert_eq!(p["thinking_capabilities"][model]["responses_persistent"], true);
+    assert_eq!(p["resolved_model_capabilities"][model]["responses_persistent"], true);
+    assert!(p["thinking_capabilities"]["gpt-6.2-astra"].get("responses_persistent").is_none());
+    f.service.tier_set(&f.admin, command("relay-verified", binding(&fake, Value::Null))).await.unwrap();
     let listed = f.service.tier_list().unwrap();
     let row = listed["tiers"].as_array().unwrap().iter().find(|row| row["tier"] == "xhigh").unwrap();
     assert_eq!(row["primary"]["default_thinking"], "persistent");
+    assert_eq!(row["primary"]["provider_id"], "relay");
     let router = TierRouter::new(f.service.load_tier_config("_test", Tier::XHigh, None).unwrap()).unwrap();
     assert_eq!(router.baseline().thinking, ThinkingLevel::Persistent);
 }

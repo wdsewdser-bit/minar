@@ -50,6 +50,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 34, sql: include_str!("../migrations/0034_permission_always_rule.sql") },
     Migration { version: 35, sql: include_str!("../migrations/0035_perf_indexes.sql") },
     Migration { version: 36, sql: include_str!("../migrations/0036_tier_persistent.sql") },
+    Migration { version: 37, sql: include_str!("../migrations/0037_tier_responses_persistent.sql") },
 ];
 
 /// Normalizes CRLF to LF before hashing so autocrlf checkouts match the LF hash; LF input hashes unchanged (old DBs stay valid).

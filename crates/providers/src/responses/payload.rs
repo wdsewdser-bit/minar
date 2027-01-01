@@ -43,7 +43,23 @@ pub(super) fn build_responses_payload_inner(
 
     // The name of a folded model says how much it thinks: never a second time in the payload.
     let named_by_effort = |entry: &ModelCapabilityEntry| entry.effort_variants.values().any(|wire| wire == model);
-    if !table.get(provider, model).is_some_and(named_by_effort) {
+    if req.thinking == ThinkingLevel::Persistent && !chatgpt && model == crate::chatgpt::persistent::MODEL {
+        if req.quota_bucket_id.0 == "prefetch" {
+            return Err(ProviderError::CapabilityUnsupported {
+                capability: "Persistent Responses effort requires explicit GPT-6.3 Astra".into(),
+            });
+        }
+        // Third-party Responses services accept the selected effort directly.
+        // Do not send any subscription-specific headers or native account state.
+        let mut reasoning = json!({"effort":"persistent"});
+        if openai {
+            if let Some(summary) = config.reasoning_summary.as_deref().filter(|summary| !summary.is_empty()) {
+                reasoning["summary"] = json!(summary);
+            }
+            payload.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
+        }
+        payload.insert("reasoning".to_owned(), reasoning);
+    } else if !table.get(provider, model).is_some_and(named_by_effort) {
         insert_reasoning(&mut payload, req, config, entry, openai)?;
     }
 
@@ -89,6 +105,15 @@ pub(super) fn build_responses_payload_inner(
 
     let mut payload = Value::Object(payload);
     config.extra_body.apply(&mut payload, &req.model_id);
+    if req.thinking == ThinkingLevel::Persistent
+        && !chatgpt
+        && model == crate::chatgpt::persistent::MODEL
+        && payload["reasoning"]["effort"] != "persistent"
+    {
+        return Err(ProviderError::CapabilityUnsupported {
+            capability: "Custom Responses body overrides the explicit Persistent effort".into(),
+        });
+    }
     Ok(payload)
 }
 

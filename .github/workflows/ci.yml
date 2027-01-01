@@ -104,6 +104,8 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
       - run: npm exec --yes --package=pnpm@10.26.1 -- pnpm install --frozen-lockfile --ignore-scripts
+      # Node's direct TS tests resolve imports from shared stock source files.
+      - run: npm ci --prefix ../web
       - run: npm run typecheck
       - run: npm run test:unit
       - run: npm run build
@@ -112,6 +114,7 @@ jobs:
           HARNESS_REPLAY_BROWSER="$(command -v google-chrome)"
           export HARNESS_REPLAY_BROWSER
           node src/tests/run-timeline-mobile.mjs
+          node src/tests/run-composer-mobile.mjs
 
   node:
     name: Bridges and scripts (${{ matrix.os }})

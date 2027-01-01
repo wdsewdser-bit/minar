@@ -95,7 +95,7 @@ fn persistent_upgrade_preserves_existing_max_and_can_store_a_distinct_effort() {
 }
 
 #[test]
-fn tier_persistent_upgrade_preserves_rows_and_restricts_native_primary() {
+fn tier_persistent_upgrade_preserves_rows_and_restricts_astra_primary() {
     let mut conn = Connection::open_in_memory().unwrap();
     let old = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version < 36)];
     apply_migrations_with(&mut conn, old).unwrap();
@@ -105,6 +105,32 @@ fn tier_persistent_upgrade_preserves_rows_and_restricts_native_primary() {
     check(&conn, "max");
     assert!(conn.execute("UPDATE tier_binding SET default_thinking='persistent'", []).is_err());
     assert!(conn.execute("UPDATE tier_binding SET primary_provider_id='chatgpt',primary_model_id='gpt-6.3-astra',default_thinking='persistent'", []).is_ok());
+    assert!(conn.execute("UPDATE tier_binding SET primary_provider_id='relay'", []).is_ok());
+    assert_eq!(
+        conn.query_row("SELECT primary_model_id FROM tier_binding", [], |row| row.get::<_, String>(0)).unwrap(),
+        "gpt-6.3-astra"
+    );
+    assert!(conn.execute("UPDATE tier_binding SET fallback_thinking='persistent'", []).is_err());
+    assert!(conn.execute("UPDATE tier_binding SET primary_model_id='gpt-6.2-astra'", []).is_err());
+    assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+}
+
+#[test]
+fn responses_persistent_migration_keeps_existing_native_tier() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    let old = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version < 37)];
+    apply_migrations_with(&mut conn, old).unwrap();
+    seed(&conn, "max");
+    conn.execute("UPDATE tier_binding SET primary_provider_id='chatgpt',primary_model_id='gpt-6.3-astra',default_thinking='persistent'", []).unwrap();
+    assert!(conn.execute("UPDATE tier_binding SET primary_provider_id='relay'", []).is_err());
+    apply_migrations(&mut conn).unwrap();
+    let held: (String, String) = conn
+        .query_row("SELECT primary_provider_id,default_thinking FROM tier_binding", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(held, ("chatgpt".into(), "persistent".into()));
+    assert!(conn.execute("UPDATE tier_binding SET primary_provider_id='relay'", []).is_ok());
     assert!(conn.execute("UPDATE tier_binding SET fallback_thinking='persistent'", []).is_err());
     assert!(conn.execute("UPDATE tier_binding SET primary_model_id='gpt-6.2-astra'", []).is_err());
     assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());

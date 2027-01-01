@@ -205,6 +205,36 @@ async fn subagent_can_request_persistent_on_chatgpt_astra() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_can_request_persistent_on_responses_astra_without_chatgpt_account() {
+    let (f, parent, sid) = setup_tiered_fixture("auto_approve").await;
+    let model = harness_providers::chatgpt::persistent::MODEL;
+    let child = Arc::new(RecordingSubagentProvider::default());
+    f.service.registry.register(ProviderEntry {
+        id: "relay".into(),
+        kind: "responses".into(),
+        base_url: String::new(),
+        models: vec![model.into()],
+        has_key: true,
+        provider: Some(child.clone()),
+    });
+    parent.push_low(tool_call_events(
+        "delegate",
+        "subagent",
+        json!({"background":false,"context":"fresh","task":"check relay route",
+               "model":format!("relay/{model}"),"thinking":"persistent"}),
+    ));
+    parent.push_low(vec![ModelEvent::TextDelta { text: "PARENT_DONE".into() }]);
+    let turn = json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"delegate"}]});
+    f.service.turn_send(&f.admin, command("persistent-relay-child", turn)).await.unwrap();
+    assert_eq!(f.finalized(&sid).await["text"], "PARENT_DONE");
+    let requests = child.take_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].provider_id.as_str(), "relay");
+    assert_eq!(requests[0].thinking, ThinkingLevel::Persistent);
+    assert_eq!(requests[0].model_id, model);
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_unknown_model_or_provider_fails_before_dispatch() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let invalid = ["no-such-model", "missing/model-high", "tiered/no-such-model"];

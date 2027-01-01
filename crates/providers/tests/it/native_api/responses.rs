@@ -39,6 +39,38 @@ fn responses_payload_carries_stable_hashed_session_prompt_cache_key() {
     assert!(p.build_payload(&c).unwrap().get("prompt_cache_key").is_none());
 }
 
+#[tokio::test]
+async fn explicit_astra_persistent_uses_responses_effort_without_subscription_wire() {
+    let sse = concat!(
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"status\":\"completed\"}}\n\n"
+    );
+    let transport = FakeTransport::new([in_chunks(sse.as_bytes().to_vec(), 15)]);
+    let provider = ResponsesProvider::with_transport(responses_test_config(), transport.clone());
+    let mut req = base_prepared_request("relay", "gpt-6.3-astra");
+    req.thinking = ThinkingLevel::Persistent;
+    let wire = provider.prepare(req.clone()).unwrap();
+    assert_eq!(wire.payload["model"], "gpt-6.3-astra");
+    assert_eq!(wire.payload["reasoning"]["effort"], "persistent");
+    assert!(wire.payload["reasoning"].get("context").is_none());
+    assert!(wire.payload.get("max_output_tokens").is_some());
+    let stream = provider.start(wire, CancellationToken::new()).await.unwrap();
+    assert!(collect_model_events(stream)
+        .await
+        .into_iter()
+        .any(|e| { matches!(e, Ok(ModelEvent::TextDelta { text }) if text == "ok") }));
+    let requests = transport.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body.json()["reasoning"]["effort"], "persistent");
+    let mut other = req.clone();
+    other.model_id = "gpt-6.2-astra".into();
+    assert!(provider.prepare(other).is_err());
+    req.quota_bucket_id = QuotaBucketId::new("prefetch");
+    assert!(provider.prepare(req).is_err());
+}
+
 /// The id of every reasoning item and tool call of a Responses request, in order.
 fn reasoning_and_calls(payload: &Value) -> Vec<&str> {
     let items = payload["input"].as_array().unwrap().iter();

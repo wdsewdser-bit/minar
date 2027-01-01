@@ -53,3 +53,20 @@ test("explicit tier primary normalization keeps Persistent only on verified nati
     "persistent",
   );
 });
+
+test("explicit Responses Astra Persistent is enabled only with the new adapter capability", () => {
+  const relay = {
+    ...base,
+    provider_id: "relay",
+    kind: "responses",
+    thinking_capabilities: {
+      [model]: { effort_levels: ["medium", "max"], responses_persistent: true },
+    },
+  } satisfies Partial<ProviderStatus>;
+  assert.deepEqual(levels(relay), ["medium", "max", "persistent"]);
+  assert.ok(tierThinkingChoices(provider(relay), model).includes("persistent"));
+  assert.ok(!thinkingChoices(provider(relay), model).includes("persistent"));
+  assert.ok(!levels({ ...relay, available: false }).includes("persistent"));
+  assert.ok(!levels({ ...relay, kind: "chat" }).includes("persistent"));
+  assert.ok(!levels(relay, "gpt-6.2-astra").includes("persistent"));
+});

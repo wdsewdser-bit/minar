@@ -64,3 +64,7 @@ A redesign may change styles but must not remove the stock UI's settings, accoun
 ## Streaming timeline regression
 
 The running turn is keyed by its input anchor even before the assistant's first durable part. Reasoning folds retain stable message/step identity across incremental live and committed updates, including token-only reasoning. The virtualizer and follow-to-bottom controller do not compete for scroll ownership; scrolling up to read history suspends follow. The alternate Web UI CI browser check drives the actual reducer and virtualized timeline with synthetic incremental commits and verifies the same 26px fold stays mounted, expansion survives commits, multiple thoughts stay distinct, and manual scrolling is respected at phone and desktop widths.
+
+## Astra Persistent through Responses providers
+
+GPT-6.3 Astra on a Responses adapter exposes an explicit Persistent option when the backend advertises `responses_persistent`. The adapter sends `reasoning.effort: "persistent"` on the chosen API route; acceptance is determined by that service. It does not use the ChatGPT subscription-specific account protocol. Native ChatGPT continues to require its separately verified policy. Persistent remains excluded from automatic effort and tier fallback, and is never replayed by the cache keeper. Migration 0037 retains existing tier bindings while permitting an Astra Persistent primary on a runtime-validated Responses provider.

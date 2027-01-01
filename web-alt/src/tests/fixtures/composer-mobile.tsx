@@ -13,6 +13,9 @@ const pool = [{provider_id:'chatgpt',model_id:modelId,enabled:true,default_think
   supported_thinking_levels:['off','low','medium','high','xhigh','max'],display_name:'GPT-6.3 Astra Mock Model With Extremely Long Preview Display Name'}]
 const provider = {provider_id:'chatgpt',kind:'chatgpt',available:true,models:[modelId],checked_at_ms:1,
   thinking_capabilities:{[modelId]:{native_persistent:true,native_persistent_tier:true,effort_levels:['off','low','medium','high','xhigh','max']}}}
+const relay={...provider,provider_id:'relay',kind:'responses',
+  thinking_capabilities:{[modelId]:{responses_persistent:true,effort_levels:['off','low','medium','high','xhigh','max']}}}
+const relayPool={...pool[0],provider_id:'relay',display_name:'GPT-6.3 Astra Responses'}
 const selection: AutoTierSelection = {tier_auto:false,effort_auto:false,baseline_tier:'med',baseline_effort:'medium'}
 const now=Date.now()
 const contextUsage={context_tokens:64_000,context_window:64_000,used_percent:100,
@@ -34,9 +37,9 @@ const calls: unknown[]=[]
 const controller = {
   store:{connection:()=>({status:'connected',device:{id:'fake',scopes:['send','read','manage']}}),
     activeSessionId:()=> 's1',session:()=>({meta,contextUsage:()=>contextUsage}),tiers:()=>['low','med','high','xhigh'].map(tier=>({tier,primary:pool[0]})),
-    availableModels:()=>pool,cacheTtl:()=>({remainingMs:240000,observedAtMs:Date.now()}),quotaBuckets:()=>quotaBuckets,
+    availableModels:()=>[...pool,relayPool],cacheTtl:()=>({remainingMs:240000,observedAtMs:Date.now()}),quotaBuckets:()=>quotaBuckets,
     getRawSession:()=>({thinkingByModel:{}}),features:()=>normalizeFeatures({})},
-  canCall:()=>true,providers:()=>[provider],refreshUsage:async()=>{},refreshProviders:async()=>{},
+  canCall:()=>true,providers:()=>[provider,relay],refreshUsage:async()=>{},refreshProviders:async()=>{},
   checkProvider:async()=>{},sending:()=>false,lastRevertUndo:()=>null,
   decisionSettings:decision,usageSnapshot:()=>usageSnapshot,lifetimeUsage:()=>({totals:{total_tokens:{tokens:1042000,reported_attempts:3}},coverage:{total:3},cost:{usd:1.25,reported_attempts:3}}),subagentsBySession:()=>({s1:[]}),
   globalContextWindow:()=>64000,systemHealth:()=>null,warmDecision:()=>{},
@@ -50,7 +53,7 @@ const controller = {
   interruptTurn:async()=>{calls.push(['stop']);setMeta(prev=>({...prev,activeRunId:null}));return {status:'requested'}},
 } as unknown as MinarController
 Object.assign(window,{mockCalls:calls,mockRun:(running:boolean)=>setMeta(prev=>({...prev,activeRunId:running?'r1':null})),
-  mockConstraints:(hasSessionConstraint:boolean)=>setMeta(prev=>({...prev,hasSessionConstraint})),mockArchive:(archived:boolean)=>setMeta(prev=>({...prev,archived,activeRunId:null})),mockThinking:(thinking:SessionMeta['thinking'])=>setMeta(prev=>({...prev,thinking})),mockDecision:(mode:string)=>setDecision({auto_tier:true,auto_tier_mode:mode})})
+  mockConstraints:(hasSessionConstraint:boolean)=>setMeta(prev=>({...prev,hasSessionConstraint})),mockArchive:(archived:boolean)=>setMeta(prev=>({...prev,archived,activeRunId:null})),mockThinking:(thinking:SessionMeta['thinking'])=>setMeta(prev=>({...prev,thinking})),mockRelay:(on:boolean)=>setMeta(prev=>({...prev,explicitModel:(on?'relay':'chatgpt')+'/'+modelId,thinking:'medium'})),mockDecision:(mode:string)=>setDecision({auto_tier:true,auto_tier_mode:mode})})
 render(()=><ThemeProvider initialPalette="chatgpt" initialMode="dark" persist={false}>
   <div class="flex h-[100dvh] w-full min-w-0 flex-col justify-end overflow-hidden">
     <ComposerDock controller={controller} draft={draft} setDraft={setDraft}

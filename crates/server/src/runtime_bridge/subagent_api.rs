@@ -419,7 +419,7 @@ impl SessionToolRunner {
             provider_id: route.provider_id.clone(),
             model_id: route.model_id.clone(),
             thinking: route.thinking,
-            persistent_account: if route.thinking == ThinkingLevel::Persistent {
+            persistent_account: if route.thinking == ThinkingLevel::Persistent && route.provider_id == "chatgpt" {
                 route.registry.chatgpt.current_account_key()
             } else {
                 None

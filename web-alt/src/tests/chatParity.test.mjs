@@ -4,7 +4,7 @@ import { ComposerDrafts } from '../../../web/src/features/composer/composerDraft
 import { evaluateAwayNotification } from '../../../web/src/app/awayNotify.ts'
 import { autoThinkingReason, sessionThinkingChoices } from '../protocol/features/providers/providerStatus.ts'
 
-test('session choices expose Persistent only when a native Astra provider confirms it', () => {
+test('session choices expose Persistent only with native or Responses Astra adapter capability', () => {
   const model = 'gpt-6.3-astra'
   const p = { provider_id:'chatgpt', kind:'chatgpt', available:true, models:[model],
     thinking_capabilities:{ [model]: { effort_levels:['medium','max'], native_persistent:true } } }
@@ -14,6 +14,10 @@ test('session choices expose Persistent only when a native Astra provider confir
     assert.ok(!sessionThinkingChoices(candidate,model).includes('persistent'))
   }
   assert.ok(!sessionThinkingChoices(p,'gpt-6.2-astra').includes('persistent'))
+  const relay={...p,provider_id:'relay',kind:'responses',
+    thinking_capabilities:{[model]:{effort_levels:['medium','max'],responses_persistent:true}}}
+  assert.deepEqual(sessionThinkingChoices(relay,model),['medium','max','persistent'])
+  assert.ok(!sessionThinkingChoices({...relay,kind:'chat'},model).includes('persistent'))
   const claude = { provider_id:'claude',kind:'claude',available:true }
   assert.ok(autoThinkingReason(claude,'claude-sonnet-5-6'))
 })

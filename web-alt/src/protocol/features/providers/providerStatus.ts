@@ -190,21 +190,19 @@ export function thinkingChoices(p: ProviderStatus | undefined, model: string, po
   return /gpt-[56]|o[134]/.test(model) ? [...ALL_LEVELS] : ["off"];
 }
 
-// Native Persistent is an explicit session or primary tier opt-in, never an
-// automatic effort. Neither a model name nor a third-party catalogue suffices.
+// Persistent is explicitly selected, never an automatic effort. Keep the native
+// account capability separate from the backend's Responses adapter capability.
 export function sessionThinkingChoices(
   p: ProviderStatus | undefined,
   model: string,
   pool?: ModelPoolItem[],
 ): ThinkingLevel[] {
   const ordinary = thinkingChoices(p, model, pool);
-  return p?.provider_id === "chatgpt" &&
-    p.kind === "chatgpt" &&
-    p.available &&
-    model === "gpt-6.3-astra" &&
-    p.thinking_capabilities?.[model]?.native_persistent === true
-    ? [...ordinary, "persistent"]
-    : ordinary;
+  if (!p?.available || model !== "gpt-6.3-astra") return ordinary;
+  const cap = p.thinking_capabilities?.[model];
+  const native = p.provider_id === "chatgpt" && p.kind === "chatgpt" && cap?.native_persistent === true;
+  const responses = p.provider_id !== "chatgpt" && p.kind === "responses" && cap?.responses_persistent === true;
+  return native || responses ? [...ordinary, "persistent"] : ordinary;
 }
 
 // Old servers support native Persistent sessions but cannot save it in tier bindings.
@@ -213,7 +211,8 @@ export function tierThinkingChoices(
   model: string,
   pool?: ModelPoolItem[],
 ): ThinkingLevel[] {
-  return p?.thinking_capabilities?.[model]?.native_persistent_tier === true
+  const cap = p?.thinking_capabilities?.[model];
+  return cap?.native_persistent_tier === true || cap?.responses_persistent === true
     ? sessionThinkingChoices(p, model, pool)
     : thinkingChoices(p, model, pool);
 }
