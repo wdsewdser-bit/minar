@@ -284,6 +284,12 @@ impl TierRouter {
         breaks_cache: bool,
     ) -> Result<OverrideOutcome, RejectionError> {
         let target = self.resolve_selector(&selector, &self.active)?;
+        if target.thinking == ThinkingLevel::Persistent && self.active.thinking != ThinkingLevel::Persistent {
+            return Err(RejectionError::new(
+                RejectionCode::UnavailableModelOverride,
+                "Persistent requires an explicit tier or model choice",
+            ));
+        }
         Ok(self.switch(target, &selector, !breaks_cache, estimated_window_tokens))
     }
 
@@ -330,6 +336,9 @@ impl TierRouter {
             Some(binding) => ResolvedModelTarget::of_binding(binding, &self.enabled_pool),
             None => ResolvedModelTarget { tier: Tier::Med, ..self.active.clone() },
         };
+        if target.thinking == ThinkingLevel::Persistent && self.active.thinking != ThinkingLevel::Persistent {
+            return None;
+        }
         let lossless = self.keeps_cache_on_thinking_switch(&target, capabilities);
         let (outcome, _) = self.plan_switch(
             target,

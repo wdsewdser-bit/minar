@@ -138,10 +138,18 @@ impl RuntimeService {
         let fallback: Option<TierBindingTarget> =
             params.get("fallback").filter(|v| !v.is_null()).cloned().map(serde_json::from_value).transpose()?;
 
+        if fallback.as_ref().is_some_and(|t| t.default_thinking == ThinkingLevel::Persistent) {
+            return Err(Error::rpc(-32019, "PERSISTENT_FALLBACK_UNSUPPORTED"));
+        }
+        if primary.default_thinking == ThinkingLevel::Persistent
+            && !(primary.provider_id.as_str() == "chatgpt"
+                && primary.model_id == harness_providers::chatgpt::persistent::MODEL
+                && self.registry.get_provider("chatgpt").is_some_and(|p| p.kind == "chatgpt")
+                && self.registry.chatgpt.native_persistent_available())
+        {
+            return Err(Error::rpc(-32019, "PERSISTENT_NATIVE_CAPABILITY_REQUIRED"));
+        }
         for target in std::iter::once(&primary).chain(fallback.iter()) {
-            if target.default_thinking == ThinkingLevel::Persistent {
-                return Err(Error::rpc(-32019, "PERSISTENT_IS_SESSION_ONLY"));
-            }
             if self.registry.provider_deleted(target.provider_id.as_str()) {
                 return Err(Error::rpc(-32016, "PROVIDER_DELETED_RESELECT"));
             }

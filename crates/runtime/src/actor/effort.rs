@@ -160,6 +160,14 @@ where
         };
         self.include_discovered_model(&selector);
         let caps = self.switch_capabilities(&selector);
+        if self.tier_router.active().thinking != ThinkingLevel::Persistent
+            && self
+                .tier_router
+                .preview_override(&selector, &caps, self.estimated_window_tokens)
+                .is_ok_and(|preview| preview.active.thinking == ThinkingLevel::Persistent)
+        {
+            return ToolExecResult::failed("Persistent requires the user's explicit tier or model selection");
+        }
         match self.tier_router.apply_override(selector, &caps, self.estimated_window_tokens) {
             Ok(outcome) => {
                 self.next_step_routing_mode = outcome.routing_mode;

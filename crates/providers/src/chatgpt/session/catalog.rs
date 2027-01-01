@@ -13,10 +13,25 @@ use super::ChatGptSession;
 impl ChatGptSession {
     pub fn thinking_capabilities(&self) -> Value {
         let mut capabilities = json!(*self.model_capabilities.lock().unwrap());
-        if self.active().ok().is_some_and(|account| self.persistent_policy_for(&account).is_some()) {
+        if self.native_persistent_available() {
             capabilities[persistent::MODEL]["native_persistent"] = json!(true);
         }
         capabilities
+    }
+
+    /// The verified native policy belongs to the current account, never a model-name guess.
+    pub fn native_persistent_available(&self) -> bool {
+        let Some(key) = self.current_account_key() else {
+            return false;
+        };
+        self.persistent_policy.lock().unwrap().as_ref().is_some_and(|(owner, _)| owner == &key)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn set_test_persistent_policy(&self) {
+        let key = self.current_account_key().expect("set test account first");
+        *self.persistent_policy.lock().unwrap() =
+            Some((key, persistent::Policy { budget_seconds: 86400, refresh_seconds: Some(43200) }));
     }
 
     pub fn models(&self) -> Vec<String> {

@@ -140,6 +140,12 @@ where
         }
         let selector = pinned_choice(decision.advice.mode, decision.selected, decision.selected_effort);
         let refusal = match self.tier_router.preview_override(&selector, caps, self.estimated_window_tokens) {
+            Ok(preview)
+                if preview.active.thinking == ThinkingLevel::Persistent
+                    && self.tier_router.active().thinking != ThinkingLevel::Persistent =>
+            {
+                "persistent_requires_explicit_selection"
+            }
             Ok(preview) if decision.switch_breaks_cache && preview.requires_skeletal_handoff => {
                 "large_cache_rebuild_requires_explicit_selection"
             }

@@ -375,3 +375,44 @@ async fn a_refused_model_override_leaves_no_trace_of_the_command() {
         .unwrap();
     assert_eq!(kept, 0, "a repeat of the command is checked again");
 }
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_tier_is_explicit_native_only_and_selectable() {
+    let f = Fixture::new();
+    let model = harness_providers::chatgpt::persistent::MODEL;
+    f.service.registry.register(ProviderEntry {
+        id: "chatgpt".into(),
+        kind: "chatgpt".into(),
+        base_url: String::new(),
+        models: vec![model.into()],
+        has_key: true,
+        provider: None,
+    });
+    f.service.registry.chatgpt.set_test_account("tier-owner");
+    let primary = json!({"provider_id":"chatgpt","model_id":model,"default_thinking":"persistent"});
+    let binding =
+        |p: &Value, fallback: Value| json!({"scope":"machine","tier":"xhigh","primary":p,"fallback":fallback});
+    let refused =
+        f.service.tier_set(&f.admin, command("unverified", binding(&primary, Value::Null))).await.unwrap_err();
+    assert_eq!(refused.message, "PERSISTENT_NATIVE_CAPABILITY_REQUIRED");
+    f.service.registry.chatgpt.set_test_persistent_policy();
+    let fake = json!({"provider_id":"relay","model_id":model,"default_thinking":"persistent"});
+    assert_eq!(
+        f.service.tier_set(&f.admin, command("relay", binding(&fake, Value::Null))).await.unwrap_err().message,
+        "PERSISTENT_NATIVE_CAPABILITY_REQUIRED"
+    );
+    assert_eq!(
+        f.service
+            .tier_set(&f.admin, command("fallback", binding(&primary, primary.clone())))
+            .await
+            .unwrap_err()
+            .message,
+        "PERSISTENT_FALLBACK_UNSUPPORTED"
+    );
+    f.service.tier_set(&f.admin, command("verified", binding(&primary, Value::Null))).await.unwrap();
+    let listed = f.service.tier_list().unwrap();
+    let row = listed["tiers"].as_array().unwrap().iter().find(|row| row["tier"] == "xhigh").unwrap();
+    assert_eq!(row["primary"]["default_thinking"], "persistent");
+    let router = TierRouter::new(f.service.load_tier_config("_test", Tier::XHigh, None).unwrap()).unwrap();
+    assert_eq!(router.baseline().thinking, ThinkingLevel::Persistent);
+}

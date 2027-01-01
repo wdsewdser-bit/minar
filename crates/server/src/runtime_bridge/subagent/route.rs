@@ -54,6 +54,9 @@ impl SessionToolRunner {
         let registry =
             self.child_registry().ok_or_else(|| Halt::Failed("No backend is set up for subagents".into()))?;
         let request = &plan.request;
+        if request.automatic && request.thinking == Some(ThinkingLevel::Persistent) {
+            return Err("Automatic child cannot request Persistent".into());
+        }
         // A resumed card stays with the provider that holds its conversation.
         let card_provider =
             plan.resumed.as_ref().filter(|_| plan.resumed_kind.is_some()).map(|child| &child.provider_id);
@@ -159,9 +162,16 @@ impl SessionToolRunner {
             });
         }
         let bound = session_settings::tier_target(&self.store, plan.tier, &self.workspace_id);
-        bound.map_err(|error| error.to_string())?.ok_or_else(|| {
+        let target = bound.map_err(|error| error.to_string())?.ok_or_else(|| {
             format!("no model is bound to the tier '{}'; choose one in the settings", tier_to_str(plan.tier))
-        })
+        })?;
+        if target.default_thinking == ThinkingLevel::Persistent
+            && plan.request.thinking.is_none()
+            && (!plan.request.explicit_tier || plan.request.automatic)
+        {
+            return Err("Persistent tier requires explicit tier selection for a fresh child".into());
+        }
+        Ok(target)
     }
 
     fn team_card(&self, plan: &Plan, kind: TeamKind) -> std::result::Result<TeamCardSpec, String> {

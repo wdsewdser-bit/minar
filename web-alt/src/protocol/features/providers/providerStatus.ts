@@ -190,8 +190,8 @@ export function thinkingChoices(p: ProviderStatus | undefined, model: string, po
   return /gpt-[56]|o[134]/.test(model) ? [...ALL_LEVELS] : ["off"];
 }
 
-// Native Persistent is a distinct session-only opt-in, never an automatic effort
-// or a tier default. Neither a model name nor a third-party catalogue suffices.
+// Native Persistent is an explicit session or primary tier opt-in, never an
+// automatic effort. Neither a model name nor a third-party catalogue suffices.
 export function sessionThinkingChoices(
   p: ProviderStatus | undefined,
   model: string,
@@ -221,11 +221,11 @@ export function displayTarget(t: TierBindingTarget, p?: ProviderStatus): TierBin
   return p && modelChoices(p).includes(base) ? { ...t, model_id: base } : t;
 }
 
-export function normalizeTarget(t: TierBindingTarget, p?: ProviderStatus, pool?: ModelPoolItem[]): TierBindingTarget {
+export function normalizeTarget(t: TierBindingTarget, p?: ProviderStatus, pool?: ModelPoolItem[], allowPersistentTier = false): TierBindingTarget {
   const display = displayTarget(t, p);
   const model = display.model_id;
   const cap = resolvedCapability(p, model);
-  const levels = thinkingChoices(p, model, pool);
+  const levels = allowPersistentTier ? sessionThinkingChoices(p, model, pool) : thinkingChoices(p, model, pool);
   const defaultLevel = findPoolItem(pool, p?.provider_id, model)?.default_thinking ?? cap?.default_thinking;
   const level = display.default_thinking;
   const highest =

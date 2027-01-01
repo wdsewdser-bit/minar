@@ -33,5 +33,5 @@ export const models = {
   High: "高",
   "Very high": "极高",
   Max: "最高",
-  "∞ Persistent": "∞ 持久",
+  "∞ Persistent": "∞ 持续模式",
 };

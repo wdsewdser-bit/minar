@@ -86,6 +86,9 @@ impl RuntimeService {
         let mut router = TierRouter::new(tiers).map_err(|_| Error::invalid())?;
         router.update_baseline(selector.clone()).map_err(|_| Error::invalid())?;
         let target = router.baseline().clone();
+        if choice.ultra_default && target.thinking == ThinkingLevel::Persistent {
+            return Err(Error::rpc(-32019, "PERSISTENT_REQUIRES_EXPLICIT_TIER"));
+        }
 
         let session = NewSession {
             cmd,

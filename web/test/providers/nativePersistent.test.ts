@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { sessionThinkingChoices, thinkingChoices } from "../../src/features/providers/providerStatus.ts";
+import { normalizeTarget, sessionThinkingChoices, thinkingChoices } from "../../src/features/providers/providerStatus.ts";
 import type { ProviderStatus } from "../../src/rpc/wire.ts";
 import { provider } from "../helpers/provider.ts";
 
@@ -27,4 +27,11 @@ test("native Persistent is added alongside Max only on the verified subscription
   ] as Partial<ProviderStatus>[])
     assert.ok(!levels(p).includes("persistent"));
   assert.ok(!levels(base, "gpt-6.2-astra").includes("persistent"));
+});
+
+test("explicit tier primary normalization keeps Persistent only on verified native Astra", () => {
+  const target = { provider_id: "chatgpt", model_id: model, default_thinking: "persistent" as const };
+  assert.equal(normalizeTarget(target, provider(base), undefined, true).default_thinking, "persistent");
+  assert.notEqual(normalizeTarget(target, provider(base)).default_thinking, "persistent");
+  assert.notEqual(normalizeTarget(target, provider({ ...base, available: false }), undefined, true).default_thinking, "persistent");
 });

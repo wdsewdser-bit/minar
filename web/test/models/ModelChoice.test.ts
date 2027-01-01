@@ -61,3 +61,21 @@ test("the model list shows the enabled models of the pool and marks a saved one 
   });
   assert.deepEqual(texts, ["c · the saved choice", "a"]);
 });
+
+test("only a primary tier picker offers verified Persistent", (t) => {
+  stubPage(t);
+  const model = "gpt-6.3-astra";
+  const p = provider({
+    provider_id: "chatgpt", kind: "chatgpt", available: true, models: [model],
+    thinking_capabilities: { [model]: { effort_levels: ["medium", "max"], native_persistent: true } },
+  });
+  for (const allowed of [false,true]) {
+    const mounted = mountWith(nodes, ModelChoice, {
+      target: { provider_id:"chatgpt",model_id:model,default_thinking:"medium" },
+      providers:[p], allowPersistentTier:allowed, onChange() {}, onConfigure() {}, onRecheck:async()=>{},
+    });
+    t.after(mounted.dispose);
+    click(labelled(mounted.root,"Thinking effort"));
+    assert.equal(options(mounted.root).map(textOf).some((s)=>s.includes("Persistent")),allowed);
+  }
+});

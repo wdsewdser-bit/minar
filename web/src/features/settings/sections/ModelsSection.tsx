@@ -51,6 +51,7 @@ function TierCard(props: ModelsSectionProps & { tier: Tier }) {
         <div class="tier-v">
           <ModelChoice
             target={binding().primary}
+            allowPersistentTier
             providers={props.providers}
             pool={props.pool}
             disabled={locked()}

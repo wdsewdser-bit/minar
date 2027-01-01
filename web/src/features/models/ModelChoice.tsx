@@ -11,6 +11,7 @@ import {
   modelOptionLabel,
   normalizeTarget,
   thinkingChoices,
+  sessionThinkingChoices,
 } from "../providers/providerStatus.ts";
 import { optionKey, providerModels, SEP, THINKING_LABELS, thinkingLabel } from "./modelLabels.ts";
 
@@ -25,6 +26,8 @@ export function ModelChoice(props: {
   disabled?: boolean;
   compact?: boolean;
   autoThinkingEnabled?: boolean;
+  /** Only the primary of an explicitly configured tier can opt into Persistent. */
+  allowPersistentTier?: boolean;
   autoThinking?: boolean;
   thinkingBaseline?: TierBindingTarget["default_thinking"];
   inherit?: { label: string; onSelect: () => void };
@@ -36,7 +39,7 @@ export function ModelChoice(props: {
   const selected = () => props.providers.find((p) => p.provider_id === props.target.provider_id);
   const models = () => providerModels(selected(), props.pool);
   const target = () => displayTarget(props.target, selected());
-  const levels = () => thinkingChoices(selected(), target().model_id, props.pool);
+  const levels = () => (props.allowPersistentTier ? sessionThinkingChoices : thinkingChoices)(selected(), target().model_id, props.pool);
   const unverified = () => !!target().model_id && !models().includes(target().model_id);
   const remembered = new Map<string, TierBindingTarget>();
   const inherited = () => !!props.inherit && !props.target.model_id;
@@ -55,11 +58,12 @@ export function ModelChoice(props: {
           back && back.model_id === modelId ? back : { ...props.target, provider_id: providerId, model_id: modelId },
           p,
           props.pool,
+          props.allowPersistentTier,
         ),
       );
       return;
     }
-    props.onChange(normalizeTarget({ ...props.target, model_id: modelId }, p, props.pool));
+    props.onChange(normalizeTarget({ ...props.target, model_id: modelId }, p, props.pool, props.allowPersistentTier));
   };
   const autoReason = () =>
     props.autoThinkingEnabled ? autoThinkingReason(selected(), props.target.model_id, props.pool) : null;
@@ -102,6 +106,7 @@ export function ModelChoice(props: {
             value: props.target.default_thinking,
             label: t("{level} (now)", { level: thinkingLabel(props.target.default_thinking) }),
             hint: t("The saved choice; the model does not say that it supports this effort"),
+            disabled: props.target.default_thinking === "persistent",
           },
         ]
       : []),
@@ -210,7 +215,7 @@ export function ModelChoice(props: {
                 disabled={props.disabled}
                 onChange={(e) =>
                   props.onChange(
-                    normalizeTarget({ ...props.target, model_id: e.currentTarget.value }, selected(), props.pool),
+                    normalizeTarget({ ...props.target, model_id: e.currentTarget.value }, selected(), props.pool, props.allowPersistentTier),
                   )
                 }
               />

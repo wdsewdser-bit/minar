@@ -93,3 +93,19 @@ fn persistent_upgrade_preserves_existing_max_and_can_store_a_distinct_effort() {
     assert!(conn.execute("UPDATE tier_binding SET default_thinking='persistent'", []).is_err());
     assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
 }
+
+#[test]
+fn tier_persistent_upgrade_preserves_rows_and_restricts_native_primary() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    let old = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version < 36)];
+    apply_migrations_with(&mut conn, old).unwrap();
+    seed(&conn, "max");
+    assert!(conn.execute("UPDATE tier_binding SET default_thinking='persistent'", []).is_err());
+    apply_migrations(&mut conn).unwrap();
+    check(&conn, "max");
+    assert!(conn.execute("UPDATE tier_binding SET default_thinking='persistent'", []).is_err());
+    assert!(conn.execute("UPDATE tier_binding SET primary_provider_id='chatgpt',primary_model_id='gpt-6.3-astra',default_thinking='persistent'", []).is_ok());
+    assert!(conn.execute("UPDATE tier_binding SET fallback_thinking='persistent'", []).is_err());
+    assert!(conn.execute("UPDATE tier_binding SET primary_model_id='gpt-6.2-astra'", []).is_err());
+    assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+}

@@ -163,3 +163,23 @@ async fn auto_relative_effort_is_blocked_for_three_turns_after_slump() {
     assert_eq!(requests[3].tier, Tier::Med);
     assert_eq!(requests[3].thinking, ThinkingLevel::Medium);
 }
+
+#[test]
+fn configured_persistent_is_manual_only_never_automatic_escalation() {
+    let mut config = agy_claude_router(Tier::Low);
+    let med = config.tier_bindings.iter_mut().find(|b| b.tier == Tier::Med).unwrap();
+    med.primary.provider_id = ProviderId::new("chatgpt");
+    med.primary.model_id = "gpt-6.3-astra".into();
+    med.primary.default_thinking = ThinkingLevel::Persistent;
+    let mut router = TierRouter::new(config).unwrap();
+    let manual = ModelSelector {
+        tier: Some(Tier::Med),
+        explicit_model: None,
+        thinking: None,
+        duration: OverrideDuration::Pinned,
+    };
+    assert!(router.apply_auto_selection(manual.clone(), 0, false).is_err());
+    assert!(router.escalate_from_slump(&harness_types::RequestCapabilities::default(), 0).is_none());
+    router.update_baseline(manual).unwrap();
+    assert_eq!(router.active().thinking, ThinkingLevel::Persistent);
+}
