@@ -77,6 +77,12 @@ export interface ToolViewModel {
   readonly raw: ToolData
 }
 
+/** Reasoning blocks keep their ordinal through live-to-durable transitions. */
+export function reasoningSegmentKey(messageId: string, ordinal: number): string {
+  const base = `thinking:${messageId}`
+  return ordinal === 0 ? base : `${base}:step:${ordinal}`
+}
+
 export interface TimelineReasoningSegment {
   readonly kind: 'reasoning'
   readonly key: string
@@ -611,16 +617,20 @@ function buildTurnSegments(
     return { hasReply: false, preparation, segments, lastFlowSegment: undefined }
   }
 
-  const firstReasoningKeyByMsg = new Map<string, string>()
+  const reasoningKeysByMsg = new Map<string, Map<string, number>>()
   const reasoningFoldKey = (messageId: string, partKey: string): string => {
     if (!messageId) return `part:${partKey}`
-    let first = firstReasoningKeyByMsg.get(messageId)
-    if (first === undefined) {
-      first = partKey
-      firstReasoningKeyByMsg.set(messageId, first)
+    let keys = reasoningKeysByMsg.get(messageId)
+    if (!keys) {
+      keys = new Map()
+      reasoningKeysByMsg.set(messageId, keys)
     }
-    const base = `thinking:${messageId}`
-    return first === partKey ? base : `${base}:${partKey}`
+    let ordinal = keys.get(partKey)
+    if (ordinal === undefined) {
+      ordinal = keys.size
+      keys.set(partKey, ordinal)
+    }
+    return reasoningSegmentKey(messageId, ordinal)
   }
   const stepFoldKey = (step: GroupChildSegment): string =>
     step.kind === 'tool' ? `tool:${step.callId}` : reasoningFoldKey(step.messageId, step.key)
@@ -1245,6 +1255,13 @@ export function buildTimelineRows(input: BuildTimelineRowsInput): TimelineModelS
       )
     : EMPTY_STRINGS
 
+  // A single new assistant stream belongs to the running turn even before its
+  // first durable part. Keep its row anchored to the user turn instead of
+  // swapping a standalone virtual row in/out at the first commit.
+  const pendingAnchor = activeRunId
+    ? runningAnchor ?? [...projection.runIdsByUserTurn].find(([, id]) => id === activeRunId)?.[0]
+    : undefined
+  const pendingId = pendingAnchor && standaloneLiveIds.length === 1 ? standaloneLiveIds[0] : undefined
   const prevSnap = rowsSnapshotCache.get(events)
   const canFastTailRebuild = matchesFastTailSnap(
     prevSnap,
@@ -1254,6 +1271,14 @@ export function buildTimelineRows(input: BuildTimelineRowsInput): TimelineModelS
     showTurnQuota,
     lastTruncation,
   )
+
+  const baseLiveTails =
+    canFastTailRebuild && runningAnchor
+      ? findLiveTailForAnchor(projection, runningAnchor)
+      : indexLiveTails(projection, activeRunId, hasLiveBlocks)
+  const liveTailByAnchor = pendingAnchor && pendingId
+    ? new Map([...baseLiveTails, [pendingAnchor, { messageId: pendingId, text: 0, reasoning: 0 }] as const])
+    : baseLiveTails
 
   const ctx: TimelineBuildContext = {
     input,
@@ -1274,10 +1299,7 @@ export function buildTimelineRows(input: BuildTimelineRowsInput): TimelineModelS
       input.foldedMessageIds && input.foldedMessageIds.length > 0
         ? new Set(input.foldedMessageIds)
         : EMPTY_STRING_SET,
-    liveTailByAnchor:
-      canFastTailRebuild && runningAnchor
-        ? findLiveTailForAnchor(projection, runningAnchor)
-        : indexLiveTails(projection, activeRunId, hasLiveBlocks),
+    liveTailByAnchor,
     lastLegacyAnswerByRun: msgIndex.lastLegacyAnswerByRun,
     now: input.now ?? Date.now(),
   }
@@ -1288,7 +1310,7 @@ export function buildTimelineRows(input: BuildTimelineRowsInput): TimelineModelS
     rows = prevSnap.rows.slice(0, prevSnap.lastTurnRowIndex)
     if (updatedTail) rows.push(updatedTail)
   } else {
-    rows = projectOrderedRows(msgIndex.ordered, standaloneLiveIds, ctx)
+    rows = projectOrderedRows(msgIndex.ordered, pendingId ? EMPTY_STRINGS : standaloneLiveIds, ctx)
   }
 
   const lastRow = rows[rows.length - 1]

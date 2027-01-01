@@ -246,6 +246,9 @@ async function openCdpSession(wsUrl) {
         sendDisabled: sb ? sb.disabled : null,
         timelineRect: tl ? tl.getBoundingClientRect() : null,
         timelineHtml: tl ? tl.innerHTML.slice(0, 300) : null,
+        timelineScroll: tl ? { top: tl.scrollTop, height: tl.scrollHeight, client:tl.clientHeight, tail:tl.innerText.slice(-650) } : null,
+        mathCount: document.querySelectorAll('[data-testid="math-block"] .katex-display').length,
+        inlineMathCount: document.querySelectorAll('[data-testid="math-inline"] .katex').length,
       };
     })()`).catch(() => ({}))
     throw new Error(`Timed out waiting for ${label}. Page state: ${JSON.stringify(diag)}`)

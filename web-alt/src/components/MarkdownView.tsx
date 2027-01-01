@@ -7,7 +7,6 @@ import {
   createMemo,
   createSignal,
   For,
-  Index,
   type JSX,
   onCleanup,
   Show,
@@ -394,9 +393,11 @@ export function MarkdownView(props: MarkdownViewProps): JSX.Element {
 
   return (
     <div class={`minar-prose ${props.class ?? ''}`}>
-      {/* Settled blocks stay frozen by reference & slot index so streaming tokens never remount them */}
-      <Index each={blocks().settled}>{(tok) => renderBlockToken(tok())}</Index>
-      <Show when={blocks().tail}>{(tail) => renderBlockToken(tail())}</Show>
+      {/* Frozen prefix tokens keep object identity. When a partial token changes
+          type (paragraph -> math/code) or a replay replaces the prefix, remount
+          only that token rather than keeping stale markup under a reused index. */}
+      <For each={blocks().settled}>{(tok) => renderBlockToken(tok)}</For>
+      <Show when={blocks().tail} keyed>{(tail) => renderBlockToken(tail)}</Show>
     </div>
   )
 }

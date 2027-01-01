@@ -179,6 +179,19 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
 
   let scrollEl: HTMLDivElement | undefined
   let findInputEl: HTMLInputElement | undefined
+  let lastScrollTop = 0
+  let userScrollUntil = 0
+  let draggingScrollbar = false
+  const markUserScroll = () => { userScrollUntil = performance.now() + 500 }
+  const stopDrag = () => { draggingScrollbar = false }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pointerup', stopDrag)
+    window.addEventListener('pointercancel', stopDrag)
+    onCleanup(() => {
+      window.removeEventListener('pointerup', stopDrag)
+      window.removeEventListener('pointercancel', stopDrag)
+    })
+  }
 
   const virtualizer = createVirtualizer({
     get count() {
@@ -190,6 +203,11 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
     overscan: 6,
     getItemKey: (index) => props.rows()[index]?.id ?? index,
   })
+
+  // The virtualizer may compensate resized rows above the viewport. At the
+  // bottom only our follow-to-bottom logic owns the scroll position.
+  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) =>
+    !following() && item.start < (instance.scrollOffset ?? 0)
 
   // Coalesced auto-follow bottom on new rows or ResizeObserver-driven height changes (zero polling).
   let scrollRafId: number | null = null
@@ -261,7 +279,7 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
   const jumpToBottom = (): void => {
     setFollowing(true)
     if (scrollEl) {
-      scrollEl.scrollTo({ top: scrollEl.scrollHeight, behavior: 'smooth' })
+      scrollEl.scrollTop = scrollEl.scrollHeight
     }
   }
 
@@ -353,11 +371,25 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
       <div
         ref={scrollEl}
         data-testid="timeline-list"
+        onWheel={markUserScroll}
+        onTouchMove={markUserScroll}
+        onKeyDown={(e) => {
+          if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(e.key)) markUserScroll()
+        }}
+        onPointerDown={(e) => {
+          // Native scrollbar dragging, including overlay scrollbars.
+          if (e.target === e.currentTarget) { draggingScrollbar = true; markUserScroll() }
+        }}
         onScroll={(e) => {
           const el = e.currentTarget
           const distanceFromBottom = el.scrollHeight - (el.scrollTop + el.clientHeight)
-          setFollowing(distanceFromBottom <= 56)
+          const movedUp = el.scrollTop < lastScrollTop - 1
+          lastScrollTop = el.scrollTop
+          if (distanceFromBottom <= 56) setFollowing(true)
+          else if (movedUp && (draggingScrollbar || performance.now() < userScrollUntil)) setFollowing(false)
+          else if (following()) scheduleScrollBottom()
         }}
+        style={{ 'overflow-anchor': 'none' }}
         class="min-h-0 flex-1 overflow-y-auto pt-3 pb-5"
       >
         <Show when={props.hasOlderHistory()}>
@@ -393,8 +425,8 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
             {(vItem) => {
               const row = (): TimelineRow | undefined => props.rows()[vItem.index]
               return (
-                <Show when={row()}>
-                  {(r) => (
+                <Show when={row()?.id} keyed>
+                  {(_id) => (
                     <div
                       data-index={vItem.index}
                       ref={(el) => {
@@ -409,7 +441,7 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
                       }}
                     >
                       <TimelineRowView
-                        row={r()}
+                        row={row()!}
                         sessionId={props.sessionId}
                         store={props.controller.store}
                         isSessionRunning={props.isSessionRunning}

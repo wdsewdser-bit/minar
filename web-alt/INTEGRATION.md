@@ -60,3 +60,7 @@ At widths below 640 px the native shell truncates the session title without losi
 ## UI parity regression rule
 
 A redesign may change styles but must not remove the stock UI's settings, account controls, message actions, session-origin markers, or inspector functions. Persistent HUD metrics should be concise; exact usage and child-agent history remain available through the inspector. Derive running state from the selected session lifecycle, not a stale usage receipt. Use actual mock-browser checks in Chinese and English plus desktop and phone widths before shipping; never use paid provider calls for these checks.
+
+## Streaming timeline regression
+
+The running turn is keyed by its input anchor even before the assistant's first durable part. Reasoning folds retain stable message/step identity across incremental live and committed updates, including token-only reasoning. The virtualizer and follow-to-bottom controller do not compete for scroll ownership; scrolling up to read history suspends follow. The alternate Web UI CI browser check drives the actual reducer and virtualized timeline with synthetic incremental commits and verifies the same 26px fold stays mounted, expansion survives commits, multiple thoughts stay distinct, and manual scrolling is respected at phone and desktop widths.

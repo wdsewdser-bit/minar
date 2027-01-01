@@ -339,6 +339,78 @@ try{
  assert.equal(await cdp.evalJs("document.querySelector('[data-testid=assistant-row-a] [data-testid=message-action-copy]').disabled"),false)
  await cdp.clickSelector('[data-testid=user-row-u] [data-testid=message-action-pin]')
  assert.ok(await cdp.evalJs("window.mockTimelineCalls.some(c=>c[0]==='pin'&&c[1]==='u'&&c[2]===false)"))
+ // Real virtualized timeline + real reducer: token-only, repeated snapshots,
+ // incremental durable commits, expanded reading, user scroll, and finalization.
+ for(const width of [390,1366]){
+  await cdp.setViewport(width,844,width<640)
+  await cdp.send('Page.navigate',{url:`http://127.0.0.1:${server.httpServer.address().port}/src/tests/fixtures/stream-timeline.html`})
+  await cdp.waitFor('Boolean(window.streamMock)',20000,'streaming fixture')
+  await sleep(300)
+  const fold='[data-fold-key="thinking:a-live"]'
+  await cdp.evalJs("window.streamMock.snapshot('',12)")
+  await cdp.waitFor(`Boolean(document.querySelector('${fold}'))`,4000,'token-only thinking fold')
+  await sleep(150)
+  const start=await cdp.evalJs(`(() => {
+   window.firstFold=document.querySelector('${fold}');
+   const list=document.querySelector('[data-testid=timeline-list]');
+   return {height:window.firstFold.getBoundingClientRect().height, gap:list.scrollHeight-list.clientHeight-list.scrollTop};
+  })()`)
+  assert.ok(Math.abs(start.height-26)<=2,JSON.stringify(start))
+  assert.ok(Math.abs(start.gap)<5,JSON.stringify(start))
+  for(let i=0;i<12;i++){
+   const part='Detail '+i+'. '
+   await cdp.evalJs(`window.streamMock.snapshot(${JSON.stringify(part)},${20+i})`)
+   await sleep(45)
+   await cdp.evalJs(`window.streamMock.commit(${JSON.stringify(part)})`)
+   await sleep(85)
+   const frame=await cdp.evalJs(`(() => {
+    const nodes=document.querySelectorAll('${fold}'),list=document.querySelector('[data-testid=timeline-list]');
+    return {count:nodes.length,same:nodes[0]===window.firstFold,height:nodes[0]?.getBoundingClientRect().height,gap:list.scrollHeight-list.clientHeight-list.scrollTop}
+   })()`)
+   assert.equal(frame.count,1,JSON.stringify(frame))
+   assert.equal(frame.same,true,'Thinking fold remounted during incremental commit: '+JSON.stringify(frame))
+   assert.ok(Math.abs(frame.height-start.height)<=2,JSON.stringify(frame))
+   assert.ok(Math.abs(frame.gap)<5,JSON.stringify(frame))
+  }
+  await cdp.evalJs(`document.querySelector('${fold} button').click()`)
+  await sleep(150)
+  assert.ok(await cdp.evalJs(`document.querySelector('${fold} button').getAttribute('aria-expanded')==='true'`))
+  await cdp.evalJs("window.streamMock.snapshot('Final thought.',99)")
+  await sleep(100)
+  await cdp.evalJs("window.streamMock.commit('Final thought.')")
+  await sleep(100)
+  const opened=await cdp.evalJs(`(() => {const el=document.querySelector('${fold}');return {same:el===window.firstFold,text:el?.innerText,open:el?.querySelector('button')?.getAttribute('aria-expanded'),html:el?.outerHTML.slice(0,2000)}})()`)
+  assert.ok(opened.same && opened.text?.includes('Final thought.'),JSON.stringify(opened))
+  await cdp.evalJs("window.streamMock.tool()")
+  await cdp.evalJs("window.streamMock.snapshot('Second thought.',99)")
+  await cdp.waitFor("Boolean(document.querySelector('[data-fold-key=\"thinking:a-live:step:1\"]'))",4000,'second live thought')
+  await cdp.evalJs("window.secondFold=document.querySelector('[data-fold-key=\"thinking:a-live:step:1\"]')")
+  await cdp.evalJs("window.streamMock.commit('Second thought.')")
+  await sleep(150)
+  assert.ok(await cdp.evalJs("document.querySelector('[data-fold-key=\"thinking:a-live:step:1\"]')===window.secondFold"))
+  await cdp.evalJs(`(() => {const el=document.querySelector('[data-testid=timeline-list]');el.dispatchEvent(new WheelEvent('wheel',{deltaY:-600,bubbles:true}));el.scrollTop-=600})()`)
+  await sleep(300)
+  const away=await cdp.evalJs(`document.querySelector('[data-testid=timeline-list]').scrollTop`)
+  let cumulative=''
+  for (const chunk of ['Done\n\n','$$x=1$$\n\n','Between\n\n','$$y=2$$\n\n','End of reply.']) {
+   cumulative+=chunk
+   await cdp.evalJs(`window.streamMock.snapshot('',undefined,${JSON.stringify(cumulative)})`)
+   await sleep(45)
+   await cdp.evalJs(`window.streamMock.commit(${JSON.stringify(chunk)},'text')`)
+   await sleep(45)
+  }
+  await cdp.evalJs("window.streamMock.finish()")
+  await sleep(250)
+  const after=await cdp.evalJs(`(() => {const el=document.querySelector('[data-testid=timeline-list]');return {top:el.scrollTop,gap:el.scrollHeight-el.clientHeight-el.scrollTop}})()`)
+  assert.ok(after.gap>150 && Math.abs(after.top-away)<60,JSON.stringify({away,after}))
+  await cdp.evalJs("document.querySelector('[data-testid=jump-bottom-btn]').click()")
+  await sleep(150)
+  assert.ok(await cdp.evalJs(`document.querySelector('${fold}')?.innerText.includes('Final thought.') && document.querySelector('[data-testid=timeline-list]').innerText.includes('Done')`))
+  await cdp.waitFor("document.querySelectorAll('[data-testid=math-block] .katex-display').length===2",5000,'two committed math blocks')
+  const done=await cdp.evalJs("document.querySelector('[data-testid=turn-row-u-live]').innerText")
+  assert.equal(done.split('End of reply.').length,2,'Final text duplicated or missing')
+  console.log('streaming regression verified at',width)
+ }
  assert.deepEqual(errors,[])
  console.log('PASS: only mocked timeline; no real service')
 } finally{await browser.close();await server.close()}

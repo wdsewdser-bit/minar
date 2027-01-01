@@ -8,6 +8,7 @@ import { formatExactTime, formatTime } from '../../../web/src/lib/format/time.ts
 import type { MinarStore } from '../kernel/store.ts'
 import {
   sliceLiveTail,
+  reasoningSegmentKey,
   type TimelineAssistantRow,
   type TimelineGroupSegment,
   type TimelineLiveRow,
@@ -421,6 +422,7 @@ function ReasoningSegmentView(props: {
   readonly seg: TimelineReasoningSegment
   readonly store: MinarStore
   readonly liveDelta?: string
+  readonly liveTokens?: number
 }): JSX.Element {
   const fullText = (): string =>
     props.liveDelta ? `${props.seg.text}${props.liveDelta}` : props.seg.text
@@ -431,6 +433,7 @@ function ReasoningSegmentView(props: {
       store={props.store}
       text={fullText()}
       streaming={isStreaming()}
+      tokens={props.liveTokens}
     />
   )
 }
@@ -641,6 +644,7 @@ function TurnSegmentView(props: {
   readonly seg: TimelineTurnSegment
   readonly store: MinarStore
   readonly liveReasoningDelta?: string
+  readonly liveThinkingTokens?: number
   readonly liveTextDelta?: string
   readonly onLoadDeferredTool: (seq: string) => void
   readonly onSkipPrefetch: (callId: string) => void
@@ -653,16 +657,17 @@ function TurnSegmentView(props: {
           seg={props.seg}
           store={props.store}
           liveDelta={props.liveReasoningDelta}
+          liveTokens={props.liveThinkingTokens}
         />
       )
     case 'text': {
-      const seg = props.seg
+      const seg = () => props.seg as Extract<TimelineTurnSegment, {kind: 'text'}>
       const content = (): string =>
-        props.liveTextDelta ? `${seg.text}${props.liveTextDelta}` : seg.text
+        props.liveTextDelta ? `${seg().text}${props.liveTextDelta}` : seg().text
       return (
         <MarkdownView
           content={content()}
-          streaming={Boolean(seg.streaming || props.liveTextDelta)}
+          streaming={Boolean(seg().streaming || props.liveTextDelta)}
         />
       )
     }
@@ -755,17 +760,33 @@ function TurnRowView(props: {
   const tailMergesIntoLastText = createMemo(() => {
     const msgId = props.row.liveTailMessageId
     const last = props.row.segments[props.row.segments.length - 1]
-    return Boolean(msgId && last && last.kind === 'text' && last.messageId === msgId)
+    return Boolean(msgId && last && last.kind === 'text' && last.messageId === msgId &&
+      !liveTail()?.reasoning && !liveTail()?.thinkingTokens)
   })
 
   const liveTailReasoningFoldKey = createMemo(() => {
     const msgId = props.row.liveTailMessageId
     if (!msgId) return `thinking:${props.row.anchorId}`
-    const alreadyHasReasoningForMsg = props.row.segments.some(
-      (s) => s.kind === 'reasoning' && s.messageId === msgId,
-    )
-    return alreadyHasReasoningForMsg ? `thinking:${msgId}:tail` : `thinking:${msgId}`
+    const ordinal = props.row.segments.reduce((n, seg) =>
+      n + (seg.kind === 'reasoning' && seg.messageId === msgId ? 1 :
+        seg.kind === 'group' ? seg.items.filter(item => item.kind === 'reasoning' && item.messageId === msgId).length : 0), 0)
+    return reasoningSegmentKey(msgId, ordinal)
   })
+
+  const uncommittedReasoning = createMemo(() => Boolean(
+    !tailMergesIntoLastReasoning() && liveTail() &&
+    (liveTail()?.reasoning || liveTail()?.thinkingTokens)
+  ))
+  const renderedSegments = createMemo<readonly TimelineTurnSegment[]>(() => {
+    if (!uncommittedReasoning()) return props.row.segments
+    const key = liveTailReasoningFoldKey()
+    return [...props.row.segments, {
+      kind: 'reasoning', key, foldKey: key, messageId: props.row.liveTailMessageId ?? '',
+      text: '', preview: '', blocks: [], streaming: true,
+    }]
+  })
+  const segmentKeys = createMemo(() => renderedSegments().map(s => s.key))
+  const segmentByKey = createMemo(() => new Map(renderedSegments().map(s => [s.key, s])))
 
   const copyableText = createMemo(() => {
     const parts: string[] = []
@@ -849,52 +870,37 @@ function TurnRowView(props: {
         </div>
       </Show>
 
-      <For each={props.row.segments}>
-        {(seg, idx) => {
-          const isLast = (): boolean => idx() === props.row.segments.length - 1
-          return (
-            <TurnSegmentView
-              seg={seg}
-              store={props.store}
-              liveReasoningDelta={
-                isLast() && tailMergesIntoLastReasoning() ? liveTail()?.reasoning : undefined
+      <For each={segmentKeys()}>
+        {(key) => (
+          <Show when={segmentByKey().get(key)}>
+            {(seg) => {
+              const isLiveReasoning = () => {
+                const current = seg()
+                return current.kind === 'reasoning' &&
+                  current.messageId === props.row.liveTailMessageId &&
+                  key === segmentKeys().at(-1)
               }
-              liveTextDelta={isLast() && tailMergesIntoLastText() ? liveTail()?.text : undefined}
-              onLoadDeferredTool={props.onLoadDeferredTool}
-              onSkipPrefetch={props.onSkipPrefetch}
-              onOpenSubagent={props.onOpenSubagent}
-            />
-          )
-        }}
+              return <TurnSegmentView
+                seg={seg()}
+                store={props.store}
+                liveReasoningDelta={isLiveReasoning() ? liveTail()?.reasoning : undefined}
+                liveThinkingTokens={isLiveReasoning() ? liveTail()?.thinkingTokens : undefined}
+                liveTextDelta={key === segmentKeys().at(-1) && tailMergesIntoLastText() ? liveTail()?.text : undefined}
+                onLoadDeferredTool={props.onLoadDeferredTool}
+                onSkipPrefetch={props.onSkipPrefetch}
+                onOpenSubagent={props.onOpenSubagent}
+              />
+            }}
+          </Show>
+        )}
       </For>
 
-      {/* Live uncommitted streaming tail (shares unified 26px ThinkingFold so zero layout jump on commit) */}
-      <Show
-        when={
-          liveTail() &&
-          ((!tailMergesIntoLastReasoning() && liveTail()?.reasoning) ||
-            (!tailMergesIntoLastText() && liveTail()?.text))
-        }
-      >
-        <div data-testid="live-tail" class="flex flex-col gap-1.5">
-          <Show when={!tailMergesIntoLastReasoning() && liveTail()?.reasoning}>
-            {(reasoning) => (
-              <ThinkingFold
-                foldKey={liveTailReasoningFoldKey()}
-                store={props.store}
-                text={reasoning()}
-                streaming
-              />
-            )}
-          </Show>
-          <Show when={!tailMergesIntoLastText() && liveTail()?.text}>
-            {(text) => <MarkdownView content={text()} streaming />}
-          </Show>
-        </div>
+      <Show when={!tailMergesIntoLastText() && liveTail()?.text}>
+        {(text) => <MarkdownView content={text()} streaming />}
       </Show>
 
-      <Show when={props.row.running && !liveTail() && props.row.segments.length === 0}>
-        <div class="flex min-h-[26px] items-center gap-2 px-1.5 py-0.5 text-[12px] text-muted">
+      <Show when={props.row.running && !liveTail()?.text && renderedSegments().length === 0}>
+        <div class="flex h-[26px] items-center gap-2 px-1.5 py-0.5 text-[12px] text-muted">
           <StatusDot tone="running" size={5} />
           <span>{bi("Thinking","思考中")}</span>
         </div>
@@ -1059,25 +1065,19 @@ function LiveRowView(props: {
           data-testid={`live-row-${props.row.messageId}`}
           class="mx-auto flex w-full max-w-[740px] flex-col gap-1.5 px-5 py-2"
         >
-          <Show when={b().reasoning}>
-            {(reasoning) => (
-              <ThinkingFold
-                foldKey={`thinking:${props.row.messageId}`}
-                store={props.store}
-                text={reasoning()}
-                streaming
-              />
-            )}
+          <Show when={b().reasoning || b().thinking_tokens || !b().text}>
+            <ThinkingFold
+              foldKey={`thinking:${props.row.messageId}`}
+              store={props.store}
+              text={b().reasoning ?? ''}
+              tokens={b().thinking_tokens}
+              streaming
+            />
           </Show>
           <Show when={b().text}>
             <MarkdownView content={b().text} streaming />
           </Show>
-          <Show when={!b().reasoning && !b().text}>
-            <div class="flex min-h-[26px] items-center gap-2 px-1.5 py-0.5 text-[12px] text-muted">
-              <StatusDot tone="running" size={5} />
-              <span>{bi("Thinking","思考中")}</span>
-            </div>
-          </Show>
+
         </div>
       )}
     </Show>

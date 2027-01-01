@@ -91,6 +91,28 @@ jobs:
           "$HARNESS_REPLAY_BROWSER" --version
           npm run test:browser
 
+  alternate-web:
+    name: Alternate Web UI
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web-alt
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - run: npm exec --yes --package=pnpm@10.26.1 -- pnpm install --frozen-lockfile --ignore-scripts
+      - run: npm run typecheck
+      - run: npm run test:unit
+      - run: npm run build
+      - name: Streaming timeline and mobile regression in Chrome
+        run: |
+          HARNESS_REPLAY_BROWSER="$(command -v google-chrome)"
+          export HARNESS_REPLAY_BROWSER
+          node src/tests/run-timeline-mobile.mjs
+
   node:
     name: Bridges and scripts (${{ matrix.os }})
     strategy:

@@ -1,5 +1,5 @@
 import { bi } from '../theme/i18n.ts'
-import { createMemo, createSignal, For, type JSX, Show } from 'solid-js'
+import { createMemo, createSignal, Index, type JSX, Show } from 'solid-js'
 import type { MinarStore } from '../kernel/store.ts'
 import { thinkingBlocks, thinkingPreview } from '../protocol/features/timeline/thinkingText.ts'
 import { Icon } from './Icon.tsx'
@@ -75,7 +75,7 @@ export function ThinkingFold(props: ThinkingFoldProps): JSX.Element {
         type="button"
         aria-expanded={open()}
         onClick={toggle}
-        class="flex min-h-[26px] w-full cursor-pointer items-center gap-2 rounded-[6px] px-1.5 py-0.5 text-left transition-colors hover:bg-hover-paper"
+        class="flex h-[26px] min-h-[26px] shrink-0 w-full cursor-pointer items-center gap-2 rounded-[6px] px-1.5 py-0.5 text-left whitespace-nowrap overflow-hidden transition-colors hover:bg-hover-paper"
       >
         <Icon
           name="chevron"
@@ -101,7 +101,7 @@ export function ThinkingFold(props: ThinkingFoldProps): JSX.Element {
       <Show when={open()}>
         <div
           data-testid="thinking-fold-body"
-          class="ui-disclosure-in mt-1 mb-1.5 ml-3 flex max-h-[360px] flex-col gap-2 overflow-y-auto border-l-2 border-line pl-3 text-[12.5px] leading-[1.6] text-muted"
+          class="mt-1 mb-1.5 ml-3 flex max-h-[360px] flex-col gap-2 overflow-y-auto border-l-2 border-line pl-3 text-[12.5px] leading-[1.6] text-muted"
         >
           <Show
             when={blocks().length > 0}
@@ -111,15 +111,15 @@ export function ThinkingFold(props: ThinkingFoldProps): JSX.Element {
               </div>
             }
           >
-            <For each={blocks()}>
+            <Index each={blocks()}>
               {(blk) =>
-                blk.kind === 'heading' ? (
-                  <div class="font-medium text-title">{blk.text}</div>
+                blk().kind === 'heading' ? (
+                  <div class="font-medium text-title">{blk().text}</div>
                 ) : (
-                  <div class="whitespace-pre-wrap">{blk.text}</div>
+                  <div class="whitespace-pre-wrap">{blk().text}</div>
                 )
               }
-            </For>
+            </Index>
           </Show>
           <Show when={props.deferred&&props.onLoadFull}>
             <button type="button" disabled={loading()} onClick={()=>void load()} class="self-start rounded-[6px] border border-line px-2 py-1 text-[11px] hover:bg-hover-paper">
