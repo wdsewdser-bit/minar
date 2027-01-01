@@ -193,6 +193,15 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
     })
   }
 
+  // Rebuild the index-to-key mapping when queued/live rows replace or reorder
+  // at the same count, but not when streaming merely changes row contents.
+  const itemKeys = createMemo(() => props.rows().map(row => row.id), undefined, {
+    equals: (a, b) => a.length === b.length && a.every((key, i) => key === b[i]),
+  })
+  const itemKey = createMemo(() => {
+    const keys = itemKeys()
+    return (index: number) => keys[index] ?? index
+  })
   const virtualizer = createVirtualizer({
     get count() {
       return props.rows().length
@@ -201,7 +210,7 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
     estimateSize: () => 112,
     initialRect: { width: 740, height: 640 },
     overscan: 6,
-    getItemKey: (index) => props.rows()[index]?.id ?? index,
+    get getItemKey() { return itemKey() },
   })
 
   // The virtualizer may compensate resized rows above the viewport. At the
@@ -421,6 +430,15 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
             position: 'relative',
           }}
         >
+          {/* Translate the contiguous visible range as one block. Normal-flow
+              rows cannot overlap while ResizeObserver updates their heights. */}
+          <div style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            width: '100%',
+            transform: `translateY(${virtualizer.getVirtualItems()[0]?.start ?? 0}px)`,
+          }}>
           <For each={virtualizer.getVirtualItems()}>
             {(vItem) => {
               const row = (): TimelineRow | undefined => props.rows()[vItem.index]
@@ -433,11 +451,8 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
                         virtualizer.measureElement(el)
                       }}
                       style={{
-                        position: 'absolute',
-                        top: 0,
-                        left: 0,
+                        display: 'flow-root',
                         width: '100%',
-                        transform: `translateY(${vItem.start}px)`,
                       }}
                     >
                       <TimelineRowView
@@ -495,6 +510,7 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
               )
             }}
           </For>
+          </div>
         </div>
 
         <Show when={props.sessionNotices().length > 0}>

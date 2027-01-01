@@ -409,8 +409,34 @@ try{
   await cdp.waitFor("document.querySelectorAll('[data-testid=math-block] .katex-display').length===2",5000,'two committed math blocks')
   const done=await cdp.evalJs("document.querySelector('[data-testid=turn-row-u-live]').innerText")
   assert.equal(done.split('End of reply.').length,2,'Final text duplicated or missing')
+  const assertContiguousRows=async(label)=>{
+   const geometry=await cdp.evalJs(`(() => {
+    const rows=Array.from(document.querySelectorAll('[data-testid=timeline-list] [data-index]'));
+    return rows.map(e=>{const r=e.getBoundingClientRect();return {index:Number(e.dataset.index),top:r.top,bottom:r.bottom}})
+   })()`)
+   assert.ok(geometry.length>1,label)
+   for(let i=1;i<geometry.length;i++){
+    const a=geometry[i-1],b=geometry[i]
+    assert.equal(b.index,a.index+1,label+' indices')
+    assert.ok(Math.abs(b.top-a.bottom)<=1,label+' gap/overlap '+JSON.stringify({a,b}))
+   }
+  }
+  await assertContiguousRows('settled response')
+  // Resize a visible row before the observer has a chance to report its new
+  // height (e.g. streaming markdown, tool disclosures, or failure notices).
+  const synchronousGap=await cdp.evalJs(`(() => {
+   const rows=Array.from(document.querySelectorAll('[data-testid=timeline-list] [data-index]'));
+   const row=rows.at(-2), next=rows.at(-1), old=row.style.minHeight;
+   row.style.minHeight=(row.offsetHeight+340)+'px';
+   const gap=next.getBoundingClientRect().top-row.getBoundingClientRect().bottom;
+   row.style.minHeight=old;
+   return gap;
+  })()`)
+  assert.ok(Math.abs(synchronousGap)<=1,'synchronous row growth overlapped following row: '+synchronousGap)
+
   for(const kind of ['placeholder','partial','committed']){
    await cdp.evalJs(`window.streamMock.failedTurn('${kind}')`)
+   await assertContiguousRows('failure turn immediately '+kind)
    const reason='protocol error: Request blocked. (invalid_request_error) '+kind
    await cdp.waitFor(`document.querySelector('[data-testid=timeline-list]').innerText.includes(${JSON.stringify(reason)})`,4000,'failure outcome '+kind)
    const failure=await cdp.evalJs(`(() => {
@@ -421,6 +447,7 @@ try{
       partial:text.includes('Preserved partial model reply'),
       userOutcome:!!document.querySelector('[data-testid=user-row-u-${kind}] [data-testid=message-outcome]')}
    })()`)
+   await assertContiguousRows('failure turn settled '+kind)
    assert.equal(failure.outcomes,1,JSON.stringify(failure))
    assert.equal(failure.occurrences,1,JSON.stringify(failure))
    assert.equal(failure.placeholder,false,JSON.stringify(failure))
