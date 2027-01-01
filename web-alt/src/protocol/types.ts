@@ -73,7 +73,7 @@ export interface ContextUsage {
   clamped?: boolean;
   used_percent: number | null;
   source: "reported_canonical" | "local_estimated" | "none";
-  text_tokenizer_source?: "open_ai_mapped" | "open_ai_proxy" | "gemma3_mapped" | "gemma3_proxy" | "heuristic" | null;
+  text_tokenizer_source?: "open_ai_mapped" | "open_ai_proxy" | "gemma3_mapped" | "gemma3_proxy" | "claude_reconstructed" | "heuristic" | null;
   provider_id: string;
   model_id: string;
   observed_at_ms: number;

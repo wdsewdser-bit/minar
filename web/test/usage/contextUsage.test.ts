@@ -190,3 +190,19 @@ test("a replayed estimate never lowers a measured value", () => {
   assert.equal(state.sessions.s.contextUsage, undefined);
   assert.equal(state.sessions.s.contextUsageSeq, "6");
 });
+
+test("Claude reconstructed count is visibly an estimate and never labels canonical receipts", () => {
+  const usage = {
+    context_tokens: 1000,
+    context_window: 128000,
+    used_percent: (1000 / 128000) * 100,
+    provider_id: "claude-bridge",
+    model_id: "claude-opus-5-6",
+    observed_at_ms: 1,
+    text_tokenizer_source: "claude_reconstructed" as const,
+  };
+  const estimated = contextRingInfo({ ...usage, source: "local_estimated" })!;
+  assert.match(estimated.label, /estimated here.*Claude reconstructed tokenizer/);
+  const reported = contextRingInfo({ ...usage, source: "reported_canonical" })!;
+  assert.doesNotMatch(reported.label, /estimated here|Claude reconstructed tokenizer/);
+});

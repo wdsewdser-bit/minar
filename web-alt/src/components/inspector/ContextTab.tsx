@@ -53,6 +53,7 @@ const TOKENIZER_LABELS: Record<NonNullable<ContextUsage['text_tokenizer_source']
   open_ai_proxy: 'OpenAI 代理编码（近似）',
   gemma3_mapped: 'Gemma 3 分词编码（文本估算）',
   gemma3_proxy: 'Gemma 3 代理编码（近似）',
+  claude_reconstructed: 'Claude 重建分词器（文本估算）',
   heuristic: '启发式估算',
 }
 

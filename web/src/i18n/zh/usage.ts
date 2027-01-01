@@ -3,6 +3,7 @@ export const usage = {
   "OpenAI tokenizer (unverified model mapping)": "OpenAI 分词器（模型映射未经确认）",
   "Google tokenizer (text estimate)": "Google 分词器（文本估算）",
   "Google Gemma 3 tokenizer (unverified model mapping)": "Google Gemma 3 分词器（模型映射未经确认）",
+  "Claude reconstructed tokenizer (text estimate)": "Claude 重建分词器（文本估算）",
   "Heuristic estimate (no verified local tokenizer)": "启发式估算（无已验证的本地分词器）",
 
   "Session usage, including subagents": "会话总用量（含子代理）",

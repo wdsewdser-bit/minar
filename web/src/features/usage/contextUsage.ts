@@ -53,6 +53,8 @@ export function tokenizerLabel(source?: ContextUsage["text_tokenizer_source"]): 
       return t("Google tokenizer (text estimate)");
     case "gemma3_proxy":
       return t("Google Gemma 3 tokenizer (unverified model mapping)");
+    case "claude_reconstructed":
+      return t("Claude reconstructed tokenizer (text estimate)");
     case "heuristic":
       return t("Heuristic estimate (no verified local tokenizer)");
     default:

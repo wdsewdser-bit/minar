@@ -387,6 +387,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctok-rs"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3cfe3b6a6a17dffcee6a8b12767e1cfab4d99086a12e79ce140eba2241404916"
+dependencies = [
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "darling"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -685,6 +697,7 @@ name = "harness-context"
 version = "1.0.2"
 dependencies = [
  "blake3",
+ "ctok-rs",
  "harness-types",
  "pulldown-cmark",
  "sentencepiece-rs",

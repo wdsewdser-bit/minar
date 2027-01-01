@@ -225,12 +225,12 @@ fn window_estimate(model: &str, window: &[Message]) -> u64 {
     window
         .iter()
         .map(|m| {
-            4 + m
-                .blocks
-                .iter()
-                .filter(|b| !matches!(b, Block::Reasoning { .. }))
-                .map(|b| harness_context::tokenizer::estimate_block_tokens_for_model(model, b))
-                .sum::<u64>()
+            harness_context::tokenizer::message_frame_tokens(model)
+                + m.blocks
+                    .iter()
+                    .filter(|b| !matches!(b, Block::Reasoning { .. }))
+                    .map(|b| harness_context::tokenizer::estimate_block_tokens_for_model(model, b))
+                    .sum::<u64>()
         })
         .sum()
 }
