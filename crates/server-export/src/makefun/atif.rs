@@ -35,6 +35,7 @@ pub struct ExportInput {
 pub struct UsageRow {
     pub at_ms: i64,
     pub provider: String,
+    pub model: String,
     pub prompt: i64,
     pub completion: i64,
     pub cached: i64,
@@ -226,6 +227,7 @@ fn inflight_usage(row: &MsgRow, provider: &str) -> Option<UsageRow> {
     Some(UsageRow {
         at_ms: number("at_ms"),
         provider: provider.to_owned(),
+        model: String::new(),
         prompt: number("prompt"),
         completion: number("completion"),
         cached: number("cached"),
@@ -535,7 +537,7 @@ fn synthesize_inflight(
         let mut body = json!({
             "id": format!("inflight-{}", first.id),
             "synthetic_inflight": true,
-            "source": { "kind": "model", "provider_id": first.provider, "model_id": "" },
+            "source": { "kind": "model", "provider_id": first.provider, "model_id": request.map_or("", |index| usage[index].model.as_str()) },
             "blocks": blocks,
         });
         if let Some(index) = request {
@@ -628,7 +630,7 @@ pub fn fetch_input(
         }
     }
     let mut usage = Vec::new();
-    let mut q = db.prepare("SELECT u.finalized_at_ms, u.provider_id, u.input_uncached + u.cache_read + COALESCE(u.cache_write_total,0), u.output_total, u.cache_read FROM usage u JOIN run r ON r.id=u.run_id WHERE r.session_id=?1 AND r.backend_id NOT LIKE 'claude%' AND ((?2 AND +u.purpose='subagent' AND json_extract(u.cost_policy_json,'$.covered_by')='parent_subagent_aggregate') OR (NOT ?2 AND +u.purpose='main')) AND u.output_total>0 ORDER BY u.finalized_at_ms, u.id")?;
+    let mut q = db.prepare("SELECT u.finalized_at_ms, u.provider_id, u.input_uncached + u.cache_read + COALESCE(u.cache_write_total,0), u.output_total, u.cache_read, u.model_id FROM usage u JOIN run r ON r.id=u.run_id WHERE r.session_id=?1 AND r.backend_id NOT LIKE 'claude%' AND ((?2 AND +u.purpose='subagent' AND json_extract(u.cost_policy_json,'$.covered_by')='parent_subagent_aggregate') OR (NOT ?2 AND +u.purpose='main')) AND u.output_total>0 ORDER BY u.finalized_at_ms, u.id")?;
     for item in
         q.query_map(rusqlite::params![session_id, parent.is_some() && session_id.contains("-subagent-")], |r| {
             Ok(UsageRow {
@@ -637,6 +639,7 @@ pub fn fetch_input(
                 prompt: r.get(2)?,
                 completion: r.get(3)?,
                 cached: r.get(4)?,
+                model: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
             })
         })?
     {

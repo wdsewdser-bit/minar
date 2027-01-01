@@ -18,8 +18,22 @@ fn input() -> ExportInput {
         call_end_ms: HashMap::from([("call_1".to_owned(), 1_000_800)]),
         system_prompts: vec![],
         usage: vec![
-            UsageRow { at_ms: 1_000_400, provider: "chatgpt".into(), prompt: 100, completion: 10, cached: 40 },
-            UsageRow { at_ms: 1_004_100, provider: "ds".into(), prompt: 7, completion: 3, cached: 0 },
+            UsageRow {
+                at_ms: 1_000_400,
+                provider: "chatgpt".into(),
+                model: String::new(),
+                prompt: 100,
+                completion: 10,
+                cached: 40,
+            },
+            UsageRow {
+                at_ms: 1_004_100,
+                provider: "ds".into(),
+                model: String::new(),
+                prompt: 7,
+                completion: 3,
+                cached: 0,
+            },
         ],
         changes: vec![ChangeRow {
             at_ms: 1_000_600,
@@ -149,7 +163,17 @@ fn derived_write_is_dropped_when_no_single_call_owns_it() {
     i.call_ms.insert("call_2".into(), 1_000_450);
     i.call_end_ms.insert("call_2".into(), 1_000_900);
     i.rows.push(MsgRow { role: "assistant".into(), at_ms: 1_000_950, body: json!({"id":"m9","source":{"kind":"model","provider_id":"chatgpt","model_id":"gpt-x"},"blocks":[{"type":"tool_use","call_id":"call_2","name":"run_code","input":{}}]}) });
-    i.usage.insert(1, UsageRow { at_ms: 1_000_950, provider: "chatgpt".into(), prompt: 5, completion: 2, cached: 0 });
+    i.usage.insert(
+        1,
+        UsageRow {
+            at_ms: 1_000_950,
+            provider: "chatgpt".into(),
+            model: String::new(),
+            prompt: 5,
+            completion: 2,
+            cached: 0,
+        },
+    );
     let v = build_atif(&i).unwrap();
     // Two run_code calls ran at that time: the owner is not certain, so the change is left out.
     assert!(v["steps"].as_array().unwrap().iter().all(|s| s["tool_calls"]
@@ -162,7 +186,14 @@ fn derived_write_is_dropped_when_no_single_call_owns_it() {
 #[test]
 fn usage_is_not_guessed_when_counts_differ() {
     let mut i = input();
-    i.usage.push(UsageRow { at_ms: 1_000_450, provider: "chatgpt".into(), prompt: 1, completion: 1, cached: 0 });
+    i.usage.push(UsageRow {
+        at_ms: 1_000_450,
+        provider: "chatgpt".into(),
+        model: String::new(),
+        prompt: 1,
+        completion: 1,
+        cached: 0,
+    });
     let v = build_atif(&i).unwrap();
     assert!(v["steps"][1].get("metrics").is_none());
     assert!(v["steps"][2].get("metrics").is_some());
@@ -428,11 +459,26 @@ fn unfinalized_turn_calls_are_rebuilt_from_events_and_carry_derived_writes() {
     );
     let (mut rows, mut cm, mut ce) = (Vec::new(), HashMap::new(), HashMap::new());
     let mut usage = vec![
-        UsageRow { at_ms: 1_000_090, provider: "chatgpt".into(), prompt: 700, completion: 40, cached: 500 },
-        UsageRow { at_ms: 900_000, provider: "chatgpt".into(), prompt: 1, completion: 1, cached: 0 },
+        UsageRow {
+            at_ms: 1_000_090,
+            provider: "chatgpt".into(),
+            model: "gpt-x".into(),
+            prompt: 700,
+            completion: 40,
+            cached: 500,
+        },
+        UsageRow {
+            at_ms: 900_000,
+            provider: "chatgpt".into(),
+            model: String::new(),
+            prompt: 1,
+            completion: 1,
+            cached: 0,
+        },
     ];
     synthesize_inflight(&db, "s", &[(0, i64::MAX)], &Default::default(), &mut rows, &mut cm, &mut ce, &mut usage)
         .unwrap();
+    assert!(rows.iter().any(|row| row.body["source"]["model_id"] == "gpt-x"));
     assert_eq!(usage.len(), 1, "claimed usage row is removed so finalized rows cannot reuse it");
     assert_eq!(rows.len(), 2);
     assert_eq!((cm["call_x"], ce["call_x"]), (1_000_100, 1_000_500));
