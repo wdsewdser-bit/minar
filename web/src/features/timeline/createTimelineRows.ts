@@ -194,7 +194,7 @@ function createNotices({ messages, owners, projection }: Order) {
     const map = new Map<string, Set<string>>();
     const ownerOf = owners();
     for (const m of messages()) {
-      if ((m.status !== "failed" && m.status !== "uncertain") || !m.failureReason) continue;
+      if ((m.status !== "failed" && m.status !== "uncertain" && m.status !== "partial") || !m.failureReason) continue;
       const owner = isTurnInput(m) ? m.message_id : ownerOf.get(m.message_id);
       if (!owner) continue;
       const reasons = map.get(owner) ?? new Set();

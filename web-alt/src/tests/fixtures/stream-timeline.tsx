@@ -38,7 +38,21 @@ function snapshot(part:string,tokens?:number,text=''){
 function commit(part:string,kind='reasoning'){
  event('message.part',{message_id:'a-live',kind,text:part,step_id:'step'},'r-live')
 }
-Object.assign(window,{streamMock:{snapshot,commit,tool(){
+function failedTurn(kind:string) {
+ const run='failure-'+kind
+ const user='u-'+kind, assistant='a-'+kind
+ event('input.enqueued',{input_id:'i-'+kind,message_id:user,text:'Failure test '+kind},run)
+ event('run.started',{input_ids:['i-'+kind],model:'mock'},run)
+ event('message.finalized',{message_id:user,role:'user',text:'Failure test '+kind,complete:true,finish:'stop'},run)
+ if(kind==='committed'){
+  event('tool.state',{call_id:'c-'+kind,name:'run_code',state:'completed',output:'File saved'},run)
+  event('message.finalized',{message_id:'t-'+kind,role:'tool',text:'File saved',complete:true,finish:'stop'},run)
+ }
+ const text=kind==='partial'?'Preserved partial model reply':'(The last turn failed and is not finished.)'
+ event('message.finalized',{message_id:assistant,role:'assistant',text,complete:false,finish:'partial'},run)
+ event('run.finished',{status:'failed',reason:'protocol error: Request blocked. (invalid_request_error) '+kind},run)
+}
+Object.assign(window,{streamMock:{snapshot,commit,failedTurn,tool(){
  event('tool.state',{call_id:'mock-tool',name:'read',state:'completed',output:'Synthetic result'},'r-live')
 },finish(){
  event('message.finalized',{message_id:'a-live',role:'assistant',text:'Done',reasoning},'r-live')

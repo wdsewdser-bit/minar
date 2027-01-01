@@ -409,6 +409,24 @@ try{
   await cdp.waitFor("document.querySelectorAll('[data-testid=math-block] .katex-display').length===2",5000,'two committed math blocks')
   const done=await cdp.evalJs("document.querySelector('[data-testid=turn-row-u-live]').innerText")
   assert.equal(done.split('End of reply.').length,2,'Final text duplicated or missing')
+  for(const kind of ['placeholder','partial','committed']){
+   await cdp.evalJs(`window.streamMock.failedTurn('${kind}')`)
+   const reason='protocol error: Request blocked. (invalid_request_error) '+kind
+   await cdp.waitFor(`document.querySelector('[data-testid=timeline-list]').innerText.includes(${JSON.stringify(reason)})`,4000,'failure outcome '+kind)
+   const failure=await cdp.evalJs(`(() => {
+    const matches=Array.from(document.querySelectorAll('[data-testid=message-outcome]')).filter(e=>e.innerText.includes(${JSON.stringify(reason)}));
+    const text=document.querySelector('[data-testid=timeline-list]').innerText;
+    return {outcomes:matches.length,occurrences:text.split(${JSON.stringify(reason)}).length-1,
+      placeholder:text.includes('The last turn failed and is not finished.'),
+      partial:text.includes('Preserved partial model reply'),
+      userOutcome:!!document.querySelector('[data-testid=user-row-u-${kind}] [data-testid=message-outcome]')}
+   })()`)
+   assert.equal(failure.outcomes,1,JSON.stringify(failure))
+   assert.equal(failure.occurrences,1,JSON.stringify(failure))
+   assert.equal(failure.placeholder,false,JSON.stringify(failure))
+   assert.equal(failure.userOutcome,kind==='placeholder',JSON.stringify(failure))
+   if(kind==='partial')assert.equal(failure.partial,true,JSON.stringify(failure))
+  }
   console.log('streaming regression verified at',width)
  }
  assert.deepEqual(errors,[])

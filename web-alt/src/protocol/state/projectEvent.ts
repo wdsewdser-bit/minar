@@ -26,21 +26,29 @@ function markRunResult(
   reason?: string,
 ): TimelineMessage[] {
   if (runId === undefined) return messages;
-  const hasReply = messages.some((m) => m.run_id === runId && m.role === "assistant" && m.text.trim().length > 0);
+  const hasReply = messages.some(
+    (m) => m.run_id === runId && m.role === "assistant" && (!!m.text.trim() || m.contentDeferred),
+  );
+  // A failed turn may already have committed tool results even without a visible answer.
+  // Do not present the original input as a retryable failed draft in that case.
+  const hasToolResult = messages.some((m) => m.run_id === runId && m.role === "tool" && m.finalized);
   if (status === "failed" && (blockerSummary(reason) || safetyBlockReason(reason))) {
     return messages.map((m) => (m.run_id === runId ? { ...m, status: undefined, failureReason: undefined } : m));
   }
   const failed = status === "failed" || status === "uncertain";
   let lastMessage: TimelineMessage | undefined;
+  let lastAssistant: TimelineMessage | undefined;
   let lastUser: TimelineMessage | undefined;
   if (failed) {
     for (const m of messages) {
       if (m.run_id !== runId || m.role === "system_notification" || !m.finalized) continue;
       if (!lastMessage || compareSeq(m.seq, lastMessage.seq) >= 0) lastMessage = m;
+      if (m.role === "assistant" && (!lastAssistant || compareSeq(m.seq, lastAssistant.seq) >= 0)) lastAssistant = m;
       if (m.role === "user" && (!lastUser || compareSeq(m.seq, lastUser.seq) >= 0)) lastUser = m;
     }
   }
-  const failureMessage = hasReply ? lastMessage : (lastUser ?? lastMessage);
+  const failureMessage =
+    hasReply || hasToolResult ? (lastAssistant ?? lastMessage) : (lastUser ?? lastAssistant ?? lastMessage);
   return messages.map((m) => {
     if (m.run_id !== runId) return m;
     if (failed && m !== failureMessage) {
@@ -245,10 +253,23 @@ function messageFinalized(next: SessionView, evt: DurableEvent, d: EventData): S
   // A user finalization commits the answer's context, not a new send time.
   const position = (role === "user" ? next.events.find((e) => humanInputId(e) === messageId) : undefined) ?? evt;
   const live = next.liveBlocks[messageId];
-  const text =
+  const rawText =
     typeof d.text === "string"
       ? d.text
       : (live?.text ?? (typeof d.content_ref === "string" ? `[ref:${d.content_ref}]` : ""));
+  // The runtime emits a reserved placeholder when no assistant text survived.
+  // It is a durable failure marker, not a reply. Only recognize incomplete
+  // assistant finalizations, never a successful model quoting the same words.
+  const failurePlaceholder =
+    role === "assistant" &&
+    d.complete === false &&
+    d.content_deferred !== true &&
+    d.origin !== "model" &&
+    (d.source as { kind?: string } | undefined)?.kind !== "model" &&
+    (d.finish === "partial" || d.finish === "cancelled" || d.finish === "error") &&
+    (rawText === "(The last turn failed and is not finished.)" ||
+      rawText === "(The last turn was cancelled and is not finished.)");
+  const text = failurePlaceholder ? "" : rawText;
   const restLive = { ...next.liveBlocks };
   delete restLive[messageId];
   const terminal = evt.run_id

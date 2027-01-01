@@ -730,7 +730,7 @@ function collectShownReasons(
 ): Map<string, Set<string>> {
   const shownReasons = new Map<string, Set<string>>()
   for (const m of ordered) {
-    if ((m.status !== 'failed' && m.status !== 'uncertain') || !m.failureReason) continue
+    if ((m.status !== 'failed' && m.status !== 'uncertain' && m.status !== 'partial') || !m.failureReason) continue
     const owner = isTurnInput(m) ? m.message_id : owners.get(m.message_id)
     if (!owner) continue
     const set = shownReasons.get(owner) ?? new Set<string>()

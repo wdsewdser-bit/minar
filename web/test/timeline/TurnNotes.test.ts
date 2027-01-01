@@ -363,3 +363,80 @@ test("the end of the quota is one note and does not stop background output", () 
   const pausedWithoutOutput = sessionHtml(MessageList, events.slice(0, 2).concat(events[6]!), null);
   assert.match(pausedWithoutOutput, /The earlier turn wrapped up because of the quota/);
 });
+
+test("assistant failure placeholder is not a reply and each failure is shown once", () => {
+  const reason = "protocol error: Request blocked. (invalid_request_error)";
+  const placeholder = "(The last turn failed and is not finished.)";
+  for (const [name, text] of [
+    ["empty", ""],
+    ["placeholder", placeholder],
+    ["real_partial", "Example partial text"],
+  ]) {
+    const events: DurableEvent[] = [
+      runEvent(1, "input.enqueued", { input_id: "i", message_id: "u", role: "user", text: "test" }, ""),
+      runEvent(2, "run.started", { input_ids: ["i"], model: "gpt-6.3-astra", thinking: "persistent" }),
+      runEvent(3, "message.finalized", { message_id: "u", role: "user", text: "test", complete: true, finish: "stop" }),
+      runEvent(4, "message.finalized", {
+        message_id: "a",
+        role: "assistant",
+        text,
+        complete: false,
+        finish: "partial",
+      }),
+      runEvent(5, "run.finished", { status: "failed", reason }),
+    ];
+    let state = createInitialState();
+    for (const event of events) state = reduceState(state, { type: "event.received", event });
+    const html = sessionHtml(MessageList, events, null);
+    const statuses = state.sessions.s.messages.filter((m) => m.failureReason).map((m) => m.role + "/" + m.status);
+    assert.deepEqual(statuses, [name === "real_partial" ? "assistant/partial" : "user/failed"], name);
+    assert.equal((html.match(/class="inline-alert"/g) ?? []).length, 1, name);
+    assert.doesNotMatch(html, /The last turn failed and is not finished/);
+    assert.equal(html.includes("Example partial text"), name === "real_partial");
+  }
+});
+
+test("a tool result committed before failure is not labelled an unanswered retryable user input", () => {
+  const reason = "protocol error: Request blocked. (invalid_request_error)";
+  const events: DurableEvent[] = [
+    runEvent(1, "input.enqueued", { input_id: "i", message_id: "u", role: "user", text: "test" }, ""),
+    runEvent(2, "run.started", { input_ids: ["i"] }),
+    runEvent(3, "message.finalized", { message_id: "u", role: "user", text: "test", complete: true, finish: "stop" }),
+    runEvent(4, "tool.state", { call_id: "c", name: "run_code", state: "completed", output: "Saved file" }),
+    runEvent(5, "message.finalized", {
+      message_id: "t",
+      role: "tool",
+      text: "Saved file",
+      complete: true,
+      finish: "stop",
+    }),
+    runEvent(6, "message.finalized", {
+      message_id: "a",
+      role: "assistant",
+      text: "(The last turn failed and is not finished.)",
+      complete: false,
+      finish: "partial",
+    }),
+    runEvent(7, "run.finished", { status: "failed", reason }),
+  ];
+  let state = createInitialState();
+  for (const event of events) state = reduceState(state, { type: "event.received", event });
+  assert.deepEqual(
+    state.sessions.s.messages.filter((m) => m.failureReason).map((m) => m.role + "/" + m.status),
+    ["assistant/failed"],
+  );
+  const html = sessionHtml(MessageList, events, null);
+  assert.equal((html.match(/class="inline-alert"/g) ?? []).length, 1);
+  assert.match(html, /Saved file/);
+});
+
+test("a successful answer may literally quote the reserved failure sentence", () => {
+  const text = "(The last turn failed and is not finished.)";
+  const events = [
+    runEvent(1, "message.finalized", { message_id: "a", role: "assistant", text, complete: true, finish: "stop" }),
+    runEvent(2, "run.finished", { status: "succeeded" }),
+  ];
+  let state = createInitialState();
+  for (const event of events) state = reduceState(state, { type: "event.received", event });
+  assert.equal(state.sessions.s.messages.find((m) => m.message_id === "a")?.text, text);
+});
