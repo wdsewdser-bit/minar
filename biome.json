@@ -13,7 +13,8 @@
       "crates/**/*.cjs",
       "!**/fixtures",
       "!**/package-lock.json",
-      "!web/public"
+      "!web/public",
+      "!!web-alt"
     ]
   },
   "formatter": { "indentStyle": "space", "indentWidth": 2, "lineWidth": 120, "lineEnding": "lf" },

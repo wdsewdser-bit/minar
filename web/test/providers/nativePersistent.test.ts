@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { normalizeTarget, sessionThinkingChoices, thinkingChoices, tierThinkingChoices } from "../../src/features/providers/providerStatus.ts";
+import {
+  normalizeTarget,
+  sessionThinkingChoices,
+  thinkingChoices,
+  tierThinkingChoices,
+} from "../../src/features/providers/providerStatus.ts";
 import type { ProviderStatus } from "../../src/rpc/wire.ts";
 import { provider } from "../helpers/provider.ts";
 
@@ -31,14 +36,20 @@ test("native Persistent is added alongside Max only on the verified subscription
 
 test("explicit tier primary normalization keeps Persistent only on verified native Astra", () => {
   const target = { provider_id: "chatgpt", model_id: model, default_thinking: "persistent" as const };
-  const modern = { ...base, thinking_capabilities: {
-    [model]: { ...base.thinking_capabilities[model], native_persistent_tier: true },
-  } };
+  const modern = {
+    ...base,
+    thinking_capabilities: {
+      [model]: { ...base.thinking_capabilities[model], native_persistent_tier: true },
+    },
+  };
   assert.equal(normalizeTarget(target, provider(modern), undefined, true).default_thinking, "persistent");
   assert.notEqual(normalizeTarget(target, provider(base), undefined, true).default_thinking, "persistent");
   assert.ok(sessionThinkingChoices(provider(base), model).includes("persistent"));
   assert.ok(!tierThinkingChoices(provider(base), model).includes("persistent"));
   assert.ok(tierThinkingChoices(provider(modern), model).includes("persistent"));
   assert.notEqual(normalizeTarget(target, provider(base)).default_thinking, "persistent");
-  assert.notEqual(normalizeTarget(target, provider({ ...base, available: false }), undefined, true).default_thinking, "persistent");
+  assert.notEqual(
+    normalizeTarget(target, provider({ ...base, available: false }), undefined, true).default_thinking,
+    "persistent",
+  );
 });

@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/operations/usage-reference-prices.md)
+
 # Usage reference prices
 
 Catalog snapshot: 2027-01-01. These estimates measure equivalent token usage,

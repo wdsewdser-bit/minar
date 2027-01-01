@@ -232,7 +232,12 @@ export function displayTarget(t: TierBindingTarget, p?: ProviderStatus): TierBin
   return p && modelChoices(p).includes(base) ? { ...t, model_id: base } : t;
 }
 
-export function normalizeTarget(t: TierBindingTarget, p?: ProviderStatus, pool?: ModelPoolItem[], allowPersistentTier = false): TierBindingTarget {
+export function normalizeTarget(
+  t: TierBindingTarget,
+  p?: ProviderStatus,
+  pool?: ModelPoolItem[],
+  allowPersistentTier = false,
+): TierBindingTarget {
   const display = displayTarget(t, p);
   const model = display.model_id;
   const cap = resolvedCapability(p, model);

@@ -1,4 +1,4 @@
-<!-- source: docs/configuration.md 673298bc3264 -->
+<!-- source: docs/configuration.md fd03867247e8 -->
 
 [English](../configuration.md)
 
@@ -63,7 +63,7 @@
 | `text_pictures`<br>`大段文字画成图片` | 把大段工具结果和换窗概要画成图片。Claude 看图的花费不到文字的一半，GPT 约为三分之二；Gemini 每张图价格固定，所以只画长文本。容易看错的部分仍附文字，满屏数字的结果保持文字。结果约 600 token 起才画，给 Claude 从约 200 token 起；不到 600 token 又带长哈希的保持文字。每个能收图的通道都生效，接口拒收图片时自动改发文字 |
 | `program_pictures`<br>`写过的程序也画成图片` | 实验选项，默认关；目前在长任务里还没测出明显省钱。开启 `text_pictures` 时，所选模型写给 `run_code` 的 5,000 个字符以上的程序也会在下一次请求读到它之前画成图片，放在运行输出的上方；历史里保留文字。结果出错的程序保持文字。Claude 订阅（Agent SDK）通道需要开启轮内换窗；交互式 Claude CLI、其命令行备用通道、Codex 和 AGY 自己保存历史，保持原样 |
 | `handoff_pictures`<br>`压缩上下文交接包` | 独立实验选项，默认关，从下一次换窗开始生效。支持用户图片输入的所选模型更便宜时用图片读取历史经验、已完成任务详情和旧操作；活动任务、决定、长期约束、下一步、精确文件锚点及易混数字比较保留文字。旧键名可由精确 `ledger_read` 的 `stored_keys` 字段搜索，所有原始键和值仍在。原始交接记录保留；不支持图片、找不到精确查询工具或省不下时保持文字。已压缩的当前窗口不因关闭选项而改变布局 |
-| `text_picture_models`<br>`使用图片的模型` | `text_pictures` 对哪些模型生效，默认 `claude-opus-5-6` 和 `claude-sonnet-5-6`。其他模型看图可能串行、认错数字 |
+| `text_picture_models`<br>`使用图片的模型` | `text_pictures` 和 `handoff_pictures` 对哪些模型生效，默认 `claude-opus-5-6` 和 `claude-sonnet-5-6`。其他模型看图可能串行、认错数字 |
 | `text_picture_styles`<br>`图片的画法` | 每个模型的图片怎么画，例如 `{"claude-opus-5-6": "compact"}`。`roomy`（宽松）的行距是 16 像素，GPT 需要它，图比 `standard`（标准）大 15%；`proportional`（比例字体）让每个字母只占自己需要的宽度，图小 7%，Opus 和 Sonnet 看得差不多准；`ditto`（省略相同行首）在此基础上，把连续几行相同的开头只画一次，图小 11%，搜索结果最多小 41%，目前只有 Opus 测过；`condensed`（窄字母）连数字和标点也画窄，图小 24%，目前只有 Opus 测过；`compact`（紧凑）的字更窄，图小 8%，适合 Sonnet，但 Opus 和 GPT 看错的行约多一倍（[对照](benchmarks/README.md#选哪种画法)）。没有单独设置的模型，GPT 用 `roomy`，其他用 `standard` |
 
 ## `config.json`

@@ -72,11 +72,15 @@ test("program picture rewrite after handoff resumes the new native session with 
       if (op === "prepare" && native === "old-native")
         return { switch: true, old: native, token: "switch", limit_tokens: 10000, prompt: "Fresh handoff" };
       if (op === "commit") return { committed: true };
-      if (op === "draw_programs") return { programs: [{ id: "one", blocks: [label, pixel] }], note: NOTE, rules: "Rules" };
+      if (op === "draw_programs")
+        return { programs: [{ id: "one", blocks: [label, pixel] }], note: NOTE, rules: "Rules" };
       return { switch: false };
     },
   });
-  assert.deepEqual(seen.calls.map((call) => call.systemPrompt), [systemPrompt, candidateSystemPrompt, candidateSystemPrompt]);
+  assert.deepEqual(
+    seen.calls.map((call) => call.systemPrompt),
+    [systemPrompt, candidateSystemPrompt, candidateSystemPrompt],
+  );
   assert.equal(seen.calls[2].resume, "new-native");
   assert.equal(seen.toolRuns, 2);
   assert.ok(seen.text.includes(NOTE));

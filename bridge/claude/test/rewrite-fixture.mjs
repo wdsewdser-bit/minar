@@ -72,7 +72,11 @@ export async function runBatch(t, options) {
     if (afterHandoff && index === 1) {
       message.content = [{ type: "tool_use", id: "handoff-tool", name: RUN, input: {} }];
       yield { type: "assistant", session_id, uuid: "a-handoff", message };
-      yield { type: "user", session_id, message: { content: [{ type: "tool_result", tool_use_id: "handoff-tool", content: "action complete" }] } };
+      yield {
+        type: "user",
+        session_id,
+        message: { content: [{ type: "tool_result", tool_use_id: "handoff-tool", content: "action complete" }] },
+      };
       seen.toolRuns++;
       assert.equal((await query.options.hooks.PostToolBatch[0].hooks[0]({ session_id })).continue, false);
       return yield { ...done, stop_reason: "tool_use" };

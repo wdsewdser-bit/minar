@@ -1128,7 +1128,7 @@ for await (const line of readline.createInterface({{input:process.stdin}})) {{
         .registry
         .mcp_set(
             &f.admin,
-            json!({"config":{"servers":{"anode":{
+            json!({"config":{"eager_tool_definitions":true,"servers":{"anode":{
                 "enabled":true,"command":"node","args":[seat],"timeout_secs":10
             }}}}),
         )

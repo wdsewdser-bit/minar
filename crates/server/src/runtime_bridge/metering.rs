@@ -694,7 +694,7 @@ mod active_cache_tests {
         let bare_server = crate::Server::new(f.service.store.clone(), allowlist.clone()).unwrap();
         let bare_health = crate::rpc::dispatch(&bare_server, &f.admin, "system.health", json!({})).await.unwrap();
         assert_eq!(bare_health["ok"], true);
-        assert_eq!(bare_health["database"]["schema_version"], 35);
+        assert_eq!(bare_health["database"]["schema_version"], 36);
         assert_eq!(bare_health["database"]["read_pool_size"], 8);
         assert!(bare_health["database"]["db_bytes"].as_u64().unwrap() > 0);
         assert_eq!(bare_health["hot_deploy_ready"], true);
@@ -702,7 +702,7 @@ mod active_cache_tests {
         let server = crate::Server::new(f.service.store.clone(), allowlist).unwrap().with_runtime(f.service.clone());
         let health = crate::rpc::dispatch(&server, &f.admin, "system.health", json!({})).await.unwrap();
         assert_eq!(health["ok"], true);
-        assert_eq!(health["database"]["schema_version"], 35);
+        assert_eq!(health["database"]["schema_version"], 36);
         assert_eq!(health["database"]["read_pool_size"], 8);
         assert!(health["database"]["db_bytes"].as_u64().unwrap() > 0);
         assert_eq!(health["hot_deploy_ready"], true);

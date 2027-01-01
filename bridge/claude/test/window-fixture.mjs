@@ -127,7 +127,8 @@ function windowPlan(options, seen, { op, native }) {
     if (exhausted) return { switch: false, budget_exhausted: true };
   }
   return {
-    switch: op === "prepare_auto" || native === "old-native" || (options.secondCandidateFailure && native === "new-native"),
+    switch:
+      op === "prepare_auto" || native === "old-native" || (options.secondCandidateFailure && native === "new-native"),
     token: options.secondCandidateFailure && native === "new-native" ? "proposal-2" : "proposal-1",
     old: options.secondCandidateFailure && native === "new-native" ? "new-native" : "old-native",
     limit_tokens: options.limit,
@@ -143,15 +144,33 @@ const firstContent = async (prompt) => (await prompt[Symbol.asyncIterator]().nex
 async function* scriptedClaude(options, seen, query) {
   const { automatic, continues, retryHard, teamText } = options;
   const index = seen.calls.push(query.options);
-  const fresh = options.secondCandidateFailure ? index === 2 || index === 3 : continues ? index === 1 : automatic || index === 2 || index === 4;
-  const session_id = options.secondCandidateFailure && index > 1 ? (index === 3 ? "rejected-native" : "new-native") : fresh ? "new-native" : "old-native";
+  const fresh = options.secondCandidateFailure
+    ? index === 2 || index === 3
+    : continues
+      ? index === 1
+      : automatic || index === 2 || index === 4;
+  const session_id =
+    options.secondCandidateFailure && index > 1
+      ? index === 3
+        ? "rejected-native"
+        : "new-native"
+      : fresh
+        ? "new-native"
+        : "old-native";
   if (fresh) await takeFirstPrompt(options, seen, query.prompt);
   else if (options.inputPrompt) seen.ordinaryPrompts.push(await firstContent(query.prompt));
-  if ((options.failCandidate && (automatic || index === (continues ? 1 : 2))) || (options.secondCandidateFailure && index === 3)) throw Error("candidate startup failed");
+  if (
+    (options.failCandidate && (automatic || index === (continues ? 1 : 2))) ||
+    (options.secondCandidateFailure && index === 3)
+  )
+    throw Error("candidate startup failed");
 
   yield { type: "system", subtype: "init", session_id };
   if (fresh && options.earlyTool) seen.earlyTool = askForTool(seen, query, session_id);
-  const usesTool = !automatic && !continues && (index === 1 || (index === 3 && retryHard) || (options.secondCandidateFailure && index === 2));
+  const usesTool =
+    !automatic &&
+    !continues &&
+    (index === 1 || (index === 3 && retryHard) || (options.secondCandidateFailure && index === 2));
   const message = {
     id: "model-" + index,
     model: "claude-haiku-5-5",
@@ -332,7 +351,10 @@ export async function exercise(changes) {
     count((e) => e.event === "stream_message" && e.data.type === "result"),
     1,
   );
-  assert.equal(run.toolRuns, options.automatic || options.continues ? 0 : options.retryHard || options.secondCandidateFailure ? 2 : 1);
+  assert.equal(
+    run.toolRuns,
+    options.automatic || options.continues ? 0 : options.retryHard || options.secondCandidateFailure ? 2 : 1,
+  );
   return run;
 }
 

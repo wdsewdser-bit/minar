@@ -39,7 +39,8 @@ export function ModelChoice(props: {
   const selected = () => props.providers.find((p) => p.provider_id === props.target.provider_id);
   const models = () => providerModels(selected(), props.pool);
   const target = () => displayTarget(props.target, selected());
-  const levels = () => (props.allowPersistentTier ? tierThinkingChoices : thinkingChoices)(selected(), target().model_id, props.pool);
+  const levels = () =>
+    (props.allowPersistentTier ? tierThinkingChoices : thinkingChoices)(selected(), target().model_id, props.pool);
   const unverified = () => !!target().model_id && !models().includes(target().model_id);
   const remembered = new Map<string, TierBindingTarget>();
   const inherited = () => !!props.inherit && !props.target.model_id;
@@ -215,7 +216,12 @@ export function ModelChoice(props: {
                 disabled={props.disabled}
                 onChange={(e) =>
                   props.onChange(
-                    normalizeTarget({ ...props.target, model_id: e.currentTarget.value }, selected(), props.pool, props.allowPersistentTier),
+                    normalizeTarget(
+                      { ...props.target, model_id: e.currentTarget.value },
+                      selected(),
+                      props.pool,
+                      props.allowPersistentTier,
+                    ),
                   )
                 }
               />

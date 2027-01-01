@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/operations/alternate-ui-functional-audit.md)
+
 # Alternate WebUI functional audit
 
 > Historical snapshot of the initial import, not the current alternate UI. The follow-up integration restores the shared stock settings, native model/account controls, ledger grouping and chat preferences inside the alternate shell; see [current integration notes](../../web-alt/INTEGRATION.md).

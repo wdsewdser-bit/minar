@@ -65,18 +65,39 @@ test("the model list shows the enabled models of the pool and marks a saved one 
 test("only a primary tier picker offers verified Persistent", (t) => {
   stubPage(t);
   const model = "gpt-6.3-astra";
-  for (const [allowed, modern] of [[false,true],[true,false],[true,true]]) {
+  for (const [allowed, modern] of [
+    [false, true],
+    [true, false],
+    [true, true],
+  ]) {
     const p = provider({
-      provider_id: "chatgpt", kind: "chatgpt", available: true, models: [model],
-      thinking_capabilities: { [model]: { effort_levels: ["medium", "max"], native_persistent: true,
-        ...(modern ? { native_persistent_tier: true } : {}) } },
+      provider_id: "chatgpt",
+      kind: "chatgpt",
+      available: true,
+      models: [model],
+      thinking_capabilities: {
+        [model]: {
+          effort_levels: ["medium", "max"],
+          native_persistent: true,
+          ...(modern ? { native_persistent_tier: true } : {}),
+        },
+      },
     });
     const mounted = mountWith(nodes, ModelChoice, {
-      target: { provider_id:"chatgpt",model_id:model,default_thinking:"medium" },
-      providers:[p], allowPersistentTier:allowed, onChange() {}, onConfigure() {}, onRecheck:async()=>{},
+      target: { provider_id: "chatgpt", model_id: model, default_thinking: "medium" },
+      providers: [p],
+      allowPersistentTier: allowed,
+      onChange() {},
+      onConfigure() {},
+      onRecheck: async () => {},
     });
     t.after(mounted.dispose);
-    click(labelled(mounted.root,"Thinking effort"));
-    assert.equal(options(mounted.root).map(textOf).some((s)=>s.includes("Persistent")),allowed && modern);
+    click(labelled(mounted.root, "Thinking effort"));
+    assert.equal(
+      options(mounted.root)
+        .map(textOf)
+        .some((s) => s.includes("Persistent")),
+      allowed && modern,
+    );
   }
 });

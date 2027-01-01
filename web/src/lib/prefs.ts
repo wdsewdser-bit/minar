@@ -1,5 +1,5 @@
 import { createSignal } from "solid-js";
-import { LANGUAGES, language, type Language, t } from "../i18n/translate.ts";
+import { LANGUAGES, type Language, language, t } from "../i18n/translate.ts";
 import { storedSignal } from "./stored.ts";
 
 const THEMES = ["dark", "light", "charcoal", "system"] as const;

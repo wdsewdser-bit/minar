@@ -1,3 +1,5 @@
+[简体中文](../zh-CN/operations/offline-tokenizers.md)
+
 # Offline text tokenizers
 
 Minar uses provider-reported usage whenever it is available. Local token counts are estimates for context presentation, not measured provider input, quota deductions, or currency costs. A correctly mapped tokenizer can count a **plain text string**; serialized tool calls, message wrappers, images, hidden thinking, and service-added tokens may still differ. Generic estimates and existing compression/rollover gates are unchanged.

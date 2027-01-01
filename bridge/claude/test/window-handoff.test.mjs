@@ -86,11 +86,14 @@ test("after A-to-B commits, a rejected B-to-C resumes B with B's prefix and no r
   const systemPrompt = "Standing rules\n\nOLD_TOWER";
   const candidateSystemPrompt = "Standing rules";
   const { calls, ops, summary, toolRuns } = await exercise({
-    systemPrompt, candidateSystemPrompt, secondCandidateFailure: true,
+    systemPrompt,
+    candidateSystemPrompt,
+    secondCandidateFailure: true,
   });
-  assert.deepEqual(calls.map((call) => call.systemPrompt), [
-    systemPrompt, candidateSystemPrompt, candidateSystemPrompt, candidateSystemPrompt,
-  ]);
+  assert.deepEqual(
+    calls.map((call) => call.systemPrompt),
+    [systemPrompt, candidateSystemPrompt, candidateSystemPrompt, candidateSystemPrompt],
+  );
   assert.equal(calls[3].resume, "new-native");
   assert.equal(summary.session_id, "new-native");
   assert.equal(toolRuns, 2);

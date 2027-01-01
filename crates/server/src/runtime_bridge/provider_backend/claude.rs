@@ -394,31 +394,6 @@ fn handoff_system_prompt(layers: &[String]) -> Option<String> {
     Some(standing.join("\n\n"))
 }
 
-#[cfg(test)]
-mod handoff_system_tests {
-    use super::handoff_system_prompt;
-
-    #[test]
-    fn fresh_candidate_replaces_only_structured_tower() {
-        let layers = [
-            "[Layer 1: rules]\nkeep",
-            "[Layer 2: project]\n[L3.1 example inside project instructions]",
-            "[L3.1 old tower]\nOLD_HISTORY",
-            "Extra standing rules",
-        ]
-        .map(str::to_owned);
-        assert_eq!(
-            handoff_system_prompt(&layers).unwrap(),
-            [&layers[0], &layers[1], &layers[3]].map(String::as_str).join("\n\n")
-        );
-        assert!(handoff_system_prompt(&[layers.join("\n\n")]).is_none());
-        assert_eq!(
-            handoff_system_prompt(&[layers[0].clone(), layers[1].clone(), layers[3].clone()]).unwrap(),
-            [&layers[0], &layers[1], &layers[3]].map(String::as_str).join("\n\n")
-        );
-    }
-}
-
 /// A window that was handed over keeps the system prompt it was opened with, whatever Harness would write now.
 fn keep_opening_prompt(
     step: &Step,
@@ -505,4 +480,29 @@ async fn turn_options(
     options.mcp_env = Some(mcp_env);
     options.restore_session_id = course.resumed().map(str::to_owned);
     Ok(options)
+}
+
+#[cfg(test)]
+mod handoff_system_tests {
+    use super::handoff_system_prompt;
+
+    #[test]
+    fn fresh_candidate_replaces_only_structured_tower() {
+        let layers = [
+            "[Layer 1: rules]\nkeep",
+            "[Layer 2: project]\n[L3.1 example inside project instructions]",
+            "[L3.1 old tower]\nOLD_HISTORY",
+            "Extra standing rules",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            handoff_system_prompt(&layers).unwrap(),
+            [&layers[0], &layers[1], &layers[3]].map(String::as_str).join("\n\n")
+        );
+        assert!(handoff_system_prompt(&[layers.join("\n\n")]).is_none());
+        assert_eq!(
+            handoff_system_prompt(&[layers[0].clone(), layers[1].clone(), layers[3].clone()]).unwrap(),
+            [&layers[0], &layers[1], &layers[3]].map(String::as_str).join("\n\n")
+        );
+    }
 }

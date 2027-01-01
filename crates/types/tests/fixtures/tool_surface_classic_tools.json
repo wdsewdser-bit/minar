@@ -254,7 +254,8 @@
               "medium",
               "high",
               "xhigh",
-              "max"
+              "max",
+              "persistent"
             ],
             "type": "string"
           },
