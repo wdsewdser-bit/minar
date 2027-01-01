@@ -9,7 +9,9 @@ use harness_types::{
 use serde_json::{json, Value};
 
 use super::freeform::arguments_of;
-use crate::stream::{classify_inband_error, is_stuck, labelled_error_message, SseEvent, SseEventDecoder};
+use crate::stream::{
+    classify_inband_error, is_stuck, labelled_error_message, SseEvent, SseEventDecoder, RESPONSES_EARLY_EOF,
+};
 
 /// What the model writes for a call.
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +61,10 @@ pub struct ResponsesStreamDecoder {
     emitted_calls: Vec<(Option<u64>, CallId)>,
     refusals: BTreeMap<(u64, u64), String>,
     saw_terminal_event: bool,
+    // Only a positively identified, empty in-progress lifecycle snapshot permits an opening retry.
+    saw_empty_created: bool,
+    saw_other_frame: bool,
+    frames: u64,
     requested_service_tier: Option<String>,
     // The subscription adapter and compatible servers do not have the prices of the API.
     pub(crate) read_openai_cache_writes: bool,
@@ -73,6 +79,9 @@ impl ResponsesStreamDecoder {
             emitted_calls: Vec::new(),
             refusals: BTreeMap::new(),
             saw_terminal_event: false,
+            saw_empty_created: false,
+            saw_other_frame: false,
+            frames: 0,
             requested_service_tier: None,
             read_openai_cache_writes: false,
         }
@@ -296,12 +305,36 @@ impl ResponsesStreamDecoder {
 impl SseEventDecoder for ResponsesStreamDecoder {
     fn on_sse_event(&mut self, event: SseEvent) -> Result<Vec<ModelEvent>, ProviderError> {
         let data = event.data.trim();
-        if data.is_empty() || data == "[DONE]" {
+        if data.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.frames = self.frames.saturating_add(1);
+        if data == "[DONE]" {
+            // A bare terminator is not confirmation of successful completion, nor a safe opening retry.
+            self.saw_other_frame = true;
             return Ok(Vec::new());
         }
         let val: Value = serde_json::from_str(data)
             .map_err(|err| ProviderError::Protocol { message: format!("invalid OpenAI Responses SSE JSON: {err}") })?;
         let kind = val["type"].as_str().or(event.event.as_deref()).unwrap_or("");
+        // The upstream may have emitted tool/answer content even if this decoder did not
+        // expose it to the actor. Treat unrecognised or contradictory frames conservatively.
+        let response = &val["response"];
+        let empty_lifecycle = matches!(kind, "response.created" | "response.in_progress")
+            && event.event.as_deref().is_none_or(|name| name == kind)
+            && response["id"].as_str().is_some_and(|id| !id.is_empty())
+            && response["status"] == "in_progress"
+            && response["output"].as_array().is_some_and(Vec::is_empty)
+            && response["error"].is_null()
+            && response["incomplete_details"].is_null()
+            && response["usage"].is_null()
+            && val["error"].is_null()
+            && self.observed_id.as_deref().is_none_or(|id| response["id"].as_str() == Some(id));
+        if empty_lifecycle && kind == "response.created" {
+            self.saw_empty_created = true;
+        } else if !empty_lifecycle || !self.saw_empty_created {
+            self.saw_other_frame = true;
+        }
         let part = (val["output_index"].as_u64().unwrap_or(0), val["content_index"].as_u64().unwrap_or(0));
         let delta = || val["delta"].as_str().filter(|text| !text.is_empty()).map(str::to_owned);
         let mut out = Vec::new();
@@ -358,8 +391,16 @@ impl SseEventDecoder for ResponsesStreamDecoder {
         if self.saw_terminal_event {
             return Ok(Vec::new());
         }
+        if self.saw_empty_created && !self.saw_other_frame {
+            // No reply, reasoning, tool-call item, unknown frame or terminal error was observed.
+            // The shared opening retry budget permits at most one repeat of this wire request.
+            return Err(ProviderError::Transport { message: RESPONSES_EARLY_EOF.to_owned(), retryable: true });
+        }
         Err(ProviderError::Protocol {
-            message: "OpenAI Responses SSE stream ended prematurely before response.completed".to_owned(),
+            message: format!(
+                "OpenAI Responses SSE stream ended prematurely before response.completed ({} frames; reply state unconfirmed; not replayed)",
+                self.frames
+            ),
         })
     }
 }

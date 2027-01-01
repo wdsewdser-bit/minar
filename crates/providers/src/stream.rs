@@ -17,7 +17,9 @@ pub use decode::{
 pub use errors::classify_http_failure;
 pub(crate) use errors::{classify_inband_error, is_retryable, labelled_error_message};
 pub(crate) use opening::{commits_output, is_idle_timeout, open_model_stream, open_model_stream_with_opener};
-pub(crate) use retry::{current_retry_observer, notify_retry, post_within_budget, SharedRetryBudget};
+pub(crate) use retry::{
+    current_retry_observer, notify_retry, post_within_budget, SharedRetryBudget, RESPONSES_EARLY_EOF,
+};
 pub use retry::{
     with_retry_observer, RetryBudget, RetryNotice, RetryObserver, RetryPolicy, MAX_HEADER_TIMEOUT_RETRY_TOTAL,
 };

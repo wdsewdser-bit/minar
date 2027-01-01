@@ -60,6 +60,11 @@ impl RetryPolicy {
 /// Total time budget for retrying response-header timeouts.
 pub const MAX_HEADER_TIMEOUT_RETRY_TOTAL: Duration = DEFAULT_RESPONSE_HEADER_TIMEOUT;
 
+/// An accepted Responses stream closed while it had supplied only empty lifecycle frames.
+/// This is an opening failure, not a terminal provider rejection. Limit it to one retry.
+pub(crate) const RESPONSES_EARLY_EOF: &str =
+    "OpenAI Responses connection ended before model output or response.completed";
+
 /// Notification emitted before sleeping for a provider retry attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetryNotice {
@@ -142,14 +147,19 @@ impl RetryBudget {
         if !retryable {
             return Err(err);
         }
-        if self.attempt >= self.policy.max_retries {
+        let limit = if matches!(&err, ProviderError::Transport { message, .. } if message == RESPONSES_EARLY_EOF) {
+            self.policy.max_retries.min(1)
+        } else {
+            self.policy.max_retries
+        };
+        if self.attempt >= limit {
             return Err(self.used_up(err));
         }
         let delay = self.policy.delay_for_attempt(self.attempt, retry_after_ms);
         self.attempt += 1;
         let notice = RetryNotice {
             attempt: self.attempt,
-            max_retries: self.policy.max_retries,
+            max_retries: limit,
             delay_ms: whole_millis(delay),
             reason: retry_reason(&err),
         };

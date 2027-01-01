@@ -469,3 +469,39 @@ async fn cancellation_wakes_during_retry_backoff_immediately() {
         .expect("cancellation must wake the 30 s backoff promptly");
     assert!(matches!(res, Some(Err(ProviderError::Cancelled))), "{res:?}");
 }
+
+#[tokio::test]
+async fn responses_keeper_retries_only_the_empty_opening_once() {
+    let decoder =
+        NativeDecoderSpec::Responses { quota_bucket_id: "relay:test".into(), read_openai_cache_writes: false };
+    let created = sse(json!({"type":"response.created","response":{
+        "id":"fixture","status":"in_progress","output":[],"usage":null
+    }}));
+    let done = sse(json!({"type":"response.completed","response":{"status":"completed","id":"fixture","output":[]}}));
+    let text = sse(json!({"type":"response.output_text.delta","delta":"reply"}));
+    let call = sse(
+        json!({"type":"response.output_item.added","item":{"type":"function_call","call_id":"c","name":"run_code"}}),
+    );
+    let rejection = sse(
+        json!({"type":"response.failed","response":{"error":{"code":"invalid_request_error","message":"Request blocked."}}}),
+    );
+    for (bodies, budget, count, success) in [
+        (vec![vec![created.clone()], vec![done.clone()]], 4, 2, true),
+        (vec![vec![created.clone()]], 4, 2, false),
+        (vec![vec![created.clone(), text.clone()]], 4, 1, false),
+        (vec![vec![created.clone(), call]], 4, 1, false),
+        (vec![vec![created.clone(), rejection]], 4, 1, false),
+        (vec![vec![created.clone()]], 0, 1, false),
+    ] {
+        let (attempts, transport) = scripted_bodies(bodies);
+        let (events, notices) = collect_with_retries(transport, decoder.clone(), budget).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), count);
+        assert_eq!(notices.len(), count as usize - 1);
+        if let Some(notice) = notices.first() {
+            assert_eq!(notice.max_retries, 1);
+        }
+        assert_eq!(events.iter().any(|e| matches!(e, Ok(ModelEvent::Finished { .. }))), success);
+        assert_eq!(events.iter().any(Result::is_err), !success);
+        assert!(!events.iter().any(|e| matches!(e, Ok(ModelEvent::ToolCall { .. }))));
+    }
+}

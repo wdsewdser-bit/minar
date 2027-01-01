@@ -255,3 +255,111 @@ fn an_answer_that_says_little_about_its_end() {
     let error = decode(&[json!({"type": "error", "error": {"type": "strange_error", "message": "m"}})]).unwrap_err();
     assert!(error.to_string().contains("strange_error"), "{error}");
 }
+
+fn empty_responses_creation() -> Value {
+    json!({"type":"response.created", "response":{
+        "id":"resp_fixture", "status":"in_progress", "output":[], "error":null,
+        "incomplete_details":null, "usage":null
+    }})
+}
+
+#[test]
+fn premature_responses_eof_is_retryable_only_for_confirmed_empty_lifecycle() {
+    let created = empty_responses_creation();
+    let feed = |decoder: &mut ResponsesStreamDecoder, value: Value| {
+        decoder.on_sse_event(SseEvent { event: None, data: value.to_string(), id: None, retry_ms: None })
+    };
+    let mut decoder = ResponsesStreamDecoder::new("fixture".into());
+    assert!(feed(&mut decoder, created.clone()).unwrap().is_empty());
+    assert!(matches!(decoder.on_eof(), Err(ProviderError::Transport { retryable: true, .. })));
+
+    for event in [
+        json!({"type":"response.output_item.added","item":{"type":"function_call","id":"tool1","call_id":"c","name":"run_code"}}),
+        json!({"type":"response.output_text.delta","delta":"reply"}),
+        json!({"type":"response.reasoning_summary_text.delta","delta":"summary"}),
+        json!({"type":"response.refusal.delta","delta":"refused"}),
+        json!({"type":"response.mystery"}),
+        json!({"type":"response.in_progress","response":{"id":"resp_other","status":"in_progress","output":[]}}),
+    ] {
+        let mut decoder = ResponsesStreamDecoder::new("fixture".into());
+        feed(&mut decoder, created.clone()).unwrap();
+        feed(&mut decoder, event).unwrap();
+        assert!(matches!(decoder.on_eof(), Err(ProviderError::Protocol { .. })));
+    }
+    let mut decoder = ResponsesStreamDecoder::new("fixture".into());
+    feed(&mut decoder, created.clone()).unwrap();
+    decoder.on_sse_event(SseEvent { event: None, data: "[DONE]".into(), id: None, retry_ms: None }).unwrap();
+    assert!(matches!(decoder.on_eof(), Err(ProviderError::Protocol { .. })));
+
+    for event in [
+        json!({"type":"response.created","response":{"id":"r","status":"in_progress","output":[{"type":"message"}]}}),
+        json!({"type":"response.created","response":{"id":"r","status":"failed","output":[]}}),
+        json!({"type":"response.created","response":{"id":"r","status":"in_progress"}}),
+    ] {
+        let mut decoder = ResponsesStreamDecoder::new("fixture".into());
+        feed(&mut decoder, event).unwrap();
+        assert!(matches!(decoder.on_eof(), Err(ProviderError::Protocol { .. })));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn responses_early_eof_retries_one_wire_request_without_replaying_output_or_rejections() {
+    use crate::conversation::request;
+    use crate::fake_transport::{answer, FakeTransport};
+    use crate::RequestProvider;
+    use harness_types::ThinkingLevel;
+    let frame = |value: &Value| format!("data: {value}\n\n");
+    let created = frame(&empty_responses_creation());
+    let complete = frame(&json!({"type":"response.completed","response":{"status":"completed","output":[]}}));
+    let tool = frame(
+        &json!({"type":"response.output_item.added","item":{"type":"custom_tool_call","id":"t","name":"run_code","input":"partial"}}),
+    );
+    let text = frame(&json!({"type":"response.output_text.delta","delta":"already shown"}));
+    let rejected = frame(
+        &json!({"type":"response.failed","response":{"error":{"code":"invalid_request_error","message":"Request blocked."}}}),
+    );
+    for (name, bodies, effort, expected_requests, succeeds) in [
+        ("recover", vec![created.clone(), complete.clone()], ThinkingLevel::Max, 2, true),
+        ("bounded", vec![created.clone(), created.clone()], ThinkingLevel::Max, 2, false),
+        ("partial text", vec![format!("{created}{text}")], ThinkingLevel::Max, 1, false),
+        ("partial tool", vec![format!("{created}{tool}")], ThinkingLevel::Max, 1, false),
+        ("explicit rejection", vec![format!("{created}{rejected}")], ThinkingLevel::Max, 1, false),
+        ("persistent", vec![created.clone()], ThinkingLevel::Persistent, 1, false),
+    ] {
+        let transport = FakeTransport::new(bodies.into_iter().map(|s| answer([s])));
+        let provider = ResponsesProvider::with_transport(
+            ResponsesConfig {
+                base_url: "https://relay.example/v1".into(),
+                api_key: Some("fixture-not-a-key".into()),
+                ..Default::default()
+            },
+            transport.clone(),
+        );
+        let mut req = request("relay", "gpt-6.3-astra", vec![]);
+        req.thinking = effort;
+        let wire = provider.prepare(req).unwrap();
+        let mut stream = provider.start(wire, CancellationToken::new()).await.unwrap();
+        let (mut finished, mut failed, mut calls) = (false, false, 0);
+        while let Some(event) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            match event {
+                Ok(ModelEvent::Finished { .. }) => finished = true,
+                Ok(ModelEvent::ToolCall { .. }) => calls += 1,
+                Err(_) => {
+                    failed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((finished, failed, calls), (succeeds, !succeeds, 0), "{name}");
+        let requests = transport.requests();
+        assert_eq!(requests.len(), expected_requests, "{name}");
+        if requests.len() == 2 {
+            assert_eq!(
+                requests[0].body.text(),
+                requests[1].body.text(),
+                "only the exact current request may be retried"
+            );
+        }
+    }
+}

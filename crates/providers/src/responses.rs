@@ -147,6 +147,11 @@ impl NativeProtocol for OpenAiResponses {
         let config = &self.config;
         let request = required_key(&config.api_key, "OpenAI Responses").map(|key| {
             let url = resolve_v1_endpoint(&config.base_url, "responses");
+            let mut retry_policy = config.retry_policy.clone();
+            // Same no-replay contract as the native subscription transport for Persistent.
+            if wire.payload["reasoning"]["effort"] == "persistent" {
+                retry_policy.max_retries = 0;
+            }
             let (body, without_part) = self.reasoning.write(wire.payload);
             let spec = HttpRequestSpec { url, headers: bearer_headers(key), body };
             let decoder = NativeDecoderSpec::Responses {
@@ -155,7 +160,7 @@ impl NativeProtocol for OpenAiResponses {
             };
             NativeRequest {
                 timeouts: config.http_timeouts,
-                retry_policy: config.retry_policy.clone(),
+                retry_policy,
                 follow_redirects: config.follow_redirects(),
                 without_part,
                 ..NativeRequest::new(spec, decoder)
