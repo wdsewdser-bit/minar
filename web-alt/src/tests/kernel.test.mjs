@@ -593,3 +593,32 @@ test('resolveDiffEntries preserves file.change-only records without unified_diff
   assert.equal(entries[2].path, 'src/gamma.ts')
   assert.equal(entries[2].added, 5)
 })
+
+test('opening a long session keeps its sidebar row in place before the next directory refresh', () => {
+  const store = createMinarStore()
+  store.dispatch({
+    type: 'session.directory_synced',
+    items: [
+      { session_id: 'newer', last_user_at_ms: 4000, last_active_at_ms: 4000, last_event_gseq: '4' },
+      { session_id: 'long', last_user_at_ms: 1000, last_active_at_ms: 9000, last_event_gseq: '9' },
+    ],
+  })
+  const evt = (n, type, data) => ({
+    event_id: 'e' + n, stream_id: 'long', seq: String(n), gseq: String(n),
+    type, event_version: 1, at_ms: n * 1000, data,
+  })
+  assert.deepEqual(store.orderedSessionIds(), ['newer', 'long'])
+  store.dispatch({ type: 'session.select', sessionId: 'long' })
+  store.dispatch({
+    type: 'baseline.commit', logEpoch: 'epoch',
+    baseline: {
+      subscriptionKey: 'long', cutGseq: '9', sessionIds: ['long'], historyBeforeSeq: '7', liveBlocks: [],
+      timeline: [evt(9, 'message.finalized', { message_id: 'm', role: 'assistant', text: 'late progress' })],
+    },
+  })
+  assert.equal(store.activeSessionId(), 'long')
+  assert.deepEqual(store.orderedSessionIds(), ['newer', 'long'])
+  assert.equal(store.session('long').meta().lastUserAtMs, 1000)
+  store.dispatch({ type: 'event.received', event: evt(10, 'input.enqueued', { message_id: 'next', role: 'user', text: 'continue' }) })
+  assert.deepEqual(store.orderedSessionIds(), ['long', 'newer'])
+})

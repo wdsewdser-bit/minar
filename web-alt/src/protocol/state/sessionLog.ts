@@ -16,6 +16,11 @@ function freshReplaySession(sid: string, previous?: SessionView): SessionView {
     workspaceId: previous?.workspaceId,
     workspacePath: previous?.workspacePath,
     origin: previous?.origin,
+    // A bounded timeline may omit the last user input. Keep the directory's
+    // ordering timestamps when rebuilding the log; actual newer events can
+    // advance them, but merely opening a session must not reorder the sidebar.
+    lastUserAtMs: previous?.lastUserAtMs,
+    lastActivityAtMs: previous?.lastActivityAtMs,
     ultra: previous?.ultra,
     ultraSeq: previous?.ultraSeq,
   };

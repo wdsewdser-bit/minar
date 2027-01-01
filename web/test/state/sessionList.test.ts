@@ -445,3 +445,37 @@ test("sidebar order follows the user's last message, not assistant streaming", (
     ["a", "b"],
   );
 });
+
+test("opening a long conversation with a bounded baseline preserves the directory sort time", () => {
+  let state = reduceState(createInitialState(), {
+    type: "session.directory_synced",
+    items: [
+      { session_id: "newer", last_user_at_ms: 4000, last_active_at_ms: 4000, last_event_gseq: "4" },
+      { session_id: "long", last_user_at_ms: 1000, last_active_at_ms: 9000, last_event_gseq: "9" },
+    ],
+  });
+  const order = () => partitionSessions(state.sessions).active.map((s) => s.session_id);
+  assert.deepEqual(order(), ["newer", "long"]);
+  state = reduceState(state, { type: "session.select", sessionId: "long" });
+  state = reduceState(state, {
+    type: "baseline.commit",
+    logEpoch: "epoch",
+    baseline: {
+      subscriptionKey: "long",
+      cutGseq: "9",
+      sessionIds: ["long"],
+      historyBeforeSeq: "7",
+      liveBlocks: [],
+      timeline: [makeEvt(9, "long", "message.finalized", 9000, { message_id: "m", role: "assistant", text: "late progress" })],
+    },
+  });
+  assert.equal(state.activeSessionId, "long");
+  assert.equal(state.sessions.long.lastUserAtMs, 1000);
+  assert.equal(state.sessions.long.lastActivityAtMs, 9000);
+  assert.deepEqual(order(), ["newer", "long"]);
+  state = reduceState(state, {
+    type: "event.received",
+    event: makeEvt(10, "long", "input.enqueued", 10000, { message_id: "next", role: "user", text: "continue" }),
+  });
+  assert.deepEqual(order(), ["long", "newer"], "actual new user input still moves the session");
+});
