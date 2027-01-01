@@ -77,6 +77,10 @@ pub struct PinnedBridgeCatalog {
     pub tools: Arc<[Value]>,
 }
 
+fn is_external_offer(name: &str) -> bool {
+    harness_tools::mcp::is_mcp_tool_name(name) || harness_tools::mcp::lazy::is_lazy_tool(name)
+}
+
 pub(super) fn mcp_definition(tool: &Value) -> Value {
     json!({
         "name": tool["name"],
@@ -137,6 +141,16 @@ impl BridgeMcpServer {
         Some(PinnedBridgeCatalog { id: id.to_owned(), tools })
     }
 
+    /// Exact current external schemas, for a warm eager window that can safely keep its old catalog after deployment.
+    pub(crate) fn current_mcp_schemas(&self, session_id: &str) -> Vec<Value> {
+        let runner =
+            self.inner.sessions.lock().expect("mcp_sessions").get(session_id).map(|reg| Arc::clone(&reg.tool_runner));
+        runner
+            .filter(|runner| runner.readonly_tool_access().is_none())
+            .map(|runner| runner.mcp_tools_schema())
+            .unwrap_or_default()
+    }
+
     /// Pin ordered bridge definitions for this request and its cache fork.
     /// Only the digest travels to the child environment (Windows process size limits).
     pub fn pin_tools(&self, session_id: &str, schema: &Value) -> Result<PinnedBridgeCatalog, String> {
@@ -155,11 +169,7 @@ impl BridgeMcpServer {
         let defs = schema["tools"].as_array().into_iter().flatten();
         let builtin_defs: Vec<_> = defs
             .clone()
-            .filter(|tool| {
-                tool["name"]
-                    .as_str()
-                    .is_some_and(|name| name != "effort" && !harness_tools::mcp::is_mcp_tool_name(name))
-            })
+            .filter(|tool| tool["name"].as_str().is_some_and(|name| name != "effort" && !is_external_offer(name)))
             .collect();
         let mut tools = reg.builtins();
         // Honour the session surface instead of advertising classic workspace tools in compact mode.
@@ -198,10 +208,7 @@ impl BridgeMcpServer {
             if options.effort && reg.effort_handler.is_some() {
                 tools.push(mcp_definition(&effort_tool_schema()));
             }
-            tools.extend(
-                defs.filter(|tool| tool["name"].as_str().is_some_and(harness_tools::mcp::is_mcp_tool_name))
-                    .map(mcp_definition),
-            );
+            tools.extend(defs.filter(|tool| tool["name"].as_str().is_some_and(is_external_offer)).map(mcp_definition));
         }
         if options.jobs && reg.tool_runner.bridge_job_registry().is_some_and(|jobs| jobs.has_durable_owner()) {
             jobs::extend_catalog(&mut tools, "inputSchema");

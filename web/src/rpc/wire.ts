@@ -290,6 +290,7 @@ export interface DecisionSettings {
 }
 
 export interface McpConfig {
+  eager_tool_definitions?: boolean;
   servers: Record<string, McpServerConfig>;
 }
 

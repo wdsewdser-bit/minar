@@ -1,6 +1,7 @@
 import { For, onMount, Show } from "solid-js";
 import { LoadError } from "../../../components/LoadError.tsx";
 import { SettingsRow } from "../../../components/SettingsCard.tsx";
+import { Toggle } from "../../../components/Toggle.tsx";
 import { rich, t } from "../../../i18n/translate.ts";
 import type { McpDraft } from "../drafts/createMcpDraft.ts";
 import { McpServerCard } from "./McpServerCard.tsx";
@@ -60,6 +61,19 @@ export function McpCard(props: { mcp: McpDraft; saving: boolean }) {
           <>
             <h3 class="group-h">{t("Tool catalog")}</h3>
             <div class="settings-group">
+              <SettingsRow
+                title={t("Always include MCP tool definitions")}
+                desc={t(
+                  "By default MCP tools are discovered on demand. Turn this on for compatibility with eager tool loading.",
+                )}
+              >
+                <Toggle
+                  label={t("Always include MCP tool definitions")}
+                  checked={mcp.draft().eager_tool_definitions ?? false}
+                  disabled={locked()}
+                  onChange={mcp.eagerToolDefinitions}
+                />
+              </SettingsRow>
               <SettingsRow
                 title={t("Fingerprint of the tool catalog (checks that the cache stays valid)")}
                 desc={rich("{code} · MCP tools offered: {n}", {

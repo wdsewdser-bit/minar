@@ -276,6 +276,12 @@ impl ToolRunner for SessionToolRunner {
     fn mcp_tools_schema(&self) -> Vec<Value> {
         self.mcp_host.as_ref().map(|h| h.tools_schema_values()).unwrap_or_default()
     }
+    fn mcp_model_tools_schema(&self) -> Vec<Value> {
+        if self.readonly_tool_access.is_some() {
+            return Vec::new();
+        }
+        self.mcp_host.as_ref().map(|h| h.model_tools_schema_values()).unwrap_or_default()
+    }
     fn mcp_skills_entries(&self) -> Vec<String> {
         self.mcp_host.as_ref().map(|h| h.skills_entries()).unwrap_or_default()
     }
@@ -287,6 +293,10 @@ impl ToolRunner for SessionToolRunner {
         input: Value,
         cancel: CancellationToken,
     ) -> BoxFuture<ToolExecResult> {
+        let (name, input) = match self.resolve_mcp_model_call(name, input) {
+            Ok(call) => call,
+            Err(error) => return Box::pin(async move { failed(error) }),
+        };
         self.execute_owned_turn(run, call_id, name, input, cancel, None)
     }
 
@@ -317,6 +327,10 @@ impl ToolRunner for SessionToolRunner {
         cancel: CancellationToken,
         control: Arc<harness_runtime::TurnInputControl>,
     ) -> BoxFuture<ToolExecResult> {
+        let (name, input) = match self.resolve_mcp_model_call(name, input) {
+            Ok(call) => call,
+            Err(error) => return Box::pin(async move { failed(error) }),
+        };
         let Some(server) = self.window_server.upgrade() else {
             return self.execute_owned_turn(run, call_id, name, input, cancel, Some(control));
         };
@@ -332,6 +346,32 @@ impl ToolRunner for SessionToolRunner {
         input: Value,
         cancel: CancellationToken,
     ) -> BoxFuture<ToolExecResult> {
+        let (name, input) = match self.resolve_mcp_model_call(name, input) {
+            Ok(call) => call,
+            Err(error) => return Box::pin(async move { failed(error) }),
+        };
+        if name == harness_tools::mcp::lazy::DISCOVER {
+            if self.readonly_tool_access.is_some() {
+                return Box::pin(async {
+                    failed("PERMISSION_DENIED: MCP tools are not exposed to this read-only session")
+                });
+            }
+            if cancel.is_cancelled() {
+                return Box::pin(async { failed("CANCELLED: MCP discovery cancelled") });
+            }
+            let result = match harness_tools::mcp::lazy::discover(&self.mcp_tools_schema(), input) {
+                Ok(result) => ToolExecResult::ok_readonly(result.to_string()),
+                Err(error) => failed(error),
+            };
+            self.tool_card(
+                &call_id,
+                &name,
+                "read",
+                if result.is_error { "failed" } else { "completed" },
+                json!({"output": card_output(&result.output).0}),
+            );
+            return Box::pin(async move { result });
+        }
         if name == "report_blocker" {
             let result = report::report_blocker(&input);
             return Box::pin(async move { result });
@@ -428,7 +468,9 @@ impl SessionToolRunner {
                 && (is_supported_gateway_tool(&name)
                     || name == "run_code"
                     || name == "report"
-                    || (self.readonly_tool_access.is_none() && harness_tools::mcp::is_mcp_tool_name(&name)))
+                    || (self.readonly_tool_access.is_none()
+                        && (harness_tools::mcp::is_mcp_tool_name(&name)
+                            || name == harness_tools::mcp::lazy::DISCOVER)))
                 && (self.readonly_tool_access.is_none()
                     || name == "run_code"
                     || name == "report"

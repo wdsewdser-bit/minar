@@ -89,7 +89,7 @@ for await (const line of readline.createInterface({input: process.stdin})) {
 }
 
 fn only(server: McpServerConfig) -> McpConfig {
-    McpConfig { servers: [("fixture".into(), server)].into() }
+    McpConfig { servers: [("fixture".into(), server)].into(), ..Default::default() }
 }
 
 /// Waits until the server has logged this and nothing else.
@@ -190,7 +190,7 @@ async fn the_list_of_tools_keeps_its_bytes_until_a_server_has_other_tools() {
     servers.insert("a".to_owned(), make_server("t1", "a", Some(&state_file)));
 
     let host = McpHost::new();
-    let snap1 = host.apply_config_sync(McpConfig { servers });
+    let snap1 = host.apply_config_sync(McpConfig { servers, ..Default::default() });
 
     let names1: Vec<String> = snap1.tool_schema_values.iter().map(|v| v["name"].as_str().unwrap().to_owned()).collect();
     assert!(names1.contains(&qualify_mcp_tool_name("a", "echo")));

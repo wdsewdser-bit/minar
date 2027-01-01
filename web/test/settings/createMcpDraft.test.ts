@@ -79,3 +79,15 @@ test("a server that is still being filled in stops the save until it is added", 
   await save();
   assert.deepEqual(Object.keys(saved[0].servers), ["tools", "more"]);
 });
+
+test("eager MCP compatibility is opt-in and preserved when editing server drafts", async (t) => {
+  const { mcp, saved, save } = await openDraft(t);
+  assert.equal(mcp.draft().eager_tool_definitions ?? false, false);
+  mcp.eagerToolDefinitions(true);
+  mcp.edit("tools", { command: "npx" });
+  await save();
+  assert.equal(saved[0].eager_tool_definitions, true);
+  mcp.eagerToolDefinitions(false);
+  await save();
+  assert.equal(saved[1].eager_tool_definitions, undefined);
+});

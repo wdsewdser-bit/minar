@@ -208,7 +208,9 @@ impl Step {
         let window = self.context_window();
         let programs = self.program_pictures;
         let drawn = tokio::task::spawn_blocking(move || {
-            draw_texts(&mut request, reader, window, programs, crate::bridge_mcp::window::tool);
+            draw_texts(&mut request, reader, window, programs, |name| {
+                crate::bridge_mcp::window::tool(name) || name == harness_tools::mcp::lazy::DISCOVER
+            });
             request
         });
         drawn.await.map_err(|error| ProviderError::Protocol { message: format!("texts as pictures: {error}") })

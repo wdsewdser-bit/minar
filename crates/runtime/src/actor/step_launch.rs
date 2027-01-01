@@ -232,7 +232,7 @@ where
         channel: Option<ChannelKind>,
         add_host_tools: impl Fn(&mut Value),
     ) -> StepPrompt {
-        let mcp_tools = self.tools.mcp_tools_schema();
+        let mcp_tools = self.tools.mcp_model_tools_schema();
         let Some(engine) = self.tower_engine.as_mut() else {
             let mut tools_schema = tool_surface_for_features(&self.features);
             harness_context::sandwich::append_sorted_extra_tools(&mut tools_schema, &mcp_tools);

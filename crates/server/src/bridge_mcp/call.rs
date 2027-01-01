@@ -48,6 +48,12 @@ pub(super) async fn execute_mcp_tool(
         Ok(open) => open,
         Err(reason) => return (StatusCode::OK, failed(reason)),
     };
+    // The wrapper itself is not an approval route. Resolve it in this registration to the original name and args,
+    // then authorize, execute and record the real tool exactly as for an eager call.
+    let (tool, arguments) = match reg.tool_runner.resolve_mcp_model_call(tool, arguments) {
+        Ok(call) => call,
+        Err(error) => return (StatusCode::BAD_REQUEST, failed(error)),
+    };
     let Some(mut rights) = authorize(inner, reg, headers, &tool) else {
         let reason = format!("CAPABILITY_UNSUPPORTED: tool '{tool}' is not exposed by harness MCP");
         return (StatusCode::BAD_REQUEST, failed(reason));
@@ -184,6 +190,16 @@ fn authorize<'a>(
     let external = readonly.is_none()
         && harness_tools::mcp::is_mcp_tool_name(tool)
         && reg.tool_runner.mcp_tools_schema().iter().any(|known| known["name"] == tool);
+    let discovery = tool == harness_tools::mcp::lazy::DISCOVER
+        && readonly.is_none()
+        && (reg.tool_runner.mcp_model_tools_schema().iter().any(|known| known["name"] == tool)
+            || catalog.is_some_and(|id| {
+                reg.catalogs
+                    .lock()
+                    .expect("mcp catalogs")
+                    .get(id)
+                    .is_some_and(|tools| tools.iter().any(|known| known["name"] == tool))
+            }));
     let job = tool == "job" && readonly.is_none() && reg.turn_jobs.is_some();
     let window = reg.window.as_ref().filter(|window| catalog == Some(window.catalog.as_str()));
     let window_tool = window::tool(tool)
@@ -193,6 +209,7 @@ fn authorize<'a>(
 
     let known = ALLOWED_MCP_TOOLS.contains(&tool)
         || external
+        || discovery
         || effort.is_some()
         || job
         || window_tool
@@ -327,7 +344,7 @@ pub(super) async fn model_content(
     let text = content.first().and_then(|block| block["text"].as_str());
     let repeated = text.filter(|_| window_id.is_some() && !result.is_error).and_then(|text| shown().repeated(text));
     // These tools give what was drawn before word for word.
-    let is_exact = window::tool(tool);
+    let is_exact = window::tool(tool) || tool == harness_tools::mcp::lazy::DISCOVER;
     let mut from_memory = false;
     if let Some(reader) = reg.text_pictures.filter(|_| !result.is_error && !is_exact) {
         let drawn;

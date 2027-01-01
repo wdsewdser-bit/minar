@@ -114,7 +114,7 @@ Good to know:
 
 - An MCP server is a program with the rights of your user account. Only add servers you trust.
 - Tools that the server does not mark as read-only ask for permission, depending on the approval mode.
-- Every tool takes up space in the [context](context.md) of every session. Switch off servers you do not need, or list only the tools you use.
+- By default, MCP tools are discovered on demand. The model sees a small catalog gateway instead of all tool schemas, then describes only a needed tool. The original tool's approval rules and exact arguments still apply, and discovery does not change the prompt's tool catalog. For compatibility with a model that needs the direct tool definitions, turn on `Always include MCP tool definitions` in MCP settings. A warm window can retain its existing eager catalog until the next window.
 - Environment variables are stored in the database as plain text. They are part of every [backup](operations/backup.md).
 
 ## Several steps at once

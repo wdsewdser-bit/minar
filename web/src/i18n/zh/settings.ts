@@ -239,6 +239,9 @@ export const settings = {
   "The saved MCP settings cannot be read, so no MCP server was started ({reason}). When you save new ones, the old content is kept in the database.":
     "已保存的 MCP 配置读不出来，所以没有启动任何 MCP 服务器（{reason}）。保存新配置后，旧内容会另存在数据库里。",
   "Tool catalog": "工具目录",
+  "Always include MCP tool definitions": "始终加载 MCP 工具定义",
+  "By default MCP tools are discovered on demand. Turn this on for compatibility with eager tool loading.":
+    "默认按需发现 MCP 工具。开启后恢复完整工具定义的兼容加载模式。",
   "Fingerprint of the tool catalog (checks that the cache stays valid)": "工具目录指纹（缓存稳定校验）",
   "{code} · MCP tools offered: {n}": "{code} · 已注入 {n} 个 MCP 工具",
   "Reconnect all": "全部重连",

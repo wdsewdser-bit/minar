@@ -402,7 +402,7 @@ impl SessionToolRunner {
         features: HarnessFeatures,
         team_job: Option<String>,
     ) -> (ActorRecipe, Option<crate::bridge_mcp::PinnedBridgeCatalog>) {
-        let mut tools = dispatch.own_tools(settings, &features, &self.mcp_tools_schema());
+        let mut tools = dispatch.own_tools(settings, &features, &self.mcp_model_tools_schema());
         let route = &mut dispatch.route;
         // A closed lead can still read its members' reports on an explicit resume. Only its
         // currently bound team job can admit another member; see dispatch_subagent.

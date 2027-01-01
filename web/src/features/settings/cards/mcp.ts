@@ -15,6 +15,7 @@ export function validateMcpServerName(name: string): string | null {
 
 export function upsertMcpServer(config: McpConfig, name: string, server: McpServerConfig): McpConfig {
   return {
+    ...config,
     servers: {
       ...config.servers,
       [name]: server,
@@ -23,7 +24,7 @@ export function upsertMcpServer(config: McpConfig, name: string, server: McpServ
 }
 
 export function removeMcpServer(config: McpConfig, name: string): McpConfig {
-  return { servers: omitKey(config.servers, name) };
+  return { ...config, servers: omitKey(config.servers, name) };
 }
 
 export function parseCommaList(raw: string): string[] {
@@ -141,7 +142,7 @@ export function validateAndBuildMcpConfig(
     }
     nextServers[name] = { ...srv, command, args, env };
   }
-  return { ok: true, config: { servers: nextServers } };
+  return { ok: true, config: { ...draft, servers: nextServers } };
 }
 
 export function isMcpDraftDirty(

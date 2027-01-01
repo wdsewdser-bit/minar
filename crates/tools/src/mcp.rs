@@ -9,6 +9,7 @@ mod call;
 mod config;
 mod connection;
 mod host;
+pub mod lazy;
 mod result;
 mod stdio;
 #[cfg(test)]

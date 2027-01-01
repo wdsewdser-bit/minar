@@ -156,6 +156,11 @@ impl Step {
             Some(old) if old.process != record.process => {
                 let stored: Option<Vec<Value>> = store.read_with(|db| meta::get(db, &list_key(&old.list)))?;
                 stored.and_then(|stored| {
+                    // A hot deployment may introduce lazy MCP. If the previous eager schemas remain exactly available,
+                    // let the warm window finish with its unchanged catalog. A new window takes the lazy list.
+                    if can_keep_eager_mcp(&stored, made, &self.plan.bridge_mcp.current_mcp_schemas(sid)) {
+                        return Some((old, Some(stored), true));
+                    }
                     let tools = merge(&stored, made)?;
                     let same_list = tools == stored;
                     Some((old, Some(tools), same_list))
@@ -278,10 +283,31 @@ fn last_prompt(db: &rusqlite::Connection, session: &str, window: u64) -> rusqlit
     .optional()
 }
 
+fn can_keep_eager_mcp(stored: &[Value], made: &[Value], actual: &[Value]) -> bool {
+    let eager = |tool: &&Value| tool["name"].as_str().is_some_and(is_mcp_tool_name);
+    if !made.iter().any(|tool| tool["name"] == harness_tools::mcp::lazy::DISCOVER) {
+        return false;
+    }
+    let ext: Vec<_> = stored.iter().filter(eager).collect();
+    if ext.is_empty() || ext.len() != actual.len() {
+        return false;
+    }
+    let schema = |tool: &Value| tool.get("parameters").or_else(|| tool.get("inputSchema")).cloned();
+    let external_same = ext.iter().all(|old| {
+        actual.iter().any(|now| {
+            old["name"] == now["name"] && old["description"] == now["description"] && schema(old) == schema(now)
+        })
+    });
+    external_same
+        && stored.iter().filter(|tool| !eager(tool)).all(|old| made.iter().any(|now| old["name"] == now["name"]))
+}
+
 /// The tools of the service as the window knows them, with the present ones of the servers of the user. `None` when the
 /// service lost one of them: nobody would answer a call.
 fn merge(stored: &[Value], made: &[Value]) -> Option<Vec<Value>> {
-    let external = |tool: &&Value| tool["name"].as_str().is_some_and(is_mcp_tool_name);
+    let external = |tool: &&Value| {
+        tool["name"].as_str().is_some_and(|name| is_mcp_tool_name(name) || harness_tools::mcp::lazy::is_lazy_tool(name))
+    };
     let exists = |tool: &Value| made.iter().any(|other| other["name"] == tool["name"]);
     let own: Vec<Value> = stored.iter().filter(|tool| !external(tool)).cloned().collect();
     if !own.iter().all(exists) {
@@ -339,6 +365,22 @@ mod tests {
         // The first server of the session comes last, so that everything before it stays in the cache.
         let without = [tool("run_code", "old"), tool("job", "old")];
         assert_eq!(merge(&without, &made).unwrap()[..2], without);
+    }
+
+    #[test]
+    fn lazy_mcp_keeps_warm_eager_catalog_only_when_exact_schemas_remain_available() {
+        let mcp = json!({"name":"mcp__old__read","description":"read","parameters":{"type":"object"}});
+        let old = [tool("run_code", "original"), mcp.clone()];
+        let mut made = vec![tool("run_code", "new")];
+        made.extend(harness_tools::mcp::lazy::definitions());
+        assert!(can_keep_eager_mcp(&old, &made, std::slice::from_ref(&mcp)));
+        let mut newer = mcp.clone();
+        newer["description"] = json!("different");
+        assert!(!can_keep_eager_mcp(&old, &made, &[newer]));
+        assert!(!can_keep_eager_mcp(&old, &made, &[]));
+        let merge = merge(&old, &made).unwrap();
+        assert_eq!(merge[0], old[0]);
+        assert_eq!(merge[1..], harness_tools::mcp::lazy::definitions());
     }
 
     #[test]

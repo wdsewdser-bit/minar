@@ -210,9 +210,14 @@ async fn shared_stdio_mcp_lists_and_dispatches_host_tools() {
                 .env("HARNESS_MCP_TOKEN", token)
                 .env_remove("HARNESS_MCP_CATALOG")
                 .env_remove("HARNESS_READONLY")
-                .env_remove("HARNESS_MCP_SERVER");
+                .env_remove("HARNESS_MCP_SERVER")
+                .env_remove("HARNESS_MCP_BUILTINS_ONLY");
             if let Some(scope) = scope {
-                cmd.env("HARNESS_MCP_SERVER", scope);
+                if scope == "harness" {
+                    cmd.env("HARNESS_MCP_BUILTINS_ONLY", "true");
+                } else {
+                    cmd.env("HARNESS_MCP_SERVER", scope);
+                }
             }
             if let Some(id) = catalog {
                 cmd.env("HARNESS_MCP_CATALOG", id);
@@ -368,6 +373,37 @@ async fn shared_stdio_mcp_lists_and_dispatches_host_tools() {
     let old = StdioMcp::start(&endpoint, &token, Some(&catalog), None).request("tools/list", json!({}));
     assert_eq!(old, listed);
 
+    // The same loopback/stdio route used by Claude SDK now exposes only stable lazy wrappers.
+    use harness_tools::mcp::lazy;
+    let lazy_pin =
+        || loopback.pin_tools(&sid, &json!({"tools":registry.mcp_host.model_tools_schema_values()})).unwrap();
+    let lazy_catalog = lazy_pin();
+    let mut lazy_client = StdioMcp::start(&endpoint, &token, Some(&lazy_catalog.id), Some("harness"));
+    let offered = lazy_client.request("tools/list", json!({}));
+    let names: Vec<_> =
+        offered["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+    assert!(names.contains(&lazy::DISCOVER) && names.contains(&lazy::CALL));
+    assert!(names.iter().all(|name| !name.starts_with("mcp__fake__")));
+    let described = lazy_client.request(
+        "tools/call",
+        json!({"name":lazy::DISCOVER,"arguments":{"action":"describe","name":"mcp__fake__ping"}}),
+    );
+    assert_eq!(described["result"]["isError"], false, "{described}");
+    let detail: Value = serde_json::from_str(described["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    for _ in 0..2 {
+        let result = lazy_client.request(
+            "tools/call",
+            json!({"name":lazy::CALL,"arguments":{
+                "name":"mcp__fake__ping","schema_id":detail["schema_id"],"arguments":{}
+            }}),
+        );
+        assert_eq!(result["result"]["isError"], false, "{result}");
+        assert!(result["result"]["content"][0]["text"].as_str().unwrap().contains("pong:"));
+    }
+    assert_eq!(lazy_pin().id, lazy_catalog.id);
+    assert_eq!(lazy_client.request("tools/list", json!({})), offered);
+    assert_eq!(loopback.take_completed(&sid).last().unwrap().1, "mcp__fake__ping");
+
     registry.mcp_set(&f.admin, json!({"config":{"servers":{}}})).await.unwrap();
     assert_eq!(pin().id, baseline.id);
     let disabled = StdioMcp::start(&endpoint, &token, None, None).request("tools/list", json!({}));
@@ -405,6 +441,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
 
     let cfg = json!({
         "config": {
+            "eager_tool_definitions": true,
             "servers": {
                 "switched-off": {"enabled": false, "command": ""},
                 "fake": {
@@ -696,6 +733,7 @@ async fn classic_tools_mode_and_rpc_routes_expose_mcp_tools() {
         "mcp.set",
         json!({
             "config": {
+                "eager_tool_definitions": true,
                 "servers": {
                     "fake": {
                         "enabled": true,
@@ -761,5 +799,79 @@ async fn classic_tools_mode_and_rpc_routes_expose_mcp_tools() {
     assert!(tool_names.contains(&"mcp__fake__ping"));
     assert!(!tool_names.contains(&"mcp__fake__crash"), "allowed_tools filter should exclude crash");
 
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lazy_mcp_actor_requests_keep_schema_stable_before_and_after_use() {
+    use harness_tools::mcp::lazy;
+    let f = Fixture::new();
+    let registry = &f.service.registry;
+    registry
+        .mcp_set(
+            &f.admin,
+            json!({"config":{"servers":{"fake":{
+                "enabled":true,"command":"node","args":[fake_server_script(),"lazy"],
+                "allowed_tools":["ping","echo"]
+            }}}}),
+        )
+        .await
+        .unwrap();
+    wait_mcp_connected(registry, "fake").await;
+    let sid = f.create();
+    let detail =
+        lazy::discover(&registry.mcp_host.tools_schema_values(), json!({"action":"describe","name":"mcp__fake__ping"}))
+            .unwrap();
+    {
+        let mut script = f.model.scripts.lock().unwrap();
+        script.push_back(vec![ModelEvent::TextDelta { text: "no MCP needed".into() }]);
+        script.push_back(vec![ModelEvent::ToolCall {
+            call_id: CallId::new("list"),
+            name: lazy::DISCOVER.into(),
+            input: json!({"action":"list"}),
+        }]);
+        script.push_back(vec![ModelEvent::ToolCall {
+            call_id: CallId::new("desc"),
+            name: lazy::DISCOVER.into(),
+            input: json!({"action":"describe","name":"mcp__fake__ping"}),
+        }]);
+        for n in [1, 2] {
+            script.push_back(vec![ModelEvent::ToolCall {
+                call_id: CallId::new(format!("ping-{n}")),
+                name: lazy::CALL.into(),
+                input: json!({"name":"mcp__fake__ping","schema_id":detail["schema_id"],"arguments":{}}),
+            }]);
+        }
+        script.push_back(vec![ModelEvent::TextDelta { text: "finished".into() }]);
+    }
+    for (n, text) in [(1, "plain task"), (2, "now discover and call MCP")] {
+        f.service
+            .turn_send(
+                &f.admin,
+                command(
+                    &format!("lazy-{n}"),
+                    json!({"session_id":sid,"skip_prefetch":true,
+            "content":[{"type":"text","text":text}]}),
+                ),
+            )
+            .await
+            .unwrap();
+        f.runs_finish(&sid, n).await;
+    }
+    let reqs = f.model.requests.lock().unwrap().clone();
+    assert!(reqs.len() >= 6, "{}", reqs.len());
+    let first = &reqs[0].tools_schema;
+    assert!(first["tools"].as_array().unwrap().iter().any(|t| t["name"] == lazy::DISCOVER));
+    assert!(first["tools"].as_array().unwrap().iter().any(|t| t["name"] == lazy::CALL));
+    assert!(first["tools"].as_array().unwrap().iter().all(|t| !t["name"].as_str().unwrap().starts_with("mcp__fake__")));
+    assert!(reqs.iter().all(|r| &r.tools_schema == first), "discovery or reuse changed the model catalog");
+    let surface = |r: &PreparedRequest| {
+        r.system_layers.iter().find_map(|layer| harness_context::sent_tool_surface_line(layer)).map(str::to_owned)
+    };
+    let line = surface(&reqs[0]);
+    assert!(reqs.iter().all(|r| surface(r) == line), "discovery changed the tool surface line");
+    let events = f.events(&sid, "tool.state");
+    assert_eq!(events.iter().filter(|e| e["name"] == "mcp__fake__ping" && e["state"] == "completed").count(), 2);
+    assert!(f.events(&sid, "permission.requested").is_empty());
     f.shutdown().await;
 }

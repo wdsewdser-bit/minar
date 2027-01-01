@@ -45,7 +45,7 @@ fn with_tools(dir: &Path, start: &str, tools: &str, on_call: &str) -> McpServerC
 }
 
 fn only(name: &str, server: McpServerConfig) -> McpConfig {
-    McpConfig { servers: [(name.to_owned(), server)].into() }
+    McpConfig { servers: [(name.to_owned(), server)].into(), ..Default::default() }
 }
 
 #[test]

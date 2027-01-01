@@ -94,6 +94,19 @@ impl McpHost {
         self.inner.snapshot.lock().expect("mcp_snapshot").tool_schema_values.clone()
     }
 
+    /// The small, stable model-facing surface when discovery is deferred. Connection and schema changes do not replace
+    /// these wrappers. The full catalog remains available for discovery and the existing permission boundary.
+    pub fn model_tools_schema_values(&self) -> Vec<Value> {
+        let config = self.config();
+        if config.eager_tool_definitions {
+            return self.tools_schema_values();
+        }
+        if config.servers.values().any(|server| server.enabled) {
+            return super::lazy::definitions();
+        }
+        Vec::new()
+    }
+
     pub fn skills_entries(&self) -> Vec<String> {
         self.inner.snapshot.lock().expect("mcp_snapshot").instructions_entries.clone()
     }

@@ -51,6 +51,9 @@ impl McpServerConfig {
 /// The configuration of all MCP servers, sorted by name.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpConfig {
+    /// Compatibility fallback: advertise all external schemas eagerly.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub eager_tool_definitions: bool,
     #[serde(default)]
     pub servers: BTreeMap<String, McpServerConfig>,
 }

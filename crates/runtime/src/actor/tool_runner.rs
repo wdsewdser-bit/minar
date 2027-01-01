@@ -195,6 +195,20 @@ pub trait ToolRunner: Send + Sync + 'static {
     fn mcp_tools_schema(&self) -> Vec<Value> {
         Vec::new()
     }
+    /// Model-facing external tools; some runners defer their full schemas until discovery.
+    fn mcp_model_tools_schema(&self) -> Vec<Value> {
+        self.mcp_tools_schema()
+    }
+    /// Resolves a lazy MCP invocation to its exact configured tool before the normal policy/receipt path.
+    fn resolve_mcp_model_call(&self, name: String, input: Value) -> Result<(String, Value), String> {
+        if name != harness_tools::mcp::lazy::CALL {
+            return Ok((name, input));
+        }
+        if self.readonly_tool_access().is_some() {
+            return Err("PERMISSION_DENIED: MCP tools are not exposed to this read-only session".into());
+        }
+        harness_tools::mcp::lazy::resolve(&self.mcp_tools_schema(), input)
+    }
     /// Available only for a managed native deployment. Absent on the cold path.
     fn hot_deploy_tool_schema(&self) -> Option<Value> {
         None

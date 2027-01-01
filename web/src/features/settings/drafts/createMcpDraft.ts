@@ -126,6 +126,15 @@ export function createMcpDraft(props: McpSource) {
         });
       }),
     edit,
+    eagerToolDefinitions: (eager: boolean) => {
+      setDraft((current) => {
+        const next = { ...current };
+        if (eager) next.eager_tool_definitions = true;
+        else delete next.eager_tool_definitions;
+        return next;
+      });
+      setNotice(CHANGED);
+    },
     /** Keeps the text as it was typed, and takes it over once it can be read. */
     editText: (name: string, field: keyof McpRawServerDraft, text: string) => {
       setTyped((all) => ({ ...all, [name]: { ...all[name], [field]: text } }));
