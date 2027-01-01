@@ -56,7 +56,11 @@ fn item_id(kind: &str, value: &Value) -> String {
     format!("{kind}_{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }
 
-pub(super) fn encode(payload: &mut Value, deadline: DateTime<Utc>) -> Result<(), ProviderError> {
+pub(super) fn deadline_text(deadline: DateTime<Utc>) -> String {
+    format!("The task deadline is {}.", deadline.to_rfc3339_opts(SecondsFormat::Secs, true))
+}
+
+pub(super) fn encode(payload: &mut Value, deadline: Option<DateTime<Utc>>) -> Result<(), ProviderError> {
     let object = payload.as_object_mut().ok_or_else(unavailable)?;
     if object.get("model") != Some(&json!(MODEL)) {
         return Err(unavailable());
@@ -71,17 +75,17 @@ pub(super) fn encode(payload: &mut Value, deadline: DateTime<Utc>) -> Result<(),
             item["namespace"] = json!(NAMESPACE);
         }
     }
-    let deadline = deadline.to_rfc3339_opts(SecondsFormat::Secs, true);
-    input.insert(0, json!({
+    if let Some(deadline) = deadline {
+        input.insert(0, json!({
         "type":"message", "role":"developer", "content":[{"type":"input_text","text":
             "<developer_instructions>Work persistently on the user's task within their scope. Verify meaningful results before finishing; stop when done or cancelled.</developer_instructions>"}],
     }));
-    // The deadline moves whenever the policy refreshes it. Keep it after the append-only
-    // history so a change never invalidates the cached prefix (it is always the last item).
-    input.push(json!({
-        "type":"message", "role":"developer", "content":[{"type":"input_text","text":format!(
-            "The task deadline is {deadline}.")}],
-    }));
+        // The deadline moves whenever the policy refreshes it. Keep it after the append-only
+        // history so a change never invalidates the cached prefix (it is always the last item).
+        input.push(json!({
+            "type":"message", "role":"developer", "content":[{"type":"input_text","text":deadline_text(deadline)}],
+        }));
+    }
     if let Some(text) = instructions.as_ref().and_then(Value::as_str).filter(|s| !s.is_empty()) {
         let content = json!([{"type":"input_text","text":text}]);
         input.insert(
@@ -131,7 +135,7 @@ mod tests {
             "input":[{"type":"function_call","call_id":"c1","name":"read","arguments":"{}"},
                      {"type":"function_call_output","call_id":"c1","output":"saved"}],
             "tools":[{"type":"function","name":"read","parameters":{"type":"object"}}]});
-        encode(&mut p, DateTime::from_timestamp(86_400, 0).unwrap()).unwrap();
+        encode(&mut p, DateTime::from_timestamp(86_400, 0)).unwrap();
         assert!(is_wire(&p));
         assert!(p.get("tools").is_none());
         assert_eq!(p["input"][0]["tools"][0]["tools"][0]["name"], "read");
@@ -160,9 +164,9 @@ mod tests {
             out,
             json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}),
         ]);
-        encode(&mut a, DateTime::from_timestamp(86_400, 0).unwrap()).unwrap();
+        encode(&mut a, DateTime::from_timestamp(86_400, 0)).unwrap();
         // Deadline differs (refresh) between the two steps.
-        encode(&mut b, DateTime::from_timestamp(86_460, 0).unwrap()).unwrap();
+        encode(&mut b, DateTime::from_timestamp(86_460, 0)).unwrap();
         let (ia, ib) = (a["input"].as_array().unwrap(), b["input"].as_array().unwrap());
         let prefix = &ia[..ia.len() - 1]; // everything except the trailing deadline item
         assert_eq!(prefix, &ib[..prefix.len()]);

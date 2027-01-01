@@ -31,6 +31,7 @@ pub(crate) use wire::set_wire_ttl;
 
 #[derive(Clone)]
 pub(crate) struct ParentTurnSnapshot {
+    pub run_id: harness_types::RunId,
     pub provider_id: String,
     pub model_id: String,
     pub tier: harness_types::Tier,

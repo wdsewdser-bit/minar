@@ -230,7 +230,7 @@ pub fn subagent_tool_schema() -> Value {
                 },
                 "thinking": {
                     "type": "string",
-                    "enum": ["off", "low", "medium", "high", "xhigh", "max"]
+                    "enum": crate::ThinkingLevel::ALL
                 },
                 "files": {
                     "type": "array",

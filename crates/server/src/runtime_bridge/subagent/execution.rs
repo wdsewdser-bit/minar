@@ -16,6 +16,7 @@ pub(in crate::runtime_bridge) struct Execution {
     pub claude: Option<ClaudeChild>,
     /// Its first window begins with the prompt of its parent.
     pub inherits_prompt: bool,
+    pub persistent_account: Option<String>,
     pub(super) partial: Mutex<SubagentPartialState>,
     meter: Option<ChildUsageMeter>,
 }
@@ -115,6 +116,7 @@ impl Execution {
             calls_tools_itself: settings.calls_tools_itself(),
             claude,
             inherits_prompt: recipe.fork_prefix.is_some(),
+            persistent_account: recipe.persistent_account.clone(),
             partial: Mutex::new(partial),
             meter,
         }

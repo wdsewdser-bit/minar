@@ -21,11 +21,19 @@ pub(super) async fn start(
     let mut request = step.draw_texts(request).await?;
     request.model_id = step.plan.expanded_model.clone();
     let plan = &step.plan;
-    let mut wire = match (plan.channel, stable_prefix) {
-        (ChannelKind::Responses, Some(prefix)) => {
-            provider.prepare_with_stable_developer_prefix(request, &plan.cap_table, &prefix)?
+    let mut wire = if let Some(child) = step.child.as_ref().filter(|_| plan.persistent) {
+        let account = child
+            .persistent_account
+            .as_deref()
+            .ok_or(ProviderError::AuthRequired { message: "Missing ChatGPT account for Persistent subagent".into() })?;
+        provider.prepare_persistent_child(request, &plan.cap_table, account)?
+    } else {
+        match (plan.channel, stable_prefix) {
+            (ChannelKind::Responses, Some(prefix)) => {
+                provider.prepare_with_stable_developer_prefix(request, &plan.cap_table, &prefix)?
+            }
+            _ => provider.prepare_with_capability_table(request, &plan.cap_table)?,
         }
-        _ => provider.prepare_with_capability_table(request, &plan.cap_table)?,
     };
     let prompt = harness_providers::wire_system_prompt(&wire.payload);
     crate::cache_keepalive::set_wire_ttl(plan.channel, &mut wire.payload, plan.keeper_policy.ttl_secs);

@@ -100,9 +100,9 @@ fn parse_tier(input: &Value) -> std::result::Result<(Tier, bool), String> {
 
 fn parse_thinking(input: &Value) -> std::result::Result<Option<ThinkingLevel>, String> {
     let Some(thinking) = input.get("thinking").filter(|thinking| !thinking.is_null()) else { return Ok(None) };
-    serde_json::from_value(thinking.clone())
-        .map(Some)
-        .map_err(|_| "INVALID_ARGUMENT: subagent 'thinking' must be off, low, medium, high, xhigh, or max".to_owned())
+    serde_json::from_value(thinking.clone()).map(Some).map_err(|_| {
+        "INVALID_ARGUMENT: subagent 'thinking' must be off, low, medium, high, xhigh, max, or persistent".to_owned()
+    })
 }
 
 fn parse_context(input: &Value) -> std::result::Result<&'static str, String> {

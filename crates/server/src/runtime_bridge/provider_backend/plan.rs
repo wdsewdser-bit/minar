@@ -46,12 +46,11 @@ impl StepPlan {
     ) -> StepResult<Self> {
         let persistent = request.thinking == ThinkingLevel::Persistent;
         if persistent
-            && (api_child
-                || request.provider_id.as_str() != "chatgpt"
+            && (request.provider_id.as_str() != "chatgpt"
                 || request.model_id != harness_providers::chatgpt::persistent::MODEL)
         {
             return Err(ProviderError::CapabilityUnsupported {
-                capability: "Persistent requires a root GPT-6.3 Astra ChatGPT subscription session".into(),
+                capability: "Persistent requires a GPT-6.3 Astra ChatGPT subscription session".into(),
             });
         }
         if registry.provider_deleted(request.provider_id.as_str()) {

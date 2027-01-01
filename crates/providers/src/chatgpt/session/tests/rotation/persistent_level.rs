@@ -3,6 +3,24 @@
 use super::*;
 use crate::chatgpt::persistent::{Policy, MODEL};
 
+use harness_types::{Block, Message, NativeItem, Provenance, Role};
+
+fn msg(role: Role, blocks: Vec<Block>, native_items: Vec<NativeItem>) -> Message {
+    Message {
+        id: "m".into(),
+        seq: 1,
+        role,
+        blocks,
+        extracted_notes: vec![],
+        skeletal_summary: String::new(),
+        canonical_bytes_ref: None,
+        source: Provenance::User { device_id: "d".into() },
+        is_pinned: false,
+        complete: true,
+        native_items,
+    }
+}
+
 fn persistent_request() -> PreparedRequest {
     use harness_types::*;
     PreparedRequest { model_id: MODEL.into(), tier: Tier::XHigh, thinking: ThinkingLevel::Persistent, ..request() }
@@ -13,6 +31,30 @@ fn allow_alice(s: &ChatGptSession) {
     let policy = Policy { budget_seconds: 86_400, refresh_seconds: Some(43_200) };
     s.model_capabilities.lock().unwrap().insert(MODEL.into(), json!({"effort_levels":["low","max"]}));
     *s.persistent_policy.lock().unwrap() = Some((ChatGptSession::key(&tokens("alice")), policy));
+}
+
+#[tokio::test]
+async fn only_the_root_sets_a_persistent_budget() {
+    let (s, _) = fixture(vec![]).await;
+    let p = s.provider(None);
+    let table = crate::CapabilityTable::shared();
+    let key = ChatGptSession::key(&tokens("alice"));
+    let mut child = persistent_request();
+    child.run_id = "child".into();
+    assert!(p.prepare_persistent_child(child.clone(), table, &key).is_err());
+    allow_alice(&s);
+    assert!(p.prepare_persistent_child(child.clone(), table, "other").is_err());
+    let fresh = p.prepare_persistent_child(child.clone(), table, &key).unwrap();
+    assert!(persistent::is_wire(&fresh.payload));
+    assert!(!fresh.payload.to_string().contains("task deadline"));
+    let root = persistent_request();
+    let wire = p.prepare(root.clone()).unwrap();
+    let deadline = s.persistent_fork_deadline(root.run_id.as_str()).unwrap();
+    assert!(wire.payload.to_string().contains(&deadline));
+    child.messages.push(msg(Role::User, vec![Block::Text { text: deadline.clone() }], vec![]));
+    let fork = p.prepare_persistent_child(child, table, &key).unwrap();
+    assert_eq!(fork.payload.to_string().matches(&deadline).count(), 1);
+    assert!(!s.is_persistent_run("child"));
 }
 
 #[tokio::test]
@@ -34,19 +76,7 @@ async fn persistent_is_native_and_does_not_rotate_or_replace_max() {
     // Step 2 appends reasoning/tool history; everything before the trailing deadline must be a byte-stable prefix.
     let mut later = request.clone();
     later.step_id = "three".into();
-    let msg = |role, blocks, native_items| Message {
-        id: "m".into(),
-        seq: 1,
-        role,
-        blocks,
-        extracted_notes: vec![],
-        skeletal_summary: String::new(),
-        canonical_bytes_ref: None,
-        source: Provenance::User { device_id: "d".into() },
-        is_pinned: false,
-        complete: true,
-        native_items,
-    };
+
     request.messages = vec![msg(Role::User, vec![Block::Text { text: "hi".into() }], vec![])];
     later.messages = vec![
         request.messages[0].clone(),

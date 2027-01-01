@@ -168,6 +168,43 @@ async fn subagent_bare_model_routes_to_matching_provider_instead_of_tier() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_can_request_persistent_on_chatgpt_astra() {
+    let (f, parent, sid) = setup_tiered_fixture("auto_approve").await;
+    let model = harness_providers::chatgpt::persistent::MODEL;
+    let child = Arc::new(RecordingSubagentProvider::default());
+    f.service.registry.register(ProviderEntry {
+        id: "chatgpt".into(),
+        kind: "chatgpt".into(),
+        base_url: String::new(),
+        models: vec![model.into()],
+        has_key: true,
+        provider: Some(child.clone()),
+    });
+    f.service.registry.chatgpt.set_test_account("owner");
+    parent.push_low(tool_call_events(
+        "delegate",
+        "subagent",
+        json!({"background":false,"context":"fresh","task":"check route",
+               "model":format!("chatgpt/{model}"),"thinking":"persistent"}),
+    ));
+    parent.push_low(vec![ModelEvent::TextDelta { text: "PARENT_DONE".into() }]);
+    let turn = json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"delegate"}]});
+    f.service.turn_send(&f.admin, command("persistent-child", turn)).await.unwrap();
+    assert_eq!(f.finalized(&sid).await["text"], "PARENT_DONE");
+    let parent_requests = parent.take_requests();
+    let tools = parent_requests[0].tools_schema["tools"].as_array().unwrap();
+    let subagent = tools.iter().find(|tool| tool["name"] == "subagent").unwrap();
+    assert!(subagent["parameters"]["properties"]["thinking"]["enum"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("persistent")));
+    let requests = child.take_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].thinking, ThinkingLevel::Persistent);
+    assert_eq!(requests[0].model_id, model);
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_unknown_model_or_provider_fails_before_dispatch() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let invalid = ["no-such-model", "missing/model-high", "tiered/no-such-model"];

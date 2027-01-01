@@ -12,6 +12,8 @@ pub(super) struct ActorRecipe {
     pub provider_id: String,
     pub model_id: String,
     pub thinking: ThinkingLevel,
+    #[serde(default)]
+    pub persistent_account: Option<String>,
     pub tier: Tier,
     pub features: HarnessFeatures,
     pub settings: ChildSettings,

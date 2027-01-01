@@ -83,6 +83,11 @@ impl SessionToolRunner {
                 route.thinking = parent.thinking;
                 route.brief = build_fork_user_prompt(&notes, &plan.brief);
                 route.context = "fork";
+                if parent.thinking == ThinkingLevel::Persistent {
+                    if let Some(deadline) = route.registry.chatgpt.persistent_fork_deadline(parent.run_id.as_str()) {
+                        route.brief = format!("{deadline}\n\n{}", route.brief);
+                    }
+                }
                 route.fork = Some(Fork {
                     prefix: (parent.system_layers.clone(), parent.tools_schema.clone()),
                     catalog: parent.catalog.clone(),

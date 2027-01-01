@@ -28,6 +28,13 @@ impl ChatGptSession {
             .map(|(_, policy)| policy.clone())
     }
 
+    pub fn persistent_fork_deadline(&self, run: &str) -> Option<String> {
+        let (account, start) = self.persistent_runs.lock().unwrap().get(run)?.clone();
+        let policy = self.persistent_policy.lock().unwrap();
+        let (_, policy) = policy.as_ref().filter(|(key, _)| *key == account)?;
+        Some(persistent::deadline_text(start + chrono::Duration::seconds(policy.budget_seconds)))
+    }
+
     pub fn is_persistent_run(&self, run_id: &str) -> bool {
         self.persistent_runs.lock().unwrap().contains_key(run_id)
     }
@@ -151,6 +158,33 @@ pub(super) struct SessionProvider {
 }
 
 impl SessionProvider {
+    fn prepare_request(
+        &self,
+        mut r: PreparedRequest,
+        child_account: Option<&str>,
+    ) -> Result<WireRequest, ProviderError> {
+        self.session.ensure_loaded_sync()?;
+        let account = self.session.active()?;
+        self.check_handoff(&account, &mut r)?;
+        let persistent = r.thinking == ThinkingLevel::Persistent;
+        let deadline = self.take_persistent(&account, &mut r, child_account)?;
+        let table = self.fit_model(&mut r)?;
+        let provider = Arc::new(self.session.adapter_for(&account, self.resolver.clone())?);
+        let mut wire = provider.write(&r, table.as_ref().unwrap_or(CapabilityTable::shared()))?;
+        if persistent {
+            persistent::encode(&mut wire.payload, deadline)?;
+        } else {
+            adapter::instructions_as_developer(&mut wire.payload);
+            freeform::encode(&mut wire.payload);
+        }
+        let fast = self.session.uses_fast_tier(&account);
+        set_service_tier(&mut wire.payload, fast);
+        wire.wire_hash = crate::compute_wire_hash(&wire.payload)?;
+        let key = format!("{}:{}", wire.request_key, wire.wire_hash);
+        self.remember(PreparedBinding { key, account, provider, fast, in_flight: 0 });
+        Ok(wire)
+    }
+
     /// The handoff to a fresh Persistent run is a local checkpoint, not permission to forward an old
     /// account's encrypted reasoning. Public text and the tool history stay.
     fn check_handoff(&self, account: &Account, r: &mut PreparedRequest) -> Result<(), ProviderError> {
@@ -190,6 +224,7 @@ impl SessionProvider {
         &self,
         account: &Account,
         r: &mut PreparedRequest,
+        child_account: Option<&str>,
     ) -> Result<Option<chrono::DateTime<chrono::Utc>>, ProviderError> {
         if r.thinking != ThinkingLevel::Persistent {
             return Ok(None);
@@ -197,9 +232,14 @@ impl SessionProvider {
         if r.model_id != persistent::MODEL || r.quota_bucket_id.0 == "prefetch" {
             return Err(persistent::unavailable());
         }
-        let deadline = self.session.persistent_deadline(account, r.run_id.as_str())?;
         r.thinking = ThinkingLevel::Max;
-        Ok(Some(deadline))
+        if let Some(key) = child_account {
+            if key != account.record.key || self.session.persistent_policy_for(account).is_none() {
+                return Err(persistent::unavailable());
+            }
+            return Ok(None);
+        }
+        self.session.persistent_deadline(account, r.run_id.as_str()).map(Some)
     }
 
     /// Moves the level to one the model advertises. The table says which these are.
@@ -270,27 +310,17 @@ impl RequestProvider for SessionProvider {
         ChatGptProvider::subscription_capabilities()
     }
 
-    fn prepare(&self, mut r: PreparedRequest) -> Result<WireRequest, ProviderError> {
-        self.session.ensure_loaded_sync()?;
-        let account = self.session.active()?;
-        self.check_handoff(&account, &mut r)?;
-        let deadline = self.take_persistent(&account, &mut r)?;
-        let table = self.fit_model(&mut r)?;
-        let provider = Arc::new(self.session.adapter_for(&account, self.resolver.clone())?);
-        let mut wire = provider.write(&r, table.as_ref().unwrap_or(CapabilityTable::shared()))?;
-        match deadline {
-            Some(deadline) => persistent::encode(&mut wire.payload, deadline)?,
-            None => {
-                adapter::instructions_as_developer(&mut wire.payload);
-                freeform::encode(&mut wire.payload);
-            }
-        }
-        let fast = self.session.uses_fast_tier(&account);
-        set_service_tier(&mut wire.payload, fast);
-        wire.wire_hash = crate::compute_wire_hash(&wire.payload)?;
-        let key = format!("{}:{}", wire.request_key, wire.wire_hash);
-        self.remember(PreparedBinding { key, account, provider, fast, in_flight: 0 });
-        Ok(wire)
+    fn prepare(&self, r: PreparedRequest) -> Result<WireRequest, ProviderError> {
+        self.prepare_request(r, None)
+    }
+
+    fn prepare_persistent_child(
+        &self,
+        r: PreparedRequest,
+        _table: &CapabilityTable,
+        account: &str,
+    ) -> Result<WireRequest, ProviderError> {
+        self.prepare_request(r, Some(account))
     }
 
     fn start(&self, request: WireRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {

@@ -53,6 +53,7 @@ fn admitted(f: &Fixture, parent: &str, background: bool) -> HotChild {
         settings,
         window: 256000,
         fork_prefix: None,
+        persistent_account: None,
         sends_whole_list: true,
         team_job: None,
         team_lead: false,

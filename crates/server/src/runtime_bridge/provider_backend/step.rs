@@ -92,6 +92,7 @@ impl Step {
         catalog: Option<PinnedBridgeCatalog>,
     ) {
         let snapshot = crate::cache_keepalive::ParentTurnSnapshot {
+            run_id: request.run_id.clone(),
             provider_id: request.provider_id.0.clone(),
             model_id: request.model_id.clone(),
             tier: request.tier,

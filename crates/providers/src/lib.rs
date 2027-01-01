@@ -136,6 +136,14 @@ pub trait RequestProvider: Send + Sync + 'static {
     ) -> Result<WireRequest, ProviderError> {
         self.prepare(request)
     }
+    fn prepare_persistent_child(
+        &self,
+        request: PreparedRequest,
+        table: &CapabilityTable,
+        _account: &str,
+    ) -> Result<WireRequest, ProviderError> {
+        self.prepare_with_capability_table(request, table)
+    }
     /// Optional host standing-guidance layout. Non-opted-in adapters must ignore the hint.
     fn prepare_with_stable_developer_prefix(
         &self,
