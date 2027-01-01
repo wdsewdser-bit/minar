@@ -133,6 +133,11 @@ fn legacy_route(provider: &str, model: &str) -> Option<EffectiveUsageRoute> {
         "claude-bridge" => Profile::ClaudeSubscription,
         "agy" | "gemini" | "google" | "deepseek" | "glm" | "zai" | "zhipu" | "z.ai" | "kimi" | "moonshot"
         | "minimax" => Profile::Unknown,
+        _ if harness_providers::usage_prices::openai(model, 0).is_some()
+            || harness_providers::usage_prices::claude(model, 0).is_some() =>
+        {
+            Profile::Unknown
+        }
         _ => return None,
     };
     Some(EffectiveUsageRoute {
@@ -217,8 +222,8 @@ pub(super) fn read(c: &rusqlite::Connection, sid: &str) -> std::result::Result<V
                     .and_then(|v| u64::try_from(v).ok());
             }
         }
-        // A legacy built-in subscription provider ID is the only inferred
-        // route allowed; custom provider IDs never imply a billing profile.
+        // Built-in subscription IDs identify their profile. Other exact known
+        // model IDs only establish a public reference, never gateway billing.
         let inferred_route = if route.is_none() { legacy_route(&provider, &model) } else { None };
         let chosen_route = route.as_ref().or(inferred_route.as_ref());
         let subscription = chosen_route.is_some_and(|r| {
@@ -228,8 +233,11 @@ pub(super) fn read(c: &rusqlite::Connection, sid: &str) -> std::result::Result<V
                     | harness_types::UsageBillingProfile::ClaudeSubscription
             )
         });
-        let gpt_input_covers_unreported_write =
-            chosen_route.is_some_and(|r| r.billing_profile == harness_types::UsageBillingProfile::ChatGptSubscription);
+        let gpt_input_covers_unreported_write = chosen_route.is_some_and(|r| {
+            r.billing_profile == harness_types::UsageBillingProfile::ChatGptSubscription
+                || (r.billing_profile == harness_types::UsageBillingProfile::Unknown
+                    && harness_providers::usage_prices::openai(&r.model_id, 0).is_some())
+        });
         // Reprice subscription receipts instead of importing SDK/API-equivalent
         // premiums from legacy keeper policy. Otherwise honor a stored cost,
         // falling back to reference pricing with per-attempt basis.
@@ -365,7 +373,10 @@ mod tests {
         assert_eq!(rollup.totals["cache_write"].tokens, None);
         assert_eq!(rollup.totals["cache_write"].reported_attempts, 0);
         assert_eq!(rollup.totals["reasoning"].tokens, Some(2));
-        assert!(legacy_route("custom-gpt", "gpt-6.3-astra").is_none());
+        let proxy = legacy_route("custom-gpt", "gpt-6.3-astra").unwrap();
+        assert_eq!(proxy.billing_profile, harness_types::UsageBillingProfile::Unknown);
+        assert!(reference_price(&proxy, None, &counts, None).is_some());
+        assert!(legacy_route("custom-gpt", "unrecognized-model").is_none());
     }
     #[test]
     fn lifetime_counts_parent_rows_and_grandchild_aggregates_once() {
@@ -401,6 +412,28 @@ mod tests {
         let child = read(&db, "child").unwrap();
         assert_eq!(child["coverage"]["total"], 2);
         assert_eq!(child["totals"]["input_uncached"]["tokens"], 107);
+        // Third-party receipts have unknown billing, but an exact model ID
+        // and actual token counts. Show the known reference sum, not zero or
+        // an inferred invoice; one missing receipt stays visibly unknown.
+        db.execute_batch(
+            r#"
+            INSERT INTO session VALUES('proxy',NULL);
+            INSERT INTO run VALUES('proxy-a','proxy','1','gpt-6.3-astra'),('proxy-b','proxy','1','gpt-6.3-astra');
+            INSERT INTO usage VALUES
+            ('proxy-a','reported','{"effective_route":{"provider_id":"1","model_id":"gpt-6.3-astra","kind":"responses","route":"api","billing_profile":"unknown"}}','{}','1','gpt-6.3-astra',100,200,NULL,NULL,NULL,NULL,NULL,5,NULL),
+            ('proxy-b','unknown','{}','{}','1','gpt-6.3-astra',NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL);
+            "#,
+        ).unwrap();
+        let proxy_receipt = read(&db, "proxy").unwrap();
+        assert_eq!(proxy_receipt["coverage"], json!({"total":2,"complete":1,"partial":0,"unknown":1}));
+        assert_eq!(proxy_receipt["totals"]["total_tokens"], json!({"tokens":305,"reported_attempts":1}));
+        assert_eq!(proxy_receipt["cost"]["reported_attempts"], 1);
+        assert!((proxy_receipt["cost"]["usd"].as_f64().unwrap() - 0.00108).abs() < 1e-12);
+        assert!(proxy_receipt["cost"]["by_basis"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|v| v.contains("official_model_reference_base")));
         let empty = read(&db, "empty").unwrap();
         assert_eq!(empty["totals"]["total_tokens"]["tokens"], Value::Null);
     }

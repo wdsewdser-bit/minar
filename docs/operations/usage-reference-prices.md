@@ -36,6 +36,13 @@ no cost estimate, rather than zero.
   reference price, as a usage-equivalent estimate only. Native Anthropic API
   distinguishes 5m and 1h prices. Haiku 5.5 pricing changes above 100,000 input
   tokens; request-level evidence is needed to apply that tier accurately.
+- Exact known GPT/Claude model IDs on a gateway with an unknown billing profile
+  still use an official model base-rate reference. GPT uses Standard short
+  rates without cache-write or long-context premiums (separately reported
+  writes count once at the ordinary input rate). Claude uses its known cache
+  write TTLs, or the short-write reference when the TTL is absent. This is a
+  comparison, not an inferred gateway tariff or subscription charge. Historical
+  records with exact GPT/Claude model IDs can use the same reference.
 - Exact observed Gemini, DeepSeek, Z.AI, Kimi, MiniMax model IDs may use
   the documented public model reference even through a custom gateway, rather
   than claim its tariff. Legacy records without an observed effective route

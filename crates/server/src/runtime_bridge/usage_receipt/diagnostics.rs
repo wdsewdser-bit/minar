@@ -37,6 +37,43 @@ pub(in crate::runtime_bridge) fn price_counts(
         } else {
             model
         };
+        // Exact public model IDs are sufficient for a base-rate comparison
+        // even when a third-party gateway does not report its billing profile.
+        // Do not infer subscription/API billing, long-context premiums, or a
+        // gateway debit from its model name. Report ordinary input once.
+        if let Some(p) = prices::openai(model, 0) {
+            let amount = (input.checked_add(write.unwrap_or(0))? as f64 * p.input
+                + read as f64 * p.cache_read
+                + output as f64 * p.output)
+                / 1e6;
+            return amount.is_finite().then_some((
+                amount,
+                format!(
+                    "v2:official_model_reference_base_no_premiums:{}:{}:{model}",
+                    prices::DATE,
+                    prices::OPENAI_SOURCE
+                ),
+            ));
+        }
+        if let Some(p) = prices::claude(model, 0) {
+            let write = write?;
+            // Honor known TTLs; otherwise a 5-minute reference is a
+            // conservative model-price comparison, not a billed amount.
+            let long = long.unwrap_or(0);
+            if long > write || short.is_some_and(|a| a > write - long) {
+                return None;
+            }
+            let amount = (input as f64 * p.input
+                + read as f64 * p.cache_read
+                + (write - long) as f64 * p.cache_write_5m
+                + long as f64 * p.cache_write_1h
+                + output as f64 * p.output)
+                / 1e6;
+            return amount.is_finite().then_some((
+                amount,
+                format!("v2:official_model_reference_base:{}:{}:{model}", prices::DATE, prices::CLAUDE_SOURCE),
+            ));
+        }
         let ([i, r, o], source) = prices::other_reference(model)?;
         // A legacy row lacking an explicit effective route is eligible only
         // for the built-in family IDs allowed by the caller.
@@ -293,6 +330,26 @@ mod tests {
     }
 
     #[test]
+    fn unknown_responses_gateway_uses_exact_official_model_base_rate() {
+        let mut r = route(Profile::Unknown);
+        r.provider_id = "1".into();
+        r.kind = "responses".into();
+        r.route = "api".into();
+        r.model_id = "gpt-6.3-astra".into();
+        let counts = [Some(100_000), Some(2_000_000), None, None, None, None, None, Some(50_000), None];
+        let (cost, basis) = price_counts(&r, Some("default"), &counts).unwrap();
+        assert!((cost - 3.6).abs() < 1e-10);
+        assert!(basis.contains("official_model_reference_base_no_premiums"));
+        assert!(basis.contains(prices::OPENAI_SOURCE));
+        let mut explicit_write = counts;
+        explicit_write[2] = Some(100);
+        assert!((price_counts(&r, None, &explicit_write).unwrap().0 - cost - 0.0008).abs() < 1e-10);
+        assert!(price_counts(&r, Some("fast"), &counts).is_none());
+        r.model_id = "gpt-6.3-astra-custom".into();
+        assert!(price_counts(&r, None, &counts).is_none());
+    }
+
+    #[test]
     fn codex_no_long_or_write_premium() {
         let mut r = route(Profile::ChatGptSubscription);
         r.model_id = "gpt-6.3-astra".into();
@@ -322,7 +379,9 @@ mod tests {
         s.long = s.write;
         assert_eq!(price(&api, None, &s).unwrap().0, 4.);
         assert_eq!(price(&sub, None, &s).unwrap().0, 2.5);
-        assert!(price(&route(Profile::Unknown), None, &s).is_none());
+        let (reference, basis) = price(&route(Profile::Unknown), None, &s).unwrap();
+        assert_eq!(reference, 4.);
+        assert!(basis.contains("official_model_reference_base"));
         assert!(price(&api, Some("priority"), &s).is_none());
         s.read = None;
         assert!(price(&sub, None, &s).is_none());
