@@ -206,7 +206,10 @@ impl Step {
         let selected = features.as_ref().is_some_and(|f| f.picture_model_selected(model));
         let features = features.filter(|features| visible && features.sends_pictures_to(model));
         self.program_pictures = features.as_ref().is_some_and(|features| features.program_pictures);
-        self.text_pictures = features.map(|features| Reader::new(model, features.picture_style(model)));
+        self.text_pictures = features.map(|features| {
+            let enabled = std::env::var("MINAR_ASTRA_SINGLE_PAGE").as_deref() == Ok("1");
+            Reader::for_tools(model, &plan.expanded_model, features.picture_style(model), enabled)
+        });
         plan.bridge_mcp.set_text_pictures(&self.ids.session, self.text_pictures);
         plan.bridge_mcp.set_program_pictures(&self.ids.session, self.program_pictures);
         if delivery == ImageDelivery::Everywhere && selected {

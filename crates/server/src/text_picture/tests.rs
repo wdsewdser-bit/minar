@@ -1,6 +1,6 @@
 use super::*;
 
-const CLAUDE: Reader = Reader { billing: Billing::Claude, style: PictureStyle::Standard };
+const CLAUDE: Reader = Reader { billing: Billing::Claude, style: PictureStyle::Standard, single_page: false };
 
 /// The pixels of a page, by the format that `png` writes.
 fn pixels(page: &[u8]) -> (usize, usize, Vec<u8>) {
@@ -138,7 +138,7 @@ fn the_condensed_style_has_narrow_digits_and_marks_too() {
 
 fn starts_of(text: &str) -> Vec<Start> {
     let lines: Vec<_> = text.lines().map(Line::from).collect();
-    starts::of(&lines, Reader { billing: Billing::Claude, style: PictureStyle::Ditto }.into())
+    starts::of(&lines, Reader { style: PictureStyle::Ditto, ..CLAUDE }.into())
 }
 
 #[test]
@@ -181,17 +181,17 @@ fn the_groups_of_lines_save_the_most_room_together() {
 #[test]
 fn only_the_ditto_style_draws_a_shared_start_once() {
     let text: String = (0..200).map(|i| format!("crates/server/src/text_picture/{i}.rs: let at = {i};\n")).collect();
-    let drawn = |style| draw(&text, Reader { billing: Billing::Claude, style }).unwrap();
+    let drawn = |style| draw(&text, Reader { style, ..CLAUDE }).unwrap();
     let [ditto, proportional] = [PictureStyle::Ditto, PictureStyle::Proportional].map(drawn);
     assert!(ditto.legend().contains("An orange box 〃") && !proportional.legend().contains("orange"));
     let size = |drawn: &Drawn| drawn.pages.iter().map(|page| pixels(page)).map(|(w, h, _)| w * h).sum::<usize>();
     assert!(size(&ditto) * 10 < size(&proportional) * 8);
     let flat: String = (0..200).map(|i| format!("{i} files were found in the folder\n")).collect();
-    let flat = draw(&flat, Reader { billing: Billing::Claude, style: PictureStyle::Ditto }).unwrap();
+    let flat = draw(&flat, Reader { style: PictureStyle::Ditto, ..CLAUDE }).unwrap();
     assert!(!flat.legend().contains("orange"));
 
     // The bar is 4 pixels wide and never the first mark of a row, and the box of a 〃 is 18.
-    let mut strip = Strip::new(Reader { billing: Billing::Claude, style: PictureStyle::Ditto }.into());
+    let mut strip = Strip::new(Reader { style: PictureStyle::Ditto, ..CLAUDE }.into());
     let line = "crates/server/a.rs".into();
     for start in [Start::Shared(14), Start::Repeated(14)] {
         strip.line(&line, start, false, &mut Pieces::default());
@@ -398,4 +398,76 @@ fn claude_gets_short_results_as_pictures_but_not_their_hashes() {
     assert!(draw_result(&format!("{short}{hash}\n"), CLAUDE).is_none());
     assert!(draw_result(&format!("{short}{}\n", &hash[..12]), CLAUDE).is_some());
     assert!(draw_result(&format!("{}{hash}\n", line.repeat(300)), CLAUDE).is_some(), "as before");
+}
+
+const ASTRA: &str = "gpt-6.3-astra";
+
+fn numbered(count: usize) -> String {
+    let lines: String =
+        (1..=count).map(|i| format!("{i}|    let owner_name = records[index].owner_name.clone();\n")).collect();
+    format!("src/source.rs\n{lines}[#80]\n[harness_hint: exact note]")
+}
+
+#[test]
+fn single_page_needs_opt_in_and_the_same_default_astra_route() {
+    let plain = Reader::new(ASTRA, None);
+    assert_eq!(Reader::for_tools(ASTRA, ASTRA, None, false), plain);
+    assert_eq!(Reader::for_tools(ASTRA, "gpt-6-luna", None, true), plain);
+    assert_eq!(Reader::for_tools(ASTRA, ASTRA, Some(PictureStyle::Roomy), true), plain);
+    assert_eq!(Reader::for_tools("gpt-6", "gpt-6", None, true), Reader::new("gpt-6", None));
+    let reader = Reader::for_tools(ASTRA, ASTRA, None, true);
+    assert_ne!(reader, plain);
+    let saved = serde_json::to_value(reader).unwrap();
+    assert_eq!(saved, serde_json::to_value(plain).unwrap());
+    assert_eq!(serde_json::from_value::<Reader>(saved).unwrap(), plain);
+}
+
+#[test]
+fn numbered_source_saves_tiles_with_the_same_legend_and_receipt() {
+    let text = numbered(120);
+    let read = |enabled| Reader::for_tools(ASTRA, ASTRA, None, enabled);
+    let (stock, notes) = draw_result(&text, read(false)).unwrap();
+    let (new, after) = draw_result(&text, read(true)).unwrap();
+    assert_eq!(notes, "[harness_hint: exact note]");
+    assert_eq!((new.legend(), after), (stock.legend(), notes));
+    let tiles = |d: &Drawn| {
+        d.pages
+            .iter()
+            .map(|p| {
+                let (w, h, _) = pixels(p);
+                w.div_ceil(32) * h.div_ceil(32)
+            })
+            .sum::<usize>()
+    };
+    assert_eq!(new.pages.len(), 1);
+    assert!(tiles(&new) + 24 <= tiles(&stock) && tiles(&new) * 100 <= tiles(&stock) * 95);
+    assert_eq!(draw_result(&text, read(true)).unwrap().0.pages, new.pages);
+    assert_eq!(draw(&text, read(true)).unwrap().pages, draw(&text, read(false)).unwrap().pages);
+
+    // h.read 可以一次打印多个连续片段，标题与回执都留在原位。
+    let ranges = text
+        .replace("src/source.rs", "src/source.rs 1-60/200 rev ab12cd34")
+        .replace("\n61|", "\n\nsrc/source.rs 61-120/200 rev ab12cd34\n61|")
+        .replace('|', ": ");
+    let before = draw_result(&ranges, read(false)).unwrap();
+    let after = draw_result(&ranges, read(true)).unwrap();
+    assert_eq!((after.0.legend(), after.1), (before.0.legend(), before.1));
+    assert!(tiles(&after.0) < tiles(&before.0));
+}
+
+#[test]
+fn unsupported_or_multipage_results_keep_roomy_bytes() {
+    let body = numbered(90);
+    for text in [
+        numbered(240),
+        body.replace("30|", "31|"),
+        body.replace("src/source.rs", "[truncated result]"),
+        body.replace("owner_name", "变量名称"),
+        body.replace("records", "0123456789abcdef0123456789abcdef"),
+    ] {
+        let get = |on| draw_result(&text, Reader::for_tools(ASTRA, ASTRA, None, on)).map(|(d, _)| d.pages);
+        let stock = get(false).unwrap();
+        assert_eq!(get(true).unwrap(), stock);
+    }
+    assert!(draw_result(&numbered(3), Reader::for_tools(ASTRA, ASTRA, None, true)).is_none());
 }

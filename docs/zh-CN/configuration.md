@@ -1,4 +1,4 @@
-<!-- source: docs/configuration.md fd03867247e8 -->
+<!-- source: docs/configuration.md 6a43e24623de -->
 
 [English](../configuration.md)
 
@@ -65,6 +65,8 @@
 | `handoff_pictures`<br>`压缩上下文交接包` | 独立实验选项，默认关，从下一次换窗开始生效。支持用户图片输入的所选模型更便宜时用图片读取历史经验、已完成任务详情和旧操作；活动任务、决定、长期约束、下一步、精确文件锚点及易混数字比较保留文字。旧键名可由精确 `ledger_read` 的 `stored_keys` 字段搜索，所有原始键和值仍在。原始交接记录保留；不支持图片、找不到精确查询工具或省不下时保持文字。已压缩的当前窗口不因关闭选项而改变布局 |
 | `text_picture_models`<br>`使用图片的模型` | `text_pictures` 和 `handoff_pictures` 对哪些模型生效，默认 `claude-opus-5-6` 和 `claude-sonnet-5-6`。其他模型看图可能串行、认错数字 |
 | `text_picture_styles`<br>`图片的画法` | 每个模型的图片怎么画，例如 `{"claude-opus-5-6": "compact"}`。`roomy`（宽松）的行距是 16 像素，GPT 需要它，图比 `standard`（标准）大 15%；`proportional`（比例字体）让每个字母只占自己需要的宽度，图小 7%，Opus 和 Sonnet 看得差不多准；`ditto`（省略相同行首）在此基础上，把连续几行相同的开头只画一次，图小 11%，搜索结果最多小 41%，目前只有 Opus 测过；`condensed`（窄字母）连数字和标点也画窄，图小 24%，目前只有 Opus 测过；`compact`（紧凑）的字更窄，图小 8%，适合 Sonnet，但 Opus 和 GPT 看错的行约多一倍（[对照](benchmarks/README.md#选哪种画法)）。没有单独设置的模型，GPT 用 `roomy`，其他用 `standard` |
+
+如需试用单页源码排版，启动 Minar 前设置 `MINAR_ASTRA_SINGLE_PAGE=1`，为 `gpt-6.3-astra` 开启文字转图，保留默认画法。仅对原本会转图的连续编号源码工具结果生效。短行收窄英文字母，长行沿用宽松字形，交替底色便于跟随行号。选出的排版必须放进一页，不增加折行的源码行数，同时省下至少 5% 和 24 个图块，否则沿用原版。清除环境变量后重启即可关闭。
 
 ## `config.json`
 
