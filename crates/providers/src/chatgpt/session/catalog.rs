@@ -15,6 +15,8 @@ impl ChatGptSession {
         let mut capabilities = json!(*self.model_capabilities.lock().unwrap());
         if self.native_persistent_available() {
             capabilities[persistent::MODEL]["native_persistent"] = json!(true);
+            // Explicit protocol gate: older servers support session-only Persistent.
+            capabilities[persistent::MODEL]["native_persistent_tier"] = json!(true);
         }
         capabilities
     }

@@ -67,6 +67,7 @@ async fn persistent_is_native_and_does_not_rotate_or_replace_max() {
     assert!(http.sent.lock().unwrap().is_empty());
     allow_alice(&s);
     assert_eq!(s.thinking_capabilities()[MODEL]["native_persistent"], true);
+    assert_eq!(s.thinking_capabilities()[MODEL]["native_persistent_tier"], true);
     let first = p.prepare(request.clone()).unwrap();
     assert_eq!(first.payload["reasoning"], json!({"effort":"disabled","context":"all_turns","summary":"auto"}));
     assert_eq!(first.payload["stream_options"], json!({"reasoning_summary_delivery":"sequential_cutoff"}));

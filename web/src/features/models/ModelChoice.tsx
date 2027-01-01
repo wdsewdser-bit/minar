@@ -11,7 +11,7 @@ import {
   modelOptionLabel,
   normalizeTarget,
   thinkingChoices,
-  sessionThinkingChoices,
+  tierThinkingChoices,
 } from "../providers/providerStatus.ts";
 import { optionKey, providerModels, SEP, THINKING_LABELS, thinkingLabel } from "./modelLabels.ts";
 
@@ -39,7 +39,7 @@ export function ModelChoice(props: {
   const selected = () => props.providers.find((p) => p.provider_id === props.target.provider_id);
   const models = () => providerModels(selected(), props.pool);
   const target = () => displayTarget(props.target, selected());
-  const levels = () => (props.allowPersistentTier ? sessionThinkingChoices : thinkingChoices)(selected(), target().model_id, props.pool);
+  const levels = () => (props.allowPersistentTier ? tierThinkingChoices : thinkingChoices)(selected(), target().model_id, props.pool);
   const unverified = () => !!target().model_id && !models().includes(target().model_id);
   const remembered = new Map<string, TierBindingTarget>();
   const inherited = () => !!props.inherit && !props.target.model_id;

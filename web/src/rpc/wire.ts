@@ -178,6 +178,8 @@ export interface ProviderModelCapability {
   default_cache_ttl_secs?: number;
   default_thinking?: ThinkingLevel;
   native_persistent?: boolean;
+  /** This server also supports storing verified Persistent primary tier defaults. */
+  native_persistent_tier?: boolean;
   effort_variants?: Partial<Record<ThinkingLevel, string>>;
   model_aliases?: string[];
 }

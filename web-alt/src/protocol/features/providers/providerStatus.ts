@@ -207,6 +207,17 @@ export function sessionThinkingChoices(
     : ordinary;
 }
 
+// Old servers support native Persistent sessions but cannot save it in tier bindings.
+export function tierThinkingChoices(
+  p: ProviderStatus | undefined,
+  model: string,
+  pool?: ModelPoolItem[],
+): ThinkingLevel[] {
+  return p?.thinking_capabilities?.[model]?.native_persistent_tier === true
+    ? sessionThinkingChoices(p, model, pool)
+    : thinkingChoices(p, model, pool);
+}
+
 // Project an old saved wire ID for display without mutating the saved selection.
 export function displayTarget(t: TierBindingTarget, p?: ProviderStatus): TierBindingTarget {
   if (p?.resolved_model_capabilities) {
@@ -225,7 +236,7 @@ export function normalizeTarget(t: TierBindingTarget, p?: ProviderStatus, pool?:
   const display = displayTarget(t, p);
   const model = display.model_id;
   const cap = resolvedCapability(p, model);
-  const levels = allowPersistentTier ? sessionThinkingChoices(p, model, pool) : thinkingChoices(p, model, pool);
+  const levels = allowPersistentTier ? tierThinkingChoices(p, model, pool) : thinkingChoices(p, model, pool);
   const defaultLevel = findPoolItem(pool, p?.provider_id, model)?.default_thinking ?? cap?.default_thinking;
   const level = display.default_thinking;
   const highest =
