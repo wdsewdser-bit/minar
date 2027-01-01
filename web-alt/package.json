@@ -1,0 +1,41 @@
+{
+  "name": "minar-ui",
+  "version": "1.0.2",
+  "private": true,
+  "type": "module",
+  "description": "Standalone SolidJS + Kobalte + Tailwind v4 WebUI theme bundle (--web-dist / config.web_dist) for Minar",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "lint": "biome check .",
+    "fix": "biome check --write .",
+    "typecheck": "tsc --noEmit",
+    "test:unit": "node --test src/theme/contrast.test.mjs src/theme/customTheme.test.mjs src/theme/syntaxHighlight.test.mjs src/tests/markdown.test.mjs src/tests/kernel.test.mjs src/tests/lifetimeUsage.test.mjs",
+    "test:e2e": "node src/tests/run-live-e2e.mjs",
+    "release": "node scripts/release-pack.mjs",
+    "release:verify": "node scripts/verify-release.mjs",
+    "install:bundle": "node scripts/install-bundle.mjs",
+    "sync-protocol": "node scripts/sync-protocol.mjs"
+  },
+  "dependencies": {
+    "@kobalte/core": "^0.13.11",
+    "@tanstack/solid-virtual": "^3.13.12",
+    "katex": "^0.19.6",
+    "marked": "^15.0.12",
+    "solid-js": "^1.9.5"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.2.4",
+    "@tailwindcss/vite": "^4.1.11",
+    "@types/katex": "^0.16.8",
+    "@types/node": "^22.20.8",
+    "tailwindcss": "^4.1.11",
+    "typescript": "^5.8.2",
+    "vite": "^6.3.5",
+    "vite-plugin-solid": "^2.11.6"
+  }
+}

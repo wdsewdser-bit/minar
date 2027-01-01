@@ -1,0 +1,892 @@
+@import "tailwindcss";
+
+@theme {
+  /* Surface hierarchy */
+  --color-frame: var(--ui-frame);
+  --color-paper: var(--ui-paper);
+  --color-raised: var(--ui-raised);
+  --color-bubble: var(--ui-user-bubble);
+
+  /* Typography inks */
+  --color-title: var(--ui-title);
+  --color-ink: var(--ui-ink);
+  --color-muted: var(--ui-muted);
+
+  /* Hairlines & controls */
+  --color-line: var(--ui-line);
+  --color-edge: var(--ui-edge);
+  --color-box: var(--ui-box);
+
+  /* Brand & interactions */
+  --color-picked: var(--ui-picked);
+  --color-hit: var(--ui-hit);
+  --color-accent: var(--ui-accent);
+  --color-solid: var(--ui-solid);
+  --color-solid-hover: var(--ui-solid-hover);
+  --color-solid-press: var(--ui-solid-press);
+  --color-on-solid: var(--ui-on-solid);
+  --color-hover-frame: var(--ui-hover-frame);
+  --color-press-frame: var(--ui-press-frame);
+  --color-hover-paper: var(--ui-hover-paper);
+  --color-press-paper: var(--ui-press-paper);
+  --color-hover-raised: var(--ui-hover-raised);
+  --color-press-raised: var(--ui-press-raised);
+  --color-segment-active: var(--ui-segment-active);
+  --color-scrim: var(--ui-scrim);
+
+  /* Semantic statuses */
+  --color-bad: var(--ui-bad);
+  --color-bad-hover: var(--ui-bad-hover);
+  --color-bad-bg: var(--ui-bad-bg);
+  --color-attn: var(--ui-attn);
+  --color-attn-bg: var(--ui-attn-bg);
+  --color-attn-border: var(--ui-attn-border);
+  --color-attn-text: var(--ui-attn-text);
+  --color-ok: var(--ui-ok);
+  --color-ok-bg: var(--ui-ok-bg);
+  --color-running: var(--ui-running);
+  --color-running-bg: var(--ui-running-bg);
+  --color-diff-add: var(--ui-diff-add);
+  --color-diff-add-bg: var(--ui-diff-add-bg);
+  --color-diff-add-word: var(--ui-diff-add-word);
+  --color-diff-del: var(--ui-diff-del);
+  --color-diff-del-bg: var(--ui-diff-del-bg);
+  --color-diff-del-word: var(--ui-diff-del-word);
+
+  /* Theme-calibrated Statusline HUD channels */
+  --color-hud-model: var(--ui-hud-model);
+  --color-hud-context: var(--ui-hud-context);
+  --color-hud-cache: var(--ui-hud-cache);
+  --color-hud-cache-bg: var(--ui-hud-cache-bg);
+  --color-hud-quota: var(--ui-hud-quota);
+
+  /* Syntax colors */
+  --color-syn-comment: var(--ui-syn-comment);
+  --color-syn-keyword: var(--ui-syn-keyword);
+  --color-syn-string: var(--ui-syn-string);
+  --color-syn-number: var(--ui-syn-number);
+  --color-syn-title: var(--ui-syn-title);
+  --color-syn-attribute: var(--ui-syn-attribute);
+  --color-syn-type: var(--ui-syn-type);
+  --color-syn-operator: var(--ui-syn-operator);
+
+  /* Typography */
+  --font-sans: var(--ui-font-sans);
+  --font-prose: var(--ui-font-prose);
+  --font-mono: var(--ui-font-mono);
+
+  /* Morphology radii */
+  --radius-cta: var(--ui-radius-cta);
+  --radius-card: var(--ui-radius-card);
+  --radius-composer: var(--ui-radius-composer);
+  --radius-bubble: var(--ui-radius-bubble);
+
+  /* Elevation */
+  --shadow-control: var(--ui-shadow-control);
+  --shadow-card: var(--ui-shadow-card);
+  --shadow-pop: var(--ui-shadow-pop);
+  --shadow-composer: var(--ui-shadow-composer);
+}
+
+/* ── Shared Typography & Base Tokens ──────────────────────────────────────── */
+:root {
+  --ui-font-sans:
+    "Inter", "Noto Sans SC", "PingFang SC", "Segoe UI Variable Text", "Microsoft YaHei UI",
+    sans-serif;
+  --ui-font-serif: "Noto Serif", "Noto Serif SC", "Source Serif 4", "Songti SC", Georgia, serif;
+  --ui-font-mono:
+    "JetBrains Mono", "Cascadia Code", "Cascadia Mono", Consolas, "SF Mono", "Noto Sans SC",
+    "PingFang SC", "Microsoft YaHei UI", monospace;
+  --ui-font-prose: var(--ui-font-serif);
+
+  --ui-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  /* Default Claude Light morphology & unified integer weights */
+  --ui-radius-cta: 8px;
+  --ui-radius-card: 12px;
+  --ui-radius-composer: 16px;
+  --ui-radius-bubble: 14px;
+  --ui-weight-text: 400;
+  --ui-weight-medium: 500;
+  --ui-weight-strong: 600;
+}
+
+:root[data-prose="sans"],
+:root[data-palette="chatgpt"] {
+  --ui-font-prose: var(--ui-font-sans);
+}
+
+:root[data-palette="chatgpt"] {
+  --ui-radius-cta: 9999px;
+  --ui-radius-card: 16px;
+  --ui-radius-composer: 24px;
+  --ui-radius-bubble: 18px;
+}
+
+:root[data-appearance="dark"] {
+  --ui-weight-text: 400;
+  --ui-weight-medium: 500;
+  --ui-weight-strong: 600;
+  --ui-shadow-control: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 1px 2px rgba(0, 0, 0, 0.26);
+  --ui-shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.03), 0 1px 3px rgba(0, 0, 0, 0.28);
+  --ui-shadow-pop:
+    inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 4px 12px rgba(0, 0, 0, 0.36),
+    0 18px 40px rgba(0, 0, 0, 0.48);
+  --ui-shadow-composer:
+    inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 6px 22px rgba(0, 0, 0, 0.34),
+    0 1px 3px rgba(0, 0, 0, 0.22);
+}
+
+:root,
+:root[data-appearance="light"] {
+  --ui-shadow-control: 0 1px 2px rgba(22, 22, 20, 0.05);
+  --ui-shadow-card: 0 1px 2px rgba(22, 22, 20, 0.035), 0 0 0 0 transparent;
+  --ui-shadow-pop: 0 4px 12px rgba(22, 22, 20, 0.07), 0 16px 36px rgba(22, 22, 20, 0.1);
+  --ui-shadow-composer: 0 3px 14px rgba(22, 22, 20, 0.055), 0 1px 2px rgba(22, 22, 20, 0.035);
+}
+
+/* ── Palette 1: Claude Light (OKLCH alabaster & stone, zero yellow cast) ─── */
+:root,
+:root[data-palette="claude"][data-appearance="light"] {
+  --ui-frame: #f4f3ef;
+  --ui-paper: #faf9f7;
+  --ui-raised: #ffffff;
+  --ui-user-bubble: #efeee9;
+  --ui-title: #161614;
+  --ui-ink: #2e2d2a;
+  --ui-muted: #615f5a;
+  --ui-line: #e8e6e1;
+  --ui-edge: #d7d5cf;
+  --ui-box: #817f79;
+  --ui-picked: #eeede8;
+  --ui-hit: #f0d9ce;
+  --ui-accent: #c96442;
+  --ui-solid: #b55231;
+  --ui-on-solid: #ffffff;
+  --ui-bad: #a83220;
+  --ui-hover-frame: #e9e8e4;
+  --ui-press-frame: #deddda;
+  --ui-hover-paper: #efeeec;
+  --ui-press-paper: #e4e3e1;
+  --ui-hover-raised: #f4f4f4;
+  --ui-press-raised: #e8e8e8;
+  --ui-solid-hover: #a14628;
+  --ui-solid-press: #8e3c22;
+  --ui-bad-hover: #932a1a;
+  --ui-bad-bg: #fbece9;
+  --ui-segment-active: #ffffff;
+  --ui-scrim: #16161447;
+  --ui-attn: #9a5b08;
+  --ui-attn-bg: #faf1de;
+  --ui-attn-border: #b47318;
+  --ui-attn-text: #7c4704;
+  --ui-diff-add: #1b693f;
+  --ui-diff-add-bg: #eaf5ed;
+  --ui-diff-add-word: #cfe9d7;
+  --ui-diff-del: #a83220;
+  --ui-diff-del-bg: #fbece9;
+  --ui-diff-del-word: #f4cfc8;
+  --ui-ok: #1b693f;
+  --ui-ok-bg: #eaf5ed;
+  --ui-running: #0f6a63;
+  --ui-running-bg: #e7f4f2;
+  --ui-hud-model: #a84828;
+  --ui-hud-context: #2f5d7c;
+  --ui-hud-cache: #246b4c;
+  --ui-hud-cache-bg: #eaf1ed;
+  --ui-hud-quota: #8c5611;
+  --ui-syn-comment: #615f5a;
+  --ui-syn-keyword: #a14023;
+  --ui-syn-string: #1b693f;
+  --ui-syn-number: #8a520a;
+  --ui-syn-title: #6d3b8e;
+  --ui-syn-attribute: #7c4d24;
+  --ui-syn-type: #0f6a63;
+  --ui-syn-operator: #a14023;
+}
+
+/* ── Palette 2: Claude Dark (warm recessed charcoal, anti-halation ink) ───── */
+:root[data-palette="claude"][data-appearance="dark"] {
+  --ui-frame: #181817;
+  --ui-paper: #21201e;
+  --ui-raised: #2a2927;
+  --ui-user-bubble: #2e2d2a;
+  --ui-title: #efede8;
+  --ui-ink: #d9d6cf;
+  --ui-muted: #aba8a1;
+  --ui-line: #2f2e2b;
+  --ui-edge: #43413d;
+  --ui-box: #89867f;
+  --ui-picked: #2e2c28;
+  --ui-hit: #573e33;
+  --ui-accent: #e28360;
+  --ui-solid: #d97757;
+  --ui-on-solid: #181817;
+  --ui-bad: #ff9f8c;
+  --ui-hover-frame: #232322;
+  --ui-press-frame: #2e2e2d;
+  --ui-hover-paper: #2c2b29;
+  --ui-press-paper: #363533;
+  --ui-hover-raised: #343331;
+  --ui-press-raised: #3e3d3b;
+  --ui-solid-hover: #e18668;
+  --ui-solid-press: #e8957a;
+  --ui-bad-hover: #ff8b74;
+  --ui-bad-bg: #311e1b;
+  --ui-segment-active: #43413d;
+  --ui-scrim: #0000008c;
+  --ui-attn: #f0b44c;
+  --ui-attn-bg: #2b2316;
+  --ui-attn-border: #a47729;
+  --ui-attn-text: #f6c970;
+  --ui-diff-add: #76dca6;
+  --ui-diff-add-bg: #18281f;
+  --ui-diff-add-word: #223f2f;
+  --ui-diff-del: #ff9f8c;
+  --ui-diff-del-bg: #311e1b;
+  --ui-diff-del-word: #492923;
+  --ui-ok: #76dca6;
+  --ui-ok-bg: #18281f;
+  --ui-running: #62d6c4;
+  --ui-running-bg: #162927;
+  --ui-hud-model: #e58865;
+  --ui-hud-context: #8cb8e0;
+  --ui-hud-cache: #7ecfa7;
+  --ui-hud-cache-bg: #1c2b23;
+  --ui-hud-quota: #e6b96a;
+  --ui-syn-comment: #a29f97;
+  --ui-syn-keyword: #ee9878;
+  --ui-syn-string: #84dea9;
+  --ui-syn-number: #f2c16b;
+  --ui-syn-title: #d1a8f5;
+  --ui-syn-attribute: #e2b992;
+  --ui-syn-type: #6cd8c8;
+  --ui-syn-operator: #ee9878;
+}
+
+/* ── Palette 3: ChatGPT Light (strict zero-chroma chrome) ─────────────────── */
+:root[data-palette="chatgpt"][data-appearance="light"] {
+  --ui-frame: #f9f9f9;
+  --ui-paper: #ffffff;
+  --ui-raised: #ffffff;
+  --ui-user-bubble: #f4f4f4;
+  --ui-title: #0d0d0d;
+  --ui-ink: #212121;
+  --ui-muted: #616161;
+  --ui-line: #ebebeb;
+  --ui-edge: #d8d8d8;
+  --ui-box: #8a8a8a;
+  --ui-picked: #f1f1f1;
+  --ui-hit: #d9d9d9;
+  --ui-accent: #454545;
+  --ui-solid: #0d0d0d;
+  --ui-on-solid: #ffffff;
+  --ui-bad: #b3261e;
+  --ui-hover-frame: #ededed;
+  --ui-press-frame: #e0e0e0;
+  --ui-hover-paper: #f2f2f2;
+  --ui-press-paper: #e6e6e6;
+  --ui-hover-raised: #f2f2f2;
+  --ui-press-raised: #e6e6e6;
+  --ui-solid-hover: #252525;
+  --ui-solid-press: #393939;
+  --ui-bad-hover: #9e2019;
+  --ui-bad-bg: #fceceb;
+  --ui-segment-active: #ffffff;
+  --ui-scrim: #0d0d0d47;
+  --ui-attn: #9a5b00;
+  --ui-attn-bg: #fef5df;
+  --ui-attn-border: #b5740f;
+  --ui-attn-text: #7c4700;
+  --ui-diff-add: #146c3a;
+  --ui-diff-add-bg: #eaf7ef;
+  --ui-diff-add-word: #cdecd8;
+  --ui-diff-del: #b3261e;
+  --ui-diff-del-bg: #fceceb;
+  --ui-diff-del-word: #f6d0ce;
+  --ui-ok: #146c3a;
+  --ui-ok-bg: #eaf7ef;
+  --ui-running: #0e6b66;
+  --ui-running-bg: #e7f5f4;
+  --ui-hud-model: #2454b5;
+  --ui-hud-context: #0e6773;
+  --ui-hud-cache: #146c3a;
+  --ui-hud-cache-bg: #eaf5ef;
+  --ui-hud-quota: #8f5400;
+  --ui-syn-comment: #616161;
+  --ui-syn-keyword: #6f33c7;
+  --ui-syn-string: #146c3a;
+  --ui-syn-number: #945200;
+  --ui-syn-title: #1d4ed8;
+  --ui-syn-attribute: #7c3f00;
+  --ui-syn-type: #0e6b66;
+  --ui-syn-operator: #6f33c7;
+}
+
+/* ── Palette 4: ChatGPT Dark (strict zero-chroma chrome + anti-halation) ──── */
+:root[data-palette="chatgpt"][data-appearance="dark"] {
+  --ui-frame: #171717;
+  --ui-paper: #212121;
+  --ui-raised: #2b2b2b;
+  --ui-user-bubble: #2f2f2f;
+  --ui-title: #ededed;
+  --ui-ink: #dcdcdc;
+  --ui-muted: #acacac;
+  --ui-line: #2f2f2f;
+  --ui-edge: #444444;
+  --ui-box: #868686;
+  --ui-picked: #2d2d2d;
+  --ui-hit: #525252;
+  --ui-accent: #d8d8d8;
+  --ui-solid: #ededed;
+  --ui-on-solid: #171717;
+  --ui-bad: #ffa79b;
+  --ui-hover-frame: #232323;
+  --ui-press-frame: #2e2e2e;
+  --ui-hover-paper: #2c2c2c;
+  --ui-press-paper: #373737;
+  --ui-hover-raised: #363636;
+  --ui-press-raised: #404040;
+  --ui-solid-hover: #dcdcdc;
+  --ui-solid-press: #cccccc;
+  --ui-bad-hover: #ff9385;
+  --ui-bad-bg: #331f1f;
+  --ui-segment-active: #444444;
+  --ui-scrim: #0000008c;
+  --ui-attn: #f5be4f;
+  --ui-attn-bg: #312716;
+  --ui-attn-border: #a87a25;
+  --ui-attn-text: #fcd277;
+  --ui-diff-add: #70e3a7;
+  --ui-diff-add-bg: #182b21;
+  --ui-diff-add-word: #224331;
+  --ui-diff-del: #ffa79b;
+  --ui-diff-del-bg: #331f1f;
+  --ui-diff-del-word: #4f2b2b;
+  --ui-ok: #70e3a7;
+  --ui-ok-bg: #182b21;
+  --ui-running: #5fd8cb;
+  --ui-running-bg: #172b29;
+  --ui-hud-model: #84b6ff;
+  --ui-hud-context: #67d4dc;
+  --ui-hud-cache: #6ee0a3;
+  --ui-hud-cache-bg: #182b21;
+  --ui-hud-quota: #f0be5e;
+  --ui-syn-comment: #a3a3a3;
+  --ui-syn-keyword: #c699ff;
+  --ui-syn-string: #7ee3a8;
+  --ui-syn-number: #f7c46c;
+  --ui-syn-title: #8ab8ff;
+  --ui-syn-attribute: #e6b88a;
+  --ui-syn-type: #67dbd0;
+  --ui-syn-operator: #c699ff;
+}
+
+/* ── Base Reset & Craft Polish ────────────────────────────────────────────── */
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: var(--ui-paper);
+    color: var(--ui-ink);
+    font-family: var(--ui-font-sans);
+    font-weight: var(--ui-weight-text);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    font-optical-sizing: auto;
+    letter-spacing: -0.006em;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  code,
+  pre,
+  kbd,
+  .font-mono {
+    font-variant-ligatures: none;
+    letter-spacing: 0;
+  }
+
+  ::selection {
+    background-color: var(--ui-hit);
+    color: var(--ui-title);
+  }
+
+  button,
+  [role="button"],
+  [role="tab"],
+  [role="menuitem"],
+  [role="option"] {
+    outline: none;
+  }
+
+  button:focus-visible,
+  [role="button"]:focus-visible,
+  [role="tab"]:focus-visible,
+  [role="menuitem"]:focus-visible,
+  [role="option"]:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    outline: 2px solid var(--ui-accent);
+    outline-offset: 1px;
+  }
+}
+
+/* Quiet custom scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--ui-edge) transparent;
+}
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background-color: var(--ui-edge);
+  border-radius: 9999px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background-color: var(--ui-box);
+}
+
+/* ── Commercial-Grade Component Motion System ─────────────────────────────── */
+@keyframes ui-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.972);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ui-pop-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(2px) scale(0.982);
+  }
+}
+
+@keyframes ui-tooltip-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes ui-tooltip-out {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+
+@keyframes ui-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ui-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes ui-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ui-dialog-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(5px) scale(0.982);
+  }
+}
+
+@keyframes ui-drawer-left-in {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@keyframes ui-drawer-left-out {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-100%);
+  }
+}
+
+@keyframes ui-drawer-right-in {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@keyframes ui-drawer-right-out {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes ui-rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes ui-disclosure-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes ui-pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.ui-pop-content[data-expanded] {
+  animation: ui-pop-in 150ms var(--ui-ease) both;
+}
+
+.ui-pop-content[data-closed] {
+  animation: ui-pop-out 105ms var(--ui-ease) both;
+}
+
+.ui-tooltip-content[data-expanded] {
+  animation: ui-tooltip-in 115ms var(--ui-ease) both;
+}
+
+.ui-tooltip-content[data-closed] {
+  animation: ui-tooltip-out 85ms var(--ui-ease) both;
+}
+
+.ui-dialog-overlay[data-expanded] {
+  animation: ui-fade-in 160ms var(--ui-ease) both;
+}
+
+.ui-dialog-overlay[data-closed] {
+  animation: ui-fade-out 120ms var(--ui-ease) both;
+}
+
+.ui-dialog-content[data-expanded] {
+  animation: ui-dialog-in 180ms var(--ui-ease) both;
+}
+
+.ui-dialog-content[data-closed] {
+  animation: ui-dialog-out 120ms var(--ui-ease) both;
+}
+
+.ui-drawer-left[data-expanded] {
+  animation: ui-drawer-left-in 210ms var(--ui-ease) both;
+}
+
+.ui-drawer-left[data-closed] {
+  animation: ui-drawer-left-out 160ms var(--ui-ease) both;
+}
+
+.ui-drawer-right[data-expanded] {
+  animation: ui-drawer-right-in 210ms var(--ui-ease) both;
+}
+
+.ui-drawer-right[data-closed] {
+  animation: ui-drawer-right-out 160ms var(--ui-ease) both;
+}
+
+.ui-panel-in {
+  animation: ui-rise-in 160ms var(--ui-ease) both;
+}
+
+.ui-banner-in {
+  animation: ui-rise-in 180ms var(--ui-ease) both;
+}
+
+.ui-disclosure-in {
+  animation: ui-disclosure-in 145ms var(--ui-ease) both;
+}
+
+.ui-dot-pulse {
+  animation: ui-pulse-dot 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-pop-content[data-expanded],
+  .ui-pop-content[data-closed],
+  .ui-tooltip-content[data-expanded],
+  .ui-tooltip-content[data-closed],
+  .ui-dialog-overlay[data-expanded],
+  .ui-dialog-overlay[data-closed],
+  .ui-dialog-content[data-expanded],
+  .ui-dialog-content[data-closed],
+  .ui-drawer-left[data-expanded],
+  .ui-drawer-left[data-closed],
+  .ui-drawer-right[data-expanded],
+  .ui-drawer-right[data-closed],
+  .ui-panel-in,
+  .ui-banner-in,
+  .ui-disclosure-in,
+  .ui-dot-pulse {
+    animation: none;
+  }
+}
+
+/* Prose typography discipline (Claude Noto Serif + SC / ChatGPT Inter + SC) */
+.minar-prose {
+  font-family: var(--ui-font-prose);
+  font-size: 15px;
+  line-height: 1.7;
+  letter-spacing: -0.004em;
+  color: var(--ui-ink);
+  word-break: break-word;
+}
+
+.minar-prose > :first-child {
+  margin-top: 0;
+}
+.minar-prose > :last-child {
+  margin-bottom: 0;
+}
+
+.minar-prose p {
+  margin: 0.6em 0;
+}
+
+.minar-prose h1,
+.minar-prose h2,
+.minar-prose h3,
+.minar-prose h4 {
+  font-family: var(--ui-font-sans);
+  color: var(--ui-title);
+  font-weight: var(--ui-weight-strong);
+  letter-spacing: -0.016em;
+  line-height: 1.35;
+  margin: 1.15em 0 0.45em;
+}
+.minar-prose h1 {
+  font-size: 1.3em;
+}
+.minar-prose h2 {
+  font-size: 1.16em;
+}
+.minar-prose h3 {
+  font-size: 1.05em;
+}
+
+.minar-prose strong {
+  color: var(--ui-title);
+  font-weight: var(--ui-weight-strong);
+}
+
+.minar-prose a {
+  color: var(--ui-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.minar-prose ul,
+.minar-prose ol {
+  margin: 0.55em 0;
+  padding-left: 1.45em;
+}
+.minar-prose ul {
+  list-style-type: disc;
+}
+.minar-prose ol {
+  list-style-type: decimal;
+}
+.minar-prose li {
+  margin: 0.24em 0;
+}
+
+.minar-prose blockquote {
+  margin: 0.7em 0;
+  padding: 0.25em 0 0.25em 0.9em;
+  border-left: 2px solid var(--ui-edge);
+  color: var(--ui-muted);
+}
+
+.minar-prose hr {
+  border: 0;
+  border-top: 1px solid var(--ui-line);
+  margin: 1em 0;
+}
+
+.minar-prose code.inline-code {
+  font-family: var(--ui-font-mono);
+  font-size: 0.87em;
+  padding: 0.12em 0.36em;
+  border-radius: 5px;
+  background-color: var(--ui-hover-paper);
+  color: var(--ui-title);
+}
+
+.minar-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.8em 0;
+  font-family: var(--ui-font-sans);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.minar-prose th,
+.minar-prose td {
+  border: 1px solid var(--ui-line);
+  padding: 6px 10px;
+  text-align: left;
+  vertical-align: top;
+}
+.minar-prose th {
+  background-color: var(--ui-hover-paper);
+  color: var(--ui-title);
+  font-weight: var(--ui-weight-medium);
+}
+
+/* ── LaTeX Math Typography & Overflow Discipline ──────────────────────────── */
+.minar-prose .katex {
+  font-size: 1.06em;
+  color: var(--ui-title);
+}
+
+.minar-prose .minar-math-display {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-block: 4px;
+  scrollbar-width: thin;
+}
+
+.minar-prose .minar-math-display > .katex-display {
+  margin: 0;
+  padding: 2px 0;
+}
+
+.minar-prose .katex-error {
+  font-family: var(--ui-font-mono);
+  font-size: 0.88em;
+}
+
+/* ── Wallpaper Compositing Surfaces & Range Slider Polish ─────────────────── */
+.ui-workspace-surface {
+  background-color: var(--ui-paper);
+}
+
+:root[data-wallpaper="on"] .ui-workspace-surface {
+  background-color: transparent;
+}
+
+.ui-sidebar-surface {
+  background-color: var(--ui-frame);
+}
+
+:root[data-wallpaper-sidebar="on"] .ui-sidebar-surface {
+  background-color: color-mix(in srgb, var(--ui-frame) 32%, transparent);
+  backdrop-filter: blur(6px);
+}
+
+.ui-inspector-surface {
+  background-color: var(--ui-paper);
+}
+
+:root[data-wallpaper-sidebar="on"] .ui-inspector-surface {
+  background-color: color-mix(in srgb, var(--ui-paper) 22%, transparent);
+  backdrop-filter: blur(6px);
+}
+
+.ui-range {
+  appearance: none;
+  min-width: 0;
+  height: 4px;
+  border-radius: 9999px;
+  background-color: var(--ui-edge);
+  outline: none;
+  cursor: pointer;
+}
+
+.ui-range::-webkit-slider-thumb {
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background-color: var(--ui-solid);
+  border: 2px solid var(--ui-raised);
+  box-shadow: var(--ui-shadow-control);
+  transition: transform 140ms var(--ui-ease);
+}
+
+.ui-range::-webkit-slider-thumb:hover {
+  transform: scale(1.1);
+}
+
+.ui-range::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background-color: var(--ui-solid);
+  border: 2px solid var(--ui-raised);
+  box-shadow: var(--ui-shadow-control);
+}

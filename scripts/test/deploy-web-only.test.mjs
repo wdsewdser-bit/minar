@@ -14,6 +14,8 @@ function fixture(t) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repository = path.join(root, "repo");
   mkdirSync(path.join(repository, "web"), { recursive: true });
+  mkdirSync(path.join(repository, "web-alt"), { recursive: true });
+  writeFileSync(path.join(repository, "web-alt", "pnpm-lock.yaml"), "lockfileVersion: 9");
   const git = (...args) =>
     execFileSync("git", ["-C", repository, "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], {
       encoding: "utf8",
@@ -45,6 +47,7 @@ $Port = 8787
 $Utf8 = New-Object Text.UTF8Encoding($false)
 $overlay = '${overlay}'
 $badMarker = $false
+$badServedMarker = $false
 $owner = [pscustomobject]@{brain_id=701; descriptor=[pscustomobject]@{commit=('a' * 40)}}
 $RunId = 'fixture'
 function Log([string]$Message) {}
@@ -59,6 +62,13 @@ function Get-WebOnlyHealth($Owner) {
     }
     [pscustomobject]@{backend_commit=$Owner.descriptor.commit; frontend_commit=$frontend; frontend_overlay_id=$script:overlay}
 }
+function Invoke-RestMethod($Uri, $Headers, $TimeoutSec) {
+    $pointer = Join-Path ${quote(live)} 'current'
+    $dist = Join-Path ${quote(path.join(live, "builds"))} ([IO.File]::ReadAllText($pointer))
+    $marker = [IO.File]::ReadAllText((Join-Path $dist 'build-info.json')) | ConvertFrom-Json
+    if ($script:badServedMarker) { $marker.web_commit = 'bad' }
+    return $marker
+}
 function Native([string]$Program, [string[]]$Arguments) {
     if ($Program -ceq 'git') {
         & git @Arguments 2>&1 | Out-Null
@@ -66,6 +76,18 @@ function Native([string]$Program, [string[]]$Arguments) {
         return
     }
     if ($Program -cne 'npm.cmd') { throw "unexpected program: $Program" }
+    if ($Arguments[0] -ceq 'exec') { return } # alternate pinned install
+    if ($Arguments[0] -ceq 'run') {
+        $web = (Get-Location).Path
+        $built = (& git -C $web rev-parse HEAD).Trim()
+        $assets = Join-Path $web 'dist/assets'
+        $null = [IO.Directory]::CreateDirectory($assets)
+        [IO.File]::WriteAllText((Join-Path $web 'dist/index.html'), "alt-$built.js")
+        [IO.File]::WriteAllText((Join-Path $assets "alt-$built.js"), $built)
+        $marker = @{web_commit=$built;ui_stack='solid-kobalte-tailwind4'} | ConvertTo-Json -Compress
+        [IO.File]::WriteAllText((Join-Path $web 'dist/build-info.json'), $marker)
+        return
+    }
     [IO.File]::AppendAllText(${quote(path.join(root, "npm.log"))}, "$($Arguments[2])\`n")
     if ($Arguments[2] -ceq 'ci') {
         $null = [IO.Directory]::CreateDirectory((Join-Path $Arguments[1] 'node_modules'))
@@ -96,7 +118,12 @@ test("publishing a frontend switches to it and keeps the files of open pages", {
   const second = site.commit("web/app.ts", "2");
   const [one, two] = await site.run(`Publish-WebOnly ${first} $owner | Result
 Publish-WebOnly ${second} $owner | Result`);
-  assert.deepEqual(JSON.parse(one), { frontend_commit: first, backend_commit: "a".repeat(40), brain_pid: 701 });
+  assert.deepEqual(JSON.parse(one), {
+    frontend_commit: first,
+    frontend_flavor: "stock",
+    backend_commit: "a".repeat(40),
+    brain_pid: 701,
+  });
   assert.equal(JSON.parse(two).frontend_commit, second);
   assert.equal(site.pointer(), second);
   assert.deepEqual(
@@ -148,4 +175,30 @@ try { $null = Publish-WebOnly ${next} $owner; 'published' | Result } catch { $_.
   assert.match(replacedBrain, /^Serving brain changed during build/);
   assert.equal(site.pointer(), current);
   assert.equal(existsSync(path.join(site.live, "builds", current, "index.html")), true);
+});
+
+test("alternate and stock flavors of the same commit switch and roll back without collision", { skip }, async (t) => {
+  const site = fixture(t);
+  const hash = site.commit("web/app.ts", "1");
+  const [stock, alternative, alternativeKey, badSwitch, restored, final] = await site.run(`
+Publish-WebOnly ${hash} $owner | Result
+Publish-WebOnly ${hash} $owner -Alternate | Result
+(Get-Content -Raw -LiteralPath (Join-Path ${quote(site.live)} 'current')) | Result
+$badServedMarker = $true
+try { $null = Publish-WebOnly ${hash} $owner; 'published' | Result } catch { $_.Exception.Message | Result }
+(Get-Content -Raw -LiteralPath (Join-Path ${quote(site.live)} 'current')) | Result
+$badServedMarker = $false
+Publish-WebOnly ${hash} $owner | Result
+`);
+  assert.equal(JSON.parse(stock).frontend_flavor, "stock");
+  assert.equal(JSON.parse(alternative).frontend_flavor, "alternate");
+  assert.equal(JSON.parse(alternative).frontend_commit, hash);
+  assert.match(alternativeKey, /^[0-9a-f]{40}$/);
+  assert.notEqual(alternativeKey, hash);
+  assert.match(badSwitch, /^Served build marker does not match/);
+  assert.equal(restored, alternativeKey);
+  assert.equal(JSON.parse(final).frontend_flavor, "stock");
+  assert.equal(site.pointer(), hash);
+  assert.equal(existsSync(path.join(site.live, "assets", `alt-${hash}.js`)), true);
+  assert.equal(existsSync(path.join(site.live, "assets", `main-${hash}.js`)), true);
 });

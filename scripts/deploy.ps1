@@ -11,6 +11,7 @@ param(
     [switch]$Managed,
     [switch]$Hot,
     [switch]$WebOnly,
+    [switch]$AlternateUi,   # opt-in, separately built web-alt/ overlay; stock web remains available
     [switch]$SkipCliInstall,
     [switch]$SkipBackup,   # skip the pre-stop database snapshot even if migrations are pending (rollback to the old DB is then impossible)
     [switch]$Force,
@@ -142,7 +143,8 @@ function AssertRollbackCommit($Release) {
 # What this run would do without -DryRun. Changes nothing.
 function ShowPlan($State) {
     if ($WebOnly) {
-        Log "DRY RUN WEB ONLY: build committed frontend $Hash; require a serving managed brain on port $Port; no Rust build, restart, history or deploy-state write"
+        $ui = if ($AlternateUi) { "alternate web-alt/" } else { "stock web/" }
+        Log "DRY RUN WEB ONLY: build committed $ui frontend $Hash; require a serving managed brain on port $Port; no Rust build, restart, history or deploy-state write"
         return
     }
     if ($StageOnly) {
@@ -266,6 +268,7 @@ function RestorePrevious([string]$Reason) {
 }
 
 try {
+    if ($AlternateUi -and !$WebOnly) { throw '-AlternateUi requires -WebOnly; it does not change the immutable release' }
     if ($WebOnly -and ($StageOnly -or $Hot -or $Rollback -or $Managed -or $Force)) {
         throw '-WebOnly cannot be combined with -StageOnly, -Hot, -Rollback, -Managed or -Force'
     }
@@ -283,7 +286,7 @@ try {
     Register-HarnessHome $ReleaseRoot $HarnessHome
     $state = ReadState   # only now: another deployment can change it until the locks are held
     if ($WebOnly) {
-        Publish-WebOnly $Hash (InspectCurrent $state)
+        Publish-WebOnly $Hash (InspectCurrent $state) -Alternate:$AlternateUi
         exit 0
     }
     if (!$Rollback) {

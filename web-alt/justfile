@@ -1,0 +1,37 @@
+[windows]
+set shell := ["pwsh", "-NoLogo", "-NoProfile", "-CommandWithArgs"]
+
+[windows]
+_paths := '@($args[1..($args.Count - 1)])'
+
+[unix]
+_paths := '"$@"'
+
+[windows]
+check-workflows:
+    if (Test-Path -LiteralPath '.github\workflows') { actionlint }
+
+[unix]
+check-workflows:
+    if [ -d .github/workflows ]; then actionlint; fi
+
+fix-ts:
+    pnpm run fix
+
+check-ts:
+    pnpm run lint
+    pnpm run typecheck
+
+[positional-arguments]
+quick-ts +paths:
+    pnpm --config.verify-deps-before-run=false exec biome check -- {{_paths}}
+
+fix: fix-ts
+
+check: check-workflows check-ts
+
+release:
+    pnpm run release
+
+release-verify:
+    pnpm run release:verify

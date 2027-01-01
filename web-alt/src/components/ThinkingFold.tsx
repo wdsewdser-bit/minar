@@ -1,0 +1,119 @@
+import { createMemo, createSignal, For, type JSX, Show } from 'solid-js'
+import type { MinarStore } from '../kernel/store.ts'
+import { thinkingBlocks, thinkingPreview } from '../protocol/features/timeline/thinkingText.ts'
+import { Icon } from './Icon.tsx'
+import { StatusDot } from './Primitives.tsx'
+
+export interface ThinkingFoldProps {
+  /** Stable fold key across live streaming and settled durable states (e.g. `thinking:${messageId}`). */
+  readonly foldKey: string
+  /** Optional shared store for fold persistence across row reconciliation. */
+  readonly store?: MinarStore
+  readonly text: string
+  readonly streaming?: boolean
+  readonly tokens?: number
+  readonly deferred?: boolean
+  readonly onLoadFull?: () => void
+  readonly testID?: string
+}
+
+/**
+ * Unified single-row collapsible Thinking / Reasoning primitive shared across:
+ * - Main timeline live streaming tail (`LiveRowView` & `TurnRowView`)
+ * - Main timeline settled reasoning segments (`ReasoningSegmentView` & `AssistantRowView`)
+ * - Inspector Subagent detail view (`AgentsTab`)
+ *
+ * Keeps a constant 26px single-line height when collapsed from the first streaming token
+ * through finalization, eliminating vertical layout jumps while still letting users expand
+ * and retain open state seamlessly across commit boundaries.
+ */
+export function ThinkingFold(props: ThinkingFoldProps): JSX.Element {
+  const [localOpen, setLocalOpen] = createSignal(false)
+
+  const open = (): boolean => (props.store ? props.store.isFoldOpen(props.foldKey) : localOpen())
+
+  const toggle = (): void => {
+    const nextOpen = !open()
+    if (props.store) {
+      props.store.toggleFold(props.foldKey)
+    } else {
+      setLocalOpen(nextOpen)
+    }
+    if (nextOpen && props.deferred && !props.text && props.onLoadFull) {
+      props.onLoadFull()
+    }
+  }
+
+  const counting = createMemo(
+    () => Boolean(props.streaming) && !props.text.trim() && (props.tokens ?? 0) > 0,
+  )
+
+  const preview = createMemo(() => {
+    if (counting()) return `约 ${(props.tokens ?? 0).toLocaleString()} tokens`
+    return thinkingPreview(props.text, Boolean(props.streaming))
+  })
+
+  const blocks = createMemo(() => (open() ? thinkingBlocks(props.text) : []))
+
+  return (
+    <div
+      data-testid={props.testID ?? 'thinking-fold'}
+      data-fold-key={props.foldKey}
+      data-streaming={props.streaming ? 'true' : 'false'}
+      class="flex flex-col"
+    >
+      <button
+        type="button"
+        aria-expanded={open()}
+        onClick={toggle}
+        class="flex min-h-[26px] w-full cursor-pointer items-center gap-2 rounded-[6px] px-1.5 py-0.5 text-left transition-colors hover:bg-hover-paper"
+      >
+        <Icon
+          name="chevron"
+          size={12}
+          class={`shrink-0 text-muted transition-transform duration-150 ${open() ? 'rotate-90' : ''}`}
+        />
+        <Show when={props.streaming}>
+          <StatusDot tone="running" size={5} />
+        </Show>
+        <span class="shrink-0 text-[12px] font-medium text-muted">
+          {props.streaming ? '思考中' : '思考过程'}
+        </span>
+        <Show when={!open() && preview()}>
+          <span class="min-w-0 flex-1 truncate text-[12px] text-muted/85">{preview()}</span>
+        </Show>
+        <Show when={!counting() && (props.tokens ?? 0) > 0}>
+          <span class="shrink-0 font-mono text-[11px] text-muted tabular-nums">
+            {`${props.tokens} tok`}
+          </span>
+        </Show>
+      </button>
+
+      <Show when={open()}>
+        <div
+          data-testid="thinking-fold-body"
+          class="ui-disclosure-in mt-1 mb-1.5 ml-3 flex max-h-[360px] flex-col gap-2 overflow-y-auto border-l-2 border-line pl-3 text-[12.5px] leading-[1.6] text-muted"
+        >
+          <Show
+            when={blocks().length > 0}
+            fallback={
+              <div class="whitespace-pre-wrap">
+                {props.text || (props.deferred ? '正在加载思考过程…' : '暂无明文思考内容')}
+              </div>
+            }
+          >
+            <For each={blocks()}>
+              {(blk) =>
+                blk.kind === 'heading' ? (
+                  <div class="font-medium text-title">{blk.text}</div>
+                ) : (
+                  <div class="whitespace-pre-wrap">{blk.text}</div>
+                )
+              }
+            </For>
+          </Show>
+        </div>
+      </Show>
+    </div>
+  )
+}

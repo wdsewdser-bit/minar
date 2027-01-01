@@ -1,0 +1,18 @@
+pre-commit:
+  piped: true
+  jobs:
+    - name: actionlint
+      glob: ".github/workflows/*.{yml,yaml}"
+      run: actionlint {staged_files}
+    - name: biome
+      glob: "*.{ts,tsx,js,mjs,json}"
+      run: pnpm exec biome check --write --no-errors-on-unmatched {staged_files}
+      stage_fixed: true
+
+pre-push:
+  parallel: true
+  jobs:
+    - name: ts-lint
+      run: pnpm run lint
+    - name: ts-typecheck
+      run: pnpm run typecheck

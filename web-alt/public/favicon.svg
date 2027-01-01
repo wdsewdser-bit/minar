@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <title>Minar</title>
+  <rect width="128" height="128" rx="28" fill="#b44f2e" />
+  <path d="M32 94V34h14l18 32 18-32h14v60H82V57L68 81h-8L46 57v37H32z" fill="#ffffff" />
+</svg>
