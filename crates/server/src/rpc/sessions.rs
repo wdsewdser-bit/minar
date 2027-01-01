@@ -15,9 +15,12 @@ pub(super) const ROUTES: &[Route] = &[
         SessionGet,
         Read,
         handler!(|rt, _, _, params| {
+            let lifetime_only = params["include"] == "lifetime_usage";
             let session = rt.session_get(params)?;
-            // Whoever opens a session is likely to need the decision service soon (throttled, in the background).
-            rt.registry.decision.warm();
+            // Opening a session may need the decision service, lifetime polling does not.
+            if !lifetime_only {
+                rt.registry.decision.warm();
+            }
             Ok(session)
         }),
     ),

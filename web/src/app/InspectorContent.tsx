@@ -85,6 +85,9 @@ function ContextView() {
       lastRunUsage={lastRunUsage()}
       isLiveRunUsage={!!liveActiveTurnUsage()}
       sessionUsage={usage.sessionUsage()}
+      lifetimeUsage={usage.lifetimeUsage()}
+      lifetimeLoading={usage.lifetimeLoading()}
+      refreshLifetime={usage.refreshLifetime}
       cacheState={cacheState()}
       cacheKeepalive={usage.cacheKeepalive()}
       turnRunning={running()}

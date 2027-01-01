@@ -19,3 +19,5 @@ blake3.workspace = true
 pulldown-cmark.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tiktoken-rs = "0.12.2"
+sentencepiece-rs = "0.2.2"

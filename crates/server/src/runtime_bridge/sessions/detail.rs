@@ -18,6 +18,19 @@ impl RuntimeService {
     ) -> Result<(Value, Option<i64>)> {
         let sid = params.get("session_id").and_then(Value::as_str).ok_or_else(Error::invalid)?;
         let include = params.get("include").and_then(Value::as_str).unwrap_or("summary");
+        // Lifetime polling never reconstructs the potentially huge active context.
+        if include == "lifetime_usage" {
+            let reply = self.store.read_with(|c| {
+                let tx = c.unchecked_transaction()?;
+                let cut: Option<u64> = tx.query_row(
+                    "SELECT st.last_seq FROM session s JOIN stream st ON st.id=s.id WHERE s.id=?1 AND s.state<>'deleted'",
+                    [sid], |r| r.get(0),
+                ).optional()?;
+                let cut = cut.ok_or_else(|| harness_store::StoreError::NotFound { entity: "session", id: sid.into() })?;
+                Ok(json!({"view_revision":cut.to_string(),"lifetime_usage":lifetime_usage::read(&tx,sid)?}))
+            })?;
+            return Ok((reply, None));
+        }
         if !matches!(include, "summary" | "timeline" | "tower") {
             return Err(Error::invalid());
         }
@@ -34,6 +47,9 @@ impl RuntimeService {
             "auto_tier_selection": summary["auto_tier_selection"],
             "summary": summary,
         });
+        if params["include_lifetime_usage"] == true {
+            reply["lifetime_usage"] = self.store.read_with(|c| lifetime_usage::read(c, sid))?;
+        }
         match include {
             "tower" => {
                 reply["tower_summary"] = self.tower_summary(sid, &context)?;

@@ -4,7 +4,7 @@ use super::*;
 use harness_store::metering::EffectiveUsageRoute;
 use std::collections::BTreeMap;
 
-mod diagnostics;
+pub(in crate::runtime_bridge) mod diagnostics;
 
 const DISPLAY_LIMIT: usize = 100;
 

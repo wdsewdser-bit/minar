@@ -371,3 +371,13 @@
     opacity: 0.35;
   }
 }
+.session-total-pill {
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.session-lifetime-usage details {
+  margin-top: var(--s2);
+}
+.session-lifetime-usage details > details {
+  margin-left: var(--s2);
+}

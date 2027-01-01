@@ -7,6 +7,7 @@ import { SessionConstraintCard } from "../features/composer/SessionConstraintCar
 import { constraintPatch } from "../features/composer/sessionConstraint.ts";
 import { ModelThinkingPill } from "../features/models/ModelThinkingPill.tsx";
 import { ContextMeter } from "../features/usage/ContextMeter.tsx";
+import { lifetimeShortLabel } from "../features/usage/lifetimeUsage.ts";
 import { QuotaExpiry } from "../features/usage/QuotaExpiry.tsx";
 import { count, t } from "../i18n/translate.ts";
 import { shortcut } from "../lib/shortcut.ts";
@@ -164,6 +165,18 @@ export function ComposerDock() {
             }
             onClick={() => openInspectorTab("context")}
           />
+        </Show>
+        <Show when={usage.lifetimeUsage()}>
+          {(u) => (
+            <button
+              type="button"
+              class="status-link session-total-pill"
+              title={t("Session usage, including subagents")}
+              onClick={() => openInspectorTab("context")}
+            >
+              {lifetimeShortLabel(u())}
+            </button>
+          )}
         </Show>
         <span class={`status-live${statusTone()}`} aria-hidden="true">
           {statusLine()}

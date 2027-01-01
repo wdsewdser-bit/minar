@@ -51,6 +51,7 @@ pub mod stream;
 mod temp_dir;
 pub mod tool_activity;
 mod tool_images;
+pub mod usage_prices;
 pub mod user_env;
 
 use std::future::Future;

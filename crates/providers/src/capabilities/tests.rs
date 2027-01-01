@@ -186,7 +186,7 @@ fn builtin_table_is_single_source_for_wire_models_and_prices() {
     let table = CapabilityTable::default();
     let moyuu_models = table.provider_wire_models("moyuu");
     assert!(moyuu_models.contains(&"gpt-6.1-sol".to_owned()));
-    assert_eq!(table.default_prices().get("claude-bridge/claude-haiku-5-5").unwrap().input, 1.0);
+    assert_eq!(table.default_prices().get("claude-bridge/claude-haiku-5-5").unwrap().input, 0.5);
     assert_eq!(table.normalize_claude_model("haiku"), "claude-haiku-5-5");
 }
 

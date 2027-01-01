@@ -81,6 +81,7 @@ pub(super) fn usage_sample(
         "clamped": window.clamped,
         "used_percent": used_percent,
         "source": source,
+        "text_tokenizer_source": (source == "local_estimated").then(|| harness_context::tokenizer::estimate_text_tokens(model, "").source),
         "provider_id": provider,
         "model_id": model,
         "observed_at_ms": auth::now_ms()
@@ -212,25 +213,24 @@ pub(super) fn local_context_estimate(
         Some((seq, tokens)) => {
             let then = harness_runtime::reconstruct_session_context_up_to(store, &SessionId::new(sid), Some(seq), None)
                 .map_err(runtime_rpc_error)?;
-            tokens.saturating_sub(window_estimate(&then.window_messages))
+            tokens.saturating_sub(window_estimate(model, &then.window_messages))
         }
         None => 0,
     };
-    Ok(overhead + window_estimate(window))
+    Ok(overhead + window_estimate(model, window))
 }
 
 /// Historical reasoning is not resent.
-fn window_estimate(window: &[Message]) -> u64 {
+fn window_estimate(model: &str, window: &[Message]) -> u64 {
     window
         .iter()
         .map(|m| {
-            let reasoning: u64 = m
+            4 + m
                 .blocks
                 .iter()
-                .filter(|b| matches!(b, Block::Reasoning { .. }))
-                .map(harness_context::estimate_block_tokens)
-                .sum();
-            harness_context::estimate_message_tokens(m).saturating_sub(reasoning)
+                .filter(|b| !matches!(b, Block::Reasoning { .. }))
+                .map(|b| harness_context::tokenizer::estimate_block_tokens_for_model(model, b))
+                .sum::<u64>()
         })
         .sum()
 }

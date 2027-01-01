@@ -4,6 +4,7 @@ import type {
   FeaturePreset,
   HarnessFeatures,
   InitializeResult,
+  LifetimeUsage,
   ModelListResponse,
   ModelPoolItem,
   PermissionRule,
@@ -93,9 +94,14 @@ export interface RpcMethods extends AccountMethods {
   }): { subscription_key: string; mode: "resume" | "baseline"; cut_gseq: string };
 
   "session.list"(params: { limit?: number; after_gseq?: string }): SessionDirectory;
-  "session.get"(params: { session_id: string; include?: "tower" }): {
+  "session.get"(params: {
+    session_id: string;
+    include?: "tower" | "lifetime_usage";
+    include_lifetime_usage?: boolean;
+  }): {
     summary?: { subagent_count?: number };
     tower_summary?: unknown;
+    lifetime_usage?: LifetimeUsage | null;
     view_revision: string;
   };
   "session.create"(params: NewSession): { session_id?: string; seq?: string };

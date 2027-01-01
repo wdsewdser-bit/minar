@@ -152,7 +152,14 @@ fn claude_entry(
     let thinking = ProviderThinkingMode::Anthropic(model.thinking);
     ModelCapabilityEntry {
         default_quota_bucket_id: QuotaBucketId::new(bucket),
-        prices: model.prices.map(|[input, output]| TokenPrices::from_io(input, output)),
+        prices: model.prices.map(|[input, output]| {
+            // Catalog overrides remain authoritative. For bundled values, use
+            // provider-specific hit discounts; Haiku uses conservative long-tier
+            // rates when a prefetch estimate has no measured prompt size.
+            crate::usage_prices::claude(&model.id, 100_001)
+                .filter(|p| p.input == input && p.output == output)
+                .unwrap_or_else(|| TokenPrices::from_io(input, output))
+        }),
         model_aliases: model.aliases.clone(),
         ..plain_entry(provider, &model.id, [model.context, model.output], thinking, capabilities)
     }

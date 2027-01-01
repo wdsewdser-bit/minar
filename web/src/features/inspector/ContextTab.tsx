@@ -1,10 +1,11 @@
 import { createMemo, For, Show } from "solid-js";
 import { count, t } from "../../i18n/translate.ts";
 import { formatTokens } from "../../lib/format/tokens.ts";
-import type { CacheKeepaliveStatus, ContextUsage, SessionView, TurnUsageSummary } from "../../types.ts";
+import type { CacheKeepaliveStatus, ContextUsage, LifetimeUsage, SessionView, TurnUsageSummary } from "../../types.ts";
 import { cacheKeepaliveText } from "../usage/cacheKeepalive.ts";
-import { contextRingInfo, type SessionWindow } from "../usage/contextUsage.ts";
+import { contextRingInfo, type SessionWindow, tokenizerLabel } from "../usage/contextUsage.ts";
 import type { PromptCacheState } from "../usage/promptCache.ts";
+import { SessionLifetimeUsage } from "../usage/SessionLifetimeUsage.tsx";
 import type { SystemHealthInfo } from "../usage/systemHealth.ts";
 import { formatTurnUsage } from "../usage/turnUsage.ts";
 
@@ -18,6 +19,9 @@ export function ContextTab(props: {
   isLiveRunUsage?: boolean;
   /** Whole-session totals behind the cache hit rate. */
   sessionUsage?: TurnUsageSummary | null;
+  lifetimeUsage?: LifetimeUsage | null;
+  lifetimeLoading?: boolean;
+  refreshLifetime?: () => void;
   cacheState: PromptCacheState;
   cacheKeepalive?: CacheKeepaliveStatus | null;
   turnRunning: boolean;
@@ -73,6 +77,14 @@ export function ContextTab(props: {
           </svg>
           <div class="ctx-donut-meta">
             <div class="ctx-donut-tok mono">{ctxTotal()}</div>
+            <Show
+              when={
+                props.contextUsage?.source === "local_estimated" &&
+                tokenizerLabel(props.contextUsage.text_tokenizer_source)
+              }
+            >
+              {(label) => <div class="muted">{label()}</div>}
+            </Show>
             <div class="muted">
               {t("Reminder at {soft}% · new window at {force}%", {
                 soft: props.handoffUrgePercent,
@@ -105,6 +117,11 @@ export function ContextTab(props: {
         </div>
       </div>
 
+      <SessionLifetimeUsage
+        usage={props.lifetimeUsage}
+        loading={props.lifetimeLoading}
+        onRefresh={props.refreshLifetime}
+      />
       <div class="panel-card">
         <div class="sec-head">
           <span>{t("Prompt cache")}</span>

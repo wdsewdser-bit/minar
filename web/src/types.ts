@@ -73,6 +73,7 @@ export interface ContextUsage {
   clamped?: boolean;
   used_percent: number | null;
   source: "reported_canonical" | "local_estimated" | "none";
+  text_tokenizer_source?: "open_ai_mapped" | "open_ai_proxy" | "gemma3_mapped" | "gemma3_proxy" | "heuristic" | null;
   provider_id: string;
   model_id: string;
   observed_at_ms: number;
@@ -94,6 +95,44 @@ export interface TurnUsageSummary {
   cache_read_tokens: number;
   cache_write_tokens?: number | null;
   cache_hit_rate: number;
+}
+
+export interface LifetimeUsageCounter {
+  tokens: number | null;
+  reported_attempts: number;
+}
+
+export type LifetimeTokenField =
+  | "total_tokens"
+  | "input_uncached"
+  | "cache_read"
+  | "cache_write"
+  | "output"
+  | "reasoning"
+  | "cache_write_5m"
+  | "cache_write_1h"
+  | "cache_write_30m"
+  | "cache_write_12h";
+
+export interface LifetimeUsageBucket {
+  coverage: { total: number; complete: number; partial: number; unknown: number };
+  totals: Record<LifetimeTokenField, LifetimeUsageCounter>;
+  cost: {
+    usd: number | null;
+    reported_attempts: number;
+    stored_attempts: number;
+    estimated_attempts: number;
+    inferred_attempts: number;
+    by_basis?: Record<string, number>;
+  };
+}
+
+export interface LifetimeUsage extends LifetimeUsageBucket {
+  version: 1;
+  session_id: string;
+  scope: "session_and_descendants";
+  cost_basis: "stored_or_local_api_equivalent_not_invoice";
+  by_model: Array<LifetimeUsageBucket & { provider_id: string | null; model_id: string | null }>;
 }
 
 export interface MessagePart {

@@ -7,6 +7,7 @@ mod children;
 mod create;
 mod delete;
 mod detail;
+mod lifetime_usage;
 mod list;
 mod subagents;
 

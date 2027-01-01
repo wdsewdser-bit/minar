@@ -6,6 +6,7 @@ import type { SafeRpc } from "../../rpc/safeRpc.ts";
 import type { StateAction } from "../../state/actions.ts";
 import type { AppState, SessionView, TurnQuotaReadings, TurnUsageSummary, UsageResult } from "../../types.ts";
 import { selectContextUsage } from "./contextUsage.ts";
+import { createLifetimeUsagePolling } from "./createLifetimeUsagePolling.ts";
 import { parseTurnUsage } from "./turnUsage.ts";
 
 const RUNNING_PACE_MS = 3_000;
@@ -24,6 +25,12 @@ export function createUsagePolling(deps: {
   activeSession: () => SessionView | null;
 }) {
   const { client, state, dispatch, running, activeSession } = deps;
+  const lifetime = createLifetimeUsagePolling({
+    client,
+    ready: deps.ready,
+    sessionId: () => state().activeSessionId,
+    running,
+  });
   /** The last answer for the open session. */
   const [answer, setAnswer] = createSignal<Partial<UsageResult>>({});
   /** The user asked for a new reading of the quota and it is not there yet. */
@@ -123,6 +130,9 @@ export function createUsagePolling(deps: {
   });
 
   return {
+    lifetimeUsage: lifetime.value,
+    lifetimeLoading: lifetime.loading,
+    refreshLifetime: lifetime.refresh,
     nowMs,
     sidebarNowMs,
     answer,

@@ -1,47 +1,162 @@
 //! Bounded, allowlisted read model. No external traffic or historical repricing
 //! as a real debit. SDK response totals and aggregate usage may legitimately differ.
-use harness_providers::prefetch_cost::{default_prices, TokenPrices};
+use harness_providers::usage_prices as prices;
 use harness_store::metering::EffectiveUsageRoute;
 use harness_store::response_observations::{Observations, Sample};
 use harness_types::UsageBillingProfile as Profile;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
-use std::sync::LazyLock;
+use std::collections::HashSet;
 
-static PRICES: LazyLock<BTreeMap<String, TokenPrices>> = LazyLock::new(default_prices);
 const LIMIT: usize = 2048;
 
-fn price(route: &EffectiveUsageRoute, tier: Option<&str>, sample: &Sample) -> Option<(f64, String)> {
-    // These are *local normalization assumptions*, not official billing data.
-    // No API long-context or TTL multiplier is inferred for subscriptions.
+/// USD-equivalent reference estimate, not an invoice. TOKEN_FIELDS order:
+/// uncached, read, write total, 5m, 1h, 30m, 12h, output, reasoning subset.
+pub(in crate::runtime_bridge) fn price_counts(
+    route: &EffectiveUsageRoute,
+    tier: Option<&str>,
+    counts: &[Option<u64>; 9],
+) -> Option<(f64, String)> {
     if !matches!(tier, None | Some("standard" | "default" | "auto")) {
         return None;
     }
-    let p = PRICES.get(&format!("{}/{}", route.provider_id, route.model_id))?;
-    let write = sample.write.or_else(|| sample.short?.checked_add(sample.long?))?;
-    let write_cost = match route.billing_profile {
-        Profile::ClaudeSubscription => write as f64 * p.cache_write_5m,
-        Profile::AnthropicApi if write == 0 => 0.,
-        Profile::AnthropicApi => {
-            let (short, long) = (sample.short.unwrap_or(0), sample.long.unwrap_or(0));
-            if short.checked_add(long)? != write {
+    let [input, read, write, short, long, w30, w12, output, _] = *counts;
+    let (input, read, output) = (input?, read?, output?);
+    let model = route.model_id.as_str();
+    let write = write.or_else(|| short?.checked_add(long?)).or_else(|| w30?.checked_add(w12?));
+    // These public model references are separately labelled and never passed
+    // off as the gateway invoice. An exact, observed model ID is enough for
+    // a model reference; it does not establish the gateway's tariff.
+    if route.billing_profile == Profile::Unknown {
+        let provider = route.provider_id.to_ascii_lowercase();
+        let model = if provider == "agy" {
+            model
+                .strip_suffix("-medium")
+                .or_else(|| model.strip_suffix("-high"))
+                .or_else(|| model.strip_suffix("-low"))
+                .unwrap_or(model)
+        } else {
+            model
+        };
+        let ([i, r, o], source) = prices::other_reference(model)?;
+        // A legacy row lacking an explicit effective route is eligible only
+        // for the built-in family IDs allowed by the caller.
+        if route.route == "legacy_builtin_inferred" {
+            let matches_family = match source {
+                prices::GEMINI_SOURCE => matches!(provider.as_str(), "agy" | "gemini" | "google"),
+                prices::DEEPSEEK_SOURCE => provider == "deepseek",
+                prices::GLM_SOURCE => matches!(provider.as_str(), "glm" | "zai" | "zhipu" | "z.ai"),
+                prices::KIMI_SOURCE => matches!(provider.as_str(), "kimi" | "moonshot"),
+                prices::MINIMAX_SOURCE => provider == "minimax",
+                _ => false,
+            };
+            if !matches_family {
                 return None;
             }
-            short as f64 * p.cache_write_5m + long as f64 * p.cache_write_1h
+        }
+        // Kimi 5m writes cost the uncached rate. Only K3.1 Pro's 1h
+        // write rate ($4/M) is verified in the provider's context-caching guide.
+        let kimi_premium = if source == prices::KIMI_SOURCE {
+            match write? {
+                0 => 0.,
+                total => {
+                    let (a, b) = (short?, long?);
+                    if a.checked_add(b)? != total {
+                        return None;
+                    }
+                    if b > 0 && model != "kimi-k3.1-pro" {
+                        return None;
+                    }
+                    b as f64 * i
+                }
+            }
+        } else {
+            0.
+        };
+        let write = write.unwrap_or(0);
+        if source == prices::MINIMAX_SOURCE
+            && model == "MiniMax-M3"
+            && input.checked_add(read)?.checked_add(write)? > 512_000
+        {
+            return None;
+        }
+        let amount = (input.checked_add(write)? as f64 * i + read as f64 * r + output as f64 * o + kimi_premium) / 1e6;
+        let label = if source == prices::DEEPSEEK_SOURCE {
+            "official_model_reference_peak"
+        } else {
+            "official_model_reference_only"
+        };
+        return amount.is_finite().then_some((amount, format!("v2:{label}:{}:{source}:{model}", prices::DATE)));
+    }
+    let (p, write_cost, label, source) = match route.billing_profile {
+        Profile::ChatGptSubscription => {
+            // The decoder's uncached count already includes any unreported writes;
+            // if writes are reported they are disjoint, and must be added once.
+            let p = prices::openai(model, 0).or_else(|| {
+                // These older Codex models have an explicit USD enterprise
+                // rate card for the same three token classes; not API pricing.
+                if !matches!(model, "gpt-5.2" | "gpt-5.3-codex") {
+                    return None;
+                }
+                Some(harness_providers::prefetch_cost::TokenPrices {
+                    input: 1.75,
+                    output: 14.,
+                    cache_read: 0.175,
+                    cache_write_5m: 1.75,
+                    cache_write_1h: 1.75,
+                })
+            })?;
+            let cost = write.unwrap_or(0) as f64 * p.input;
+            (p, cost, "codex_subscription_usd_equivalent", prices::CODEX_SOURCE)
+        }
+        Profile::OpenAiApi => {
+            let write = write?;
+            let total = input.checked_add(read)?.checked_add(write)?;
+            let p = prices::openai(model, total)?;
+            let cost = if write == 0 {
+                0.
+            } else {
+                let (a, b) = (w30?, w12?);
+                if a.checked_add(b)? != write {
+                    return None;
+                }
+                a as f64 * p.cache_write_5m + b as f64 * p.cache_write_1h
+            };
+            (p, cost, "openai_api_standard_reference", prices::OPENAI_SOURCE)
+        }
+        Profile::AnthropicApi | Profile::ClaudeSubscription => {
+            let write = write?;
+            let total = input.checked_add(read)?.checked_add(write)?;
+            let p = prices::claude(model, total)?;
+            if route.billing_profile == Profile::ClaudeSubscription {
+                // Subscription-equivalent estimate: both TTLs normalized to 5m.
+                let cost = write as f64 * p.cache_write_5m;
+                (p, cost, "claude_subscription_usd_equivalent", prices::CLAUDE_SOURCE)
+            } else {
+                let cost = if write == 0 {
+                    0.
+                } else {
+                    let (a, b) = (short.unwrap_or(0), long.unwrap_or(0));
+                    if a.checked_add(b)? != write {
+                        return None;
+                    }
+                    a as f64 * p.cache_write_5m + b as f64 * p.cache_write_1h
+                };
+                (p, cost, "anthropic_api_standard_reference", prices::CLAUDE_SOURCE)
+            }
         }
         _ => return None,
     };
-    let total = (sample.input? as f64 * p.input
-        + sample.read? as f64 * p.cache_read
-        + sample.output? as f64 * p.output
-        + write_cost)
-        / 1e6;
-    let long = if route.billing_profile == Profile::ClaudeSubscription { p.cache_write_5m } else { p.cache_write_1h };
-    let basis = format!(
-        "v1:{:?}:{}:{}:{}:{}:{}",
-        route.billing_profile, p.input, p.cache_read, p.cache_write_5m, long, p.output
-    );
+    let total = (input as f64 * p.input + read as f64 * p.cache_read + output as f64 * p.output + write_cost) / 1e6;
+    let basis = format!("v2:{label}:{}:{source}:{}", prices::DATE, model);
     total.is_finite().then_some((total, basis))
+}
+
+fn price(route: &EffectiveUsageRoute, tier: Option<&str>, sample: &Sample) -> Option<(f64, String)> {
+    price_counts(
+        route,
+        tier,
+        &[sample.input, sample.read, sample.write, sample.short, sample.long, None, None, sample.output, None],
+    )
 }
 
 #[derive(Default)]
@@ -158,6 +273,42 @@ mod tests {
     }
 
     #[test]
+    fn public_reference_is_not_a_gateway_bill() {
+        let mut r = route(Profile::Unknown);
+        r.provider_id = "deepseek".into();
+        r.model_id = "deepseek-flash".into();
+        let counts = [Some(1_000_000), Some(1_000_000), None, None, None, None, None, Some(1_000_000), None];
+        let (value, basis) = price_counts(&r, None, &counts).unwrap();
+        assert!((value - 1.506).abs() < 1e-10);
+        assert!(basis.contains("official_model_reference_peak"));
+        r.provider_id = "custom_proxy".into();
+        let (_, proxy_basis) = price_counts(&r, None, &counts).unwrap();
+        assert!(proxy_basis.contains("official_model_reference_peak"));
+        r.route = "legacy_builtin_inferred".into();
+        assert!(price_counts(&r, None, &counts).is_none());
+        r.route = "fixture".into();
+        r.provider_id = "kimi".into();
+        r.model_id = "kimi-k3.2-flash".into();
+        assert!(price_counts(&r, None, &counts).is_none());
+    }
+
+    #[test]
+    fn codex_no_long_or_write_premium() {
+        let mut r = route(Profile::ChatGptSubscription);
+        r.model_id = "gpt-6.3-astra".into();
+        let counts =
+            [Some(300_000), Some(10_000), Some(100_000), None, None, Some(100_000), Some(0), Some(1000), Some(100)];
+        let sub = price_counts(&r, None, &counts).unwrap().0;
+        assert!((sub - 3.244).abs() < 1e-10);
+        let implicit = [Some(400_000), Some(10_000), None, None, None, None, None, Some(1000), Some(100)];
+        assert!((price_counts(&r, None, &implicit).unwrap().0 - sub).abs() < 1e-10);
+        assert!(price_counts(&r, Some("fast"), &implicit).is_none());
+        r.billing_profile = Profile::OpenAiApi;
+        let api = price_counts(&r, None, &counts).unwrap().0;
+        assert!((api - 6.868).abs() < 1e-10);
+    }
+
+    #[test]
     fn subscription_and_api_normalization_are_not_interchangeable() {
         let mut s = Sample::default();
         s.input = Some(0);
@@ -167,10 +318,10 @@ mod tests {
         let api = route(Profile::AnthropicApi);
         let sub = route(Profile::ClaudeSubscription);
         assert!(price(&api, None, &s).is_none());
-        assert_eq!(price(&sub, None, &s).unwrap().0, 3.75);
+        assert_eq!(price(&sub, None, &s).unwrap().0, 2.5);
         s.long = s.write;
-        assert_eq!(price(&api, None, &s).unwrap().0, 6.);
-        assert_eq!(price(&sub, None, &s).unwrap().0, 3.75);
+        assert_eq!(price(&api, None, &s).unwrap().0, 4.);
+        assert_eq!(price(&sub, None, &s).unwrap().0, 2.5);
         assert!(price(&route(Profile::Unknown), None, &s).is_none());
         assert!(price(&api, Some("priority"), &s).is_none());
         s.read = None;

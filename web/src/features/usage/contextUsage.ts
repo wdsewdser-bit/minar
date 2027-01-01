@@ -43,6 +43,23 @@ function windowSourceLabel(src?: ContextUsage["context_window_source"]): string 
   return "";
 }
 
+export function tokenizerLabel(source?: ContextUsage["text_tokenizer_source"]): string {
+  switch (source) {
+    case "open_ai_mapped":
+      return t("OpenAI tokenizer (text estimate)");
+    case "open_ai_proxy":
+      return t("OpenAI tokenizer (unverified model mapping)");
+    case "gemma3_mapped":
+      return t("Google tokenizer (text estimate)");
+    case "gemma3_proxy":
+      return t("Google Gemma 3 tokenizer (unverified model mapping)");
+    case "heuristic":
+      return t("Heuristic estimate (no verified local tokenizer)");
+    default:
+      return "";
+  }
+}
+
 export function contextRingInfo(
   u: ContextUsage | null | undefined,
 ): { percent: number | null; label: string; tone: "ok" | "warn" | "danger" | "unknown" } | null {
@@ -63,7 +80,8 @@ export function contextRingInfo(
         : "";
     return { percent: null, label: t("Context window: no data yet{size}", { size: win }), tone: "unknown" };
   }
-  const est = u.source === "local_estimated" ? t(" (estimated here)") : "";
+  const provenance = tokenizerLabel(u.text_tokenizer_source);
+  const est = u.source === "local_estimated" ? t(" (estimated here)") + (provenance ? ` · ${provenance}` : "") : "";
   if (u.context_window == null || u.used_percent == null) {
     return {
       percent: null,

@@ -27,19 +27,21 @@ function start(t: TestContext) {
     initResult: {},
     isConnected: true,
     call: (_method: string, params: Record<string, unknown>) =>
-      new Promise((resolve, reject) => {
-        asked.push({
-          params,
-          answer: (reply) => {
-            resolve(reply);
-            return flush();
-          },
-          fail: () => {
-            reject(new Error("no answer"));
-            return flush();
-          },
-        });
-      }),
+      _method === "session.get"
+        ? Promise.resolve({})
+        : new Promise((resolve, reject) => {
+            asked.push({
+              params,
+              answer: (reply) => {
+                resolve(reply);
+                return flush();
+              },
+              fail: () => {
+                reject(new Error("no answer"));
+                return flush();
+              },
+            });
+          }),
   };
   return createRoot((disposeRoot: () => void) => {
     dispose = disposeRoot;

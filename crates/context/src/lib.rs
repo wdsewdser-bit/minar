@@ -10,6 +10,7 @@ mod note_text;
 pub mod rewind_squash;
 pub mod sandwich;
 pub mod skeletal_tower;
+pub mod tokenizer;
 pub mod ultra_review;
 
 use harness_types::message::{Block, Message};
