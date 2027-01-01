@@ -1,3 +1,4 @@
+import { bi } from '../../theme/i18n.ts'
 import type { MarkKind, ResponseSample, RunReceipt, SampleClass } from '../../protocol/rpc/wire.ts'
 
 function runElapsedMs(receipt: RunReceipt): number | null {
@@ -12,23 +13,23 @@ function runElapsedMs(receipt: RunReceipt): number | null {
 }
 
 export const CLASSES: Record<SampleClass, string> = {
-  read: '读取',
-  edit: '编辑',
-  execute: '执行',
-  verify: '验证',
-  ledger: '账本',
-  handoff: '交接',
-  other: '其他工具',
-  mixed: '混合',
-  no_tool: '无工具',
-  unknown: '类型未知',
+  read: bi("Read", "读取"),
+  edit: bi("Edit", "编辑"),
+  execute: bi("Execute", "执行"),
+  verify: bi("Verify", "验证"),
+  ledger: bi("Ledger", "账本"),
+  handoff: bi("Handoff", "交接"),
+  other: bi("Other tools", "其他工具"),
+  mixed: bi("Mixed", "混合"),
+  no_tool: bi("No tools", "无工具"),
+  unknown: bi("Unknown type", "类型未知"),
 }
 
 export const MARKS: Record<MarkKind, string> = {
-  window: '新窗口',
-  advice: '换窗提示',
-  hint: '大上下文提示',
-  cooldown: '冷却拒绝',
+  window: bi("New window", "新窗口"),
+  advice: bi("Window-change hint", "换窗提示"),
+  hint: bi("Large-context hint", "大上下文提示"),
+  cooldown: bi("Cooldown rejected", "冷却拒绝"),
 }
 
 const known = (n: number | null): n is number =>
@@ -125,21 +126,21 @@ export function inspectRun(receipt: RunReceipt) {
 }
 
 export const METRICS = {
-  responses: '响应数',
-  elapsed: '回合耗时 (ms)',
-  model: '响应耗时 (ms)',
-  usd: '估算费用 ($)',
-  input: '未缓存输入',
-  read: '缓存读取',
-  write: '缓存写入',
-  output: '输出',
-  windows: '新窗口',
-  advice: '换窗提示',
-  hints: '大上下文提示',
-  cooldown: '冷却拒绝',
-  single: '单次工具调用',
-  multiple: '批量工具调用',
-  longest: '最长连续单次调用',
+  responses: bi("Responses", "响应数"),
+  elapsed: bi("Turn duration (ms)", "回合耗时 (ms)"),
+  model: bi("Response duration (ms)", "响应耗时 (ms)"),
+  usd: bi("Estimated cost ($)", "估算费用 ($)"),
+  input: bi("Uncached input", "未缓存输入"),
+  read: bi("Cache read", "缓存读取"),
+  write: bi("Cache write", "缓存写入"),
+  output: bi("Output", "输出"),
+  windows: bi("New window", "新窗口"),
+  advice: bi("Window-change hint", "换窗提示"),
+  hints: bi("Large-context hint", "大上下文提示"),
+  cooldown: bi("Cooldown rejected", "冷却拒绝"),
+  single: bi("Single tool calls", "单次工具调用"),
+  multiple: bi("Batched tool calls", "批量工具调用"),
+  longest: bi("Longest single-call streak", "最长连续单次调用"),
 }
 
 type Inspection = ReturnType<typeof inspectRun>

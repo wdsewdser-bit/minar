@@ -17,6 +17,7 @@ import type {
   UsageResult,
 } from '../protocol/types.ts'
 import { contextSourceLabelZh, TELEMETRY_COPY, THINKING_LABELS_SHORT } from '../theme/copy.ts'
+import { bi } from '../theme/i18n.ts'
 import type { CacheTtlState, SessionMeta } from './store.ts'
 
 export type TelemetryTone = 'accent' | 'ok' | 'running' | 'attn' | 'bad' | 'muted'
@@ -115,7 +116,7 @@ export function formatResetCountdown(
 ): string | null {
   if (typeof resetAtMs !== 'number' || !Number.isFinite(resetAtMs)) return null
   const deltaMs = resetAtMs - nowMs
-  if (deltaMs <= 0) return '即将重置'
+  if (deltaMs <= 0) return bi("Resetting soon", "即将重置")
   const totalMins = Math.ceil(deltaMs / 60_000)
   if (totalMins < 60) return `${totalMins}m`
   const hours = Math.floor(totalMins / 60)
@@ -243,11 +244,9 @@ function deriveCacheMetric(
       ? Math.round(Math.max(0, Math.min(1, usageSummary.cache_hit_rate)) * 100)
       : null
 
-  const isActiveTurn =
-    running ||
-    keepalive?.reason === 'turn_running' ||
-    snap?.cache_status === 'active_turn' ||
-    keepalive?.cache_status === 'active_turn'
+  // Run state belongs to the selected session, not an earlier usage receipt.
+  // Old active_turn/turn_running receipts may outlive the terminal event.
+  const isActiveTurn = running
 
   if (isActiveTurn) {
     const activeLeft = Boolean(remainingMs && remainingMs > 0)
@@ -290,7 +289,7 @@ function deriveCacheMetric(
   }
   return {
     status: 'none',
-    statusLabel: noTtl ? '无 TTL' : TELEMETRY_COPY.cacheNone,
+    statusLabel: noTtl ? bi("No TTL", "无 TTL") : TELEMETRY_COPY.cacheNone,
     tone: 'muted',
     hitRatePercent,
     remainingLabel: null,
@@ -329,6 +328,7 @@ function quotaTone(usedPercent: number): TelemetryTone {
 function pickPrimaryQuotaBucket(
   buckets: readonly QuotaBucketStatus[],
   preferredIds: readonly string[],
+  providerId: string | undefined,
 ): QuotaBucketStatus | null {
   if (buckets.length === 0) return null
   for (const id of preferredIds) {
@@ -340,20 +340,20 @@ function pickPrimaryQuotaBucket(
     )
     if (match) return match
   }
-  return (
-    buckets.find(
-      (b) =>
-        typeof b.five_hour?.used_percent === 'number' || typeof b.weekly?.used_percent === 'number',
-    ) ?? null
-  )
+  // Avoid showing another account's quota while a session is loading or
+  // when its selected provider does not expose a known bucket.
+  if (preferredIds.length > 0 || !providerId) return null
+  const matching = buckets.filter(b => b.provider_id === providerId)
+  return matching.length === 1 ? matching[0] : null
 }
 
 function deriveQuotaWindows(
   buckets: readonly QuotaBucketStatus[],
   preferredIds: readonly string[],
+  providerId: string | undefined,
   nowMs: number,
 ): readonly StatuslineQuotaWindow[] {
-  const bucket = pickPrimaryQuotaBucket(buckets, preferredIds)
+  const bucket = pickPrimaryQuotaBucket(buckets, preferredIds, providerId)
   if (!bucket) return []
   const out: StatuslineQuotaWindow[] = []
   if (typeof bucket.five_hour?.used_percent === 'number') {
@@ -370,7 +370,7 @@ function deriveQuotaWindows(
     const used = Math.min(100, Math.max(0, Math.round(bucket.weekly.used_percent)))
     out.push({
       id: 'weekly',
-      shortLabel: '周',
+      shortLabel: bi("Week", "周"),
       usedPercent: used,
       resetLabel: formatResetCountdown(bucket.weekly.reset_at_ms, nowMs),
       tone: quotaTone(used),
@@ -381,9 +381,9 @@ function deriveQuotaWindows(
 
 function resolveHealthWarning(health: SystemHealthResponse | null): string | null {
   if (!health) return null
-  if (health.hot_draining) return '热切换中'
-  if (health.disks?.fail_closed) return '磁盘已满'
-  if (health.disks?.warning_below_threshold) return '磁盘偏低'
+  if (health.hot_draining) return bi("Hot switching", "热切换中")
+  if (health.disks?.fail_closed) return bi("Disk full", "磁盘已满")
+  if (health.disks?.warning_below_threshold) return bi("Low disk space", "磁盘偏低")
   return null
 }
 
@@ -424,7 +424,7 @@ function projectSubagents(items: readonly SubagentItem[] | undefined): Statuslin
       model: shortModelLabel(it.actual_model || it.model),
       running,
       failed,
-      statusLabel: running ? '运行中' : failed ? '失败' : '完成',
+      statusLabel: running ? bi("Running", "运行中") : failed ? bi("Failed", "失败") : bi("Done", "完成"),
     }
   })
 }
@@ -439,11 +439,9 @@ export function deriveStatuslineSnapshot(input: DeriveStatuslineInput): Statusli
         : snapUsage
       : (liveUsage ?? snapUsage)
 
-  const running = Boolean(
-    input.meta?.activeRunId ||
-      input.usageSnapshot?.turn_running ||
-      input.usageSnapshot?.cache_keepalive?.turn_running,
-  )
+  // Session metadata carries live run lifecycle events. Usage snapshots may
+  // be delayed after a turn ends, and archived sessions are never running.
+  const running = Boolean(input.meta && !input.meta.archived && input.meta.activeRunId)
   const usageSummary =
     input.usageSnapshot?.session_usage ?? input.usageSnapshot?.active_turn_usage ?? null
   const tierBinding = input.meta
@@ -479,6 +477,7 @@ export function deriveStatuslineSnapshot(input: DeriveStatuslineInput): Statusli
     quotas: deriveQuotaWindows(
       input.quotaBuckets,
       input.usageSnapshot?.current_provider?.quota_bucket_ids ?? [],
+      input.usageSnapshot?.current_provider?.provider_id ?? contextUsage?.provider_id,
       input.nowMs,
     ),
     subagentCount: input.meta?.subagentCount ?? 0,

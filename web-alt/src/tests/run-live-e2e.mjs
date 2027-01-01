@@ -985,9 +985,11 @@ async function verifyStatuslineRingsAndTypography(cdp) {
     `ProgressRing must define stroke-dasharray, got ${hudCheck.dashArray}`,
   )
   assert.ok(
-    hudCheck.hudText.includes('↑') && hudCheck.hudText.includes('↓'),
-    `Statusline HUD should display real turn/session token usage with ↑/↓ arrows, got "${hudCheck.hudText}"`,
+    !hudCheck.hudText.includes('↑') && !hudCheck.hudText.includes('↓'),
+    `Persistent statusline must not show token counters, got "${hudCheck.hudText}"`,
   )
+  assert.equal(await cdp.evalJs(`Boolean(document.querySelector('[data-testid="statusline-lifetime-usage"], [data-testid^="statusline-subagent-"], [data-testid="statusline-running-pill"]'))`), false)
+
   assert.ok(
     !hudCheck.hudText.includes('·') &&
       !hudCheck.hudText.includes('(') &&
@@ -1033,6 +1035,14 @@ async function verifyStatuslineRingsAndTypography(cdp) {
   )
   await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 8, y: 8 })
   await sleep(180)
+
+  // The omitted counters remain available via the real context inspector.
+  await cdp.clickSelector('[data-testid="statusline-context-btn"]')
+  const totalsText = await cdp.waitFor(`(() => {
+    const text = document.querySelector('[data-testid="context-lifetime-usage-card"]')?.textContent ?? '';
+    return text.includes('估算费用') && text.includes('总消耗') ? text : null;
+  })()`, 10000, 'lifetime usage in context inspector')
+  assert.ok(totalsText.includes('缓存读取') && totalsText.includes('缓存写入') && totalsText.includes('输出'))
 
   // Verify hiding Statusline falls back to real SVG ring inside ComposerDock
   await cdp.clickSelector('[data-testid="appearance-trigger"]')

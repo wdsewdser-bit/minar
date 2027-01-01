@@ -906,7 +906,6 @@
   .minar-mobile-hud { max-width: 100%; overflow: hidden; }
   .minar-mobile-hud > span { min-width: 0; }
   .minar-mobile-hud [data-testid="statusline-mobile-details"] { height: 40px; font-size: 12px; white-space: nowrap; }
-  .minar-mobile-hud [data-testid="statusline-mobile-agents"] { min-width: 36px; }
   .ui-pop-content { max-width: calc(100vw - 16px); max-height: calc(100dvh - 16px); overflow-y: auto; overscroll-behavior: contain; }
   .ui-tooltip-content { max-width: calc(100vw - 16px); overflow-wrap: anywhere; }
   .ui-dialog-content { min-width: 0; max-width: 100% !important; }

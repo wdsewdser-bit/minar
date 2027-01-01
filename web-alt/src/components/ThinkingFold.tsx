@@ -1,3 +1,4 @@
+import { bi } from '../theme/i18n.ts'
 import { createMemo, createSignal, For, type JSX, Show } from 'solid-js'
 import type { MinarStore } from '../kernel/store.ts'
 import { thinkingBlocks, thinkingPreview } from '../protocol/features/timeline/thinkingText.ts'
@@ -13,7 +14,7 @@ export interface ThinkingFoldProps {
   readonly streaming?: boolean
   readonly tokens?: number
   readonly deferred?: boolean
-  readonly onLoadFull?: () => void
+  readonly onLoadFull?: () => Promise<void>|void
   readonly testID?: string
 }
 
@@ -29,6 +30,14 @@ export interface ThinkingFoldProps {
  */
 export function ThinkingFold(props: ThinkingFoldProps): JSX.Element {
   const [localOpen, setLocalOpen] = createSignal(false)
+  const [loading,setLoading]=createSignal(false)
+  const [error,setError]=createSignal('')
+  const load=async()=>{
+    if(!props.onLoadFull||loading())return
+    setLoading(true);setError('')
+    try{await props.onLoadFull()}catch{setError(bi('Could not load reasoning. Try again.','思考过程加载失败，请重试。'))}
+    finally{setLoading(false)}
+  }
 
   const open = (): boolean => (props.store ? props.store.isFoldOpen(props.foldKey) : localOpen())
 
@@ -40,7 +49,7 @@ export function ThinkingFold(props: ThinkingFoldProps): JSX.Element {
       setLocalOpen(nextOpen)
     }
     if (nextOpen && props.deferred && !props.text && props.onLoadFull) {
-      props.onLoadFull()
+      void load()
     }
   }
 
@@ -49,7 +58,7 @@ export function ThinkingFold(props: ThinkingFoldProps): JSX.Element {
   )
 
   const preview = createMemo(() => {
-    if (counting()) return `约 ${(props.tokens ?? 0).toLocaleString()} tokens`
+    if (counting()) return bi(`Approx. ${(props.tokens??0).toLocaleString()} tokens`,`约 ${(props.tokens??0).toLocaleString()} tokens`)
     return thinkingPreview(props.text, Boolean(props.streaming))
   })
 
@@ -77,7 +86,7 @@ export function ThinkingFold(props: ThinkingFoldProps): JSX.Element {
           <StatusDot tone="running" size={5} />
         </Show>
         <span class="shrink-0 text-[12px] font-medium text-muted">
-          {props.streaming ? '思考中' : '思考过程'}
+          {props.streaming ? bi('Thinking','思考中') : bi('Reasoning','思考过程')}
         </span>
         <Show when={!open() && preview()}>
           <span class="min-w-0 flex-1 truncate text-[12px] text-muted/85">{preview()}</span>
@@ -98,7 +107,7 @@ export function ThinkingFold(props: ThinkingFoldProps): JSX.Element {
             when={blocks().length > 0}
             fallback={
               <div class="whitespace-pre-wrap">
-                {props.text || (props.deferred ? '正在加载思考过程…' : '暂无明文思考内容')}
+                {props.text || (loading() ? bi('Loading reasoning…','正在加载思考过程…') : bi('No detailed reasoning available','暂无明文思考内容'))}
               </div>
             }
           >
@@ -112,6 +121,12 @@ export function ThinkingFold(props: ThinkingFoldProps): JSX.Element {
               }
             </For>
           </Show>
+          <Show when={props.deferred&&props.onLoadFull}>
+            <button type="button" disabled={loading()} onClick={()=>void load()} class="self-start rounded-[6px] border border-line px-2 py-1 text-[11px] hover:bg-hover-paper">
+              {loading()?bi('Loading…','正在加载…'):bi('Load full reasoning','加载完整思考过程')}
+            </button>
+          </Show>
+          <Show when={error()}><span role="alert" class="text-[11px] text-bad">{error()}</span></Show>
         </div>
       </Show>
     </div>

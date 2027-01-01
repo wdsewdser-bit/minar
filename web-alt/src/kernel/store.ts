@@ -1,3 +1,4 @@
+import { withdrawInput, type InputWithdrawal } from '../protocol/features/timeline/withdrawInput.ts'
 import { type Accessor, batch, createSignal } from 'solid-js'
 import { approvalBadge, readApprovalInbox } from '../protocol/features/approvals/approvals.ts'
 import { readConstraintView } from '../protocol/features/composer/sessionConstraint.ts'
@@ -473,7 +474,7 @@ function extractSessionMeta(s: SessionView, hasSessionConstraint = false): Sessi
     workspaceId: s.workspaceId,
     workspacePath: s.workspacePath,
     archived: Boolean(s.archived),
-    activeRunId: s.activeRunId,
+    activeRunId: s.archived ? null : s.activeRunId,
     pendingCount: s.pendingPermissions.length,
     historyBeforeSeq: s.historyBeforeSeq,
     lastUserAtMs: s.lastUserAtMs,
@@ -1212,7 +1213,7 @@ export interface MinarController {
     sessionId?: string,
     runId?: string,
   ): Promise<{ status: 'requested' | 'already_terminal' }>
-  cancelQueuedInput(sessionId: string, inputId: string): Promise<void>
+  cancelQueuedInput(sessionId: string, inputId: string): Promise<InputWithdrawal>
   skipPrefetch(sessionId: string, callId: string): Promise<void>
   togglePin(sessionId: string, targetKind: string, targetId: string, pinned: boolean): Promise<void>
   searchHistory(sessionId: string, query: string, cursor?: string): Promise<HistorySearchResult>
@@ -1334,6 +1335,8 @@ export function createMinarController(options: MinarControllerOptions = {}): Min
 
   const systemHealth = createCell<SystemHealthResponse | null>(null)
   const usageSnapshot = createCell<Partial<UsageResult> | null>(null)
+  const usageSessionId = createCell<string | null>(null)
+  let usageGeneration = 0
   const lifetimeUsage = createCell<LifetimeUsage | null>(null)
   let lifetimeGeneration = 0
   const cacheKeepalive = createCell<CacheKeepaliveConfig | null>(null)
@@ -1391,7 +1394,9 @@ export function createMinarController(options: MinarControllerOptions = {}): Min
       approvalInbox.set(null)
       approvalBadgeText.set('')
       systemHealth.set(null)
+      usageGeneration++
       usageSnapshot.set(null)
+      usageSessionId.set(null)
       lifetimeGeneration++
       lifetimeUsage.set(null)
       cacheKeepalive.set(null)
@@ -1507,12 +1512,16 @@ export function createMinarController(options: MinarControllerOptions = {}): Min
     const client = activeClient
     if (!client?.isConnected || !isMethodAvailable('usage.get')) return
     const sessionId = store.activeSessionId() ?? undefined
+    const generation = ++usageGeneration
     const next = await client.call('usage.get', {
       ...(sessionId ? { session_id: sessionId } : {}),
       ...(refresh ? { refresh: true } : {}),
     })
-    if (activeClient !== client || store.activeSessionId() !== (sessionId ?? null)) return
-    usageSnapshot.set(next)
+    if (activeClient !== client || generation !== usageGeneration || store.activeSessionId() !== (sessionId ?? null)) return
+    batch(() => {
+      usageSnapshot.set(next)
+      usageSessionId.set(sessionId ?? null)
+    })
     store.dispatch({
       type: 'usage.updated',
       quotaBuckets: Array.isArray(next.quota_buckets) ? next.quota_buckets : undefined,
@@ -1942,13 +1951,8 @@ export function createMinarController(options: MinarControllerOptions = {}): Min
     return interruptTurnWeb(authState(), serverOrigin(), sid, rid, fetchImpl)
   }
 
-  const cancelQueuedInput = async (sessionId: string, inputId: string): Promise<void> => {
-    const client = requireClient()
-    await client.mutate('input.cancel', {
-      session_id: sessionId,
-      input_id: inputId,
-    })
-  }
+  const cancelQueuedInput = async (sessionId: string,inputId:string):Promise<InputWithdrawal> =>
+    withdrawInput(requireClient(),sessionId,inputId)
 
   const skipPrefetch = async (sessionId: string, callId: string): Promise<void> => {
     const client = requireClient()
@@ -2539,7 +2543,7 @@ export function createMinarController(options: MinarControllerOptions = {}): Min
     approvalBadgeText,
     sending,
     systemHealth,
-    usageSnapshot,
+    usageSnapshot: () => usageSessionId() === store.activeSessionId() ? usageSnapshot() : null,
     lifetimeUsage: () => {
       const usage = lifetimeUsage()
       return usage?.session_id === store.activeSessionId() ? usage : null

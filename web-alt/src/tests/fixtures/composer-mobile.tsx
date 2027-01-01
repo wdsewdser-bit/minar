@@ -17,7 +17,7 @@ const selection: AutoTierSelection = {tier_auto:false,effort_auto:false,baseline
 const now=Date.now()
 const contextUsage={context_tokens:64_000,context_window:64_000,used_percent:100,
   source:'reported_canonical',provider_id:'chatgpt',model_id:modelId,observed_at_ms:now}
-const usageSnapshot={context_usage:contextUsage,cache_status:'warm',cache_expires_at_ms:now+3_000_000,
+const usageSnapshot={context_usage:contextUsage,turn_running:true,cache_status:'warm',cache_expires_at_ms:now+3_000_000,
   session_usage:{input_tokens:1_000_000,uncached_input_tokens:0,output_tokens:42_000,
     cache_read_tokens:1_000_000,cache_hit_rate:1},
   current_provider:{provider_id:'chatgpt',provider_class:'subscription',quota_bucket_ids:['bucket-mock'],
@@ -27,7 +27,7 @@ const quotaBuckets=[{quota_bucket_id:'bucket-mock',provider_id:'chatgpt',label:'
   weekly:{used_percent:99,reset_at_ms:now+6*86_400_000,observed_at_ms:now}}]
 const initial={session_id:'s1',title:'Mock only',archived:false,activeRunId:null,policyId:'default',
   baselineTier:'med',activeTier:'med',model:modelId,explicitModel:'chatgpt/'+modelId,
-  thinking:'persistent',autoTierSelection:selection,ultra:false,contextUsage,subagentCount:2,hasSessionConstraint:true} as SessionMeta
+  thinking:'persistent',autoTierSelection:selection,ultra:false,contextUsage,subagentCount:2,hasSessionConstraint:false} as SessionMeta
 const [meta,setMeta] = createSignal(initial)
 const [decision,setDecision] = createSignal({auto_tier:true,auto_tier_mode:'effort'})
 const calls: unknown[]=[]
@@ -38,7 +38,7 @@ const controller = {
     getRawSession:()=>({thinkingByModel:{}}),features:()=>normalizeFeatures({})},
   canCall:()=>true,providers:()=>[provider],refreshUsage:async()=>{},refreshProviders:async()=>{},
   checkProvider:async()=>{},sending:()=>false,lastRevertUndo:()=>null,
-  decisionSettings:decision,usageSnapshot:()=>usageSnapshot,lifetimeUsage:()=>null,subagentsBySession:()=>({s1:[]}),
+  decisionSettings:decision,usageSnapshot:()=>usageSnapshot,lifetimeUsage:()=>({totals:{total_tokens:{tokens:1042000,reported_attempts:3}},coverage:{total:3},cost:{usd:1.25,reported_attempts:3}}),subagentsBySession:()=>({s1:[]}),
   globalContextWindow:()=>64000,systemHealth:()=>null,warmDecision:()=>{},
   updateSession:async(sid:string,patch:Record<string,unknown>)=>{
     calls.push(['update',sid,patch])
@@ -50,7 +50,7 @@ const controller = {
   interruptTurn:async()=>{calls.push(['stop']);setMeta(prev=>({...prev,activeRunId:null}));return {status:'requested'}},
 } as unknown as MinarController
 Object.assign(window,{mockCalls:calls,mockRun:(running:boolean)=>setMeta(prev=>({...prev,activeRunId:running?'r1':null})),
-  mockThinking:(thinking:SessionMeta['thinking'])=>setMeta(prev=>({...prev,thinking})),mockDecision:(mode:string)=>setDecision({auto_tier:true,auto_tier_mode:mode})})
+  mockConstraints:(hasSessionConstraint:boolean)=>setMeta(prev=>({...prev,hasSessionConstraint})),mockArchive:(archived:boolean)=>setMeta(prev=>({...prev,archived,activeRunId:null})),mockThinking:(thinking:SessionMeta['thinking'])=>setMeta(prev=>({...prev,thinking})),mockDecision:(mode:string)=>setDecision({auto_tier:true,auto_tier_mode:mode})})
 render(()=><ThemeProvider initialPalette="chatgpt" initialMode="dark" persist={false}>
   <div class="flex h-[100dvh] w-full min-w-0 flex-col justify-end overflow-hidden">
     <ComposerDock controller={controller} draft={draft} setDraft={setDraft}

@@ -267,8 +267,11 @@ export function Settings(props: SettingsProps) {
               )}
             </Show>
             <Show when={props.section === "appearance"}>
-              <Show when={props.presentation}>{(presentation) => presentation().appearance()}</Show>
-              <AppearanceSection appearance={appearance} externalTheme={!!props.presentation} />
+              <AppearanceSection
+                appearance={appearance}
+                externalTheme={!!props.presentation}
+                externalAppearance={props.presentation?.appearance}
+              />
             </Show>
           </div>
         </div>

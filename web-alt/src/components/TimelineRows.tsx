@@ -1,4 +1,8 @@
 import { type Accessor, createMemo, createSignal, For, type JSX, onCleanup, Show } from 'solid-js'
+import { copyText } from '../../../web/src/lib/clipboard.ts'
+import { formatBytes } from '../../../web/src/lib/format/bytes.ts'
+import { bi } from '../theme/i18n.ts'
+import { modelMismatch } from '../protocol/features/providers/providerStatus.ts'
 import { showTimePref } from '../../../web/src/lib/prefs.ts'
 import { formatExactTime, formatTime } from '../../../web/src/lib/format/time.ts'
 import type { MinarStore } from '../kernel/store.ts'
@@ -16,9 +20,10 @@ import {
   type ToolViewModel,
 } from '../kernel/timelineModel.ts'
 import { shortModelLabel } from '../protocol/features/models/modelLabels.ts'
+import type { InputWithdrawal } from '../protocol/features/timeline/withdrawInput.ts'
 import { prefetchSummary } from '../protocol/features/timeline/prefetch.ts'
 import type { StateMark } from '../protocol/lib/labels.ts'
-import type { TurnUsageSummary } from '../protocol/types.ts'
+import type { TimelineMessage, TurnUsageSummary } from '../protocol/types.ts'
 import { COPY, TELEMETRY_COPY } from '../theme/copy.ts'
 import { Icon, type IconName } from './Icon.tsx'
 import { MarkdownView } from './MarkdownView.tsx'
@@ -31,6 +36,8 @@ import {
   type StatusTone,
 } from './Primitives.tsx'
 import { ThinkingFold } from './ThinkingFold.tsx'
+import { timelineNoticeText } from './timelineNotice.ts'
+import './timeline-parity.css'
 
 export interface TimelineRevertTarget {
   readonly sessionId: string
@@ -46,11 +53,11 @@ export interface TimelineRowViewProps {
   readonly isSessionRunning: Accessor<boolean>
   readonly isMessagePinned: (messageId: string) => boolean
   readonly onLoadDeferredTool: (seq: string) => void
-  readonly onLoadDeferredMessage: (messageId: string, field: 'text' | 'reasoning') => void
+  readonly onLoadDeferredMessage: (messageId: string, field: 'text' | 'reasoning') => Promise<void> | void
   readonly onTogglePin: (messageId: string, pinned: boolean) => void
   readonly onForkMessage: (seq: string) => void
   readonly onRevertMessage?: (target: TimelineRevertTarget) => void
-  readonly onCancelQueuedInput: (inputId: string) => void
+  readonly onCancelQueuedInput: (inputId: string) => Promise<InputWithdrawal>
   readonly onSkipPrefetch: (callId: string) => void
   readonly onOpenSubagent?: (childId: string) => void
   readonly onOpenRunReceipt?: (sessionId: string, runId: string) => void
@@ -165,6 +172,7 @@ interface FlatActionDef {
   readonly iconName: IconName
   readonly label: string
   readonly active?: boolean
+  readonly disabled?: boolean
   readonly testID?: string
   readonly onPress: () => void
 }
@@ -176,7 +184,8 @@ function FlatActionRow(props: {
 }): JSX.Element {
   return (
     <div
-      class={`flex items-center gap-0.5 transition-opacity duration-100 ${
+      role="toolbar" aria-label={bi('Message actions','消息操作')}
+      class={`timeline-message-actions flex flex-wrap items-center gap-0.5 transition-opacity duration-100 ${
         props.align === 'right' ? 'justify-end' : 'justify-start'
       } ${props.alwaysVisible ? 'opacity-100' : 'opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100'}`}
     >
@@ -188,8 +197,10 @@ function FlatActionRow(props: {
             size="sm"
             surface="paper"
             active={act.active}
+            disabled={act.disabled}
+            class="timeline-message-action"
             tooltip={act.label}
-            testID={act.testID}
+            testID={act.testID ?? `message-action-${act.id}`}
             accessibilityLabel={act.label}
             onPress={act.onPress}
           />
@@ -199,20 +210,92 @@ function FlatActionRow(props: {
   )
 }
 
-function useCopyFlag(): readonly [Accessor<boolean>, (text: string) => void] {
-  const [copied, setCopied] = createSignal(false)
+function useCopyFlag(): readonly [Accessor<boolean>, (text: string) => void, Accessor<string>] {
+  const [copied,setCopied]=createSignal(false)
+  const [feedback,setFeedback]=createSignal('')
   let timer: ReturnType<typeof setTimeout> | undefined
-  onCleanup(() => {
-    if (timer !== undefined) clearTimeout(timer)
-  })
-  const copy = (text: string): void => {
+  onCleanup(()=>{ if(timer!==undefined) clearTimeout(timer) })
+  const copy = (text:string):void => {
     if (!text) return
-    void navigator.clipboard?.writeText(text).catch(() => undefined)
-    setCopied(true)
-    if (timer !== undefined) clearTimeout(timer)
-    timer = setTimeout(() => setCopied(false), 1600)
+    void copyText(text).then(ok => {
+      setCopied(ok)
+      setFeedback(ok ? '' : bi('Not copied: clipboard unavailable','未复制：剪贴板不可用'))
+      if(timer!==undefined)clearTimeout(timer)
+      timer=setTimeout(()=>{setCopied(false);setFeedback('')},2200)
+    }).catch(()=>setFeedback(bi('Not copied: clipboard unavailable','未复制：剪贴板不可用')))
   }
-  return [copied, copy]
+  return [copied,copy,feedback]
+}
+
+function PinnedMarker() {
+  return <span data-testid="message-pinned-mark" class="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-accent">
+    <Icon name="pin" size={12} /> {bi('Pinned','已置顶')}
+  </span>
+}
+
+function MessageMarkers(props:{readonly message:TimelineMessage|undefined}):JSX.Element {
+  const m=()=>props.message
+  const mismatch=()=>modelMismatch(m()?.selectedModel,m()?.actualModel)
+  return <>
+    <Show when={mismatch()}>
+      <div data-testid="message-model-mismatch" role="alert" class="flex min-w-0 items-center gap-2 rounded-[8px] border border-attn-border bg-attn-bg px-3 py-1.5 text-[12px] text-attn-text">
+        <Icon name="alert" size={14}/>
+        <span class="min-w-0 break-all">{bi('Another model answered:','实际响应模型不同：')} {m()?.selectedModel} → {m()?.actualModel}</span>
+      </div>
+    </Show>
+    <Show when={m()?.status==='failed'||m()?.status==='uncertain'||m()?.status==='partial'}>
+      <div data-testid="message-outcome" role="alert" class="w-full rounded-[8px] border border-line bg-hover-paper px-3 py-1.5 text-[12px] text-attn-text break-words">
+        {m()?.status==='uncertain'?bi('Outcome unconfirmed. Check before sending again.','结果未确认，请检查后再发送。'):
+          m()?.status==='partial'?bi('Answer arrived, but a later step failed.','回复已收到，但后续步骤失败。'):bi('Turn failed.','本轮失败。')}
+        <Show when={m()?.failureReason}><div class="mt-1 whitespace-pre-wrap text-muted">{m()?.failureReason}</div></Show>
+      </div>
+    </Show>
+    <Show when={m()?.failureReason!=='quota_paused'&&(m()?.status==='interrupted'||m()?.status==='cancelled')}>
+      <span data-testid="message-interrupted" class="text-[11px] text-muted">{bi('Interrupted','已中断')}</span>
+    </Show>
+  </>
+}
+
+function AttachmentCards(props:{readonly message:TimelineMessage}):JSX.Element {
+  return <Show when={props.message.attachments?.length}>
+    <div class="mt-2 flex min-w-0 flex-wrap gap-2">
+      <For each={props.message.attachments}>{a=>{
+        const url=()=>'/api/sessions/'+encodeURIComponent(a.session_id)+'/attachments/'+encodeURIComponent(a.id)
+        const isImage=()=>a.blob.media_type.startsWith('image/')
+        return <a data-testid={`message-attachment-${a.id}`} href={url()} target="_blank" rel="noopener noreferrer"
+          download={!isImage()?a.name:undefined} title={a.name}
+          class="flex min-w-0 max-w-full flex-col gap-1 rounded-[8px] border border-line bg-raised p-2 text-[11px] text-ink no-underline hover:border-edge">
+          <Show when={isImage()} fallback={<Icon name="file" size={18} class="text-muted"/>}>
+            <img src={url()} loading="lazy" alt={a.name} class="max-h-[120px] max-w-full rounded-[5px] object-contain"/>
+          </Show>
+          <span class="max-w-full break-all font-medium">{a.name}</span>
+          <Show when={typeof a.blob.bytes==='number'}><span class="text-muted">{formatBytes(a.blob.bytes)}</span></Show>
+          <Show when={isImage()&&props.message.attachmentDelivery==='skipped'}>
+            <span class="text-attn-text">{bi('Picture not delivered','图片未发送给模型')}</span>
+          </Show>
+        </a>
+      }}</For>
+    </div>
+  </Show>
+}
+
+function LoadFullText(props:{readonly message:TimelineMessage|undefined;readonly onLoad:(id:string,field:'text')=>Promise<void>|void}):JSX.Element {
+  const [loading,setLoading]=createSignal(false)
+  const [error,setError]=createSignal('')
+  const load=async()=>{
+    const m=props.message
+    if(!m||loading())return
+    setLoading(true);setError('')
+    try{await props.onLoad(m.message_id,'text')}catch{setError(bi('Could not load the full text. Try again.','完整文本加载失败，请重试。'))}
+    finally{setLoading(false)}
+  }
+  return <Show when={props.message?.contentDeferred}>
+    <button type="button" data-testid="message-load-full" disabled={loading()} onClick={()=>void load()}
+      class="self-start cursor-pointer rounded-[6px] border border-edge bg-raised px-2.5 py-1 text-[12px] text-title hover:bg-hover-raised disabled:opacity-45">
+      {loading()?bi('Loading…','正在加载…'):bi('Load the full text','加载完整文本')}
+    </button>
+    <Show when={error()}><span role="alert" class="text-[11px] text-bad">{error()}</span></Show>
+  </Show>
 }
 
 // ── Flat Borderless Tool Row ─────────────────────────────────────────────────
@@ -266,7 +349,7 @@ function ToolRowView(props: {
             )}
           </Show>
           <Show when={t().inBackground}>
-            <Badge label="后台" tone="running" />
+            <Badge label={bi("Background","后台")} tone="running" />
           </Show>
           <Show when={t().failed}>
             <Badge label={t().stateLabel} tone="bad" />
@@ -292,7 +375,7 @@ function ToolRowView(props: {
             }}
             class="shrink-0 cursor-pointer rounded-[5px] px-1.5 py-0.5 text-[11px] font-medium text-accent hover:bg-hover-paper"
           >
-            查看子代理
+            {bi("View subagent","查看子代理")}
           </button>
         </Show>
 
@@ -302,7 +385,7 @@ function ToolRowView(props: {
             onClick={() => props.onSkipPrefetch(t().callId)}
             class="shrink-0 cursor-pointer rounded-[5px] px-1.5 py-0.5 text-[11px] text-muted hover:bg-hover-paper hover:text-title"
           >
-            跳过
+            {bi("Skip","跳过")}
           </button>
         </Show>
       </div>
@@ -324,7 +407,7 @@ function ToolRowView(props: {
             )}
           </Show>
           <Show when={!t().formattedOutput && !t().errorText}>
-            <div class="text-[11.5px] text-muted">{t().running ? '正在执行…' : '无输出内容'}</div>
+            <div class="text-[11.5px] text-muted">{t().running ? bi('Running…','正在执行…') : bi('No output','无输出内容')}</div>
           </Show>
         </div>
       </Show>
@@ -364,9 +447,9 @@ function ToolGroupSegmentView(props: {
   const open = (): boolean => props.store.isFoldOpen(props.seg.foldKey)
   const label = (): string => {
     const s = props.seg
-    if (s.runningCount > 0) return `正在执行 ${s.totalCount} 项操作`
-    if (s.failedCount > 0) return `已执行 ${s.totalCount} 项操作（${s.failedCount} 项失败）`
-    return `已执行 ${s.totalCount} 项操作`
+    if (s.runningCount > 0) return bi(`Running ${s.totalCount} operations`,`正在执行 ${s.totalCount} 项操作`)
+    if (s.failedCount > 0) return bi(`${s.totalCount} operations (${s.failedCount} failed)`,`已执行 ${s.totalCount} 项操作（${s.failedCount} 项失败）`)
+    return bi(`${s.totalCount} operations complete`,`已执行 ${s.totalCount} 项操作`)
   }
 
   return (
@@ -420,27 +503,42 @@ function ToolGroupSegmentView(props: {
 function UserRowView(props: {
   readonly row: TimelineUserRow
   readonly sessionId: string
+  readonly running: boolean
+  readonly onLoadDeferredMessage: TimelineRowViewProps['onLoadDeferredMessage']
   readonly pinned: boolean
   readonly onTogglePin: (messageId: string, pinned: boolean) => void
   readonly onForkMessage: (seq: string) => void
   readonly onRevertMessage?: (target: TimelineRevertTarget) => void
-  readonly onCancelQueuedInput: (inputId: string) => void
+  readonly onCancelQueuedInput: (inputId: string) => Promise<InputWithdrawal>
 }): JSX.Element {
-  const [copied, copy] = useCopyFlag()
+  const [copied, copy, copyFeedback] = useCopyFlag()
   const msg = () => props.row.message
+  const [withdrawal,setWithdrawal]=createSignal<InputWithdrawal|'busy'>()
+  const withdraw=async(id:string)=>{
+    if(withdrawal()==='busy'||withdrawal()==='cancelled'||withdrawal()==='not_pending')return
+    setWithdrawal('busy')
+    try{setWithdrawal(await props.onCancelQueuedInput(id))}catch{setWithdrawal('unconfirmed')}
+  }
+  const deliveryLabel=()=>{
+    if(withdrawal()==='cancelled')return bi('Withdrawn / not delivered','已撤回 / 未送达')
+    if(withdrawal()==='not_pending')return bi('Not withdrawn: no longer pending','未撤回：消息已不在队列中')
+    if(withdrawal()==='unconfirmed')return bi('Withdrawal unconfirmed. Check message state.','撤回未确认，请检查消息状态。')
+    return props.row.delivery?.label||bi('Queued','队列中')
+  }
 
   const actions = createMemo<readonly FlatActionDef[]>(() => {
     const list: FlatActionDef[] = [
       {
         id: 'copy',
         iconName: copied() ? 'check' : 'copy',
-        label: copied() ? '已复制' : '复制',
+        label: copied() ? bi('Copied','已复制') : bi('Copy','复制'),
+        disabled: Boolean(msg().contentDeferred),
         onPress: () => copy(msg().text),
       },
       {
         id: 'pin',
         iconName: 'pin',
-        label: props.pinned ? '取消置顶' : '置顶',
+        label: props.pinned ? bi('Unpin','取消置顶') : bi('Pin','置顶'),
         active: props.pinned,
         onPress: () => props.onTogglePin(msg().message_id, !props.pinned),
       },
@@ -459,7 +557,8 @@ function UserRowView(props: {
       list.push({
         id: 'revert',
         iconName: 'undo',
-        label: '回滚至此',
+        label: bi('Revert to here','回滚至此'),
+        disabled: props.running || !props.row.turnNumber,
         onPress: () =>
           onRevert({
             sessionId: props.sessionId,
@@ -477,32 +576,32 @@ function UserRowView(props: {
       data-testid={`user-row-${msg().message_id}`}
       class="group/msg mx-auto flex w-full max-w-[740px] flex-col items-end gap-0.5 px-5 pt-2.5 pb-0.5"
     >
-      <div class="max-w-[84%] rounded-[var(--ui-radius-bubble)] bg-bubble px-4 py-2.5 text-[14.5px] leading-[1.6] whitespace-pre-wrap break-words text-title">
-        <Show when={(msg().attachments?.length ?? 0) > 0}>
-          <div class="mb-2 flex flex-wrap gap-1.5">
-            <For each={msg().attachments ?? []}>
-              {(att) => <Badge label={att.name} tone="neutral" />}
-            </For>
-          </div>
-        </Show>
+      <MessageMarkers message={msg()}/>
+      <div class="timeline-user-bubble max-w-[84%] rounded-[var(--ui-radius-bubble)] bg-bubble px-4 py-2.5 text-[14.5px] leading-[1.6] whitespace-pre-wrap break-words text-title">
         {msg().text}
+        <AttachmentCards message={msg()}/>
       </div>
-
-      <div class="flex items-center gap-2">
+      <LoadFullText message={msg()} onLoad={props.onLoadDeferredMessage}/>
+      <Show when={copyFeedback()}><span role="status" class="text-[11px] text-bad">{copyFeedback()}</span></Show>
+      <div class="flex min-w-0 flex-wrap items-center justify-end gap-2">
+        <Show when={props.pinned}><PinnedMarker/></Show>
         <MessageTime at={msg().at_ms} />
-        <Show when={props.row.queued || props.row.delivery}>
-          <Badge label={props.row.delivery?.label || '队列中'} tone="attn" />
-          <Show when={props.row.delivery?.cancelInputId}>
+        <Show when={props.row.queued || props.row.delivery || withdrawal()}>
+          <Badge label={deliveryLabel()} tone="attn" />
+          <Show when={withdrawal()!=='cancelled'&&withdrawal()!=='not_pending'&&props.row.delivery?.cancelInputId}>
             {(inputId) => (
               <button
                 type="button"
-                onClick={() => props.onCancelQueuedInput(inputId())}
+                disabled={withdrawal()==='busy'} data-testid="message-withdraw" onClick={()=>void withdraw(inputId() as string)}
                 class="cursor-pointer text-[11px] text-muted hover:text-bad"
               >
-                取消发送
+                {withdrawal()==='busy'?bi('Withdrawing…','正在撤回…'):bi('Withdraw message','取消发送')}
               </button>
             )}
           </Show>
+        </Show>
+        <Show when={withdrawal()==='cancelled'&&!msg().contentDeferred}>
+          <button type="button" data-testid="withdrawn-copy" onClick={()=>copy(msg().text)} class="rounded-[6px] border border-line px-2 py-1 text-[11px] text-muted">{bi('Copy the text','复制文本')}</button>
         </Show>
         <FlatActionRow actions={actions()} align="right" alwaysVisible={copied()} />
       </div>
@@ -512,13 +611,26 @@ function UserRowView(props: {
 
 // ── Notification Row ─────────────────────────────────────────────────────────
 
-function NotificationRowView(props: { readonly row: TimelineNotificationRow }): JSX.Element {
+function NotificationRowView(props: { readonly row: TimelineNotificationRow; readonly onLoadDeferredMessage:TimelineRowViewProps['onLoadDeferredMessage'] }): JSX.Element {
+  const [open,setOpen]=createSignal(false)
+  const m=()=>props.row.message
+  const label=()=>m().notification?.kind==='job.bridge'?bi('Background job','后台任务'):bi('System notice','系统通知')
+  const preview=()=>m().notification?.jobs?.map(j=>j.summary).filter(Boolean).join(' / ')||m().text.split(/\r?\n/).find(x=>x.trim())||''
   return (
-    <div class="mx-auto w-full max-w-[740px] px-5 py-1.5">
-      <div class="rounded-[8px] border border-line bg-hover-paper px-3 py-2 text-[12px] leading-[1.5] text-muted">
-        <span class="mr-1.5 font-medium text-title">系统通知</span>
-        {props.row.message.text}
-      </div>
+    <div class="mx-auto min-w-0 w-full max-w-[740px] px-5 py-1.5" data-testid="system-notice">
+      <button type="button" aria-expanded={open()} data-testid="system-notice-toggle" onClick={()=>setOpen(v=>!v)}
+        class="flex min-w-0 w-full items-center gap-2 rounded-[8px] border border-line bg-hover-paper px-3 py-2 text-left text-[12px] text-muted hover:text-title">
+        <Icon name={open()?'down':'chevron'} size={12} class="shrink-0"/>
+        <span class="shrink-0 font-medium text-title">{label()}</span>
+        <span class="min-w-0 flex-1 truncate">{timelineNoticeText(preview())}</span>
+        <MessageTime at={m().at_ms}/>
+      </button>
+      <Show when={open()}>
+        <div class="min-w-0 max-h-[360px] overflow-auto rounded-b-[8px] border border-line p-3 text-[12px] text-muted">
+          <div class="whitespace-pre-wrap break-words">{m().text}</div>
+          <LoadFullText message={m()} onLoad={props.onLoadDeferredMessage}/>
+        </div>
+      </Show>
     </div>
   )
 }
@@ -602,7 +714,7 @@ function TurnSegmentView(props: {
       return (
         <div class="my-1.5 flex items-center gap-2 text-[11px] text-muted select-none">
           <div class="h-px flex-1 bg-line" />
-          <span>{props.seg.detail || '新建上下文窗口'}</span>
+          <span>{props.seg.detail || bi('New context window','新建上下文窗口')}</span>
           <div class="h-px flex-1 bg-line" />
         </div>
       )
@@ -612,6 +724,7 @@ function TurnSegmentView(props: {
 function TurnRowView(props: {
   readonly row: TimelineTurnRow
   readonly sessionId: string
+  readonly onLoadDeferredMessage: TimelineRowViewProps['onLoadDeferredMessage']
   readonly store: MinarStore
   readonly pinned: boolean
   readonly onLoadDeferredTool: (seq: string) => void
@@ -622,7 +735,7 @@ function TurnRowView(props: {
   readonly onOpenRunReceipt?: (sessionId: string, runId: string) => void
   readonly onContinueTurn: () => void
 }): JSX.Element {
-  const [copied, copy] = useCopyFlag()
+  const [copied, copy, copyFeedback] = useCopyFlag()
 
   // Direct fine-grained liveBlock subscription: streaming deltas update ONLY this tail.
   const liveBlock = createMemo(() => {
@@ -667,11 +780,12 @@ function TurnRowView(props: {
   const footerActions = createMemo<readonly FlatActionDef[]>(() => {
     const list: FlatActionDef[] = []
     const text = copyableText()
-    if (text) {
+    if (text || props.row.footerMessage?.contentDeferred) {
       list.push({
         id: 'copy',
         iconName: copied() ? 'check' : 'copy',
-        label: copied() ? '已复制' : '复制',
+        label: copied() ? bi('Copied','已复制') : bi('Copy','复制'),
+        disabled: Boolean(props.row.footerMessage?.contentDeferred),
         onPress: () => copy(text),
       })
     }
@@ -680,7 +794,7 @@ function TurnRowView(props: {
       list.push({
         id: 'pin',
         iconName: 'pin',
-        label: props.pinned ? '取消置顶' : '置顶',
+        label: props.pinned ? bi('Unpin','取消置顶') : bi('Pin','置顶'),
         active: props.pinned,
         onPress: () => props.onTogglePin(footer.message_id, !props.pinned),
       })
@@ -713,7 +827,7 @@ function TurnRowView(props: {
       <For each={props.row.leadingNotices}>
         {(notice) => (
           <div class="rounded-[8px] border border-attn-border bg-attn-bg px-3 py-1.5 text-[12px] text-attn-text">
-            {notice}
+            {timelineNoticeText(notice)}
           </div>
         )}
       </For>
@@ -782,31 +896,37 @@ function TurnRowView(props: {
       <Show when={props.row.running && !liveTail() && props.row.segments.length === 0}>
         <div class="flex min-h-[26px] items-center gap-2 px-1.5 py-0.5 text-[12px] text-muted">
           <StatusDot tone="running" size={5} />
-          <span>思考中</span>
+          <span>{bi("Thinking","思考中")}</span>
         </div>
       </Show>
 
       <For each={props.row.tailNotices}>
         {(notice) => (
           <div class="rounded-[8px] border border-attn-border bg-attn-bg px-3 py-1.5 text-[12px] text-attn-text">
-            {notice}
+            {timelineNoticeText(notice)}
           </div>
         )}
       </For>
 
       <Show when={props.row.truncation}>
         <div class="flex items-center justify-between gap-2 rounded-[8px] border border-line bg-hover-paper px-3 py-2 text-[12px]">
-          <span class="text-muted">回复因输出上限被截断</span>
+          <span class="text-muted">{bi("Reply truncated by output limit","回复因输出上限被截断")}</span>
           <button
             type="button"
             onClick={props.onContinueTurn}
             class="cursor-pointer rounded-[6px] bg-solid px-2.5 py-1 text-[11px] font-medium text-on-solid hover:bg-solid-hover"
           >
-            继续生成
+            {bi("Continue","继续生成")}
           </button>
         </div>
       </Show>
 
+      <MessageMarkers message={props.row.footerMessage}/>
+      <LoadFullText message={props.row.footerMessage} onLoad={props.onLoadDeferredMessage}/>
+      <Show when={props.row.footerMessage && !props.row.footerMessage.reasoning && (props.row.footerMessage.rawThinkingTokens??0)>0}>
+        <ThinkingFold foldKey={`thinking:${props.row.footerMessage!.message_id}:metadata`} store={props.store} text="" tokens={props.row.footerMessage!.rawThinkingTokens}/>
+      </Show>
+      <Show when={copyFeedback()}><span role="status" class="text-[11px] text-bad">{copyFeedback()}</span></Show>
       {/* Quiet footer metadata & flat hover action buttons */}
       <Show
         when={!props.row.running && (footerActions().length > 0 || props.row.usage || modelLabel() || (showTimePref() && props.row.footerMessage?.at_ms))}
@@ -814,6 +934,7 @@ function TurnRowView(props: {
         <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
           <FlatActionRow actions={footerActions()} align="left" alwaysVisible={copied()} />
           <div class="flex flex-wrap items-center gap-2 text-[11.5px] leading-none text-muted tabular-nums">
+            <Show when={props.pinned}><PinnedMarker/></Show>
             <MessageTime at={props.row.footerMessage?.at_ms} />
             <Show when={modelLabel()}>
               <span class="inline-flex h-5 items-center leading-none">{modelLabel()}</span>
@@ -844,12 +965,12 @@ function AssistantRowView(props: {
   readonly sessionId: string
   readonly store: MinarStore
   readonly pinned: boolean
-  readonly onLoadDeferredMessage: (messageId: string, field: 'text' | 'reasoning') => void
+  readonly onLoadDeferredMessage: (messageId: string, field: 'text' | 'reasoning') => Promise<void> | void
   readonly onTogglePin: (messageId: string, pinned: boolean) => void
   readonly onForkMessage: (seq: string) => void
   readonly onOpenRunReceipt?: (sessionId: string, runId: string) => void
 }): JSX.Element {
-  const [copied, copy] = useCopyFlag()
+  const [copied, copy, copyFeedback] = useCopyFlag()
   const msg = () => props.row.message
   const thinkKey = () => `thinking:${msg().message_id}`
 
@@ -858,13 +979,14 @@ function AssistantRowView(props: {
       {
         id: 'copy',
         iconName: copied() ? 'check' : 'copy',
-        label: copied() ? '已复制' : '复制',
+        label: copied() ? bi('Copied','已复制') : bi('Copy','复制'),
+        disabled: Boolean(msg().contentDeferred),
         onPress: () => copy(props.row.cleanText),
       },
       {
         id: 'pin',
         iconName: 'pin',
-        label: props.pinned ? '取消置顶' : '置顶',
+        label: props.pinned ? bi('Unpin','取消置顶') : bi('Pin','置顶'),
         active: props.pinned,
         onPress: () => props.onTogglePin(msg().message_id, !props.pinned),
       },
@@ -886,36 +1008,26 @@ function AssistantRowView(props: {
       data-testid={`assistant-row-${msg().message_id}`}
       class="group/msg mx-auto flex w-full max-w-[740px] flex-col gap-2 px-5 py-2"
     >
-      <Show when={msg().reasoning || msg().reasoningDeferred}>
+      <MessageMarkers message={msg()}/>
+      <Show when={msg().reasoning || msg().reasoningDeferred || (msg().rawThinkingTokens??0)>0}>
         <ThinkingFold
           foldKey={thinkKey()}
           store={props.store}
           text={msg().reasoning ?? ''}
           deferred={msg().reasoningDeferred}
+          tokens={msg().rawThinkingTokens}
           onLoadFull={() => props.onLoadDeferredMessage(msg().message_id, 'reasoning')}
         />
       </Show>
 
-      <Show
-        when={!msg().contentDeferred || props.row.cleanText}
-        fallback={
-          <button
-            type="button"
-            onClick={() => props.onLoadDeferredMessage(msg().message_id, 'text')}
-            class="self-start cursor-pointer rounded-[6px] border border-edge bg-raised px-2.5 py-1 text-[12px] text-title hover:bg-hover-raised"
-          >
-            加载完整正文
-          </button>
-        }
-      >
-        <Show when={props.row.cleanText}>
-          <MarkdownView content={props.row.cleanText} />
-        </Show>
-      </Show>
-
+      <Show when={props.row.cleanText}><MarkdownView content={props.row.cleanText}/></Show>
+      <LoadFullText message={msg()} onLoad={props.onLoadDeferredMessage}/>
+      <Show when={copyFeedback()}><span role="status" class="text-[11px] text-bad">{copyFeedback()}</span></Show>
       <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
         <FlatActionRow actions={actions()} align="left" alwaysVisible={copied()} />
+        <Show when={props.pinned}><PinnedMarker/></Show>
         <MessageTime at={msg().at_ms} />
+        <Show when={msg().actualModel}><span class="text-[11px] text-muted break-all">{msg().actualModel}</span></Show>
         <Show when={props.row.usage}>
           {(u) => (
             <TurnUsageChip
@@ -963,7 +1075,7 @@ function LiveRowView(props: {
           <Show when={!b().reasoning && !b().text}>
             <div class="flex min-h-[26px] items-center gap-2 px-1.5 py-0.5 text-[12px] text-muted">
               <StatusDot tone="running" size={5} />
-              <span>思考中</span>
+              <span>{bi("Thinking","思考中")}</span>
             </div>
           </Show>
         </div>
@@ -982,6 +1094,8 @@ export function TimelineRowView(props: TimelineRowViewProps): JSX.Element {
           row={props.row}
           sessionId={props.sessionId}
           pinned={props.isMessagePinned(props.row.messageId)}
+          running={props.isSessionRunning()}
+          onLoadDeferredMessage={props.onLoadDeferredMessage}
           onTogglePin={props.onTogglePin}
           onForkMessage={props.onForkMessage}
           onRevertMessage={props.onRevertMessage}
@@ -989,7 +1103,7 @@ export function TimelineRowView(props: TimelineRowViewProps): JSX.Element {
         />
       )
     case 'notification':
-      return <NotificationRowView row={props.row} />
+      return <NotificationRowView row={props.row} onLoadDeferredMessage={props.onLoadDeferredMessage}/>
     case 'turn':
       return (
         <TurnRowView
@@ -1002,6 +1116,7 @@ export function TimelineRowView(props: TimelineRowViewProps): JSX.Element {
               : false
           }
           onLoadDeferredTool={props.onLoadDeferredTool}
+          onLoadDeferredMessage={props.onLoadDeferredMessage}
           onTogglePin={props.onTogglePin}
           onForkMessage={props.onForkMessage}
           onSkipPrefetch={props.onSkipPrefetch}

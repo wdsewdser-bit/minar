@@ -8,6 +8,7 @@ import {
   type StatuslineSnapshot,
   type TelemetryTone,
 } from '../kernel/telemetry.ts'
+import { bi } from '../theme/i18n.ts'
 import { TELEMETRY_COPY } from '../theme/copy.ts'
 import { useTheme } from '../theme/useTheme.tsx'
 import { Icon } from './Icon.tsx'
@@ -146,7 +147,7 @@ export function StatuslineHud(props: StatuslineHudProps): JSX.Element {
       meta: props.sessionMeta,
       liveContextUsage: activeSession()?.contextUsage(),
       usageSnapshot: props.controller.usageSnapshot(),
-      cacheTtl: props.controller.store.cacheTtl(),
+      cacheTtl: props.controller.usageSnapshot() ? props.controller.store.cacheTtl() : { remainingMs: null, observedAtMs: null },
       quotaBuckets: props.controller.store.quotaBuckets(),
       subagents: sid ? props.controller.subagentsBySession()[sid] : undefined,
       features: props.controller.store.features(),
@@ -170,7 +171,7 @@ export function StatuslineHud(props: StatuslineHudProps): JSX.Element {
   createEffect(() => {
     const sid = activeSessionId()
     const connected = props.controller.store.connection().status === 'connected'
-    const runningNow = Boolean(props.sessionMeta?.activeRunId)
+    const runningNow = snapshot().running
     if (connected && sid && wasRunning && !runningNow) {
       void props.controller.refreshUsage().catch(() => undefined)
     }
@@ -223,9 +224,6 @@ export function StatuslineHud(props: StatuslineHudProps): JSX.Element {
     return 'neutral'
   }
 
-  const hasSecondRow = (): boolean =>
-    !isCompact() && (snapshot().quotas.length > 0 || Boolean(snapshot().healthWarning))
-
   return (
     <Show when={props.sessionMeta && theme.statuslineMode() !== 'hidden'}>
       {/* On phones model/effort already live in the composer. Keep metrics in
@@ -233,7 +231,7 @@ export function StatuslineHud(props: StatuslineHudProps): JSX.Element {
       <section
         class="minar-mobile-hud flex w-full min-w-0 items-center gap-1 text-[12px] tabular-nums sm:hidden"
         data-testid="statusline-mobile"
-        aria-label="会话状态摘要"
+        aria-label={bi("Session status summary", "会话状态摘要")}
       >
         <PopoverBox
           open={mobileDetailsOpen()}
@@ -246,7 +244,7 @@ export function StatuslineHud(props: StatuslineHudProps): JSX.Element {
           data-testid="statusline-mobile-details"
           type="button"
           class="flex h-10 w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg px-1 text-left hover:bg-hover-paper"
-          aria-label="查看上下文、缓存、额度及会话累计用量"
+          aria-label={bi("View context, cache, quota and lifetime usage", "查看上下文、缓存、额度及会话累计用量")}
           aria-expanded={mobileDetailsOpen()}
         >
           <span class={`inline-flex shrink-0 items-center gap-1 ${contextToneText(snapshot().context.tone)}`}>
@@ -268,7 +266,7 @@ export function StatuslineHud(props: StatuslineHudProps): JSX.Element {
             )}
           </For>
           <Show when={snapshot().running || snapshot().healthWarning}>
-            <span class="shrink-0" aria-label={snapshot().running ? "运行中" : "状态提醒"}>
+            <span class="shrink-0" aria-label={snapshot().running ? bi("Running", "运行中") : bi("Status warning", "状态提醒")}>
               <StatusDot tone={snapshot().running ? 'running' : 'attn'} size={7} />
             </span>
           </Show>
@@ -295,8 +293,8 @@ export function StatuslineHud(props: StatuslineHudProps): JSX.Element {
             </Show>
             <Show when={props.controller.lifetimeUsage()}>
               {(lifetime) => <>
-                <HoverMetricRow label="会话累计 tokens" value={lifetimeNumber(lifetime().totals.total_tokens, lifetime().coverage.total)} />
-                <HoverMetricRow label="等价费用" value={lifetimeCost(lifetime())} />
+                <HoverMetricRow label={bi("Lifetime tokens", "会话累计 tokens")} value={lifetimeNumber(lifetime().totals.total_tokens, lifetime().coverage.total)} />
+                <HoverMetricRow label={bi("Equivalent cost", "等价费用")} value={lifetimeCost(lifetime())} />
               </>}
             </Show>
             <For each={snapshot().quotas}>
@@ -306,26 +304,14 @@ export function StatuslineHud(props: StatuslineHudProps): JSX.Element {
               </>}
             </For>
             <Show when={snapshot().healthWarning}>{(warning) => <p class="text-attn-text break-words">{warning()}</p>}</Show>
-            <button type="button" data-testid="statusline-mobile-open-context" class="min-h-10 rounded-md border border-line px-3 text-title hover:bg-hover-paper" onClick={() => {setMobileDetailsOpen(false); props.onOpenContextTab?.()}}>完整上下文与用量</button>
+            <button type="button" data-testid="statusline-mobile-open-context" class="min-h-10 rounded-md border border-line px-3 text-title hover:bg-hover-paper" onClick={() => {setMobileDetailsOpen(false); props.onOpenContextTab?.()}}> {bi("Full context and usage", "完整上下文与用量")}</button>
           </div>
         </PopoverBox>
-        <Show when={snapshot().subagentCount > 0}>
-          <button
-            type="button"
-            data-testid="statusline-mobile-agents"
-            class="inline-flex h-10 shrink-0 items-center gap-1 rounded-lg px-1 text-hud-quota hover:bg-hover-paper"
-            aria-label={`查看子代理 ${snapshot().subagentCount}`}
-            onClick={() => props.onOpenAgentsTab?.()}
-          >
-            <Icon name="agents" size={14} />
-            <span>{snapshot().subagentCount}</span>
-          </button>
-        </Show>
       </section>
       <section
         data-testid="statusline-hud"
         data-mode={theme.statuslineMode()}
-        aria-label="实时会话状态栏"
+        aria-label={bi("Live session status", "实时会话状态栏")}
         class="hidden w-full flex-col gap-1 px-1.5 pb-0.5 text-[12px] leading-[18px] tabular-nums select-none sm:flex"
       >
         {/* Primary telemetry line — borderless, crisp semantic icons & color rhythm */}
@@ -334,7 +320,7 @@ export function StatuslineHud(props: StatuslineHudProps): JSX.Element {
           <Show when={snapshot().modelShort}>
             {(model) => (
               <>
-                <WithTooltip text={`当前模型：${model()}`}>
+                <WithTooltip text={`${bi("Current model: ", "当前模型：")}${model()}`}>
                   <button
                     type="button"
                     data-testid="statusline-model-btn"
@@ -475,196 +461,43 @@ export function StatuslineHud(props: StatuslineHudProps): JSX.Element {
             </InfoHoverCard>
           </Show>
 
-          {/* 4. Turn / Session Token I/O (zero-punctuation L0 + structured L1 card) */}
-          <Show when={!isCompact() && snapshot().tokens}>
-            {(tok) => (
-              <>
-                <Sep />
-                <InfoHoverCard
-                  width={232}
-                  testID="statusline-tokens-card"
-                  trigger={
-                    <button
-                      type="button"
-                      data-testid="statusline-tokens-btn"
-                      onClick={() => props.onOpenContextTab?.()}
-                      class="inline-flex h-[20px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[5px] px-1 text-[11.5px] font-medium text-muted transition-[background-color,color,transform] duration-150 hover:bg-hover-paper hover:text-title active:scale-[0.98]"
-                    >
-                      <span>{`↑${tok().inputCompact}`}</span>
-                      <span>{`↓${tok().outputCompact}`}</span>
-                    </button>
-                  }
-                >
-                  <div class="font-medium text-title">{TELEMETRY_COPY.tokensTitle}</div>
-                  <div class="flex flex-col gap-1">
-                    <HoverMetricRow
-                      label={TELEMETRY_COPY.inputTokens}
-                      value={tok().inputTokens.toLocaleString()}
-                    />
-                    <HoverMetricRow
-                      label={TELEMETRY_COPY.outputTokens}
-                      value={tok().outputTokens.toLocaleString()}
-                    />
-                    <Show when={tok().cacheReadTokens > 0}>
-                      <HoverMetricRow
-                        label={TELEMETRY_COPY.cacheReadTokens}
-                        value={tok().cacheReadTokens.toLocaleString()}
-                        valueClass="text-hud-cache"
-                      />
-                    </Show>
-                    <Show when={tok().cacheWriteTokens > 0}>
-                      <HoverMetricRow
-                        label={TELEMETRY_COPY.cacheWriteTokens}
-                        value={tok().cacheWriteTokens.toLocaleString()}
-                      />
-                    </Show>
-                  </div>
-                </InfoHoverCard>
-              </>
-            )}
-          </Show>
-
-          <Show when={props.controller.lifetimeUsage()}>
-            {(lifetime) => (
-              <>
-                <Sep />
-                <button
-                  type="button"
-                  title="会话累计消耗（含子代理） / 估算金额非实际账单"
-                  data-testid="statusline-lifetime-usage"
-                  onClick={() => props.onOpenContextTab?.()}
-                  class="inline-flex h-[20px] shrink-0 cursor-pointer items-center gap-1 rounded-[5px] px-1 text-[11.5px] font-medium text-muted hover:bg-hover-paper hover:text-title"
-                >
-                  <span>
-                    总 {lifetimeNumber(lifetime().totals.total_tokens, lifetime().coverage.total)}
-                  </span>
-                  <span>{lifetimeCost(lifetime())}</span>
-                </button>
-              </>
-            )}
-          </Show>
-
-          {/* Compact-mode inline quotas */}
-          <Show when={isCompact() && snapshot().quotas.length > 0}>
+          {/* Cumulative metrics stay available in the Context inspector and the
+              mobile detail popover, not in the persistent desktop HUD. */}
+          {/* Quotas share the primary row and wrap only when necessary. */}
+          <Show when={snapshot().quotas.length > 0}>
             <Sep />
             <For each={snapshot().quotas}>
-              {(q) => <QuotaPillItem item={q} compact onClick={() => props.onOpenContextTab?.()} />}
+              {(q) => <QuotaPillItem item={q} compact={isCompact()} onClick={() => props.onOpenContextTab?.()} />}
             </For>
           </Show>
 
-          {/* 5. Live Run / Subagent Status */}
-          <Show when={snapshot().running || snapshot().subagentCount > 0}>
+          {/* Only the selected, currently active session gets a run indicator.
+              Child-agent history belongs in the dedicated inspector. */}
+          <Show when={snapshot().running}>
             <Sep />
-            <Show when={snapshot().running}>
-              <span
-                data-testid="statusline-running-pill"
-                class="inline-flex h-[20px] items-center gap-1.5 px-1 font-medium text-hud-cache"
+            <span
+              data-testid="statusline-running-pill"
+              class="inline-flex h-[20px] items-center gap-1.5 px-1 font-medium text-hud-cache"
+            >
+              <StatusDot tone="running" size={6} />
+              <span>{bi("Running", "运行中")}</span>
+            </span>
+          </Show>
+          <Show when={snapshot().healthWarning}>
+            {(warn) => <>
+              <Sep />
+              <button
+                type="button"
+                data-testid="statusline-health-warn"
+                onClick={() => props.onOpenContextTab?.()}
+                class="inline-flex h-[20px] cursor-pointer items-center gap-1 rounded-[5px] px-1 font-medium text-attn-text hover:bg-hover-paper"
               >
-                <StatusDot tone="running" size={6} />
-                <span>运行中</span>
-              </span>
-            </Show>
-            <Show when={snapshot().subagentCount > 0 && snapshot().subagents.length === 0}>
-              <WithTooltip text="查看子代理详情">
-                <button
-                  type="button"
-                  data-testid="statusline-agents-btn"
-                  onClick={() => props.onOpenAgentsTab?.()}
-                  class="inline-flex h-[20px] cursor-pointer items-center gap-1 rounded-[5px] px-1 font-medium text-hud-quota transition-[background-color,transform] duration-150 hover:bg-hover-paper active:scale-[0.98]"
-                >
-                  <Icon name="agents" size={12} />
-                  <span>{`子代理 ${snapshot().subagentCount}`}</span>
-                </button>
-              </WithTooltip>
-            </Show>
+                <StatusDot tone="attn" size={5} />
+                <span>{warn()}</span>
+              </button>
+            </>}
           </Show>
         </div>
-
-        {/* Optional Second Row: Subscription Quotas (5h / Weekly) & Health */}
-        <Show when={hasSecondRow()}>
-          <div class="flex flex-wrap items-center gap-x-2 gap-y-1 sm:gap-x-0">
-            <For each={snapshot().quotas}>
-              {(q, idx) => (
-                <>
-                  <Show when={idx() > 0}>
-                    <Sep />
-                  </Show>
-                  <QuotaPillItem
-                    item={q}
-                    compact={false}
-                    onClick={() => props.onOpenContextTab?.()}
-                  />
-                </>
-              )}
-            </For>
-            <Show when={snapshot().healthWarning}>
-              {(warn) => (
-                <>
-                  <Show when={snapshot().quotas.length > 0}>
-                    <Sep />
-                  </Show>
-                  <button
-                    type="button"
-                    data-testid="statusline-health-warn"
-                    onClick={() => props.onOpenContextTab?.()}
-                    class="inline-flex h-[20px] cursor-pointer items-center gap-1 rounded-[5px] px-1 font-medium text-attn-text hover:bg-hover-paper"
-                  >
-                    <StatusDot tone="attn" size={5} />
-                    <span>{warn()}</span>
-                  </button>
-                </>
-              )}
-            </Show>
-          </div>
-        </Show>
-
-        {/* Subagent Tree Rows (agy-zh-pack style ├ / └ tree when child agents are active) */}
-        <Show when={!isCompact() && snapshot().subagents.length > 0}>
-          <div class="flex flex-col gap-0.5 pl-1 text-[11.5px]">
-            <For each={snapshot().subagents}>
-              {(agent, idx) => {
-                const isLast = () => idx() === snapshot().subagents.length - 1
-                return (
-                  <button
-                    type="button"
-                    data-testid={`statusline-subagent-${agent.id}`}
-                    onClick={() => props.onOpenAgentsTab?.()}
-                    class="flex h-[18px] w-fit max-w-full cursor-pointer items-center gap-1.5 rounded-[4px] px-1 text-left transition-colors hover:bg-hover-paper"
-                  >
-                    <span class="font-mono text-edge">{isLast() ? '└' : '├'}</span>
-                    <Icon name="agents" size={11} class="text-hud-quota" />
-                    <span class="max-w-[180px] truncate font-medium text-hud-quota">
-                      {agent.label}
-                    </span>
-                    <Show when={agent.model}>
-                      {(m) => (
-                        <>
-                          <Sep always />
-                          <span class="truncate text-hud-model">{m()}</span>
-                        </>
-                      )}
-                    </Show>
-                    <Sep always />
-                    <span
-                      class={
-                        agent.running
-                          ? 'inline-flex items-center gap-1 font-medium text-hud-cache'
-                          : agent.failed
-                            ? 'text-bad'
-                            : 'text-muted'
-                      }
-                    >
-                      <Show when={agent.running}>
-                        <StatusDot tone="running" size={5} />
-                      </Show>
-                      <span>{agent.statusLabel}</span>
-                    </span>
-                  </button>
-                )
-              }}
-            </For>
-          </div>
-        </Show>
       </section>
     </Show>
   )

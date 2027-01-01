@@ -320,6 +320,37 @@ test('deriveStatuslineSnapshot projects real backend telemetry without fabricati
   assert.equal(emptySnap.cache.visible, false)
 })
 
+test('HUD never reports a completed or archived session running from stale usage receipts', () => {
+  const now = 1700000000000
+  const input = {
+    meta: { session_id: 's1', archived: false, activeRunId: null, subagentCount: 0 },
+    liveContextUsage: undefined,
+    usageSnapshot: {
+      turn_running: true,
+      cache_status: 'active_turn',
+      cache_expires_at_ms: now + 60000,
+      cache_keepalive: { turn_running: true, reason: 'turn_running', cache_status: 'active_turn' },
+    },
+    cacheTtl: { remainingMs: null, observedAtMs: null },
+    quotaBuckets: [], features: {}, tiers: [], globalContextWindow: 128000,
+    systemHealth: null, isClaudeProvider: false, nowMs: now,
+  }
+  for (const meta of [input.meta, { ...input.meta, archived: true, activeRunId: 'stale' }]) {
+    const snap = deriveStatuslineSnapshot({ ...input, meta })
+    assert.equal(snap.running, false)
+    assert.equal(snap.cache.status, 'warm')
+  }
+  const running = deriveStatuslineSnapshot({ ...input, meta: { ...input.meta, activeRunId: 'live' }, usageSnapshot: null })
+  assert.equal(running.running, true)
+  assert.equal(running.cache.status, 'active')
+  // A missing preferred quota isn't permission to show an unrelated account.
+  const otherBucket = { quota_bucket_id: 'other', provider_id: 'other', five_hour: { used_percent: 99 }, windows: [] }
+  const mismatched = deriveStatuslineSnapshot({ ...input, quotaBuckets: [otherBucket], usageSnapshot: {
+    current_provider: { provider_id: 'selected', quota_bucket_ids: ['selected-bucket'] },
+  } })
+  assert.equal(mismatched.quotas.length, 0)
+})
+
 test('buildTimelineRows emits stable message-anchored thinking fold keys across live and settled phases', () => {
   const events = [
     {

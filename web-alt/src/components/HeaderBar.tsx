@@ -1,3 +1,4 @@
+import { bi } from '../theme/i18n.ts'
 import { createMemo, createSignal, type JSX, Show } from 'solid-js'
 import type { MinarController, SessionMeta } from '../kernel/store.ts'
 import {
@@ -93,23 +94,23 @@ export function HeaderBar(props: HeaderBarProps): JSX.Element {
 
   const connectionInfo = createMemo<{ readonly tone: StatusTone; readonly text: string }>(() => {
     if (props.controller.recoveryPaused()) {
-      return { tone: 'bad', text: '恢复已暂停' }
+      return { tone: 'bad', text: bi("Recovery paused", "恢复已暂停") }
     }
     const conn = props.controller.store.connection()
     switch (conn.status) {
       case 'connected':
-        return { tone: 'ok', text: '已连接' }
+        return { tone: 'ok', text: bi("Connected", "已连接") }
       case 'connecting':
-        return { tone: 'running', text: '连接中…' }
+        return { tone: 'running', text: bi("Connecting now…", "连接中…") }
       case 'error':
-        return { tone: 'bad', text: '连接异常' }
+        return { tone: 'bad', text: bi("Connection error", "连接异常") }
       default: {
         const offline =
           props.controller.authState().mode === 'unauthenticated' &&
           !props.controller.bootstrapping() &&
           (props.controller.store.orderedSessionIds().length > 0 ||
             props.controller.store.activeSessionId() !== null)
-        return offline ? { tone: 'ok', text: '本地回放' } : { tone: 'muted', text: '未连接' }
+        return offline ? { tone: 'ok', text: bi("Local replay", "本地回放") } : { tone: 'muted', text: bi("Not connected", "未连接") }
       }
     }
   })
@@ -144,7 +145,7 @@ export function HeaderBar(props: HeaderBarProps): JSX.Element {
   const workspaceSummary = createMemo(() => {
     const meta = activeMeta()
     if (!meta) return ''
-    return meta.workspacePath || meta.workspaceId || '默认工作区'
+    return meta.workspacePath || meta.workspaceId || bi("Default workspace", "默认工作区")
   })
 
   const closeAnd = (fn: () => void): void => {
@@ -167,8 +168,8 @@ export function HeaderBar(props: HeaderBarProps): JSX.Element {
             iconName={props.isNarrow ? 'menu' : 'sidebar'}
             size={props.isNarrow ? 'sm' : 'md'}
             surface="paper"
-            tooltip="展开侧栏 (Ctrl+B)"
-            accessibilityLabel="展开侧栏"
+            tooltip={bi("Expand sidebar (Ctrl+B)", "展开侧栏 (Ctrl+B)")}
+            accessibilityLabel={bi("Show the sidebar", "展开侧栏")}
             onPress={props.onToggleSidebar}
           />
         </Show>
@@ -212,7 +213,7 @@ export function HeaderBar(props: HeaderBarProps): JSX.Element {
                       {workspaceSummary()}
                     </div>
                     <div class="text-[11px] text-muted">
-                      {`权限策略：${permissionPolicyLabelZh(activeMeta()?.policyId)}`}
+                      {bi(`Permission policy: ${permissionPolicyLabelZh(activeMeta()?.policyId)}`, `权限策略：${permissionPolicyLabelZh(activeMeta()?.policyId)}`)}
                     </div>
                   </Show>
                   <Show when={connectionInfo().tone !== 'ok'}>
@@ -240,7 +241,7 @@ export function HeaderBar(props: HeaderBarProps): JSX.Element {
                           iconName="refresh"
                           variant="default"
                           size="sm"
-                          label="重新连接"
+                          label={bi("Connect again", "重新连接")}
                           onPress={() => closeAnd(props.onReconnect)}
                         />
                       </Show>
@@ -283,7 +284,7 @@ export function HeaderBar(props: HeaderBarProps): JSX.Element {
               />
               <HeaderMenuRow
                 iconName="file"
-                label="页内查找"
+                label={bi("Find in chat", "页内查找")}
                 hint="Ctrl+F"
                 disabled={activeMeta() === null}
                 testID="session-popover-find"

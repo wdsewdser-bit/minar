@@ -310,70 +310,174 @@ try {
     await cdp.evalJs(`window.mockSection('${sec}')`)
     await sleep(250)
   }
-  // Native appearance's expanded editor and wallpaper controls use only synthetic local image bytes.
-  await cdp.evalJs(
-    `(async()=>{window.mockTheme.setCustomThemeEnabled(true);const c=document.createElement('canvas');c.width=320;c.height=180;c.getContext('2d').fillRect(0,0,320,180);const blob=await new Promise(r=>c.toBlob(r,'image/png'));await window.mockTheme.setWallpaperFile(new File([blob],'test.png',{type:'image/png'}))})()`,
-  )
-  for (const w of [320, 360, 390, 430]) {
-    await cdp.setViewport(w, 844, true)
-    for (const sec of [
-      'features',
-      'tiers',
-      'providers',
-      'devices',
-      'appearance',
-      'advanced',
-      'decision',
-      'mcp',
-    ]) {
-      await section(sec)
-      await audit(w, sec)
-      if (w === 320 || w === 390) await cdp.screenshot(`${w}-${sec}.png`)
+  if (process.argv.includes('--locale-only')) {
+    const reason = 'The quota of the subscription is not known yet; it is read after a Claude turn'
+    const assertCopy = async (language, expected) => {
+      assert.equal(await cdp.evalJs('window.mockLocale'), language)
+      await section('appearance')
+      await cdp.waitFor(
+        `document.querySelector('[data-testid="settings-card-custom-theme"]').textContent.includes(${JSON.stringify(expected.theme)})`,
+        5000,
+        'native theme locale',
+      )
+      assert.ok(
+        await cdp.evalJs(
+          `Array.from(document.querySelectorAll('.settings-card-title')).some(e=>e.textContent===${JSON.stringify(expected.language)})`,
+        ),
+        'shared language control localized',
+      )
+      assert.equal(
+        await cdp.evalJs(
+          `document.querySelector('[data-testid="settings-nav-appearance"]').textContent.trim()`,
+        ),
+        expected.nav,
+      )
+      await cdp.evalJs('window.mockSidebar(true)')
+      await cdp.waitFor(
+        `Boolean(document.querySelector('[data-testid="session-origin-auto"]'))`,
+        5000,
+        'automatic origin marker',
+      )
+      assert.equal(
+        await cdp.evalJs(
+          `document.querySelector('[data-testid="session-origin-auto"]').textContent.trim()`,
+        ),
+        expected.automatic,
+      )
+      assert.equal(
+        await cdp.evalJs(
+          `document.querySelector('[data-testid="session-origin-makefun"]').textContent.trim()`,
+        ),
+        expected.automatic,
+      )
+      assert.equal(
+        await cdp.evalJs(
+          `Boolean(document.querySelector('[data-testid="session-origin-manual"]'))`,
+        ),
+        false,
+      )
+      await cdp.clickSelector('[data-testid="sidebar-quota-trigger"]')
+      await cdp.waitFor(
+        `document.body.textContent.includes(${JSON.stringify(expected.quota)})`,
+        5000,
+        'quota message locale',
+      )
+      if (language === 'zh')
+        assert.equal(
+          await cdp.evalJs(`document.body.textContent.includes(${JSON.stringify(reason)})`),
+          false,
+        )
+      await cdp.screenshot(`sidebar-${language}-mobile.png`)
+      await cdp.evalJs('window.mockSidebar(false)')
+      await section('appearance')
     }
-    await section('tiers')
-    await cdp.clickSelector('.pool-trigger')
-    await cdp.waitFor(
-      'Boolean(document.querySelector(".pool-popover .pool-item"))',
-      5000,
-      'model pool',
+    const changeLanguage = async (code) => {
+      // The existing shared Settings draft and global Save bar own the persistence.
+      const label = code === 'en' ? 'English' : '中文'
+      await cdp.evalJs(
+        `Array.from(document.querySelectorAll('button[role=radio]')).find(e=>e.textContent.trim()===${JSON.stringify(label)}).click()`,
+      )
+      await cdp.clickSelector('.settings-savebar .btn-primary')
+      await cdp.waitFor(
+        `window.mockLocale===${JSON.stringify(code)}`,
+        12000,
+        'locale reloaded after save',
+      )
+      assert.equal(await cdp.evalJs('localStorage.getItem("minar.language")'), code)
+    }
+    await assertCopy('zh', {
+      theme: '自定义主题色调',
+      language: '语言',
+      nav: '外观与通用',
+      automatic: '自动',
+      quota: '尚未取得订阅额度',
+    })
+    await changeLanguage('en')
+    await assertCopy('en', {
+      theme: 'Custom theme colors',
+      language: 'Language',
+      nav: 'Appearance and general',
+      automatic: 'Automatic',
+      quota: reason,
+    })
+    await changeLanguage('zh')
+    await assertCopy('zh', {
+      theme: '自定义主题色调',
+      language: '语言',
+      nav: '外观与通用',
+      automatic: '自动',
+      quota: '尚未取得订阅额度',
+    })
+    assert.equal(await cdp.evalJs('window.mockCalls.length'), 0)
+    console.log(
+      'PASS: fresh Chinese locale, English save/reload, Chinese round trip; localized native/shared settings, automatic markers for both origins and unknown quota on mobile.',
     )
-    await audit(w, 'model pool open')
-    await cdp.screenshot(`${w}-model-pool.png`)
-    await cdp.evalJs(`document.querySelector('.pool-trigger').click()`)
-    await section('providers')
-    await cdp.clickSelector('.provider-card [aria-expanded="false"]')
-    await cdp.waitFor('Boolean(document.querySelector(".provider-form"))', 5000, 'provider edit')
-    await audit(w, 'provider edit')
-    await cdp.screenshot(`${w}-provider-edit.png`)
-    await cdp.clickSelector('.provider-card [aria-expanded="true"]')
-    await section('mcp')
-    await cdp.evalJs(`document.querySelector('[data-mcp-server] details').open=true`)
-    await audit(w, 'MCP expanded')
-    await cdp.screenshot(`${w}-mcp-expanded.png`)
-    await section('decision')
-    await cdp.clickSelector('.settings-head-actions .btn-primary')
-    await audit(w, 'automation new task')
-    await cdp.screenshot(`${w}-automation-form.png`)
-    await section('advanced')
-    await cdp.clickSelector('.settings-card button[role="switch"]')
-    await audit(w, 'dirty save bar')
-    await cdp.screenshot(`${w}-savebar.png`)
-    await cdp.clickSelector('.settings-savebar .btn-secondary')
-    await section('devices')
-    await cdp.clickSelector('.settings-card .btn-danger-ghost')
-    await cdp.waitFor('Boolean(document.querySelector(".dialog"))', 5000, 'logout confirm')
-    await audit(w, 'logout confirmation')
-    await cdp.screenshot(`${w}-dialog.png`)
-    await cdp.clickSelector('.dialog .btn-secondary')
+  } else {
+    // Native appearance's expanded editor and wallpaper controls use only synthetic local image bytes.
+    await cdp.evalJs(
+      `(async()=>{window.mockTheme.setCustomThemeEnabled(true);const c=document.createElement('canvas');c.width=320;c.height=180;c.getContext('2d').fillRect(0,0,320,180);const blob=await new Promise(r=>c.toBlob(r,'image/png'));await window.mockTheme.setWallpaperFile(new File([blob],'test.png',{type:'image/png'}))})()`,
+    )
+    for (const w of [320, 360, 390, 430]) {
+      await cdp.setViewport(w, 844, true)
+      for (const sec of [
+        'features',
+        'tiers',
+        'providers',
+        'devices',
+        'appearance',
+        'advanced',
+        'decision',
+        'mcp',
+      ]) {
+        await section(sec)
+        await audit(w, sec)
+        if (w === 320 || w === 390) await cdp.screenshot(`${w}-${sec}.png`)
+      }
+      await section('tiers')
+      await cdp.clickSelector('.pool-trigger')
+      await cdp.waitFor(
+        'Boolean(document.querySelector(".pool-popover .pool-item"))',
+        5000,
+        'model pool',
+      )
+      await audit(w, 'model pool open')
+      await cdp.screenshot(`${w}-model-pool.png`)
+      await cdp.evalJs(`document.querySelector('.pool-trigger').click()`)
+      await section('providers')
+      await cdp.clickSelector('.provider-card [aria-expanded="false"]')
+      await cdp.waitFor('Boolean(document.querySelector(".provider-form"))', 5000, 'provider edit')
+      await audit(w, 'provider edit')
+      await cdp.screenshot(`${w}-provider-edit.png`)
+      await cdp.clickSelector('.provider-card [aria-expanded="true"]')
+      await section('mcp')
+      await cdp.evalJs(`document.querySelector('[data-mcp-server] details').open=true`)
+      await audit(w, 'MCP expanded')
+      await cdp.screenshot(`${w}-mcp-expanded.png`)
+      await section('decision')
+      await cdp.clickSelector('.settings-head-actions .btn-primary')
+      await audit(w, 'automation new task')
+      await cdp.screenshot(`${w}-automation-form.png`)
+      await section('advanced')
+      await cdp.clickSelector('.settings-card button[role="switch"]')
+      await audit(w, 'dirty save bar')
+      await cdp.screenshot(`${w}-savebar.png`)
+      await cdp.clickSelector('.settings-savebar .btn-secondary')
+      await section('devices')
+      await cdp.clickSelector('.settings-card .btn-danger-ghost')
+      await cdp.waitFor('Boolean(document.querySelector(".dialog"))', 5000, 'logout confirm')
+      await audit(w, 'logout confirmation')
+      await cdp.screenshot(`${w}-dialog.png`)
+      await cdp.clickSelector('.dialog .btn-secondary')
+    }
+    assert.equal(
+      await cdp.evalJs('window.mockCalls.length'),
+      0,
+      'read-only layout tests and discarded drafts did not mutate settings',
+    )
+    console.log(
+      'PASS: 56 layout checks across four mobile viewports; fully mocked controller, no external service.',
+    )
   }
-  assert.equal(
-    await cdp.evalJs('window.mockCalls.length'),
-    0,
-    'read-only layout tests and discarded drafts did not mutate settings',
-  )
-  console.log(
-    'PASS: 56 layout checks across four mobile viewports; fully mocked controller, no external service.',
-  )
 } finally {
   await browser.close()
   await server.close()

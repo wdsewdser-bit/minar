@@ -1,4 +1,5 @@
 import { createEffect, For, type JSX, Show } from 'solid-js'
+import { bi } from '../../theme/i18n.ts'
 import { Icon } from '../Icon.tsx'
 import {
   ADVANCED_SECTIONS,
@@ -66,7 +67,11 @@ export function SettingsNav(props: SettingsNavProps): JSX.Element {
     <Show
       when={props.compact}
       fallback={
-        <div role="tablist" aria-label="设置导航" class="flex w-full flex-col gap-0.5">
+        <div
+          role="tablist"
+          aria-label={bi('Settings navigation', '设置导航')}
+          class="flex w-full flex-col gap-0.5"
+        >
           <For each={BASIC_SECTIONS}>
             {(item) => (
               <RailNavItem
@@ -76,7 +81,9 @@ export function SettingsNav(props: SettingsNavProps): JSX.Element {
               />
             )}
           </For>
-          <div class="px-2.5 pt-3.5 pb-1 text-[11px] font-medium text-muted">高级</div>
+          <div class="px-2.5 pt-3.5 pb-1 text-[11px] font-medium text-muted">
+            {bi('Advanced', '高级')}
+          </div>
           <For each={ADVANCED_SECTIONS}>
             {(item) => (
               <RailNavItem
@@ -91,7 +98,7 @@ export function SettingsNav(props: SettingsNavProps): JSX.Element {
     >
       <div
         role="tablist"
-        aria-label="设置导航"
+        aria-label={bi('Settings navigation', '设置导航')}
         class="flex w-full min-w-0 max-w-full shrink-0 items-center gap-1 overflow-x-auto px-3 py-1"
         ref={(el) =>
           createEffect(() => {

@@ -1,3 +1,4 @@
+import { bi } from '../../theme/i18n.ts'
 import { createEffect, createMemo, createSignal, For, type JSX, Show, untrack } from 'solid-js'
 import type { MinarController } from '../../kernel/store.ts'
 import { isActiveJob, jobsFromEvents } from '../../protocol/features/inspector/jobs.ts'
@@ -122,7 +123,7 @@ export function JobsTab(props: JobsTabProps): JSX.Element {
       <ErrorAlert message={error()} />
 
       <Show when={jobsList().length === 0 && daemonsList().length === 0 && !error()}>
-        <EmptyNote label="暂无后台任务" testID="jobs-empty" />
+        <EmptyNote label={bi("No background jobs", "暂无后台任务")} testID="jobs-empty" />
       </Show>
 
       <Show when={jobsList().length > 0}>
@@ -154,7 +155,7 @@ export function JobsTab(props: JobsTabProps): JSX.Element {
                   <Show when={isActiveJob(job) && canCancelJob()}>
                     <Btn
                       iconName="stop"
-                      label={busyKey() === `job:${job.job_id}` ? '停止中…' : '停止'}
+                      label={busyKey() === `job:${job.job_id}` ? bi("Stopping…", "停止中…") : bi("Stop", "停止")}
                       size="sm"
                       variant="bad"
                       disabled={busyKey() !== null}
@@ -171,7 +172,7 @@ export function JobsTab(props: JobsTabProps): JSX.Element {
 
       <Show when={daemonsList().length > 0}>
         <div class="flex flex-col gap-1.5">
-          <span class="text-[11px] font-medium text-muted">{`常驻服务 ${daemonsList().length}`}</span>
+          <span class="text-[11px] font-medium text-muted">{bi(`Resident services ${daemonsList().length}`, `常驻服务 ${daemonsList().length}`)}</span>
           <div class="border-t border-line">
             <For each={daemonsList()}>
               {(dm, idx) => {
@@ -204,7 +205,7 @@ export function JobsTab(props: JobsTabProps): JSX.Element {
                       <div class="flex items-center justify-end gap-1.5 pt-0.5">
                         <Btn
                           iconName="file"
-                          label="日志"
+                          label={bi("Logs", "日志")}
                           size="sm"
                           variant="ghost"
                           surface="paper"
@@ -214,7 +215,7 @@ export function JobsTab(props: JobsTabProps): JSX.Element {
                         />
                         <Btn
                           iconName="refresh"
-                          label="重启"
+                          label={bi("Restart", "重启")}
                           size="sm"
                           variant="ghost"
                           surface="paper"
@@ -224,7 +225,7 @@ export function JobsTab(props: JobsTabProps): JSX.Element {
                         />
                         <Btn
                           iconName={isRunning() ? 'stop' : undefined}
-                          label={isRunning() ? '停止' : '启动'}
+                          label={isRunning() ? bi("Stop", "停止") : bi("Start", "启动")}
                           size="sm"
                           variant={isRunning() ? 'bad' : 'default'}
                           disabled={busyKey() !== null}
@@ -252,24 +253,24 @@ export function JobsTab(props: JobsTabProps): JSX.Element {
             <div class="flex items-center justify-between gap-2 border-b border-line px-2.5 py-1.5">
               <div class="flex min-w-0 items-center gap-1.5">
                 <span class="truncate font-mono text-[12px] font-medium text-title">
-                  {`日志：${logs().id}`}
+                  {bi(`Logs: ${logs().id}`, `日志：${logs().id}`)}
                 </span>
                 <Show when={logs().truncated}>
-                  <Badge label="已截断" tone="neutral" />
+                  <Badge label={bi("Truncated", "已截断")} tone="neutral" />
                 </Show>
               </div>
               <IconBtn
                 iconName="close"
                 size="sm"
                 surface="paper"
-                tooltip="关闭日志"
-                accessibilityLabel="关闭日志"
+                tooltip={bi("Close logs", "关闭日志")}
+                accessibilityLabel={bi("Close logs", "关闭日志")}
                 testID="daemon-logs-close"
                 onPress={() => setDaemonLogs(null)}
               />
             </div>
             <pre class="m-0 max-h-[220px] overflow-auto p-2.5 font-mono text-[11px] leading-[17px] whitespace-pre-wrap text-ink">
-              {logs().lines.length > 0 ? logs().lines.join('\n') : '暂无输出'}
+              {logs().lines.length > 0 ? logs().lines.join('\n') : bi("No output", "暂无输出")}
             </pre>
           </div>
         )}

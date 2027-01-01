@@ -1,7 +1,10 @@
 import { createMemo, createSignal, For, type JSX, Show } from 'solid-js'
 import type { MinarController, SessionMeta, SystemHealthResponse } from '../kernel/store.ts'
+import { serverText } from '../protocol/i18n/serverText.ts'
+import { formatExactTime, relativeTime } from '../protocol/lib/format/time.ts'
 import type { QuotaBucketStatus, QuotaWindow } from '../protocol/types.ts'
 import { COPY, INSPECTOR_VIEW_LABELS } from '../theme/copy.ts'
+import { bi } from '../theme/i18n.ts'
 import { AppearanceMenu } from './AppearanceMenu.tsx'
 import { BrandMark, Icon, type IconName } from './Icon.tsx'
 import {
@@ -54,9 +57,9 @@ interface HealthSummary {
 }
 
 const STATUS_FILTER_OPTIONS: readonly { readonly id: FilterPill; readonly label: string }[] = [
-  { id: 'all', label: '全部对话' },
-  { id: 'running', label: '运行中' },
-  { id: 'attn', label: '待确认' },
+  { id: 'all', label: bi('All chats', '全部对话') },
+  { id: 'running', label: bi('Running', '运行中') },
+  { id: 'attn', label: bi('Awaiting approval', '待确认') },
   { id: 'auto', label: INSPECTOR_VIEW_LABELS.auto },
 ]
 
@@ -65,8 +68,8 @@ const GROUP_MODE_OPTIONS: readonly {
   readonly label: string
   readonly iconName: IconName
 }[] = [
-  { id: 'time', label: '按时间', iconName: 'clock' },
-  { id: 'project', label: '按项目目录', iconName: 'folder' },
+  { id: 'time', label: bi('By time', '按时间'), iconName: 'clock' },
+  { id: 'project', label: bi('By project folder', '按项目目录'), iconName: 'folder' },
 ]
 
 function shortWorkspaceName(pathDisplay: string | undefined): string {
@@ -89,34 +92,34 @@ function sessionProjectLabel(meta: SessionMeta): string {
 }
 
 function timeGroupLabel(atMs: number | undefined, nowMs: number): string {
-  if (!atMs || !Number.isFinite(atMs)) return '更早'
+  if (!atMs || !Number.isFinite(atMs)) return bi('Earlier', '更早')
   const startOfDay = (ms: number): number => {
     const d = new Date(ms)
     return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
   }
   const diffDays = Math.round((startOfDay(nowMs) - startOfDay(atMs)) / 86_400_000)
-  if (diffDays <= 0) return '今天'
-  if (diffDays === 1) return '昨天'
-  if (diffDays < 7) return '7 天内'
-  return '更早'
+  if (diffDays <= 0) return bi('Today', '今天')
+  if (diffDays === 1) return bi('Yesterday', '昨天')
+  if (diffDays < 7) return bi('Within 7 days', '7 天内')
+  return bi('Earlier', '更早')
 }
 
 function formatQuotaWindowLabel(w: QuotaWindow): string {
   const mins = w.window_minutes
   if (typeof mins === 'number' && Number.isFinite(mins) && mins > 0) {
-    if (mins % 1440 === 0) return `${mins / 1440} 天`
-    if (mins % 60 === 0) return `${mins / 60} 小时`
-    return `${mins} 分钟`
+    if (mins % 1440 === 0) return bi(`${mins / 1440} days`, `${mins / 1440} 天`)
+    if (mins % 60 === 0) return bi(`${mins / 60} hours`, `${mins / 60} 小时`)
+    return bi(`${mins} min`, `${mins} 分钟`)
   }
   switch (w.id) {
     case 'five_hour':
-      return '5 小时'
+      return bi('5 hours', '5 小时')
     case 'seven_day':
-      return '7 天'
+      return bi('7 days', '7 天')
     case 'seven_day_opus':
-      return '7 天 Opus'
+      return bi('7-day Opus', '7 天 Opus')
     case 'seven_day_sonnet':
-      return '7 天 Sonnet'
+      return bi('7-day Sonnet', '7 天 Sonnet')
     default:
       return w.id
   }
@@ -128,8 +131,11 @@ function formatResetTime(resetAtMs: number | null | undefined): string {
   const now = new Date()
   const hh = String(d.getHours()).padStart(2, '0')
   const mm = String(d.getMinutes()).padStart(2, '0')
-  if (d.toDateString() === now.toDateString()) return `${hh}:${mm} 重置`
-  return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm} 重置`
+  if (d.toDateString() === now.toDateString()) return bi(`Reset at ${hh}:${mm}`, `${hh}:${mm} 重置`)
+  return bi(
+    `Reset ${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`,
+    `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm} 重置`,
+  )
 }
 
 function effectiveQuotaWindows(bucket: QuotaBucketStatus): readonly QuotaWindow[] {
@@ -187,10 +193,21 @@ function summarizeDegradedHealth(health: SystemHealthResponse | null): HealthSum
   const notReady = health.hot_deploy_ready === false || hotDraining || hasBlockers
 
   if (!health.ok || failClosed) {
-    return { tone: 'bad', label: failClosed ? '磁盘空间告急' : '服务状态异常' }
+    return {
+      tone: 'bad',
+      label: failClosed
+        ? bi('Disk space critically low', '磁盘空间告急')
+        : bi('Server status abnormal', '服务状态异常'),
+    }
   }
-  if (warnDisk) return { tone: 'attn', label: '磁盘空间偏紧' }
-  if (notReady) return { tone: 'attn', label: hotDraining ? '服务更新切换中' : '更新待绪' }
+  if (warnDisk) return { tone: 'attn', label: bi('Disk space low', '磁盘空间偏紧') }
+  if (notReady)
+    return {
+      tone: 'attn',
+      label: hotDraining
+        ? bi('Server update in progress', '服务更新切换中')
+        : bi('Update ready', '更新待绪'),
+    }
   return null
 }
 
@@ -289,7 +306,10 @@ function SessionRowItem(props: {
 
   const isActive = createMemo(() => props.controller.store.activeSessionId() === props.sessionId)
   const projectLabel = createMemo(() => sessionProjectLabel(sessionSig.meta()))
-  const titleText = createMemo(() => sessionSig.meta().title || '未命名对话')
+  const online = () => props.controller.store.connection().status === 'connected'
+  const running = () => sessionSig.meta().activeRunId !== null
+  const lastActivity = () => sessionSig.meta().lastActivityAtMs
+  const titleText = createMemo(() => sessionSig.meta().title || bi('Untitled chat', '未命名对话'))
 
   const buildMenuItems = (prefix: string): readonly ActionMenuItem[] => {
     const meta = sessionSig.meta()
@@ -298,7 +318,7 @@ function SessionRowItem(props: {
         id: 'rename',
         label: COPY.renameChat,
         iconName: 'edit',
-        disabled: !props.onRenameSession,
+        disabled: !props.onRenameSession || !online(),
         testID: `${prefix}-rename-${props.sessionId}`,
         onSelect: () => props.onRenameSession?.(props.sessionId, sessionSig.meta().title),
       },
@@ -306,13 +326,15 @@ function SessionRowItem(props: {
         id: 'fork',
         label: COPY.branchChat,
         iconName: 'fork',
+        disabled: !online(),
         testID: `${prefix}-fork-${props.sessionId}`,
         onSelect: () => void props.controller.forkSession(props.sessionId).catch(() => undefined),
       },
       {
         id: 'archive',
-        label: meta.archived ? '取消归档' : '归档',
+        label: meta.archived ? bi('Take out of the archive', '取消归档') : bi('Archive', '归档'),
         iconName: 'archive',
+        disabled: !online() || (!meta.archived && running()),
         testID: `${prefix}-archive-${props.sessionId}`,
         onSelect: () =>
           void props.controller
@@ -326,6 +348,7 @@ function SessionRowItem(props: {
         label: COPY.deleteChat,
         iconName: 'trash',
         destructive: true,
+        disabled: !online() || running(),
         separatorBefore: true,
         testID: `${prefix}-delete-${props.sessionId}`,
         onSelect: () => {
@@ -344,7 +367,11 @@ function SessionRowItem(props: {
     <ActionContextMenu items={buildMenuItems('session-ctx')} minWidth={160}>
       <div
         class={`group/row flex items-center gap-1 rounded-[7px] py-[3px] pr-1 pl-2 transition-colors ${
-          props.showProject && projectLabel().length > 0 ? 'min-h-[38px]' : 'min-h-[30px]'
+          (props.showProject && projectLabel().length > 0) ||
+          lastActivity() ||
+          sessionSig.meta().subagentCount
+            ? 'min-h-[38px]'
+            : 'min-h-[30px]'
         } ${
           isActive() ? 'bg-press-frame' : menuOpen() ? 'bg-hover-frame' : 'hover:bg-hover-frame'
         }`}
@@ -353,6 +380,14 @@ function SessionRowItem(props: {
           type="button"
           data-testid={`session-row-${props.sessionId}`}
           aria-current={isActive() ? 'page' : undefined}
+          title={
+            lastActivity()
+              ? bi(
+                  `Last active: ${formatExactTime(lastActivity()!)}`,
+                  `最后活动：${formatExactTime(lastActivity()!)}`,
+                )
+              : undefined
+          }
           onClick={() => {
             void props.controller.selectSession(props.sessionId, sessionSig.meta().title)
             props.onClose?.()
@@ -375,10 +410,44 @@ function SessionRowItem(props: {
                 isActive() ? 'font-medium text-title' : props.archived ? 'text-muted' : 'text-ink'
               }`}
             >
+              <Show when={isAutomatedMeta(sessionSig.meta())}>
+                <span
+                  data-testid={`session-origin-${props.sessionId}`}
+                  title={bi('Session of a scheduled task', '定时任务会话')}
+                  class="mr-1 inline-flex shrink-0 items-center rounded-[4px] bg-attn-bg px-1 text-[10px] font-medium text-attn-text"
+                >
+                  {bi('Automatic', '自动')}
+                </span>
+              </Show>
               {titleText()}
             </div>
-            <Show when={props.showProject && projectLabel().length > 0}>
-              <div class="truncate text-[11px] leading-[14px] text-muted">{projectLabel()}</div>
+            <Show
+              when={
+                (props.showProject && projectLabel().length > 0) ||
+                lastActivity() ||
+                sessionSig.meta().subagentCount ||
+                props.archived
+              }
+            >
+              <div class="flex min-w-0 items-center gap-1.5 truncate text-[11px] leading-[14px] text-muted">
+                <Show when={props.archived}>
+                  <span class="shrink-0">{COPY.archive}</span>
+                </Show>
+                <Show when={props.showProject && projectLabel()}>
+                  {(name) => <span class="min-w-0 truncate">{name()}</span>}
+                </Show>
+                <Show when={sessionSig.meta().subagentCount > 0}>
+                  <span class="shrink-0" title={INSPECTOR_VIEW_LABELS.agents}>
+                    {bi(
+                      `${sessionSig.meta().subagentCount} ${sessionSig.meta().subagentCount === 1 ? 'agent' : 'agents'}`,
+                      `${sessionSig.meta().subagentCount} 子代理`,
+                    )}
+                  </span>
+                </Show>
+                <Show when={lastActivity()}>
+                  {(at) => <span class="ml-auto shrink-0">{relativeTime(at(), Date.now())}</span>}
+                </Show>
+              </div>
             </Show>
           </div>
         </button>
@@ -393,7 +462,9 @@ function SessionRowItem(props: {
 
         <div
           class={
-            isActive() || menuOpen() ? 'flex shrink-0' : 'hidden shrink-0 group-hover/row:flex'
+            isActive() || menuOpen()
+              ? 'flex shrink-0'
+              : 'hidden shrink-0 group-hover/row:flex group-focus-within/row:flex max-sm:flex'
           }
         >
           <ActionMenu
@@ -409,7 +480,7 @@ function SessionRowItem(props: {
                 surface="frame"
                 active={menuOpen()}
                 testID={`session-more-${props.sessionId}`}
-                accessibilityLabel={`对话操作：${titleText()}`}
+                accessibilityLabel={bi(`Chat actions: ${titleText()}`, `对话操作：${titleText()}`)}
                 class="h-[22px] w-[22px]"
               />
             }
@@ -455,12 +526,12 @@ function QuotaStrip(props: { readonly controller: MinarController }): JSX.Elemen
             open() ? 'bg-press-frame' : 'hover:bg-hover-frame active:bg-press-frame'
           }`}
         >
-          <span class="shrink-0 text-[12px] font-medium text-muted">配额</span>
+          <span class="shrink-0 text-[12px] font-medium text-muted">{bi('Quota', '配额')}</span>
           <MeterBar
             value={peak() ?? 0}
             tone={peak() !== null ? quotaMeterTone(peak() ?? 0) : 'muted'}
             height={4}
-            accessibilityLabel="配额使用率"
+            accessibilityLabel={bi('Quota usage', '配额使用率')}
           />
           <span
             class={`shrink-0 text-[11px] font-medium tabular-nums ${
@@ -477,10 +548,10 @@ function QuotaStrip(props: { readonly controller: MinarController }): JSX.Elemen
       }
     >
       <div class="flex items-center justify-between gap-2">
-        <span class="text-[13px] font-semibold text-title">配额用量</span>
+        <span class="text-[13px] font-semibold text-title">{bi('Quota usage', '配额用量')}</span>
         <Btn
           iconName="refresh"
-          label={refreshing() ? '刷新中…' : '刷新配额'}
+          label={refreshing() ? bi('Refreshing…', '刷新中…') : bi('Refresh quota', '刷新配额')}
           size="sm"
           variant="ghost"
           surface="raised"
@@ -494,13 +565,15 @@ function QuotaStrip(props: { readonly controller: MinarController }): JSX.Elemen
           {(bucket) => (
             <div class="flex flex-col gap-1.5">
               <div class="truncate text-[12px] font-medium text-title">
-                {bucket.label || bucket.quota_bucket_id}
+                {serverText(bucket.label || bucket.quota_bucket_id)}
               </div>
               <Show
                 when={effectiveQuotaWindows(bucket).length > 0}
                 fallback={
                   <div class="text-[11px] text-muted">
-                    {bucket.unavailable_reason || '暂无配额数据'}
+                    {bucket.unavailable_reason
+                      ? serverText(bucket.unavailable_reason)
+                      : bi('No quota data', '暂无配额数据')}
                   </div>
                 }
               >
@@ -562,7 +635,8 @@ function matchesSidebarFilters(
 function groupSessionMetas(metas: readonly SessionMeta[], mode: GroupMode): DisplaySessionRow[] {
   if (mode === 'project') {
     const projectOrder = new Map<string, number>()
-    const groupKey = (m: SessionMeta): string => sessionProjectLabel(m) || '默认工作区'
+    const groupKey = (m: SessionMeta): string =>
+      sessionProjectLabel(m) || bi('Default workspace', '默认工作区')
     for (const m of metas) {
       const key = groupKey(m)
       if (!projectOrder.has(key)) projectOrder.set(key, projectOrder.size)
@@ -596,16 +670,17 @@ export function Sidebar(props: SidebarProps): JSX.Element {
   const [showArchived, setShowArchived] = createSignal(false)
 
   const connectionInfo = createMemo<{ readonly tone: StatusTone; readonly text: string }>(() => {
-    if (props.controller.recoveryPaused()) return { tone: 'bad', text: '恢复已暂停' }
+    if (props.controller.recoveryPaused())
+      return { tone: 'bad', text: bi('Recovery paused', '恢复已暂停') }
     switch (props.controller.store.connection().status) {
       case 'connected':
-        return { tone: 'ok', text: '已连接' }
+        return { tone: 'ok', text: bi('Connected', '已连接') }
       case 'connecting':
-        return { tone: 'running', text: '连接中…' }
+        return { tone: 'running', text: bi('Connecting now…', '连接中…') }
       case 'error':
-        return { tone: 'bad', text: '连接异常' }
+        return { tone: 'bad', text: bi('Connection error', '连接异常') }
       default:
-        return { tone: 'muted', text: '未连接' }
+        return { tone: 'muted', text: bi('Not connected', '未连接') }
     }
   })
 
@@ -685,11 +760,11 @@ export function Sidebar(props: SidebarProps): JSX.Element {
   const degradedHealth = createMemo(() => summarizeDegradedHealth(props.controller.systemHealth()))
 
   const emptyListLabel = createMemo(() => {
-    if (filterQuery().trim()) return '无匹配对话'
-    if (filterPill() === 'running') return '暂无运行中对话'
-    if (filterPill() === 'attn') return '暂无待确认对话'
-    if (filterPill() === 'auto') return '暂无定时任务对话'
-    return '暂无对话'
+    if (filterQuery().trim()) return bi('No matching chats', '无匹配对话')
+    if (filterPill() === 'running') return bi('No running chats', '暂无运行中对话')
+    if (filterPill() === 'attn') return bi('No chats awaiting approval', '暂无待确认对话')
+    if (filterPill() === 'auto') return bi('No scheduled-task chats', '暂无定时任务对话')
+    return bi('No chats yet', '暂无对话')
   })
 
   const runPopoverAction = (fn: (() => void) | undefined): void => {
@@ -700,7 +775,7 @@ export function Sidebar(props: SidebarProps): JSX.Element {
 
   return (
     <aside
-      aria-label="对话导航"
+      aria-label={bi('Chat navigation', '对话导航')}
       class={`flex h-full shrink-0 flex-col ${
         props.drawer
           ? 'w-[min(272px,84vw)] border-r border-line bg-frame shadow-pop'
@@ -763,10 +838,10 @@ export function Sidebar(props: SidebarProps): JSX.Element {
               <input
                 type="text"
                 data-testid="sidebar-search-input"
-                aria-label="筛选对话"
+                aria-label={bi('Filter chats', '筛选对话')}
                 value={filterQuery()}
                 onInput={(e) => setFilterQuery(e.currentTarget.value)}
-                placeholder="筛选对话…"
+                placeholder={bi('Filter chats…', '筛选对话…')}
                 class="min-w-0 flex-1 border-0 bg-transparent text-[12px] text-title placeholder:text-muted focus:outline-none"
               />
               <Show when={filterQuery().length > 0}>
@@ -774,7 +849,7 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                   iconName="close"
                   size="sm"
                   surface="paper"
-                  accessibilityLabel="清空筛选"
+                  accessibilityLabel={bi('Clear filter', '清空筛选')}
                   onPress={() => setFilterQuery('')}
                   class="h-5 w-5"
                 />
@@ -816,7 +891,7 @@ export function Sidebar(props: SidebarProps): JSX.Element {
             <div class="my-0.5 h-px bg-line" />
 
             <PopoverMenuRow
-              label="显示已归档"
+              label={bi('Show archived', '显示已归档')}
               iconName="archive"
               count={archivedCount()}
               checked={showArchived()}
@@ -856,9 +931,9 @@ export function Sidebar(props: SidebarProps): JSX.Element {
             iconName={props.drawer ? 'close' : 'sidebar'}
             size="md"
             surface="frame"
-            tooltip="收起侧栏 (Ctrl+B)"
+            tooltip={bi('Collapse sidebar (Ctrl+B)', '收起侧栏 (Ctrl+B)')}
             testID={props.drawer ? 'sidebar-close-btn' : 'sidebar-collapse-btn'}
-            accessibilityLabel="收起侧栏"
+            accessibilityLabel={bi('Hide the sidebar', '收起侧栏')}
             onPress={() => {
               if (props.drawer) props.onClose?.()
               else props.onToggleSidebar?.()
@@ -898,7 +973,7 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                   size="sm"
                   surface="frame"
                   testID="sidebar-filter-clear"
-                  accessibilityLabel="清除筛选"
+                  accessibilityLabel={bi('Clear filter', '清除筛选')}
                   onPress={() => {
                     setFilterPill('all')
                     setFilterQuery('')
@@ -984,7 +1059,7 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                 )}
               </Show>
 
-              <Show when={worstQuotaPercent(props.controller.store.quotaBuckets()) !== null}>
+              <Show when={props.controller.store.quotaBuckets().length > 0}>
                 <QuotaStrip controller={props.controller} />
               </Show>
 
@@ -996,7 +1071,7 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                     variant="ghost"
                     surface="frame"
                     testID="open-settings-btn"
-                    accessibilityLabel="打开设置"
+                    accessibilityLabel={bi('Open settings', '打开设置')}
                     class="px-2"
                     onPress={() => {
                       props.onOpenSettings?.()

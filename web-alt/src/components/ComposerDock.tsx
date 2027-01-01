@@ -1,3 +1,4 @@
+import { bi } from '../theme/i18n.ts'
 import {
   type Accessor,
   createEffect,
@@ -76,7 +77,7 @@ function formatContextTokenReadout(usage: ContextUsage | null | undefined): stri
     if (usage?.context_window != null) {
       return `0 / ${formatCompactTokens(usage.context_window)}`
     }
-    return '暂无数据'
+    return bi("No data yet", "暂无数据")
   }
   if (usage.context_window != null) {
     return `${formatCompactTokens(usage.context_tokens)} / ${formatCompactTokens(usage.context_window)}`
@@ -113,9 +114,9 @@ function composerPlaceholder(
   running: boolean,
   delivery: 'queue' | 'steer',
 ): string {
-  if (archived) return '此对话已归档'
-  if (running) return delivery === 'steer' ? '立即插话…' : '队列发送…'
-  return '输入消息…'
+  if (archived) return bi("This chat is archived", "此对话已归档")
+  if (running) return delivery === 'steer' ? bi("Steer immediately…", "立即插话…") : bi("Queue message…", "队列发送…")
+  return bi("Type a message…", "输入消息…")
 }
 
 function contextMeterTone(tone: string | undefined): MeterTone {
@@ -143,7 +144,7 @@ function ComposerAttachmentsStrip(props: {
             >
               <span class="max-w-[160px] truncate font-medium">{item.name}</span>
               <Show when={item.status === 'uploading'}>
-                <span class="text-[11px] text-muted">上传中</span>
+                <span class="text-[11px] text-muted">{bi("Uploading", "上传中")}</span>
               </Show>
               <Show when={item.status === 'error' && item.data !== null}>
                 <button
@@ -151,12 +152,12 @@ function ComposerAttachmentsStrip(props: {
                   onClick={() => props.onRetry(item.localId)}
                   class="cursor-pointer rounded px-1 text-[11px] font-medium text-bad hover:bg-hover-paper"
                 >
-                  重试
+                  {bi("Try again", "重试")}
                 </button>
               </Show>
               <button
                 type="button"
-                aria-label={`移除附件 ${item.name}`}
+                aria-label={bi(`Remove attachment ${item.name}`, `移除附件 ${item.name}`)}
                 onClick={() => props.onRemove(item.localId)}
                 class="inline-flex h-[18px] w-[18px] cursor-pointer items-center justify-center rounded text-muted hover:bg-press-raised hover:text-title"
               >
@@ -180,15 +181,15 @@ function ComposerContextChip(props: {
   const isWarn = (): boolean => !isDanger() && (props.info.tone === 'warn' || pct() >= 65)
   const ringTone = (): MeterTone => (isDanger() ? 'bad' : isWarn() ? 'attn' : 'accent')
   const tip = (): string => {
-    const base = `上下文 ${pct()}% ${props.info.label}`
-    return props.cacheTtlText ? `${base}，缓存 ${props.cacheTtlText}` : base
+    const base = bi(`Context ${pct()}% ${props.info.label}`, `上下文 ${pct()}% ${props.info.label}`)
+    return props.cacheTtlText ? bi(`${base}, cache ${props.cacheTtlText}`, `${base}，缓存 ${props.cacheTtlText}`) : base
   }
   return (
     <WithTooltip text={tip()}>
       <button
         type="button"
         data-testid="composer-context-chip"
-        aria-label={`上下文用量 ${pct()}%`}
+        aria-label={bi(`Context usage ${pct()}%`, `上下文用量 ${pct()}%`)}
         onClick={props.onOpen}
         class={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full text-[11.5px] font-medium tabular-nums transition-colors hover:bg-hover-raised ${
           isDanger()
@@ -240,11 +241,11 @@ function ComposerPolicyPicker(props: {
       minWidth={168}
       items={items()}
       trigger={
-        <WithTooltip text={props.open ? undefined : '权限策略'}>
+        <WithTooltip text={props.open ? undefined : bi("Permission policy", "权限策略")}>
           <button
             type="button"
             data-testid="policy-picker"
-            aria-label={`权限策略：${permissionPolicyLabelZh(props.policyId)}`}
+            aria-label={bi(`Permission policy: ${permissionPolicyLabelZh(props.policyId)}`, `权限策略：${permissionPolicyLabelZh(props.policyId)}`)}
             disabled={props.disabled}
             class={`composer-policy-trigger inline-flex h-7 cursor-pointer items-center gap-1 rounded-[8px] px-2 text-[12px] font-medium transition-colors disabled:cursor-default disabled:opacity-45 ${
               props.open ? 'bg-press-raised' : 'hover:bg-hover-raised'
@@ -255,8 +256,8 @@ function ComposerPolicyPicker(props: {
               size={13}
               class={isAutoApprove() ? 'text-bad' : 'text-muted'}
             />
-            <span>{permissionPolicyLabelZh(props.policyId)}</span>
-            <Icon name="down" size={11} class={isAutoApprove() ? 'text-bad' : 'text-muted'} />
+            <span class="composer-policy-label">{permissionPolicyLabelZh(props.policyId)}</span>
+            <Icon name="down" size={11} class={`composer-policy-arrow ${isAutoApprove() ? 'text-bad' : 'text-muted'}`} />
           </button>
         </WithTooltip>
       }
@@ -310,13 +311,13 @@ function ComposerPlusPopover(props: {
       width={264}
       contentClass="composer-plus-popover flex flex-col gap-0.5 p-1.5"
       trigger={
-        <WithTooltip text={props.open ? undefined : '添加附件与会话选项'}>
+        <WithTooltip text={props.open ? undefined : bi("Add attachments and conversation options", "添加附件与会话选项")}>
           <button type="button" data-testid="composer-plus-btn"
-            aria-label="添加附件与会话选项" aria-expanded={props.open}
+            aria-label={bi("Add attachments and conversation options", "添加附件与会话选项")} aria-expanded={props.open}
             disabled={props.disabled}
             class={`composer-plus-trigger inline-flex h-7 cursor-pointer items-center justify-center gap-1 rounded-[7px] px-2 transition-colors disabled:opacity-40 ${props.open ? 'bg-press-raised text-title' : 'text-muted hover:bg-hover-raised hover:text-title'}`}>
             <Icon name="plus" size={16} />
-            <span class="text-[12px] font-medium sm:hidden">更多</span>
+            <span class="composer-plus-label text-[12px] font-medium sm:hidden">{bi("More", "更多")}</span>
           </button>
         </WithTooltip>
       }
@@ -331,7 +332,7 @@ function ComposerPlusPopover(props: {
         class="flex h-8 w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 text-[13px] text-title transition-colors hover:bg-hover-raised"
       >
         <Icon name="file" size={14} class="text-muted" />
-        <span>附加文件或图片</span>
+        <span>{bi("Attach file or image", "附加文件或图片")}</span>
       </button>
 
       <button
@@ -363,12 +364,12 @@ function ComposerPlusPopover(props: {
             size={14}
             class={props.ultraEnabled ? 'text-accent' : 'text-muted'}
           />
-          <span>Ultra 深度协同</span>
+          <span>{bi("Ultra deep collaboration", "Ultra 深度协同")}</span>
         </span>
         <span
           class={`text-[11px] font-medium ${props.ultraEnabled ? 'text-accent' : 'text-muted'}`}
         >
-          {props.ultraEnabled ? '已开启' : '关闭'}
+          {props.ultraEnabled ? bi("Enabled", "已开启") : bi("Off", "关闭")}
         </span>
       </button>
 
@@ -384,15 +385,15 @@ function ComposerPlusPopover(props: {
         >
           <span class="inline-flex items-center gap-2">
             <Icon name="agents" size={14} class="text-muted" />
-            <span>子代理</span>
+            <span>{bi("Subagents", "子代理")}</span>
           </span>
           <span class="text-[11px] font-medium text-muted tabular-nums">{props.subagentCount}</span>
         </button>
       </Show>
 
       <div class="sm:hidden flex flex-col gap-1 px-2.5 py-2">
-        <span class="text-[12px] font-medium text-muted">运行时发送方式</span>
-        <div class="flex items-center gap-1" role="group" aria-label="运行时发送方式">
+        <span class="text-[12px] font-medium text-muted">{bi("Delivery during run", "运行时发送方式")}</span>
+        <div class="flex items-center gap-1" role="group" aria-label={bi("Delivery during run", "运行时发送方式")}>
           <For each={DELIVERY_OPTIONS}>{(option) =>
             <button type="button" data-testid={`mobile-delivery-${option.id}`}
               aria-pressed={props.delivery === option.id}
@@ -415,7 +416,7 @@ function ComposerPlusPopover(props: {
         class="flex w-full cursor-pointer flex-col gap-1.5 rounded-[6px] px-2.5 py-2 text-left transition-colors hover:bg-hover-raised"
       >
         <div class="flex items-center justify-between gap-2">
-          <span class="text-[12px] font-medium text-title">上下文用量</span>
+          <span class="text-[12px] font-medium text-title">{bi("Context usage", "上下文用量")}</span>
           <span class={`text-[11px] font-medium tabular-nums ${toneClass()}`}>{readoutText()}</span>
         </div>
         <MeterBar value={meterVal()} tone={props.meterTone} height={4} />
@@ -424,7 +425,7 @@ function ComposerPlusPopover(props: {
       <Show when={props.cacheTtlText}>
         {(ttl) => (
           <div class="flex items-center justify-between px-2.5 py-1 text-[11px]">
-            <span class="text-muted">提示词缓存剩余</span>
+            <span class="text-muted">{bi("Prompt cache remaining", "提示词缓存剩余")}</span>
             <span class="font-medium text-ink tabular-nums">{ttl()}</span>
           </div>
         )}
@@ -432,7 +433,7 @@ function ComposerPlusPopover(props: {
       <Show when={props.quotaPercentText}>
         {(q) => (
           <div class="flex items-center justify-between px-2.5 py-1 text-[11px]">
-            <span class="text-muted">订阅额度</span>
+            <span class="text-muted">{bi("Subscription quota", "订阅额度")}</span>
             <span class="font-medium text-ink tabular-nums">{q()}</span>
           </div>
         )}
@@ -517,7 +518,8 @@ export function ComposerDock(props: ComposerDockProps): JSX.Element {
   const resizeTextarea = (): void => {
     if (!textareaEl) return
     textareaEl.style.height = 'auto'
-    textareaEl.style.height = `${Math.min(180, Math.max(36, textareaEl.scrollHeight))}px`
+    const minimum = parseFloat(getComputedStyle(textareaEl).minHeight) || 36
+    textareaEl.style.height = `${Math.min(180, Math.max(minimum, textareaEl.scrollHeight))}px`
   }
 
   createEffect(() => {
@@ -623,7 +625,7 @@ export function ComposerDock(props: ComposerDockProps): JSX.Element {
       // Keep its in-memory draft but do not persist it as an unsent message.
       const uncertain = err instanceof RpcUnconfirmedError || isTransientDisconnectError(err)
       if (captured && !uncertain) props.composerDrafts?.notSent(captured)
-      setActionError(uncertain ? '发送状态未确认，请先在会话中检查消息是否已发送。' : explainError(err))
+      setActionError(uncertain ? bi("Send status is unconfirmed. Check whether the message was sent in the conversation.", "发送状态未确认，请先在会话中检查消息是否已发送。") : explainError(err))
     }
   }
 
@@ -689,7 +691,7 @@ export function ComposerDock(props: ComposerDockProps): JSX.Element {
   const plusDisabled = (): boolean => !activeSessionId() || isArchived()
 
   return (
-    <div class="ui-workspace-surface mx-auto flex w-full max-w-[772px] shrink-0 flex-col gap-1.5 px-4 pt-1 pb-3.5">
+    <div class="minar-composer-shell ui-workspace-surface mx-auto flex w-full max-w-[772px] shrink-0 flex-col gap-1.5 px-4 pt-1 pb-3.5">
       <input
         ref={fileInputEl}
         type="file"
@@ -708,7 +710,7 @@ export function ComposerDock(props: ComposerDockProps): JSX.Element {
           data-testid="revert-undo-strip"
           class="flex h-[30px] items-center justify-between rounded-[8px] border border-line bg-hover-paper px-3 text-[12px]"
         >
-          <span class="text-muted">已回滚变更</span>
+          <span class="text-muted">{bi("Changes reverted", "已回滚变更")}</span>
           <button
             type="button"
             data-testid="revert-undo-btn"
@@ -716,7 +718,7 @@ export function ComposerDock(props: ComposerDockProps): JSX.Element {
             onClick={() => void handleUndoRevert()}
             class="cursor-pointer rounded-[6px] px-2 py-0.5 font-medium text-accent transition-colors hover:bg-press-paper disabled:opacity-45"
           >
-            {undoingRevert() ? '撤销中…' : '撤销'}
+            {undoingRevert() ? bi("Revoking…", "撤销中…") : bi("Undo", "撤销")}
           </button>
         </div>
       </Show>
@@ -731,7 +733,7 @@ export function ComposerDock(props: ComposerDockProps): JSX.Element {
 
       {/* Floating Tactile Composer Card */}
       <form
-        aria-label="消息输入区"
+        aria-label={bi("Message composer", "消息输入区")}
         onSubmit={(e) => {
           e.preventDefault()
           void handleSend()
@@ -746,7 +748,8 @@ export function ComposerDock(props: ComposerDockProps): JSX.Element {
             void handleFilesSelected(files)
           }
         }}
-        class={`flex flex-col gap-2 rounded-[var(--ui-radius-composer)] border bg-raised px-3.5 py-2.5 shadow-composer transition-[border-color,box-shadow] duration-150 ${
+        data-testid="composer-card"
+        class={`minar-composer-card flex flex-col gap-2 rounded-[var(--ui-radius-composer)] border bg-raised px-3.5 py-2.5 shadow-composer transition-[border-color,box-shadow] duration-150 ${
           focused() ? 'border-edge' : 'border-line'
         }`}
       >
@@ -799,7 +802,7 @@ export function ComposerDock(props: ComposerDockProps): JSX.Element {
         <Show when={actionError()}>{(msg) => <div class="text-[12px] text-bad">{msg()}</div>}</Show>
 
         {/* Bottom controls */}
-        <div class="composer-controls flex h-8 min-w-0 flex-nowrap items-center justify-between gap-1 sm:gap-1.5">
+        <div data-running={isRunning()} data-constraints={Boolean(activeSessionMeta()?.hasSessionConstraint)} data-hidden-hud={theme.statuslineMode() === 'hidden'} class="composer-controls flex h-8 min-w-0 flex-nowrap items-center justify-between gap-1 sm:gap-1.5">
           {/* Left: + Popover, Policy Picker, Active-only Rules chip */}
           <div class="composer-controls-left flex shrink-0 items-center gap-0.5 sm:gap-1">
             <ComposerPlusPopover
@@ -838,18 +841,18 @@ export function ComposerDock(props: ComposerDockProps): JSX.Element {
             <Show when={activeSessionMeta()}>
               {(meta) => (
                 <button type="button" data-testid="mobile-ultra-inline"
-                  aria-pressed={meta().ultra} aria-label="Ultra 深度协同"
+                  aria-pressed={meta().ultra} aria-label={bi("Ultra deep collaboration", "Ultra 深度协同")}
                   disabled={updatingUltra() || isArchived()}
                   onClick={() => void handleToggleUltra()}
                   class={`composer-mobile-ultra sm:hidden inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 text-[12px] font-medium transition-colors disabled:opacity-45 ${meta().ultra ? 'border-accent bg-picked text-title' : 'border-transparent text-muted hover:bg-hover-raised'}`}>
-                  <Show when={meta().ultra}><Icon name="sparkle" size={12} class="text-accent" /></Show>
-                  Ultra
+                  <Icon name="sparkle" size={14} class={meta().ultra ? "text-accent" : "text-muted"} />
+                  <span class="composer-ultra-label">Ultra</span>
                 </button>
               )}
             </Show>
 
             <Show when={isRunning()}>
-              <WithTooltip text={delivery() === 'steer' ? '即时插话，点击切换为排队' : '排队发送，点击切换为插话'}>
+              <WithTooltip text={delivery() === 'steer' ? bi("Steer immediately; click to queue", "即时插话，点击切换为排队") : bi("Queue message; click to steer", "排队发送，点击切换为插话")}>
                 <button type="button" data-testid="delivery-toggle"
                   aria-label={activeDeliveryOption().accessibilityLabel}
                   onClick={() => setDelivery((d) => d === 'queue' ? 'steer' : 'queue')}
@@ -866,7 +869,7 @@ export function ComposerDock(props: ComposerDockProps): JSX.Element {
                 Boolean(props.onOpenConstraints)
               }
             >
-              <WithTooltip text="当前对话已启用会话指令，点击查看或编辑">
+              <WithTooltip text={bi("Session instructions enabled. Click to view or edit.", "当前对话已启用会话指令，点击查看或编辑")}>
                 <button
                   type="button"
                   data-testid="composer-active-rules-chip"
@@ -874,7 +877,7 @@ export function ComposerDock(props: ComposerDockProps): JSX.Element {
                   class="inline-flex h-6 cursor-pointer items-center gap-1 rounded-full border border-line bg-picked px-2 text-[11px] font-medium text-title transition-colors hover:bg-hover-raised"
                 >
                   <Icon name="lock" size={11} class="text-accent" />
-                  <span class="hidden sm:inline">指令已启用</span>
+                  <span class="hidden sm:inline">{bi("Instructions enabled", "指令已启用")}</span>
                 </button>
               </WithTooltip>
             </Show>
@@ -901,7 +904,7 @@ export function ComposerDock(props: ComposerDockProps): JSX.Element {
                 const isUltra = (): boolean => meta().ultra
                 const disabled = (): boolean => updatingUltra() || isArchived()
                 return (
-                  <WithTooltip text="Ultra 多代理深度协同">
+                  <WithTooltip text={bi("Ultra multi-agent collaboration", "Ultra 多代理深度协同")}>
                     <button
                       type="button"
                       data-testid="ultra-toggle"
@@ -942,16 +945,16 @@ export function ComposerDock(props: ComposerDockProps): JSX.Element {
               <Show when={isRunning() || stopping()}>
                 <CircleActionBtn
                   iconName="stop" iconSize={13} size={32}
-                  tooltip="停止运行" testID="composer-stop-btn" accessibilityLabel="停止运行"
+                  tooltip={bi("Stop run", "停止运行")} testID="composer-stop-btn" accessibilityLabel={bi("Stop run", "停止运行")}
                   disabled={stopping() || !isRunning()} onPress={() => void handleStop()}
                 />
               </Show>
               <Show when={!isRunning() || hasDraftOrAttachments()}>
                 <CircleActionBtn
                   iconName="send" iconSize={15} size={32}
-                  tooltip={isRunning() ? activeDeliveryOption().accessibilityLabel : '发送'}
+                  tooltip={isRunning() ? activeDeliveryOption().accessibilityLabel : bi("Send", "发送")}
                   testID="composer-send-btn"
-                  accessibilityLabel={isRunning() ? activeDeliveryOption().accessibilityLabel : '发送'}
+                  accessibilityLabel={isRunning() ? activeDeliveryOption().accessibilityLabel : bi("Send", "发送")}
                   disabled={!canSend()} onPress={() => void handleSend()}
                 />
               </Show>

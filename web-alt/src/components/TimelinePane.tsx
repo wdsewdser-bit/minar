@@ -1,3 +1,5 @@
+import { bi } from '../theme/i18n.ts'
+import { timelineNoticeText } from './timelineNotice.ts'
 import { createVirtualizer } from '@tanstack/solid-virtual'
 import { createEffect, createMemo, createSignal, For, type JSX, onCleanup, Show } from 'solid-js'
 import type { MinarController } from '../kernel/store.ts'
@@ -6,7 +8,7 @@ import { Icon } from './Icon.tsx'
 import { IconBtn } from './Primitives.tsx'
 import { type TimelineRevertTarget, TimelineRowView } from './TimelineRows.tsx'
 
-const STARTER_PROMPTS: readonly string[] = ['梳理项目结构', '检查近期改动', '定位构建报错']
+const STARTER_PROMPTS: readonly string[] = [bi('Map the project structure','梳理项目结构'),bi('Review recent changes','检查近期改动'),bi('Investigate a build error','定位构建报错')]
 
 function shortWorkspaceName(pathDisplay: string): string {
   const cleaned = pathDisplay.trim().replace(/[\\/]+$/, '')
@@ -88,7 +90,7 @@ function EmptyTimeline(props: {
     <div class="ui-workspace-surface flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto p-8">
       <div class="flex w-full max-w-[520px] flex-col items-center gap-[18px]">
         <h2 class="m-0 text-center font-prose text-[24px] font-semibold leading-8 text-title">
-          今天想推进哪一项？
+          {bi('What shall we work on today?','今天想推进哪一项？')}
         </h2>
 
         <Show when={!props.hasSession && workspaces().length > 0}>
@@ -275,7 +277,7 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
       <Show when={props.findOpen}>
         <search
           data-testid="session-find-bar"
-          aria-label="在会话内查找"
+          aria-label={bi("Find in conversation","在会话内查找")}
           class="absolute top-2.5 right-4 z-10 flex items-center gap-1 rounded-[10px] border border-line bg-raised py-1 pr-1.5 pl-2.5 shadow-pop"
         >
           <Icon name="search" size={14} class="text-muted" />
@@ -299,7 +301,7 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
                 props.onCloseFind?.()
               }
             }}
-            placeholder="查找消息…"
+            placeholder={bi("Find messages…","查找消息…")}
             class="h-6 w-[170px] border-0 bg-transparent text-[12px] text-title placeholder:text-muted focus:outline-none"
           />
           <Show when={findCounterText()}>
@@ -317,9 +319,9 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
             iconSize={13}
             size="sm"
             surface="raised"
-            tooltip="上一个匹配"
+            tooltip={bi("Previous match","上一个匹配")}
             testID="session-find-prev"
-            accessibilityLabel="上一个匹配"
+            accessibilityLabel={bi("Previous match","上一个匹配")}
             disabled={findMatchRowIndices().length === 0}
             onPress={() => stepFind(-1)}
           />
@@ -328,9 +330,9 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
             iconSize={13}
             size="sm"
             surface="raised"
-            tooltip="下一个匹配"
+            tooltip={bi("Next match","下一个匹配")}
             testID="session-find-next"
-            accessibilityLabel="下一个匹配"
+            accessibilityLabel={bi("Next match","下一个匹配")}
             disabled={findMatchRowIndices().length === 0}
             onPress={() => stepFind(1)}
           />
@@ -339,9 +341,9 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
             iconSize={13}
             size="sm"
             surface="raised"
-            tooltip="关闭查找"
+            tooltip={bi("Close find","关闭查找")}
             testID="session-find-close"
-            accessibilityLabel="关闭查找"
+            accessibilityLabel={bi("Close find","关闭查找")}
             onPress={() => props.onCloseFind?.()}
           />
         </search>
@@ -375,7 +377,7 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
               }}
               class="cursor-pointer rounded-[6px] border border-edge bg-raised px-3.5 py-1.5 text-[12px] font-medium text-title transition-colors hover:bg-hover-raised disabled:opacity-55"
             >
-              {loadingOlder() ? '正在加载更早记录…' : '加载更早记录'}
+              {loadingOlder() ? bi('Loading older messages…','正在加载更早记录…') : bi('Load older messages','加载更早记录')}
             </button>
           </div>
         </Show>
@@ -416,7 +418,7 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
                           void props.controller.loadDeferredToolContent(props.sessionId, seq)
                         }
                         onLoadDeferredMessage={(messageId, field) =>
-                          void props.controller.loadDeferredMessageContent(
+                          props.controller.loadDeferredMessageContent(
                             props.sessionId,
                             messageId,
                             field,
@@ -436,9 +438,7 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
                         }}
                         onRevertMessage={props.onRevertMessage}
                         onCancelQueuedInput={(inputId) =>
-                          void props.controller
-                            .cancelQueuedInput(props.sessionId, inputId)
-                            .catch(() => undefined)
+                          props.controller.cancelQueuedInput(props.sessionId,inputId).catch(()=>'unconfirmed' as const)
                         }
                         onSkipPrefetch={(callId) =>
                           void props.controller
@@ -451,7 +451,7 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
                           void props.controller
                             .sendMessage({
                               sessionId: props.sessionId,
-                              text: '继续',
+                              text: bi('Continue','继续'),
                               delivery: 'queue',
                             })
                             .catch(() => undefined)
@@ -470,7 +470,7 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
             <For each={props.sessionNotices()}>
               {(notice) => (
                 <div class="rounded-[8px] border border-attn-border bg-attn-bg px-3 py-2 text-[12px] text-attn-text">
-                  {notice}
+                  {timelineNoticeText(notice)}
                 </div>
               )}
             </For>
@@ -483,12 +483,12 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
           <button
             type="button"
             data-testid="jump-bottom-btn"
-            aria-label="回到底部"
+            aria-label={bi("Back to bottom","回到底部")}
             onClick={jumpToBottom}
             class="pointer-events-auto inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full border border-line bg-raised px-3 text-[12px] font-medium text-title shadow-pop transition-colors hover:bg-hover-raised"
           >
             <Icon name="down" size={14} />
-            <span>回到底部</span>
+            <span>{bi("Back to bottom","回到底部")}</span>
           </button>
         </div>
       </Show>

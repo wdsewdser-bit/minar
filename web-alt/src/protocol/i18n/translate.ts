@@ -7,7 +7,7 @@ export const LANGUAGES = Object.keys(LANGUAGE_NAMES) as Language[];
 
 const saved = readStored("language");
 /** The language of this page. It changes only when the page loads again, so constants of a module may hold texts. */
-export const language: Language = LANGUAGES.find((known) => known === saved) ?? "en";
+export const language: Language = LANGUAGES.find((known) => known === saved) ?? "zh";
 
 /** How numbers and dates are written, for Intl. */
 export const locale = language === "zh" ? "zh-CN" : "en";

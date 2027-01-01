@@ -1,6 +1,3 @@
-import { ComposerDrafts } from '../../web/src/features/composer/composerDrafts.ts'
-import { notifyPref } from '../../web/src/lib/prefs.ts'
-import { evaluateAwayNotification, formatDocumentTitle } from '../../web/src/app/awayNotify.ts'
 import { Dialog } from '@kobalte/core/dialog'
 import {
   createEffect,
@@ -13,6 +10,9 @@ import {
   Suspense,
   untrack,
 } from 'solid-js'
+import { evaluateAwayNotification, formatDocumentTitle } from '../../web/src/app/awayNotify.ts'
+import { ComposerDrafts } from '../../web/src/features/composer/composerDrafts.ts'
+import { notifyPref } from '../../web/src/lib/prefs.ts'
 import { ApprovalBanner } from './components/ApprovalBanner.tsx'
 import { AuthGate } from './components/AuthGate.tsx'
 import { CommandPalette } from './components/CommandPalette.tsx'
@@ -39,7 +39,9 @@ import type { SettingsSection } from './components/settings/types.ts'
 import { TimelinePane } from './components/TimelinePane.tsx'
 import { buildSessionDiff } from './kernel/diffPatch.ts'
 import { createMinarController, type MinarController } from './kernel/store.ts'
+import { serverText } from './protocol/i18n/serverText.ts'
 import { COPY, SETTINGS_SECTION_TITLES } from './theme/copy.ts'
+import { bi } from './theme/i18n.ts'
 import type { ModeId, PaletteId } from './theme/tokens.ts'
 import { ThemeProvider, useTheme } from './theme/useTheme.tsx'
 import type { WallpaperFit } from './theme/wallpaperStore.ts'
@@ -145,7 +147,7 @@ function MinarShell(props: {
   const composerDrafts = new ComposerDrafts()
   const activeDraftSession = () => props.controller.store.activeSessionId() ?? undefined
   const draft = () => composerDrafts.get(activeDraftSession())
-  const setDraft = (value: string) => composerDrafts.set(activeDraftSession(),value)
+  const setDraft = (value: string) => composerDrafts.set(activeDraftSession(), value)
   // Preserve page-only drafts on a transient disconnect; clear them and their
   // persisted copies when the user logs out or changes server/device ownership.
   const [draftOwner, setDraftOwner] = createSignal<string | undefined>()
@@ -154,17 +156,24 @@ function MinarShell(props: {
     const conn = props.controller.store.connection()
     const previous = untrack(draftOwner)
     if (auth.mode === 'unauthenticated') {
-      if (previous) { composerDrafts.clearOwner(); setDraftOwner(undefined) }
+      if (previous) {
+        composerDrafts.clearOwner()
+        setDraftOwner(undefined)
+      }
       return
     }
     if (!conn.logEpoch || !conn.device?.id) return
-    const next = JSON.stringify([conn.logEpoch,conn.device.id])
+    const next = JSON.stringify([conn.logEpoch, conn.device.id])
     if (previous === next) return
     if (previous) composerDrafts.clearOwner()
     let storage: Storage | undefined
-    try { storage = window.localStorage } catch { /* unavailable */ }
-    composerDrafts.bind(storage, conn.logEpoch,conn.device.id,(message) => {
-      props.controller.store.dispatch({type:'notice.push',message})
+    try {
+      storage = window.localStorage
+    } catch {
+      /* unavailable */
+    }
+    composerDrafts.bind(storage, conn.logEpoch, conn.device.id, (message) => {
+      props.controller.store.dispatch({ type: 'notice.push', message })
     })
     setDraftOwner(next)
   })
@@ -178,50 +187,78 @@ function MinarShell(props: {
     })
   })
   const localDrafts = {
-    get enabled() { return composerDrafts.localEnabled() },
-    set(enabled: boolean) { composerDrafts.enableLocal(enabled) },
+    get enabled() {
+      return composerDrafts.localEnabled()
+    },
+    set(enabled: boolean) {
+      composerDrafts.enableLocal(enabled)
+    },
   }
-  window.addEventListener('pagehide',composerDrafts.flush)
+  window.addEventListener('pagehide', composerDrafts.flush)
   onCleanup(() => {
-    window.removeEventListener('pagehide',composerDrafts.flush)
+    window.removeEventListener('pagehide', composerDrafts.flush)
     composerDrafts.flush()
   })
   let unreadCount = 0
   const baseTitle = document.title
   const visibilityChanged = () => {
-    if (!document.hidden) { unreadCount = 0; document.title = formatDocumentTitle(baseTitle,0) }
+    if (!document.hidden) {
+      unreadCount = 0
+      document.title = formatDocumentTitle(baseTitle, 0)
+    }
   }
-  document.addEventListener('visibilitychange',visibilityChanged)
-  onCleanup(() => document.removeEventListener('visibilitychange',visibilityChanged))
-  onCleanup(props.controller.onLiveEvent((event) => {
-    if (event.type === 'session.deleted' && typeof event.data.session_id === 'string')
-      composerDrafts.forget(event.data.session_id)
-    const decision = evaluateAwayNotification({ event, hidden: document.hidden,
-      notifyEnabled: notifyPref(), permission: typeof Notification === 'undefined' ? 'unsupported' : Notification.permission,
-      sessionTitle: props.controller.store.getRawSession(event.stream_id)?.title })
-    if (decision?.countUnread) document.title = formatDocumentTitle(baseTitle, ++unreadCount)
-    if (!decision?.shouldNotify || typeof Notification !== 'function') return
-    try {
-      const n = new Notification(decision.title, { body: decision.body })
-      n.onclick = () => {
-        window.focus()
-        void props.controller.selectSession(decision.sessionId).catch(() => undefined)
-        n.close()
+  document.addEventListener('visibilitychange', visibilityChanged)
+  onCleanup(() => document.removeEventListener('visibilitychange', visibilityChanged))
+  onCleanup(
+    props.controller.onLiveEvent((event) => {
+      if (event.type === 'session.deleted' && typeof event.data.session_id === 'string')
+        composerDrafts.forget(event.data.session_id)
+      const decision = evaluateAwayNotification({
+        event,
+        hidden: document.hidden,
+        notifyEnabled: notifyPref(),
+        permission: typeof Notification === 'undefined' ? 'unsupported' : Notification.permission,
+        sessionTitle: props.controller.store.getRawSession(event.stream_id)?.title,
+      })
+      if (decision?.countUnread) document.title = formatDocumentTitle(baseTitle, ++unreadCount)
+      if (!decision?.shouldNotify || typeof Notification !== 'function') return
+      try {
+        const n = new Notification(decision.title, { body: decision.body })
+        n.onclick = () => {
+          window.focus()
+          void props.controller.selectSession(decision.sessionId).catch(() => undefined)
+          n.close()
+        }
+      } catch {
+        /* unsupported browser */
       }
-    } catch { /* unsupported browser */ }
-  }))
+    }),
+  )
   const [view, setRawView] = createSignal<'chat' | 'settings'>(props.initialView)
-  const [settingsDirty,setSettingsDirty] = createSignal(false)
-  const setView = (next: 'chat' | 'settings'):void => {
+  const [settingsDirty, setSettingsDirty] = createSignal(false)
+  const setView = (next: 'chat' | 'settings'): void => {
     if (next === 'chat' && view() === 'settings' && settingsDirty()) {
-      if (!window.confirm('设置中有未保存的修改，确定放弃并返回聊天？')) return
+      if (
+        !window.confirm(
+          bi(
+            'There are unsaved settings changes. Discard them and return to chat?',
+            '设置中有未保存的修改，确定放弃并返回聊天？',
+          ),
+        )
+      )
+        return
       setSettingsDirty(false)
     }
     setRawView(next)
   }
-  const beforeUnload = (event:BeforeUnloadEvent) => { if (view()==='settings' && settingsDirty()) {event.preventDefault();event.returnValue=''} }
-  window.addEventListener('beforeunload',beforeUnload)
-  onCleanup(()=>window.removeEventListener('beforeunload',beforeUnload))
+  const beforeUnload = (event: BeforeUnloadEvent) => {
+    if (view() === 'settings' && settingsDirty()) {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+  }
+  window.addEventListener('beforeunload', beforeUnload)
+  onCleanup(() => window.removeEventListener('beforeunload', beforeUnload))
   const [settingsSection, setSettingsSection] = createSignal<SettingsSection>(
     props.initialSettingsSection,
   )
@@ -665,12 +702,12 @@ function MinarShell(props: {
               class="ui-banner-in pointer-events-none absolute inset-x-4 bottom-4 z-30 flex justify-center"
             >
               <div class="pointer-events-auto flex max-w-[480px] items-center gap-2.5 rounded-[10px] border border-line bg-raised py-2 pr-2 pl-3.5 shadow-pop">
-                <span class="min-w-0 text-[13px] text-title">{notice()}</span>
+                <span class="min-w-0 text-[13px] text-title">{serverText(notice())}</span>
                 <Btn
                   variant="ghost"
                   surface="raised"
                   size="sm"
-                  label="关闭"
+                  label={bi('Close', '关闭')}
                   onPress={() => setDismissedNoticeCount(props.controller.store.notices().length)}
                 />
               </div>

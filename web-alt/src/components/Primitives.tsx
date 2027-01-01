@@ -6,6 +6,7 @@ import { Popover } from '@kobalte/core/popover'
 import { Switch } from '@kobalte/core/switch'
 import { Tooltip } from '@kobalte/core/tooltip'
 import { For, type JSX, Show } from 'solid-js'
+import { bi } from '../theme/i18n.ts'
 import { BrandMark, Icon, type IconName } from './Icon.tsx'
 
 export { BrandMark }
@@ -718,7 +719,7 @@ export function PopoverBox(props: PopoverBoxProps): JSX.Element {
       placement={props.placement ?? 'bottom-start'}
       gutter={6}
     >
-      <Popover.Trigger as="span" class={props.triggerClass ?? "inline-flex"}>
+      <Popover.Trigger as="span" class={props.triggerClass ?? 'inline-flex'}>
         {props.trigger}
       </Popover.Trigger>
       <Popover.Portal>
@@ -778,7 +779,7 @@ export function ModalDialog(props: ModalDialogProps): JSX.Element {
                     size="sm"
                     surface="raised"
                     disabled={props.busy}
-                    accessibilityLabel="关闭"
+                    accessibilityLabel={bi('Close', '关闭')}
                     onPress={props.onClose}
                   />
                 </div>

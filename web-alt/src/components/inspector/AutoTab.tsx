@@ -1,3 +1,4 @@
+import { bi } from '../../theme/i18n.ts'
 import { createEffect, createMemo, createSignal, For, type JSX, Show, untrack } from 'solid-js'
 import type { MinarController } from '../../kernel/store.ts'
 import type {
@@ -26,17 +27,17 @@ export interface AutoTabProps {
 const NEW_EDITOR_ID = '__new__'
 
 const SCHEDULE_OPTIONS: readonly SelectOption<ScheduleKind>[] = [
-  { value: 'hourly', label: '每整点' },
-  { value: 'interval', label: '间隔（分钟）' },
-  { value: 'cron', label: 'Cron 表达式' },
-  { value: 'manual', label: '仅手动' },
+  { value: 'hourly', label: bi("Hourly", "每整点") },
+  { value: 'interval', label: bi("Interval (minutes)", "间隔（分钟）") },
+  { value: 'cron', label: bi("Cron expression", "Cron 表达式") },
+  { value: 'manual', label: bi("Manual only", "仅手动") },
 ]
 
 function scheduleBadgeLabel(schedule: AutomationSchedule): string {
-  if (schedule.kind === 'hourly') return '每整点'
-  if (schedule.kind === 'interval') return `每 ${schedule.minutes ?? 60} 分钟`
+  if (schedule.kind === 'hourly') return bi("Hourly", "每整点")
+  if (schedule.kind === 'interval') return bi(`Every ${schedule.minutes ?? 60} minutes`, `每 ${schedule.minutes ?? 60} 分钟`)
   if (schedule.kind === 'cron') return `Cron ${schedule.expr ?? '0 * * * *'}`
-  return '手动'
+  return bi("Manual", "手动")
 }
 
 function toAutomationInput(record: AutomationRecord, enabledOverride?: boolean): AutomationInput {
@@ -183,11 +184,11 @@ export function AutoTab(props: AutoTabProps): JSX.Element {
     const promptTemplate = draftPrompt().trim()
     const base = editingBase()
     if (!name) {
-      setFormError('请输入任务名称')
+      setFormError(bi("Enter a task name", "请输入任务名称"))
       return
     }
     if (!promptTemplate && (base?.template ?? 'generic') === 'generic') {
-      setFormError('请输入任务提示词')
+      setFormError(bi("Enter a task prompt", "请输入任务提示词"))
       return
     }
     const payload: AutomationInput = base
@@ -222,7 +223,7 @@ export function AutoTab(props: AutoTabProps): JSX.Element {
           <Show when={canSave()}>
             <Btn
               iconName="plus"
-              label="新建定时任务"
+              label={bi("New scheduled task", "新建定时任务")}
               size="sm"
               variant="ghost"
               surface="paper"
@@ -235,8 +236,8 @@ export function AutoTab(props: AutoTabProps): JSX.Element {
               iconName="gear"
               size="sm"
               surface="paper"
-              tooltip="自动化与额度设置"
-              accessibilityLabel="自动化与额度设置"
+              tooltip={bi("Automation and quota settings", "自动化与额度设置")}
+              accessibilityLabel={bi("Automation and quota settings", "自动化与额度设置")}
               testID="auto-open-settings"
               onPress={() => props.onOpenSettings?.('decision')}
             />
@@ -252,7 +253,7 @@ export function AutoTab(props: AutoTabProps): JSX.Element {
           class="flex flex-col gap-2.5 rounded-[8px] bg-hover-paper p-3"
         >
           <span class="text-[12px] font-medium text-title">
-            {editingBase() ? '编辑定时任务' : '新建定时任务'}
+            {editingBase() ? bi("Edit scheduled task", "编辑定时任务") : bi("New scheduled task", "新建定时任务")}
           </span>
           <input
             type="text"
@@ -261,7 +262,7 @@ export function AutoTab(props: AutoTabProps): JSX.Element {
               setDraftName(e.currentTarget.value)
               setFormError(null)
             }}
-            placeholder="任务名称"
+            placeholder={bi("Task name", "任务名称")}
             data-testid="auto-editor-name"
             class="h-8 rounded-[8px] border border-edge bg-raised px-2.5 text-[12px] text-title placeholder:text-muted focus:border-accent"
           />
@@ -273,14 +274,14 @@ export function AutoTab(props: AutoTabProps): JSX.Element {
               size="md"
               minMenuWidth={140}
               testID="auto-editor-schedule"
-              accessibilityLabel="调度频率"
+              accessibilityLabel={bi("Schedule", "调度频率")}
             />
             <Show when={draftScheduleKind() === 'interval'}>
               <input
                 type="text"
                 value={draftMinutes()}
                 onInput={(e) => setDraftMinutes(e.currentTarget.value)}
-                placeholder="分钟（1-10080）"
+                placeholder={bi("Minutes (1–10080)", "分钟（1-10080）")}
                 data-testid="auto-editor-minutes"
                 class="h-8 min-w-0 flex-1 rounded-[8px] border border-edge bg-raised px-2.5 font-mono text-[12px] text-title focus:border-accent"
               />
@@ -300,7 +301,7 @@ export function AutoTab(props: AutoTabProps): JSX.Element {
             type="text"
             value={draftWorkspaceRoot()}
             onInput={(e) => setDraftWorkspaceRoot(e.currentTarget.value)}
-            placeholder="工作目录（留空使用默认）"
+            placeholder={bi("Working directory (blank for default)", "工作目录（留空使用默认）")}
             data-testid="auto-editor-root"
             class="h-8 rounded-[8px] border border-edge bg-raised px-2.5 font-mono text-[11px] text-title placeholder:text-muted focus:border-accent"
           />
@@ -311,15 +312,15 @@ export function AutoTab(props: AutoTabProps): JSX.Element {
               setDraftPrompt(e.currentTarget.value)
               setFormError(null)
             }}
-            placeholder="任务提示词…"
+            placeholder={bi("Task prompt…", "任务提示词…")}
             data-testid="auto-editor-prompt"
             class="w-full resize-y rounded-[8px] border border-edge bg-raised px-2.5 py-2 text-[12px] text-title placeholder:text-muted focus:border-accent"
           />
           <ErrorAlert message={formError()} />
           <div class="flex justify-end gap-1.5">
-            <Btn label="取消" size="sm" variant="ghost" surface="paper" onPress={closeEditor} />
+            <Btn label={bi("Cancel", "取消")} size="sm" variant="ghost" surface="paper" onPress={closeEditor} />
             <Btn
-              label={busyKey()?.startsWith('save:') ? '保存中…' : '保存'}
+              label={busyKey()?.startsWith('save:') ? bi("Saving…", "保存中…") : bi("Save", "保存")}
               size="sm"
               variant="solid"
               disabled={busyKey() !== null}
@@ -353,7 +354,7 @@ export function AutoTab(props: AutoTabProps): JSX.Element {
                       <div class="flex flex-wrap items-center gap-1">
                         <Badge label={scheduleBadgeLabel(item.schedule)} />
                         <Show when={runningCount() > 0}>
-                          <Badge label={`运行中 ${runningCount()}`} tone="running" />
+                          <Badge label={bi(`Running ${runningCount()}`, `运行中 ${runningCount()}`)} tone="running" />
                         </Show>
                       </div>
                     </div>
@@ -361,7 +362,7 @@ export function AutoTab(props: AutoTabProps): JSX.Element {
                       checked={item.enabled}
                       disabled={busyKey() !== null || !canSave()}
                       testID={`auto-toggle-${item.id}`}
-                      accessibilityLabel={`启用 ${item.name || item.id}`}
+                      accessibilityLabel={bi(`Enable ${item.name || item.id}`, `启用 ${item.name || item.id}`)}
                       onChange={(next) =>
                         void runAction(`toggle:${item.id}`, () =>
                           props.controller
@@ -377,7 +378,7 @@ export function AutoTab(props: AutoTabProps): JSX.Element {
                         <span class="min-w-0 flex-1 truncate">{rootPath()}</span>
                       </Show>
                       <Show when={nextRun()}>
-                        <span class="shrink-0 tabular-nums">{`下次 ${formatClockTime(nextRun())}`}</span>
+                        <span class="shrink-0 tabular-nums">{bi(`Next ${formatClockTime(nextRun())}`, `下次 ${formatClockTime(nextRun())}`)}</span>
                       </Show>
                     </div>
                   </Show>
@@ -387,7 +388,7 @@ export function AutoTab(props: AutoTabProps): JSX.Element {
                   <div class="flex items-center justify-end gap-1 pt-0.5">
                     <Show when={canRun()}>
                       <Btn
-                        label={busyKey() === `run:${item.id}` ? '启动中…' : '运行'}
+                        label={busyKey() === `run:${item.id}` ? bi("Starting…", "启动中…") : bi("Run", "运行")}
                         size="sm"
                         variant="default"
                         disabled={busyKey() !== null}
@@ -405,8 +406,8 @@ export function AutoTab(props: AutoTabProps): JSX.Element {
                         size="sm"
                         surface="paper"
                         active={isEditing()}
-                        tooltip="编辑任务"
-                        accessibilityLabel="编辑"
+                        tooltip={bi("Edit task", "编辑任务")}
+                        accessibilityLabel={bi("Edit", "编辑")}
                         disabled={busyKey() !== null}
                         testID={`auto-edit-${item.id}`}
                         onPress={() => openEditRecord(item)}
@@ -417,8 +418,8 @@ export function AutoTab(props: AutoTabProps): JSX.Element {
                         iconName="trash"
                         size="sm"
                         surface="paper"
-                        tooltip="删除任务"
-                        accessibilityLabel="删除"
+                        tooltip={bi("Delete task", "删除任务")}
+                        accessibilityLabel={bi("Delete", "删除")}
                         disabled={busyKey() !== null}
                         testID={`auto-delete-${item.id}`}
                         onPress={() =>
@@ -438,7 +439,7 @@ export function AutoTab(props: AutoTabProps): JSX.Element {
       </Show>
 
       <Show when={automations().length === 0 && editingId() === null && !loading() && !error()}>
-        <EmptyNote label="暂无定时任务" testID="auto-empty" />
+        <EmptyNote label={bi("No scheduled tasks", "暂无定时任务")} testID="auto-empty" />
       </Show>
     </div>
   )

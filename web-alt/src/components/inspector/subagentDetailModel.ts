@@ -1,3 +1,4 @@
+import { bi } from '../../theme/i18n.ts'
 import type { ChildSessionViewData } from '../../protocol/features/subagents/childView.ts'
 import { toolDisplayName } from '../../protocol/lib/toolNames.ts'
 import type { ChildNote, DurableEvent, SubagentItem } from '../../protocol/types.ts'
@@ -88,18 +89,18 @@ export function formatSubagentModelDisplay(
   const itemModel = (item?.actual_model ?? item?.model ?? '').trim()
   const effort = thinkingLabelFullZh(item?.thinking ?? fallbackThinking)
   if (tier || itemModel) {
-    return [tier, itemModel, effort ? `思考：${effort}` : ''].filter(Boolean).join(' / ')
+    return [tier, itemModel, effort ? bi(`Thinking: ${effort}`, `思考：${effort}`) : ''].filter(Boolean).join(' / ')
   }
   const rawParts = (rawModelLabel ?? '')
     .split(/\s*\u00b7\s*/)
     .map((part) => part.trim())
     .filter(Boolean)
-  return [...rawParts, effort ? `思考：${effort}` : ''].filter(Boolean).join(' / ')
+  return [...rawParts, effort ? bi(`Thinking: ${effort}`, `思考：${effort}`) : ''].filter(Boolean).join(' / ')
 }
 
 export function formatSubagentTriggerLabel(item: SubagentItem | undefined): string {
   if (!item?.automatic) return ''
-  return item.trigger === 'prefetch' ? '预检' : '轻量辅助'
+  return item.trigger === 'prefetch' ? bi("Preflight", "预检") : bi("Light assistance", "轻量辅助")
 }
 
 function appendPartEntry(
@@ -206,7 +207,7 @@ function collectRoundEvents(
       const text = strField(d, 'text') || strField(d, 'message')
       if (text) entries.push({ key: `${prefix}:msg:${ev.seq}:${i}`, kind: 'message', text })
     } else if (ev.type === 'context.bridge_handoff') {
-      entries.push({ key: `${prefix}:win:${ev.seq}:${i}`, kind: 'window', label: '新建上下文窗口' })
+      entries.push({ key: `${prefix}:win:${ev.seq}:${i}`, kind: 'window', label: bi("New context window", "新建上下文窗口") })
     }
   }
   return { entries, toolCount: toolIndexByCallId.size }
@@ -271,12 +272,12 @@ function buildRoundModel(
 }
 
 const NOTE_KIND_LABELS: Readonly<Record<string, string>> = {
-  decision: '决策',
-  finding: '发现',
-  progress: '进度',
-  task: '任务',
-  warning: '提醒',
-  note: '备忘',
+  decision: bi("Decision", "决策"),
+  finding: bi("Discovery", "发现"),
+  progress: bi("Progress", "进度"),
+  task: bi("Task", "任务"),
+  warning: bi("Reminder", "提醒"),
+  note: bi("Note", "备忘"),
 }
 
 function tryParseNoteJson(raw: string): Record<string, unknown> | null {
@@ -305,7 +306,7 @@ function parseChildNote(note: ChildNote, idx: number): SubagentNoteView {
 
   return {
     key: `note:${note.seq}:${idx}`,
-    title: title || NOTE_KIND_LABELS[kindKey] || '工作备忘',
+    title: title || NOTE_KIND_LABELS[kindKey] || bi("Work notes", "工作备忘"),
     kindLabel: NOTE_KIND_LABELS[kindKey] ?? kindKey,
     status,
     body,

@@ -1,3 +1,5 @@
+import { bi } from '../../theme/i18n.ts'
+import { serverText } from '../../protocol/i18n/serverText.ts'
 import { INSPECTOR_VIEW_LABELS, thinkingLabelFullZh } from '../../theme/copy.ts'
 import type { IconName } from '../Icon.tsx'
 import type { BadgeTone } from '../Primitives.tsx'
@@ -100,29 +102,29 @@ export function formatClockTime(ms: number | null | undefined, now: number = Dat
 }
 
 export function formatErrorText(err: unknown): string {
-  if (err instanceof Error) return err.message.trim() || '操作失败'
-  return String(err).trim() || '操作失败'
+  if (err instanceof Error) return serverText(err.message.trim()) || bi("Action failed", "操作失败")
+  return serverText(String(err).trim()) || bi("Action failed", "操作失败")
 }
 
 const STATE_LABELS: Readonly<Record<string, string>> = {
-  running: '运行中',
-  queued: '排队中',
-  pending: '等待中',
-  waiting: '等待中',
-  completed: '已完成',
-  succeeded: '已完成',
-  done: '已完成',
-  failed: '失败',
-  error: '异常',
-  cancelled: '已取消',
-  canceled: '已取消',
-  stopped: '已停止',
-  interrupted: '已中断',
-  timed_out: '已超时',
-  timeout: '已超时',
-  pending_delivery: '待回传',
-  exited: '已退出',
-  starting: '启动中',
+  running: bi("Running", "运行中"),
+  queued: bi("Queued", "排队中"),
+  pending: bi("Waiting", "等待中"),
+  waiting: bi("Waiting", "等待中"),
+  completed: bi("Completed", "已完成"),
+  succeeded: bi("Completed", "已完成"),
+  done: bi("Completed", "已完成"),
+  failed: bi("Failed", "失败"),
+  error: bi("Error", "异常"),
+  cancelled: bi("Cancelled", "已取消"),
+  canceled: bi("Cancelled", "已取消"),
+  stopped: bi("Stopped", "已停止"),
+  interrupted: bi("Interrupted", "已中断"),
+  timed_out: bi("Timed out", "已超时"),
+  timeout: bi("Timed out", "已超时"),
+  pending_delivery: bi("Awaiting return", "待回传"),
+  exited: bi("Exited", "已退出"),
+  starting: bi("Starting", "启动中"),
 }
 
 export function stateLabelZh(state: string): string {

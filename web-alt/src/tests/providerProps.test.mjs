@@ -1,23 +1,39 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import {
+  discoveredModels,
+  parseExtraBody,
+  parseModelExtraBody,
+  providerPayload,
+  savedProviderDraft,
+  validateProviderDraft,
+} from '../../../web/src/features/providers/providerDraft.ts'
 import { createProviderProps } from '../components/settings/providerProps.ts'
-import { providerPayload, savedProviderDraft, validateProviderDraft, discoveredModels, parseModelExtraBody, parseExtraBody } from '../../../web/src/features/providers/providerDraft.ts'
+import { language } from '../theme/i18n.ts'
 
 function fixture() {
   let allowed = true
   let supported = true
   let items = []
   const calls = []
-  const result = { deleted: false, confirmation_required: true, references: [{ kind: 'session', session_id: 'existing' }] }
+  const result = {
+    deleted: false,
+    confirmation_required: true,
+    references: [{ kind: 'session', session_id: 'existing' }],
+  }
   const controller = {
     providers: () => items,
     canCall(method, scope) {
       return supported && (scope !== 'manage' || allowed)
     },
-    checkProvider: async id => { calls.push(['provider.check', { provider_id: id }]) },
-    saveProvider: async provider => {
+    checkProvider: async (id) => {
+      calls.push(['provider.check', { provider_id: id }])
+    },
+    saveProvider: async (provider) => {
       calls.push(['provider.save', { provider }])
-      items = [{ provider_id: provider.id, available: true, reason: '', models: provider.custom_models }]
+      items = [
+        { provider_id: provider.id, available: true, reason: '', models: provider.custom_models },
+      ]
     },
     deleteProvider: async (provider_id, force) => {
       calls.push(['provider.delete', { provider_id, force }])
@@ -27,50 +43,92 @@ function fixture() {
       calls.push([method, params])
       return { login_state: 'idle', accounts: [] }
     },
-    refreshProviders: async () => { calls.push(['refreshProviders']) },
+    refreshProviders: async () => {
+      calls.push(['refreshProviders'])
+    },
     loadClaudeChannel: async () => {
       calls.push(['claude.channel.get'])
       return 'sdk'
     },
-    saveClaudeChannel: async channel => {
+    saveClaudeChannel: async (channel) => {
       calls.push(['claude.channel.set', { channel }])
       return channel
     },
   }
-  return { controller, calls, result, setAllowed: value => { allowed = value }, setSupported: value => { supported = value }, setItems: value => { items = value } }
+  return {
+    controller,
+    calls,
+    result,
+    setAllowed: (value) => {
+      allowed = value
+    },
+    setSupported: (value) => {
+      supported = value
+    },
+    setItems: (value) => {
+      items = value
+    },
+  }
 }
 
 test('stock provider drafts keep encrypted secrets write-only and carry model and request parameters exactly', async () => {
   const f = fixture()
   const props = createProviderProps(f.controller)
   const old = {
-    provider_id: 'my-api', kind: 'responses', base_url: 'https://example.invalid/v1', api_key_env: '',
-    key_source: 'direct', key_set: true, discover_models: true, models: ['existing', 'manual'],
-    custom_models: ['manual'], extra_body: { service_tier: 'default' }, model_extra_body: { manual: { temperature: 0.7 } },
+    provider_id: 'my-api',
+    kind: 'responses',
+    base_url: 'https://example.invalid/v1',
+    api_key_env: '',
+    key_source: 'direct',
+    key_set: true,
+    discover_models: true,
+    models: ['existing', 'manual'],
+    custom_models: ['manual'],
+    extra_body: { service_tier: 'default' },
+    model_extra_body: { manual: { temperature: 0.7 } },
   }
   f.setItems([old])
   assert.equal(props.providers[0], old)
-  const draft = { ...savedProviderDraft(old), discoverModels: false, extraBodyText: '{"service_tier":"flex"}',
-    modelExtraText: '{"manual":{"temperature":0.5}}' }
+  const draft = {
+    ...savedProviderDraft(old),
+    discoverModels: false,
+    extraBodyText: '{"service_tier":"flex"}',
+    modelExtraText: '{"manual":{"temperature":0.5}}',
+  }
   assert.equal(validateProviderDraft(draft), null)
   const payload = providerPayload(draft, discoveredModels(old))
   assert.deepEqual(payload, {
-    id: 'my-api', kind: 'responses', base_url: 'https://example.invalid/v1', models: [], api_key_env: '',
-    custom_models: ['manual'], discover_models: false, extra_body: { service_tier: 'flex' },
+    id: 'my-api',
+    kind: 'responses',
+    base_url: 'https://example.invalid/v1',
+    models: [],
+    api_key_env: '',
+    custom_models: ['manual'],
+    discover_models: false,
+    extra_body: { service_tier: 'flex' },
     model_extra_body: { manual: { temperature: 0.5 } },
   })
-  assert.match(await props.onSaveProvider(payload), /Saved/)
+  assert.match(await props.onSaveProvider(payload), language === 'zh' ? /已保存/ : /Saved/)
   assert.deepEqual(f.calls[0], ['provider.save', { provider: payload }])
   assert.equal(props.providers[0].provider_id, 'my-api')
-  const env = providerPayload({ ...draft, keyMode: 'env', keyEnv: 'MY_API_KEY', key: 'discarded-secret' }, [])
+  const env = providerPayload(
+    { ...draft, keyMode: 'env', keyEnv: 'MY_API_KEY', key: 'discarded-secret' },
+    [],
+  )
   assert.equal(env.api_key_env, 'MY_API_KEY')
   assert.equal('api_key' in env, false)
-  const direct = providerPayload({ ...draft, keyMode: 'direct', keyEnv: 'IGNORED', key: 'dummy-secret' }, [])
+  const direct = providerPayload(
+    { ...draft, keyMode: 'direct', keyEnv: 'IGNORED', key: 'dummy-secret' },
+    [],
+  )
   assert.equal(direct.api_key_env, '')
   assert.equal(direct.api_key, 'dummy-secret')
   await props.onSaveProvider(env)
   await props.onSaveProvider(direct)
-  assert.deepEqual(f.calls.slice(1), [['provider.save', { provider: env }], ['provider.save', { provider: direct }]])
+  assert.deepEqual(f.calls.slice(1), [
+    ['provider.save', { provider: env }],
+    ['provider.save', { provider: direct }],
+  ])
   assert.equal(parseExtraBody('{"model":"override"}').ok, false)
   assert.equal(parseModelExtraBody('{"manual":{"messages":[]}}').ok, false)
   assert.notEqual(validateProviderDraft({ ...draft, customModels: [] }), null)
@@ -136,7 +194,11 @@ test('privileged callbacks check the current permissions and redact a rejected d
   f.setSupported(false)
   assert.equal(props.accountAction, undefined)
   f.setSupported(true)
-  f.controller.saveProvider = async () => { throw Error('upstream rejected dummy-secret') }
-  await assert.rejects(props.onSaveProvider({ id: 'my-api', api_key: 'dummy-secret' }), error =>
-    error.message.includes('[redacted]') && !error.message.includes('dummy-secret'))
+  f.controller.saveProvider = async () => {
+    throw Error('upstream rejected dummy-secret')
+  }
+  await assert.rejects(
+    props.onSaveProvider({ id: 'my-api', api_key: 'dummy-secret' }),
+    (error) => error.message.includes('[redacted]') && !error.message.includes('dummy-secret'),
+  )
 })

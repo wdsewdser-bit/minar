@@ -1,3 +1,4 @@
+import { bi } from '../theme/i18n.ts'
 import { createMemo, createSignal, For, type JSX, Show } from 'solid-js'
 import {
   type ParsedDiffFile,
@@ -181,8 +182,8 @@ export interface DiffViewerProps {
 }
 
 function statusBadgeLabel(status: DiffFileSummary['status']): string | null {
-  if (status === 'added') return '新增'
-  if (status === 'deleted') return '删除'
+  if (status === 'added') return bi('Added', '新增')
+  if (status === 'deleted') return bi('Deleted', '删除')
   return null
 }
 
@@ -243,7 +244,7 @@ export function DiffViewer(props: DiffViewerProps): JSX.Element {
                       data-testid="diff-file-summary-only"
                       class="bg-transparent px-3 py-2.5 text-[12px] text-muted"
                     >
-                      {`已记录文件变更（+${file.added} / −${file.deleted} 行），当前会话事件未保留逐行明细`}
+                      {bi(`File changes recorded (+${file.added} / −${file.deleted} lines); line details were not retained in this session`, `已记录文件变更（+${file.added} / −${file.deleted} 行），当前会话事件未保留逐行明细`)}
                     </div>
                   }
                 >
@@ -255,7 +256,7 @@ export function DiffViewer(props: DiffViewerProps): JSX.Element {
                   </Show>
                   <Show when={(file.hiddenLines ?? 0) > 0}>
                     <div class="border-t border-line bg-hover-paper px-3 py-1 text-[11px] text-muted">
-                      {`其余 ${file.hiddenLines} 行变更已折叠`}
+                      {bi(`${file.hiddenLines} remaining changed lines collapsed`, `其余 ${file.hiddenLines} 行变更已折叠`)}
                     </div>
                   </Show>
                 </Show>

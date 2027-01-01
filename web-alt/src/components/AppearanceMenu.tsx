@@ -1,4 +1,5 @@
 import { createMemo, createSignal, For, type JSX, Show } from 'solid-js'
+import { bi } from '../theme/i18n.ts'
 import { getPaletteTokens, MODES, PALETTES, PROSE_FONTS } from '../theme/tokens.ts'
 import { STATUSLINE_DENSITIES, useTheme } from '../theme/useTheme.tsx'
 import { Icon } from './Icon.tsx'
@@ -20,11 +21,11 @@ export function AppearanceMenu(): JSX.Element {
       width={256}
       contentClass="flex flex-col gap-3 p-3"
       trigger={
-        <WithTooltip text={open() ? undefined : '外观'}>
+        <WithTooltip text={open() ? undefined : bi('Appearance', '外观')}>
           <button
             type="button"
             data-testid="appearance-trigger"
-            aria-label={`外观：${currentPaletteName()}`}
+            aria-label={bi(`Appearance: ${currentPaletteName()}`, `外观：${currentPaletteName()}`)}
             aria-expanded={open()}
             class={`inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[7px] px-2 text-[12px] font-medium transition-colors select-none ${
               open()
@@ -39,8 +40,11 @@ export function AppearanceMenu(): JSX.Element {
       }
     >
       <div class="flex flex-col gap-1.5">
-        <span class="text-[12px] font-medium text-muted">视觉风格</span>
-        <fieldset aria-label="视觉风格" class="m-0 grid grid-cols-2 gap-2 border-0 p-0">
+        <span class="text-[12px] font-medium text-muted">{bi('Visual style', '视觉风格')}</span>
+        <fieldset
+          aria-label={bi('Visual style', '视觉风格')}
+          class="m-0 grid grid-cols-2 gap-2 border-0 p-0"
+        >
           <For each={PALETTES}>
             {(item) => {
               const selected = (): boolean => theme.palette() === item.id
@@ -123,21 +127,23 @@ export function AppearanceMenu(): JSX.Element {
       </div>
 
       <div class="flex flex-col gap-1.5">
-        <span class="text-[12px] font-medium text-muted">外观模式</span>
+        <span class="text-[12px] font-medium text-muted">{bi('Appearance mode', '外观模式')}</span>
         <SegmentedControl
           options={MODES}
           value={theme.mode()}
           onChange={theme.setMode}
           testIDPrefix="mode"
-          accessibilityLabel="外观模式"
+          accessibilityLabel={bi('Appearance mode', '外观模式')}
         />
       </div>
 
       <div class="flex flex-col gap-1.5">
         <div class="flex items-center justify-between gap-2">
-          <span class="text-[12px] font-medium text-muted">正文排版</span>
+          <span class="text-[12px] font-medium text-muted">
+            {bi('Prose typography', '正文排版')}
+          </span>
           <Show when={theme.palette() !== 'claude'}>
-            <span class="text-[11px] text-muted">仅 Claude 生效</span>
+            <span class="text-[11px] text-muted">{bi('Claude only', '仅 Claude 生效')}</span>
           </Show>
         </div>
         <SegmentedControl
@@ -145,17 +151,19 @@ export function AppearanceMenu(): JSX.Element {
           value={theme.proseFont()}
           onChange={theme.setProseFont}
           testIDPrefix="prose"
-          accessibilityLabel="正文排版"
+          accessibilityLabel={bi('Prose typography', '正文排版')}
         />
       </div>
       <div class="flex flex-col gap-1.5">
         <div class="flex items-center justify-between gap-2">
-          <span class="text-[12px] font-medium text-muted">显示状态栏</span>
+          <span class="text-[12px] font-medium text-muted">
+            {bi('Show statusline', '显示状态栏')}
+          </span>
           <ToggleSwitch
             checked={theme.statuslineEnabled()}
             onChange={theme.setStatuslineEnabled}
             testID="statusline-toggle"
-            accessibilityLabel="显示状态栏"
+            accessibilityLabel={bi('Show statusline', '显示状态栏')}
           />
         </div>
         <Show when={theme.statuslineEnabled()}>
@@ -164,7 +172,7 @@ export function AppearanceMenu(): JSX.Element {
             value={theme.statuslineDensity()}
             onChange={theme.setStatuslineDensity}
             testIDPrefix="statusline"
-            accessibilityLabel="状态栏显示密度"
+            accessibilityLabel={bi('Statusline density', '状态栏显示密度')}
           />
         </Show>
       </div>

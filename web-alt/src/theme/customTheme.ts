@@ -1,3 +1,4 @@
+import { bi } from './i18n.ts'
 import { type Appearance, mixSrgb, type PaletteTokens } from './tokens.ts'
 
 /**
@@ -27,12 +28,36 @@ export interface CustomThemeLayerMeta {
 }
 
 export const CUSTOM_THEME_LAYERS: readonly CustomThemeLayerMeta[] = [
-  { key: 'paper', label: '主画布', hint: '对话与阅读区背景底色' },
-  { key: 'frame', label: '侧栏结构', hint: '左侧会话栏与结构边缘' },
-  { key: 'raised', label: '浮起控件', hint: '输入框、弹窗与卡片表面' },
-  { key: 'userBubble', label: '用户气泡', hint: '用户消息气泡底色' },
-  { key: 'accent', label: '品牌主色', hint: '主按钮、焦点与激活态' },
-  { key: 'ink', label: '正文墨色', hint: '正文、标题与次级文字基底' },
+  {
+    key: 'paper',
+    label: bi('Main canvas', '主画布'),
+    hint: bi('Chat and reading background', '对话与阅读区背景底色'),
+  },
+  {
+    key: 'frame',
+    label: bi('Sidebar frame', '侧栏结构'),
+    hint: bi('Session sidebar and structural edges', '左侧会话栏与结构边缘'),
+  },
+  {
+    key: 'raised',
+    label: bi('Raised surfaces', '浮起控件'),
+    hint: bi('Inputs, dialogs and cards', '输入框、弹窗与卡片表面'),
+  },
+  {
+    key: 'userBubble',
+    label: bi('User bubble', '用户气泡'),
+    hint: bi('User message background', '用户消息气泡底色'),
+  },
+  {
+    key: 'accent',
+    label: bi('Accent color', '品牌主色'),
+    hint: bi('Primary buttons, focus and active states', '主按钮、焦点与激活态'),
+  },
+  {
+    key: 'ink',
+    label: bi('Text color', '正文墨色'),
+    hint: bi('Body, title and secondary text base', '正文、标题与次级文字基底'),
+  },
 ] as const
 
 export type CustomThemeSlot = Partial<Record<CustomThemeLayerKey, string>>
@@ -60,7 +85,7 @@ export const EMPTY_CUSTOM_THEME: CustomThemeConfig = {
 export const CUSTOM_THEME_STARTERS: readonly CustomThemeStarter[] = [
   {
     id: 'nordic-slate',
-    name: '北欧岩蓝',
+    name: bi('Nordic stone blue', '北欧岩蓝'),
     light: {
       paper: '#f6f8fb',
       frame: '#edf1f7',
@@ -80,7 +105,7 @@ export const CUSTOM_THEME_STARTERS: readonly CustomThemeStarter[] = [
   },
   {
     id: 'pine-ink',
-    name: '松烟青墨',
+    name: bi('Pine ink', '松烟青墨'),
     light: {
       paper: '#f6f8f6',
       frame: '#edf2ee',
@@ -100,7 +125,7 @@ export const CUSTOM_THEME_STARTERS: readonly CustomThemeStarter[] = [
   },
   {
     id: 'rose-stone',
-    name: '暮雾玫瑰',
+    name: bi('Twilight rose', '暮雾玫瑰'),
     light: {
       paper: '#fbf7f8',
       frame: '#f4ecee',
@@ -454,16 +479,36 @@ export function auditThemeContrast(tokens: PaletteTokens): ContrastAuditReport {
 
   const issues: string[] = []
   if (inkOnPaper < 4.5) {
-    issues.push(`正文墨色与主画布对比度 ${inkOnPaper.toFixed(1)}:1（建议 ≥ 4.5:1）`)
+    issues.push(
+      bi(
+        `Text-to-canvas contrast ${inkOnPaper.toFixed(1)}:1 (recommended ≥ 4.5:1)`,
+        `正文墨色与主画布对比度 ${inkOnPaper.toFixed(1)}:1（建议 ≥ 4.5:1）`,
+      ),
+    )
   }
   if (mutedOnPaper < 4.5) {
-    issues.push(`辅助文字与主画布对比度 ${mutedOnPaper.toFixed(1)}:1（建议 ≥ 4.5:1）`)
+    issues.push(
+      bi(
+        `Secondary text-to-canvas contrast ${mutedOnPaper.toFixed(1)}:1 (recommended ≥ 4.5:1)`,
+        `辅助文字与主画布对比度 ${mutedOnPaper.toFixed(1)}:1（建议 ≥ 4.5:1）`,
+      ),
+    )
   }
   if (onSolidOnSolid < 4.5) {
-    issues.push(`主按钮文字对比度 ${onSolidOnSolid.toFixed(1)}:1（建议 ≥ 4.5:1）`)
+    issues.push(
+      bi(
+        `Primary button text contrast ${onSolidOnSolid.toFixed(1)}:1 (recommended ≥ 4.5:1)`,
+        `主按钮文字对比度 ${onSolidOnSolid.toFixed(1)}:1（建议 ≥ 4.5:1）`,
+      ),
+    )
   }
   if (accentOnPaper < 3.0) {
-    issues.push(`品牌主色与主画布对比度 ${accentOnPaper.toFixed(1)}:1（建议 ≥ 3.0:1）`)
+    issues.push(
+      bi(
+        `Accent-to-canvas contrast ${accentOnPaper.toFixed(1)}:1 (recommended ≥ 3.0:1)`,
+        `品牌主色与主画布对比度 ${accentOnPaper.toFixed(1)}:1（建议 ≥ 3.0:1）`,
+      ),
+    )
   }
 
   const overall: 'pass' | 'warn' | 'fail' =
@@ -559,10 +604,16 @@ export function parseCustomThemeJson(
   try {
     parsed = JSON.parse(text)
   } catch {
-    return { ok: false, error: 'JSON 格式无效，请检查括号与引号。' }
+    return {
+      ok: false,
+      error: bi('Invalid JSON. Check brackets and quotes.', 'JSON 格式无效，请检查括号与引号。'),
+    }
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { ok: false, error: '主题配置必须是 JSON 对象。' }
+    return {
+      ok: false,
+      error: bi('Theme configuration must be a JSON object.', '主题配置必须是 JSON 对象。'),
+    }
   }
   const obj = parsed as Record<string, unknown>
   const light = sanitizeSlot(obj.light)
@@ -572,8 +623,10 @@ export function parseCustomThemeJson(
   if (!hasAnySlotOverrides(light) && !hasAnySlotOverrides(dark) && !hasAnySlotOverrides(flat)) {
     return {
       ok: false,
-      error:
+      error: bi(
+        'No valid hexadecimal color found (paper / frame / raised / userBubble / accent / ink).',
         '未找到有效的十六进制色值（支持 paper / frame / raised / userBubble / accent / ink）。',
+      ),
     }
   }
   return {

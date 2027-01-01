@@ -1,23 +1,24 @@
-import { createMemo, createSignal, For, mergeProps, type JSX, Show } from 'solid-js'
-import type { MinarController } from '../kernel/store.ts'
-import { Icon } from './Icon.tsx'
-import { EmptyNote, IconBtn } from './Primitives.tsx'
-import { Settings, type SettingsProps } from '../../../web/src/features/settings/Settings.tsx'
-import { searchSettings as searchStockSettings } from '../../../web/src/features/settings/settingsIndex.ts'
+import { createMemo, createSignal, For, type JSX, mergeProps, Show } from 'solid-js'
 import { ConfirmHost } from '../../../web/src/components/ConfirmDialog.tsx'
 import { LogoutButton } from '../../../web/src/features/auth/LogoutButton.tsx'
-import { createAdvancedProps } from './settings/settingsBridge.ts'
+import { Settings, type SettingsProps } from '../../../web/src/features/settings/Settings.tsx'
+import { searchSettings as searchStockSettings } from '../../../web/src/features/settings/settingsIndex.ts'
+import type { MinarController } from '../kernel/store.ts'
+import { bi } from '../theme/i18n.ts'
+import { Icon } from './Icon.tsx'
+import { EmptyNote, IconBtn } from './Primitives.tsx'
 import { createModelProps } from './settings/modelProviderProps.ts'
 import { createProviderProps } from './settings/providerProps.ts'
+import { createAdvancedProps } from './settings/settingsBridge.ts'
 import 'virtual:stock-settings.css'
 import './settings/stockSettings.css'
 import { AppearanceSettingsSection } from './settings/BasicSections.tsx'
 import { SettingsNav, type SettingsNavProps } from './settings/SettingsNav.tsx'
 import {
   SETTINGS_SECTIONS,
-  searchSettings,
   type SettingsSection,
   type SettingsSectionMeta,
+  searchSettings,
 } from './settings/types.ts'
 
 export {
@@ -48,7 +49,7 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
   return (
     <section
       data-testid="settings-view"
-      aria-label="设置"
+      aria-label={bi('Settings', '设置')}
       class="ui-workspace-surface flex min-h-0 flex-1 flex-col"
     >
       <Show when={props.isNarrow}>
@@ -102,10 +103,10 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
                       type="text"
                       value={query()}
                       onInput={(e) => setQuery(e.currentTarget.value)}
-                      placeholder="搜索设置项…"
+                      placeholder={bi('Search settings…', '搜索设置项…')}
                       spellcheck={false}
                       data-testid="settings-search-input"
-                      aria-label="搜索设置项"
+                      aria-label={bi('Search settings', '搜索设置项')}
                       class="h-full min-w-0 flex-1 border-0 bg-transparent text-[12px] text-title placeholder:text-muted focus:outline-none"
                     />
                     <Show when={query().trim()}>
@@ -114,8 +115,8 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
                         iconSize={12}
                         size="sm"
                         surface="raised"
-                        tooltip="清除搜索"
-                        accessibilityLabel="清除搜索"
+                        tooltip={bi('Clear search', '清除搜索')}
+                        accessibilityLabel={bi('Clear search', '清除搜索')}
                         testID="settings-search-clear"
                         onPress={() => setQuery('')}
                         class="h-[22px] w-[22px]"
@@ -126,7 +127,12 @@ export function SettingsView(props: SettingsViewProps): JSX.Element {
                     <div data-testid="settings-search-results" class="border-b border-line pb-2.5">
                       <Show
                         when={hits().length}
-                        fallback={<EmptyNote label="无匹配的设置项" class="py-2" />}
+                        fallback={
+                          <EmptyNote
+                            label={bi('No matching settings', '无匹配的设置项')}
+                            class="py-2"
+                          />
+                        }
                       >
                         <div class="flex flex-wrap gap-1.5">
                           <For each={hits()}>

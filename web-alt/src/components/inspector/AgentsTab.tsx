@@ -1,3 +1,5 @@
+import { bi } from '../../theme/i18n.ts'
+import { serverText } from '../../protocol/i18n/serverText.ts'
 import {
   createEffect,
   createMemo,
@@ -52,11 +54,11 @@ type TeamCardItem = TeamBoard['cards'][number]
 type SubagentDetailTab = 'log' | 'ledger'
 
 const CARD_STATE_LABELS: Readonly<Record<TeamCardItem['card_state'], string>> = {
-  running: '进行中',
-  ready_to_verify: '待验收',
-  needs_work: '需修改',
-  waiting: '等待回复',
-  accepted: '已验收',
+  running: bi("In progress", "进行中"),
+  ready_to_verify: bi("Awaiting acceptance", "待验收"),
+  needs_work: bi("Needs changes", "需修改"),
+  waiting: bi("Awaiting reply", "等待回复"),
+  accepted: bi("Accepted", "已验收"),
 }
 
 function cardStateTone(state: TeamCardItem['card_state']): BadgeTone {
@@ -126,7 +128,7 @@ function SubagentTaskCard(props: {
       data-testid="agent-task-card"
       class="flex flex-col gap-1.5 rounded-[9px] border border-line bg-paper px-3 py-2.5"
     >
-      <span class="text-[11px] font-medium text-muted">任务</span>
+      <span class="text-[11px] font-medium text-muted">{bi("Task", "任务")}</span>
       <div
         ref={textEl}
         class={`text-[12.5px] leading-[1.58] whitespace-pre-wrap text-title select-text ${
@@ -143,7 +145,7 @@ function SubagentTaskCard(props: {
           onClick={() => setExpanded((v) => !v)}
           class="self-start cursor-pointer text-[11.5px] font-medium text-accent transition-opacity hover:opacity-80"
         >
-          {expanded() ? '收起' : '展开全部'}
+          {expanded() ? bi("Collapse", "收起") : bi("Expand all", "展开全部")}
         </button>
       </Show>
     </div>
@@ -279,7 +281,7 @@ function SubagentRoundFlow(props: {
                 data-testid="agent-result-card"
                 class="flex flex-col gap-1 border-l-[2.5px] border-accent py-0.5 pl-3"
               >
-                <span class="text-[11px] font-medium text-accent">子代理结论</span>
+                <span class="text-[11px] font-medium text-accent">{bi("Subagent conclusion", "子代理结论")}</span>
                 <MarkdownView content={entry.text} class="text-[13px] leading-[1.62]" />
               </div>
             )
@@ -287,7 +289,7 @@ function SubagentRoundFlow(props: {
           if (entry.kind === 'question') {
             return (
               <div class="flex flex-col gap-1 rounded-[8px] border border-attn-border bg-attn-bg px-3 py-2">
-                <span class="text-[11px] font-medium text-attn-text">子代理提问</span>
+                <span class="text-[11px] font-medium text-attn-text">{bi("Subagent question", "子代理提问")}</span>
                 <MarkdownView content={entry.text} class="text-[12.5px] leading-[1.58]" />
               </div>
             )
@@ -295,7 +297,7 @@ function SubagentRoundFlow(props: {
           if (entry.kind === 'message') {
             return (
               <div class="rounded-[8px] border border-line bg-hover-paper/60 px-3 py-2">
-                <div class="mb-1 text-[11px] font-medium text-muted">主会话消息</div>
+                <div class="mb-1 text-[11px] font-medium text-muted">{bi("Main session message", "主会话消息")}</div>
                 <MarkdownView content={entry.text} class="text-[12.5px] leading-[1.58]" />
               </div>
             )
@@ -315,9 +317,9 @@ function SubagentRoundFlow(props: {
       <Show when={props.round.deferredAssistantId}>
         {(msgId) => (
           <div class="flex items-center justify-between gap-2 rounded-[7px] border border-line bg-hover-paper px-2.5 py-1.5 text-[11.5px] text-muted">
-            <span>正文较长，已截断预览</span>
+            <span>{bi("Long content, preview truncated", "正文较长，已截断预览")}</span>
             <Btn
-              label={loadingFull() ? '加载中…' : '加载完整正文'}
+              label={loadingFull() ? bi("Loading…", "加载中…") : bi("Load full content", "加载完整正文")}
               size="sm"
               variant="default"
               disabled={loadingFull()}
@@ -337,8 +339,8 @@ function EarlierRoundFold(props: {
 }): JSX.Element {
   const [open, setOpen] = createSignal(false)
   const summaryText = (): string => {
-    const state = props.round.hasQuestion ? '等待回复' : stateLabelZh(props.round.status)
-    return props.round.toolCount > 0 ? `${state} ${props.round.toolCount} 次工具调用` : state
+    const state = props.round.hasQuestion ? bi("Awaiting reply", "等待回复") : stateLabelZh(props.round.status)
+    return props.round.toolCount > 0 ? bi(`${state} / ${props.round.toolCount} tool calls`, `${state} ${props.round.toolCount} 次工具调用`) : state
   }
 
   return (
@@ -350,7 +352,7 @@ function EarlierRoundFold(props: {
         class="flex min-h-[32px] w-full cursor-pointer items-center gap-2 rounded-[8px] px-2.5 py-1 text-left transition-colors hover:bg-hover-paper"
       >
         <StatusDot tone={toolStateDotTone(props.round.status)} size={6} />
-        <span class="text-[12px] font-medium text-title">{`第 ${props.round.roundNumber} 轮`}</span>
+        <span class="text-[12px] font-medium text-title">{bi(`Round ${props.round.roundNumber}`, `第 ${props.round.roundNumber} 轮`)}</span>
         <span class="min-w-0 flex-1 truncate text-[11.5px] text-muted">{summaryText()}</span>
         <Icon
           name="chevron"
@@ -494,8 +496,8 @@ export function AgentsTab(props: AgentsTabProps): JSX.Element {
   const detailReport = createMemo(() => childView().latestReport ?? selectedItem()?.latest_report)
 
   const detailTabOptions = createMemo(() => [
-    { id: 'log' as const, name: '对话' },
-    { id: 'ledger' as const, name: `工作备忘 ${detailModel().notes.length}` },
+    { id: 'log' as const, name: bi("Conversation", "对话") },
+    { id: 'ledger' as const, name: bi(`Work notes ${detailModel().notes.length}`, `工作备忘 ${detailModel().notes.length}`) },
   ])
 
   const canStopSubagent = createMemo(
@@ -526,7 +528,7 @@ export function AgentsTab(props: AgentsTabProps): JSX.Element {
   }
 
   const renderRow = (item: SubagentItem, divider: boolean): JSX.Element => {
-    const name = item.name || item.child_id.slice(0, 12) || '子代理'
+    const name = item.name || item.child_id.slice(0, 12) || bi("Subagents", "子代理")
     const displayState = subagentDisplayState(item)
     const duration = subagentDurationLabel(item, nowMs())
     const model = formatSubagentModelDisplay(undefined, item)
@@ -562,7 +564,7 @@ export function AgentsTab(props: AgentsTabProps): JSX.Element {
           <Show when={model || item.readonly}>
             <div class="flex flex-wrap items-center gap-1.5">
               <Show when={item.readonly}>
-                <Badge label="只读" tone="neutral" />
+                <Badge label={bi("Read-only", "只读")} tone="neutral" />
               </Show>
               <Show when={model}>
                 <span class="truncate font-mono text-[11px] text-muted">{model}</span>
@@ -573,7 +575,7 @@ export function AgentsTab(props: AgentsTabProps): JSX.Element {
             <div class="line-clamp-2 text-[12px] leading-[17px] text-ink">{snippet}</div>
           </Show>
           <Show when={failure}>
-            {(f) => <div class="line-clamp-2 text-[11px] text-bad">{f()}</div>}
+            {(f) => <div class="line-clamp-2 text-[11px] text-bad">{serverText(f())}</div>}
           </Show>
         </div>
       </button>
@@ -591,7 +593,7 @@ export function AgentsTab(props: AgentsTabProps): JSX.Element {
 
           <Show when={teamCards().length > 0}>
             <div class="flex flex-col gap-1.5">
-              <span class="text-[11px] font-medium text-muted">{`团队看板 ${teamCards().length}`}</span>
+              <span class="text-[11px] font-medium text-muted">{bi(`Team board ${teamCards().length}`, `团队看板 ${teamCards().length}`)}</span>
               <div class="border-t border-line">
                 <For each={teamCards()}>
                   {(card, idx) => (
@@ -612,7 +614,7 @@ export function AgentsTab(props: AgentsTabProps): JSX.Element {
                         </span>
                         <div class="flex shrink-0 items-center gap-1">
                           <Show when={card.artifacts.length > 0}>
-                            <Badge label={`${card.artifacts.length} 产物`} />
+                            <Badge label={bi(`${card.artifacts.length} artifacts`, `${card.artifacts.length} 产物`)} />
                           </Show>
                           <Badge
                             label={CARD_STATE_LABELS[card.card_state]}
@@ -621,24 +623,24 @@ export function AgentsTab(props: AgentsTabProps): JSX.Element {
                         </div>
                       </div>
                       <div class="flex flex-wrap items-center gap-1 text-[11px] text-muted">
-                        <span>{`负责人：${card.owner === activeSessionId() ? '主会话' : card.owner}`}</span>
+                        <span>{bi(`Owner: ${card.owner === activeSessionId() ? bi("Main session","主会话") : card.owner}`, `负责人：${card.owner === activeSessionId() ? bi("Main session","主会话") : card.owner}`)}</span>
                         <Badge
-                          label={`任务：${stateLabelZh(card.job_state)}`}
+                          label={bi(`Task: ${stateLabelZh(card.job_state)}`, `任务：${stateLabelZh(card.job_state)}`)}
                           tone={stateTone(card.job_state)}
                         />
                         <Badge
-                          label={`进程：${card.resident_phase ? { running: '运行中', standby: '待命', quota_paused: '额度暂停', released: '已释放' }[card.resident_phase] : '无'}`}
+                          label={bi(`Process: ${card.resident_phase ? { running: bi("Running","运行中"), standby: bi("Standby","待命"), quota_paused: bi("Quota paused","额度暂停"), released: bi("Released","已释放") }[card.resident_phase] : bi("None","无")}`, `进程：${card.resident_phase ? { running: bi("Running","运行中"), standby: bi("Standby","待命"), quota_paused: bi("Quota paused","额度暂停"), released: bi("Released","已释放") }[card.resident_phase] : bi("None","无")}`)}
                         />
                       </div>
                       <div class="whitespace-pre-wrap text-[11px] text-ink">
-                        <span class="text-muted">验收： </span>
+                        <span class="text-muted">{bi("Acceptance: ", "验收：")}</span>
                         {card.acceptance.kind === 'named_test'
                           ? `${card.acceptance.command}（${card.acceptance.cwd}）`
-                          : card.acceptance.criterion || '负责人审核'}
+                          : card.acceptance.criterion || bi("Owner review", "负责人审核")}
                       </div>
                       <Show when={card.artifacts.length}>
                         <div class="flex flex-col gap-0.5 text-[11px] text-muted">
-                          <span>产物</span>
+                          <span>{bi("Artifacts", "产物")}</span>
                           <For each={card.artifacts}>
                             {(artifact) => (
                               <span class="font-mono break-all text-ink">{artifact}</span>
@@ -648,12 +650,12 @@ export function AgentsTab(props: AgentsTabProps): JSX.Element {
                       </Show>
                       <Show when={card.open_questions.length}>
                         <div class="flex flex-col gap-0.5 text-[11px] text-muted">
-                          <span>待处理问题</span>
+                          <span>{bi("Open questions", "待处理问题")}</span>
                           <For each={card.open_questions}>
                             {(question) => (
                               <span class="whitespace-pre-wrap text-ink">
                                 {question.text}
-                                {`（提问：${question.asker} / 决策：${question.owner}）`}
+                                {bi(`(Asked by: ${question.asker} / Decision: ${question.owner})`, `（提问：${question.asker} / 决策：${question.owner}）`)}
                               </span>
                             )}
                           </For>
@@ -671,7 +673,7 @@ export function AgentsTab(props: AgentsTabProps): JSX.Element {
           <Show when={grouped().running.length > 0}>
             <div class="flex flex-col gap-1.5">
               <span class="text-[11px] font-medium text-muted">
-                {`运行中 ${grouped().running.length}`}
+                {bi(`Running ${grouped().running.length}`, `运行中 ${grouped().running.length}`)}
               </span>
               <div class="border-t border-line">
                 <For each={grouped().running}>{(item, idx) => renderRow(item, idx() > 0)}</For>
@@ -687,7 +689,7 @@ export function AgentsTab(props: AgentsTabProps): JSX.Element {
                 class="flex cursor-pointer items-center gap-1 rounded-[6px] px-1 py-0.5 text-[11px] font-medium text-muted hover:bg-hover-paper"
               >
                 <Icon name={endedExpanded() ? 'down' : 'chevron'} size={12} />
-                <span>{`已结束 ${grouped().finished.length}`}</span>
+                <span>{bi(`Finished ${grouped().finished.length}`, `已结束 ${grouped().finished.length}`)}</span>
               </button>
               <Show when={endedExpanded()}>
                 <div class="border-t border-line">
@@ -702,7 +704,7 @@ export function AgentsTab(props: AgentsTabProps): JSX.Element {
               items().length === 0 && teamCards().length === 0 && !listLoading() && !listError()
             }
           >
-            <EmptyNote label="暂无子代理" testID="agents-empty" />
+            <EmptyNote label={bi("No subagents", "暂无子代理")} testID="agents-empty" />
           </Show>
         </div>
       }
@@ -716,7 +718,7 @@ export function AgentsTab(props: AgentsTabProps): JSX.Element {
           <div class="flex items-center gap-1.5">
             <Btn
               iconName="back"
-              label="全部子代理"
+              label={bi("All subagents", "全部子代理")}
               size="sm"
               variant="ghost"
               surface="paper"
@@ -730,8 +732,8 @@ export function AgentsTab(props: AgentsTabProps): JSX.Element {
               iconName="refresh"
               size="sm"
               surface="paper"
-              tooltip={detailLoading() ? '刷新中…' : '刷新详情'}
-              accessibilityLabel="刷新子代理详情"
+              tooltip={detailLoading() ? bi("Refreshing…", "刷新中…") : bi("Refresh details", "刷新详情")}
+              accessibilityLabel={bi("Refresh subagent details", "刷新子代理详情")}
               disabled={detailLoading() || !isConnected()}
               testID="agent-detail-refresh"
               onPress={() => {
@@ -743,7 +745,7 @@ export function AgentsTab(props: AgentsTabProps): JSX.Element {
             >
               <Btn
                 iconName="stop"
-                label={stoppingId() === props.selectedSubagentId ? '停止中…' : '停止'}
+                label={stoppingId() === props.selectedSubagentId ? bi("Stopping…", "停止中…") : bi("Stop", "停止")}
                 size="sm"
                 variant="bad"
                 disabled={stoppingId() !== null || !isConnected()}
@@ -768,7 +770,7 @@ export function AgentsTab(props: AgentsTabProps): JSX.Element {
               </span>
             </Show>
             <Show when={selectedItem()?.readonly}>
-              <Badge label="只读" tone="neutral" />
+              <Badge label={bi("Read-only", "只读")} tone="neutral" />
             </Show>
             <Show when={detailModel().triggerLabel}>
               {(tag) => <Badge label={tag()} tone="neutral" />}
@@ -784,15 +786,14 @@ export function AgentsTab(props: AgentsTabProps): JSX.Element {
           <Show when={detailFailure()}>
             {(reason) => (
               <div class="rounded-[7px] bg-bad-bg px-2.5 py-1.5 text-[11.5px] leading-[1.45] text-bad">
-                {`失败原因：${reason()}`}
+                {bi(`Failure reason: ${serverText(reason())}`, `失败原因：${serverText(reason())}`)}
               </div>
             )}
           </Show>
 
           <Show when={detailStatus() === 'pending_delivery'}>
             <div class="rounded-[7px] bg-attn-bg px-2.5 py-1.5 text-[11.5px] text-attn-text">
-              主会话本轮结束后自动交付子代理结果
-            </div>
+              {bi("Subagent results will be delivered automatically after the main session finishes its turn", "主会话本轮结束后自动交付子代理结果")}</div>
           </Show>
 
           <Show when={detailStatus() === 'running' && detailReport()}>
@@ -819,7 +820,7 @@ export function AgentsTab(props: AgentsTabProps): JSX.Element {
               size="sm"
               onChange={setDetailTab}
               testIDPrefix="agent-detail-tab"
-              accessibilityLabel="子代理详情视图"
+              accessibilityLabel={bi("Subagent detail view", "子代理详情视图")}
             />
           </div>
         </div>
@@ -828,7 +829,7 @@ export function AgentsTab(props: AgentsTabProps): JSX.Element {
         <div class="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-3 py-3">
           <ErrorAlert message={detailError()} />
           <Show when={detailLoading() && detailEvents().length === 0}>
-            <EmptyNote label="正在加载子代理记录…" />
+            <EmptyNote label={bi("Loading subagent history…", "正在加载子代理记录…")} />
           </Show>
 
           <Show when={detailTab() === 'log'}>
@@ -857,7 +858,7 @@ export function AgentsTab(props: AgentsTabProps): JSX.Element {
                   detailModel().currentRound.entries.length === 0
                 }
               >
-                <EmptyNote label="暂无执行记录" />
+                <EmptyNote label={bi("No execution records", "暂无执行记录")} />
               </Show>
             </div>
           </Show>

@@ -1,3 +1,5 @@
+import { bi } from '../../theme/i18n.ts'
+import { serverText } from '../../protocol/i18n/serverText.ts'
 import {
   createEffect,
   createMemo,
@@ -49,12 +51,12 @@ interface PromptCacheView {
 const DEFAULT_TTL_SECS = 300
 
 const TOKENIZER_LABELS: Record<NonNullable<ContextUsage['text_tokenizer_source']>, string> = {
-  open_ai_mapped: 'OpenAI 公布的分词编码（文本估算）',
-  open_ai_proxy: 'OpenAI 代理编码（近似）',
-  gemma3_mapped: 'Gemma 3 分词编码（文本估算）',
-  gemma3_proxy: 'Gemma 3 代理编码（近似）',
-  claude_reconstructed: 'Claude 重建分词器（文本估算）',
-  heuristic: '启发式估算',
+  open_ai_mapped: bi("OpenAI published encoding (text estimate)", "OpenAI 公布的分词编码（文本估算）"),
+  open_ai_proxy: bi("OpenAI proxy encoding (approximate)", "OpenAI 代理编码（近似）"),
+  gemma3_mapped: bi("Gemma 3 encoding (text estimate)", "Gemma 3 分词编码（文本估算）"),
+  gemma3_proxy: bi("Gemma 3 proxy encoding (approximate)", "Gemma 3 代理编码（近似）"),
+  claude_reconstructed: bi("Reconstructed Claude tokenizer (text estimate)", "Claude 重建分词器（文本估算）"),
+  heuristic: bi("Heuristic estimate", "启发式估算"),
 }
 
 function positiveFinite(value: unknown): number | null {
@@ -66,11 +68,11 @@ function finiteNum(value: unknown): number | null {
 }
 
 function formatRoleZh(role: string | undefined): string {
-  if (!role) return '磁盘'
+  if (!role) return bi("Disk", "磁盘")
   const map: Readonly<Record<string, string>> = {
-    data: '数据',
-    release: '程序',
-    workspace: '工作区',
+    data: bi("Data", "数据"),
+    release: bi("Program", "程序"),
+    workspace: bi("Workspace", "工作区"),
   }
   return role
     .split('+')
@@ -88,33 +90,34 @@ function formatKeepaliveSummary(
   turnRunning: boolean,
   configEnabled: boolean | undefined,
 ): string {
-  if (turnRunning || status?.reason === 'turn_running') return '回合保活中'
+  if (turnRunning) return bi("Turn keepalive active", "回合保活中")
   if (!status) {
-    if (configEnabled === false) return '已关闭'
-    if (configEnabled === true) return '已开启'
+    if (configEnabled === false) return bi("Disabled", "已关闭")
+    if (configEnabled === true) return bi("Enabled", "已开启")
     return '—'
   }
   const count = status.count ?? 0
   const max = status.max_idle_keepalives ?? 0
   const ratio = max > 0 ? `${count}/${max}` : `${count}`
   const reasonMap: Readonly<Record<string, string>> = {
-    disabled: '已关闭',
-    awaiting_baseline: '等待基线',
-    prefix_too_small: '前缀过小',
-    idle_limit: `已达上限 ${ratio}`,
-    failure_limit: '连续失败已停',
-    quota_limit: '额度受限已停',
-    ttl_expired: 'TTL 已过期',
-    context_changed: '上下文已变更',
-    model_or_effort_changed: '模型已变更',
-    backend_changed: '等待下轮刷新',
-    configuration_changed: '等待下轮刷新',
-    ttl_configuration_changed: '等待下轮刷新',
+    disabled: bi("Disabled", "已关闭"),
+    awaiting_baseline: bi("Awaiting baseline", "等待基线"),
+    prefix_too_small: bi("Prefix too small", "前缀过小"),
+    idle_limit: bi(`Limit reached ${ratio}`, `已达上限 ${ratio}`),
+    failure_limit: bi("Stopped after repeated failures", "连续失败已停"),
+    quota_limit: bi("Stopped due to quota", "额度受限已停"),
+    ttl_expired: bi("TTL expired", "TTL 已过期"),
+    context_changed: bi("Context changed", "上下文已变更"),
+    model_or_effort_changed: bi("Model changed", "模型已变更"),
+    backend_changed: bi("Awaiting next update", "等待下轮刷新"),
+    configuration_changed: bi("Awaiting next update", "等待下轮刷新"),
+    ttl_configuration_changed: bi("Awaiting next update", "等待下轮刷新"),
   }
   if (status.reason && reasonMap[status.reason]) return reasonMap[status.reason]
-  if (status.reason) return `${ratio} ${status.reason}`
-  if (status.next_at_ms) return `${ratio} 下次 ${formatClockTime(status.next_at_ms)}`
-  return status.background_active ? `${ratio} 后台保活` : `活跃 ${ratio}`
+  if (status.reason && status.reason !== 'turn_running') return `${ratio} ${serverText(status.reason)}`
+  if (status.reason === 'turn_running') return bi('Awaiting next update', '等待下轮刷新')
+  if (status.next_at_ms) return bi(`${ratio} next ${formatClockTime(status.next_at_ms)}`, `${ratio} 下次 ${formatClockTime(status.next_at_ms)}`)
+  return status.background_active ? bi(`${ratio} background keepalive`, `${ratio} 后台保活`) : bi(`Active ${ratio}`, `活跃 ${ratio}`)
 }
 
 function formatLastUsageLine(usage: TurnUsageSummary): string {
@@ -130,15 +133,15 @@ function formatLastUsageLine(usage: TurnUsageSummary): string {
 }
 
 function resolveHealthBlocker(health: SystemHealthResponse): string | null {
-  if (health.hot_draining) return '服务正在热切换，稍候恢复'
+  if (health.hot_draining) return bi("Service is switching live; wait for recovery", "服务正在热切换，稍候恢复")
   const blockers = Array.isArray(health.hot_deploy_blockers)
     ? health.hot_deploy_blockers.filter(
         (x): x is string => typeof x === 'string' && x.trim().length > 0,
       )
     : []
-  if (blockers.length > 0) return `等待：${blockers.join('、')}`
-  if (health.disks?.fail_closed) return '磁盘空间严重不足'
-  if (health.disks?.warning_below_threshold) return '磁盘空间偏低'
+  if (blockers.length > 0) return bi(`Waiting: ${blockers.map(serverText).join(', ')}`, `等待：${blockers.map(serverText).join('、')}`)
+  if (health.disks?.fail_closed) return bi("Critically low disk space", "磁盘空间严重不足")
+  if (health.disks?.warning_below_threshold) return bi("Low disk space", "磁盘空间偏低")
   return null
 }
 
@@ -194,11 +197,7 @@ function derivePromptCacheView(
     contextObservedAtMs,
     now,
   )
-  const isActiveTurn =
-    running ||
-    keepalive?.reason === 'turn_running' ||
-    snap?.cache_status === 'active_turn' ||
-    keepalive?.cache_status === 'active_turn'
+  const isActiveTurn = running
 
   if (isActiveTurn) {
     const activeLeft = Boolean(remainingMs && remainingMs > 0)
@@ -220,12 +219,12 @@ function derivePromptCacheView(
   const isExpired =
     remainingMs === 0 || snap?.cache_status === 'expired' || keepalive?.cache_status === 'expired'
   if (known && isExpired) {
-    return { statusLabel: '已过期', badgeTone: 'attn', remainingLabel: '00:00', shouldTick: false }
+    return { statusLabel: bi("Expired", "已过期"), badgeTone: 'attn', remainingLabel: '00:00', shouldTick: false }
   }
   return {
-    statusLabel: '无基线',
+    statusLabel: bi("No baseline", "无基线"),
     badgeTone: 'neutral',
-    remainingLabel: noTtl ? '无 TTL' : '—',
+    remainingLabel: noTtl ? bi("No TTL", "无 TTL") : '—',
     shouldTick: false,
   }
 }
@@ -318,8 +317,8 @@ export function ContextTab(props: ContextTabProps): JSX.Element {
       used !== null
         ? `${formatCompactTokens(used)} / ${limit > 0 ? formatCompactTokens(limit) : '—'} tokens`
         : limit > 0
-          ? `上限 ${formatCompactTokens(limit)} tokens`
-          : '暂无用量'
+          ? bi(`Limit ${formatCompactTokens(limit)} tokens`, `上限 ${formatCompactTokens(limit)} tokens`)
+          : bi("No usage", "暂无用量")
     return { percent, tokenLine }
   })
 
@@ -333,18 +332,14 @@ export function ContextTab(props: ContextTabProps): JSX.Element {
   })
 
   const turnRunning = createMemo(() => {
-    const snap = props.controller.usageSnapshot()
-    return (
-      Boolean(sessionMeta()?.activeRunId) ||
-      snap?.turn_running === true ||
-      snap?.cache_keepalive?.turn_running === true
-    )
+    const meta = sessionMeta()
+    return Boolean(meta && !meta.archived && meta.activeRunId)
   })
 
   const promptCache = createMemo<PromptCacheView>(() =>
     derivePromptCacheView(
       props.controller.usageSnapshot(),
-      props.controller.store.cacheTtl(),
+      props.controller.usageSnapshot() ? props.controller.store.cacheTtl() : { remainingMs: null, observedAtMs: null },
       contextUsage()?.observed_at_ms,
       turnRunning(),
       nowMs(),
@@ -454,7 +449,7 @@ export function ContextTab(props: ContextTabProps): JSX.Element {
         </div>
       </div>
 
-      <SettingCard title="会话概览" testID="context-counts-card">
+      <SettingCard title={bi("Session overview", "会话概览")} testID="context-counts-card">
         <SettingRow label={TELEMETRY_COPY.contextSource}>
           <span class="text-[12px] font-medium text-title">
             {contextSourceLabelZh(contextUsage()?.source)}
@@ -470,22 +465,22 @@ export function ContextTab(props: ContextTabProps): JSX.Element {
             </Show>
           </span>
         </SettingRow>
-        <SettingRow label="工作备忘" divider>
+        <SettingRow label={bi("Work notes", "工作备忘")} divider>
           <span class="font-mono text-[12px] font-medium text-title tabular-nums">
             {sessionMeta()?.ledgerCount ?? 0}
           </span>
         </SettingRow>
-        <SettingRow label="变更文件" divider>
+        <SettingRow label={bi("Changed files", "变更文件")} divider>
           <span class="font-mono text-[12px] font-medium text-title tabular-nums">
             {props.changedFiles}
           </span>
         </SettingRow>
-        <SettingRow label="消息数" divider>
+        <SettingRow label={bi("Messages", "消息数")} divider>
           <span class="font-mono text-[12px] font-medium text-title tabular-nums">
             {activeSession()?.messages().length ?? 0}
           </span>
         </SettingRow>
-        <SettingRow label="缓存命中率" divider>
+        <SettingRow label={bi("Cache hit rate", "缓存命中率")} divider>
           <span
             class={`font-mono text-[12px] font-medium tabular-nums ${
               sessionUsage() ? 'text-ok' : 'text-muted'
@@ -496,7 +491,7 @@ export function ContextTab(props: ContextTabProps): JSX.Element {
         </SettingRow>
         <Show when={activeTurnUsage()}>
           {(turn) => (
-            <SettingRow label="本轮用量" divider>
+            <SettingRow label={bi("Turn usage", "本轮用量")} divider>
               <span class="font-mono text-[11px] text-muted tabular-nums">
                 {formatLastUsageLine(turn())}
               </span>
@@ -505,19 +500,19 @@ export function ContextTab(props: ContextTabProps): JSX.Element {
         </Show>
       </SettingCard>
 
-      <SettingCard title="提示词缓存" testID="context-cache-card">
-        <SettingRow label="状态">
+      <SettingCard title={bi("Prompt cache", "提示词缓存")} testID="context-cache-card">
+        <SettingRow label={bi("Status", "状态")}>
           <Badge label={promptCache().statusLabel} tone={promptCache().badgeTone} />
         </SettingRow>
-        <SettingRow label="剩余 TTL" divider>
+        <SettingRow label={bi("Remaining TTL", "剩余 TTL")} divider>
           <span class="font-mono text-[12px] font-medium text-title tabular-nums">
             {promptCache().remainingLabel}
           </span>
         </SettingRow>
-        <SettingRow label="空闲保活" divider>
+        <SettingRow label={bi("Idle keepalive", "空闲保活")} divider>
           <span class="text-[12px] text-ink tabular-nums">{keepaliveLabel()}</span>
         </SettingRow>
-        <SettingRow label="当前模型" divider>
+        <SettingRow label={bi("Current model", "当前模型")} divider>
           <span class="font-mono text-[11px] text-ink">{activeModelSummary()}</span>
         </SettingRow>
       </SettingCard>
@@ -526,10 +521,10 @@ export function ContextTab(props: ContextTabProps): JSX.Element {
 
       <Show when={health()}>
         {(h) => (
-          <SettingCard title="服务与磁盘" testID="context-health-card">
-            <SettingRow label="热更新">
+          <SettingCard title={bi("Service and disk", "服务与磁盘")} testID="context-health-card">
+            <SettingRow label={bi("Hot update", "热更新")}>
               <Badge
-                label={healthHotReady() ? '就绪' : h().hot_draining ? '切换中' : '等待中'}
+                label={healthHotReady() ? bi("Ready", "就绪") : h().hot_draining ? bi("Switching", "切换中") : bi("Waiting", "等待中")}
                 tone={healthHotReady() ? 'ok' : 'attn'}
               />
             </SettingRow>
@@ -559,8 +554,8 @@ export function ContextTab(props: ContextTabProps): JSX.Element {
                 const meta = (): string => {
                   const free = formatByteSize(vol.free_bytes)
                   return vol.total_bytes > 0
-                    ? `${free} 可用 / ${formatByteSize(vol.total_bytes)}`
-                    : `${free} 可用`
+                    ? bi(`${free} available / ${formatByteSize(vol.total_bytes)}`, `${free} 可用 / ${formatByteSize(vol.total_bytes)}`)
+                    : bi(`${free} available`, `${free} 可用`)
                 }
                 return (
                   <SettingRow label={formatVolumeLabel(vol)} meta={meta()} divider>
@@ -583,7 +578,7 @@ export function ContextTab(props: ContextTabProps): JSX.Element {
             </Show>
             <Show when={healthSchemaCommit()}>
               {(ver) => (
-                <SettingRow label="版本" divider>
+                <SettingRow label={bi("Version", "版本")} divider>
                   <span class="font-mono text-[11px] text-muted tabular-nums">{ver()}</span>
                 </SettingRow>
               )}

@@ -1,3 +1,4 @@
+import { bi } from './i18n.ts'
 /**
  * CSP-compliant local wallpaper persistence & image compression.
  *
@@ -103,7 +104,14 @@ export function isIndexedDbAvailable(): boolean {
 function openWallpaperDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     if (!isIndexedDbAvailable()) {
-      reject(new Error('当前环境不支持 IndexedDB 本地图片存储'))
+      reject(
+        new Error(
+          bi(
+            'IndexedDB local image storage is unavailable in this environment',
+            '当前环境不支持 IndexedDB 本地图片存储',
+          ),
+        ),
+      )
       return
     }
     const req = indexedDB.open(DB_NAME, DB_VERSION)
@@ -114,7 +122,10 @@ function openWallpaperDb(): Promise<IDBDatabase> {
       }
     }
     req.onsuccess = () => resolve(req.result)
-    req.onerror = () => reject(req.error ?? new Error('打开本地图片存储失败'))
+    req.onerror = () =>
+      reject(
+        req.error ?? new Error(bi('Could not open local image storage', '打开本地图片存储失败')),
+      )
   })
 }
 
@@ -125,7 +136,8 @@ export async function saveWallpaperBlob(blob: Blob): Promise<void> {
       const tx = db.transaction(STORE_NAME, 'readwrite')
       tx.objectStore(STORE_NAME).put(blob, ACTIVE_KEY)
       tx.oncomplete = () => resolve()
-      tx.onerror = () => reject(tx.error ?? new Error('写入背景图片失败'))
+      tx.onerror = () =>
+        reject(tx.error ?? new Error(bi('Could not write wallpaper image', '写入背景图片失败')))
     })
   } finally {
     db.close()
@@ -148,7 +160,8 @@ export async function loadWallpaperBlob(): Promise<Blob | null> {
         const res = req.result
         resolve(res instanceof Blob ? res : null)
       }
-      req.onerror = () => reject(req.error ?? new Error('读取背景图片失败'))
+      req.onerror = () =>
+        reject(req.error ?? new Error(bi('Could not read wallpaper image', '读取背景图片失败')))
     })
   } catch {
     return null
@@ -170,7 +183,8 @@ export async function clearWallpaperBlob(): Promise<void> {
       const tx = db.transaction(STORE_NAME, 'readwrite')
       tx.objectStore(STORE_NAME).delete(ACTIVE_KEY)
       tx.oncomplete = () => resolve()
-      tx.onerror = () => reject(tx.error ?? new Error('清除背景图片失败'))
+      tx.onerror = () =>
+        reject(tx.error ?? new Error(bi('Could not clear wallpaper image', '清除背景图片失败')))
     })
   } finally {
     db.close()
@@ -195,7 +209,14 @@ function loadHtmlImage(file: File): Promise<{
     img.onload = () => resolve({ img, cleanup: () => URL.revokeObjectURL(objectUrl) })
     img.onerror = () => {
       URL.revokeObjectURL(objectUrl)
-      reject(new Error('无法解析该图片文件，请选择有效的 PNG / JPG / WebP 图片'))
+      reject(
+        new Error(
+          bi(
+            'Could not decode the image. Choose a valid PNG, JPG or WebP image.',
+            '无法解析该图片文件，请选择有效的 PNG / JPG / WebP 图片',
+          ),
+        ),
+      )
     }
     img.src = objectUrl
   })
@@ -217,10 +238,20 @@ function canvasToBlob(
  */
 export async function prepareWallpaperFile(file: File): Promise<PreparedWallpaper> {
   if (!file.type.startsWith('image/')) {
-    throw new Error('仅支持图片文件（PNG / JPG / WebP / GIF）')
+    throw new Error(
+      bi(
+        'Only image files are supported (PNG / JPG / WebP / GIF)',
+        '仅支持图片文件（PNG / JPG / WebP / GIF）',
+      ),
+    )
   }
   if (file.size > MAX_RAW_BYTES) {
-    throw new Error('图片体积超过 25 MB 上限，请选择更小的图片')
+    throw new Error(
+      bi(
+        'Image exceeds the 25 MB limit. Choose a smaller image.',
+        '图片体积超过 25 MB 上限，请选择更小的图片',
+      ),
+    )
   }
 
   const { img, cleanup } = await loadHtmlImage(file)

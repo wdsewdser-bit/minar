@@ -1,7 +1,9 @@
-import { createSignal } from 'solid-js'
+import { createSignal, Show } from 'solid-js'
 import { render } from 'solid-js/web'
 import '../../styles/app.css'
 import { SettingsView } from '../../components/SettingsView.tsx'
+import { Sidebar } from '../../components/Sidebar.tsx'
+import { language } from '../../theme/i18n.ts'
 import { createThemeController, ThemeProvider } from '../../theme/useTheme.tsx'
 import type { MinarController } from '../../kernel/store.ts'
 import type { SettingsSection } from '../../components/settings/types.ts'
@@ -16,6 +18,13 @@ const mcp={config:{servers:{'mock-test-server-with-long-name':{command:'node',ar
 const keepalive={enabled:true,max_idle_keepalives:1,subagent_max_idle_keepalives:1,min_prefix_tokens:1,max_consecutive_failures:1,max_rate_limit_percent:90,providers:{},models:{},provider_max_idle_keepalives:{},model_max_idle_keepalives:{}}
 const calls:unknown[]=[]
 const controller = {store:{connection:()=>({status:'connected',device:{id:'mock-device',scopes:['read','manage','send']},advertisedMethods:['features.set','tier.set','decision.get','decision.set','decision.key.delete'],unsupportedMethods:{}}),tiers:()=>['low','med','high','xhigh'].map(tier=>({tier,primary:model})),availableModels:()=>[model],activeSessionId:()=>null,features,activePreset:()=>null,dispatch:()=>{}},canCall:()=>true,canManage:()=>true,providers:()=>[provider],systemHealth:()=>null,automations:()=>[],refreshAutomations:async()=>({automations:[]}),saveFeatures:async params=>{calls.push(params);setFeatures({...features(),...params.patch})},globalContextWindow:()=>256000,globalMaxOutputTokens:()=>131072,ultraDefaultTiers:()=>({main:'high',lead:'med',one_shot:'low',resident:'med',review:'high'}),listModels:async()=>({items:[model],provider_windows:{}}),listProjectTiers:async()=>[],saveTier:async()=>{},setModelEnabled:async()=>{},setProviderContextWindow:async()=>{},refreshProviders:async()=>{},refreshUsage:async()=>{},checkProvider:async()=>{},saveProvider:async()=>{},deleteProvider:async()=>({deleted:true}),accountAction:async (method)=>({auto_rotate:true,login_state:'idle',accounts:method.startsWith('chatgpt')?[{key:'fake1',email:'mock1@example.invalid',display_name:'Mock account one with long display name',active:true,space_type:'team',cooldown_until:null,cooldown_estimated:false,quota:{windows:[]}},{key:'fake2',email:'mock2@example.invalid',display_name:'Mock account two',active:false,space_type:'team',cooldown_until:null,cooldown_estimated:false,quota:{windows:[]}}]:[]}),loadClaudeChannel:async()=> 'sdk',saveClaudeChannel:async x=>x,loadDecision:async()=>decision,saveDecision:async()=>decision,deleteDecisionKey:async()=>decision,loadCacheKeepalive:async()=>keepalive,saveCacheKeepalive:async x=>x,loadQuotaAutomation:async()=>({enabled:true,threshold_percent:90,credits_fallback:false}),saveQuotaAutomation:async x=>x,loadMcp:async()=>mcp,saveMcp:async config=>({config,runtime}),reconnectMcp:async()=>mcp,createPair:async()=>({code:'ABCD1234',pair_url:null,phone_entry_ready:false,expires_at_ms:Date.now()+120000}),listDevices:async()=>[],revokeDevice:async()=>{},logout:async()=>{},sending:()=>false} as unknown as MinarController
+const [sidebar,setSidebar]=createSignal(false)
+const [active,setActive]=createSignal('manual')
+const now=Date.now()
+const sessions={manual:{session_id:'manual',title:'Manual conversation',workspacePath:'D:/mock',pendingCount:0,activeRunId:null,subagentCount:0,lastActivityAtMs:now},auto:{session_id:'auto',title:'Automatic task',origin:'automation',workspacePath:'D:/mock',pendingCount:0,activeRunId:null,subagentCount:1,lastActivityAtMs:now},makefun:{session_id:'makefun',title:'Contest automation',origin:'auto_makefun',workspacePath:'D:/mock',pendingCount:1,activeRunId:'mock-run',subagentCount:2,lastActivityAtMs:now}}
+Object.assign(controller.store,{orderedSessionIds:()=>['manual','auto','makefun'],archivedSessionIds:()=>[],activeSessionId:()=>sidebar()?active():null,session:id=>({meta:()=>sessions[id]}),quotaBuckets:()=>[{quota_bucket_id:'mock-claude',label:'Claude',windows:[],unavailable_reason:'The quota of the subscription is not known yet; it is read after a Claude turn'}]})
+Object.assign(controller,{recoveryPaused:()=>false,approvalBadgeText:()=>null,selectSession:async id=>setActive(id),forkSession:async()=>{},deleteSession:async()=>{},updateSession:async()=>{}})
 const theme=createThemeController({initialPalette:'chatgpt',initialMode:'dark',persist:false})
-Object.assign(window,{mockSection:setSection,mockCalls:calls,mockTheme:theme})
-render(()=><ThemeProvider controller={theme}><div class="flex h-full min-w-0 flex-col overflow-hidden"><SettingsView controller={controller} section={section()} onSection={setSection} isNarrow /></div></ThemeProvider>, document.getElementById('root')!)
+document.documentElement.lang=language==='zh'?'zh-CN':'en'
+Object.assign(window,{mockSection:setSection,mockCalls:calls,mockTheme:theme,mockSidebar:setSidebar,mockLocale:language})
+render(()=><ThemeProvider controller={theme}><div class="flex h-full min-w-0 flex-col overflow-hidden"><Show when={sidebar()} fallback={<SettingsView controller={controller} section={section()} onSection={setSection} isNarrow />}><Sidebar controller={controller} drawer /></Show></div></ThemeProvider>, document.getElementById('root')!)

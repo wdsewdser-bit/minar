@@ -1,3 +1,4 @@
+import { bi } from './i18n.ts'
 /**
  * Minar NSH visual design tokens — pure TypeScript with zero NSH runtime imports
  * so both Node contrast tests (`node --test`) and NSH TSX components can import
@@ -23,14 +24,14 @@ export const PALETTES = [
 ] as const
 
 export const MODES = [
-  { id: 'system', name: '跟随系统' },
-  { id: 'light', name: '浅色' },
-  { id: 'dark', name: '深色' },
+  { id: 'system', name: bi('Same as the system', '跟随系统') },
+  { id: 'light', name: bi('Light', '浅色') },
+  { id: 'dark', name: bi('Dark', '深色') },
 ] as const
 
 export const PROSE_FONTS = [
-  { id: 'serif', name: '衬线' },
-  { id: 'sans', name: '无衬线' },
+  { id: 'serif', name: bi('Serif', '衬线') },
+  { id: 'sans', name: bi('Sans-serif', '无衬线') },
 ] as const
 
 export type PaletteId = (typeof PALETTES)[number]['id']

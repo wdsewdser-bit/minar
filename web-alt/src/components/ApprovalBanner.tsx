@@ -3,6 +3,7 @@ import type { MinarController } from '../kernel/store.ts'
 import { explainError } from '../protocol/lib/errors.ts'
 import type { PendingPermission, PermissionDecision, PermissionRule } from '../protocol/types.ts'
 import { permissionActionLabelZh } from '../theme/copy.ts'
+import { bi } from '../theme/i18n.ts'
 import { Icon } from './Icon.tsx'
 
 const EMPTY_PERMISSIONS: readonly PendingPermission[] = []
@@ -88,7 +89,10 @@ export function ApprovalBanner(props: ApprovalBannerProps): JSX.Element {
               </div>
               <Show when={pendingItems().length > 1}>
                 <span class="shrink-0 text-[11px] font-medium text-attn-text tabular-nums">
-                  {`还有 ${pendingItems().length - 1} 项待确认`}
+                  {bi(
+                    `${pendingItems().length - 1} more requests awaiting approval`,
+                    `还有 ${pendingItems().length - 1} 项待确认`,
+                  )}
                 </span>
               </Show>
             </div>
@@ -103,7 +107,7 @@ export function ApprovalBanner(props: ApprovalBannerProps): JSX.Element {
 
             <div class="flex flex-wrap items-center justify-end gap-1.5">
               <Show when={isSubmitting()}>
-                <span class="mr-1 text-[12px] text-attn-text">提交中…</span>
+                <span class="mr-1 text-[12px] text-attn-text">{bi('Submitting…', '提交中…')}</span>
               </Show>
 
               <button
@@ -113,7 +117,7 @@ export function ApprovalBanner(props: ApprovalBannerProps): JSX.Element {
                 onClick={() => void handleReply(perm(), 'reject')}
                 class="inline-flex h-7 cursor-pointer items-center rounded-[var(--ui-radius-cta)] border border-attn-border px-2.5 text-[12px] font-medium text-title transition-colors hover:bg-attn/12 disabled:opacity-45"
               >
-                拒绝
+                {bi('Deny', '拒绝')}
               </button>
 
               <Show when={perm().suggested_rule}>
@@ -126,7 +130,10 @@ export function ApprovalBanner(props: ApprovalBannerProps): JSX.Element {
                     class="inline-flex h-7 max-w-[260px] cursor-pointer items-center truncate rounded-[var(--ui-radius-cta)] border border-attn-border px-2.5 text-[12px] font-medium text-attn-text transition-colors hover:bg-attn/12 disabled:opacity-45"
                   >
                     <span class="truncate">
-                      {`始终允许：${formatSuggestedRuleLabel(rule(), perm().action)}`}
+                      {bi(
+                        `Always allow: ${formatSuggestedRuleLabel(rule(), perm().action)}`,
+                        `始终允许：${formatSuggestedRuleLabel(rule(), perm().action)}`,
+                      )}
                     </span>
                   </button>
                 )}
@@ -140,7 +147,7 @@ export function ApprovalBanner(props: ApprovalBannerProps): JSX.Element {
                   onClick={() => void handleReply(perm(), 'always')}
                   class="inline-flex h-7 cursor-pointer items-center rounded-[var(--ui-radius-cta)] border border-attn-border px-2.5 text-[12px] font-medium text-attn-text transition-colors hover:bg-attn/12 disabled:opacity-45"
                 >
-                  始终允许此类
+                  {bi('Always allow this kind', '始终允许此类')}
                 </button>
               </Show>
 
@@ -151,7 +158,7 @@ export function ApprovalBanner(props: ApprovalBannerProps): JSX.Element {
                 onClick={() => void handleReply(perm(), 'once')}
                 class="inline-flex h-7 cursor-pointer items-center rounded-[var(--ui-radius-cta)] bg-solid px-3 text-[12px] font-medium text-on-solid shadow-control transition-colors hover:bg-solid-hover active:bg-solid-press disabled:opacity-45"
               >
-                仅本次允许
+                {bi('Allow once', '仅本次允许')}
               </button>
             </div>
           </div>

@@ -1,3 +1,4 @@
+import { bi } from '../../theme/i18n.ts'
 import { createEffect, createMemo, createSignal, For, type JSX, Show, untrack } from 'solid-js'
 import type { MinarController } from '../../kernel/store.ts'
 import type { LedgerNote, PinnedItem } from '../../protocol/types.ts'
@@ -29,35 +30,35 @@ export interface LedgerTabProps {
 }
 
 const NOTE_KIND_OPTIONS: readonly SelectOption<LedgerNoteKind>[] = [
-  { value: 'constraint', label: '规则' },
-  { value: 'progress', label: '进度' },
-  { value: 'decision', label: '决策' },
-  { value: 'reasoning', label: '说明' },
+  { value: 'constraint', label: bi("Constraint", "规则") },
+  { value: 'progress', label: bi("Progress", "进度") },
+  { value: 'decision', label: bi("Decision", "决策") },
+  { value: 'reasoning', label: bi("Rationale", "说明") },
 ]
 
 const KIND_LABELS: Readonly<Record<string, string>> = {
-  constraint: '规则',
-  progress: '进度',
-  decision: '决策',
-  reasoning: '说明',
+  constraint: bi("Constraint", "规则"),
+  progress: bi("Progress", "进度"),
+  decision: bi("Decision", "决策"),
+  reasoning: bi("Rationale", "说明"),
 }
 
 const PIN_KIND_LABELS: Readonly<Record<PinnedItem['target_kind'], string>> = {
-  message: '消息',
-  file_slice: '文件',
-  note: '条目',
+  message: bi("Message", "消息"),
+  file_slice: bi("File", "文件"),
+  note: bi("Entry", "条目"),
 }
 
 const LEDGER_STATUS_LABELS: Readonly<Record<string, string>> = {
-  in_progress: '进行中',
-  active: '进行中',
-  blocked: '阻塞',
-  unverified_evidence: '待核验',
-  todo: '待办',
-  done: '已完成',
-  completed: '已完成',
-  superseded: '已替换',
-  revoked: '已撤销',
+  in_progress: bi("In progress", "进行中"),
+  active: bi("In progress", "进行中"),
+  blocked: bi("Blocked", "阻塞"),
+  unverified_evidence: bi("Evidence unverified", "待核验"),
+  todo: bi("To do", "待办"),
+  done: bi("Completed", "已完成"),
+  completed: bi("Completed", "已完成"),
+  superseded: bi("Replaced", "已替换"),
+  revoked: bi("Revoked", "已撤销"),
 }
 
 function ledgerStatusTone(status: string): BadgeTone {
@@ -81,14 +82,14 @@ function parseTowerDigest(raw: unknown): TowerDigestView | null {
   if (!isRecord(raw)) return null
   const summary = typeof raw.core_ledger_summary === 'string' ? raw.core_ledger_summary.trim() : ''
   const stats: { readonly label: string; readonly value: string }[] = []
-  if (typeof raw.epoch_no === 'number') stats.push({ label: '纪元', value: `#${raw.epoch_no}` })
+  if (typeof raw.epoch_no === 'number') stats.push({ label: bi("Epoch", "纪元"), value: `#${raw.epoch_no}` })
   if (Array.isArray(raw.chapter_cards))
-    stats.push({ label: '章节', value: String(raw.chapter_cards.length) })
+    stats.push({ label: bi("Chapter", "章节"), value: String(raw.chapter_cards.length) })
   if (Array.isArray(raw.hot_files))
-    stats.push({ label: '热文件', value: String(raw.hot_files.length) })
-  if (Array.isArray(raw.notes)) stats.push({ label: '条目', value: String(raw.notes.length) })
+    stats.push({ label: bi("Hot files", "热文件"), value: String(raw.hot_files.length) })
+  if (Array.isArray(raw.notes)) stats.push({ label: bi("Entry", "条目"), value: String(raw.notes.length) })
   if (Array.isArray(raw.pinned_items))
-    stats.push({ label: '置顶', value: String(raw.pinned_items.length) })
+    stats.push({ label: bi("Pinned", "置顶"), value: String(raw.pinned_items.length) })
   if (!summary && stats.length === 0) return null
   return { summary, stats }
 }
@@ -103,23 +104,23 @@ interface EvidencePreview {
 }
 
 function parseEvidenceResponse(raw: unknown, noteId: string, seq: string): EvidencePreview {
-  const invalid: EvidencePreview = { noteId, seq, loading: false, title: '无法验证该引用' }
+  const invalid: EvidencePreview = { noteId, seq, loading: false, title: bi("Unable to verify this citation", "无法验证该引用") }
   if (!isRecord(raw) || raw.seq !== seq) return invalid
-  if (raw.status === 'missing') return { noteId, seq, loading: false, title: '未找到原始记录' }
-  if (raw.status === 'evicted') return { noteId, seq, loading: false, title: '原始内容已清理' }
+  if (raw.status === 'missing') return { noteId, seq, loading: false, title: bi("Original record not found", "未找到原始记录") }
+  if (raw.status === 'evicted') return { noteId, seq, loading: false, title: bi("Original content has been pruned", "原始内容已清理") }
   if (raw.status === 'unsupported')
-    return { noteId, seq, loading: false, title: '此记录无可预览内容' }
+    return { noteId, seq, loading: false, title: bi("No preview content for this record", "此记录无可预览内容") }
   if (raw.status !== 'available' || typeof raw.at_ms !== 'number') return invalid
 
   const metaParts = [formatClockTime(raw.at_ms)]
-  if (raw.archived === true) metaParts.push('已折叠')
+  if (raw.archived === true) metaParts.push(bi("Collapsed", "已折叠"))
   if (raw.kind === 'tool') {
     const toolName = typeof raw.tool_name === 'string' ? raw.tool_name : 'tool'
     return {
       noteId,
       seq,
       loading: false,
-      title: `工具回执：${toolName}`,
+      title: bi(`Tool receipt: ${toolName}`, `工具回执：${toolName}`),
       meta: metaParts.join('  '),
     }
   }
@@ -132,7 +133,7 @@ function parseEvidenceResponse(raw: unknown, noteId: string, seq: string): Evide
       noteId,
       seq,
       loading: false,
-      title: raw.kind === 'user' ? '用户消息' : '助手回复',
+      title: raw.kind === 'user' ? bi("User message", "用户消息") : bi("Assistant response", "助手回复"),
       meta: metaParts.join('  '),
       text: raw.text.trim(),
     }
@@ -268,7 +269,7 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
       return
     }
     const ticket = ++evidenceGen
-    setEvidence({ noteId, seq, loading: true, title: '读取中…' })
+    setEvidence({ noteId, seq, loading: true, title: bi("Loading…", "读取中…") })
     try {
       const raw = await props.controller.readLedgerEvidence({
         session_id: sid,
@@ -288,7 +289,7 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
     if (item.target_kind === 'message' && sess) {
       const msg = sess.messages().find((m) => m.message_id === item.target_id)
       if (msg?.text)
-        return `${msg.role === 'user' ? '你：' : '助手：'}${msg.text.replace(/\s+/g, ' ').trim()}`
+        return bi(`${msg.role === 'user' ? bi("You: ","你：") : bi("Assistant: ","助手：")}${msg.text.replace(/\s+/g, ' ').trim()}`, `${msg.role === 'user' ? bi("You: ","你：") : bi("Assistant: ","助手：")}${msg.text.replace(/\s+/g, ' ').trim()}`)
     }
     return item.target_id
   }
@@ -311,7 +312,7 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
           <div class="flex min-w-0 flex-1 items-center gap-1.5">
             <Badge label={KIND_LABELS[note.kind] ?? note.kind} />
             <Show when={note.evidence_status}>
-              <Badge label="证据待确认" tone="attn" />
+              <Badge label={bi("Evidence unverified", "证据待确认")} tone="attn" />
             </Show>
             <Show when={parsed().title || note.task_key}>
               {(t) => <span class="truncate text-[13px] font-medium text-title">{t()}</span>}
@@ -319,7 +320,7 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
           </div>
           <div class="flex shrink-0 items-center gap-1">
             <Show when={note.is_pinned}>
-              <Badge label="置顶" tone="attn" />
+              <Badge label={bi("Pin", "置顶")} tone="attn" />
             </Show>
             <Show when={effectiveStatus()}>
               <Badge
@@ -335,7 +336,7 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
         </div>
 
         <Show when={parsed().nextStep && !isClosedLedgerStatus(effectiveStatus())}>
-          {(step) => <div class="text-[11px] text-muted">{`下一步：${step()}`}</div>}
+          {(step) => <div class="text-[11px] text-muted">{bi(`Next step: ${step()}`, `下一步：${step()}`)}</div>}
         </Show>
 
         <Show when={parsed().anchors.length > 0}>
@@ -392,8 +393,8 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
               size="sm"
               surface="paper"
               active={note.is_pinned}
-              tooltip={note.is_pinned ? '取消置顶' : '置顶'}
-              accessibilityLabel={note.is_pinned ? '取消置顶' : '置顶'}
+              tooltip={note.is_pinned ? bi("Unpin", "取消置顶") : bi("Pinned", "置顶")}
+              accessibilityLabel={note.is_pinned ? bi("Unpin", "取消置顶") : bi("Pinned", "置顶")}
               disabled={busyNoteId() !== null}
               onPress={() => {
                 const sid = activeSessionId()
@@ -410,8 +411,8 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
               iconName="check"
               size="sm"
               surface="paper"
-              tooltip="标记完成"
-              accessibilityLabel="标记完成"
+              tooltip={bi("Mark complete", "标记完成")}
+              accessibilityLabel={bi("Mark complete", "标记完成")}
               disabled={busyNoteId() !== null}
               onPress={() => {
                 const sid = activeSessionId()
@@ -435,8 +436,8 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
               iconName="trash"
               size="sm"
               surface="paper"
-              tooltip="删除备忘"
-              accessibilityLabel="删除备忘"
+              tooltip={bi("Delete note", "删除备忘")}
+              accessibilityLabel={bi("Delete note", "删除备忘")}
               disabled={busyNoteId() !== null}
               onPress={() => {
                 const sid = activeSessionId()
@@ -475,31 +476,31 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
             tone={ledgerStatusTone(p.card.status)}
           />
         </span>
-        <span class="ml-1.5 font-mono text-[10px] text-muted">{p.card.history.length + 1} 条</span>
+        <span class="ml-1.5 font-mono text-[10px] text-muted">{p.card.history.length + 1} {bi(" entries", "条")}</span>
       </summary>
       <div class="mt-1 text-[10px] text-muted font-mono">{p.card.id}</div>
       {renderNote(p.card.latest)}
       <Show when={p.card.standing}>
         <details class="border-t border-line py-2 text-[11px]">
-          <summary class="cursor-pointer font-medium text-muted">持续规则</summary>
+          <summary class="cursor-pointer font-medium text-muted">{bi("Standing rules", "持续规则")}</summary>
           <div class="mt-1 whitespace-pre-wrap text-ink">{p.card.standing}</div>
         </details>
       </Show>
       <Show when={p.card.workStyle}>
         <details class="border-t border-line py-2 text-[11px]">
-          <summary class="cursor-pointer font-medium text-muted">工作方式</summary>
+          <summary class="cursor-pointer font-medium text-muted">{bi("Work style", "工作方式")}</summary>
           <div class="mt-1 whitespace-pre-wrap text-ink">{p.card.workStyle}</div>
         </details>
       </Show>
       <Show when={p.card.decisions.length}>
         <div class="border-t border-line pt-2">
-          <div class="text-[11px] text-muted font-medium">早期决策</div>
+          <div class="text-[11px] text-muted font-medium">{bi("Earlier decisions", "早期决策")}</div>
           <For each={p.card.decisions}>{(note, index) => renderNote(note, index(), true)}</For>
         </div>
       </Show>
       <Show when={p.card.flagged.length}>
         <div class="border-t border-line pt-2">
-          <div class="text-[11px] text-muted font-medium">置顶或待核实</div>
+          <div class="text-[11px] text-muted font-medium">{bi("Pinned or unverified", "置顶或待核实")}</div>
           <For each={p.card.flagged}>{(note, index) => renderNote(note, index(), true)}</For>
         </div>
       </Show>
@@ -508,7 +509,7 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
           class="border-t border-line py-2 text-[11px]"
           data-testid={`ledger-history-${p.card.id}`}
         >
-          <summary class="cursor-pointer font-medium text-muted">{`历史记录 ${p.card.history.length}`}</summary>
+          <summary class="cursor-pointer font-medium text-muted">{bi(`History ${p.card.history.length}`, `历史记录 ${p.card.history.length}`)}</summary>
           <For each={p.card.history}>{(note, index) => renderNote(note, index(), true)}</For>
         </details>
       </Show>
@@ -521,7 +522,7 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
         <div class="flex justify-end">
           <Btn
             iconName="plus"
-            label="新增备忘"
+            label={bi("New note", "新增备忘")}
             size="sm"
             variant="ghost"
             surface="paper"
@@ -550,15 +551,15 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
               size="sm"
               minMenuWidth={120}
               testID="ledger-kind-select"
-              accessibilityLabel="条目类型"
+              accessibilityLabel={bi("Entry type", "条目类型")}
             />
             <div class="flex items-center gap-1.5 text-[12px] text-muted">
-              <span>置顶</span>
+              <span>{bi("Pin", "置顶")}</span>
               <ToggleSwitch
                 checked={draftPinned()}
                 onChange={setDraftPinned}
                 testID="ledger-draft-pin"
-                accessibilityLabel="置顶该条目"
+                accessibilityLabel={bi("Pin this entry", "置顶该条目")}
               />
             </div>
           </div>
@@ -567,21 +568,21 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
             rows={3}
             value={draftText()}
             onInput={(e) => setDraftText(e.currentTarget.value)}
-            placeholder="输入规则、进度或决策…"
+            placeholder={bi("Enter a constraint, progress update or decision…", "输入规则、进度或决策…")}
             data-testid="ledger-draft-input"
             class="w-full resize-y rounded-[8px] border border-edge bg-raised px-2.5 py-2 text-[13px] text-title placeholder:text-muted focus:border-accent"
           />
 
           <div class="flex justify-end gap-1.5">
             <Btn
-              label="取消"
+              label={bi("Cancel", "取消")}
               size="sm"
               variant="ghost"
               surface="paper"
               onPress={() => setFormOpen(false)}
             />
             <Btn
-              label={saving() ? '保存中…' : '保存'}
+              label={saving() ? bi("Saving…", "保存中…") : bi("Save", "保存")}
               size="sm"
               variant="solid"
               disabled={!draftText().trim() || saving() || !activeSessionId()}
@@ -594,7 +595,7 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
 
       <Show when={currentTower()}>
         {(tower) => (
-          <SettingCard title="上下文摘要" testID="ledger-tower-card">
+          <SettingCard title={bi("Context summary", "上下文摘要")} testID="ledger-tower-card">
             <Show when={tower().summary}>
               <div class="py-2.5 text-[12px] leading-[19px] text-ink select-text">
                 {tower().summary}
@@ -612,7 +613,7 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
       </Show>
 
       <Show when={pinnedItems().length > 0}>
-        <SettingCard title={`已置顶 ${pinnedItems().length}`} testID="ledger-pinned-card">
+        <SettingCard title={bi(`Pinned ${pinnedItems().length}`, `已置顶 ${pinnedItems().length}`)} testID="ledger-pinned-card">
           <For each={pinnedItems()}>
             {(item, idx) => (
               <SettingRow
@@ -626,8 +627,8 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
                     size="sm"
                     surface="paper"
                     active
-                    tooltip="取消置顶"
-                    accessibilityLabel="取消置顶"
+                    tooltip={bi("Unpin", "取消置顶")}
+                    accessibilityLabel={bi("Unpin", "取消置顶")}
                     disabled={busyNoteId() !== null}
                     testID={`unpin-${item.target_id}`}
                     onPress={() => {
@@ -647,10 +648,10 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
       </Show>
 
       <Show when={groupedNotes().open.length || groupedNotes().closed.length}>
-        <SettingCard title="任务账本">
+        <SettingCard title={bi("Task ledger", "任务账本")}>
           <div class="flex flex-col gap-2 py-2">
             <Show when={groupedNotes().open.length}>
-              <div class="text-[11px] font-medium text-muted">{`未完成任务 ${groupedNotes().open.length}`}</div>
+              <div class="text-[11px] font-medium text-muted">{bi(`Open tasks ${groupedNotes().open.length}`, `未完成任务 ${groupedNotes().open.length}`)}</div>
               <For each={openTaskIds()}>
                 {(id) => (
                   <Show when={taskById().get(id)}>
@@ -661,7 +662,7 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
             </Show>
             <Show when={groupedNotes().closed.length}>
               <details data-testid="ledger-closed-fold" class="border-t border-line pt-2">
-                <summary class="cursor-pointer text-[11px] font-medium text-muted">{`已关闭任务 ${groupedNotes().closed.length}`}</summary>
+                <summary class="cursor-pointer text-[11px] font-medium text-muted">{bi(`Closed tasks ${groupedNotes().closed.length}`, `已关闭任务 ${groupedNotes().closed.length}`)}</summary>
                 <div class="mt-2 flex flex-col gap-2">
                   <For each={closedTaskIds()}>
                     {(id) => (
@@ -677,7 +678,7 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
         </SettingCard>
       </Show>
       <Show when={groupedNotes().loose.length}>
-        <SettingCard title={`其他条目 ${groupedNotes().loose.length}`}>
+        <SettingCard title={bi(`Other entries ${groupedNotes().loose.length}`, `其他条目 ${groupedNotes().loose.length}`)}>
           <For each={groupedNotes().loose}>{(note, index) => renderNote(note, index())}</For>
         </SettingCard>
       </Show>
@@ -691,7 +692,7 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
           !towerLoading()
         }
       >
-        <EmptyNote label="暂无工作备忘" testID="ledger-empty" />
+        <EmptyNote label={bi("No work notes", "暂无工作备忘")} testID="ledger-empty" />
       </Show>
     </div>
   )

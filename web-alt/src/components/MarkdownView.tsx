@@ -1,3 +1,5 @@
+import { bi } from '../theme/i18n.ts'
+import { copyText } from '../../../web/src/lib/clipboard.ts'
 import type { Token, Tokens } from 'marked'
 import {
   type Accessor,
@@ -62,8 +64,7 @@ export function CodeBlock(props: CodeBlockProps): JSX.Element {
   })
 
   const handleCopy = (): void => {
-    void navigator.clipboard?.writeText(props.code).catch(() => undefined)
-    setCopied(true)
+    void copyText(props.code).then(ok=>setCopied(ok)).catch(()=>setCopied(false))
     if (copyTimer !== undefined) clearTimeout(copyTimer)
     copyTimer = setTimeout(() => setCopied(false), 1600)
   }
@@ -80,12 +81,12 @@ export function CodeBlock(props: CodeBlockProps): JSX.Element {
         <button
           type="button"
           data-testid="code-copy-btn"
-          aria-label="复制代码"
+          aria-label={bi("Copy code","复制代码")}
           onClick={handleCopy}
           class="inline-flex h-5 cursor-pointer items-center gap-1 rounded-[5px] px-1.5 text-[11px] text-muted transition-colors hover:bg-press-paper hover:text-title"
         >
           <Icon name={copied() ? 'check' : 'copy'} size={12} />
-          <span>{copied() ? '已复制' : '复制'}</span>
+          <span>{copied() ? bi('Copied','已复制') : bi('Copy','复制')}</span>
         </button>
       </div>
       <div class="overflow-x-auto px-3 py-2.5 font-mono text-[12.5px] leading-[1.58]">
@@ -140,8 +141,7 @@ function MathBlock(props: { readonly tex: string; readonly unclosed?: boolean })
   })
 
   const handleCopy = (): void => {
-    void navigator.clipboard?.writeText(props.tex).catch(() => undefined)
-    setCopied(true)
+    void copyText(props.tex).then(ok=>setCopied(ok)).catch(()=>setCopied(false))
     if (copyTimer !== undefined) clearTimeout(copyTimer)
     copyTimer = setTimeout(() => setCopied(false), 1600)
   }
@@ -166,12 +166,12 @@ function MathBlock(props: { readonly tex: string; readonly unclosed?: boolean })
         <button
           type="button"
           data-testid="math-copy-btn"
-          aria-label="复制 LaTeX 源码"
+          aria-label={bi("Copy LaTeX source","复制 LaTeX 源码")}
           onClick={handleCopy}
           class="absolute top-1.5 right-1.5 inline-flex h-6 cursor-pointer items-center gap-1 rounded-[5px] border border-line bg-raised px-1.5 text-[11px] text-muted opacity-0 shadow-control transition-opacity duration-150 group-hover/math:opacity-100 hover:text-title focus-visible:opacity-100"
         >
           <Icon name={copied() ? 'check' : 'copy'} size={11} />
-          <span>{copied() ? '已复制' : 'LaTeX'}</span>
+          <span>{copied() ? bi('Copied','已复制') : 'LaTeX'}</span>
         </button>
       </Show>
     </div>
@@ -287,7 +287,7 @@ function renderListItem(item: Tokens.ListItem): JSX.Element {
 
 function renderTableBlock(table: Tokens.Table): JSX.Element {
   return (
-    <div class="my-2.5 overflow-x-auto">
+    <div class="timeline-table-scroll my-2.5 overflow-x-auto">
       <table>
         <thead>
           <tr>

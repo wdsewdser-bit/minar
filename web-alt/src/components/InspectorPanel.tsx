@@ -1,3 +1,4 @@
+import { bi } from '../theme/i18n.ts'
 import { createEffect, createMemo, createSignal, For, type JSX, Show } from 'solid-js'
 import { buildSessionDiff, type SessionDiffModel } from '../kernel/diffPatch.ts'
 import type { MinarController } from '../kernel/store.ts'
@@ -122,11 +123,11 @@ export function InspectorPanel(props: InspectorPanelProps): JSX.Element {
 
   const refreshTooltip = (): string => {
     const labels: Readonly<Record<RefreshableTab, string>> = {
-      context: '刷新上下文',
-      jobs: '刷新后台任务',
-      agents: '刷新子代理',
-      ledger: '刷新工作备忘',
-      auto: '刷新定时任务',
+      context: bi('Refresh context', '刷新上下文'),
+      jobs: bi('Refresh background jobs', '刷新后台任务'),
+      agents: bi('Refresh subagents', '刷新子代理'),
+      ledger: bi('Refresh work notes', '刷新工作备忘'),
+      auto: bi('Refresh scheduled tasks', '刷新定时任务'),
     }
     const cur = refreshTab()
     return cur ? labels[cur] : ''
@@ -144,7 +145,7 @@ export function InspectorPanel(props: InspectorPanelProps): JSX.Element {
     >
       {/* Single 44px Toolbar: 1-Click Adaptive Icon-Pill Bar + Contextual Controls & Close */}
       <div class="minar-inspector-toolbar flex h-[44px] shrink-0 items-center justify-between gap-2 border-b border-line px-2.5">
-        <div role="tablist" aria-label="检查器视图" class="minar-inspector-tabs flex min-w-0 items-center gap-0.5">
+        <div role="tablist" aria-label={bi('Inspector views', '检查器视图')} class="minar-inspector-tabs flex min-w-0 items-center gap-0.5">
           <For each={INSPECTOR_TABS}>
             {(tab) => {
               const selected = (): boolean => currentTab() === tab.id
@@ -237,8 +238,8 @@ export function InspectorPanel(props: InspectorPanelProps): JSX.Element {
             iconName="close"
             surface="paper"
             size="sm"
-            tooltip="关闭检查器"
-            accessibilityLabel="关闭检查器"
+            tooltip={bi('Close inspector', '关闭检查器')}
+            accessibilityLabel={bi('Close inspector', '关闭检查器')}
             onPress={() => props.onClose?.()}
           />
         </div>
@@ -252,7 +253,7 @@ export function InspectorPanel(props: InspectorPanelProps): JSX.Element {
               when={diff().files.length > 0}
               fallback={
                 <div class="flex h-full items-center justify-center">
-                  <EmptyNote label="当前对话暂无文件变更" testID="diff-empty" />
+                  <EmptyNote label={bi('No file changes in this conversation', '当前对话暂无文件变更')} testID="diff-empty" />
                 </div>
               }
             >

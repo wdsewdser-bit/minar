@@ -1,6 +1,7 @@
 import { createEffect, createMemo, createSignal, For, type JSX, Show } from 'solid-js'
 import type { MinarController } from '../kernel/store.ts'
 import { COPY, INSPECTOR_VIEW_LABELS } from '../theme/copy.ts'
+import { bi } from '../theme/i18n.ts'
 import { MODES, PALETTES, PROSE_FONTS } from '../theme/tokens.ts'
 import { useTheme } from '../theme/useTheme.tsx'
 import { Icon } from './Icon.tsx'
@@ -71,7 +72,7 @@ function buildActionCommands(props: CommandPaletteProps): CommandEntryItem[] {
   if (props.onNewSession) {
     list.push({
       id: 'action:new-session',
-      group: '操作',
+      group: bi('an action', '操作'),
       label: COPY.newChat,
       hint: 'Ctrl+Shift+O',
       keywords: 'new create session chat 新建 对话 会话',
@@ -81,7 +82,7 @@ function buildActionCommands(props: CommandPaletteProps): CommandEntryItem[] {
   if (props.onForkSession || activeSid) {
     list.push({
       id: 'action:fork-session',
-      group: '操作',
+      group: bi('an action', '操作'),
       label: COPY.branchChat,
       keywords: 'fork branch clone session 创建分支 分支',
       run: () => {
@@ -93,7 +94,7 @@ function buildActionCommands(props: CommandPaletteProps): CommandEntryItem[] {
   if (props.onOpenHistorySearch) {
     list.push({
       id: 'action:history-search',
-      group: '操作',
+      group: bi('an action', '操作'),
       label: COPY.globalSearch,
       hint: 'Ctrl+Shift+F',
       keywords: 'search history find global 全局搜索 历史',
@@ -103,8 +104,8 @@ function buildActionCommands(props: CommandPaletteProps): CommandEntryItem[] {
   if (props.onToggleFind) {
     list.push({
       id: 'action:session-find',
-      group: '操作',
-      label: '页内查找',
+      group: bi('an action', '操作'),
+      label: bi('Find in chat', '页内查找'),
       hint: 'Ctrl+F',
       keywords: 'find search in session 页内查找 查找',
       run: props.onToggleFind,
@@ -113,7 +114,7 @@ function buildActionCommands(props: CommandPaletteProps): CommandEntryItem[] {
   if (props.onOpenApprovalInbox) {
     list.push({
       id: 'action:approval-inbox',
-      group: '操作',
+      group: bi('an action', '操作'),
       label: COPY.approvalQueue,
       hint: props.controller.approvalBadgeText() || undefined,
       keywords: 'approval permission inbox 待确认 审批',
@@ -123,8 +124,8 @@ function buildActionCommands(props: CommandPaletteProps): CommandEntryItem[] {
   if (props.onOpenSettings) {
     list.push({
       id: 'action:open-settings',
-      group: '操作',
-      label: '打开设置',
+      group: bi('an action', '操作'),
+      label: bi('Open settings', '打开设置'),
       keywords: 'settings preferences config 设置',
       run: props.onOpenSettings,
     })
@@ -132,24 +133,28 @@ function buildActionCommands(props: CommandPaletteProps): CommandEntryItem[] {
   list.push(
     {
       id: 'action:toggle-sidebar',
-      group: '操作',
-      label: props.sidebarOpen ? '收起侧栏' : '展开侧栏',
+      group: bi('an action', '操作'),
+      label: props.sidebarOpen
+        ? bi('Hide the sidebar', '收起侧栏')
+        : bi('Show the sidebar', '展开侧栏'),
       hint: 'Ctrl+B',
       keywords: 'sidebar 侧栏 导航',
       run: () => props.onToggleSidebar(),
     },
     {
       id: 'action:toggle-inspector',
-      group: '操作',
-      label: props.inspectorOpen ? '收起检查器' : '展开检查器',
+      group: bi('an action', '操作'),
+      label: props.inspectorOpen
+        ? bi('Close the inspector', '收起检查器')
+        : bi('Open inspector', '展开检查器'),
       hint: 'Ctrl+J',
       keywords: 'inspector diff 检查器 面板',
       run: () => props.onToggleInspector(),
     },
     {
       id: 'action:focus-composer',
-      group: '操作',
-      label: '聚焦输入框',
+      group: bi('an action', '操作'),
+      label: bi('Focus composer', '聚焦输入框'),
       hint: '/',
       keywords: 'composer input 输入 发送',
       run: () => props.onFocusComposer(),
@@ -166,8 +171,8 @@ function buildThemeCommands(theme: ReturnType<typeof useTheme>): CommandEntryIte
   for (const p of PALETTES) {
     list.push({
       id: `palette:${p.id}`,
-      group: '外观',
-      label: `切换视觉风格：${p.name}`,
+      group: bi('Appearance', '外观'),
+      label: bi(`Switch visual style: ${p.name}`, `切换视觉风格：${p.name}`),
       keywords: `appearance theme palette style 视觉风格 ${p.id} ${p.name}`,
       active: currentPalette === p.id,
       run: () => theme.setPalette(p.id),
@@ -176,8 +181,8 @@ function buildThemeCommands(theme: ReturnType<typeof useTheme>): CommandEntryIte
   for (const m of MODES) {
     list.push({
       id: `mode:${m.id}`,
-      group: '外观',
-      label: `切换外观模式：${m.name}`,
+      group: bi('Appearance', '外观'),
+      label: bi(`Switch appearance mode: ${m.name}`, `切换外观模式：${m.name}`),
       keywords: `appearance mode theme 外观模式 明暗 ${m.id} ${m.name}`,
       active: currentMode === m.id,
       run: () => theme.setMode(m.id),
@@ -186,8 +191,8 @@ function buildThemeCommands(theme: ReturnType<typeof useTheme>): CommandEntryIte
   for (const f of PROSE_FONTS) {
     list.push({
       id: `prose:${f.id}`,
-      group: '外观',
-      label: `切换正文排版：${f.name}`,
+      group: bi('Appearance', '外观'),
+      label: bi(`Switch prose typography: ${f.name}`, `切换正文排版：${f.name}`),
       keywords: `appearance font prose 正文排版 ${f.id} ${f.name}`,
       active: currentProseFont === f.id,
       run: () => theme.setProseFont(f.id),
@@ -203,13 +208,13 @@ function buildSessionCommands(controller: MinarController): CommandEntryItem[] {
     const title = meta.title || sid
     const hint =
       meta.pendingCount > 0
-        ? `待确认 ${meta.pendingCount}`
+        ? bi(`Awaiting approval ${meta.pendingCount}`, `待确认 ${meta.pendingCount}`)
         : meta.activeRunId
-          ? '运行中'
+          ? bi('Running', '运行中')
           : undefined
     return {
       id: `session:${sid}`,
-      group: '对话',
+      group: bi('Chat', '对话'),
       label: title,
       hint,
       keywords: `session chat 对话 ${title} ${sid} ${meta.workspacePath ?? ''}`,
@@ -288,7 +293,7 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element {
             ref={inputEl}
             type="text"
             data-testid="command-palette-input"
-            aria-label="输入命令"
+            aria-label={bi('Type command', '输入命令')}
             value={query()}
             onInput={(e) => {
               setQuery(e.currentTarget.value)
@@ -307,7 +312,10 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element {
                 runHighlighted()
               }
             }}
-            placeholder="跳转对话、切换外观或执行操作…"
+            placeholder={bi(
+              'Jump to a chat, switch appearance, or run an action…',
+              '跳转对话、切换外观或执行操作…',
+            )}
             class="h-9 min-w-0 flex-1 border-0 bg-transparent text-[14px] text-title placeholder:text-muted focus:outline-none"
           />
           <KbdHint keys={['Esc']} />
@@ -316,7 +324,11 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element {
         <div class="max-h-[360px] overflow-y-auto p-1.5">
           <Show
             when={filtered().length > 0}
-            fallback={<div class="py-6 text-center text-[13px] text-muted">没有匹配的命令</div>}
+            fallback={
+              <div class="py-6 text-center text-[13px] text-muted">
+                {bi('No matching commands', '没有匹配的命令')}
+              </div>
+            }
           >
             <div role="listbox" class="flex flex-col gap-0.5">
               <For each={filtered()}>

@@ -10,6 +10,7 @@ import {
   normalizeHexColor,
   parseCustomThemeJson,
 } from '../../theme/customTheme.ts'
+import { bi } from '../../theme/i18n.ts'
 import {
   type Appearance,
   getPaletteTokens,
@@ -33,13 +34,13 @@ import {
 import { errorMessage, formatBytes, type SettingsSectionProps } from './types.ts'
 
 const EDIT_SLOT_OPTIONS = [
-  { id: 'light', name: '浅色槽位' },
-  { id: 'dark', name: '深色槽位' },
+  { id: 'light', name: bi('Light variant', '浅色槽位') },
+  { id: 'dark', name: bi('Dark variant', '深色槽位') },
 ] as const
 
 const WALLPAPER_FIT_OPTIONS: readonly { readonly id: WallpaperFit; readonly name: string }[] = [
-  { id: 'cover', name: '铺满' },
-  { id: 'contain', name: '包含' },
+  { id: 'cover', name: bi('Cover', '铺满') },
+  { id: 'contain', name: bi('Contain', '包含') },
 ] as const
 
 function ColorLayerField(props: {
@@ -79,7 +80,10 @@ function ColorLayerField(props: {
         <div class="flex items-center gap-1.5">
           <span class="truncate text-[12.5px] font-medium text-title">{props.layer.label}</span>
           <Show when={props.isOverridden}>
-            <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" title="已自定义" />
+            <span
+              class="h-1.5 w-1.5 shrink-0 rounded-full bg-accent"
+              title={bi('Customized', '已自定义')}
+            />
           </Show>
         </div>
         <div class="truncate text-[11px] text-muted">{props.layer.hint}</div>
@@ -87,14 +91,14 @@ function ColorLayerField(props: {
 
       <div class="flex shrink-0 items-center gap-1.5">
         <label
-          title={`选择${props.layer.label}颜色`}
+          title={bi(`Choose ${props.layer.label} color`, `选择${props.layer.label}颜色`)}
           class="relative flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center overflow-hidden rounded-[6px] border border-edge"
           style={{ 'background-color': props.effectiveHex }}
         >
           <input
             type="color"
             data-testid={`custom-color-picker-${props.layer.key}`}
-            aria-label={`${props.layer.label}取色器`}
+            aria-label={bi(`${props.layer.label} color picker`, `${props.layer.label}取色器`)}
             value={props.effectiveHex}
             onInput={(e) => {
               const val = normalizeHexColor(e.currentTarget.value)
@@ -112,7 +116,7 @@ function ColorLayerField(props: {
           type="text"
           spellcheck={false}
           data-testid={`custom-color-input-${props.layer.key}`}
-          aria-label={`${props.layer.label}十六进制色值`}
+          aria-label={bi(`${props.layer.label} hex color`, `${props.layer.label}十六进制色值`)}
           value={draft()}
           onInput={(e) => {
             const raw = e.currentTarget.value
@@ -141,8 +145,14 @@ function ColorLayerField(props: {
               iconName="undo"
               size="sm"
               surface="raised"
-              tooltip={`恢复${props.layer.label}默认色`}
-              accessibilityLabel={`恢复${props.layer.label}默认色`}
+              tooltip={bi(
+                `Restore default ${props.layer.label} color`,
+                `恢复${props.layer.label}默认色`,
+              )}
+              accessibilityLabel={bi(
+                `Restore default ${props.layer.label} color`,
+                `恢复${props.layer.label}默认色`,
+              )}
               testID={`custom-color-reset-${props.layer.key}`}
               onPress={() => props.onCommit(null)}
             />
@@ -189,7 +199,12 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
       setCopiedJson(true)
       window.setTimeout(() => setCopiedJson(false), 1800)
     } catch {
-      setImportError('写入剪贴板失败，请检查浏览器权限。')
+      setImportError(
+        bi(
+          'Could not write to the clipboard. Check browser permissions.',
+          '写入剪贴板失败，请检查浏览器权限。',
+        ),
+      )
     }
   }
 
@@ -231,16 +246,25 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
 
   const wallpaperMetaText = createMemo(() => {
     const wp = theme.wallpaper()
-    if (!wp.hasImage) return '图片压缩后保存在本机 IndexedDB，不依赖外部链接'
+    if (!wp.hasImage)
+      return bi(
+        'Images are compressed and saved in local IndexedDB without external links.',
+        '图片压缩后保存在本机 IndexedDB，不依赖外部链接',
+      )
     const dims = wp.width > 0 && wp.height > 0 ? `${wp.width}×${wp.height}` : ''
     const size = wp.byteSize > 0 ? formatBytes(wp.byteSize) : ''
-    return [wp.fileName || '本地背景图', dims, size].filter(Boolean).join('  ')
+    return [wp.fileName || bi('Local wallpaper', '本地背景图'), dims, size]
+      .filter(Boolean)
+      .join('  ')
   })
 
   return (
     <div class="flex flex-col gap-5">
       {/* 1. Base Preset & Appearance Mode */}
-      <SettingCard title="视觉风格与外观模式" testID="settings-card-theme-base">
+      <SettingCard
+        title={bi('Visual style and appearance mode', '视觉风格与外观模式')}
+        testID="settings-card-theme-base"
+      >
         <div class="grid grid-cols-2 gap-3 py-3">
           <For each={PALETTES}>
             {(item) => {
@@ -290,7 +314,7 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
           </For>
         </div>
 
-        <SettingRow label="外观模式" divider>
+        <SettingRow label={bi('Appearance mode', '外观模式')} divider>
           <SegmentedControl
             options={MODES}
             value={theme.mode()}
@@ -301,11 +325,14 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
         </SettingRow>
 
         <SettingRow
-          label="正文排版"
+          label={bi('Prose typography', '正文排版')}
           meta={
             theme.palette() === 'claude'
-              ? 'Claude 风格采用 Noto Serif 暖石编辑衬线体'
-              : 'ChatGPT 风格统一使用无衬线体'
+              ? bi(
+                  'Claude uses warm editorial Noto Serif.',
+                  'Claude 风格采用 Noto Serif 暖石编辑衬线体',
+                )
+              : bi('ChatGPT uses sans-serif typography.', 'ChatGPT 风格统一使用无衬线体')
           }
           divider
         >
@@ -321,30 +348,36 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
 
       {/* 2. Multi-Layer Custom Theme Workbench */}
       <SettingCard
-        title="自定义主题色调"
+        title={bi('Custom theme colors', '自定义主题色调')}
         testID="settings-card-custom-theme"
         headerRight={
           <Show when={theme.customTheme().enabled && hasAnyCustomOverrides()}>
-            <Badge label="已启用" tone="ok" />
+            <Badge label={bi('Enabled', '已启用')} tone="ok" />
           </Show>
         }
       >
         <SettingRow
-          label="启用自定义配色"
-          meta="按层级覆盖主画布、侧栏、控件与主色，其余交互态与对比度自动派生"
+          label={bi('Enable custom colors', '启用自定义配色')}
+          meta={bi(
+            'Override canvas, sidebar, surfaces and accent; interaction colors and contrast are derived automatically.',
+            '按层级覆盖主画布、侧栏、控件与主色，其余交互态与对比度自动派生',
+          )}
         >
           <ToggleSwitch
             checked={theme.customTheme().enabled}
             onChange={theme.setCustomThemeEnabled}
             testID="settings-custom-theme-toggle"
-            accessibilityLabel="启用自定义配色"
+            accessibilityLabel={bi('Enable custom colors', '启用自定义配色')}
           />
         </SettingRow>
 
         {/* Curated Multi-Layer Starters */}
         <SettingRow
-          label="快速灵感预设"
-          meta="一键填入配套的浅色与深色多层次方案，可继续微调"
+          label={bi('Quick theme presets', '快速灵感预设')}
+          meta={bi(
+            'Apply coordinated light and dark color schemes, then fine-tune.',
+            '一键填入配套的浅色与深色多层次方案，可继续微调',
+          )}
           divider
         >
           <div class="flex flex-wrap items-center justify-end gap-1.5">
@@ -392,11 +425,16 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
                   size="sm"
                   onChange={setEditSlot}
                   testIDPrefix="custom-slot"
-                  accessibilityLabel="编辑浅色或深色主题槽位"
+                  accessibilityLabel={bi(
+                    'Edit light or dark theme variant',
+                    '编辑浅色或深色主题槽位',
+                  )}
                 />
                 <Show when={editSlot() !== theme.appearance()}>
                   <span class="text-[11px] text-muted">
-                    当前为{theme.appearance() === 'dark' ? '深色' : '浅色'}模式
+                    {bi('Current:', '当前为')}
+                    {theme.appearance() === 'dark' ? bi('Dark', '深色') : bi('Light', '浅色')}
+                    {bi('mode', '模式')}
                   </span>
                 </Show>
               </div>
@@ -405,8 +443,14 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
                 <Badge
                   label={
                     slotAudit().overall === 'pass'
-                      ? `AA 通过 ${slotAudit().inkOnPaper.toFixed(1)}:1`
-                      : `对比度预警 ${slotAudit().inkOnPaper.toFixed(1)}:1`
+                      ? bi(
+                          `AA pass ${slotAudit().inkOnPaper.toFixed(1)}:1`,
+                          `AA 通过 ${slotAudit().inkOnPaper.toFixed(1)}:1`,
+                        )
+                      : bi(
+                          `Contrast warning ${slotAudit().inkOnPaper.toFixed(1)}:1`,
+                          `对比度预警 ${slotAudit().inkOnPaper.toFixed(1)}:1`,
+                        )
                   }
                   tone={
                     slotAudit().overall === 'pass'
@@ -418,7 +462,7 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
                 />
                 <Show when={slotAudit().overall !== 'pass'}>
                   <Btn
-                    label="自动校准"
+                    label={bi('Auto-calibrate', '自动校准')}
                     size="sm"
                     variant="default"
                     testID="custom-theme-autofix"
@@ -452,10 +496,10 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
                     }}
                     class="rounded-[4px] px-1.5 py-0.5 text-[10px] font-medium"
                   >
-                    当前会话
+                    {bi('This session', '当前会话')}
                   </div>
                   <div style={{ color: slotCompiledTokens().muted }} class="px-1.5 text-[10px]">
-                    历史记录
+                    {bi('History', '历史记录')}
                   </div>
                 </div>
                 <div
@@ -467,7 +511,7 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
               <div class="flex flex-1 flex-col justify-between p-2.5">
                 <div class="flex items-center justify-between gap-2">
                   <span style={{ color: slotCompiledTokens().ink }} class="truncate text-[11.5px]">
-                    正文与层次预览
+                    {bi('Text and surface preview', '正文与层次预览')}
                   </span>
                   <span
                     style={{
@@ -476,7 +520,7 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
                     }}
                     class="rounded-[6px] px-2 py-0.5 text-[10.5px]"
                   >
-                    用户气泡
+                    {bi('User bubble', '用户气泡')}
                   </span>
                 </div>
 
@@ -488,7 +532,7 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
                   class="flex items-center justify-between rounded-[7px] border px-2 py-1"
                 >
                   <span style={{ color: slotCompiledTokens().muted }} class="text-[10.5px]">
-                    浮起输入框与派生边框
+                    {bi('Raised composer and derived borders', '浮起输入框与派生边框')}
                   </span>
                   <span
                     style={{
@@ -497,7 +541,7 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
                     }}
                     class="rounded-[5px] px-2 py-0.5 text-[10px] font-medium"
                   >
-                    发送
+                    {bi('Send', '发送')}
                   </span>
                 </div>
               </div>
@@ -531,7 +575,9 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
               <div class="flex items-center gap-1.5">
                 <Btn
                   iconName={copiedJson() ? 'check' : 'copy'}
-                  label={copiedJson() ? '已复制 JSON' : '导出 JSON'}
+                  label={
+                    copiedJson() ? bi('Copied JSON', '已复制 JSON') : bi('Export JSON', '导出 JSON')
+                  }
                   size="sm"
                   variant="ghost"
                   surface="paper"
@@ -539,7 +585,9 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
                   onPress={() => void handleCopyJson()}
                 />
                 <Btn
-                  label={importOpen() ? '收起导入' : '导入 JSON'}
+                  label={
+                    importOpen() ? bi('Close import', '收起导入') : bi('Import JSON', '导入 JSON')
+                  }
                   size="sm"
                   variant="ghost"
                   surface="paper"
@@ -554,7 +602,7 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
               <div class="flex items-center gap-1.5">
                 <Show when={hasSlotOverrides()}>
                   <Btn
-                    label="清空此槽位"
+                    label={bi('Clear this variant', '清空此槽位')}
                     size="sm"
                     variant="ghost"
                     surface="paper"
@@ -563,7 +611,7 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
                   />
                 </Show>
                 <Btn
-                  label="恢复默认主题"
+                  label={bi('Restore default theme', '恢复默认主题')}
                   size="sm"
                   variant="default"
                   testID="custom-theme-reset"
@@ -581,12 +629,15 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
                   data-testid="custom-theme-import-input"
                   value={importDraft()}
                   onInput={(e) => setImportDraft(e.currentTarget.value)}
-                  placeholder='粘贴主题 JSON，例如 {"light":{"paper":"#f6f8fb","accent":"#2c5d8f"}}'
+                  placeholder={bi(
+                    'Paste theme JSON, e.g. {"light":{"paper":"#f6f8fb","accent":"#2c5d8f"}}',
+                    '粘贴主题 JSON，例如 {"light":{"paper":"#f6f8fb","accent":"#2c5d8f"}}',
+                  )}
                   class="w-full resize-y rounded-[6px] border border-edge bg-paper p-2 font-mono text-[11.5px] text-title outline-none focus:border-accent"
                 />
                 <div class="flex justify-end gap-1.5">
                   <Btn
-                    label="应用导入"
+                    label={bi('Apply import', '应用导入')}
                     size="sm"
                     variant="solid"
                     testID="custom-theme-import-apply"
@@ -600,14 +651,17 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
       </SettingCard>
 
       {/* 3. CSP-Safe Local Wallpaper & Readability Stack */}
-      <SettingCard title="背景图片与可读性" testID="settings-card-wallpaper">
+      <SettingCard
+        title={bi('Wallpaper and readability', '背景图片与可读性')}
+        testID="settings-card-wallpaper"
+      >
         <Show when={wallpaperError()}>
           <div class="pt-3">
             <ErrorAlert message={wallpaperError()} />
           </div>
         </Show>
 
-        <SettingRow label="本地背景图片" meta={wallpaperMetaText()}>
+        <SettingRow label={bi('Local wallpaper', '本地背景图片')} meta={wallpaperMetaText()}>
           <input
             ref={fileInputRef}
             type="file"
@@ -621,7 +675,11 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
             }}
           />
           <Btn
-            label={theme.wallpaper().hasImage ? '更换图片' : '选择图片'}
+            label={
+              theme.wallpaper().hasImage
+                ? bi('Replace image', '更换图片')
+                : bi('Choose image', '选择图片')
+            }
             size="sm"
             variant="default"
             disabled={wallpaperBusy()}
@@ -630,7 +688,7 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
           />
           <Show when={theme.wallpaper().hasImage}>
             <Btn
-              label="清除"
+              label={bi('Clear', '清除')}
               size="sm"
               variant="ghost"
               surface="paper"
@@ -702,7 +760,7 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
                   <div class="pointer-events-none relative z-10 flex h-full flex-col justify-between p-3">
                     <div class="flex items-center justify-between gap-2">
                       <span class="rounded-[5px] bg-raised/90 px-2 py-0.5 text-[11px] font-medium text-title">
-                        拖动画面调整可视区域
+                        {bi('Drag to adjust the visible region', '拖动画面调整可视区域')}
                       </span>
                       <div class="flex items-center gap-1.5">
                         <Show when={theme.wallpaper().posX !== 50 || theme.wallpaper().posY !== 50}>
@@ -713,18 +771,26 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
                             onClick={() => theme.updateWallpaperSettings({ posX: 50, posY: 50 })}
                             class="pointer-events-auto cursor-pointer rounded-[5px] border border-edge bg-raised/95 px-2 py-0.5 text-[11px] font-medium text-title transition-colors hover:bg-hover-raised"
                           >
-                            居中重置
+                            {bi('Reset to center', '居中重置')}
                           </button>
                         </Show>
                         <span class="rounded-[5px] bg-raised/90 px-2 py-0.5 font-mono text-[11px] text-muted tabular-nums">
-                          {`焦点 ${theme.wallpaper().posX}% / ${theme.wallpaper().posY}%`}
+                          {bi(
+                            `Focus ${theme.wallpaper().posX}% / ${theme.wallpaper().posY}%`,
+                            `焦点 ${theme.wallpaper().posX}% / ${theme.wallpaper().posY}%`,
+                          )}
                         </span>
                       </div>
                     </div>
                     <div class="flex items-center justify-between">
-                      <span class="text-[12px] font-medium text-title">背景遮罩实时预览</span>
+                      <span class="text-[12px] font-medium text-title">
+                        {bi('Live wallpaper tint preview', '背景遮罩实时预览')}
+                      </span>
                       <span class="rounded-[5px] bg-raised/90 px-2 py-0.5 text-[11px] text-muted tabular-nums">
-                        {`遮罩 ${Math.round(theme.wallpaper().scrimOpacity * 100)}%`}
+                        {bi(
+                          `Tint ${Math.round(theme.wallpaper().scrimOpacity * 100)}%`,
+                          `遮罩 ${Math.round(theme.wallpaper().scrimOpacity * 100)}%`,
+                        )}
                       </span>
                     </div>
                   </div>
@@ -735,7 +801,14 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
         </Show>
 
         <Show when={theme.wallpaper().hasImage}>
-          <SettingRow label="垂直位置" meta="纵向长图在铺满模式下可上下移动可视区域" divider>
+          <SettingRow
+            label={bi('Vertical position', '垂直位置')}
+            meta={bi(
+              'Move the visible region up or down for tall images in Cover mode.',
+              '纵向长图在铺满模式下可上下移动可视区域',
+            )}
+            divider
+          >
             <div class="flex w-[244px] items-center justify-end gap-2.5">
               <input
                 type="range"
@@ -743,7 +816,7 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
                 max={100}
                 step={1}
                 data-testid="wallpaper-posy-slider"
-                aria-label="背景图垂直位置"
+                aria-label={bi('Wallpaper vertical position', '背景图垂直位置')}
                 value={theme.wallpaper().posY}
                 onInput={(e) => {
                   const posY = Number(e.currentTarget.value)
@@ -759,7 +832,14 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
             </div>
           </SettingRow>
 
-          <SettingRow label="水平位置" meta="横向宽图在铺满模式下可左右移动可视区域" divider>
+          <SettingRow
+            label={bi('Horizontal position', '水平位置')}
+            meta={bi(
+              'Move the visible region left or right for wide images in Cover mode.',
+              '横向宽图在铺满模式下可左右移动可视区域',
+            )}
+            divider
+          >
             <div class="flex w-[244px] items-center justify-end gap-2.5">
               <input
                 type="range"
@@ -767,7 +847,7 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
                 max={100}
                 step={1}
                 data-testid="wallpaper-posx-slider"
-                aria-label="背景图水平位置"
+                aria-label={bi('Wallpaper horizontal position', '背景图水平位置')}
                 value={theme.wallpaper().posX}
                 onInput={(e) => {
                   const posX = Number(e.currentTarget.value)
@@ -784,8 +864,11 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
           </SettingRow>
 
           <SettingRow
-            label="阅读遮罩浓度"
-            meta="叠加与主画布同色的保护层，数值越高正文越清晰"
+            label={bi('Reading overlay opacity', '阅读遮罩浓度')}
+            meta={bi(
+              'Overlay the canvas color; higher values make text clearer.',
+              '叠加与主画布同色的保护层，数值越高正文越清晰',
+            )}
             divider
           >
             <div class="flex w-[244px] items-center justify-end gap-2.5">
@@ -795,7 +878,7 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
                 max={95}
                 step={1}
                 data-testid="wallpaper-scrim-slider"
-                aria-label="阅读遮罩浓度"
+                aria-label={bi('Reading overlay opacity', '阅读遮罩浓度')}
                 value={Math.round(theme.wallpaper().scrimOpacity * 100)}
                 onInput={(e) => {
                   const pct = Number(e.currentTarget.value)
@@ -811,7 +894,14 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
             </div>
           </SettingRow>
 
-          <SettingRow label="背景模糊度" meta="轻微虚化背景细节，减少长文阅读干扰" divider>
+          <SettingRow
+            label={bi('Wallpaper blur', '背景模糊度')}
+            meta={bi(
+              'Soften wallpaper detail for long-form readability.',
+              '轻微虚化背景细节，减少长文阅读干扰',
+            )}
+            divider
+          >
             <div class="flex w-[244px] items-center justify-end gap-2.5">
               <input
                 type="range"
@@ -819,7 +909,7 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
                 max={16}
                 step={1}
                 data-testid="wallpaper-blur-slider"
-                aria-label="背景模糊度"
+                aria-label={bi('Wallpaper blur', '背景模糊度')}
                 value={theme.wallpaper().blurPx}
                 onInput={(e) => {
                   const px = Number(e.currentTarget.value)
@@ -835,7 +925,7 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
             </div>
           </SettingRow>
 
-          <SettingRow label="填充方式" divider>
+          <SettingRow label={bi('Image fit', '填充方式')} divider>
             <SegmentedControl
               options={WALLPAPER_FIT_OPTIONS}
               value={theme.wallpaper().fit}
@@ -846,38 +936,47 @@ export function AppearanceSettingsSection(_props: SettingsSectionProps): JSX.Ele
           </SettingRow>
 
           <SettingRow
-            label="覆盖整个窗口"
-            meta="开启后壁纸铺满整个浏览器窗口（侧边栏与检查器呈柔和磨砂）；关闭则仅作用于中间对话区"
+            label={bi('Cover entire window', '覆盖整个窗口')}
+            meta={bi(
+              'Enable to fill the browser window (sidebar and inspector use a subtle frosted layer); otherwise only the chat area.',
+              '开启后壁纸铺满整个浏览器窗口（侧边栏与检查器呈柔和磨砂）；关闭则仅作用于中间对话区',
+            )}
             divider
           >
             <ToggleSwitch
               checked={theme.wallpaper().applyToSidebar}
               onChange={(applyToSidebar) => theme.updateWallpaperSettings({ applyToSidebar })}
               testID="wallpaper-sidebar-toggle"
-              accessibilityLabel="背景图片覆盖整个窗口"
+              accessibilityLabel={bi('Wallpaper covers entire window', '背景图片覆盖整个窗口')}
             />
           </SettingRow>
         </Show>
       </SettingCard>
 
       {/* 4. Statusline Visibility & Density */}
-      <SettingCard title="状态栏" testID="settings-card-statusline">
+      <SettingCard title={bi('Statusline', '状态栏')} testID="settings-card-statusline">
         <SettingRow
-          label="显示状态栏"
-          meta="在输入框上方展示上下文圆环、缓存命中、Token 与额度；关闭后上下文入口自动回退至输入栏"
+          label={bi('Show statusline', '显示状态栏')}
+          meta={bi(
+            'Display context ring, cache hit rate, tokens and quota above the composer. When hidden, context is accessible from the composer.',
+            '在输入框上方展示上下文圆环、缓存命中、Token 与额度；关闭后上下文入口自动回退至输入栏',
+          )}
         >
           <ToggleSwitch
             checked={theme.statuslineEnabled()}
             onChange={theme.setStatuslineEnabled}
             testID="settings-statusline-toggle"
-            accessibilityLabel="显示状态栏"
+            accessibilityLabel={bi('Show statusline', '显示状态栏')}
           />
         </SettingRow>
 
         <Show when={theme.statuslineEnabled()}>
           <SettingRow
-            label="显示密度"
-            meta="完整模式显示全部遥测与重置倒计时，精简模式仅保留核心指标"
+            label={bi('Display density', '显示密度')}
+            meta={bi(
+              'Full shows all telemetry and reset countdown; compact shows core metrics.',
+              '完整模式显示全部遥测与重置倒计时，精简模式仅保留核心指标',
+            )}
             divider
           >
             <SegmentedControl

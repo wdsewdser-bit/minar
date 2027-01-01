@@ -1,5 +1,7 @@
 import { createMemo, createSignal, type JSX, Show } from 'solid-js'
 import type { MinarController } from '../kernel/store.ts'
+import { serverText } from '../protocol/i18n/serverText.ts'
+import { bi } from '../theme/i18n.ts'
 import { BrandMark, Btn, ErrorAlert } from './Primitives.tsx'
 
 export interface AuthGateProps {
@@ -20,7 +22,12 @@ export function AuthGate(props: AuthGateProps): JSX.Element {
     try {
       const auth = await props.controller.start()
       if (auth.mode === 'unauthenticated' && !props.controller.authError()) {
-        setLocalError('未自动登录，请输入访问令牌或配对码。')
+        setLocalError(
+          bi(
+            'Automatic sign-in was unavailable. Enter an access token or pairing code.',
+            '未自动登录，请输入访问令牌或配对码。',
+          ),
+        )
       }
     } catch (err) {
       if (!props.controller.authError()) {
@@ -35,7 +42,7 @@ export function AuthGate(props: AuthGateProps): JSX.Element {
     if (busyAction() !== null) return
     const trimmedCode = codeDraft().trim()
     if (!trimmedCode) {
-      setLocalError('请输入访问令牌或配对码。')
+      setLocalError(bi('Enter an access token or pairing code.', '请输入访问令牌或配对码。'))
       return
     }
     setLocalError(null)
@@ -54,7 +61,7 @@ export function AuthGate(props: AuthGateProps): JSX.Element {
   return (
     <div class="flex h-full w-full items-center justify-center bg-frame p-6">
       <form
-        aria-label="连接到 Minar"
+        aria-label={bi('Connect to Minar', '连接到 Minar')}
         onSubmit={(e) => {
           e.preventDefault()
           void handlePairSubmit()
@@ -63,11 +70,15 @@ export function AuthGate(props: AuthGateProps): JSX.Element {
       >
         <div class="flex items-center gap-2.5">
           <BrandMark size={26} />
-          <h1 class="m-0 text-[17px] font-semibold text-title">连接到 Minar</h1>
+          <h1 class="m-0 text-[17px] font-semibold text-title">
+            {bi('Connect to Minar', '连接到 Minar')}
+          </h1>
         </div>
 
         <label class="flex flex-col gap-1.5">
-          <span class="text-[12px] font-medium text-title">访问令牌 / 配对码</span>
+          <span class="text-[12px] font-medium text-title">
+            {bi('Access token / pairing code', '访问令牌 / 配对码')}
+          </span>
           <input
             type="text"
             value={codeDraft()}
@@ -75,11 +86,14 @@ export function AuthGate(props: AuthGateProps): JSX.Element {
               setLocalError(null)
               setCodeDraft(e.currentTarget.value)
             }}
-            placeholder="输入配对码或 64 位访问令牌"
+            placeholder={bi(
+              'Enter a pairing code or 64-character access token',
+              '输入配对码或 64 位访问令牌',
+            )}
             autocomplete="off"
             spellcheck={false}
             data-testid="auth-code-input"
-            aria-label="访问令牌 / 配对码"
+            aria-label={bi('Access token / pairing code', '访问令牌 / 配对码')}
             class="h-9 rounded-[8px] border border-edge bg-raised px-3 font-mono text-[13px] text-title placeholder:text-muted focus:border-accent"
           />
         </label>
@@ -87,14 +101,18 @@ export function AuthGate(props: AuthGateProps): JSX.Element {
         <Show when={errorMessage()}>
           {(msg) => (
             <div data-testid="auth-error">
-              <ErrorAlert message={msg()} />
+              <ErrorAlert message={serverText(msg())} />
             </div>
           )}
         </Show>
 
         <div class="mt-1 flex items-center justify-end gap-2">
           <Btn
-            label={busyAction() === 'local' ? '连接中…' : '本机登录'}
+            label={
+              busyAction() === 'local'
+                ? bi('Connecting…', '连接中…')
+                : bi('Local sign-in', '本机登录')
+            }
             variant="default"
             size="tall"
             surface="paper"
@@ -103,7 +121,7 @@ export function AuthGate(props: AuthGateProps): JSX.Element {
             onPress={() => void handleLocalConnect()}
           />
           <Btn
-            label={busyAction() === 'pair' ? '配对中…' : '配对'}
+            label={busyAction() === 'pair' ? bi('Pairing…', '配对中…') : bi('Pair', '配对')}
             variant="solid"
             size="tall"
             disabled={busyAction() !== null}

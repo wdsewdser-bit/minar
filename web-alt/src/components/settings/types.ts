@@ -1,4 +1,5 @@
 import type { MinarController } from '../../kernel/store.ts'
+import { errorText } from '../../protocol/lib/errors.ts'
 import type {
   ClaudeChannel,
   FeaturePreset,
@@ -14,6 +15,7 @@ import {
   TIER_FULL_LABELS,
   ULTRA_ROLE_LABELS,
 } from '../../theme/copy.ts'
+import { bi } from '../../theme/i18n.ts'
 import type { IconName } from '../Icon.tsx'
 
 export type SettingsSection =
@@ -60,7 +62,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
     title: SETTINGS_SECTION_TITLES.appearance,
     icon: 'sun',
     keywords:
-      'appearance palette theme custom color wallpaper background image scrim blur statusline mode dark light system claude chatgpt prose font serif sans 外观 配色 主题 自定义 背景 图片 壁纸 遮罩 模糊 状态栏 字体',
+      'appearance language locale palette theme custom color wallpaper background image scrim blur statusline mode dark light system claude chatgpt prose font serif sans 外观 语言 中文 英文 配色 主题 自定义 背景 图片 壁纸 遮罩 模糊 状态栏 字体',
   },
   {
     id: 'advanced',
@@ -115,129 +117,135 @@ const SEARCH_ENTRIES: readonly {
   {
     id: 'preset-mode',
     section: 'features',
-    label: '运行预设',
+    label: bi('Presets', '运行预设'),
     keywords: 'preset ultra_saver balanced vanilla_classic 极致节省 均衡 经典',
   },
   {
     id: 'server-health',
     section: 'features',
-    label: '服务器与磁盘',
+    label: bi('Server and disk', '服务器与磁盘'),
     keywords: 'disk sqlite wal hot deploy health 磁盘 数据库 热更新',
   },
   {
     id: 'four-tiers',
     section: 'tiers',
-    label: '四档位模型',
+    label: bi('Four model tiers', '四档位模型'),
     keywords: 'low med high xhigh tier thinking effort 轻量 标准 主力 旗舰',
   },
   {
     id: 'ultra-roles',
     section: 'tiers',
-    label: 'Ultra 角色默认档位',
+    label: bi('Ultra roles and their default tiers', 'Ultra 角色默认档位'),
     keywords: 'ultra main lead one_shot resident review 角色 默认档位',
   },
   {
     id: 'model-pool',
     section: 'tiers',
-    label: '可用模型',
+    label: bi('Available models', '可用模型'),
     keywords: 'model pool enable disable vision context 可用模型 模型池',
   },
   {
     id: 'provider-list',
     section: 'providers',
-    label: '模型服务商',
+    label: bi('Model providers', '模型服务商'),
     keywords: 'provider api key base_url openai anthropic deepseek 服务商',
   },
   {
     id: 'claude-channel',
     section: 'providers',
-    label: 'Claude 通道',
+    label: bi('Claude channel', 'Claude 通道'),
     keywords: 'claude sdk sdk_harness interactive_cli 通道',
   },
   {
     id: 'device-pair',
     section: 'devices',
-    label: '设备配对码',
+    label: bi('Device pairing code', '设备配对码'),
     keywords: 'pair code qr copy 配对码',
   },
   {
     id: 'device-list',
     section: 'devices',
-    label: '已配对设备',
+    label: bi('Paired devices', '已配对设备'),
     keywords: 'paired devices revoke 设备 吊销',
+  },
+  {
+    id: 'language',
+    section: 'appearance',
+    label: bi('Language', '语言'),
+    keywords: 'language locale english chinese 语言 中文 英文',
   },
   {
     id: 'theme-palette',
     section: 'appearance',
-    label: '视觉风格与外观模式',
+    label: bi('Visual style and appearance mode', '视觉风格与外观模式'),
     keywords: 'palette claude chatgpt dark light system 配色 主题',
   },
   {
     id: 'prose-font',
     section: 'appearance',
-    label: '正文排版',
+    label: bi('Prose typography', '正文排版'),
     keywords: 'prose font serif sans 正文 排版 衬线 无衬线',
   },
   {
     id: 'custom-theme',
     section: 'appearance',
-    label: '自定义主题色调',
+    label: bi('Custom theme colors', '自定义主题色调'),
     keywords:
       'custom theme color hex palette paper frame accent ink 自定义 主题 配色 色调 对比度 导入 导出',
   },
   {
     id: 'wallpaper-bg',
     section: 'appearance',
-    label: '背景图片与可读性',
+    label: bi('Wallpaper and readability', '背景图片与可读性'),
     keywords:
       'wallpaper background image photo blur scrim opacity position crop focus 背景 图片 壁纸 遮罩 模糊 侧边栏 位置 取景 焦点 裁剪',
   },
   {
     id: 'statusline-toggle',
     section: 'appearance',
-    label: '状态栏显示与密度',
+    label: bi('Statusline visibility and density', '状态栏显示与密度'),
     keywords: 'statusline hud hide show toggle compact full 状态栏 隐藏 关闭 显示 密度 精简 完整',
   },
   {
     id: 'context-limits',
     section: 'advanced',
-    label: '上下文与输出上限',
+    label: bi('Context and output limits', '上下文与输出上限'),
     keywords: 'context window max output handoff 上下文 输出 交接',
   },
   {
     id: 'feature-flags',
     section: 'advanced',
-    label: '核心能力开关',
+    label: bi('Core feature switches', '核心能力开关'),
     keywords: 'skeletal handoff rewind squash browser web search subagents 开关',
   },
   {
     id: 'picture-styles',
     section: 'advanced',
-    label: '文本转图样式',
+    label: bi('Text-to-image styles', '文本转图样式'),
     keywords: 'text_pictures condensed roomy standard proportional ditto compact 文本转图',
   },
   {
     id: 'cache-keepalive',
     section: 'advanced',
-    label: '提示词缓存保活',
+    label: bi('Prompt cache keepalive', '提示词缓存保活'),
     keywords: 'cache keepalive ttl interval 缓存 保活',
   },
   {
     id: 'quota-auto',
     section: 'decision',
-    label: '额度自动收尾',
+    label: bi('Quota auto-wrap-up', '额度自动收尾'),
     keywords: 'quota threshold credits fallback 额度 自动收尾',
   },
   {
     id: 'decision-auto',
     section: 'decision',
-    label: '自动档位与续跑决策',
+    label: bi('Automatic tier and continuation', '自动档位与续跑决策'),
     keywords: 'auto tier mode effort early stop prefetch 自动档位 决策',
   },
   {
     id: 'mcp-servers',
     section: 'mcp',
-    label: 'MCP 服务与重连',
+    label: bi('MCP servers and reconnect', 'MCP 服务与重连'),
     keywords: 'mcp server stdio tools reconnect 服务 重连',
   },
 ]
@@ -256,7 +264,7 @@ export function searchSettings(query: string): readonly SettingsSearchHit[] {
         id,
         section: sec.id,
         label: sec.title,
-        sectionTitle: sec.advanced ? '高级' : '基础',
+        sectionTitle: sec.advanced ? bi('Advanced', '高级') : bi('Basic', '基础'),
       })
     }
   }
@@ -310,7 +318,7 @@ export const PROVIDER_KIND_OPTIONS = [
 ] as const
 
 export function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
+  return errorText(err)
 }
 
 export function formatBytes(bytes: number | null | undefined): string {
@@ -339,10 +347,22 @@ export function parseTokenInput(
   const text = raw.trim()
   if (!text) return { ok: true, value: null }
   const match = /^([0-9]+(?:\.[0-9]+)?)\s*(k)?$/i.exec(text)
-  if (!match) return { ok: false, error: '请输入整数或带 k 后缀（如 256k）' }
+  if (!match)
+    return {
+      ok: false,
+      error: bi(
+        'Enter an integer or use a k suffix (e.g. 256k)',
+        '请输入整数或带 k 后缀（如 256k）',
+      ),
+    }
   const value = Number(match[1]) * (match[2] ? 1000 : 1)
-  if (!Number.isInteger(value)) return { ok: false, error: 'Token 数量必须为整数' }
-  if (value < min || value > max) return { ok: false, error: `范围须在 ${min} 至 ${max} 之间` }
+  if (!Number.isInteger(value))
+    return { ok: false, error: bi('Token count must be an integer', 'Token 数量必须为整数') }
+  if (value < min || value > max)
+    return {
+      ok: false,
+      error: bi(`Value must be between ${min} and ${max}`, `范围须在 ${min} 至 ${max} 之间`),
+    }
   return { ok: true, value }
 }
 
@@ -352,11 +372,11 @@ export function formatPairCode(code: string): string {
 }
 
 const SCOPE_LABELS: Readonly<Record<string, string>> = {
-  read: '读取',
-  send: '发送',
-  approve: '审批',
-  manage: '管理',
-  exec: '执行',
+  read: bi('Read', '读取'),
+  send: bi('Send', '发送'),
+  approve: bi('Approve', '审批'),
+  manage: bi('Manage', '管理'),
+  exec: bi('Execute', '执行'),
 }
 
 export function describeScopes(scopes: readonly string[]): string {
@@ -374,11 +394,14 @@ export function parseMcpArgsInput(
     try {
       const parsed: unknown = JSON.parse(trimmed)
       if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === 'string')) {
-        return { ok: false, error: '参数 JSON 须为字符串数组' }
+        return {
+          ok: false,
+          error: bi('Arguments JSON must be an array of strings', '参数 JSON 须为字符串数组'),
+        }
       }
       return { ok: true, value: parsed }
     } catch {
-      return { ok: false, error: '参数 JSON 格式错误' }
+      return { ok: false, error: bi('Invalid arguments JSON', '参数 JSON 格式错误') }
     }
   }
   return { ok: true, value: trimmed.split(/\s+/).filter((token) => token.length > 0) }

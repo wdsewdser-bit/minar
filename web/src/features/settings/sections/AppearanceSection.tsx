@@ -1,4 +1,4 @@
-import { For, Show } from "solid-js";
+import { For, type JSX, Show } from "solid-js";
 import { Choices } from "../../../components/Choices.tsx";
 import { SettingsCard, SettingsRow } from "../../../components/SettingsCard.tsx";
 import { Toggle } from "../../../components/Toggle.tsx";
@@ -28,28 +28,32 @@ const SKIN_PREVIEWS: Record<SkinPref, { surface: string; side: string; ink: stri
   chatgpt: { surface: "#ffffff", side: "#f9f9f9", ink: "#212121", dot: "#0d0d0d" },
 };
 
-export function AppearanceSection(props: { appearance: AppearanceDraft; externalTheme?: boolean }) {
+export function AppearanceSection(props: {
+  appearance: AppearanceDraft;
+  externalTheme?: boolean;
+  externalAppearance?: () => JSX.Element;
+}) {
   const { current, edit, permission, canKeepDrafts } = props.appearance;
   return (
     <div class="settings-stack">
+      <SettingsCard
+        title={t("Language")}
+        sub={t("This changes the page, not the answers of the model. The page loads again after saving.")}
+      >
+        <div class="settings-card-body">
+          <Choices
+            label={t("Language")}
+            class="segmented"
+            options={LANGUAGES}
+            value={current().language}
+            onChange={(language) => edit({ language })}
+          >
+            {(id) => LANGUAGE_NAMES[id]}
+          </Choices>
+        </div>
+      </SettingsCard>
+      <Show when={props.externalAppearance}>{(slot) => slot()()}</Show>
       <Show when={!props.externalTheme}>
-        <SettingsCard
-          title={t("Language")}
-          sub={t("This changes the page, not the answers of the model. The page loads again after saving.")}
-        >
-          <div class="settings-card-body">
-            <Choices
-              label={t("Language")}
-              class="segmented"
-              options={LANGUAGES}
-              value={current().language}
-              onChange={(language) => edit({ language })}
-            >
-              {(id) => LANGUAGE_NAMES[id]}
-            </Choices>
-          </div>
-        </SettingsCard>
-
         <SettingsCard
           title={t("Theme and color")}
           sub={t("Changes show at once. “Save” at the bottom keeps them for this device.")}

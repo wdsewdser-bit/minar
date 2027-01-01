@@ -1,3 +1,4 @@
+import { bi, locale } from '../theme/i18n.ts'
 import { createEffect, createMemo, createSignal, For, type JSX, Show } from 'solid-js'
 import type { MinarController } from '../kernel/store.ts'
 import type {
@@ -6,6 +7,7 @@ import type {
   RunReceipt,
   TokenField,
 } from '../protocol/rpc/wire.ts'
+import { serverText } from '../protocol/i18n/serverText.ts'
 import { COPY, permissionActionLabelZh } from '../theme/copy.ts'
 import { clearRunBaseline, RunDiagnosticsCard } from './inspector/RunDiagnosticsCard.tsx'
 import {
@@ -20,7 +22,7 @@ import {
 } from './Primitives.tsx'
 
 function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
+  return serverText(err instanceof Error ? err.message : String(err))
 }
 
 function formatShortTime(ms: number | null | undefined): string {
@@ -40,12 +42,12 @@ function formatDurationMs(ms: number | null): string {
   if (sec < 60) return `${sec.toFixed(sec >= 10 ? 1 : 2)} s`
   const min = Math.floor(sec / 60)
   const rem = Math.round(sec % 60)
-  return `${min} 分 ${rem} 秒`
+  return bi(`${min}m ${rem}s`, `${min} 分 ${rem} 秒`)
 }
 
 function formatTokens(n: number | null | undefined): string {
   if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return '—'
-  return n.toLocaleString('zh-CN')
+  return n.toLocaleString(locale)
 }
 
 // ── 1. ApprovalInboxDialog ───────────────────────────────────────────────────
@@ -112,7 +114,7 @@ export function ApprovalInboxDialog(props: ApprovalInboxDialogProps): JSX.Elemen
       const first = pending[0]
       localItems.push({
         session_id: sid,
-        title: meta.title || '未命名对话',
+        title: meta.title || bi("Untitled conversation", "未命名对话"),
         pending_count: pending.length,
         next_expires_at_ms: first?.expires_at_ms ?? 0,
         actionLabel: first ? permissionActionLabelZh(first.action) : null,
@@ -133,28 +135,28 @@ export function ApprovalInboxDialog(props: ApprovalInboxDialogProps): JSX.Elemen
           <Show when={snapshot()}>
             {(snap) => (
               <span class="flex-1 text-[11px] text-muted tabular-nums">
-                {`更新于 ${formatShortTime(snap().as_of_ms)}${snap().truncated ? '（仅前 40 项）' : ''}`}
+                {bi(`Updated ${formatShortTime(snap().as_of_ms)}${snap().truncated ? bi(" (first 40 only)","（仅前 40 项）") : ''}`, `更新于 ${formatShortTime(snap().as_of_ms)}${snap().truncated ? bi(" (first 40 only)","（仅前 40 项）") : ''}`)}
               </span>
             )}
           </Show>
           <Btn
-            label={busy() ? '刷新中…' : '刷新'}
+            label={busy() ? bi("Refreshing…", "刷新中…") : bi("Refresh", "刷新")}
             variant="default"
             size="sm"
             disabled={busy()}
             testID="approval-inbox-refresh"
             onPress={() => void loadInbox()}
           />
-          <Btn label="关闭" variant="ghost" surface="raised" size="sm" onPress={props.onClose} />
+          <Btn label={bi("Close", "关闭")} variant="ghost" surface="raised" size="sm" onPress={props.onClose} />
         </>
       }
     >
       <ErrorAlert message={error()} />
 
-      <Show when={!(busy() && items().length === 0)} fallback={<EmptyNote label="加载中…" />}>
+      <Show when={!(busy() && items().length === 0)} fallback={<EmptyNote label={bi("Loading…", "加载中…")} />}>
         <Show
           when={items().length > 0}
-          fallback={<EmptyNote iconName="check" label="暂无待确认请求" />}
+          fallback={<EmptyNote iconName="check" label={bi("No pending confirmations", "暂无待确认请求")} />}
         >
           <div class="flex max-h-[340px] flex-col gap-1.5 overflow-y-auto">
             <For each={items()}>
@@ -170,12 +172,12 @@ export function ApprovalInboxDialog(props: ApprovalInboxDialogProps): JSX.Elemen
                 >
                   <div class="min-w-0 flex-1">
                     <div class="truncate text-[13px] font-medium text-title">
-                      {item.title || '未命名对话'}
+                      {item.title || bi("Untitled conversation", "未命名对话")}
                     </div>
                     <div class="truncate text-[11px] text-muted tabular-nums">
                       {item.actionLabel
-                        ? `${item.actionLabel}，截止 ${formatShortTime(item.next_expires_at_ms)}`
-                        : `截止 ${formatShortTime(item.next_expires_at_ms)}`}
+                        ? bi(`${item.actionLabel}, expires ${formatShortTime(item.next_expires_at_ms)}`, `${item.actionLabel}，截止 ${formatShortTime(item.next_expires_at_ms)}`)
+                        : bi(`Expires ${formatShortTime(item.next_expires_at_ms)}`, `截止 ${formatShortTime(item.next_expires_at_ms)}`)}
                     </div>
                   </div>
                   <div class="flex shrink-0 items-center gap-1.5">
@@ -218,8 +220,8 @@ interface ScopedSearchHit {
 }
 
 const SEARCH_SCOPES: readonly { readonly id: SearchScope; readonly name: string }[] = [
-  { id: 'current', name: '当前对话' },
-  { id: 'all', name: '全部对话' },
+  { id: 'current', name: bi("Current conversation", "当前对话") },
+  { id: 'all', name: bi("All conversations", "全部对话") },
 ]
 
 function splitSnippet(hit: HistorySearchHit): readonly [string, string, string] {
@@ -264,7 +266,7 @@ export function HistorySearchDialog(props: HistorySearchDialogProps): JSX.Elemen
     const curId = props.sessionId
     const targetOf = (sid: string): SearchTarget => ({
       sessionId: sid,
-      title: store.session(sid).meta().title || '未命名对话',
+      title: store.session(sid).meta().title || bi("Untitled conversation", "未命名对话"),
     })
     if (scope() === 'current' && curId) return [targetOf(curId)]
     const list: SearchTarget[] = []
@@ -354,12 +356,12 @@ export function HistorySearchDialog(props: HistorySearchDialogProps): JSX.Elemen
     const trimmed = queryDraft().trim()
     const charLen = [...trimmed].length
     if (charLen < 2 || charLen > 128) {
-      setError('请输入 2 至 128 个字符')
+      setError(bi("Enter 2 to 128 characters", "请输入 2 至 128 个字符"))
       return
     }
     const targets = buildTargets()
     if (targets.length === 0) {
-      setError('暂无可搜索的对话')
+      setError(bi("No searchable conversations", "暂无可搜索的对话"))
       return
     }
     setSubmittedQuery(trimmed)
@@ -380,7 +382,7 @@ export function HistorySearchDialog(props: HistorySearchDialogProps): JSX.Elemen
       maxWidth={600}
       onClose={props.onClose}
       footer={
-        <Btn label="关闭" variant="ghost" surface="raised" size="sm" onPress={props.onClose} />
+        <Btn label={bi("Close", "关闭")} variant="ghost" surface="raised" size="sm" onPress={props.onClose} />
       }
     >
       <div class="flex items-center gap-2">
@@ -398,13 +400,13 @@ export function HistorySearchDialog(props: HistorySearchDialogProps): JSX.Elemen
               startSearch()
             }
           }}
-          placeholder="搜索对话消息…"
+          placeholder={bi("Search conversation messages…", "搜索对话消息…")}
           data-testid="history-search-input"
           aria-label={COPY.globalSearch}
           class="h-[34px] min-w-0 flex-1 rounded-[8px] border border-edge bg-paper px-2.5 text-[13px] text-title placeholder:text-muted focus:border-accent"
         />
         <Btn
-          label={busy() ? '搜索中…' : '搜索'}
+          label={busy() ? bi("Searching…", "搜索中…") : bi("Search", "搜索")}
           variant="solid"
           size="tall"
           disabled={busy()}
@@ -434,10 +436,10 @@ export function HistorySearchDialog(props: HistorySearchDialogProps): JSX.Elemen
 
       <div class="flex max-h-[360px] flex-col gap-1.5 overflow-y-auto">
         <Show when={busy() && hits().length === 0}>
-          <EmptyNote label="搜索中…" />
+          <EmptyNote label={bi("Searching…", "搜索中…")} />
         </Show>
         <Show when={!busy() && searched() && hits().length === 0}>
-          <EmptyNote label="未找到匹配记录" />
+          <EmptyNote label={bi("No matching records", "未找到匹配记录")} />
         </Show>
         <For each={hits()}>
           {(item) => {
@@ -454,7 +456,7 @@ export function HistorySearchDialog(props: HistorySearchDialogProps): JSX.Elemen
               >
                 <div class="flex items-center gap-1.5">
                   <Badge
-                    label={item.hit.role === 'user' ? '用户' : '助手'}
+                    label={item.hit.role === 'user' ? bi("User", "用户") : bi("Assistant", "助手")}
                     tone={item.hit.role === 'user' ? 'neutral' : 'running'}
                   />
                   <Show when={scope() === 'all'} fallback={<div class="flex-1" />}>
@@ -463,7 +465,7 @@ export function HistorySearchDialog(props: HistorySearchDialogProps): JSX.Elemen
                     </span>
                   </Show>
                   <Show when={item.hit.archived}>
-                    <Badge label="已折叠" />
+                    <Badge label={bi("Collapsed", "已折叠")} />
                   </Show>
                   <span class="shrink-0 text-[11px] text-muted tabular-nums">
                     {formatShortTime(item.hit.at_ms)}
@@ -483,7 +485,7 @@ export function HistorySearchDialog(props: HistorySearchDialogProps): JSX.Elemen
         <Show when={remaining().length > 0 && !busy()}>
           <div class="flex justify-center pt-1">
             <Btn
-              label="加载更多"
+              label={bi("Load more", "加载更多")}
               variant="default"
               size="sm"
               testID="history-search-more"
@@ -511,28 +513,28 @@ export interface RunReceiptDialogProps {
 }
 
 const TOKEN_FIELDS: readonly { readonly key: TokenField; readonly label: string }[] = [
-  { key: 'input_uncached', label: '未缓存输入' },
-  { key: 'cache_read', label: '缓存读取' },
-  { key: 'cache_write', label: '缓存写入' },
-  { key: 'output', label: '输出 Token' },
-  { key: 'reasoning', label: '思考 Token' },
+  { key: 'input_uncached', label: bi("Uncached input", "未缓存输入") },
+  { key: 'cache_read', label: bi("Cache read", "缓存读取") },
+  { key: 'cache_write', label: bi("Cache write", "缓存写入") },
+  { key: 'output', label: bi("Output tokens", "输出 Token") },
+  { key: 'reasoning', label: bi("Reasoning tokens", "思考 Token") },
 ]
 
 function runStateBadge(state: string): { readonly label: string; readonly tone: BadgeTone } {
   switch (state) {
     case 'completed':
     case 'succeeded':
-      return { label: '已完成', tone: 'ok' }
+      return { label: bi("Completed", "已完成"), tone: 'ok' }
     case 'running':
-      return { label: '运行中', tone: 'running' }
+      return { label: bi("Running", "运行中"), tone: 'running' }
     case 'failed':
     case 'error':
-      return { label: '失败', tone: 'bad' }
+      return { label: bi("Failed", "失败"), tone: 'bad' }
     case 'interrupted':
     case 'cancelled':
-      return { label: '已中断', tone: 'attn' }
+      return { label: bi("Interrupted", "已中断"), tone: 'attn' }
     default:
-      return { label: state || '未知', tone: 'neutral' }
+      return { label: state || bi("Unknown", "未知"), tone: 'neutral' }
   }
 }
 
@@ -560,11 +562,11 @@ function ReceiptAttemptRow(props: { readonly attempt: ReceiptAttempt }): JSX.Ele
         <span>{`↑${formatTokens(a().tokens.input_uncached)}`}</span>
         <span>{`↓${formatTokens(a().tokens.output)}`}</span>
         <Show when={(a().tokens.cache_read ?? 0) > 0}>
-          <span>{`缓存读 ${formatTokens(a().tokens.cache_read)}`}</span>
+          <span>{bi(`Cache read ${formatTokens(a().tokens.cache_read)}`, `缓存读 ${formatTokens(a().tokens.cache_read)}`)}</span>
         </Show>
-        <span>{`缓存写入 ${formatTokens(a().tokens.cache_write)}`}</span>
+        <span>{bi(`Cache write ${formatTokens(a().tokens.cache_write)}`, `缓存写入 ${formatTokens(a().tokens.cache_write)}`)}</span>
         <Show when={(a().tokens.reasoning ?? 0) > 0}>
-          <span>{`思考 ${formatTokens(a().tokens.reasoning)}`}</span>
+          <span>{bi(`Reasoning ${formatTokens(a().tokens.reasoning)}`, `思考 ${formatTokens(a().tokens.reasoning)}`)}</span>
         </Show>
       </div>
       <Show
@@ -575,7 +577,7 @@ function ReceiptAttemptRow(props: { readonly attempt: ReceiptAttempt }): JSX.Ele
             a().requested_route?.model_id !== a().effective_route?.model_id)
         }
       >
-        <div class="text-[11px] text-muted">{`请求路由：${a().requested_route?.provider_id} / ${a().requested_route?.model_id}`}</div>
+        <div class="text-[11px] text-muted">{bi(`Requested route: ${a().requested_route?.provider_id} / ${a().requested_route?.model_id}`, `请求路由：${a().requested_route?.provider_id} / ${a().requested_route?.model_id}`)}</div>
       </Show>
       <Show
         when={
@@ -586,7 +588,7 @@ function ReceiptAttemptRow(props: { readonly attempt: ReceiptAttempt }): JSX.Ele
           {[
             a().effective_route?.billing_profile,
             a().service_tier,
-            a().requested_service_tier && `请求服务档位 ${a().requested_service_tier}`,
+            a().requested_service_tier && bi(`Requested service tier ${a().requested_service_tier}`, `请求服务档位 ${a().requested_service_tier}`),
           ]
             .filter(Boolean)
             .join(' / ')}
@@ -661,20 +663,20 @@ export function RunReceiptDialog(props: RunReceiptDialogProps): JSX.Element {
       footer={
         <div class="flex justify-end gap-1.5">
           <Btn
-            label="刷新明细"
+            label={bi("Refresh details", "刷新明细")}
             variant="ghost"
             surface="raised"
             size="sm"
             disabled={loading()}
             onPress={() => setRefresh((n) => n + 1)}
           />
-          <Btn label="关闭" variant="ghost" surface="raised" size="sm" onPress={props.onClose} />
+          <Btn label={bi("Close", "关闭")} variant="ghost" surface="raised" size="sm" onPress={props.onClose} />
         </div>
       }
     >
       <ErrorAlert message={error()} />
       <Show when={loading()}>
-        <EmptyNote label="正在读取用量明细…" />
+        <EmptyNote label={bi("Loading usage details…", "正在读取用量明细…")} />
       </Show>
       <Show when={receipt()}>
         {(r) => (
@@ -682,20 +684,19 @@ export function RunReceiptDialog(props: RunReceiptDialogProps): JSX.Element {
             <div class="flex flex-wrap items-center gap-2">
               <Badge label={runStateBadge(r().state).label} tone={runStateBadge(r().state).tone} />
               <Badge label={formatDurationMs(elapsedMs())} />
-              <Badge label={`${r().coverage.total} 次请求`} />
+              <Badge label={bi(`${r().coverage.total} requests`, `${r().coverage.total} 次请求`)} />
             </div>
 
             <p class="text-[11px] text-muted">
-              仅主模型请求，不含子代理、预取与缓存保活。订阅记录可能聚合多次模型调用；用量不是账单，未知不等于零。
-            </p>
+              {bi("Main model requests only, excluding subagents, prefetch and cache keepalive. Subscription records may aggregate model calls; usage is not a bill and unknown is not zero.", "仅主模型请求，不含子代理、预取与缓存保活。订阅记录可能聚合多次模型调用；用量不是账单，未知不等于零。")}</p>
             <div class="flex flex-wrap gap-1.5">
-              <Badge label={`完整 ${r().coverage.complete}`} tone="ok" />
-              <Badge label={`部分 ${r().coverage.partial}`} tone="attn" />
-              <Badge label={`未知 ${r().coverage.unknown}`} />
+              <Badge label={bi(`Complete ${r().coverage.complete}`, `完整 ${r().coverage.complete}`)} tone="ok" />
+              <Badge label={bi(`Partial ${r().coverage.partial}`, `部分 ${r().coverage.partial}`)} tone="attn" />
+              <Badge label={bi(`Unknown ${r().coverage.unknown}`, `未知 ${r().coverage.unknown}`)} />
             </div>
             <RunDiagnosticsCard receipt={r()} client={props.controller} scope={scope()} />
 
-            <SettingCard title="Token 汇总">
+            <SettingCard title={bi("Token totals", "Token 汇总")}>
               <For each={visibleTokenFields()}>
                 {(field, idx) => {
                   const row = () => r().totals[field.key]
@@ -722,14 +723,14 @@ export function RunReceiptDialog(props: RunReceiptDialogProps): JSX.Element {
 
             <div class="flex flex-col gap-1.5">
               <div class="flex items-center justify-between px-0.5 text-[12px]">
-                <span class="font-medium text-muted">请求明细</span>
+                <span class="font-medium text-muted">{bi("Request details", "请求明细")}</span>
                 <Show when={r().attempts_truncated}>
-                  <span class="text-[11px] text-muted">仅最近 100 条</span>
+                  <span class="text-[11px] text-muted">{bi("Latest 100 only", "仅最近 100 条")}</span>
                 </Show>
               </div>
               <Show
                 when={r().attempts.length > 0}
-                fallback={<EmptyNote label="暂无请求记录" class="py-3" />}
+                fallback={<EmptyNote label={bi("No request records", "暂无请求记录")} class="py-3" />}
               >
                 <div class="flex flex-col gap-1.5">
                   <For each={r().attempts}>

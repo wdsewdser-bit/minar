@@ -316,7 +316,7 @@ try {
   async function dismiss() {await cdp.send('Input.dispatchKeyEvent',{type:'keyDown',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});await cdp.send('Input.dispatchKeyEvent',{type:'keyUp',key:'Escape',code:'Escape',windowsVirtualKeyCode:27});await sleep(200)}
   for(const width of [320,360,390,430,1366]){
     const mobile=width<640
-    await cdp.setViewport(width,844,mobile);await sleep(200)
+    await cdp.setViewport(width,844,mobile);await cdp.evalJs('window.mockConstraints(false)');await sleep(200)
     for(const id of ['composer-plus-btn','policy-picker','model-thinking-trigger','composer-send-btn'])
       await assertFits(sel(id),mobile)
     const model=await box(sel('model-thinking-trigger'))
@@ -335,7 +335,13 @@ try {
       assert.ok(longModel.label.right<=longModel.effort.left+1&&longModel.effort.right<=longModel.arrow.left+1&&longModel.arrow.right<=longModel.button.right+1,JSON.stringify(longModel))
       assert.ok(longModel.clipped,JSON.stringify(longModel))
     }
-    if(mobile) await assertFits(sel('mobile-ultra-inline'),true)
+    if(mobile) {
+      await assertFits(sel('mobile-ultra-inline'),true)
+      const card=await assertFits(sel('composer-card'))
+      const controls=await box('.composer-controls')
+      assert.ok(card.h<=100&&controls.h<=41,JSON.stringify({card,controls}))
+      if(width===390)await cdp.screenshot('composer-compact-idle-390.png')
+    }
     await cdp.clickSelector(sel('composer-plus-btn'))
     await cdp.waitFor(`Boolean(document.querySelector('${sel('attach-btn')}'))`,3000,'plus menu')
     await sleep(250)
@@ -355,7 +361,7 @@ try {
     await assertFits('.composer-model-popover')
     assert.equal((await box(sel('thinking-level-persistent'))).disabled,false)
     await dismiss()
-    await cdp.evalJs('window.mockRun(true)')
+    await cdp.evalJs('window.mockConstraints(true);window.mockRun(true)')
     if(mobile){
       await assertFits(sel('statusline-mobile'),true)
       const compact=await cdp.evalJs(`(() => {
@@ -377,7 +383,7 @@ try {
       assert.ok(hud.rowScroll<=hud.rowClient+1&&hud.buttonScroll<=hud.buttonClient+1,JSON.stringify(hud))
       assert.ok(Math.max(...hud.children.map(c=>c.mid))-Math.min(...hud.children.map(c=>c.mid))<=2,JSON.stringify(hud))
       assert.ok(hud.children.every(c=>c.x>=hud.buttonLeft-1&&c.right<=hud.buttonRight+1),JSON.stringify(hud))
-      await assertFits(sel('statusline-mobile-agents'),true)
+      assert.equal(await cdp.evalJs("Boolean(document.querySelector('[data-testid=statusline-mobile-agents]'))"),false)
       await cdp.clickSelector(sel('statusline-mobile-details'))
       await cdp.waitFor("Boolean(document.querySelector('[data-testid=statusline-mobile-breakdown]'))",3000,'HUD breakdown')
       await sleep(250)
@@ -419,6 +425,15 @@ try {
     if(width===390)await cdp.screenshot('composer-mobile-390.png')
     console.log('composer controls verified at',width)
   }
+  // Server usage can still say running after the terminal event. Check idle
+  // and archived states, and ensure persistent counters are not in the HUD.
+  await cdp.evalJs("window.mockArchive(true)")
+  await cdp.waitFor("!document.querySelector('[data-testid=statusline-running-pill]')",3000,'archived HUD not running')
+  assert.equal(await cdp.evalJs("Boolean(document.querySelector('[data-testid=statusline-tokens-btn], [data-testid=statusline-lifetime-usage], [data-testid=statusline-agents-btn], [data-testid^=statusline-subagent-]'))"),false)
+  await cdp.evalJs("window.mockArchive(false); window.mockRun(true)")
+  await cdp.waitFor("Boolean(document.querySelector('[data-testid=statusline-running-pill]'))",3000,'active HUD running')
+  await cdp.evalJs("window.mockRun(false)")
+  await cdp.waitFor("!document.querySelector('[data-testid=statusline-running-pill]')",3000,'completed HUD not running')
   await cdp.evalJs("window.mockThinking('medium');window.mockDecision('effort')")
   await cdp.clickSelector(sel('model-thinking-trigger'))
   await cdp.clickSelector(sel('thinking-auto-chip'))

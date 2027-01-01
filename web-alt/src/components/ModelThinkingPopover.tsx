@@ -1,3 +1,4 @@
+import { bi } from '../theme/i18n.ts'
 import { createMemo, createSignal, For, type JSX, Show } from 'solid-js'
 import { type MinarController, type ProviderStatus, parseExplicitModel } from '../kernel/store.ts'
 import { providerModels, shortModelLabel } from '../protocol/features/models/modelLabels.ts'
@@ -229,7 +230,7 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
 
   const triggerParts = createMemo(() => {
     const target = resolvedTarget()
-    if (!target.modelId) return { model: '未选模型', effort: '' }
+    if (!target.modelId) return { model: bi("no model chosen", "未选模型"), effort: '' }
     const rawName = shortModelLabel(
       displaySelection().model_id,
       poolList(),
@@ -237,7 +238,7 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
       currentProvider(),
     )
     const modelName = formatCompactModelName(rawName) || rawName
-    const effort = isEffortAuto() ? '自动' : thinkingLabelShortZh(effectiveThinking())
+    const effort = isEffortAuto() ? bi("Auto", "自动") : thinkingLabelShortZh(effectiveThinking())
     return { model: modelName, effort }
   })
 
@@ -360,11 +361,11 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
       width={368}
       contentClass="composer-model-popover flex flex-col gap-3 p-3"
       trigger={
-        <WithTooltip text={open() ? undefined : '模型与推理深度'}>
+        <WithTooltip text={open() ? undefined : bi("Model and reasoning effort", "模型与推理深度")}>
           <button
             type="button"
             data-testid="model-thinking-trigger"
-            aria-label={`模型与推理深度：${triggerLabel()}`}
+            aria-label={bi(`Model and reasoning effort: ${triggerLabel()}`, `模型与推理深度：${triggerLabel()}`)}
             aria-expanded={open()}
             disabled={isDisabled()}
             class={`composer-model-trigger inline-flex h-7 max-w-[172px] min-w-0 cursor-pointer items-center gap-1.5 rounded-[8px] px-2 text-[12px] font-medium transition-colors disabled:cursor-default disabled:opacity-45 sm:max-w-[240px] ${
@@ -387,12 +388,12 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
       }
     >
       <Show when={props.running}>
-        <p data-testid="model-picker-running-note" class="rounded-[6px] bg-hover-paper px-2 py-1.5 text-[11px] text-muted">本轮运行中，结束后可更改模型与思考档位。</p>
+        <p data-testid="model-picker-running-note" class="rounded-[6px] bg-hover-paper px-2 py-1.5 text-[11px] text-muted">{bi("A turn is running. Change model and effort when it ends.", "本轮运行中，结束后可更改模型与思考档位。")}</p>
       </Show>
       {/* Section 1: Available Models */}
       <div class="flex flex-col gap-1.5">
         <div class="flex items-center justify-between gap-2">
-          <span class="text-[12px] font-medium text-muted">可用模型</span>
+          <span class="text-[12px] font-medium text-muted">{bi("Available models", "可用模型")}</span>
           <Show when={props.onOpenModelsSettings}>
             <button
               type="button"
@@ -403,7 +404,7 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
               }}
               class="cursor-pointer rounded-[5px] px-1.5 py-0.5 text-[11px] font-medium text-accent transition-colors hover:bg-hover-raised"
             >
-              管理模型
+              {bi("Manage models", "管理模型")}
             </button>
           </Show>
         </div>
@@ -414,7 +415,7 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
             data-testid="model-thinking-search"
             value={searchQuery()}
             onInput={(e) => setSearchQuery(e.currentTarget.value)}
-            placeholder="筛选模型…"
+            placeholder={bi("Filter models…", "筛选模型…")}
             class="h-7 rounded-[6px] border border-edge bg-paper px-2.5 text-[12px] text-title placeholder:text-muted focus:border-accent"
           />
         </Show>
@@ -422,7 +423,7 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
         <Show
           when={filteredGroups().length > 0}
           fallback={
-            <EmptyNote label={searchQuery().trim() ? '无匹配模型' : '暂无可用模型'} class="py-3" />
+            <EmptyNote label={searchQuery().trim() ? bi("No matching models", "无匹配模型") : bi("No available models", "暂无可用模型")} class="py-3" />
           }
         >
           <div class="flex max-h-[210px] flex-col gap-2 overflow-y-auto">
@@ -440,8 +441,8 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
                       size="sm"
                       surface="raised"
                       testID={`provider-refresh-${group.providerId}`}
-                      tooltip="检测服务商"
-                      accessibilityLabel={`检测服务商 ${group.providerId}`}
+                      tooltip={bi("Check provider", "检测服务商")}
+                      accessibilityLabel={bi(`Check provider ${group.providerId}`, `检测服务商 ${group.providerId}`)}
                       disabled={checkingProviderId() === group.providerId}
                       onPress={() => void handleCheckProvider(group.providerId)}
                       class="h-[22px] w-[22px]"
@@ -505,7 +506,7 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
       {/* Section 2: Reasoning Effort */}
       <div class="flex flex-col gap-1.5">
         <div class="flex items-center justify-between gap-2">
-          <span class="text-[12px] font-medium text-muted">推理深度</span>
+          <span class="text-[12px] font-medium text-muted">{bi("Reasoning effort", "推理深度")}</span>
           <Show when={effortAutoMode()}>
             <button
               type="button"
@@ -528,7 +529,7 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
               <Show when={isEffortAuto()}>
                 <span class="h-1.5 w-1.5 rounded-full bg-accent" />
               </Show>
-              <span>自动</span>
+              <span>{bi("Auto", "自动")}</span>
             </button>
           </Show>
         </div>
@@ -542,14 +543,14 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
           size="sm"
         />
         <Show when={!supportedLevels().includes(effectiveThinking())}>
-          <p class="text-[11px] text-muted">当前模型不支持已保存的推理深度 {thinkingLabelShortZh(effectiveThinking())}。</p>
+          <p class="text-[11px] text-muted">{bi("The current model does not support the saved reasoning effort.", "当前模型不支持已保存的推理深度")} {thinkingLabelShortZh(effectiveThinking())}。</p>
         </Show>
       </div>
 
       {/* Section 3: Baseline Tier */}
       <div class="flex flex-col gap-1.5">
         <div class="flex items-center justify-between gap-2">
-          <span class="text-[12px] font-medium text-muted">模型档位</span>
+          <span class="text-[12px] font-medium text-muted">{bi("Model tier", "模型档位")}</span>
           <Show when={tierAutoMode()}>
             <button type="button" data-testid="tier-auto-chip" aria-pressed={isTierAuto()}
               disabled={changeDisabled() || effectiveThinking() === 'persistent'}
@@ -557,7 +558,7 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
                 ...currentAutoSelection(), tier_auto: true, effort_auto: false,
               } })}
               class={`inline-flex h-5 cursor-pointer items-center gap-1 rounded-full border px-2 text-[11px] font-medium transition-colors ${isTierAuto() ? 'border-accent bg-picked text-title' : 'border-edge text-muted hover:bg-hover-raised'}`}>
-              自动
+              {bi("Auto", "自动")}
             </button>
           </Show>
         </div>
@@ -581,7 +582,7 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
 
       <Show when={isTierAuto() || isEffortAuto()}>
         <div class="flex flex-col gap-1.5 border-t border-line pt-2">
-          <span class="text-[12px] font-medium text-muted">自动选择基准</span>
+          <span class="text-[12px] font-medium text-muted">{bi("Auto-selection baseline", "自动选择基准")}</span>
           <Show when={isTierAuto()} fallback={
             <SegmentedControl
               options={THINKING_SEGMENTS.filter((item) => item.id !== '' && item.id !== 'persistent')}

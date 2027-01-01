@@ -24,6 +24,7 @@ import {
   normalizeHexColor,
   sanitizeCustomThemeConfig,
 } from './customTheme.ts'
+import { bi } from './i18n.ts'
 import {
   type Appearance,
   FONT_SANS,
@@ -60,14 +61,14 @@ export const STORAGE_KEY_CUSTOM_THEME = 'minar.ui.customTheme'
 export const STORAGE_KEY_WALLPAPER = 'minar.ui.wallpaper'
 
 export const STATUSLINE_MODES = [
-  { id: 'full', name: '完整' },
-  { id: 'compact', name: '精简' },
-  { id: 'hidden', name: '隐藏' },
+  { id: 'full', name: bi('Full', '完整') },
+  { id: 'compact', name: bi('Compact', '精简') },
+  { id: 'hidden', name: bi('Hidden', '隐藏') },
 ] as const
 
 export const STATUSLINE_DENSITIES = [
-  { id: 'full', name: '完整' },
-  { id: 'compact', name: '精简' },
+  { id: 'full', name: bi('Full', '完整') },
+  { id: 'compact', name: bi('Compact', '精简') },
 ] as const
 
 export type StatuslineMode = (typeof STATUSLINE_MODES)[number]['id']

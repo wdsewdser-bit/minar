@@ -9,8 +9,10 @@ import {
   validConstraint,
 } from '../protocol/features/composer/sessionConstraint.ts'
 import { type RevertPreview, readRevertPreview } from '../protocol/features/revert/revertPreview.ts'
+import { errorText } from '../protocol/lib/errors.ts'
 import type { RevertMode } from '../protocol/types.ts'
 import { COPY } from '../theme/copy.ts'
+import { bi } from '../theme/i18n.ts'
 import {
   Badge,
   Btn,
@@ -31,7 +33,7 @@ function shortWorkspaceName(pathDisplay: string | undefined): string {
 }
 
 function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
+  return errorText(err)
 }
 
 // ── 1. CreateSessionDialog ───────────────────────────────────────────────────
@@ -43,8 +45,8 @@ export interface CreateSessionDialogProps {
 }
 
 const WORKSPACE_MODES = [
-  { id: 'existing', name: '已有工作区' },
-  { id: 'custom', name: '自定义路径' },
+  { id: 'existing', name: bi('Existing workspace', '已有工作区') },
+  { id: 'custom', name: bi('Custom path', '自定义路径') },
 ] as const
 
 type WorkspaceMode = (typeof WORKSPACE_MODES)[number]['id']
@@ -95,7 +97,7 @@ export function CreateSessionDialog(props: CreateSessionDialogProps): JSX.Elemen
     const path = customPath().trim()
     const hasWorkspaces = props.controller.store.workspaces().length > 0
     if (wsMode() === 'custom' && hasWorkspaces && !path) {
-      setError('请输入工作目录路径')
+      setError(bi('Enter the working directory path', '请输入工作目录路径'))
       return
     }
     setBusy(true)
@@ -127,14 +129,14 @@ export function CreateSessionDialog(props: CreateSessionDialogProps): JSX.Elemen
       footer={
         <>
           <Btn
-            label="取消"
+            label={bi('Cancel', '取消')}
             variant="ghost"
             surface="raised"
             disabled={busy()}
             onPress={props.onClose}
           />
           <Btn
-            label={busy() ? '创建中…' : '创建'}
+            label={busy() ? bi('Creating…', '创建中…') : bi('Create', '创建')}
             variant="solid"
             disabled={busy()}
             testID="create-session-submit"
@@ -144,7 +146,7 @@ export function CreateSessionDialog(props: CreateSessionDialogProps): JSX.Elemen
       }
     >
       <label class="flex flex-col gap-1.5">
-        <span class="text-[12px] font-medium text-muted">标题</span>
+        <span class="text-[12px] font-medium text-muted">{bi('Title', '标题')}</span>
         <input
           ref={titleInputEl}
           type="text"
@@ -158,7 +160,7 @@ export function CreateSessionDialog(props: CreateSessionDialogProps): JSX.Elemen
           }}
           placeholder={COPY.newChat}
           data-testid="new-session-title"
-          aria-label="对话标题"
+          aria-label={bi('Chat title', '对话标题')}
           class="h-[34px] rounded-[8px] border border-edge bg-paper px-2.5 text-[13px] text-title placeholder:text-muted focus:border-accent"
         />
       </label>
@@ -190,10 +192,10 @@ export function CreateSessionDialog(props: CreateSessionDialogProps): JSX.Elemen
                   void handleSubmit()
                 }
               }}
-              placeholder="工作目录路径"
+              placeholder={bi('Working directory path', '工作目录路径')}
               spellcheck={false}
               data-testid="create-session-workspace-path"
-              aria-label="工作目录路径"
+              aria-label={bi('Working directory path', '工作目录路径')}
               class="h-[34px] rounded-[8px] border border-edge bg-paper px-2.5 font-mono text-[12px] text-title placeholder:text-muted focus:border-accent"
             />
           }
@@ -235,7 +237,7 @@ export function CreateSessionDialog(props: CreateSessionDialogProps): JSX.Elemen
             checked={ultra()}
             onChange={setUltra}
             testID="create-session-ultra"
-            accessibilityLabel="Ultra 模式"
+            accessibilityLabel={bi('Ultra mode', 'Ultra 模式')}
           />
         </SettingRow>
       </SettingCard>
@@ -305,14 +307,14 @@ export function RenameSessionDialog(props: RenameSessionDialogProps): JSX.Elemen
       footer={
         <>
           <Btn
-            label="取消"
+            label={bi('Cancel', '取消')}
             variant="ghost"
             surface="raised"
             disabled={busy()}
             onPress={props.onClose}
           />
           <Btn
-            label={busy() ? '保存中…' : '保存'}
+            label={busy() ? bi('Saving…', '保存中…') : bi('Save', '保存')}
             variant="solid"
             disabled={!canSave()}
             testID="rename-session-submit"
@@ -332,9 +334,9 @@ export function RenameSessionDialog(props: RenameSessionDialogProps): JSX.Elemen
             void handleSave()
           }
         }}
-        placeholder="输入对话名称"
+        placeholder={bi('Enter chat name', '输入对话名称')}
         data-testid="rename-session-input"
-        aria-label="对话名称"
+        aria-label={bi('Chat name', '对话名称')}
         class="h-9 rounded-[8px] border border-edge bg-paper px-2.5 text-[13px] text-title placeholder:text-muted focus:border-accent"
       />
       <ErrorAlert message={error()} />
@@ -386,14 +388,14 @@ export function DeleteSessionDialog(props: DeleteSessionDialogProps): JSX.Elemen
       footer={
         <>
           <Btn
-            label="取消"
+            label={bi('Cancel', '取消')}
             variant="ghost"
             surface="raised"
             disabled={busy()}
             onPress={props.onClose}
           />
           <Btn
-            label={busy() ? '删除中…' : '删除'}
+            label={busy() ? bi('Deleting…', '删除中…') : bi('Delete', '删除')}
             variant="bad"
             disabled={!props.sessionId || busy()}
             testID="delete-session-submit"
@@ -403,7 +405,7 @@ export function DeleteSessionDialog(props: DeleteSessionDialogProps): JSX.Elemen
       }
     >
       <div class="rounded-[8px] border border-line bg-hover-raised px-3 py-2.5 text-[14px] font-medium text-title">
-        {props.title || '未命名对话'}
+        {props.title || bi('Untitled chat', '未命名对话')}
       </div>
       <ErrorAlert message={error()} />
     </ModalDialog>
@@ -428,9 +430,9 @@ export interface RevertDialogProps {
 }
 
 const REVERT_MODES: readonly { readonly id: RevertMode; readonly name: string }[] = [
-  { id: 'context_only', name: '仅对话' },
-  { id: 'files_only', name: '仅文件' },
-  { id: 'both', name: '对话与文件' },
+  { id: 'context_only', name: bi('Conversation only', '仅对话') },
+  { id: 'files_only', name: bi('Files only', '仅文件') },
+  { id: 'both', name: bi('Conversation and files', '对话与文件') },
 ]
 
 export function RevertDialog(props: RevertDialogProps): JSX.Element {
@@ -455,7 +457,9 @@ export function RevertDialog(props: RevertDialogProps): JSX.Element {
   })
 
   const dialogTitle = createMemo(() =>
-    props.target ? `回滚到第 ${props.target.turn} 轮之前` : COPY.revertChanges,
+    props.target
+      ? bi(`Revert to before turn ${props.target.turn}`, `回滚到第 ${props.target.turn} 轮之前`)
+      : COPY.revertChanges,
   )
 
   const handlePreview = async (): Promise<void> => {
@@ -485,7 +489,11 @@ export function RevertDialog(props: RevertDialogProps): JSX.Element {
     try {
       const reply = await props.controller.revertSession(t.sessionId, mode(), t.messageId)
       if (reply?.rejection) {
-        setError(reply.rejection.message || reply.rejection.reason || '回滚未通过校验')
+        setError(
+          reply.rejection.message ||
+            reply.rejection.reason ||
+            bi('Revert validation failed', '回滚未通过校验'),
+        )
         return
       }
       if (mode() !== 'files_only' && t.text && props.onRestoredDraft) {
@@ -510,21 +518,21 @@ export function RevertDialog(props: RevertDialogProps): JSX.Element {
       footer={
         <>
           <Btn
-            label="取消"
+            label={bi('Cancel', '取消')}
             variant="ghost"
             surface="raised"
             disabled={reverting()}
             onPress={props.onClose}
           />
           <Btn
-            label={previewing() ? '预览中…' : COPY.previewRevert}
+            label={previewing() ? bi('Previewing…', '预览中…') : COPY.previewRevert}
             variant="default"
             disabled={previewing() || reverting() || !props.target}
             testID="revert-preview-btn"
             onPress={() => void handlePreview()}
           />
           <Btn
-            label={reverting() ? '回滚中…' : '确认回滚'}
+            label={reverting() ? bi('Reverting…', '回滚中…') : bi('Confirm revert', '确认回滚')}
             variant="bad"
             disabled={reverting() || !props.target}
             testID="revert-confirm-btn"
@@ -565,13 +573,21 @@ export function RevertDialog(props: RevertDialogProps): JSX.Element {
               </span>
               <div class="flex items-center gap-1.5">
                 <Show when={p().mode !== 'files_only'}>
-                  <Badge label={`移除 ${p().context_messages_removed} 条`} />
+                  <Badge
+                    label={bi(
+                      `Remove ${p().context_messages_removed} messages`,
+                      `移除 ${p().context_messages_removed} 条`,
+                    )}
+                  />
                 </Show>
                 <Show when={p().mode !== 'context_only'}>
-                  <Badge label={`文件 ${p().path_count}`} />
+                  <Badge label={bi(`Files ${p().path_count}`, `文件 ${p().path_count}`)} />
                 </Show>
                 <Show when={p().conflict_count > 0}>
-                  <Badge label={`冲突 ${p().conflict_count}`} tone="bad" />
+                  <Badge
+                    label={bi(`Conflicts ${p().conflict_count}`, `冲突 ${p().conflict_count}`)}
+                    tone="bad"
+                  />
                 </Show>
               </div>
             </div>
@@ -581,7 +597,9 @@ export function RevertDialog(props: RevertDialogProps): JSX.Element {
                   {(item) => (
                     <div class="flex items-center gap-1.5">
                       <Badge
-                        label={item.action === 'remove' ? '删除' : '恢复'}
+                        label={
+                          item.action === 'remove' ? bi('Delete', '删除') : bi('Restore', '恢复')
+                        }
                         tone={item.action === 'remove' ? 'bad' : 'ok'}
                       />
                       <span class="min-w-0 flex-1 truncate font-mono text-[11px] text-ink">
@@ -671,7 +689,12 @@ export function SessionConstraintsDialog(props: SessionConstraintsDialogProps): 
     const sid = props.sessionId
     if (!sid || saving()) return
     if (!clear && !canSubmit()) {
-      setError(`指令内容不能为空，且须不超过 ${CONSTRAINT_MAX_BYTES} 字节`)
+      setError(
+        bi(
+          `Instructions cannot be empty and must not exceed ${CONSTRAINT_MAX_BYTES} bytes`,
+          `指令内容不能为空，且须不超过 ${CONSTRAINT_MAX_BYTES} 字节`,
+        ),
+      )
       return
     }
     setSaving(true)
@@ -698,7 +721,7 @@ export function SessionConstraintsDialog(props: SessionConstraintsDialogProps): 
         <>
           <Show when={Boolean(view()?.constraint)}>
             <Btn
-              label="清空指令"
+              label={bi('Clear instructions', '清空指令')}
               variant="ghost"
               surface="raised"
               disabled={saving() || loading()}
@@ -708,14 +731,14 @@ export function SessionConstraintsDialog(props: SessionConstraintsDialogProps): 
           </Show>
           <div class="flex-1" />
           <Btn
-            label="取消"
+            label={bi('Cancel', '取消')}
             variant="ghost"
             surface="raised"
             disabled={saving()}
             onPress={props.onClose}
           />
           <Btn
-            label={saving() ? '保存中…' : '保存'}
+            label={saving() ? bi('Saving…', '保存中…') : bi('Save', '保存')}
             variant="solid"
             disabled={saving() || loading() || !canSubmit()}
             testID="constraints-save-btn"
@@ -725,7 +748,12 @@ export function SessionConstraintsDialog(props: SessionConstraintsDialogProps): 
       }
     >
       <div class="flex items-center justify-between text-[12px] text-muted">
-        <span>仅作用于当前对话的附加规则与约束</span>
+        <span>
+          {bi(
+            'Additional rules and constraints for this conversation only',
+            '仅作用于当前对话的附加规则与约束',
+          )}
+        </span>
         <span class={`font-mono text-[11px] tabular-nums ${isValid() ? 'text-muted' : 'text-bad'}`}>
           {`${usedBytes()} / ${CONSTRAINT_MAX_BYTES} B`}
         </span>
@@ -739,7 +767,10 @@ export function SessionConstraintsDialog(props: SessionConstraintsDialogProps): 
           setText(e.currentTarget.value)
           setError(null)
         }}
-        placeholder="输入当前对话须持续遵守的规范、禁忌或输出要求…"
+        placeholder={bi(
+          'Enter ongoing requirements, prohibitions or output instructions for this conversation…',
+          '输入当前对话须持续遵守的规范、禁忌或输出要求…',
+        )}
         data-testid="constraints-textarea"
         aria-label={COPY.sessionInstructions}
         class="w-full resize-y rounded-[8px] border border-edge bg-paper p-3 text-[13px] leading-[1.6] text-title placeholder:text-muted focus:border-accent disabled:opacity-55"
@@ -747,7 +778,13 @@ export function SessionConstraintsDialog(props: SessionConstraintsDialogProps): 
 
       <ErrorAlert
         message={
-          error() ?? (isValid() ? null : `指令内容超出 ${CONSTRAINT_MAX_BYTES} 字节或包含控制字符`)
+          error() ??
+          (isValid()
+            ? null
+            : bi(
+                `Instructions exceed ${CONSTRAINT_MAX_BYTES} bytes or contain control characters`,
+                `指令内容超出 ${CONSTRAINT_MAX_BYTES} 字节或包含控制字符`,
+              ))
         }
       />
     </ModalDialog>
