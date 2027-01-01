@@ -10,5 +10,7 @@ try {
   if (theme === "system") theme = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
   if (/^(light|dark|charcoal)$/.test(theme)) document.documentElement.dataset.theme = theme;
   var accent = saved("accent");
-  if (/^(teal|indigo|terra|graphite)$/.test(accent)) document.documentElement.dataset.accent = accent;
+  if (/^(teal|indigo|terra|graphite|palette)$/.test(accent)) document.documentElement.dataset.accent = accent;
+  var skin = saved("skin");
+  if (/^(classic|claude|chatgpt)$/.test(skin)) document.documentElement.dataset.skin = skin;
 } catch (e) {}

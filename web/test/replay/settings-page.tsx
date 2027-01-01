@@ -23,6 +23,7 @@ const runtime = { catalog_fingerprint: "mock", tools: [], servers: [] };
 const probe = {
   modelWrites: [] as unknown[],
   rotationWrites: [] as unknown[],
+  providerWrites: [] as unknown[],
   deviceReads: 0,
   pairRequests: 0,
   mcpWrites: 0,
@@ -74,7 +75,10 @@ render(
             activePreset={null}
             unsupportedMethods={{}}
             onRecheck={async () => {}}
-            onSaveProvider={async () => ""}
+            onSaveProvider={async (provider) => {
+              probe.providerWrites.push(provider);
+              return "Saved";
+            }}
             loadProjectTiers={async () => []}
             onSaveTier={async (scope, binding, id) => {
               probe.tierWrites.push(buildTierSetParams(scope, binding, id));

@@ -1,5 +1,7 @@
 # Optional redesigned WebUI
 
+> **Experimental frontend.** For production, use the original WebUI with the optional Claude/ChatGPT interface style in Appearance. It preserves the complete model, provider, account and ledger controls. See the [functional audit](../docs/operations/alternate-ui-functional-audit.md).
+
 The imported Minar UI v1.0.2 archive (MIT, `LICENSE`) is a separate SolidJS/Kobalte/Tailwind v4 frontend. The stock `web/` and backend remain authoritative. The bundled ZIP was reviewed and source imported; its installer was not executed. No migration, credential copy or changes to server settings are required.
 
 ## Build locally

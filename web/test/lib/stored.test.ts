@@ -76,4 +76,10 @@ test("the page starts in the saved theme and language, also when a release befor
   assert.deepEqual(start({ "minar.theme": "system" }, true), { theme: "light" });
   assert.deepEqual(start({ "minar.theme": "neon", "minar.accent": "pink" }), {});
   assert.deepEqual(start({ "minar.language": "zh" }), { theme: "dark", lang: "zh-CN" });
+  assert.deepEqual(start({ "minar.skin": "claude", "minar.accent": "palette" }), {
+    theme: "dark",
+    accent: "palette",
+    skin: "claude",
+  });
+  assert.deepEqual(start({ "minar.skin": "invalid" }), { theme: "dark" });
 });

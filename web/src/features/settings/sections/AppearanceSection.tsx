@@ -3,7 +3,7 @@ import { Choices } from "../../../components/Choices.tsx";
 import { SettingsCard, SettingsRow } from "../../../components/SettingsCard.tsx";
 import { Toggle } from "../../../components/Toggle.tsx";
 import { LANGUAGE_NAMES, LANGUAGES, t } from "../../../i18n/translate.ts";
-import { ACCENTS, shownTheme, type ThemePref } from "../../../lib/prefs.ts";
+import { ACCENTS, SKINS, type SkinPref, shownTheme, type ThemePref } from "../../../lib/prefs.ts";
 import type { AppearanceDraft } from "../drafts/createAppearanceDraft.ts";
 
 const THEME_CARDS = {
@@ -20,6 +20,13 @@ const THEME_CARDS = {
 };
 
 const THEME_IDS = Object.keys(THEME_CARDS) as ThemePref[];
+const SKIN_IDS = SKINS.map(([id]) => id);
+const SKIN_LABELS = Object.fromEntries(SKINS) as Record<SkinPref, string>;
+const SKIN_PREVIEWS: Record<SkinPref, { surface: string; side: string; ink: string; dot: string }> = {
+  classic: { surface: "#141517", side: "#0e0f11", ink: "#ececee", dot: "#4cc9ae" },
+  claude: { surface: "#faf9f7", side: "#f4f3ef", ink: "#2e2d2a", dot: "#b55231" },
+  chatgpt: { surface: "#ffffff", side: "#f9f9f9", ink: "#212121", dot: "#0d0d0d" },
+};
 
 export function AppearanceSection(props: { appearance: AppearanceDraft }) {
   const { current, edit, permission, canKeepDrafts } = props.appearance;
@@ -46,6 +53,42 @@ export function AppearanceSection(props: { appearance: AppearanceDraft }) {
         title={t("Theme and color")}
         sub={t("Changes show at once. “Save” at the bottom keeps them for this device.")}
       >
+        <SettingsRow
+          stack
+          title={t("Interface style")}
+          desc={t("Only changes the visuals. Models, accounts, history and every other control stay the same.")}
+        >
+          <Choices
+            label={t("Interface style")}
+            class="settings-skin-grid"
+            optionClass="settings-skin-card"
+            options={SKIN_IDS}
+            value={current().skin}
+            onChange={(skin) => edit({ skin })}
+          >
+            {(id) => {
+              const card = SKIN_PREVIEWS[id];
+              return (
+                <>
+                  <span
+                    class="settings-skin-preview"
+                    style={{ background: card.surface, color: card.ink }}
+                    aria-hidden="true"
+                  >
+                    <span class="settings-skin-side" style={{ background: card.side }} />
+                    <span class="settings-skin-lines">
+                      <i />
+                      <i />
+                      <i />
+                    </span>
+                    <span class="settings-skin-dot" style={{ background: card.dot }} />
+                  </span>
+                  <strong>{SKIN_LABELS[id]}</strong>
+                </>
+              );
+            }}
+          </Choices>
+        </SettingsRow>
         <Choices
           label={t("Theme")}
           class="settings-theme-grid"
@@ -86,7 +129,13 @@ export function AppearanceSection(props: { appearance: AppearanceDraft }) {
                       checked={current().accent === id}
                       onChange={() => edit({ accent: id })}
                     />
-                    <span class="settings-swatch" data-theme={shownTheme()} data-accent={id} aria-hidden="true" />
+                    <span
+                      class="settings-swatch"
+                      data-theme={shownTheme()}
+                      data-skin={current().skin}
+                      data-accent={id}
+                      aria-hidden="true"
+                    />
                     <span>{label}</span>
                   </label>
                 )}

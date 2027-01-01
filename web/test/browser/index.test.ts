@@ -13,4 +13,5 @@ import "./popovers.ts";
 import "./revert.ts";
 import "./sessions.ts";
 import "./settings.ts";
+import "./skins.ts";
 import "./thinking-scroll.ts";

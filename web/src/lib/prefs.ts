@@ -5,11 +5,19 @@ import { storedSignal } from "./stored.ts";
 const THEMES = ["dark", "light", "charcoal", "system"] as const;
 export type ThemePref = (typeof THEMES)[number];
 
+export const SKINS = [
+  ["classic", t("Original Minar")],
+  ["claude", t("Claude style")],
+  ["chatgpt", t("ChatGPT style")],
+] as const;
+export type SkinPref = (typeof SKINS)[number][0];
+
 export const ACCENTS = [
   ["teal", t("Teal")],
   ["indigo", t("Indigo")],
   ["terra", t("Terracotta")],
   ["graphite", t("Graphite")],
+  ["palette", t("Palette accent")],
 ] as const;
 export type AccentPref = (typeof ACCENTS)[number][0];
 
@@ -31,13 +39,18 @@ const canDock = () => typeof matchMedia !== "function" || matchMedia(PANEL_DOCK_
 /** The language from the next start of the page on. The present one is `language` in i18n/translate.ts. */
 export const [languagePref, setLanguagePref] = storedSignal<Language>("language", LANGUAGES, "en");
 const [themePref, saveTheme] = storedSignal<ThemePref>("theme", THEMES, "dark");
+const [skinPref, saveSkin] = storedSignal<SkinPref>(
+  "skin",
+  SKINS.map(([id]) => id),
+  "classic",
+);
 const [accentPref, saveAccent] = storedSignal<AccentPref>(
   "accent",
   ACCENTS.map(([id]) => id),
   "teal",
 );
 
-export { accentPref, themePref };
+export { accentPref, skinPref, themePref };
 
 export const [notifyPref, setNotifyPref] = storedSignal<boolean>("notify", ON_OFF, false);
 /** Whether messages show their time. */
@@ -66,10 +79,10 @@ const prefersLight = () => typeof matchMedia === "function" && matchMedia("(pref
 /** The theme on the page: with the "system" preference it is the one the system asks for. */
 export const [shownTheme, setShownTheme] = createSignal(resolveTheme(themePref(), prefersLight()));
 
-let preview: { theme: ThemePref; accent: AccentPref } | undefined;
+let preview: { theme: ThemePref; accent: AccentPref; skin?: SkinPref } | undefined;
 
 /** Shows a theme and an accent on the page without saving them. Without a draft, the saved ones come back. */
-export function previewAppearance(draft?: { theme: ThemePref; accent: AccentPref }) {
+export function previewAppearance(draft?: { theme: ThemePref; accent: AccentPref; skin?: SkinPref }) {
   preview = draft;
   applyTheme();
 }
@@ -78,10 +91,16 @@ export function applyTheme(pref: ThemePref = preview?.theme ?? themePref()): voi
   if (typeof document === "undefined") return;
   document.documentElement.dataset.theme = setShownTheme(resolveTheme(pref, prefersLight()));
   document.documentElement.dataset.accent = preview?.accent ?? accentPref();
+  document.documentElement.dataset.skin = preview?.skin ?? skinPref();
 }
 
 export function setThemePref(pref: ThemePref): void {
   saveTheme(pref);
+  applyTheme();
+}
+
+export function setSkinPref(skin: SkinPref): void {
+  saveSkin(skin);
   applyTheme();
 }
 

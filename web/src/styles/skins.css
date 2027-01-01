@@ -1,0 +1,343 @@
+/* The optional skins adapt the MIT-licensed Minar UI v1.0.2 palette (web-alt/LICENSE)
+ * to the existing stock DOM and components. No control is hidden, recreated or reparented.
+ * The original palette remains the default; brightness and custom accents are independent. */
+
+[data-skin="claude"][data-theme="light"] {
+  --bg: #faf9f7;
+  --side: #f4f3ef;
+  --surface: #ffffff;
+  --raised: #ffffff;
+  --sunken: #f4f3ef;
+  --hover: #efeeec;
+  --inspector: #faf9f7;
+  --bg-elevated-2: #eeede8;
+  --bg-user-bubble: #efeee9;
+  --panel: #f4f3ef;
+  --line: #e8e6e1;
+  --line-strong: #d7d5cf;
+  --text: #2e2d2a;
+  --text-user: #2e2d2a;
+  --sub: #615f5a;
+  --mute: #615f5a;
+  --skin-title: #161614;
+  --skin-solid: #b55231;
+  --skin-solid-hover: #a14628;
+  --skin-on-solid: #ffffff;
+  --skin-accent: #c96442;
+  --attn: #7c4704;
+  --attn-soft: #faf1de;
+  --attn-line: #b47318;
+  --danger: #a83220;
+  --danger-soft: #fbece9;
+  --ok: #1b693f;
+  --ok-soft: #eaf5ed;
+  --add: #1b693f;
+  --del: #a83220;
+  --add-bg: #eaf5ed;
+  --del-bg: #fbece9;
+  --syn-kw: #a14023;
+  --syn-str: #1b693f;
+  --syn-num: #8a520a;
+  --syn-com: #615f5a;
+  --scrim: #16161447;
+  --on-danger: #ffffff;
+}
+
+[data-skin="claude"][data-theme="dark"],
+[data-skin="claude"][data-theme="charcoal"] {
+  --bg: #21201e;
+  --side: #181817;
+  --surface: #2a2927;
+  --raised: #2a2927;
+  --sunken: #181817;
+  --hover: #2c2b29;
+  --inspector: #21201e;
+  --bg-elevated-2: #2e2c28;
+  --bg-user-bubble: #2e2d2a;
+  --panel: #181817;
+  --line: #2f2e2b;
+  --line-strong: #43413d;
+  --text: #d9d6cf;
+  --text-user: #d9d6cf;
+  --sub: #aba8a1;
+  --mute: #aba8a1;
+  --skin-title: #efede8;
+  --skin-solid: #d97757;
+  --skin-solid-hover: #e18668;
+  --skin-on-solid: #181817;
+  --skin-accent: #e28360;
+  --attn: #f6c970;
+  --attn-soft: #2b2316;
+  --attn-line: #a47729;
+  --danger: #ff9f8c;
+  --danger-soft: #311e1b;
+  --ok: #76dca6;
+  --ok-soft: #18281f;
+  --add: #76dca6;
+  --del: #ff9f8c;
+  --add-bg: #18281f;
+  --del-bg: #311e1b;
+  --syn-kw: #ee9878;
+  --syn-str: #84dea9;
+  --syn-num: #f2c16b;
+  --syn-com: #a29f97;
+  --scrim: #0000008c;
+  --on-danger: #181817;
+}
+
+[data-skin="chatgpt"][data-theme="light"] {
+  --bg: #ffffff;
+  --side: #f9f9f9;
+  --surface: #ffffff;
+  --raised: #ffffff;
+  --sunken: #f9f9f9;
+  --hover: #f2f2f2;
+  --inspector: #ffffff;
+  --bg-elevated-2: #f1f1f1;
+  --bg-user-bubble: #f4f4f4;
+  --panel: #f9f9f9;
+  --line: #ebebeb;
+  --line-strong: #d8d8d8;
+  --text: #212121;
+  --text-user: #212121;
+  --sub: #616161;
+  --mute: #616161;
+  --skin-title: #0d0d0d;
+  --skin-solid: #0d0d0d;
+  --skin-solid-hover: #252525;
+  --skin-on-solid: #ffffff;
+  --skin-accent: #454545;
+  --attn: #7c4700;
+  --attn-soft: #fef5df;
+  --attn-line: #b5740f;
+  --danger: #b3261e;
+  --danger-soft: #fceceb;
+  --ok: #146c3a;
+  --ok-soft: #eaf7ef;
+  --add: #146c3a;
+  --del: #b3261e;
+  --add-bg: #eaf7ef;
+  --del-bg: #fceceb;
+  --syn-kw: #6f33c7;
+  --syn-str: #146c3a;
+  --syn-num: #945200;
+  --syn-com: #616161;
+  --scrim: #0d0d0d47;
+  --on-danger: #ffffff;
+}
+
+[data-skin="chatgpt"][data-theme="dark"],
+[data-skin="chatgpt"][data-theme="charcoal"] {
+  --bg: #212121;
+  --side: #171717;
+  --surface: #2b2b2b;
+  --raised: #2b2b2b;
+  --sunken: #171717;
+  --hover: #2c2c2c;
+  --inspector: #212121;
+  --bg-elevated-2: #2d2d2d;
+  --bg-user-bubble: #2f2f2f;
+  --panel: #171717;
+  --line: #2f2f2f;
+  --line-strong: #444444;
+  --text: #dcdcdc;
+  --text-user: #dcdcdc;
+  --sub: #acacac;
+  --mute: #acacac;
+  --skin-title: #ededed;
+  --skin-solid: #ededed;
+  --skin-solid-hover: #dcdcdc;
+  --skin-on-solid: #171717;
+  --skin-accent: #d8d8d8;
+  --attn: #fcd277;
+  --attn-soft: #312716;
+  --attn-line: #a87a25;
+  --danger: #ffa79b;
+  --danger-soft: #331f1f;
+  --ok: #70e3a7;
+  --ok-soft: #182b21;
+  --add: #70e3a7;
+  --del: #ffa79b;
+  --add-bg: #182b21;
+  --del-bg: #331f1f;
+  --syn-kw: #c699ff;
+  --syn-str: #7ee3a8;
+  --syn-num: #f7c46c;
+  --syn-com: #a3a3a3;
+  --scrim: #0000008c;
+  --on-danger: #171717;
+}
+
+/* The accent chosen by a user is unchanged. "Palette accent" opts into the native
+ * terracotta or monochrome action colors. Default teal stays teal, including on both skins.
+ * These selectors also color the swatches, which carry their own theme/skin attributes. */
+[data-skin="claude"][data-accent="palette"],
+[data-skin="chatgpt"][data-accent="palette"] {
+  --ac: var(--skin-solid);
+  --ac-hover: var(--skin-solid-hover);
+  --ac-text: var(--skin-solid);
+  --on-ac: var(--skin-on-solid);
+}
+
+:root[data-skin="claude"],
+:root[data-skin="chatgpt"] {
+  --font: "Inter", "Noto Sans SC", "PingFang SC", "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif;
+  --mono: "JetBrains Mono", "Cascadia Code", "Cascadia Mono", Consolas, "SF Mono", ui-monospace, monospace;
+  --fs-ui: 14px;
+  --fs-body: 15.5px;
+  --lh-body: 1.72;
+  --r1: 8px;
+  --r2: 12px;
+  --r3: 16px;
+  --skin-cta: 8px;
+  --skin-bubble: 14px;
+  --skin-card-shadow: 0 1px 2px #16161409;
+  --skin-composer-shadow: 0 3px 14px #1616140e, 0 1px 2px #16161409;
+}
+
+:root[data-skin="chatgpt"] {
+  --r2: 16px;
+  --r3: 24px;
+  --skin-cta: 999px;
+  --skin-bubble: 18px;
+}
+
+:root[data-skin="claude"]:not([data-theme="light"]),
+:root[data-skin="chatgpt"]:not([data-theme="light"]) {
+  --skin-card-shadow: inset 0 1px 0 #ffffff08, 0 1px 3px #00000047;
+  --skin-composer-shadow: inset 0 1px 0 #ffffff0d, 0 6px 22px #00000057, 0 1px 3px #00000038;
+}
+
+/* Warm editorial text belongs to the assistant's prose, never to tool rows,
+ * inputs, model IDs, code, ledger entries or numeric readouts. */
+:root[data-skin="claude"] .msg-assistant .markdown-body,
+:root[data-skin="claude"] .home-title {
+  font-family: "Noto Serif", "Noto Serif SC", "Source Serif 4", "Songti SC", "SimSun", Georgia, serif;
+}
+:root[data-skin="claude"] .msg-assistant .markdown-body :is(code, pre, .mono) {
+  font-family: var(--mono);
+}
+
+/* Any structural CSS adjustments are scoped; no display/visibility, positioning,
+ * or event/ARIA changes. Keep stock overflow, mobile drawer, and layout behavior. */
+:root:is([data-skin="claude"], [data-skin="chatgpt"]) :is(.home-title, .settings-card-title, .dialog-title) {
+  color: var(--skin-title);
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+:root:is([data-skin="claude"], [data-skin="chatgpt"]) .brand {
+  font-weight: 600;
+  letter-spacing: 0;
+}
+:root:is([data-skin="claude"], [data-skin="chatgpt"]) .topbar {
+  background: var(--bg);
+  padding-inline: 16px;
+}
+:root:is([data-skin="claude"], [data-skin="chatgpt"]) .composer {
+  border-color: var(--line);
+  background: var(--surface);
+  box-shadow: var(--skin-composer-shadow);
+}
+:root:is([data-skin="claude"], [data-skin="chatgpt"]) .composer:focus-within {
+  border-color: var(--ac-border);
+}
+:root:is([data-skin="claude"], [data-skin="chatgpt"]) .bubble {
+  border-radius: var(--skin-bubble);
+}
+:root:is([data-skin="claude"], [data-skin="chatgpt"]) :is(.btn-primary, .btn-secondary, .btn-danger, .new-session) {
+  border-radius: var(--skin-cta);
+}
+:root:is([data-skin="claude"], [data-skin="chatgpt"]) :is(.settings-card, .panel-card, .dialog) {
+  box-shadow: var(--skin-card-shadow);
+}
+:root:is([data-skin="claude"], [data-skin="chatgpt"]) .settings-stack {
+  gap: 20px;
+}
+:root:is([data-skin="claude"], [data-skin="chatgpt"]) .settings-card {
+  gap: 12px;
+}
+:root:is([data-skin="claude"], [data-skin="chatgpt"]) .insp-body:not(:has(> .insp-agent-detail)) {
+  padding: 16px;
+  gap: 14px;
+}
+:root:is([data-skin="claude"], [data-skin="chatgpt"]) .panel-card:not(.file-list-card) {
+  padding: 13px;
+}
+:root:is([data-skin="claude"], [data-skin="chatgpt"]) .msg-assistant {
+  padding-block: 2px;
+}
+@media (min-width: 1180px) {
+  :root:is([data-skin="claude"], [data-skin="chatgpt"]) {
+    --sidebar-w: 256px;
+  }
+  :root:is([data-skin="claude"], [data-skin="chatgpt"]) .timeline-content {
+    padding-top: 28px;
+  }
+}
+
+/* Selector itself lives in the original appearance settings, for all skins. */
+.settings-skin-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 136px), 1fr));
+  gap: 8px;
+}
+.settings-skin-card {
+  display: flex;
+  flex-direction: column;
+  text-align: left;
+  gap: 7px;
+  padding: 8px;
+  border-radius: var(--r2);
+  border: 1px solid var(--line);
+  background: var(--sunken);
+  min-width: 0;
+}
+.settings-skin-card.on {
+  border-color: var(--ac);
+  box-shadow: 0 0 0 1px var(--ac-border);
+}
+.settings-skin-card:hover {
+  border-color: var(--line-strong);
+}
+.settings-skin-preview {
+  display: grid;
+  grid-template-columns: 28% 1fr;
+  align-items: center;
+  height: 50px;
+  position: relative;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--r1);
+}
+.settings-skin-side {
+  align-self: stretch;
+  border-right: 1px solid #88888826;
+}
+.settings-skin-lines {
+  display: grid;
+  gap: 5px;
+  padding: 8px;
+}
+.settings-skin-lines i {
+  display: block;
+  height: 3px;
+  background: currentColor;
+  opacity: 0.35;
+  border-radius: 2px;
+}
+.settings-skin-lines i:last-child {
+  width: 60%;
+}
+.settings-skin-dot {
+  position: absolute;
+  bottom: 5px;
+  right: 6px;
+  width: 12px;
+  height: 12px;
+  border-radius: 5px;
+}
+.settings-accents {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}

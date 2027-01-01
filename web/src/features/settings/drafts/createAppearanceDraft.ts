@@ -7,12 +7,15 @@ import {
   languagePref,
   notifyPref,
   previewAppearance,
+  type SkinPref,
   setAccentPref,
   setLanguagePref,
   setNotifyPref,
   setShowTimePref,
+  setSkinPref,
   setThemePref,
   showTimePref,
+  skinPref,
   type ThemePref,
   themePref,
 } from "../../../lib/prefs.ts";
@@ -20,6 +23,7 @@ import {
 export interface AppearanceState {
   language: Language;
   theme: ThemePref;
+  skin: SkinPref;
   accent: AccentPref;
   time: boolean;
   notify: boolean;
@@ -38,6 +42,7 @@ export function createAppearanceDraft(props: AppearanceSource) {
   const saved = (): AppearanceState => ({
     language: languagePref(),
     theme: themePref(),
+    skin: skinPref(),
     accent: accentPref(),
     time: showTimePref(),
     notify: notifyPref(),
@@ -66,6 +71,7 @@ export function createAppearanceDraft(props: AppearanceSource) {
       setLanguagePref(next.language);
       setThemePref(next.theme);
       setAccentPref(next.accent);
+      setSkinPref(next.skin);
       setShowTimePref(next.time);
       if (next.local !== saved().local) props.localDrafts?.set(next.local);
       const ask = next.notify && !notifyPref();
