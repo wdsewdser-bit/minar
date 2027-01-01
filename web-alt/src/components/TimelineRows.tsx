@@ -1,4 +1,6 @@
 import { type Accessor, createMemo, createSignal, For, type JSX, onCleanup, Show } from 'solid-js'
+import { showTimePref } from '../../../web/src/lib/prefs.ts'
+import { formatExactTime, formatTime } from '../../../web/src/lib/format/time.ts'
 import type { MinarStore } from '../kernel/store.ts'
 import {
   sliceLiveTail,
@@ -53,6 +55,13 @@ export interface TimelineRowViewProps {
   readonly onOpenSubagent?: (childId: string) => void
   readonly onOpenRunReceipt?: (sessionId: string, runId: string) => void
   readonly onContinueTurn: () => void
+}
+
+function MessageTime(props: { readonly at?: number }): JSX.Element {
+  return <Show when={showTimePref() && props.at && Number.isFinite(props.at)}>
+    <time class="text-[11px] text-muted tabular-nums" dateTime={new Date(props.at!).toISOString()}
+      title={formatExactTime(props.at!)}>{formatTime(props.at!)}</time>
+  </Show>
 }
 
 function formatMs(ms: number | undefined): string {
@@ -480,6 +489,7 @@ function UserRowView(props: {
       </div>
 
       <div class="flex items-center gap-2">
+        <MessageTime at={msg().at_ms} />
         <Show when={props.row.queued || props.row.delivery}>
           <Badge label={props.row.delivery?.label || '队列中'} tone="attn" />
           <Show when={props.row.delivery?.cancelInputId}>
@@ -799,11 +809,12 @@ function TurnRowView(props: {
 
       {/* Quiet footer metadata & flat hover action buttons */}
       <Show
-        when={!props.row.running && (footerActions().length > 0 || props.row.usage || modelLabel())}
+        when={!props.row.running && (footerActions().length > 0 || props.row.usage || modelLabel() || (showTimePref() && props.row.footerMessage?.at_ms))}
       >
         <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
           <FlatActionRow actions={footerActions()} align="left" alwaysVisible={copied()} />
           <div class="flex flex-wrap items-center gap-2 text-[11.5px] leading-none text-muted tabular-nums">
+            <MessageTime at={props.row.footerMessage?.at_ms} />
             <Show when={modelLabel()}>
               <span class="inline-flex h-5 items-center leading-none">{modelLabel()}</span>
             </Show>
@@ -904,6 +915,7 @@ function AssistantRowView(props: {
 
       <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
         <FlatActionRow actions={actions()} align="left" alwaysVisible={copied()} />
+        <MessageTime at={msg().at_ms} />
         <Show when={props.row.usage}>
           {(u) => (
             <TurnUsageChip

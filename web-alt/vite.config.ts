@@ -72,11 +72,39 @@ const route: ProxyOptions = { target: backend.origin, configure: asLocal }
 
 export default defineConfig(({ command }) => ({
   define: {
+    __MINAR_ALT_SETTINGS__: JSON.stringify(true),
     __MINAR_UI_COMMIT__: JSON.stringify(command === 'serve' ? 'dev' : commit),
     __MINAR_UI_VERSION__: JSON.stringify(pkg.version),
   },
+  resolve: { dedupe: ['solid-js'] },
   plugins: [
     solidPlugin(),
+    {
+      name: 'scoped-stock-settings-css',
+      resolveId(id) {
+        if (id === 'virtual:stock-settings.css') return '\0virtual:stock-settings.css'
+      },
+      load(id) {
+        if (id !== '\0virtual:stock-settings.css') return null
+        const files = [
+          'styles/base.css',
+          'components/components.css',
+          'features/settings/settings.css',
+          'features/providers/providers.css',
+          'features/models/models.css',
+          'features/auth/auth.css',
+          'features/automations/automations.css',
+        ]
+        const css = files
+          .map((file) => {
+            const path = fileURLToPath(new URL(`../web/src/${file}`, import.meta.url))
+            this.addWatchFile(path)
+            return readFileSync(path, 'utf8')
+          })
+          .join('\n')
+        return `@scope (.alt-stock-settings) to (.alt-native-appearance) { ${css} }`
+      },
+    },
     tailwindcss(),
     // Modern ESNext browsers all support WOFF2; strip legacy .woff/.ttf fallbacks from KaTeX CSS
     // so dist/assets/ stays compact (~20 WOFF2 files instead of 60 font copies).

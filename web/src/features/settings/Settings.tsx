@@ -48,6 +48,11 @@ export interface SettingsProps
     SessionOverrideSource,
     TierSource,
     UltraSource {
+  /** Embedded presentation keeps the native draft/controller but lets another shell own navigation and appearance. */
+  presentation?: {
+    header: (query: () => string, setQuery: (value: string) => void) => JSX.Element;
+    appearance: () => JSX.Element;
+  };
   section: SettingsSection;
   onSection: (section: SettingsSection) => void;
   onDirtyChange?: (dirty: boolean) => void;
@@ -90,7 +95,7 @@ function formGroup(label: string, form: () => OpenForm | undefined): DraftGroup 
 /** The drafts belong to the page, so that a change of the section keeps them. One bar saves them all. */
 export function Settings(props: SettingsProps) {
   const [query, setQuery] = createSignal("");
-  const appearance = createAppearanceDraft(props);
+  const appearance = createAppearanceDraft(props, !!props.presentation);
   const decision = createDecisionDraft(props);
   const tiers = createTierDraft(props);
   const ultra = createUltraDraft(props);
@@ -145,7 +150,9 @@ export function Settings(props: SettingsProps) {
   const openProviders = () => props.onSection("providers");
   return (
     <div class="settings">
-      <SettingsNav section={props.section} onSection={props.onSection} mobile />
+      <Show when={!props.presentation}>
+        <SettingsNav section={props.section} onSection={props.onSection} mobile />
+      </Show>
       <div class="settings-body">
         <div
           class="settings-scroll"
@@ -156,13 +163,20 @@ export function Settings(props: SettingsProps) {
           }
         >
           <div class="settings-inner">
-            <SettingsHeader section={props.section} query={query()} onQuery={setQuery} />
-            <SettingsSearchResults
-              section={props.section}
-              query={query()}
-              onQuery={setQuery}
-              onSection={props.onSection}
-            />
+            <Show
+              when={props.presentation}
+              fallback={<SettingsHeader section={props.section} query={query()} onQuery={setQuery} />}
+            >
+              {(presentation) => presentation().header(query, setQuery)}
+            </Show>
+            <Show when={!props.presentation}>
+              <SettingsSearchResults
+                section={props.section}
+                query={query()}
+                onQuery={setQuery}
+                onSection={props.onSection}
+              />
+            </Show>
             <Show when={props.section === "features"}>
               <PresetsSection
                 features={features}
@@ -253,7 +267,8 @@ export function Settings(props: SettingsProps) {
               )}
             </Show>
             <Show when={props.section === "appearance"}>
-              <AppearanceSection appearance={appearance} />
+              <Show when={props.presentation}>{(presentation) => presentation().appearance()}</Show>
+              <AppearanceSection appearance={appearance} externalTheme={!!props.presentation} />
             </Show>
           </div>
         </div>

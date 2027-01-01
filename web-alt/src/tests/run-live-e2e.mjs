@@ -482,6 +482,11 @@ function writeChunkedTextStream(res, spec, onAbort) {
 async function startStreamingMockProvider(handler) {
   let abortedStreams = 0
   const server = http.createServer((req, res) => {
+    if (req.method === 'GET' && req.url?.startsWith('/v1/models')) {
+      res.writeHead(200, {'Content-Type':'application/json'})
+      res.end(JSON.stringify({object:'list',data:['mock-model','mock-model-opus-long-preview'].map(id=>({id,object:'model',created:1,owned_by:'mock'}))}))
+      return
+    }
     if (req.method !== 'POST' || !req.url?.startsWith('/v1/chat/completions')) {
       res.writeHead(404)
       res.end()
@@ -1079,7 +1084,7 @@ function assertUniformColumnRects(rects, label) {
 async function verifySettingsTiersAlignment(cdp) {
   await cdp.clickSelector('[data-testid="settings-nav-tiers"]')
   await cdp.waitFor(
-    'document.querySelectorAll(\'[data-testid^="tier-model-"]\').length === 4',
+    'document.querySelectorAll(\'.settings-tier-card .tier-row:nth-child(2) .mc-model\').length === 4',
     10_000,
     '4 tier model selects rendered',
   )
@@ -1089,12 +1094,18 @@ async function verifySettingsTiersAlignment(cdp) {
       return { left: r.left, right: r.right, width: r.width, height: r.height };
     });
     return {
-      models: pick('[data-testid^="tier-model-"]'),
-      thinkings: pick('[data-testid^="tier-thinking-"]'),
+      models: pick('.settings-tier-card .tier-row:nth-child(2) .mc-model'),
+      thinkings: pick('.settings-tier-card .tier-row:nth-child(2) .mc-thinking'),
     };
   })()`)
   assertUniformColumnRects(layout.models, 'tier-model')
   assertUniformColumnRects(layout.thinkings, 'tier-thinking')
+  await cdp.clickSelector('.pool-trigger')
+  await cdp.waitFor('Boolean(document.querySelector(".alt-stock-portal .pool-popover .pool-list .pool-item"))', 10000, 'portaled model pool loaded')
+  const styled = await cdp.evalJs(`(() => {const e=document.querySelector('.pool-popover');return getComputedStyle(e).position === 'fixed' && Number(getComputedStyle(e).zIndex)>10 && getComputedStyle(e).backgroundColor !== 'rgba(0, 0, 0, 0)' && getComputedStyle(e).getPropertyValue('--ac').trim().length>0})()`)
+  assert.equal(styled,true,'model pool scoped styles')
+  await cdp.screenshot('settings-folded-model-pool.png')
+  await cdp.evalJs(`document.querySelector('.pool-trigger').click()`)
   console.log(
     `[e2e] Verified pixel-aligned Settings control grammar (model=${Math.round(layout.models[0].width)}x${Math.round(layout.models[0].height)}px, thinking=${Math.round(layout.thinkings[0].width)}x${Math.round(layout.thinkings[0].height)}px, variance <= 1px)!`,
   )
@@ -1324,6 +1335,44 @@ async function exerciseThemesSettingsAndScreenshots(cdp) {
     'settings view',
   )
   await verifySettingsTiersAlignment(cdp)
+  await cdp.clickSelector('[data-testid="settings-nav-advanced"]')
+  await cdp.waitFor('document.querySelectorAll(".settings-stack button[role=switch]").length >= 20', 10000, 'advanced capability switches restored')
+  await cdp.screenshot('settings-advanced-restored.png')
+  const target = '.settings-stack button[role=switch]:not(:disabled)'
+  const original = await cdp.evalJs(`document.querySelector('${target}').getAttribute('aria-checked')`)
+  await cdp.clickSelector(target)
+  await cdp.waitFor('Boolean(document.querySelector(".settings-savebar .btn-primary"))',5000,'unsaved advanced draft')
+  await cdp.clickSelector('[data-testid="settings-nav-providers"]')
+  await cdp.waitFor('Boolean(document.querySelector(".settings-savebar .btn-secondary"))',5000,'draft retained after navigation')
+  // Account providers may enumerate OS-backed real accounts even with a scratch harness data dir.
+  // Assert only the presence of controls; do not read/screenshot account names or mutate accounts.
+  let accountControls = false
+  for (let i=0;i<40&&!accountControls;i++) {
+    accountControls=await cdp.evalJs(`(() => { const cards=Array.from(document.querySelectorAll('.settings-card[aria-label]')); const accountCards=cards.filter(c=>c.querySelector('input[type=checkbox]')); return accountCards.length >= 2 })()`)
+    if (!accountControls) await sleep(250)
+  }
+  assert.equal(accountControls, true, 'ChatGPT and AGY account rotation controls rendered')
+  console.log('[e2e] Restored both account-management cards and rotation controls (read-only presence; no private screenshot)')
+  await cdp.clickSelector('.settings-savebar .btn-secondary')
+  await cdp.clickSelector('[data-testid="settings-nav-advanced"]')
+  await cdp.waitFor(`Boolean(document.querySelector('${target}'))`,5000,'advanced section restored after discard')
+  assert.equal(await cdp.evalJs(`document.querySelector('${target}').getAttribute('aria-checked')`),original,'discard restores prior flag')
+  // Search both shared advanced settings and the native-only appearance controls from an advanced page.
+  const searchInput='[data-testid="settings-search-input"]'
+  const searchFor=async value=>{await cdp.evalJs(`(() => {const input=document.querySelector('${searchInput}');input.value=${JSON.stringify(value)};input.dispatchEvent(new Event('input',{bubbles:true}))})()`)}
+  for(const [term,id] of [['wallpaper','wallpaper-bg'],['custom theme','custom-theme'],['palette','theme-palette'],['prose font','prose-font'],['statusline','statusline-toggle']]){
+    await searchFor(term)
+    await cdp.waitFor(`Boolean(document.querySelector('[data-testid="settings-jump-${id}"]'))`,5000,`${term} native search hit from advanced page`)
+  }
+  await searchFor('wallpaper')
+  await cdp.clickSelector('[data-testid="settings-jump-wallpaper-bg"]')
+  await cdp.waitFor(`Boolean(document.querySelector('[data-testid="settings-card-custom-theme"]'))`,5000,'cross-section native appearance search navigation')
+  await cdp.clickSelector('[data-testid="settings-nav-advanced"]')
+  await searchFor('enable_in_turn_handoff')
+  await cdp.waitFor(`Boolean(document.querySelector('[data-testid^="settings-jump-stock-"]'))`,5000,'shared advanced setting search hit')
+  await cdp.clickSelector('[data-testid="settings-search-clear"]')
+  console.log('[e2e] Native-only appearance search and shared feature search work across sections')
+  await cdp.clickSelector('[data-testid="settings-nav-tiers"]')
   await parkMouse()
   await cdp.screenshot('settings-tiers-dark-1366x880.png')
   await verifyAppearanceCustomization(cdp, parkMouse)

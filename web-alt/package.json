@@ -14,7 +14,7 @@
     "lint": "biome check .",
     "fix": "biome check --write .",
     "typecheck": "tsc --noEmit",
-    "test:unit": "node --test src/theme/contrast.test.mjs src/theme/customTheme.test.mjs src/theme/syntaxHighlight.test.mjs src/tests/markdown.test.mjs src/tests/kernel.test.mjs src/tests/lifetimeUsage.test.mjs",
+    "test:unit": "node --test \"src/theme/*.test.mjs\" \"src/tests/*.test.mjs\"",
     "test:e2e": "node src/tests/run-live-e2e.mjs",
     "release": "node scripts/release-pack.mjs",
     "release:verify": "node scripts/verify-release.mjs",

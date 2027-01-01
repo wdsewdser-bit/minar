@@ -434,6 +434,7 @@ export function EmptyNote(props: {
 export interface SegmentedOption<T extends string> {
   readonly id: T
   readonly name: string
+  readonly disabled?: boolean
 }
 
 export function SegmentedControl<T extends string>(props: {
@@ -441,6 +442,7 @@ export function SegmentedControl<T extends string>(props: {
   readonly value: T
   readonly onChange: (next: T) => void
   readonly size?: 'sm' | 'md'
+  readonly disabled?: boolean
   readonly width?: ControlWidth
   readonly testIDPrefix?: string
   readonly accessibilityLabel?: string
@@ -451,6 +453,7 @@ export function SegmentedControl<T extends string>(props: {
   return (
     <fieldset
       aria-label={props.accessibilityLabel}
+      disabled={props.disabled}
       class={`m-0 inline-flex items-center rounded-[7px] border-0 bg-press-paper p-[2px] ${sm() ? 'h-7' : 'h-8'} ${widthCls()} ${props.class ?? ''}`}
     >
       <For each={props.options}>
@@ -460,9 +463,10 @@ export function SegmentedControl<T extends string>(props: {
             <button
               type="button"
               aria-pressed={active()}
+              disabled={opt.disabled || props.disabled}
               data-testid={props.testIDPrefix ? `${props.testIDPrefix}-${opt.id}` : undefined}
               onClick={() => props.onChange(opt.id)}
-              class={`inline-flex h-full flex-1 cursor-pointer items-center justify-center rounded-[5px] whitespace-nowrap transition-[background-color,color,box-shadow,transform] duration-150 active:scale-[0.97] select-none ${
+              class={`inline-flex h-full flex-1 cursor-pointer items-center justify-center rounded-[5px] whitespace-nowrap transition-[background-color,color,box-shadow,transform] duration-150 active:scale-[0.97] select-none disabled:opacity-45 disabled:cursor-default ${
                 sm() ? 'px-1.5 text-[11.5px]' : 'px-2.5 text-[12px]'
               } ${
                 active()

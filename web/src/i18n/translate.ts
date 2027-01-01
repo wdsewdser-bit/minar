@@ -6,9 +6,11 @@ export const LANGUAGE_NAMES = { en: "English", zh: "中文" };
 export type Language = keyof typeof LANGUAGE_NAMES;
 export const LANGUAGES = Object.keys(LANGUAGE_NAMES) as Language[];
 
+declare const __MINAR_ALT_SETTINGS__: boolean;
 const saved = readStored("language");
+const defaultLanguage = typeof __MINAR_ALT_SETTINGS__ !== "undefined" && __MINAR_ALT_SETTINGS__ ? "zh" : "en";
 /** The language of this page. It changes only when the page loads again, so constants of a module may hold texts. */
-export const language: Language = LANGUAGES.find((known) => known === saved) ?? "en";
+export const language: Language = LANGUAGES.find((known) => known === saved) ?? defaultLanguage;
 
 /** How numbers and dates are written, for Intl. */
 export const locale = language === "zh" ? "zh-CN" : "en";

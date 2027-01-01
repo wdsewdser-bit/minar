@@ -28,123 +28,124 @@ const SKIN_PREVIEWS: Record<SkinPref, { surface: string; side: string; ink: stri
   chatgpt: { surface: "#ffffff", side: "#f9f9f9", ink: "#212121", dot: "#0d0d0d" },
 };
 
-export function AppearanceSection(props: { appearance: AppearanceDraft }) {
+export function AppearanceSection(props: { appearance: AppearanceDraft; externalTheme?: boolean }) {
   const { current, edit, permission, canKeepDrafts } = props.appearance;
   return (
     <div class="settings-stack">
-      <SettingsCard
-        title={t("Language")}
-        sub={t("This changes the page, not the answers of the model. The page loads again after saving.")}
-      >
-        <div class="settings-card-body">
-          <Choices
-            label={t("Language")}
-            class="segmented"
-            options={LANGUAGES}
-            value={current().language}
-            onChange={(language) => edit({ language })}
-          >
-            {(id) => LANGUAGE_NAMES[id]}
-          </Choices>
-        </div>
-      </SettingsCard>
-
-      <SettingsCard
-        title={t("Theme and color")}
-        sub={t("Changes show at once. “Save” at the bottom keeps them for this device.")}
-      >
-        <SettingsRow
-          stack
-          title={t("Interface style")}
-          desc={t("Only changes the visuals. Models, accounts, history and every other control stay the same.")}
+      <Show when={!props.externalTheme}>
+        <SettingsCard
+          title={t("Language")}
+          sub={t("This changes the page, not the answers of the model. The page loads again after saving.")}
         >
+          <div class="settings-card-body">
+            <Choices
+              label={t("Language")}
+              class="segmented"
+              options={LANGUAGES}
+              value={current().language}
+              onChange={(language) => edit({ language })}
+            >
+              {(id) => LANGUAGE_NAMES[id]}
+            </Choices>
+          </div>
+        </SettingsCard>
+
+        <SettingsCard
+          title={t("Theme and color")}
+          sub={t("Changes show at once. “Save” at the bottom keeps them for this device.")}
+        >
+          <SettingsRow
+            stack
+            title={t("Interface style")}
+            desc={t("Only changes the visuals. Models, accounts, history and every other control stay the same.")}
+          >
+            <Choices
+              label={t("Interface style")}
+              class="settings-skin-grid"
+              optionClass="settings-skin-card"
+              options={SKIN_IDS}
+              value={current().skin}
+              onChange={(skin) => edit({ skin })}
+            >
+              {(id) => {
+                const card = SKIN_PREVIEWS[id];
+                return (
+                  <>
+                    <span
+                      class="settings-skin-preview"
+                      style={{ background: card.surface, color: card.ink }}
+                      aria-hidden="true"
+                    >
+                      <span class="settings-skin-side" style={{ background: card.side }} />
+                      <span class="settings-skin-lines">
+                        <i />
+                        <i />
+                        <i />
+                      </span>
+                      <span class="settings-skin-dot" style={{ background: card.dot }} />
+                    </span>
+                    <strong>{SKIN_LABELS[id]}</strong>
+                  </>
+                );
+              }}
+            </Choices>
+          </SettingsRow>
           <Choices
-            label={t("Interface style")}
-            class="settings-skin-grid"
-            optionClass="settings-skin-card"
-            options={SKIN_IDS}
-            value={current().skin}
-            onChange={(skin) => edit({ skin })}
+            label={t("Theme")}
+            class="settings-theme-grid"
+            optionClass="settings-theme-card"
+            options={THEME_IDS}
+            value={current().theme}
+            onChange={(theme) => edit({ theme })}
           >
             {(id) => {
-              const card = SKIN_PREVIEWS[id];
+              const card = THEME_CARDS[id];
               return (
                 <>
-                  <span
-                    class="settings-skin-preview"
-                    style={{ background: card.surface, color: card.ink }}
-                    aria-hidden="true"
-                  >
-                    <span class="settings-skin-side" style={{ background: card.side }} />
-                    <span class="settings-skin-lines">
-                      <i />
-                      <i />
-                      <i />
-                    </span>
-                    <span class="settings-skin-dot" style={{ background: card.dot }} />
+                  <span class="settings-theme-preview" style={{ background: card.bg }} aria-hidden="true">
+                    <span class="settings-theme-bar" style={{ background: card.surface }} />
+                    <span class="settings-theme-dot" style={{ background: card.dot }} />
                   </span>
-                  <strong>{SKIN_LABELS[id]}</strong>
+                  <span class="settings-theme-label">
+                    <strong>{card.label}</strong>
+                    <Show when={card.sub !== card.label}>
+                      <small>{card.sub}</small>
+                    </Show>
+                  </span>
                 </>
               );
             }}
           </Choices>
-        </SettingsRow>
-        <Choices
-          label={t("Theme")}
-          class="settings-theme-grid"
-          optionClass="settings-theme-card"
-          options={THEME_IDS}
-          value={current().theme}
-          onChange={(theme) => edit({ theme })}
-        >
-          {(id) => {
-            const card = THEME_CARDS[id];
-            return (
-              <>
-                <span class="settings-theme-preview" style={{ background: card.bg }} aria-hidden="true">
-                  <span class="settings-theme-bar" style={{ background: card.surface }} />
-                  <span class="settings-theme-dot" style={{ background: card.dot }} />
-                </span>
-                <span class="settings-theme-label">
-                  <strong>{card.label}</strong>
-                  <Show when={card.sub !== card.label}>
-                    <small>{card.sub}</small>
-                  </Show>
-                </span>
-              </>
-            );
-          }}
-        </Choices>
 
-        <div class="settings-card-body">
-          <SettingsRow title={t("Accent color")} desc={t("For main buttons, marks and the chosen entry.")}>
-            <div class="settings-accents" role="radiogroup" aria-label={t("Accent color")}>
-              <For each={ACCENTS}>
-                {([id, label]) => (
-                  <label>
-                    <input
-                      type="radio"
-                      name="settings-accent"
-                      value={id}
-                      checked={current().accent === id}
-                      onChange={() => edit({ accent: id })}
-                    />
-                    <span
-                      class="settings-swatch"
-                      data-theme={shownTheme()}
-                      data-skin={current().skin}
-                      data-accent={id}
-                      aria-hidden="true"
-                    />
-                    <span>{label}</span>
-                  </label>
-                )}
-              </For>
-            </div>
-          </SettingsRow>
-        </div>
-      </SettingsCard>
-
+          <div class="settings-card-body">
+            <SettingsRow title={t("Accent color")} desc={t("For main buttons, marks and the chosen entry.")}>
+              <div class="settings-accents" role="radiogroup" aria-label={t("Accent color")}>
+                <For each={ACCENTS}>
+                  {([id, label]) => (
+                    <label>
+                      <input
+                        type="radio"
+                        name="settings-accent"
+                        value={id}
+                        checked={current().accent === id}
+                        onChange={() => edit({ accent: id })}
+                      />
+                      <span
+                        class="settings-swatch"
+                        data-theme={shownTheme()}
+                        data-skin={current().skin}
+                        data-accent={id}
+                        aria-hidden="true"
+                      />
+                      <span>{label}</span>
+                    </label>
+                  )}
+                </For>
+              </div>
+            </SettingsRow>
+          </div>
+        </SettingsCard>
+      </Show>
       <SettingsCard title={t("Messages, drafts and notifications")} sub={t("Kept only in this browser.")}>
         <div class="settings-card-body">
           <Show when={canKeepDrafts()}>

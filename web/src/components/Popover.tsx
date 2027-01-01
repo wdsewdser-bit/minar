@@ -159,7 +159,7 @@ export function Popover(props: {
         {props.label}
       </button>
       <Show when={open()}>
-        <Portal>{panelEl()}</Portal>
+        <Portal><Show when={trigger?.closest?.(".alt-stock-settings")} fallback={panelEl()}><div class="alt-stock-settings alt-stock-portal">{panelEl()}</div></Show></Portal>
       </Show>
     </>
   );

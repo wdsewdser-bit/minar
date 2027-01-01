@@ -1,6 +1,6 @@
 # Optional redesigned WebUI
 
-> **Experimental frontend.** For production, use the original WebUI with the optional Claude/ChatGPT interface style in Appearance. It preserves the complete model, provider, account and ledger controls. See the [functional audit](../docs/operations/alternate-ui-functional-audit.md).
+> **Optional native redesigned frontend.** The alternate shell now shares the stock settings implementation and restores the model, provider, account and ledger controls while retaining its own layout and theme. The original WebUI remains available as a zero-restart fallback. See the [historical functional audit](../docs/operations/alternate-ui-functional-audit.md).
 
 The imported Minar UI v1.0.2 archive (MIT, `LICENSE`) is a separate SolidJS/Kobalte/Tailwind v4 frontend. The stock `web/` and backend remain authoritative. The bundled ZIP was reviewed and source imported; its installer was not executed. No migration, credential copy or changes to server settings are required.
 
@@ -35,7 +35,7 @@ Refresh your browser. The overlay pointer is variant-addressed so alternate and 
 .\scripts\deploy.ps1 $head -WebOnly
 ```
 
-This is the default option. Old assets remain available for tabs already open. A fresh server/backend launch starts with its immutable stock frontend by design; repeat the alternate selection after a new hot deployment if wanted. The alternate frontend is not a drop-in replacement for every stock settings screen: advanced provider edits/account pools, custom model configuration, and some newer stock management views are intentionally still available through stock mode. The original settings and data are preserved. No web API that performs deployment or exposes local paths was added.
+This is the default option. Old assets remain available for tabs already open. A fresh server/backend launch starts with its immutable stock frontend by design; repeat the alternate selection after a new hot deployment if wanted. Advanced provider edits/account pools and custom model configuration now share the stock settings implementation. Some chat/session behavior (notably attachment draft retention and first-send retry reconciliation) remains separately implemented and has not been fully parity-tested. The original settings and data are preserved. No web API that performs deployment or exposes local paths was added.
 
 The context panel and HUD include session totals across descendants, cache read/write/output, known cost and explicit receipt coverage. Costs are not actual subscription bills. Missing observations are not zero. The context source labels distinguish mapped encodings/proxies and heuristic estimates; provider-reported counts take precedence. The latest subagent thinking label, handoff-picture and MCP lazy/eager settings have been integrated into the alternate UI.
 
@@ -46,3 +46,9 @@ The context panel and HUD include session totals across descendants, cache read/
 ```powershell
 node --test scripts/test/deploy-web-only.test.mjs
 ```
+
+## Functional-settings convergence
+
+The alternate shell now mounts the same `Settings` draft owner as the stock UI. Its own sidebar, header, search bar, settings workspace, custom theme editor, wallpaper and statusline controls remain; only the server-backed section implementations come from the single shared stock source. The adapter calls existing alternate controller methods (no second connection, no separate provider state). It keeps settings changes staged across navigation and asks before abandoning unsaved changes. Native stock controls are scoped to the alternate settings container and to their portal wrappers; palette, spacing and component dimensions follow alternate CSS variables. The four tier model and thinking columns remain aligned in a single compact column; project/main/fallback semantics are retained. The stock theme editor is not mounted in the alternate UI, avoiding competing theme state. Stock server feature flags, quotas, decision, keepalive, MCP, automation, pairing, provider/model and account controls therefore use the same implementation as stock. Browser message/draft/notification preferences are wired separately. The alternate native shell itself is Chinese; embedded controls use the stored language if explicit, otherwise default Chinese, and the stock language editor is withheld rather than misleadingly claim translation of the entire shell.
+
+The build imports shared stock sources with Vite Solid deduplication and explicit alternate TypeScript paths. A checkout containing only alternate dependencies (no `web/node_modules`) can build/typecheck. The full official-harness browser E2E uses a scratch data/workspace, a loopback mock model provider and no paid model requests. Account-card presence checks are read-only because operating-system account storage may still be visible in a scratch harness; screenshots must not include private account details. The standalone alternate ZIP source is historical; changes now live in the repo and share stock source files, not two independently maintained settings controllers.

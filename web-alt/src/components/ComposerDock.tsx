@@ -7,12 +7,15 @@ import {
   type JSX,
   Show,
 } from 'solid-js'
+import type { ComposerDrafts } from '../../../web/src/features/composer/composerDrafts.ts'
 import { validateAttachmentFile } from '../kernel/attachments.ts'
 import type { MinarController, SessionMeta } from '../kernel/store.ts'
 import { POLICY_OPTIONS } from '../protocol/features/approvals/approvals.ts'
 import { contextRingInfo } from '../protocol/features/usage/contextUsage.ts'
 import { worstQuotaPercent } from '../protocol/features/usage/quota.ts'
 import { explainError } from '../protocol/lib/errors.ts'
+import { RpcUnconfirmedError } from '../protocol/rpc/codec.ts'
+import { isTransientDisconnectError } from '../protocol/rpc/turn.ts'
 import type { ContextUsage, UploadedAttachment } from '../protocol/types.ts'
 import { COPY, DELIVERY_OPTIONS, permissionPolicyLabelZh } from '../theme/copy.ts'
 import { useTheme } from '../theme/useTheme.tsx'
@@ -35,6 +38,7 @@ export interface ComposerDockProps {
   readonly controller: MinarController
   readonly draft: Accessor<string>
   readonly setDraft: (value: string) => void
+  readonly composerDrafts?: ComposerDrafts
   readonly inputRef?: (el: HTMLTextAreaElement) => void
   readonly onOpenContextTab?: () => void
   readonly onOpenAgentsTab?: () => void
@@ -574,22 +578,38 @@ export function ComposerDock(props: ComposerDockProps): JSX.Element {
 
   const handleSend = async (): Promise<void> => {
     if (!canSend()) return
-    const text = props.draft().trim()
+    const sid = activeSessionId()
+    if (!sid) return
+    const previous = props.draft()
+    const text = previous.trim()
     const readyIds = readyAttachmentIds()
     if (!text && readyIds.length === 0) return
     setActionError(null)
+    const captured = props.composerDrafts?.capture(sid, attachments().filter((item) => item.status === 'ready').map((item) => item.localId))
+    if (captured) props.composerDrafts?.submitting(captured)
     try {
-      await props.controller.sendMessage({
+      const sent = await props.controller.sendMessage({
+        sessionId: sid,
         text,
         attachments: readyIds.length > 0 ? readyIds : undefined,
         delivery: isRunning() ? delivery() : 'queue',
         onClear: () => {
-          props.setDraft('')
-          setAttachments([])
+          if (captured) props.composerDrafts?.confirm(captured,(key) => {
+            if (activeSessionId() === sid) setAttachments((items) => items.filter((item) => item.localId !== key))
+          })
+          else if (activeSessionId() === sid && props.draft() === previous) {
+            props.setDraft('')
+            setAttachments([])
+          }
         },
       })
+      if (!sent && captured) props.composerDrafts?.notSent(captured)
     } catch (err) {
-      setActionError(explainError(err))
+      // An ambiguous transport failure may already have sent the message.
+      // Keep its in-memory draft but do not persist it as an unsent message.
+      const uncertain = err instanceof RpcUnconfirmedError || isTransientDisconnectError(err)
+      if (captured && !uncertain) props.composerDrafts?.notSent(captured)
+      setActionError(uncertain ? '发送状态未确认，请先在会话中检查消息是否已发送。' : explainError(err))
     }
   }
 

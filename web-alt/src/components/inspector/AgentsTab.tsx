@@ -31,12 +31,14 @@ import {
   type StatusTone,
 } from '../Primitives.tsx'
 import { ThinkingFold } from '../ThinkingFold.tsx'
+import { ChildLedgerView } from './ChildLedgerView.tsx'
 import {
   buildSubagentDetailModel,
   formatSubagentModelDisplay,
   type SubagentDetailEntry,
   type SubagentRoundModel,
 } from './subagentDetailModel.ts'
+import { TeamUsageCard } from './TeamUsageCard.tsx'
 import { formatDurationShort, formatErrorText, stateLabelZh, stateTone } from './types.ts'
 
 export interface AgentsTabProps {
@@ -618,12 +620,53 @@ export function AgentsTab(props: AgentsTabProps): JSX.Element {
                           />
                         </div>
                       </div>
+                      <div class="flex flex-wrap items-center gap-1 text-[11px] text-muted">
+                        <span>{`负责人：${card.owner === activeSessionId() ? '主会话' : card.owner}`}</span>
+                        <Badge
+                          label={`任务：${stateLabelZh(card.job_state)}`}
+                          tone={stateTone(card.job_state)}
+                        />
+                        <Badge
+                          label={`进程：${card.resident_phase ? { running: '运行中', standby: '待命', quota_paused: '额度暂停', released: '已释放' }[card.resident_phase] : '无'}`}
+                        />
+                      </div>
+                      <div class="whitespace-pre-wrap text-[11px] text-ink">
+                        <span class="text-muted">验收： </span>
+                        {card.acceptance.kind === 'named_test'
+                          ? `${card.acceptance.command}（${card.acceptance.cwd}）`
+                          : card.acceptance.criterion || '负责人审核'}
+                      </div>
+                      <Show when={card.artifacts.length}>
+                        <div class="flex flex-col gap-0.5 text-[11px] text-muted">
+                          <span>产物</span>
+                          <For each={card.artifacts}>
+                            {(artifact) => (
+                              <span class="font-mono break-all text-ink">{artifact}</span>
+                            )}
+                          </For>
+                        </div>
+                      </Show>
+                      <Show when={card.open_questions.length}>
+                        <div class="flex flex-col gap-0.5 text-[11px] text-muted">
+                          <span>待处理问题</span>
+                          <For each={card.open_questions}>
+                            {(question) => (
+                              <span class="whitespace-pre-wrap text-ink">
+                                {question.text}
+                                {`（提问：${question.asker} / 决策：${question.owner}）`}
+                              </span>
+                            )}
+                          </For>
+                        </div>
+                      </Show>
                     </button>
                   )}
                 </For>
               </div>
             </div>
           </Show>
+
+          <Show when={teamBoard()?.usage}>{(usage) => <TeamUsageCard usage={usage()} />}</Show>
 
           <Show when={grouped().running.length > 0}>
             <div class="flex flex-col gap-1.5">
@@ -820,40 +863,9 @@ export function AgentsTab(props: AgentsTabProps): JSX.Element {
           </Show>
 
           <Show when={detailTab() === 'ledger'}>
-            <div data-testid="agent-ledger-panel" class="flex flex-col gap-2">
-              <Show
-                when={detailModel().notes.length > 0}
-                fallback={<EmptyNote label="该子代理暂无工作备忘" />}
-              >
-                <For each={detailModel().notes}>
-                  {(note) => (
-                    <div class="flex flex-col gap-1.5 rounded-[8px] border border-line bg-paper px-3 py-2.5">
-                      <div class="flex items-center justify-between gap-2">
-                        <span class="min-w-0 flex-1 truncate text-[12.5px] font-medium text-title">
-                          {note.title}
-                        </span>
-                        <div class="flex shrink-0 items-center gap-1">
-                          <Badge label={note.kindLabel} tone="neutral" />
-                          <Show when={note.status}>
-                            {(st) => <Badge label={stateLabelZh(st())} tone={stateTone(st())} />}
-                          </Show>
-                        </div>
-                      </div>
-                      <div class="text-[12px] leading-[1.55] whitespace-pre-wrap text-ink select-text">
-                        {note.body}
-                      </div>
-                      <Show when={note.nextStep}>
-                        {(step) => (
-                          <div class="border-t border-line pt-1.5 text-[11.5px] text-muted">
-                            {`下一步：${step()}`}
-                          </div>
-                        )}
-                      </Show>
-                    </div>
-                  )}
-                </For>
-              </Show>
-            </div>
+            <ChildLedgerView
+              notes={[...childView().earlier.flatMap((round) => round.notes), ...childView().notes]}
+            />
           </Show>
         </div>
       </div>

@@ -1,5 +1,5 @@
 import { createSignal } from "solid-js";
-import { LANGUAGES, type Language, t } from "../i18n/translate.ts";
+import { LANGUAGES, language, type Language, t } from "../i18n/translate.ts";
 import { storedSignal } from "./stored.ts";
 
 const THEMES = ["dark", "light", "charcoal", "system"] as const;
@@ -37,7 +37,7 @@ const canDock = () => typeof matchMedia !== "function" || matchMedia(PANEL_DOCK_
 
 // The page changes before the settings script runs: public/theme-init.js reads these three names as well.
 /** The language from the next start of the page on. The present one is `language` in i18n/translate.ts. */
-export const [languagePref, setLanguagePref] = storedSignal<Language>("language", LANGUAGES, "en");
+export const [languagePref, setLanguagePref] = storedSignal<Language>("language", LANGUAGES, language);
 const [themePref, saveTheme] = storedSignal<ThemePref>("theme", THEMES, "dark");
 const [skinPref, saveSkin] = storedSignal<SkinPref>(
   "skin",

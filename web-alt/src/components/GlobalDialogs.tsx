@@ -7,6 +7,7 @@ import type {
   TokenField,
 } from '../protocol/rpc/wire.ts'
 import { COPY, permissionActionLabelZh } from '../theme/copy.ts'
+import { clearRunBaseline, RunDiagnosticsCard } from './inspector/RunDiagnosticsCard.tsx'
 import {
   Badge,
   type BadgeTone,
@@ -561,10 +562,36 @@ function ReceiptAttemptRow(props: { readonly attempt: ReceiptAttempt }): JSX.Ele
         <Show when={(a().tokens.cache_read ?? 0) > 0}>
           <span>{`缓存读 ${formatTokens(a().tokens.cache_read)}`}</span>
         </Show>
+        <span>{`缓存写入 ${formatTokens(a().tokens.cache_write)}`}</span>
         <Show when={(a().tokens.reasoning ?? 0) > 0}>
           <span>{`思考 ${formatTokens(a().tokens.reasoning)}`}</span>
         </Show>
       </div>
+      <Show
+        when={
+          a().requested_route &&
+          a().effective_route &&
+          (a().requested_route?.provider_id !== a().effective_route?.provider_id ||
+            a().requested_route?.model_id !== a().effective_route?.model_id)
+        }
+      >
+        <div class="text-[11px] text-muted">{`请求路由：${a().requested_route?.provider_id} / ${a().requested_route?.model_id}`}</div>
+      </Show>
+      <Show
+        when={
+          a().effective_route?.billing_profile || a().service_tier || a().requested_service_tier
+        }
+      >
+        <div class="text-[11px] text-muted">
+          {[
+            a().effective_route?.billing_profile,
+            a().service_tier,
+            a().requested_service_tier && `请求服务档位 ${a().requested_service_tier}`,
+          ]
+            .filter(Boolean)
+            .join(' / ')}
+        </div>
+      </Show>
     </div>
   )
 }
@@ -573,9 +600,23 @@ export function RunReceiptDialog(props: RunReceiptDialogProps): JSX.Element {
   const [loading, setLoading] = createSignal(false)
   const [receipt, setReceipt] = createSignal<RunReceipt | null>(null)
   const [error, setError] = createSignal<string | null>(null)
+  const [refresh, setRefresh] = createSignal(0)
+  const scope = () => {
+    const connection = props.controller.store.connection()
+    return [
+      props.controller.serverOrigin(),
+      connection.serverInstanceId,
+      connection.device?.id,
+    ].join('|')
+  }
+  createEffect(() => {
+    if (props.controller.store.connection().status !== 'connected')
+      clearRunBaseline(props.controller)
+  })
   let gen = 0
 
   createEffect(() => {
+    refresh()
     if (!props.open || !props.target) {
       gen += 1
       return
@@ -607,11 +648,7 @@ export function RunReceiptDialog(props: RunReceiptDialogProps): JSX.Element {
   const visibleTokenFields = createMemo(() => {
     const r = receipt()
     if (!r) return []
-    return TOKEN_FIELDS.filter((f) => {
-      const entry = r.totals[f.key]
-      const count = entry?.tokens ?? 0
-      return count > 0 || f.key === 'input_uncached' || f.key === 'output'
-    })
+    return TOKEN_FIELDS
   })
 
   return (
@@ -622,7 +659,17 @@ export function RunReceiptDialog(props: RunReceiptDialogProps): JSX.Element {
       maxWidth={560}
       onClose={props.onClose}
       footer={
-        <Btn label="关闭" variant="ghost" surface="raised" size="sm" onPress={props.onClose} />
+        <div class="flex justify-end gap-1.5">
+          <Btn
+            label="刷新明细"
+            variant="ghost"
+            surface="raised"
+            size="sm"
+            disabled={loading()}
+            onPress={() => setRefresh((n) => n + 1)}
+          />
+          <Btn label="关闭" variant="ghost" surface="raised" size="sm" onPress={props.onClose} />
+        </div>
       }
     >
       <ErrorAlert message={error()} />
@@ -637,6 +684,16 @@ export function RunReceiptDialog(props: RunReceiptDialogProps): JSX.Element {
               <Badge label={formatDurationMs(elapsedMs())} />
               <Badge label={`${r().coverage.total} 次请求`} />
             </div>
+
+            <p class="text-[11px] text-muted">
+              仅主模型请求，不含子代理、预取与缓存保活。订阅记录可能聚合多次模型调用；用量不是账单，未知不等于零。
+            </p>
+            <div class="flex flex-wrap gap-1.5">
+              <Badge label={`完整 ${r().coverage.complete}`} tone="ok" />
+              <Badge label={`部分 ${r().coverage.partial}`} tone="attn" />
+              <Badge label={`未知 ${r().coverage.unknown}`} />
+            </div>
+            <RunDiagnosticsCard receipt={r()} client={props.controller} scope={scope()} />
 
             <SettingCard title="Token 汇总">
               <For each={visibleTokenFields()}>

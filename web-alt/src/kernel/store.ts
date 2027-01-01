@@ -1181,6 +1181,7 @@ export interface MinarController {
 
   // Connection & Auth
   client(): HarnessRpcClient | null
+  onLiveEvent(listener: (event: DurableEvent) => void): () => void
   start(originOverride?: string): Promise<AuthState>
   pair(codeOrToken: string, label?: string): Promise<AuthState>
   switchServer(newOrigin: string): Promise<AuthState>
@@ -1442,6 +1443,11 @@ export function createMinarController(options: MinarControllerOptions = {}): Min
     })
   }
 
+  const eventListeners = new Set<(event: DurableEvent) => void>()
+  const onLiveEvent = (listener: (event: DurableEvent) => void) => {
+    eventListeners.add(listener)
+    return () => { eventListeners.delete(listener) }
+  }
   const handleNotification = (client: HarnessRpcClient, note: RpcNotification): void => {
     if (activeClient !== client) return
     switch (note.type) {
@@ -1460,6 +1466,10 @@ export function createMinarController(options: MinarControllerOptions = {}): Min
           return
         }
         store.dispatch({ type: 'event.received', event: note.event, keepHome })
+        // Baselines contain history, not live notifications.
+        for (const listener of eventListeners) {
+          try { listener(note.event) } catch { /* A UI subscriber cannot interrupt the reducer. */ }
+        }
         return
       }
       case 'stream.snapshot':
@@ -2546,6 +2556,7 @@ export function createMinarController(options: MinarControllerOptions = {}): Min
     teamBoardsBySession,
     lastRevertUndo,
     client: () => activeClient,
+    onLiveEvent,
     start,
     pair,
     switchServer,

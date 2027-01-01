@@ -14,6 +14,13 @@ import {
   SettingRow,
   ToggleSwitch,
 } from '../Primitives.tsx'
+import {
+  collectNoteCitations,
+  groupLedgerNotes,
+  isClosedLedgerStatus,
+  type LedgerTaskGroup,
+  parseNoteContent,
+} from './ledgerModel.ts'
 import { formatClockTime, formatErrorText, type LedgerNoteKind } from './types.ts'
 
 export interface LedgerTabProps {
@@ -61,71 +68,8 @@ function ledgerStatusTone(status: string): BadgeTone {
   return 'neutral'
 }
 
-function isClosedLedgerStatus(status: string | undefined): boolean {
-  return (
-    status === 'done' || status === 'completed' || status === 'superseded' || status === 'revoked'
-  )
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-interface ParsedNoteContent {
-  readonly title?: string
-  readonly status?: string
-  readonly text: string
-  readonly nextStep?: string
-  readonly evidence: readonly string[]
-}
-
-function decimalSeq(value: unknown): string | null {
-  const raw = typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : value
-  if (typeof raw !== 'string' || !/^[1-9][0-9]{0,18}$/.test(raw)) return null
-  return BigInt(raw) <= 9223372036854775807n ? raw : null
-}
-
-function parseNoteContent(content: string): ParsedNoteContent {
-  try {
-    const parsed: unknown = JSON.parse(content)
-    if (!isRecord(parsed)) return { text: content, evidence: [] }
-    const title =
-      typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title.trim() : undefined
-    const status =
-      typeof parsed.status === 'string' && parsed.status.trim() ? parsed.status.trim() : undefined
-    const text = typeof parsed.text === 'string' ? parsed.text.trim() : ''
-    const nextStep =
-      typeof parsed.next_step === 'string' && parsed.next_step.trim()
-        ? parsed.next_step.trim()
-        : undefined
-    const evidence: string[] = []
-    if (Array.isArray(parsed.evidence)) {
-      for (const item of parsed.evidence.slice(0, 12)) {
-        const seq = decimalSeq(item)
-        if (seq && !evidence.includes(seq)) evidence.push(seq)
-      }
-    }
-    if (!title && !text && !nextStep) return { text: content, evidence }
-    return {
-      title,
-      status,
-      text: text || nextStep || content,
-      nextStep: text ? nextStep : undefined,
-      evidence,
-    }
-  } catch {
-    return { text: content, evidence: [] }
-  }
-}
-
-function collectNoteCitations(note: LedgerNote, parsed: ParsedNoteContent): readonly string[] {
-  const out: string[] = []
-  const primary = decimalSeq(note.evidence_seq)
-  if (primary) out.push(primary)
-  for (const seq of parsed.evidence) {
-    if (!out.includes(seq)) out.push(seq)
-  }
-  return out
 }
 
 interface TowerDigestView {
@@ -222,6 +166,13 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
   const isConnected = () => props.controller.store.connection().status === 'connected'
   const pinnedItems = createMemo(() => activeSession()?.pinnedItems() ?? [])
   const ledgerNotes = createMemo(() => activeSession()?.ledgerNotes() ?? [])
+  const groupedNotes = createMemo(() => groupLedgerNotes(ledgerNotes()))
+  const openTaskIds = createMemo(() => groupedNotes().open.map((card) => card.id))
+  const closedTaskIds = createMemo(() => groupedNotes().closed.map((card) => card.id))
+  const taskById = createMemo(
+    () =>
+      new Map([...groupedNotes().open, ...groupedNotes().closed].map((card) => [card.id, card])),
+  )
 
   const refreshTower = async (sid?: string): Promise<void> => {
     const targetSid = sid ?? activeSessionId()
@@ -341,6 +292,228 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
     }
     return item.target_id
   }
+
+  const renderNote = (note: LedgerNote, idx = 0, historical = false): JSX.Element => {
+    const parsed = createMemo(() => parseNoteContent(note.content))
+    const effectiveStatus = () => parsed().status ?? note.status ?? ''
+    const citations = createMemo(() => collectNoteCitations(note, parsed()))
+    const noteEvidence = createMemo(() => {
+      const ev = evidence()
+      return ev && ev.noteId === note.note_id ? ev : null
+    })
+
+    return (
+      <div
+        data-testid={`ledger-note-${note.note_id}`}
+        class={`flex flex-col gap-1.5 py-2.5 ${idx > 0 ? 'border-t border-line' : ''}`}
+      >
+        <div class="flex flex-wrap items-center justify-between gap-1.5">
+          <div class="flex min-w-0 flex-1 items-center gap-1.5">
+            <Badge label={KIND_LABELS[note.kind] ?? note.kind} />
+            <Show when={note.evidence_status}>
+              <Badge label="证据待确认" tone="attn" />
+            </Show>
+            <Show when={parsed().title || note.task_key}>
+              {(t) => <span class="truncate text-[13px] font-medium text-title">{t()}</span>}
+            </Show>
+          </div>
+          <div class="flex shrink-0 items-center gap-1">
+            <Show when={note.is_pinned}>
+              <Badge label="置顶" tone="attn" />
+            </Show>
+            <Show when={effectiveStatus()}>
+              <Badge
+                label={LEDGER_STATUS_LABELS[effectiveStatus()] ?? effectiveStatus()}
+                tone={ledgerStatusTone(effectiveStatus())}
+              />
+            </Show>
+          </div>
+        </div>
+
+        <div class="whitespace-pre-wrap text-[12px] leading-[19px] text-ink select-text">
+          {parsed().text}
+        </div>
+
+        <Show when={parsed().nextStep && !isClosedLedgerStatus(effectiveStatus())}>
+          {(step) => <div class="text-[11px] text-muted">{`下一步：${step()}`}</div>}
+        </Show>
+
+        <Show when={parsed().anchors.length > 0}>
+          <div class="flex flex-wrap gap-1 text-[11px]">
+            <For each={parsed().anchors}>
+              {(anchor) => (
+                <span
+                  class="max-w-full truncate rounded-[5px] border border-line px-1.5 py-0.5 font-mono text-ink"
+                  title={[anchor.path, anchor.detail].filter(Boolean).join('\n')}
+                >
+                  {anchor.path}
+                </span>
+              )}
+            </For>
+          </div>
+        </Show>
+
+        <Show when={citations().length > 0}>
+          <div class="flex flex-wrap gap-1">
+            <For each={citations()}>
+              {(seq) => (
+                <button
+                  type="button"
+                  data-testid={`evidence-chip-${note.note_id}-${seq.seq}`}
+                  disabled={!seq.readable || !canReadEvidence() || !isConnected()}
+                  onClick={() => void handleReadEvidence(note.note_id, seq.seq)}
+                  class="cursor-pointer rounded-[5px] border border-line bg-hover-paper px-1.5 py-0.5 font-mono text-[11px] text-ink hover:border-edge disabled:opacity-45"
+                >
+                  {`#${seq.seq}`}
+                </button>
+              )}
+            </For>
+          </div>
+        </Show>
+
+        <Show when={noteEvidence()}>
+          {(ev) => (
+            <div class="rounded-[6px] border border-line bg-hover-paper p-2 text-[11.5px]">
+              <div class="font-medium text-title">{ev().title}</div>
+              <Show when={ev().meta}>
+                <div class="text-[11px] text-muted">{ev().meta}</div>
+              </Show>
+              <Show when={ev().text}>
+                <div class="mt-1 whitespace-pre-wrap text-ink">{ev().text}</div>
+              </Show>
+            </div>
+          )}
+        </Show>
+
+        <div class="flex items-center justify-end gap-1 pt-0.5">
+          <Show when={canTogglePin()}>
+            <IconBtn
+              iconName="pin"
+              size="sm"
+              surface="paper"
+              active={note.is_pinned}
+              tooltip={note.is_pinned ? '取消置顶' : '置顶'}
+              accessibilityLabel={note.is_pinned ? '取消置顶' : '置顶'}
+              disabled={busyNoteId() !== null}
+              onPress={() => {
+                const sid = activeSessionId()
+                if (sid) {
+                  void runNoteAction(`note-pin:${note.note_id}`, () =>
+                    props.controller.togglePin(sid, 'note', note.note_id, !note.is_pinned),
+                  )
+                }
+              }}
+            />
+          </Show>
+          <Show when={!historical && canUpdateLedger() && !isClosedLedgerStatus(effectiveStatus())}>
+            <IconBtn
+              iconName="check"
+              size="sm"
+              surface="paper"
+              tooltip="标记完成"
+              accessibilityLabel="标记完成"
+              disabled={busyNoteId() !== null}
+              onPress={() => {
+                const sid = activeSessionId()
+                if (sid) {
+                  void runNoteAction(`note-done:${note.note_id}`, () =>
+                    props.controller
+                      .updateLedger({
+                        session_id: sid,
+                        action: 'upsert',
+                        note_id: note.note_id,
+                        status: 'done',
+                      })
+                      .then(() => undefined),
+                  )
+                }
+              }}
+            />
+          </Show>
+          <Show when={!historical && canUpdateLedger()}>
+            <IconBtn
+              iconName="trash"
+              size="sm"
+              surface="paper"
+              tooltip="删除备忘"
+              accessibilityLabel="删除备忘"
+              disabled={busyNoteId() !== null}
+              onPress={() => {
+                const sid = activeSessionId()
+                if (sid) {
+                  void runNoteAction(`note-del:${note.note_id}`, () =>
+                    props.controller
+                      .updateLedger({
+                        session_id: sid,
+                        action: 'delete',
+                        note_id: note.note_id,
+                      })
+                      .then(() => {
+                        if (evidence()?.noteId === note.note_id) setEvidence(null)
+                      }),
+                  )
+                }
+              }}
+            />
+          </Show>
+        </div>
+      </div>
+    )
+  }
+
+  const TaskCard = (p: { readonly card: LedgerTaskGroup; readonly initiallyOpen: boolean }) => (
+    <details
+      open={p.initiallyOpen}
+      data-testid={`ledger-task-${p.card.id}`}
+      class="rounded-[6px] border border-line px-2.5 py-2"
+    >
+      <summary class="cursor-pointer text-[12px] text-title">
+        <span class="font-medium">{p.card.title}</span>
+        <span class="ml-1.5">
+          <Badge
+            label={LEDGER_STATUS_LABELS[p.card.status] ?? p.card.status}
+            tone={ledgerStatusTone(p.card.status)}
+          />
+        </span>
+        <span class="ml-1.5 font-mono text-[10px] text-muted">{p.card.history.length + 1} 条</span>
+      </summary>
+      <div class="mt-1 text-[10px] text-muted font-mono">{p.card.id}</div>
+      {renderNote(p.card.latest)}
+      <Show when={p.card.standing}>
+        <details class="border-t border-line py-2 text-[11px]">
+          <summary class="cursor-pointer font-medium text-muted">持续规则</summary>
+          <div class="mt-1 whitespace-pre-wrap text-ink">{p.card.standing}</div>
+        </details>
+      </Show>
+      <Show when={p.card.workStyle}>
+        <details class="border-t border-line py-2 text-[11px]">
+          <summary class="cursor-pointer font-medium text-muted">工作方式</summary>
+          <div class="mt-1 whitespace-pre-wrap text-ink">{p.card.workStyle}</div>
+        </details>
+      </Show>
+      <Show when={p.card.decisions.length}>
+        <div class="border-t border-line pt-2">
+          <div class="text-[11px] text-muted font-medium">早期决策</div>
+          <For each={p.card.decisions}>{(note, index) => renderNote(note, index(), true)}</For>
+        </div>
+      </Show>
+      <Show when={p.card.flagged.length}>
+        <div class="border-t border-line pt-2">
+          <div class="text-[11px] text-muted font-medium">置顶或待核实</div>
+          <For each={p.card.flagged}>{(note, index) => renderNote(note, index(), true)}</For>
+        </div>
+      </Show>
+      <Show when={p.card.history.length}>
+        <details
+          class="border-t border-line py-2 text-[11px]"
+          data-testid={`ledger-history-${p.card.id}`}
+        >
+          <summary class="cursor-pointer font-medium text-muted">{`历史记录 ${p.card.history.length}`}</summary>
+          <For each={p.card.history}>{(note, index) => renderNote(note, index(), true)}</For>
+        </details>
+      </Show>
+    </details>
+  )
 
   return (
     <div class="flex h-full flex-col gap-3.5 overflow-y-auto px-3.5 pt-3 pb-5">
@@ -473,164 +646,39 @@ export function LedgerTab(props: LedgerTabProps): JSX.Element {
         </SettingCard>
       </Show>
 
-      <Show when={ledgerNotes().length > 0}>
-        <SettingCard title={`备忘条目 ${ledgerNotes().length}`}>
-          <For each={ledgerNotes()}>
-            {(note, idx) => {
-              const parsed = createMemo(() => parseNoteContent(note.content))
-              const effectiveStatus = () => parsed().status ?? note.status ?? ''
-              const citations = createMemo(() => collectNoteCitations(note, parsed()))
-              const noteEvidence = createMemo(() => {
-                const ev = evidence()
-                return ev && ev.noteId === note.note_id ? ev : null
-              })
-
-              return (
-                <div
-                  data-testid={`ledger-note-${note.note_id}`}
-                  class={`flex flex-col gap-1.5 py-2.5 ${idx() > 0 ? 'border-t border-line' : ''}`}
-                >
-                  <div class="flex flex-wrap items-center justify-between gap-1.5">
-                    <div class="flex min-w-0 flex-1 items-center gap-1.5">
-                      <Badge label={KIND_LABELS[note.kind] ?? note.kind} />
-                      <Show when={parsed().title || note.task_key}>
-                        {(t) => (
-                          <span class="truncate text-[13px] font-medium text-title">{t()}</span>
-                        )}
-                      </Show>
-                    </div>
-                    <div class="flex shrink-0 items-center gap-1">
-                      <Show when={note.is_pinned}>
-                        <Badge label="置顶" tone="attn" />
-                      </Show>
-                      <Show when={effectiveStatus()}>
-                        <Badge
-                          label={LEDGER_STATUS_LABELS[effectiveStatus()] ?? effectiveStatus()}
-                          tone={ledgerStatusTone(effectiveStatus())}
-                        />
-                      </Show>
-                    </div>
-                  </div>
-
-                  <div class="text-[12px] leading-[19px] text-ink select-text">{parsed().text}</div>
-
-                  <Show when={parsed().nextStep}>
-                    {(step) => <div class="text-[11px] text-muted">{`下一步：${step()}`}</div>}
+      <Show when={groupedNotes().open.length || groupedNotes().closed.length}>
+        <SettingCard title="任务账本">
+          <div class="flex flex-col gap-2 py-2">
+            <Show when={groupedNotes().open.length}>
+              <div class="text-[11px] font-medium text-muted">{`未完成任务 ${groupedNotes().open.length}`}</div>
+              <For each={openTaskIds()}>
+                {(id) => (
+                  <Show when={taskById().get(id)}>
+                    {(card) => <TaskCard card={card()} initiallyOpen={true} />}
                   </Show>
-
-                  <Show when={citations().length > 0}>
-                    <div class="flex flex-wrap gap-1">
-                      <For each={citations()}>
-                        {(seq) => (
-                          <button
-                            type="button"
-                            data-testid={`evidence-chip-${note.note_id}-${seq}`}
-                            disabled={!canReadEvidence() || !isConnected()}
-                            onClick={() => void handleReadEvidence(note.note_id, seq)}
-                            class="cursor-pointer rounded-[5px] border border-line bg-hover-paper px-1.5 py-0.5 font-mono text-[11px] text-ink hover:border-edge disabled:opacity-45"
-                          >
-                            {`#${seq}`}
-                          </button>
-                        )}
-                      </For>
-                    </div>
-                  </Show>
-
-                  <Show when={noteEvidence()}>
-                    {(ev) => (
-                      <div class="rounded-[6px] border border-line bg-hover-paper p-2 text-[11.5px]">
-                        <div class="font-medium text-title">{ev().title}</div>
-                        <Show when={ev().meta}>
-                          <div class="text-[11px] text-muted">{ev().meta}</div>
-                        </Show>
-                        <Show when={ev().text}>
-                          <div class="mt-1 whitespace-pre-wrap text-ink">{ev().text}</div>
-                        </Show>
-                      </div>
+                )}
+              </For>
+            </Show>
+            <Show when={groupedNotes().closed.length}>
+              <details data-testid="ledger-closed-fold" class="border-t border-line pt-2">
+                <summary class="cursor-pointer text-[11px] font-medium text-muted">{`已关闭任务 ${groupedNotes().closed.length}`}</summary>
+                <div class="mt-2 flex flex-col gap-2">
+                  <For each={closedTaskIds()}>
+                    {(id) => (
+                      <Show when={taskById().get(id)}>
+                        {(card) => <TaskCard card={card()} initiallyOpen={false} />}
+                      </Show>
                     )}
-                  </Show>
-
-                  <div class="flex items-center justify-end gap-1 pt-0.5">
-                    <Show when={canTogglePin()}>
-                      <IconBtn
-                        iconName="pin"
-                        size="sm"
-                        surface="paper"
-                        active={note.is_pinned}
-                        tooltip={note.is_pinned ? '取消置顶' : '置顶'}
-                        accessibilityLabel={note.is_pinned ? '取消置顶' : '置顶'}
-                        disabled={busyNoteId() !== null}
-                        onPress={() => {
-                          const sid = activeSessionId()
-                          if (sid) {
-                            void runNoteAction(`note-pin:${note.note_id}`, () =>
-                              props.controller.togglePin(
-                                sid,
-                                'note',
-                                note.note_id,
-                                !note.is_pinned,
-                              ),
-                            )
-                          }
-                        }}
-                      />
-                    </Show>
-                    <Show when={canUpdateLedger() && !isClosedLedgerStatus(effectiveStatus())}>
-                      <IconBtn
-                        iconName="check"
-                        size="sm"
-                        surface="paper"
-                        tooltip="标记完成"
-                        accessibilityLabel="标记完成"
-                        disabled={busyNoteId() !== null}
-                        onPress={() => {
-                          const sid = activeSessionId()
-                          if (sid) {
-                            void runNoteAction(`note-done:${note.note_id}`, () =>
-                              props.controller
-                                .updateLedger({
-                                  session_id: sid,
-                                  action: 'upsert',
-                                  note_id: note.note_id,
-                                  status: 'done',
-                                })
-                                .then(() => undefined),
-                            )
-                          }
-                        }}
-                      />
-                    </Show>
-                    <Show when={canUpdateLedger()}>
-                      <IconBtn
-                        iconName="trash"
-                        size="sm"
-                        surface="paper"
-                        tooltip="删除备忘"
-                        accessibilityLabel="删除备忘"
-                        disabled={busyNoteId() !== null}
-                        onPress={() => {
-                          const sid = activeSessionId()
-                          if (sid) {
-                            void runNoteAction(`note-del:${note.note_id}`, () =>
-                              props.controller
-                                .updateLedger({
-                                  session_id: sid,
-                                  action: 'delete',
-                                  note_id: note.note_id,
-                                })
-                                .then(() => {
-                                  if (evidence()?.noteId === note.note_id) setEvidence(null)
-                                }),
-                            )
-                          }
-                        }}
-                      />
-                    </Show>
-                  </div>
+                  </For>
                 </div>
-              )
-            }}
-          </For>
+              </details>
+            </Show>
+          </div>
+        </SettingCard>
+      </Show>
+      <Show when={groupedNotes().loose.length}>
+        <SettingCard title={`其他条目 ${groupedNotes().loose.length}`}>
+          <For each={groupedNotes().loose}>{(note, index) => renderNote(note, index())}</For>
         </SettingCard>
       </Show>
 

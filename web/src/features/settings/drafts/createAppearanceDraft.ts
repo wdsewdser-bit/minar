@@ -38,7 +38,7 @@ export interface AppearanceSource {
 const readPermission = () => (typeof Notification === "undefined" ? "unsupported" : Notification.permission);
 
 /** How the page looks and notifies on this device. The look is a preview until it is saved. */
-export function createAppearanceDraft(props: AppearanceSource) {
+export function createAppearanceDraft(props: AppearanceSource, externalTheme = false) {
   const saved = (): AppearanceState => ({
     language: languagePref(),
     theme: themePref(),
@@ -51,8 +51,10 @@ export function createAppearanceDraft(props: AppearanceSource) {
   const [draft, setDraft] = createSignal<AppearanceState>();
   const current = () => draft() ?? saved();
   const dirty = () => JSON.stringify(current()) !== JSON.stringify(saved());
-  createEffect(() => previewAppearance(draft()));
-  onCleanup(() => previewAppearance());
+  if (!externalTheme) {
+    createEffect(() => previewAppearance(draft()));
+    onCleanup(() => previewAppearance());
+  }
 
   const [permission, setPermission] = createSignal(readPermission());
   const askPermission = async () => {
@@ -69,9 +71,11 @@ export function createAppearanceDraft(props: AppearanceSource) {
     if (!next || !dirty()) return [];
     const run = async () => {
       setLanguagePref(next.language);
-      setThemePref(next.theme);
-      setAccentPref(next.accent);
-      setSkinPref(next.skin);
+      if (!externalTheme) {
+        setThemePref(next.theme);
+        setAccentPref(next.accent);
+        setSkinPref(next.skin);
+      }
       setShowTimePref(next.time);
       if (next.local !== saved().local) props.localDrafts?.set(next.local);
       const ask = next.notify && !notifyPref();

@@ -1,7 +1,7 @@
 import { createMemo, createSignal, For, type JSX, Show } from 'solid-js'
 import { type MinarController, type ProviderStatus, parseExplicitModel } from '../kernel/store.ts'
 import { providerModels, shortModelLabel } from '../protocol/features/models/modelLabels.ts'
-import { providerAvailability } from '../protocol/features/providers/providerStatus.ts'
+import { autoThinkingReason, displayTarget, normalizeTarget, providerAvailability, restoreThinking, sessionThinkingChoices } from '../protocol/features/providers/providerStatus.ts'
 import { explainError } from '../protocol/lib/errors.ts'
 import type { AutoTierSelection, ModelPoolItem, ThinkingLevel, Tier } from '../protocol/types.ts'
 import { THINKING_LABELS_SHORT, TIER_SHORT_LABELS, thinkingLabelShortZh } from '../theme/copy.ts'
@@ -24,7 +24,7 @@ export interface ModelThinkingPopoverProps {
   readonly onOpenModelsSettings?: () => void
 }
 
-type ThinkingSegmentId = 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | ''
+type ThinkingSegmentId = ThinkingLevel | ''
 
 const THINKING_SEGMENTS: readonly SegmentedOption<ThinkingSegmentId>[] = [
   { id: 'off', name: THINKING_LABELS_SHORT.off },
@@ -33,6 +33,7 @@ const THINKING_SEGMENTS: readonly SegmentedOption<ThinkingSegmentId>[] = [
   { id: 'high', name: THINKING_LABELS_SHORT.high },
   { id: 'xhigh', name: THINKING_LABELS_SHORT.xhigh },
   { id: 'max', name: THINKING_LABELS_SHORT.max },
+  { id: 'persistent', name: '∞ Persistent' },
 ]
 
 const TIER_SEGMENTS: readonly SegmentedOption<Tier>[] = [
@@ -74,6 +75,7 @@ function toThinkingSegment(level: ThinkingLevel | undefined): ThinkingSegmentId 
     case 'high':
     case 'xhigh':
     case 'max':
+    case 'persistent':
       return level
     default:
       return ''
@@ -111,7 +113,7 @@ function collectExtraPoolGroups(
   return [...extraByProvider.entries()].map(([providerId, models]) => ({
     providerId,
     provider: undefined,
-    available: true,
+    available: false,
     models,
   }))
 }
@@ -125,7 +127,8 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
 
   const session = createMemo(() => props.controller.store.session(props.sessionId))
   const meta = createMemo(() => session().meta())
-  const isDisabled = createMemo(() => Boolean(props.disabled) || meta().archived)
+  const isDisabled = createMemo(() => Boolean(props.disabled) || meta().archived ||
+    !props.controller.canCall('session.update', 'send'))
 
   const poolList = createMemo<ModelPoolItem[]>(() => [...props.controller.store.availableModels()])
   const providerList = createMemo(() => props.controller.providers())
@@ -142,10 +145,16 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
     }
     const tierBinding = props.controller.store.tiers().find((item) => item.tier === m.baselineTier)
     if (tierBinding?.primary.model_id) {
+      const primary = providerList().find((p) => p.provider_id === tierBinding.primary.provider_id)
+      const fallback = providerList().find((p) => p.provider_id === tierBinding.fallback?.provider_id)
+      const target =
+        (providerAvailability(primary) === 'unavailable' || (!primary && providerList().length > 0)) &&
+        tierBinding.fallback && providerAvailability(fallback) === 'ready'
+          ? tierBinding.fallback : tierBinding.primary
       return {
-        providerId: tierBinding.primary.provider_id,
-        modelId: tierBinding.primary.model_id,
-        defaultThinking: m.thinking ?? tierBinding.primary.default_thinking,
+        providerId: target.provider_id,
+        modelId: target.model_id,
+        defaultThinking: m.thinking ?? target.default_thinking,
       }
     }
     if (m.model) {
@@ -173,6 +182,26 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
   })
 
   const autoTierEnabled = createMemo(() => Boolean(props.controller.decisionSettings()?.auto_tier))
+  const tierAutoMode = createMemo(() => autoTierEnabled() && props.controller.decisionSettings()?.auto_tier_mode === 'tier')
+  const effortAutoMode = createMemo(() => autoTierEnabled() && !tierAutoMode())
+  const displaySelection = createMemo(() => {
+    const target = resolvedTarget()
+    return displayTarget({ provider_id: target.providerId ?? '', model_id: target.modelId,
+      default_thinking: target.defaultThinking ?? 'medium' }, currentProvider())
+  })
+  const supportedLevels = createMemo(() => sessionThinkingChoices(currentProvider(), displaySelection().model_id, poolList()))
+  const thinkingSegments = createMemo(() => THINKING_SEGMENTS.filter((item) => item.id !== '' && supportedLevels().includes(item.id)))
+  const tierSegments = createMemo(() => TIER_SEGMENTS.filter((item) =>
+    props.controller.store.tiers().some((tier) => tier.tier === item.id)))
+  const tierReady = (id: Tier) => {
+    const binding = props.controller.store.tiers().find((t) => t.tier === id)
+    if (!binding) return false
+    const primary = providerList().find((p) => p.provider_id === binding.primary.provider_id)
+    const fallback = providerList().find((p) => p.provider_id === binding.fallback?.provider_id)
+    return providerAvailability(primary) === 'ready' ||
+      ((providerAvailability(primary) === 'unavailable' || (!primary && providerList().length > 0)) &&
+        Boolean(binding.fallback) && providerAvailability(fallback) === 'ready')
+  }
 
   const currentAutoSelection = createMemo<AutoTierSelection>(() => {
     const m = meta()
@@ -186,16 +215,20 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
     )
   })
 
-  const isEffortAuto = createMemo(() => autoTierEnabled() && currentAutoSelection().effort_auto)
+  const isEffortAuto = createMemo(() => effortAutoMode() && currentAutoSelection().effort_auto)
+  const isTierAuto = createMemo(() => tierAutoMode() && currentAutoSelection().tier_auto)
+  const disableAutoEffort = createMemo(() =>
+    displaySelection().default_thinking === 'persistent' ||
+    !!autoThinkingReason(currentProvider(), displaySelection().model_id, poolList()))
   const effectiveThinking = createMemo<ThinkingLevel>(
-    () => resolvedTarget().defaultThinking ?? 'medium',
+    () => displaySelection().default_thinking,
   )
 
   const triggerParts = createMemo(() => {
     const target = resolvedTarget()
     if (!target.modelId) return { model: '未选模型', effort: '' }
     const rawName = shortModelLabel(
-      target.modelId,
+      displaySelection().model_id,
       poolList(),
       target.providerId,
       currentProvider(),
@@ -278,11 +311,14 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
   }
 
   const handleSelectThinking = (level: ThinkingSegmentId): void => {
-    if (!level) return
+    if (!level || !currentProvider()?.available || !supportedLevels().includes(level)) return
     const autoSel = currentAutoSelection()
+    const displayed = displaySelection()
     void applySessionUpdate({
+      ...(level === 'persistent' || displayed.model_id !== resolvedTarget().modelId
+        ? { explicit_model: `${displayed.provider_id}/${displayed.model_id}` } : {}),
       thinking: level,
-      ...(autoSel.effort_auto ? { auto_tier_selection: { ...autoSel, effort_auto: false } } : {}),
+      auto_tier_selection: { ...autoSel, effort_auto: false, tier_auto: false, baseline_effort: level },
     })
   }
 
@@ -410,7 +446,7 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
                       {(modelId) => {
                         const selected = (): boolean =>
                           resolvedTarget().providerId === group.providerId &&
-                          resolvedTarget().modelId === modelId
+                          displaySelection().model_id === modelId
                         const rowDisabled = (): boolean => updating() || !group.available
                         const label = (): string =>
                           shortModelLabel(modelId, poolList(), group.providerId, group.provider)
@@ -421,11 +457,21 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
                             aria-selected={selected()}
                             data-testid={`model-option-${group.providerId}-${modelId}`}
                             disabled={rowDisabled()}
-                            onClick={() =>
+                            onClick={() => {
+                              const key = `${group.providerId}/${modelId}`
+                              const defaultThinking = poolList().find((m) => m.provider_id === group.providerId &&
+                                m.model_id === modelId)?.default_thinking ?? 'medium'
+                              const picked = normalizeTarget({ provider_id: group.providerId, model_id: modelId,
+                                default_thinking: defaultThinking }, group.provider, poolList())
+                              const remembered = props.controller.store.getRawSession(props.sessionId)?.thinkingByModel?.[key]
+                              const restored = restoreThinking(picked, remembered, group.provider, poolList())
                               void applySessionUpdate({
-                                explicit_model: `${group.providerId}/${modelId}`,
+                                explicit_model: key,
+                                thinking: restored.default_thinking,
+                                auto_tier_selection: { ...currentAutoSelection(), effort_auto: false, tier_auto: false,
+                                  baseline_effort: restored.default_thinking },
                               })
-                            }
+                            }}
                             class={`flex h-7 w-full cursor-pointer items-center justify-between gap-2 rounded-[6px] px-2 text-left text-[13px] transition-colors disabled:cursor-default disabled:opacity-45 ${
                               selected()
                                 ? 'bg-hover-raised font-medium text-title'
@@ -454,15 +500,17 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
       <div class="flex flex-col gap-1.5">
         <div class="flex items-center justify-between gap-2">
           <span class="text-[12px] font-medium text-muted">推理深度</span>
-          <Show when={autoTierEnabled()}>
+          <Show when={effortAutoMode()}>
             <button
               type="button"
               data-testid="thinking-auto-chip"
               aria-pressed={isEffortAuto()}
+              disabled={updating() || disableAutoEffort()}
+              title={autoThinkingReason(currentProvider(), displaySelection().model_id, poolList()) ?? undefined}
               onClick={() => {
                 const autoSel = currentAutoSelection()
                 void applySessionUpdate({
-                  auto_tier_selection: { ...autoSel, effort_auto: !autoSel.effort_auto },
+                  auto_tier_selection: { ...autoSel, tier_auto: false, effort_auto: !autoSel.effort_auto },
                 })
               }}
               class={`inline-flex h-5 cursor-pointer items-center gap-1 rounded-full border px-2 text-[11px] font-medium transition-colors ${
@@ -479,26 +527,45 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
           </Show>
         </div>
         <SegmentedControl
-          options={THINKING_SEGMENTS}
+          options={thinkingSegments()}
+          disabled={updating() || !currentProvider()?.available}
           value={isEffortAuto() ? '' : toThinkingSegment(effectiveThinking())}
           onChange={handleSelectThinking}
           testIDPrefix="thinking-level"
           size="sm"
         />
+        <Show when={!supportedLevels().includes(effectiveThinking())}>
+          <p class="text-[11px] text-muted">当前模型不支持已保存的推理深度 {thinkingLabelShortZh(effectiveThinking())}。</p>
+        </Show>
       </div>
 
       {/* Section 3: Baseline Tier */}
       <div class="flex flex-col gap-1.5">
-        <span class="text-[12px] font-medium text-muted">模型档位</span>
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-[12px] font-medium text-muted">模型档位</span>
+          <Show when={tierAutoMode()}>
+            <button type="button" data-testid="tier-auto-chip" aria-pressed={isTierAuto()}
+              disabled={updating() || effectiveThinking() === 'persistent'}
+              onClick={() => void applySessionUpdate({ auto_tier_selection: {
+                ...currentAutoSelection(), tier_auto: true, effort_auto: false,
+              } })}
+              class={`inline-flex h-5 cursor-pointer items-center gap-1 rounded-full border px-2 text-[11px] font-medium transition-colors ${isTierAuto() ? 'border-accent bg-picked text-title' : 'border-edge text-muted hover:bg-hover-raised'}`}>
+              自动
+            </button>
+          </Show>
+        </div>
         <SegmentedControl
-          options={TIER_SEGMENTS}
+          options={tierSegments().map((item) => ({ ...item, disabled: !tierReady(item.id) }))}
           value={meta().baselineTier}
-          onChange={(tier) =>
+          disabled={updating()}
+          onChange={(tier) => {
+            if (!tierReady(tier)) return
             void applySessionUpdate({
-              baseline_tier: tier,
-              ...(meta().explicitModel ? { explicit_model: null, thinking: null } : {}),
+              baseline_tier: tier, explicit_model: null, thinking: null,
+              auto_tier_selection: { ...currentAutoSelection(), baseline_tier: tier,
+                tier_auto: false, effort_auto: false },
             })
-          }
+          }}
           testIDPrefix="baseline-tier"
           size="sm"
         />
