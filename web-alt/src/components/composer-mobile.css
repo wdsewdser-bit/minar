@@ -1,0 +1,79 @@
+/* Composer only. The alternate shell keeps its tactile cards and palette. */
+.composer-model-popover,
+.composer-plus-popover {
+  max-width: calc(100vw - 16px);
+  max-height: min(68dvh, 520px);
+  overflow-y: auto;
+}
+.composer-model-slot { min-width: 0; max-width: 100%; }
+.composer-model-slot > span,
+.composer-model-slot > span > span { min-width: 0; max-width: 100%; }
+.composer-model-trigger { overflow: hidden; }
+.composer-model-trigger > .truncate {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 639px) {
+  .composer-controls {
+    height: auto;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+  }
+  .composer-controls-left {
+    flex-wrap: wrap;
+    min-width: 0;
+    gap: 4px;
+  }
+  .composer-controls-right { justify-content: space-between; min-width: 0; gap: 4px; }
+  .composer-model-slot { flex: 1 1 0; min-width: 0; }
+  .composer-model-slot > span,
+  .composer-model-slot > span > span { width: 100%; min-width: 0; max-width: 100%; }
+  .composer-model-trigger {
+    width: 100%;
+    max-width: 100%;
+    min-height: 40px;
+    justify-content: flex-start;
+  }
+  .composer-model-trigger > .truncate { min-width: 0; flex: 0 1 auto; }
+  .composer-plus-trigger,
+  .composer-policy-trigger,
+  .composer-delivery-toggle,
+  .composer-mobile-ultra,
+  [data-testid="composer-active-rules-chip"],
+  [data-testid="composer-context-chip"],
+  [data-testid^="policy-option-"] { min-height: 40px; }
+  [data-testid="composer-active-rules-chip"] { min-width: 40px; justify-content:center; }
+  .composer-submit-group button { min-width: 40px; min-height: 40px; }
+  .composer-model-popover button[role="option"],
+  .composer-plus-popover > button,
+  .composer-plus-popover [data-testid^="mobile-delivery-"],
+  .composer-model-popover [data-testid^="provider-refresh-"],
+  .composer-model-popover [data-testid="model-thinking-manage"],
+  .composer-model-popover [data-testid="thinking-auto-chip"],
+  .composer-model-popover [data-testid="tier-auto-chip"] { min-height: 40px; }
+  .composer-model-popover [data-testid^="provider-refresh-"] { min-width: 40px; }
+
+  .composer-model-popover .composer-effort-segment,
+  .composer-model-popover .composer-tier-segment {
+    min-height: 40px;
+    height: auto;
+    flex-wrap: wrap;
+    width: 100%;
+  }
+  .composer-model-popover .composer-effort-segment > button,
+  .composer-model-popover .composer-tier-segment > button { flex: 1 0 auto; min-height: 36px; }
+}
+/* Keep all quick controls visible even on the 320px running layout. */
+@media (max-width: 399px) {
+  .composer-controls-left { column-gap: 2px; }
+  .composer-plus-trigger,
+  .composer-policy-trigger { padding-inline: 2px; gap: 2px; }
+  .composer-mobile-ultra { padding-inline: 4px; min-width: 40px; justify-content:center; }
+  .composer-delivery-toggle { padding-inline: 6px; min-width: 40px; justify-content:center; }
+  [data-testid="composer-active-rules-chip"] { padding-inline: 4px; }
+}

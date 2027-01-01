@@ -1342,24 +1342,26 @@ async function exerciseThemesSettingsAndScreenshots(cdp) {
   const original = await cdp.evalJs(`document.querySelector('${target}').getAttribute('aria-checked')`)
   await cdp.clickSelector(target)
   await cdp.waitFor('Boolean(document.querySelector(".settings-savebar .btn-primary"))',5000,'unsaved advanced draft')
-  await cdp.clickSelector('[data-testid="settings-nav-providers"]')
+  await cdp.clickSelector(process.env.E2E_SKIP_OS_ACCOUNTS ? '[data-testid="settings-nav-tiers"]' : '[data-testid="settings-nav-providers"]')
   await cdp.waitFor('Boolean(document.querySelector(".settings-savebar .btn-secondary"))',5000,'draft retained after navigation')
   // Account providers may enumerate OS-backed real accounts even with a scratch harness data dir.
   // Assert only the presence of controls; do not read/screenshot account names or mutate accounts.
-  let accountControls = false
-  for (let i=0;i<40&&!accountControls;i++) {
-    accountControls=await cdp.evalJs(`(() => { const cards=Array.from(document.querySelectorAll('.settings-card[aria-label]')); const accountCards=cards.filter(c=>c.querySelector('input[type=checkbox]')); return accountCards.length >= 2 })()`)
-    if (!accountControls) await sleep(250)
+  if (!process.env.E2E_SKIP_OS_ACCOUNTS) {
+    let accountControls = false
+    for (let i=0;i<40&&!accountControls;i++) {
+      accountControls=await cdp.evalJs(`(() => { const cards=Array.from(document.querySelectorAll('.settings-card[aria-label]')); const accountCards=cards.filter(c=>c.querySelector('input[type=checkbox]')); return accountCards.length >= 2 })()`)
+      if (!accountControls) await sleep(250)
+    }
+    assert.equal(accountControls, true, 'ChatGPT and AGY account rotation controls rendered')
+    console.log('[e2e] Restored both account-management cards and rotation controls (read-only presence; no private screenshot)')
   }
-  assert.equal(accountControls, true, 'ChatGPT and AGY account rotation controls rendered')
-  console.log('[e2e] Restored both account-management cards and rotation controls (read-only presence; no private screenshot)')
   await cdp.clickSelector('.settings-savebar .btn-secondary')
   await cdp.clickSelector('[data-testid="settings-nav-advanced"]')
   await cdp.waitFor(`Boolean(document.querySelector('${target}'))`,5000,'advanced section restored after discard')
   assert.equal(await cdp.evalJs(`document.querySelector('${target}').getAttribute('aria-checked')`),original,'discard restores prior flag')
   // Search both shared advanced settings and the native-only appearance controls from an advanced page.
   const searchInput='[data-testid="settings-search-input"]'
-  const searchFor=async value=>{await cdp.evalJs(`(() => {const input=document.querySelector('${searchInput}');input.value=${JSON.stringify(value)};input.dispatchEvent(new Event('input',{bubbles:true}))})()`)}
+  const searchFor=async value=>{await cdp.waitFor(`Boolean(document.querySelector('${searchInput}'))`,5000,'settings search ready');await cdp.evalJs(`(() => {const input=document.querySelector('${searchInput}');input.value=${JSON.stringify(value)};input.dispatchEvent(new Event('input',{bubbles:true}))})()`)}
   for(const [term,id] of [['wallpaper','wallpaper-bg'],['custom theme','custom-theme'],['palette','theme-palette'],['prose font','prose-font'],['statusline','statusline-toggle']]){
     await searchFor(term)
     await cdp.waitFor(`Boolean(document.querySelector('[data-testid="settings-jump-${id}"]'))`,5000,`${term} native search hit from advanced page`)
@@ -1440,6 +1442,46 @@ async function exerciseThemesSettingsAndScreenshots(cdp) {
   await cdp.clickSelector('[data-testid="appearance-trigger"]')
   await cdp.clickSelector('[data-testid="mode-light"]')
   await cdp.clickSelector('[data-testid="appearance-trigger"]')
+  // Reproduce a long actual session title instead of relying on document.scrollWidth
+  // (the workspace masks overflow). All three header controls must remain onscreen.
+  await cdp.clickSelector('[data-testid="header-title-trigger"]')
+  await cdp.clickSelector('[data-testid="session-popover-rename"]')
+  const longTitle = '手机端响应式布局长标题测试 '.repeat(12)
+  await cdp.fillSelector('[data-testid="rename-session-input"]', longTitle)
+  await cdp.clickSelector('[data-testid="rename-session-submit"]')
+  await cdp.waitFor('document.querySelector("[data-testid=header-title-trigger]")?.title.startsWith("手机端响应式布局长标题测试")', 5000, 'long title saved')
+  for (const width of [320, 360, 390, 430]) {
+    await cdp.setViewport(width, 760, true)
+    await sleep(180)
+    const checks = await cdp.evalJs(`(() => {
+      const get = id => document.querySelector('[data-testid="'+id+'"]');
+      const within = e => {const r=e?.getBoundingClientRect();return !!(r && r.width>0 && r.height>0 && r.left>=-1 && r.right<=innerWidth+1)};
+      const title=get('header-title-trigger')?.querySelector('span.truncate');
+      const hud=get('statusline-mobile');
+      const hudBtn=get('statusline-mobile-details');
+      return {width:innerWidth, menu:within(get('header-toggle-sidebar')), title:within(get('header-title-trigger')), titleTruncated:!!title&&title.scrollWidth>title.clientWidth, inspector:within(get('toggle-inspector')), hud:within(hud), hudHeight:hud?.getBoundingClientRect().height, hudOverflow:!!hudBtn&&hudBtn.scrollWidth>hudBtn.clientWidth+1, desktopDisplay:get('statusline-hud')&&getComputedStyle(get('statusline-hud')).display, composer:within(get('composer-input'))};
+    })()`)
+    assert.ok(checks.menu && checks.title && checks.titleTruncated && checks.inspector && checks.hud && checks.composer, `${width}: ${JSON.stringify(checks)}`)
+    assert.ok(checks.hudHeight <= 44 && !checks.hudOverflow && checks.desktopDisplay === 'none', `${width}: one-line compact HUD ${JSON.stringify(checks)}`)
+    await cdp.clickSelector('[data-testid="statusline-mobile-details"]')
+    await cdp.waitFor('Boolean(document.querySelector("[data-testid=statusline-mobile-breakdown]"))', 5000, 'tappable HUD breakdown')
+    const popup = await cdp.evalJs(`(() => {const p=document.querySelector('[data-testid=statusline-mobile-breakdown]').closest('.ui-pop-content'); const r=p.getBoundingClientRect(); return {left:r.left,right:r.right,width:innerWidth};})()`)
+    assert.ok(popup.left>=-1 && popup.right<=popup.width+1, `${width}: HUD popup clipped ${JSON.stringify(popup)}`)
+    if (width===320) await cdp.screenshot('mobile-hud-breakdown-320.png')
+    await cdp.clickSelector('[data-testid="statusline-mobile-open-context"]')
+    await cdp.waitFor('Boolean(document.querySelector("[data-testid=inspector-panel]"))', 5000, 'mobile inspector from HUD')
+    await sleep(350) // allow the sliding inspector panel to finish its entry transition
+    const toolbar = await cdp.evalJs(`(() => {const tabs=[...document.querySelectorAll('[role=tab][data-testid^=inspector-tab-]')];const close=document.querySelector('[data-testid=inspector-close-btn]');const rects=[...tabs,close].map(e=>{const r=e.getBoundingClientRect();return {id:e.dataset.testid,left:r.left,right:r.right,width:r.width,height:r.height}});return {tabs:tabs.length,rects,allVisible:rects.every(r=>r.left>=-1&&r.right<=innerWidth+1&&r.width>0&&r.height>0)};})()`)
+    assert.equal(toolbar.tabs, 6, `${width}: six inspector tabs`)
+    assert.equal(toolbar.allVisible, true, `${width}: mobile inspector controls clipped ${JSON.stringify(toolbar.rects)}`)
+    await cdp.clickSelector('[data-testid="inspector-tab-diff"]')
+    const diffToolbar = await cdp.evalJs(`(() => {const e=document.querySelector('.minar-inspector-actions');const r=e.getBoundingClientRect();return r.left>=-1&&r.right<=innerWidth+1&&e.scrollWidth<=e.clientWidth+1})()`)
+    assert.equal(diffToolbar, true, `${width}: diff action strip clipped`)
+    if(width===320) await cdp.screenshot('mobile-inspector-320.png')
+    await cdp.clickSelector('[data-testid="inspector-close-btn"]')
+    await cdp.waitFor('!document.querySelector("[data-testid=inspector-panel]")',5000,'mobile inspector closed')
+    console.log(`[e2e] ${width}px actual header bounds, compact HUD/details, six inspector tabs, composer and diff actions passed`)
+  }
   await cdp.setViewport(390, 844, true)
   await scrollMathIntoView()
   const mobileOverflow = await cdp.evalJs(

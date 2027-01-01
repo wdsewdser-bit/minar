@@ -16,6 +16,7 @@
     "typecheck": "tsc --noEmit",
     "test:unit": "node --test \"src/theme/*.test.mjs\" \"src/tests/*.test.mjs\"",
     "test:e2e": "node src/tests/run-live-e2e.mjs",
+    "test:mobile": "node src/tests/run-composer-mobile.mjs && node src/tests/run-settings-mobile.mjs",
     "release": "node scripts/release-pack.mjs",
     "release:verify": "node scripts/verify-release.mjs",
     "install:bundle": "node scripts/install-bundle.mjs",

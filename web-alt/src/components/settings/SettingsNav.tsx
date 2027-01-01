@@ -1,4 +1,4 @@
-import { For, type JSX, Show } from 'solid-js'
+import { createEffect, For, type JSX, Show } from 'solid-js'
 import { Icon } from '../Icon.tsx'
 import {
   ADVANCED_SECTIONS,
@@ -49,7 +49,7 @@ function CompactPillItem(props: {
       aria-selected={props.active}
       data-testid={`settings-nav-${props.item.id}`}
       onClick={() => props.onPress()}
-      class={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[12px] transition-colors ${
+      class={`inline-flex h-11 shrink-0 cursor-pointer items-center gap-1.5 rounded-full border px-2.5 text-[12px] transition-colors ${
         props.active
           ? 'border-line bg-press-paper font-medium text-title'
           : 'border-transparent text-ink hover:bg-hover-paper hover:text-title'
@@ -92,7 +92,17 @@ export function SettingsNav(props: SettingsNavProps): JSX.Element {
       <div
         role="tablist"
         aria-label="设置导航"
-        class="flex shrink-0 items-center gap-1 overflow-x-auto px-4 py-2"
+        class="flex w-full min-w-0 max-w-full shrink-0 items-center gap-1 overflow-x-auto px-3 py-1"
+        ref={(el) =>
+          createEffect(() => {
+            const key = props.section
+            requestAnimationFrame(() =>
+              el
+                .querySelector(`[data-testid="settings-nav-${key}"]`)
+                ?.scrollIntoView({ block: 'nearest', inline: 'nearest' }),
+            )
+          })
+        }
       >
         <For each={BASIC_SECTIONS}>
           {(item) => (

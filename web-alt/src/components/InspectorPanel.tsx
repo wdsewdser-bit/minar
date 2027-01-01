@@ -143,8 +143,8 @@ export function InspectorPanel(props: InspectorPanelProps): JSX.Element {
       }`}
     >
       {/* Single 44px Toolbar: 1-Click Adaptive Icon-Pill Bar + Contextual Controls & Close */}
-      <div class="flex h-[44px] shrink-0 items-center justify-between gap-2 border-b border-line px-2.5">
-        <div role="tablist" aria-label="检查器视图" class="flex min-w-0 items-center gap-0.5">
+      <div class="minar-inspector-toolbar flex h-[44px] shrink-0 items-center justify-between gap-2 border-b border-line px-2.5">
+        <div role="tablist" aria-label="检查器视图" class="minar-inspector-tabs flex min-w-0 items-center gap-0.5">
           <For each={INSPECTOR_TABS}>
             {(tab) => {
               const selected = (): boolean => currentTab() === tab.id
@@ -162,17 +162,20 @@ export function InspectorPanel(props: InspectorPanelProps): JSX.Element {
                     aria-label={tab.label}
                     data-testid={`inspector-tab-${tab.id}`}
                     onClick={() => handleTabChange(tab.id)}
-                    class={`relative inline-flex cursor-pointer items-center justify-center rounded-[6px] transition-[background-color,color,transform] duration-150 active:scale-[0.96] ${
+                    class={`minar-inspector-tab relative inline-flex cursor-pointer items-center justify-center rounded-[6px] transition-[background-color,color,transform] duration-150 active:scale-[0.96] ${
                       selected()
                         ? 'h-7 min-w-0 gap-1.5 bg-hover-paper px-2 text-title'
                         : 'h-[26px] w-[26px] shrink-0 text-muted hover:bg-hover-paper hover:text-title'
                     }`}
                   >
                     <Icon name={tab.icon} size={14} />
+                    <Show when={!selected()}>
+                      <span class="minar-inspector-mobile-label hidden truncate text-[10px] leading-tight">{tab.label}</span>
+                    </Show>
                     <Show when={selected()}>
-                      <span class="truncate text-[12px] font-medium">{tab.label}</span>
+                      <span class="minar-inspector-desktop-label truncate text-[12px] font-medium">{tab.label}</span>
                       <Show when={count() > 0}>
-                        <span class="shrink-0 font-mono text-[11px] font-medium text-muted tabular-nums">
+                        <span class="minar-inspector-active-count shrink-0 font-mono text-[11px] font-medium text-muted tabular-nums">
                           {countText()}
                         </span>
                       </Show>
@@ -187,7 +190,7 @@ export function InspectorPanel(props: InspectorPanelProps): JSX.Element {
           </For>
         </div>
 
-        <div class="flex shrink-0 items-center gap-1">
+        <div class="minar-inspector-actions flex shrink-0 items-center gap-1">
           <Show when={currentTab() === 'diff'}>
             <SegmentedControl
               options={DIFF_LAYOUT_LABELS}

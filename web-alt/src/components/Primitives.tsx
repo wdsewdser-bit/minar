@@ -707,6 +707,7 @@ export interface PopoverBoxProps {
   readonly trigger: JSX.Element
   readonly children: JSX.Element
   readonly contentClass?: string
+  readonly triggerClass?: string
 }
 
 export function PopoverBox(props: PopoverBoxProps): JSX.Element {
@@ -717,7 +718,7 @@ export function PopoverBox(props: PopoverBoxProps): JSX.Element {
       placement={props.placement ?? 'bottom-start'}
       gutter={6}
     >
-      <Popover.Trigger as="span" class="inline-flex">
+      <Popover.Trigger as="span" class={props.triggerClass ?? "inline-flex"}>
         {props.trigger}
       </Popover.Trigger>
       <Popover.Portal>

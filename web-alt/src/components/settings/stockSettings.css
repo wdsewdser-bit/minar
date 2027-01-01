@@ -135,3 +135,240 @@
 .alt-stock-settings .switch[aria-checked="true"]::after {
   background: var(--ui-on-solid);
 }
+/* On narrow displays preserve reading space and all controls, rather than compressing labels into a vertical sliver. */
+@media (max-width: 639px) {
+  .alt-stock-settings .settings-inner {
+    width: 100%;
+    min-width: 0;
+    padding: 12px 10px 24px;
+    gap: 14px;
+  }
+  .alt-stock-settings .settings-stack,
+  .alt-stock-settings .settings-card,
+  .alt-stock-settings .settings-card > *,
+  .alt-stock-settings .provider-card,
+  .alt-stock-settings .provider-card > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .alt-stock-settings .settings-card {
+    padding: 12px;
+  }
+  .alt-stock-settings .settings-card-head,
+  .alt-stock-settings .provider-head,
+  .alt-stock-settings .provider-name,
+  .alt-stock-settings .provider-ops,
+  .alt-stock-settings .settings-head-actions,
+  .alt-stock-settings .form-actions {
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .alt-stock-settings .settings-card-head > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .alt-stock-settings .settings .row:has(> input:not([type="checkbox"], [type="radio"])),
+  .alt-stock-settings
+    .settings
+    .row:has(
+      > select,
+      > textarea,
+      > .settings-window,
+      > .select-trigger,
+      > .settings-actions,
+      > .number-field
+    ),
+  .alt-stock-settings .pool-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .alt-stock-settings
+    .settings
+    .row
+    > :is(
+      input:not([type="checkbox"], [type="radio"]),
+      select,
+      textarea,
+      .settings-window,
+      .select-trigger,
+      .settings-actions,
+      .number-field
+    ),
+  .alt-stock-settings .settings [data-mcp-server] label.row textarea,
+  .alt-stock-settings .pool-trigger {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    flex-basis: auto;
+  }
+  .alt-stock-settings .settings-window .ctx-win-input {
+    width: 100%;
+    text-align: left;
+  }
+  .alt-stock-settings
+    :is(.row-d, .settings-card-sub, .provider-name, .settings-savebar, .inline-alert) {
+    overflow-wrap: anywhere;
+  }
+  .alt-stock-settings .chatgpt-quota-windows > span {
+    white-space: normal;
+  }
+  .alt-stock-settings .settings-savebar {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    width: calc(100% - 20px);
+  }
+  .alt-stock-settings .settings-savebar .savebar-msg {
+    grid-column: 1 / -1;
+    max-width: 100%;
+    min-width: 0;
+  }
+  .alt-stock-settings
+    :is(.btn-primary, .btn-secondary, .btn-ghost, .btn-danger, .btn-danger-ghost, .select-trigger) {
+    min-height: 44px;
+  }
+  .alt-stock-settings
+    :is(
+      input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]),
+      select,
+      textarea
+    ) {
+    font-size: 16px;
+    min-height: 44px;
+  }
+  .alt-stock-settings .alt-settings-search {
+    height: 44px;
+  }
+  .alt-stock-settings .alt-settings-search input {
+    min-height: 0;
+    height: 100%;
+  }
+  .alt-stock-settings .settings-tier-card .mc {
+    grid-template-columns: minmax(0, 1fr) 40px;
+    gap: 8px;
+  }
+  .alt-stock-settings .settings-tier-card .mc-model {
+    grid-column: 1 / -1;
+  }
+  .alt-stock-settings .settings-tier-card .mc-thinking {
+    grid-column: 1;
+  }
+  .alt-stock-settings .settings-tier-card .mc-recheck {
+    width: 40px;
+    height: 44px;
+  }
+  .alt-stock-settings .settings-tier-card .mc .select-trigger {
+    height: 44px;
+  }
+  .alt-stock-settings .modal-backdrop {
+    padding: 10px;
+  }
+  .alt-stock-settings .dialog {
+    max-width: 100%;
+    max-height: calc(100dvh - 20px);
+    overflow-y: auto;
+    min-width: 0;
+  }
+  .alt-stock-settings .dialog-actions {
+    flex-wrap: wrap;
+  }
+  .alt-stock-portal .pool-list {
+    max-height: min(360px, calc(100dvh - 210px));
+  }
+  .alt-stock-portal :is(.pool-name, .pool-ka-group, .pool-foot) {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .alt-stock-portal .pool-ka-input {
+    font-size: 16px;
+    min-height: 40px;
+    max-width: 100%;
+  }
+  .alt-stock-portal :is(.select-option, .menu-item) {
+    min-height: 44px;
+  }
+  /* Alternate-only appearance settings use native Tailwind primitives, not stock row classes. */
+  .alt-stock-settings .alt-native-appearance .min-h-\[42px\] {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .alt-stock-settings .alt-native-appearance .min-h-\[42px\] > .min-w-0 {
+    flex: 1 0 100%;
+  }
+  .alt-stock-settings .alt-native-appearance .min-h-\[42px\] > .shrink-0 {
+    flex: 1 1 100%;
+    min-width: 0;
+    max-width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+  .alt-stock-settings .alt-native-appearance .min-h-\[42px\] .truncate {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .alt-stock-settings .alt-native-appearance .min-h-\[42px\] > .shrink-0 > * {
+    max-width: 100%;
+    min-width: 0;
+  }
+  .alt-stock-settings .alt-native-appearance .w-\[244px\] {
+    width: 100%;
+  }
+  .alt-stock-settings
+    .alt-native-appearance
+    :is(
+      button:not([role="switch"]),
+      input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"])
+    ) {
+    min-height: 40px;
+  }
+}
+@media (max-width: 639px) {
+  .alt-stock-portal .pool-name {
+    flex: 1 0 100%;
+    flex-wrap: wrap;
+  }
+  .alt-stock-portal .pool-name .truncate {
+    white-space: normal;
+    overflow: visible;
+    overflow-wrap: anywhere;
+    min-width: 0;
+  }
+  .alt-stock-settings .switch,
+  .alt-stock-settings .switch[aria-checked="true"] {
+    width: 44px;
+    height: 44px;
+    background: transparent;
+  }
+  .alt-stock-settings .switch::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 10px;
+    height: 24px;
+    border-radius: 999px;
+    background: var(--line-strong);
+  }
+  .alt-stock-settings .switch[aria-checked="true"]::before {
+    background: var(--ac);
+  }
+  .alt-stock-settings .switch::after {
+    width: 20px;
+    height: 20px;
+    left: 2px;
+    top: 12px;
+  }
+  .alt-stock-settings .switch[aria-checked="true"]::after {
+    transform: translateX(20px);
+  }
+  .alt-stock-settings .alt-native-appearance .h-\[18px\].w-\[32px\] {
+    position: relative;
+  }
+  .alt-stock-settings .alt-native-appearance .h-\[18px\].w-\[32px\]::before {
+    content: "";
+    position: absolute;
+    inset: -13px -6px;
+  }
+}

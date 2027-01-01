@@ -890,3 +890,39 @@
   border: 2px solid var(--ui-raised);
   box-shadow: var(--ui-shadow-control);
 }
+
+/* Phone layout: constrain intrinsic flex widths and keep touch controls reachable.
+ * Desktop retains the existing toolbar, HUD and inspector appearance. */
+@media (max-width: 639px) {
+  .minar-main-toolbar { min-width: 0; overflow: hidden; gap: 4px; }
+  .minar-header-left > span { min-width: 0; }
+  .minar-header-left > span:has([data-testid="header-title-trigger"]) { flex: 1 1 0%; min-width: 0; overflow: hidden; }
+  .minar-header-title { width: 100%; min-width: 0; height: 44px; padding-inline: 4px; }
+  .minar-main-toolbar [data-testid="header-toggle-sidebar"],
+  .minar-main-toolbar [data-testid="toggle-inspector"] { min-width: 42px; min-height: 42px; padding-inline: 6px; }
+  .minar-main-toolbar [data-testid="header-approval-btn"] { min-height: 38px; }
+  .minar-header-actions { gap: 2px; }
+  .minar-header-menu-row { height: 44px; }
+  .minar-mobile-hud { max-width: 100%; overflow: hidden; }
+  .minar-mobile-hud > span { min-width: 0; }
+  .minar-mobile-hud [data-testid="statusline-mobile-details"] { height: 40px; font-size: 12px; white-space: nowrap; }
+  .minar-mobile-hud [data-testid="statusline-mobile-agents"] { min-width: 36px; }
+  .ui-pop-content { max-width: calc(100vw - 16px); max-height: calc(100dvh - 16px); overflow-y: auto; overscroll-behavior: contain; }
+  .ui-tooltip-content { max-width: calc(100vw - 16px); overflow-wrap: anywhere; }
+  .ui-dialog-content { min-width: 0; max-width: 100% !important; }
+  .minar-inspector-toolbar { height: auto; flex-direction: column; align-items: stretch; gap: 0; padding: 4px 8px; }
+  .minar-inspector-tabs { width: 100%; min-width: 0; justify-content: space-between; }
+  .minar-inspector-tabs > span, .minar-inspector-tabs > button { flex: 1 1 0%; min-width: 0; }
+  .minar-inspector-tab { width: 100%; min-width: 0; height: 44px; padding: 2px 0; flex-direction: column; gap: 2px; }
+  .minar-inspector-mobile-label { display: block; max-width: 100%; }
+  .minar-inspector-desktop-label { font-size: 10px; line-height: 1.25; max-width: 100%; }
+  .minar-inspector-active-count { display: none; }
+  .minar-inspector-actions { justify-content: flex-end; min-height: 38px; gap: 4px; }
+  .minar-inspector-actions > span > button { min-width: 36px; min-height: 36px; }
+  .minar-prose { overflow-wrap: anywhere; }
+  .minar-prose table { display: block; max-width: 100%; overflow-x: auto; }
+}
+
+@media (max-width: 359px) {
+  .minar-mobile-hud [data-testid="statusline-mobile-details"] { gap: 4px; }
+}

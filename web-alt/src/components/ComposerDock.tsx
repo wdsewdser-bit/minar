@@ -25,7 +25,6 @@ import {
   ActionMenu,
   type ActionMenuItem,
   CircleActionBtn,
-  IconBtn,
   MeterBar,
   type MeterTone,
   PopoverBox,
@@ -33,6 +32,7 @@ import {
   WithTooltip,
 } from './Primitives.tsx'
 import { StatuslineHud } from './StatuslineHud.tsx'
+import './composer-mobile.css'
 
 export interface ComposerDockProps {
   readonly controller: MinarController
@@ -244,8 +244,9 @@ function ComposerPolicyPicker(props: {
           <button
             type="button"
             data-testid="policy-picker"
+            aria-label={`权限策略：${permissionPolicyLabelZh(props.policyId)}`}
             disabled={props.disabled}
-            class={`inline-flex h-7 cursor-pointer items-center gap-1 rounded-[8px] px-2 text-[12px] font-medium transition-colors disabled:cursor-default disabled:opacity-45 ${
+            class={`composer-policy-trigger inline-flex h-7 cursor-pointer items-center gap-1 rounded-[8px] px-2 text-[12px] font-medium transition-colors disabled:cursor-default disabled:opacity-45 ${
               props.open ? 'bg-press-raised' : 'hover:bg-hover-raised'
             } ${isAutoApprove() ? 'text-bad' : 'text-ink'}`}
           >
@@ -254,7 +255,7 @@ function ComposerPolicyPicker(props: {
               size={13}
               class={isAutoApprove() ? 'text-bad' : 'text-muted'}
             />
-            <span class="hidden sm:inline">{permissionPolicyLabelZh(props.policyId)}</span>
+            <span>{permissionPolicyLabelZh(props.policyId)}</span>
             <Icon name="down" size={11} class={isAutoApprove() ? 'text-bad' : 'text-muted'} />
           </button>
         </WithTooltip>
@@ -274,6 +275,8 @@ function ComposerPlusPopover(props: {
   readonly meterTone: MeterTone
   readonly cacheTtlText: string | null
   readonly quotaPercentText: string | null
+  readonly delivery: 'queue' | 'steer'
+  readonly onDelivery: (value: 'queue' | 'steer') => void
   readonly onOpenChange: (next: boolean) => void
   readonly onAttachClick: () => void
   readonly onToggleUltra: () => void
@@ -305,19 +308,17 @@ function ComposerPlusPopover(props: {
       }}
       placement="top-start"
       width={264}
-      contentClass="flex flex-col gap-0.5 p-1.5"
+      contentClass="composer-plus-popover flex flex-col gap-0.5 p-1.5"
       trigger={
-        <IconBtn
-          iconName="plus"
-          iconSize={16}
-          surface="raised"
-          size="md"
-          active={props.open}
-          tooltip={props.open ? undefined : '添加附件与会话选项'}
-          testID="composer-plus-btn"
-          accessibilityLabel="添加附件与会话选项"
-          disabled={props.disabled}
-        />
+        <WithTooltip text={props.open ? undefined : '添加附件与会话选项'}>
+          <button type="button" data-testid="composer-plus-btn"
+            aria-label="添加附件与会话选项" aria-expanded={props.open}
+            disabled={props.disabled}
+            class={`composer-plus-trigger inline-flex h-7 cursor-pointer items-center justify-center gap-1 rounded-[7px] px-2 transition-colors disabled:opacity-40 ${props.open ? 'bg-press-raised text-title' : 'text-muted hover:bg-hover-raised hover:text-title'}`}>
+            <Icon name="plus" size={16} />
+            <span class="text-[12px] font-medium sm:hidden">更多</span>
+          </button>
+        </WithTooltip>
       }
     >
       <button
@@ -389,6 +390,19 @@ function ComposerPlusPopover(props: {
         </button>
       </Show>
 
+      <div class="sm:hidden flex flex-col gap-1 px-2.5 py-2">
+        <span class="text-[12px] font-medium text-muted">运行时发送方式</span>
+        <div class="flex items-center gap-1" role="group" aria-label="运行时发送方式">
+          <For each={DELIVERY_OPTIONS}>{(option) =>
+            <button type="button" data-testid={`mobile-delivery-${option.id}`}
+              aria-pressed={props.delivery === option.id}
+              onClick={() => props.onDelivery(option.id)}
+              class={`flex flex-1 cursor-pointer items-center justify-center rounded-[6px] px-2 py-2 text-[12px] ${props.delivery === option.id ? 'bg-picked text-title' : 'text-muted hover:bg-hover-raised'}`}>
+              {option.name}
+            </button>
+          }</For>
+        </div>
+      </div>
       <div class="mx-1 my-1 h-px bg-line" />
 
       <button
@@ -785,9 +799,9 @@ export function ComposerDock(props: ComposerDockProps): JSX.Element {
         <Show when={actionError()}>{(msg) => <div class="text-[12px] text-bad">{msg()}</div>}</Show>
 
         {/* Bottom controls */}
-        <div class="flex h-8 min-w-0 flex-nowrap items-center justify-between gap-1 sm:gap-1.5">
+        <div class="composer-controls flex h-8 min-w-0 flex-nowrap items-center justify-between gap-1 sm:gap-1.5">
           {/* Left: + Popover, Policy Picker, Active-only Rules chip */}
-          <div class="flex shrink-0 items-center gap-0.5 sm:gap-1">
+          <div class="composer-controls-left flex shrink-0 items-center gap-0.5 sm:gap-1">
             <ComposerPlusPopover
               open={plusOpen()}
               disabled={plusDisabled()}
@@ -799,6 +813,8 @@ export function ComposerDock(props: ComposerDockProps): JSX.Element {
               meterTone={meterTone()}
               cacheTtlText={cacheTtlText()}
               quotaPercentText={quotaPercentText()}
+              delivery={delivery()}
+              onDelivery={setDelivery}
               onOpenChange={setPlusOpen}
               onAttachClick={() => fileInputEl?.click()}
               onToggleUltra={() => void handleToggleUltra()}
@@ -817,6 +833,30 @@ export function ComposerDock(props: ComposerDockProps): JSX.Element {
                   onSelect={(id) => void handleSelectPolicy(id)}
                 />
               )}
+            </Show>
+
+            <Show when={activeSessionMeta()}>
+              {(meta) => (
+                <button type="button" data-testid="mobile-ultra-inline"
+                  aria-pressed={meta().ultra} aria-label="Ultra 深度协同"
+                  disabled={updatingUltra() || isArchived()}
+                  onClick={() => void handleToggleUltra()}
+                  class={`composer-mobile-ultra sm:hidden inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 text-[12px] font-medium transition-colors disabled:opacity-45 ${meta().ultra ? 'border-accent bg-picked text-title' : 'border-transparent text-muted hover:bg-hover-raised'}`}>
+                  <Show when={meta().ultra}><Icon name="sparkle" size={12} class="text-accent" /></Show>
+                  Ultra
+                </button>
+              )}
+            </Show>
+
+            <Show when={isRunning()}>
+              <WithTooltip text={delivery() === 'steer' ? '即时插话，点击切换为排队' : '排队发送，点击切换为插话'}>
+                <button type="button" data-testid="delivery-toggle"
+                  aria-label={activeDeliveryOption().accessibilityLabel}
+                  onClick={() => setDelivery((d) => d === 'queue' ? 'steer' : 'queue')}
+                  class={`composer-delivery-toggle inline-flex h-[26px] cursor-pointer items-center rounded-full border px-2.5 text-[11px] font-medium transition-colors ${delivery() === 'steer' ? 'border-accent bg-picked text-title' : 'border-line bg-hover-raised text-ink hover:bg-press-raised'}`}>
+                  {activeDeliveryOption().name}
+                </button>
+              </WithTooltip>
             </Show>
 
             {/* Active-only Session Instructions pill */}
@@ -841,7 +881,7 @@ export function ComposerDock(props: ComposerDockProps): JSX.Element {
           </div>
 
           {/* Right: Ring fallback (when Statusline hidden), Ultra, Model/Thinking, Single Morphing Stop/Send */}
-          <div class="flex min-w-0 items-center gap-1 sm:gap-1.5">
+          <div class="composer-controls-right flex min-w-0 items-center gap-1 sm:gap-1.5">
             <Show
               when={
                 theme.statuslineMode() === 'hidden' && props.onOpenContextTab ? contextInfo() : null
@@ -886,67 +926,36 @@ export function ComposerDock(props: ComposerDockProps): JSX.Element {
 
             <Show when={activeSessionId()}>
               {(sid) => (
-                <ModelThinkingPopover
-                  controller={props.controller}
-                  sessionId={sid()}
-                  disabled={isRunning() || isArchived()}
-                  onOpenModelsSettings={props.onOpenModelsSettings}
-                />
+                <div class="composer-model-slot min-w-0">
+                  <ModelThinkingPopover
+                    controller={props.controller}
+                    sessionId={sid()}
+                    disabled={isArchived()}
+                    running={isRunning()}
+                    onOpenModelsSettings={props.onOpenModelsSettings}
+                  />
+                </div>
               )}
             </Show>
 
-            <Show
-              when={isRunning() && !hasDraftOrAttachments()}
-              fallback={
-                <div class="flex shrink-0 items-center gap-1.5">
-                  <Show when={isRunning() && hasDraftOrAttachments()}>
-                    <WithTooltip
-                      text={
-                        delivery() === 'steer'
-                          ? '立即插话（点击切换为队列）'
-                          : '队列发送（点击切换为插话）'
-                      }
-                    >
-                      <button
-                        type="button"
-                        data-testid="delivery-toggle"
-                        onClick={() => setDelivery((d) => (d === 'queue' ? 'steer' : 'queue'))}
-                        class={`inline-flex h-[26px] cursor-pointer items-center rounded-full border px-2.5 text-[11px] font-medium transition-colors ${
-                          delivery() === 'steer'
-                            ? 'border-accent bg-picked text-title'
-                            : 'border-line bg-hover-raised text-ink hover:bg-press-raised'
-                        }`}
-                      >
-                        {activeDeliveryOption().name}
-                      </button>
-                    </WithTooltip>
-                  </Show>
-                  <CircleActionBtn
-                    iconName="send"
-                    iconSize={15}
-                    size={32}
-                    tooltip={isRunning() ? activeDeliveryOption().accessibilityLabel : '发送'}
-                    testID="composer-send-btn"
-                    accessibilityLabel={
-                      isRunning() ? activeDeliveryOption().accessibilityLabel : '发送'
-                    }
-                    disabled={!canSend()}
-                    onPress={() => void handleSend()}
-                  />
-                </div>
-              }
-            >
-              <CircleActionBtn
-                iconName="stop"
-                iconSize={13}
-                size={32}
-                tooltip="停止生成"
-                testID="composer-stop-btn"
-                accessibilityLabel="停止生成"
-                disabled={stopping()}
-                onPress={() => void handleStop()}
-              />
-            </Show>
+            <div class="composer-submit-group flex shrink-0 items-center gap-1.5">
+              <Show when={isRunning() || stopping()}>
+                <CircleActionBtn
+                  iconName="stop" iconSize={13} size={32}
+                  tooltip="停止运行" testID="composer-stop-btn" accessibilityLabel="停止运行"
+                  disabled={stopping() || !isRunning()} onPress={() => void handleStop()}
+                />
+              </Show>
+              <Show when={!isRunning() || hasDraftOrAttachments()}>
+                <CircleActionBtn
+                  iconName="send" iconSize={15} size={32}
+                  tooltip={isRunning() ? activeDeliveryOption().accessibilityLabel : '发送'}
+                  testID="composer-send-btn"
+                  accessibilityLabel={isRunning() ? activeDeliveryOption().accessibilityLabel : '发送'}
+                  disabled={!canSend()} onPress={() => void handleSend()}
+                />
+              </Show>
+            </div>
           </div>
         </div>
       </form>

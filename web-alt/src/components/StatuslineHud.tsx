@@ -16,6 +16,7 @@ import {
   HoverMetricRow,
   InfoHoverCard,
   MeterBar,
+  PopoverBox,
   type MeterTone,
   ProgressRing,
   StatusDot,
@@ -201,6 +202,7 @@ export function StatuslineHud(props: StatuslineHudProps): JSX.Element {
     onCleanup(() => clearInterval(timer))
   })
 
+  const [mobileDetailsOpen, setMobileDetailsOpen] = createSignal(false)
   const isCompact = (): boolean => theme.statuslineMode() === 'compact'
 
   const cacheSummaryText = (): string => {
@@ -226,11 +228,105 @@ export function StatuslineHud(props: StatuslineHudProps): JSX.Element {
 
   return (
     <Show when={props.sessionMeta && theme.statuslineMode() !== 'hidden'}>
+      {/* On phones model/effort already live in the composer. Keep metrics in
+          one tappable line; the inspector retains exact totals, TTL and quotas. */}
+      <section
+        class="minar-mobile-hud flex w-full min-w-0 items-center gap-1 text-[12px] tabular-nums sm:hidden"
+        data-testid="statusline-mobile"
+        aria-label="会话状态摘要"
+      >
+        <PopoverBox
+          open={mobileDetailsOpen()}
+          onOpenChange={setMobileDetailsOpen}
+          placement="top-start"
+          width={300}
+          triggerClass="inline-flex min-w-0 flex-1"
+          contentClass="flex flex-col gap-2 p-3 text-[12px]"
+          trigger={<button
+          data-testid="statusline-mobile-details"
+          type="button"
+          class="flex h-10 w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg px-1 text-left hover:bg-hover-paper"
+          aria-label="查看上下文、缓存、额度及会话累计用量"
+          aria-expanded={mobileDetailsOpen()}
+        >
+          <span class={`inline-flex shrink-0 items-center gap-1 ${contextToneText(snapshot().context.tone)}`}>
+            <ProgressRing value={snapshot().context.percent} tone={toMeterTone(snapshot().context.tone)} size={14} strokeWidth={2.3} />
+            <span>{snapshot().context.percent}%</span>
+          </span>
+          <Show when={snapshot().cache.visible}>
+            <span class={`inline-flex shrink-0 items-center gap-1 ${snapshot().cache.status === 'expired' ? 'text-attn-text' : 'text-hud-cache'}`}>
+              <Icon name="database" size={13} />
+              <span>{snapshot().cache.hitRatePercent !== null ? `${snapshot().cache.hitRatePercent}%` : '--'}</span>
+            </span>
+          </Show>
+          <For each={snapshot().quotas}>
+            {(q) => (
+              <span class={`inline-flex shrink-0 items-center gap-0.5 ${quotaToneText(q.tone)}`} title={q.id === 'five_hour' ? TELEMETRY_COPY.quotaFiveHour : TELEMETRY_COPY.quotaWeekly}>
+                <Icon name={q.id === 'five_hour' ? 'clock' : 'calendar'} size={13} />
+                {q.usedPercent}%
+              </span>
+            )}
+          </For>
+          <Show when={snapshot().running || snapshot().healthWarning}>
+            <span class="shrink-0" aria-label={snapshot().running ? "运行中" : "状态提醒"}>
+              <StatusDot tone={snapshot().running ? 'running' : 'attn'} size={7} />
+            </span>
+          </Show>
+          <Icon name="chevron" size={12} class="ml-auto shrink-0 text-muted" />
+        </button>}
+        >
+          <div data-testid="statusline-mobile-breakdown" class="flex min-w-0 flex-col gap-2">
+            <div class="font-semibold text-title break-words">{snapshot().modelShort} {snapshot().effortLabel}</div>
+            <HoverMetricRow label={TELEMETRY_COPY.contextTitle} value={`${snapshot().context.percent}% / ${snapshot().context.compactReadout}`} />
+            <HoverMetricRow label={TELEMETRY_COPY.contextSource} value={snapshot().context.sourceLabel} />
+            <Show when={snapshot().cache.visible}>
+              <HoverMetricRow label={TELEMETRY_COPY.cacheTitle} value={cacheSummaryText()} />
+              <Show when={liveCacheRemainingLabel()}>
+                {(ttl) => <HoverMetricRow label={TELEMETRY_COPY.cacheRemainingTtl} value={ttl()} />}
+              </Show>
+            </Show>
+            <Show when={snapshot().tokens}>
+              {(tok) => <>
+                <HoverMetricRow label={TELEMETRY_COPY.inputTokens} value={tok().inputTokens.toLocaleString()} />
+                <HoverMetricRow label={TELEMETRY_COPY.outputTokens} value={tok().outputTokens.toLocaleString()} />
+                <Show when={tok().cacheReadTokens > 0}><HoverMetricRow label={TELEMETRY_COPY.cacheReadTokens} value={tok().cacheReadTokens.toLocaleString()} /></Show>
+                <Show when={tok().cacheWriteTokens > 0}><HoverMetricRow label={TELEMETRY_COPY.cacheWriteTokens} value={tok().cacheWriteTokens.toLocaleString()} /></Show>
+              </>}
+            </Show>
+            <Show when={props.controller.lifetimeUsage()}>
+              {(lifetime) => <>
+                <HoverMetricRow label="会话累计 tokens" value={lifetimeNumber(lifetime().totals.total_tokens, lifetime().coverage.total)} />
+                <HoverMetricRow label="等价费用" value={lifetimeCost(lifetime())} />
+              </>}
+            </Show>
+            <For each={snapshot().quotas}>
+              {(q) => <>
+                <HoverMetricRow label={q.id === 'five_hour' ? TELEMETRY_COPY.quotaFiveHour : TELEMETRY_COPY.quotaWeekly} value={`${q.usedPercent}% / ${q.resetLabel || '--'}`} />
+                <MeterBar value={q.usedPercent} tone={q.tone === 'bad' ? 'bad' : q.tone === 'attn' ? 'attn' : 'accent'} height={4} />
+              </>}
+            </For>
+            <Show when={snapshot().healthWarning}>{(warning) => <p class="text-attn-text break-words">{warning()}</p>}</Show>
+            <button type="button" data-testid="statusline-mobile-open-context" class="min-h-10 rounded-md border border-line px-3 text-title hover:bg-hover-paper" onClick={() => {setMobileDetailsOpen(false); props.onOpenContextTab?.()}}>完整上下文与用量</button>
+          </div>
+        </PopoverBox>
+        <Show when={snapshot().subagentCount > 0}>
+          <button
+            type="button"
+            data-testid="statusline-mobile-agents"
+            class="inline-flex h-10 shrink-0 items-center gap-1 rounded-lg px-1 text-hud-quota hover:bg-hover-paper"
+            aria-label={`查看子代理 ${snapshot().subagentCount}`}
+            onClick={() => props.onOpenAgentsTab?.()}
+          >
+            <Icon name="agents" size={14} />
+            <span>{snapshot().subagentCount}</span>
+          </button>
+        </Show>
+      </section>
       <section
         data-testid="statusline-hud"
         data-mode={theme.statuslineMode()}
         aria-label="实时会话状态栏"
-        class="flex w-full flex-col gap-1 px-1.5 pb-0.5 text-[12px] leading-[18px] tabular-nums select-none"
+        class="hidden w-full flex-col gap-1 px-1.5 pb-0.5 text-[12px] leading-[18px] tabular-nums select-none sm:flex"
       >
         {/* Primary telemetry line — borderless, crisp semantic icons & color rhythm */}
         <div class="flex flex-wrap items-center gap-x-2 gap-y-1 sm:gap-x-0">

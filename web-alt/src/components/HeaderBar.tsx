@@ -67,7 +67,7 @@ function HeaderMenuRow(props: {
       data-testid={props.testID}
       disabled={props.disabled}
       onClick={() => props.onPress()}
-      class="flex h-[30px] w-full cursor-pointer items-center gap-2 rounded-[6px] px-2 text-left text-[13px] text-ink transition-colors hover:bg-hover-raised hover:text-title active:bg-press-raised disabled:cursor-default disabled:opacity-40"
+      class="minar-header-menu-row flex h-[30px] w-full cursor-pointer items-center gap-2 rounded-[6px] px-2 text-left text-[13px] text-ink transition-colors hover:bg-hover-raised hover:text-title active:bg-press-raised disabled:cursor-default disabled:opacity-40"
     >
       <Icon name={props.iconName} size={14} class="text-muted" />
       <span class="min-w-0 flex-1 truncate">{props.label}</span>
@@ -155,12 +155,12 @@ export function HeaderBar(props: HeaderBarProps): JSX.Element {
   return (
     <header
       data-testid="main-toolbar"
-      class={`ui-workspace-surface flex h-[44px] shrink-0 items-center justify-between gap-2 ${
+      class={`minar-main-toolbar ui-workspace-surface flex h-[44px] shrink-0 items-center justify-between gap-2 ${
         props.isNarrow ? 'px-2.5' : 'px-3.5'
       }`}
     >
       {/* Left region */}
-      <div class="flex min-w-0 flex-1 items-center gap-1.5">
+      <div class="minar-header-left flex min-w-0 flex-1 items-center gap-1.5">
         <Show when={!props.sidebarShown}>
           <IconBtn
             testID="header-toggle-sidebar"
@@ -180,30 +180,33 @@ export function HeaderBar(props: HeaderBarProps): JSX.Element {
               open={infoOpen()}
               onOpenChange={setInfoOpen}
               placement="bottom-start"
+              triggerClass="inline-flex min-w-0 flex-1"
               width={276}
               contentClass="flex flex-col gap-0.5 p-1.5"
               trigger={
                 <button
                   type="button"
                   data-testid="header-title-trigger"
+                  title={activeMeta()?.title || "Minar"}
                   aria-expanded={infoOpen()}
-                  class={`flex h-[30px] max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-[7px] px-2 text-left transition-colors ${
+                  class={`minar-header-title flex h-[30px] max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-[7px] px-2 text-left transition-colors ${
                     infoOpen() ? 'bg-press-paper' : 'hover:bg-hover-paper active:bg-press-paper'
                   }`}
                 >
                   <Show when={connectionInfo().tone !== 'ok'}>
                     <StatusDot tone={connectionInfo().tone} size={6} />
                   </Show>
-                  <span class="min-w-0 truncate text-[14px] font-semibold text-title">
+                  <span class="min-w-0 flex-1 truncate text-[14px] font-semibold text-title">
                     {activeMeta()?.title || 'Minar'}
                   </span>
-                  <Icon name="down" size={12} class="text-muted" />
+                  <Icon name="down" size={12} class="shrink-0 text-muted" />
                 </button>
               }
             >
               <Show when={activeMeta() !== null || connectionInfo().tone !== 'ok'}>
                 <div class="flex flex-col gap-1 px-2 py-1.5">
                   <Show when={activeMeta() !== null}>
+                    <div class="break-words text-[13px] font-semibold text-title sm:hidden">{activeMeta()?.title}</div>
                     <div class="truncate text-[12px] font-medium text-title">{modelSummary()}</div>
                     <div class="truncate font-mono text-[11px] text-muted">
                       {workspaceSummary()}
@@ -322,7 +325,7 @@ export function HeaderBar(props: HeaderBarProps): JSX.Element {
 
       {/* Right region: Chat mode only, at most 2 quiet controls */}
       <Show when={props.view === 'chat'}>
-        <div class="flex shrink-0 items-center gap-1.5">
+        <div class="minar-header-actions flex shrink-0 items-center gap-1.5">
           <Show when={approvalBadge()}>
             {(badge) => (
               <WithTooltip text={COPY.approvalQueue}>

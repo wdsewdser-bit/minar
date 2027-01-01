@@ -21,6 +21,8 @@ export interface ModelThinkingPopoverProps {
   readonly controller: MinarController
   readonly sessionId: string
   readonly disabled?: boolean
+  /** The picker remains inspectable while a turn runs; only changes are locked. */
+  readonly running?: boolean
   readonly onOpenModelsSettings?: () => void
 }
 
@@ -129,6 +131,7 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
   const meta = createMemo(() => session().meta())
   const isDisabled = createMemo(() => Boolean(props.disabled) || meta().archived ||
     !props.controller.canCall('session.update', 'send'))
+  const changeDisabled = createMemo(() => isDisabled() || Boolean(props.running) || updating())
 
   const poolList = createMemo<ModelPoolItem[]>(() => [...props.controller.store.availableModels()])
   const providerList = createMemo(() => props.controller.providers())
@@ -298,7 +301,7 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
   })
 
   const applySessionUpdate = async (patch: Record<string, unknown>): Promise<void> => {
-    if (updating() || isDisabled()) return
+    if (changeDisabled()) return
     setUpdating(true)
     setActionError(null)
     try {
@@ -355,7 +358,7 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
       }}
       placement="top-end"
       width={368}
-      contentClass="flex flex-col gap-3 p-3"
+      contentClass="composer-model-popover flex flex-col gap-3 p-3"
       trigger={
         <WithTooltip text={open() ? undefined : '模型与推理深度'}>
           <button
@@ -364,7 +367,7 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
             aria-label={`模型与推理深度：${triggerLabel()}`}
             aria-expanded={open()}
             disabled={isDisabled()}
-            class={`inline-flex h-7 max-w-[172px] min-w-0 cursor-pointer items-center gap-1.5 rounded-[8px] px-2 text-[12px] font-medium transition-colors disabled:cursor-default disabled:opacity-45 sm:max-w-[240px] ${
+            class={`composer-model-trigger inline-flex h-7 max-w-[172px] min-w-0 cursor-pointer items-center gap-1.5 rounded-[8px] px-2 text-[12px] font-medium transition-colors disabled:cursor-default disabled:opacity-45 sm:max-w-[240px] ${
               open()
                 ? 'bg-press-raised text-title'
                 : 'text-ink hover:bg-hover-raised hover:text-title'
@@ -373,7 +376,7 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
             <span class="truncate">{triggerParts().model}</span>
             <Show when={triggerParts().effort}>
               {(eff) => (
-                <span class="hidden shrink-0 text-[11px] font-normal text-muted sm:inline">
+                <span class="shrink-0 text-[11px] font-normal text-muted">
                   {eff()}
                 </span>
               )}
@@ -383,6 +386,9 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
         </WithTooltip>
       }
     >
+      <Show when={props.running}>
+        <p data-testid="model-picker-running-note" class="rounded-[6px] bg-hover-paper px-2 py-1.5 text-[11px] text-muted">本轮运行中，结束后可更改模型与思考档位。</p>
+      </Show>
       {/* Section 1: Available Models */}
       <div class="flex flex-col gap-1.5">
         <div class="flex items-center justify-between gap-2">
@@ -447,7 +453,7 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
                         const selected = (): boolean =>
                           resolvedTarget().providerId === group.providerId &&
                           displaySelection().model_id === modelId
-                        const rowDisabled = (): boolean => updating() || !group.available
+                        const rowDisabled = (): boolean => changeDisabled() || !group.available
                         const label = (): string =>
                           shortModelLabel(modelId, poolList(), group.providerId, group.provider)
                         return (
@@ -505,7 +511,7 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
               type="button"
               data-testid="thinking-auto-chip"
               aria-pressed={isEffortAuto()}
-              disabled={updating() || disableAutoEffort()}
+              disabled={changeDisabled() || disableAutoEffort()}
               title={autoThinkingReason(currentProvider(), displaySelection().model_id, poolList()) ?? undefined}
               onClick={() => {
                 const autoSel = currentAutoSelection()
@@ -528,10 +534,11 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
         </div>
         <SegmentedControl
           options={thinkingSegments()}
-          disabled={updating() || !currentProvider()?.available}
+          disabled={changeDisabled() || !currentProvider()?.available}
           value={isEffortAuto() ? '' : toThinkingSegment(effectiveThinking())}
           onChange={handleSelectThinking}
           testIDPrefix="thinking-level"
+          class="composer-effort-segment"
           size="sm"
         />
         <Show when={!supportedLevels().includes(effectiveThinking())}>
@@ -545,7 +552,7 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
           <span class="text-[12px] font-medium text-muted">模型档位</span>
           <Show when={tierAutoMode()}>
             <button type="button" data-testid="tier-auto-chip" aria-pressed={isTierAuto()}
-              disabled={updating() || effectiveThinking() === 'persistent'}
+              disabled={changeDisabled() || effectiveThinking() === 'persistent'}
               onClick={() => void applySessionUpdate({ auto_tier_selection: {
                 ...currentAutoSelection(), tier_auto: true, effort_auto: false,
               } })}
@@ -557,7 +564,7 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
         <SegmentedControl
           options={tierSegments().map((item) => ({ ...item, disabled: !tierReady(item.id) }))}
           value={meta().baselineTier}
-          disabled={updating()}
+          disabled={changeDisabled()}
           onChange={(tier) => {
             if (!tierReady(tier)) return
             void applySessionUpdate({
@@ -567,10 +574,37 @@ export function ModelThinkingPopover(props: ModelThinkingPopoverProps): JSX.Elem
             })
           }}
           testIDPrefix="baseline-tier"
+          class="composer-tier-segment"
           size="sm"
         />
       </div>
 
+      <Show when={isTierAuto() || isEffortAuto()}>
+        <div class="flex flex-col gap-1.5 border-t border-line pt-2">
+          <span class="text-[12px] font-medium text-muted">自动选择基准</span>
+          <Show when={isTierAuto()} fallback={
+            <SegmentedControl
+              options={THINKING_SEGMENTS.filter((item) => item.id !== '' && item.id !== 'persistent')}
+              value={currentAutoSelection().baseline_effort}
+              disabled={changeDisabled()}
+              onChange={(level) => {
+                if (!level || level === 'persistent') return
+                void applySessionUpdate({ auto_tier_selection: { ...currentAutoSelection(), baseline_effort: level } })
+              }}
+              testIDPrefix="auto-baseline-effort" class="composer-effort-segment" size="sm"
+            />
+          }>
+            <SegmentedControl options={TIER_SEGMENTS.filter((item) => item.id !== 'xhigh')}
+              value={currentAutoSelection().baseline_tier}
+              disabled={changeDisabled()}
+              onChange={(tier) => void applySessionUpdate({ auto_tier_selection: {
+                ...currentAutoSelection(), baseline_tier: tier,
+              } })}
+              testIDPrefix="auto-baseline-tier" class="composer-tier-segment" size="sm"
+            />
+          </Show>
+        </div>
+      </Show>
       <Show when={actionError()}>{(msg) => <div class="text-[11px] text-bad">{msg()}</div>}</Show>
     </PopoverBox>
   )
