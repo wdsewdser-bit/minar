@@ -13,7 +13,7 @@ import {
 } from '../kernel/auth.ts'
 import { buildSessionDiff, resolveDiffEntries } from '../kernel/diffPatch.ts'
 import { createMinarStore } from '../kernel/store.ts'
-import { deriveStatuslineSnapshot } from '../kernel/telemetry.ts'
+import { deriveStatuslineSnapshot, latestContextEpoch } from '../kernel/telemetry.ts'
 import { buildTimelineRows, sliceLiveTail } from '../kernel/timelineModel.ts'
 import { buildChildSessionView } from '../protocol/features/subagents/childView.ts'
 import { PALETTE_TOKENS } from '../theme/tokens.ts'
@@ -245,6 +245,7 @@ test('deriveStatuslineSnapshot projects real backend telemetry without fabricati
     },
     liveContextUsage: undefined,
     usageSnapshot: {
+      context_usage: { epoch_no: 26, observed_at_ms: now - 5000 },
       cache_status: 'warm',
       cache_expires_at_ms: now + 185_000,
       session_usage: {
@@ -281,6 +282,7 @@ test('deriveStatuslineSnapshot projects real backend telemetry without fabricati
     nowMs: now,
   })
 
+  assert.equal(snap.context.windowNumber, 26)
   assert.equal(snap.context.percent, 70)
   assert.equal(snap.context.tone, 'attn')
   assert.equal(snap.context.compactReadout, '180k / 256k')
@@ -318,6 +320,13 @@ test('deriveStatuslineSnapshot projects real backend telemetry without fabricati
   assert.equal(emptySnap.tokens, null)
   assert.equal(emptySnap.quotas.length, 0)
   assert.equal(emptySnap.cache.visible, false)
+  assert.equal(emptySnap.context.windowNumber, null)
+})
+test('bounded context history uses the absolute epoch, not the visible count', () => {
+  assert.equal(latestContextEpoch([{type:'context.activated',data:{epoch_id:'epoch-26',reason:'skeletal_handoff'}}]),26)
+  assert.equal(latestContextEpoch([{type:'session.created',data:{}}]),1)
+  assert.equal(latestContextEpoch([{type:'context.activated',data:{epoch_id:'unknown'}}]),null)
+  assert.equal(latestContextEpoch([{type:'context.activated',data:{epoch_id:'epoch-26'}},{type:'context.activated',data:{epoch_id:'epoch-27'}}]),27)
 })
 
 test('HUD never reports a completed or archived session running from stale usage receipts', () => {

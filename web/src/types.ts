@@ -66,6 +66,8 @@ export type ProviderClass = "claude-bridge" | "gpt" | "agy" | "custom_api";
 export type ContextWindowSource = "model" | "provider" | "global";
 
 export interface ContextUsage {
+  /** Authoritative context epoch; absent on older servers. */
+  epoch_no?: number | null;
   context_tokens: number | null;
   context_window: number | null;
   context_window_source?: ContextWindowSource;

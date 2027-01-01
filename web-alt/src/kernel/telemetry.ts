@@ -8,6 +8,7 @@ import type { SystemHealthResponse } from '../protocol/rpc/wire.ts'
 import { effectiveHandoffPercent } from '../protocol/state/features.ts'
 import type {
   ContextUsage,
+  DurableEvent,
   HarnessFeatures,
   QuotaBucketStatus,
   SubagentItem,
@@ -26,6 +27,7 @@ export interface StatuslineContextMetric {
   readonly percent: number
   readonly usedTokens: number | null
   readonly windowTokens: number
+  readonly windowNumber: number | null
   readonly usedLabel: string
   readonly compactReadout: string
   readonly tone: TelemetryTone
@@ -148,8 +150,24 @@ function resolveContextPercent(
   return 0
 }
 
+/** A bounded replay can omit the first window. Read the absolute epoch ID,
+ * not the number of activations that happen to be visible. */
+export function latestContextEpoch(events: readonly DurableEvent[]): number | null {
+  for (let i = events.length - 1; i >= 0; --i) {
+    const event = events[i]
+    if (event.type === 'context.activated') {
+      const epoch = /^epoch-(\d+)$/.exec(String(event.data?.epoch_id ?? ''))
+      const number = Number(epoch?.[1])
+      if (Number.isSafeInteger(number) && number > 0) return number
+    }
+    if (event.type === 'session.created') return 1
+  }
+  return null
+}
+
 function deriveContextMetric(
   usage: ContextUsage | null,
+  windowNumber: number | null,
   globalWindow: number,
   features: HarnessFeatures,
   isClaudeProvider: boolean,
@@ -172,6 +190,7 @@ function deriveContextMetric(
     percent,
     usedTokens,
     windowTokens,
+    windowNumber,
     usedLabel,
     compactReadout,
     tone,
@@ -390,6 +409,7 @@ function resolveHealthWarning(health: SystemHealthResponse | null): string | nul
 export interface DeriveStatuslineInput {
   readonly meta: SessionMeta | null
   readonly liveContextUsage: ContextUsage | undefined
+  readonly activationEpoch?: number | null
   readonly usageSnapshot: Partial<UsageResult> | null
   readonly cacheTtl: CacheTtlState
   readonly quotaBuckets: readonly QuotaBucketStatus[]
@@ -441,6 +461,7 @@ export function deriveStatuslineSnapshot(input: DeriveStatuslineInput): Statusli
 
   // Session metadata carries live run lifecycle events. Usage snapshots may
   // be delayed after a turn ends, and archived sessions are never running.
+  const windowNumber = Math.max(0, ...[snapUsage?.epoch_no, liveUsage?.epoch_no, input.activationEpoch].filter((n): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n > 0)) || null
   const running = Boolean(input.meta && !input.meta.archived && input.meta.activeRunId)
   const usageSummary =
     input.usageSnapshot?.session_usage ?? input.usageSnapshot?.active_turn_usage ?? null
@@ -461,6 +482,7 @@ export function deriveStatuslineSnapshot(input: DeriveStatuslineInput): Statusli
   return {
     context: deriveContextMetric(
       contextUsage,
+      windowNumber,
       input.globalContextWindow,
       input.features,
       input.isClaudeProvider,

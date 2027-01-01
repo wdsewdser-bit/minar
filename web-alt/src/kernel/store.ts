@@ -363,6 +363,7 @@ function sameContextUsage(
     a.context_window === b.context_window &&
     a.context_window_source === b.context_window_source &&
     a.physical_window === b.physical_window &&
+    a.epoch_no === b.epoch_no &&
     a.clamped === b.clamped &&
     a.used_percent === b.used_percent &&
     a.source === b.source &&

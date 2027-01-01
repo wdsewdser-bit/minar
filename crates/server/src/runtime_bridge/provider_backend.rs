@@ -465,6 +465,11 @@ impl RuntimeBackend for SessionBackend {
     fn session_data_bytes(&self, session: &SessionId) -> u64 {
         self.registry.agy_bridge().map(|b| b.session_data_bytes(session.as_str())).unwrap_or(0)
     }
+    fn cache_ttl_for(&self, provider_id: &ProviderId, model: &str) -> Option<u64> {
+        self.registry.get_provider(provider_id.as_str())?;
+        Some(self.registry.effective_cache_ttl_secs(provider_id.as_str(), model))
+    }
+
     fn capabilities_for(&self, provider_id: &ProviderId) -> RequestCapabilities {
         let Some(entry) = self.registry.get_provider(provider_id.as_str()) else {
             return RequestCapabilities::default();

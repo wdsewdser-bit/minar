@@ -266,6 +266,7 @@ impl RuntimeService {
             None => usage(context.effective_window_tokens, &source),
         };
         value["settled"] = json!(settled);
+        value["epoch_no"] = json!(context.epoch_no);
         let run = outcome.run_id.as_str();
         observe_event(&self.dispatcher, sid, "context.usage", Some(run), value, None, auth::now_ms());
     }

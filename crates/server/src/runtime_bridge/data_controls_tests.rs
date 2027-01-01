@@ -343,7 +343,10 @@ async fn anthropic_step_handoff_uses_reported_window_and_keeps_live_tool_pair() 
     let activated = f.events(&sid, "context.activated");
     assert_eq!(activated.len(), 1, "{activated:?}");
     assert_eq!(activated[0]["reason"], "skeletal_handoff");
-    assert_eq!(f.service.usage_get(json!({"session_id":sid})).unwrap()["context_usage"]["context_tokens"], 1234);
+    let current_usage = f.service.usage_get(json!({"session_id":sid})).unwrap();
+    assert_eq!(current_usage["context_usage"]["context_tokens"], 1234);
+    assert_eq!(current_usage["context_usage"]["epoch_no"], 2);
+    assert_eq!(f.service.session_get(json!({"session_id":sid})).unwrap()["context_usage"]["epoch_no"], 2);
     let requests = f.model.requests.lock().unwrap();
     assert_eq!(requests.len(), 4);
     assert!(requests.iter().all(|r| r.model_id == "deepseek-flash" && r.provider_id.as_str() == "ds"));
@@ -436,6 +439,8 @@ async fn usage_is_an_estimate_only_after_a_turn_without_a_report() {
     let before = f.service.usage_get(json!({"session_id":sid})).unwrap();
     assert_eq!(before["context_usage"]["source"], "none");
     assert!(before["context_usage"]["context_tokens"].is_null());
+    assert_eq!(before["context_usage"]["epoch_no"], 1);
+    assert_eq!(f.service.session_get(json!({"session_id":sid})).unwrap()["context_usage"]["epoch_no"], 1);
     f.model.scripts.lock().unwrap().push_back(vec![
         ModelEvent::TextDelta { text: "done without usage".into() },
         ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },

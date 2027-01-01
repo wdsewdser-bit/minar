@@ -74,13 +74,21 @@ where
     T: ToolRunner,
 {
     /// Judges by the size of the window, and by how long the provider's cache has been idle.
-    pub(super) fn check_window(&self, provider: &ProviderId, caps: &RequestCapabilities) -> Option<WindowCheck> {
+    pub(super) fn check_window(&self, target: &ResolvedModelTarget, caps: &RequestCapabilities) -> Option<WindowCheck> {
         let engine = self.tower_engine.as_ref()?;
+        let provider = &target.provider_id;
+        // Provider capabilities describe a channel default. The keeper and
+        // cache meter resolve the model-specific TTL; window decisions must
+        // use the same lifetime, even before assembling the next request.
+        let mut caps = caps.clone();
+        if let Some(ttl) = self.backend.cache_ttl_for(provider, &target.model_id) {
+            caps.cache_ttl_secs = ttl;
+        }
         let idle_secs = self.last_cache_activity_ms.map(|last| ((self.clock.now_ms() - last).max(0) / 1000) as u64);
         let (usage_tokens, usage_source) = self.effective_window_input_tokens();
-        let mut decision = engine.evaluate_handoff(usage_tokens, &self.features, caps, idle_secs);
+        let mut decision = engine.evaluate_handoff(usage_tokens, &self.features, &caps, idle_secs);
         if self.model_managed_window(provider) {
-            decision = engine.soften_for_model_managed(decision, &self.features, caps, idle_secs);
+            decision = engine.soften_for_model_managed(decision, &self.features, &caps, idle_secs);
         }
         let forced = match decision.action {
             HandoffAction::ForceHandoff { reason } => Some(reason),
@@ -160,7 +168,7 @@ where
         if self.in_turn_rollover_limit.is_some() || turn.end_reason.is_some() {
             return None;
         }
-        let check = self.check_window(&end.target.provider_id, &end.caps)?;
+        let check = self.check_window(&end.target, &end.caps)?;
         if let Some(reason) = check.forced {
             self.change_window(turn, reason, None).await;
         }

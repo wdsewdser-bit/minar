@@ -1010,6 +1010,8 @@ async function verifyStatuslineRingsAndTypography(cdp) {
       proseFont,
     };
   })()`)
+  const epochLabel = await cdp.waitFor(`document.querySelector('[data-testid="statusline-window-number"]')?.textContent ?? ''`,6000,'current window number')
+  assert.match(epochLabel, /^(?:W|第)\d+(?:窗)?$/)
   assert.equal(hudCheck.ringTag, 'svg', 'Statusline context indicator must be a genuine <svg> ring')
   assert.equal(hudCheck.circleCount, 2, 'ProgressRing SVG must contain track + arc <circle> nodes')
   assert.ok(

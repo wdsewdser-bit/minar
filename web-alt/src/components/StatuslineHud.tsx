@@ -4,6 +4,7 @@ import type { MinarController, SessionMeta } from '../kernel/store.ts'
 import {
   deriveStatuslineSnapshot,
   formatCountdownShort,
+  latestContextEpoch,
   type StatuslineQuotaWindow,
   type StatuslineSnapshot,
   type TelemetryTone,
@@ -141,11 +142,13 @@ export function StatuslineHud(props: StatuslineHudProps): JSX.Element {
     return provider?.kind === 'claude-bridge' || provider?.kind === 'claude'
   })
 
+  const activationEpoch = createMemo(() => latestContextEpoch(activeSession()?.eventsVersion().list ?? []))
   const snapshot = createMemo<StatuslineSnapshot>(() => {
     const sid = activeSessionId()
     return deriveStatuslineSnapshot({
       meta: props.sessionMeta,
       liveContextUsage: activeSession()?.contextUsage(),
+      activationEpoch: activationEpoch(),
       usageSnapshot: props.controller.usageSnapshot(),
       cacheTtl: props.controller.usageSnapshot() ? props.controller.store.cacheTtl() : { remainingMs: null, observedAtMs: null },
       quotaBuckets: props.controller.store.quotaBuckets(),
@@ -277,6 +280,9 @@ export function StatuslineHud(props: StatuslineHudProps): JSX.Element {
             <div class="font-semibold text-title break-words">{snapshot().modelShort} {snapshot().effortLabel}</div>
             <HoverMetricRow label={TELEMETRY_COPY.contextTitle} value={`${snapshot().context.percent}% / ${snapshot().context.compactReadout}`} />
             <HoverMetricRow label={TELEMETRY_COPY.contextSource} value={snapshot().context.sourceLabel} />
+            <Show when={snapshot().context.windowNumber}>
+              {(n) => <HoverMetricRow label={bi('Context window number','当前窗口')} value={bi(`Window ${n()}`,`第 ${n()} 窗`)} />}
+            </Show>
             <Show when={snapshot().cache.visible}>
               <HoverMetricRow label={TELEMETRY_COPY.cacheTitle} value={cacheSummaryText()} />
               <Show when={liveCacheRemainingLabel()}>
@@ -362,6 +368,9 @@ export function StatuslineHud(props: StatuslineHudProps): JSX.Element {
                   testID="statusline-context-ring"
                 />
                 <span>{`${snapshot().context.percent}%`}</span>
+                <Show when={snapshot().context.windowNumber}>
+                  {(n) => <span data-testid="statusline-window-number" class="text-[11px] text-muted">{bi(`W${n()}`,`第${n()}窗`)}</span>}
+                </Show>
               </button>
             }
           >
@@ -387,6 +396,9 @@ export function StatuslineHud(props: StatuslineHudProps): JSX.Element {
                 label={TELEMETRY_COPY.contextSource}
                 value={snapshot().context.sourceLabel}
               />
+              <Show when={snapshot().context.windowNumber}>
+                {(n) => <HoverMetricRow label={bi('Context window number','当前窗口')} value={bi(`Window ${n()}`,`第 ${n()} 窗`)} />}
+              </Show>
               <HoverMetricRow
                 label={TELEMETRY_COPY.handoffSoftRemind}
                 value={`${snapshot().context.urgePercent}%`}

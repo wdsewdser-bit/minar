@@ -141,6 +141,7 @@ impl RuntimeService {
             self.registry.empty_context_usage_value(backend, model)
         };
         usage["observed_at_ms"] = observed_at_ms;
+        usage["epoch_no"] = json!(context.tower_state.epoch_no);
         Ok(usage)
     }
 

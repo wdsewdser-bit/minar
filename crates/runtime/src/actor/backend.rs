@@ -37,6 +37,11 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     fn context_window_for(&self, _provider: &ProviderId, _model: &str) -> Option<u64> {
         None
     }
+    /// Effective prompt-cache lifetime for the routed model, including local
+    /// model/provider overrides. None preserves the adapter capability default.
+    fn cache_ttl_for(&self, _provider: &ProviderId, _model: &str) -> Option<u64> {
+        None
+    }
     /// Model-declared max output; None keeps the request value.
     fn max_output_for(&self, _provider: &ProviderId, _model: &str) -> Option<u64> {
         None

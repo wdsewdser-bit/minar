@@ -349,6 +349,74 @@ async fn pre_request_cache_expiry_only_uses_known_positive_ttl() {
     }
 }
 
+struct ModelCacheTtlBackend(RecordingBackend);
+impl RuntimeBackend for ModelCacheTtlBackend {
+    fn capabilities(&self) -> RequestCapabilities {
+        self.0.capabilities()
+    }
+    fn cache_ttl_for(&self, provider: &ProviderId, model: &str) -> Option<u64> {
+        assert_eq!(provider.as_str(), "test-provider");
+        assert_eq!(model, "claude-sonnet-4");
+        Some(1800)
+    }
+    fn context_window_for(&self, _: &ProviderId, _: &str) -> Option<u64> {
+        Some(128_000)
+    }
+    fn run_step(
+        &self,
+        request: PreparedRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
+        self.0.run_step(request, cancel)
+    }
+}
+
+#[tokio::test]
+async fn model_cache_ttl_overrides_adapter_default_before_handoff() {
+    for (idle_ms, input_tokens, expected_epoch, expired) in [
+        (422_000, 41_863, 1, false),
+        (1_080_000, 41_251, 1, false),
+        (1_800_000, 41_251, 1, false),
+        (1_801_000, 41_251, 2, true),
+        (1_801_000, 31_999, 1, false),
+    ] {
+        let clock = Arc::new(ManualClock::new(1_000_000));
+        let sid = SessionId::new("model-cache-ttl");
+        let backend = Arc::new(ModelCacheTtlBackend(RecordingBackend::new(
+            RequestCapabilities::native_api(300),
+            vec![ScriptedStep {
+                events: vec![
+                    ModelEvent::TextDelta { text: "Cached reply".into() },
+                    ModelEvent::Usage { usage: TokenUsage { input_tokens, ..Default::default() } },
+                    ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
+                ],
+            }],
+        )));
+        let cfg = stored_config(sid.clone(), HarnessFeatures::default(), one_provider_router(&sid))
+            .with_context_config(
+                test_context_config(128_000, ContextLimits::default()).with_auto_handoff_on_force(true),
+            )
+            .with_clock(clock.clone());
+        let handle =
+            SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+        let first = handle.submit_turn(TurnRequest::new("Before idle")).await.unwrap();
+        assert_eq!(first.epoch_no, 1);
+        assert_eq!(first.handoff_decision.unwrap().effective_limit, 128_000);
+        clock.advance_ms(idle_ms);
+        let next = handle.submit_turn(TurnRequest::new("After idle")).await.unwrap();
+        assert_eq!(next.epoch_no, expected_epoch, "idle {idle_ms}, input {input_tokens}");
+        assert_eq!(
+            next.handoff_decision.unwrap().action,
+            if expired {
+                HandoffAction::ForceHandoff { reason: HandoffReason::CacheExpired }
+            } else {
+                HandoffAction::None
+            }
+        );
+        handle.shutdown().await.unwrap();
+    }
+}
+
 #[test]
 fn unknown_cache_ttl_does_not_disable_token_or_byte_handoff() {
     let mut engine = TowerEngine::new(test_context_config(500_000, ContextLimits::default()));

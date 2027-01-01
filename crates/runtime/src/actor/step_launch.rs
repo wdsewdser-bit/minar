@@ -99,7 +99,7 @@ where
 
         // After a long pause the provider's cache is gone, and the turn would write a large window again in full.
         if turn.steps_executed == 0 && self.in_turn_rollover_limit.is_none() {
-            if let Some(check) = self.check_window(&active.provider_id, &caps) {
+            if let Some(check) = self.check_window(&active, &caps) {
                 let reason = if turn.request.new_window.is_some() {
                     // The end of the last turn may have changed a full window already. Then nobody has used this one.
                     self.last_cache_activity_ms.map(|_| HandoffReason::UrgeThreshold)

@@ -8,6 +8,7 @@ pub(super) struct UsageProjection {
     provider: String,
     model: String,
     tokens: Option<u64>,
+    epoch_no: Option<u64>,
     source: String,
     observed_at_ms: Value,
     last_cache_activity_ms: Option<i64>,
@@ -172,6 +173,7 @@ impl RuntimeService {
             provider: session["summary"]["backend"].as_str().unwrap_or_default().to_owned(),
             model: session["summary"]["model"].as_str().unwrap_or_default().to_owned(),
             tokens: usage["context_tokens"].as_u64(),
+            epoch_no: usage["epoch_no"].as_u64(),
             source: usage["source"].as_str().unwrap_or("none").to_owned(),
             observed_at_ms: usage["observed_at_ms"].clone(),
             last_cache_activity_ms,
@@ -317,6 +319,7 @@ impl RuntimeService {
             None => self.registry.empty_context_usage_value(provider, &projection.model),
         };
         result["context_usage"]["observed_at_ms"] = projection.observed_at_ms;
+        result["context_usage"]["epoch_no"] = json!(projection.epoch_no);
         result["context_usage_view_revision"] = json!(projection.revision);
         if let Ok(Some(meter)) = self.store.evidence_read_meter(sid) {
             result["evidence_read"] = meter;
