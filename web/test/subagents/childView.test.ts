@@ -786,3 +786,31 @@ test("a failed older page keeps what the log already shows", () => {
   });
   assert.deepEqual(childViewLoadFailed(shown, "c2", "p", "boom").events, []);
 });
+
+test("subagent list projection retains dispatch thinking effort across terminal events", () => {
+  const started = event(1, "subagent.started", {
+    child_id: "child",
+    call_id: "call",
+    child_session: true,
+    tier: "low",
+    model: "gpt",
+    thinking: "high",
+  });
+  const completed = event(2, "subagent.completed", { child_id: "child", call_id: "call", state: "completed" });
+  assert.equal(mergeSubagentItems([], [started, completed], false)[0].thinking, "high");
+  const resumed = event(3, "subagent.started", {
+    child_id: "child",
+    call_id: "call-2",
+    child_session: true,
+    tier: "low",
+    model: "gpt",
+    thinking: "medium",
+  });
+  assert.equal(mergeSubagentItems([], [started, completed, resumed], false)[0].thinking, "medium");
+  const view = buildChildSessionView([
+    event(1, "run.started", { model: "gpt", thinking: "high" }),
+    event(2, "message.finalized", { role: "assistant", actual_model: "gpt-actual", text: "ok" }),
+  ]);
+  assert.equal(view.modelLabel, "gpt-actual");
+  assert.equal(view.thinking, "high");
+});

@@ -6,7 +6,7 @@ import type { LedgerCard } from "../ledger/ledgerView.ts";
 import { plainLine } from "../timeline/toolText.ts";
 import { DeliverNote } from "./DeliverNote.tsx";
 import { StateBadge } from "./StateBadge.tsx";
-import { modelText, subagentFailureText, triggerTag } from "./subagents.ts";
+import { modelText, subagentFailureText, subagentThinkingText, triggerTag } from "./subagents.ts";
 
 /** The last report. A click shows all of it. */
 function ReportButton(props: { text: string }) {
@@ -51,12 +51,17 @@ export function SubagentHead(props: {
   unread: boolean;
   loadingMore?: boolean;
   modelLabel?: string;
+  thinking?: string;
   report?: LatestReport | null;
   openTask?: LedgerCard;
   now: number;
   onOpenLedger: () => void;
 }) {
   const running = () => props.status === "running";
+  const model = () =>
+    props.modelLabel
+      ? [props.modelLabel, subagentThinkingText(props.thinking ?? props.item?.thinking)].filter(Boolean).join(" · ")
+      : props.item && modelText(props.item);
   const duration = () => (props.item ? formatSubagentDuration(props.item, props.now) : "");
   const failure = () =>
     ["failed", "interrupted", "paused"].includes(props.status) ? subagentFailureText(props.item) : undefined;
@@ -67,7 +72,7 @@ export function SubagentHead(props: {
         <Show when={duration()}>
           <span class="subagent-dur">{duration()}</span>
         </Show>
-        <Show when={props.modelLabel ?? (props.item && modelText(props.item))}>
+        <Show when={model()}>
           {(model) => (
             <span class="subagent-model mono" title={model()}>
               {model()}

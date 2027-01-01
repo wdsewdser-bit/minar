@@ -1,5 +1,6 @@
 import { t } from "../../i18n/translate.ts";
 import type { SubagentItem } from "../../types.ts";
+import { thinkingLabel } from "../models/modelLabels.ts";
 
 /** Display state; a finished child whose result is still queued gets its own state. */
 export function subagentDisplayState(
@@ -36,8 +37,11 @@ export function splitSubagents(items: readonly SubagentItem[]): { running: Subag
 
 export const subagentKey = (item: SubagentItem) => item.child_id || item.call_id || "";
 
+export const subagentThinkingText = (thinking?: string) =>
+  thinking ? t("Thinking effort") + ": " + thinkingLabel(thinking) : "";
+
 export const modelText = (item: SubagentItem) =>
-  [item.tier, item.actual_model ?? item.model].filter(Boolean).join(" · ");
+  [item.tier, item.actual_model ?? item.model, subagentThinkingText(item.thinking)].filter(Boolean).join(" · ");
 
 export const triggerTag = (item: SubagentItem) =>
   item.automatic ? (item.trigger === "prefetch" ? t("Prefetch") : t("Help for the low tier")) : "";

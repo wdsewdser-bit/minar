@@ -39,7 +39,7 @@ test("native bridge tool lifecycle produces one safe card with output, also on r
   assert.match(html, /中文命令/);
 });
 
-test("subagent card renders tier, model, automatic tag and separated trigger vs failure reason", () => {
+test("subagent card renders tier, model, thinking effort, automatic tag and separated trigger vs failure reason", () => {
   const events = [
     {
       type: "tool.state",
@@ -55,7 +55,14 @@ test("subagent card renders tier, model, automatic tag and separated trigger vs 
     },
     {
       type: "subagent.started",
-      data: { call_id: "sub-1", tier: "med", provider: "claude-bridge", model: "claude-sonnet-5-5", automatic: true },
+      data: {
+        call_id: "sub-1",
+        tier: "med",
+        provider: "claude-bridge",
+        model: "claude-sonnet-5-5",
+        thinking: "high",
+        automatic: true,
+      },
     },
     {
       type: "subagent.failed",
@@ -96,7 +103,10 @@ test("subagent card renders tier, model, automatic tag and separated trigger vs 
   assert.match(html, /Help for the low tier/);
   assert.match(html, /Why it was started/);
   assert.match(html, /Why it failed/);
-  assert.match(visibleText(html), /Dispatch med · claude-sonnet-5-5 · Help for the low tier Failed/);
+  assert.match(
+    visibleText(html),
+    /Dispatch med · claude-sonnet-5-5 · Thinking effort: High · Help for the low tier Failed/,
+  );
   assert.match(html, /class="st st-failed has-rest">Failed<\/span>/);
   assert.match(html, /reasoning_extraction/);
   assert.match(html, /42 ms/);

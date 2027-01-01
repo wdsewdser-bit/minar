@@ -134,6 +134,7 @@ export interface ChildSessionViewData {
   /** What the subagent asked the main session at the end of the round. */
   question?: string;
   modelLabel?: string;
+  thinking?: string;
   lastSeq: string;
   /** Rounds before the latest resume, oldest first. */
   earlier: ChildSessionViewData[];
@@ -187,6 +188,7 @@ interface ChildRoundAcc {
   terminalReason?: string;
   question?: string;
   modelLabel?: string;
+  thinking?: string;
   lastSeq: string;
 }
 
@@ -227,6 +229,7 @@ function applyChildRoundEvent(acc: ChildRoundAcc, e: DurableEvent): void {
     const tier = asStr(d.active_tier) ?? asStr(d.tier);
     const model = asStr(d.model);
     if (tier || model) acc.modelLabel = [tier, model].filter(Boolean).join(" · ");
+    acc.thinking = asStr(d.thinking) ?? acc.thinking;
   } else if (e.type === "input.enqueued") {
     if (!acc.taskText && typeof d.text === "string" && d.text.trim()) acc.taskText = d.text;
   } else if (e.type === "message.finalized") {
@@ -282,6 +285,7 @@ function finalizeChildRound(acc: ChildRoundAcc): ChildSessionViewData {
     terminalReason: acc.terminalReason,
     question: acc.question,
     modelLabel: acc.modelLabel,
+    thinking: acc.thinking,
     lastSeq: acc.lastSeq,
     earlier: [],
   };

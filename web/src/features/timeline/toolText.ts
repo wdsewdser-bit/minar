@@ -1,6 +1,7 @@
 import { count, t } from "../../i18n/translate.ts";
 import { formatDuration } from "../../lib/format/time.ts";
 import { stateLabel } from "../../lib/labels.ts";
+import { subagentThinkingText } from "../subagents/subagents.ts";
 import { isToolRunning, type ToolData } from "./toolCalls.ts";
 
 /** A tool that did not report a state yet is at work. */
@@ -64,6 +65,7 @@ export function subagentSummary(tool: Record<string, unknown>): string {
   const parts: string[] = [];
   if (typeof tool.tier === "string") parts.push(tool.tier);
   if (typeof tool.model === "string" && tool.model.length > 0) parts.push(tool.model);
+  if (typeof tool.thinking === "string" && tool.thinking) parts.push(subagentThinkingText(tool.thinking));
   if (tool.automatic === true)
     parts.push(
       tool.trigger === "prefetch" || String(tool.trigger_reason ?? "").includes("预取")

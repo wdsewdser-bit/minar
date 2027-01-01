@@ -146,3 +146,41 @@ test("the work of an earlier round is built when somebody opens it", (t) => {
   earlier.props.onToggle({ currentTarget: { open: false } });
   assert.doesNotMatch(textOf(earlier), /first conclusion/);
 });
+
+test("subagent list and detail show thinking effort independently of model tier", (t) => {
+  stubPage(t);
+  const item = {
+    child_id: "child",
+    child_session: true,
+    state: "running",
+    tier: "med",
+    model: "claude-opus-5-6",
+    thinking: "high",
+  };
+  const { root: list, dispose: disposeList } = mountWith(nodes, SubagentList, {
+    sessionId: "parent",
+    items: [item],
+    loading: false,
+    serverTotal: 1,
+    now: 0,
+    doneOpen: null,
+    onDoneToggle() {},
+    onOpen() {},
+    memory: { sessionId: "", scrollTop: 0 },
+  });
+  t.after(disposeList);
+  assert.match(textOf(list), /med.*claude-opus-5-6.*Thinking effort: High/);
+  const { root, dispose } = mountWith(
+    nodes,
+    SubagentDetail,
+    detail(
+      [
+        childEvent("run.started", { model: "claude-opus-5-6", tier: "med", thinking: "medium" }),
+        childEvent("message.finalized", { role: "assistant", actual_model: "claude-opus-5-6", text: "Working" }),
+      ],
+      { item },
+    ),
+  );
+  t.after(dispose);
+  assert.match(textOf(root), /claude-opus-5-6.*Thinking effort: High/);
+});

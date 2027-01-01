@@ -62,6 +62,7 @@ export function SubagentDetail(props: {
           unread={props.view.loading || !!props.view.error}
           loadingMore={props.view.loadingMore}
           modelLabel={data().modelLabel}
+          thinking={props.item?.thinking ?? data().thinking}
           report={data().latestReport ?? props.item?.latest_report}
           openTask={ledger().open.find((card) => ledgerTaskActive(card.status))}
           now={props.now}

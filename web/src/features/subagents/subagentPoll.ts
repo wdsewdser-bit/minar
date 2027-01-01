@@ -105,6 +105,7 @@ export function mergeSubagentItems(
         error: undefined,
         timed_out: undefined,
         partial: undefined,
+        thinking: undefined,
       };
     }
     const cardState = String(card.state ?? "running");
@@ -122,6 +123,7 @@ export function mergeSubagentItems(
       provider: asStr(card.provider) ?? existing?.provider,
       model: asStr(card.model) ?? existing?.model,
       actual_model: asStr(card.actual_model) ?? existing?.actual_model,
+      thinking: asStr(card.thinking) ?? existing?.thinking,
       trigger: asStr(card.trigger) ?? existing?.trigger,
       trigger_reason: asStr(card.trigger_reason) ?? existing?.trigger_reason,
       brief: asStr(card.brief) ?? existing?.brief,
