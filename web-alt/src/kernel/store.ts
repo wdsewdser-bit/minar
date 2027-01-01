@@ -3,7 +3,7 @@ import { type Accessor, batch, createSignal } from 'solid-js'
 import { approvalBadge, readApprovalInbox } from '../protocol/features/approvals/approvals.ts'
 import { readConstraintView } from '../protocol/features/composer/sessionConstraint.ts'
 import { rawError } from '../protocol/lib/errors.ts'
-import { laterSeq } from '../protocol/lib/seq.ts'
+import { compareSeq, laterSeq } from '../protocol/lib/seq.ts'
 import { probeAuthSession } from '../protocol/rpc/auth.ts'
 import {
   HarnessRpcClient,
@@ -1353,6 +1353,18 @@ export function createMinarController(options: MinarControllerOptions = {}): Min
 
   let activeClient: HarnessRpcClient | null = null
   let lastDirectoryGseq: string | undefined
+  let directoryWanted = '0'
+  let directoryTimer: ReturnType<typeof setTimeout> | undefined
+  let directoryInFlight = false
+  let directoryGeneration = 0
+  const resetDirectoryRefresh = () => {
+    if (directoryTimer !== undefined) clearTimeout(directoryTimer)
+    directoryTimer = undefined
+    directoryInFlight = false
+    lastDirectoryGseq = undefined
+    directoryWanted = '0'
+    directoryGeneration++
+  }
   let archiveLoadGeneration = 0
   let sessionRevisions = new SessionRevisions()
   let lastDecisionWarmMs = Number.NEGATIVE_INFINITY
@@ -1446,6 +1458,46 @@ export function createMinarController(options: MinarControllerOptions = {}): Min
       workspaces: directory.workspaces,
       keepHome,
     })
+    scheduleDirectoryRefresh('0')
+  }
+
+  // A timeline subscription contains only the open conversation and global
+  // events. The watermark also advances for unseen conversations. Follow
+  // that cursor with incremental directory reads; never subscribe to all
+  // histories or poll while nothing changes.
+  const scheduleDirectoryRefresh = (gseq: string): void => {
+    directoryWanted = laterSeq(gseq, directoryWanted)
+    const client = activeClient
+    if (!client?.isConnected || lastDirectoryGseq === undefined ||
+        compareSeq(directoryWanted, lastDirectoryGseq) <= 0 ||
+        directoryTimer !== undefined || directoryInFlight) return
+    const generation = directoryGeneration
+    directoryTimer = setTimeout(async () => {
+      directoryTimer = undefined
+      if (activeClient !== client || generation !== directoryGeneration || !client.isConnected) return
+      directoryInFlight = true
+      const connection = client.initResult
+      let ok = false
+      try {
+        const directory = await client.call('session.list', {
+          after_gseq: lastDirectoryGseq,
+          limit: SESSION_DIRECTORY_LIMIT,
+        })
+        if (activeClient !== client || generation !== directoryGeneration || connection !== client.initResult) return
+        const previous = lastDirectoryGseq
+        applyDirectory(directory)
+        // A server returning no newer cursor should not cause a tight retry
+        // loop. The next watermark or reconnect can retry.
+        ok = lastDirectoryGseq !== undefined && previous !== undefined &&
+          compareSeq(lastDirectoryGseq, previous) > 0
+      } catch { /* Retry on subsequent watermarks or reconnect, not continuously. */ }
+      finally {
+        if (activeClient === client && generation === directoryGeneration) {
+          directoryInFlight = false
+          if (ok) scheduleDirectoryRefresh('0')
+        }
+      }
+    }, 1200)
   }
 
   const eventListeners = new Set<(event: DurableEvent) => void>()
@@ -1463,6 +1515,11 @@ export function createMinarController(options: MinarControllerOptions = {}): Min
           logEpoch: note.logEpoch,
           keepHome,
         })
+        scheduleDirectoryRefresh(note.baseline.cutGseq)
+        return
+      case 'watermark':
+      case 'resume.synced':
+        scheduleDirectoryRefresh(note.gseq)
         return
       case 'event': {
         const sid = note.event.stream_id || 'global'
@@ -1633,6 +1690,7 @@ export function createMinarController(options: MinarControllerOptions = {}): Min
       },
       onInitialized: (init) => {
         if (activeClient !== client) return
+        resetDirectoryRefresh()
         recoveryPaused.set(false)
         store.dispatch({
           type: 'connection.initialized',
@@ -1703,6 +1761,7 @@ export function createMinarController(options: MinarControllerOptions = {}): Min
   const disconnect = (): void => {
     const prev = activeClient
     activeClient = null
+    resetDirectoryRefresh()
     lastDecisionWarmMs = Number.NEGATIVE_INFINITY
     if (prev) {
       prev.disconnect()

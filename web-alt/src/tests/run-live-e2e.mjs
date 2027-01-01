@@ -578,6 +578,13 @@ const STATIC_MOCK_REPLIES = [
     },
   },
   {
+    match: 'directory background finish test',
+    spec: {
+      chunks: Array.from({ length: 30 }, (_, i) => `background-chunk-${i + 1} `),
+      delayMs: 350,
+    },
+  },
+  {
     match: 'slow interrupt test',
     spec: {
       chunks: Array.from({ length: 80 }, (_, i) => `chunk-${i + 1} `),
@@ -955,6 +962,26 @@ async function exerciseConversationAndInspector(cdp, workspaceDir, interruptStat
   console.log(
     `[e2e] Verified Stop interrupt via POST /api/turn/interrupt (status=${interruptStatuses.join(',')})`,
   )
+
+  // Leave a running conversation, then verify its sidebar badge clears on
+  // completion while another conversation remains selected.
+  const originalRow = await cdp.evalJs("document.querySelector('[data-testid^=session-row-][aria-current=page]').dataset.testid")
+  const originalSelector = `[data-testid="${originalRow}"]`
+  await cdp.fillSelector('[data-testid="composer-input"]', 'directory background finish test')
+  await cdp.clickSelector('[data-testid="composer-send-btn"]')
+  await cdp.waitFor(`document.querySelector('${originalSelector}')?.dataset.running==='true'`,15000,'original row running')
+  await cdp.clickSelector('[data-testid="new-session-btn"]')
+  await cdp.waitFor(`Boolean(document.querySelector('[data-testid="create-session-dialog"]'))`,10000,'second session dialog')
+  await cdp.fillSelector('[data-testid="new-session-title"]', 'Background directory regression')
+  await cdp.clickSelector('[data-testid="create-session-ws-mode-custom"]')
+  await cdp.fillSelector('[data-testid="create-session-workspace-path"]',workspaceDir)
+  await cdp.clickSelector('[data-testid="create-session-submit"]')
+  const otherRow=await cdp.waitFor(`(() => {const r=document.querySelector('[data-testid^=session-row-][aria-current=page]');return r&&r.dataset.testid!==${JSON.stringify(originalRow)}?r.dataset.testid:null})()`,8000,'second session selected')
+  assert.equal(await cdp.evalJs(`document.querySelector('${originalSelector}')?.dataset.running`),'true','leave the first session while it is still running')
+  await cdp.waitFor(`document.querySelector('${originalSelector}')?.dataset.running==='false'`,20000,'background completion refreshes sidebar without opening the session')
+  assert.equal(await cdp.evalJs("document.querySelector('[data-testid^=session-row-][aria-current=page]').dataset.testid"),otherRow)
+  await cdp.clickSelector(originalSelector)
+  console.log('[e2e] Verified closed-view session status follows background completion without selection')
 }
 
 async function verifyStatuslineRingsAndTypography(cdp) {

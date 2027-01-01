@@ -379,6 +379,7 @@ function SessionRowItem(props: {
         <button
           type="button"
           data-testid={`session-row-${props.sessionId}`}
+          data-running={running() ? 'true' : 'false'}
           aria-current={isActive() ? 'page' : undefined}
           title={
             lastActivity()
