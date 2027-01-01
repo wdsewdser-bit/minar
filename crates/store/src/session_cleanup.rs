@@ -66,7 +66,7 @@ impl Store {
 
 /// Keys of `meta` rows that belong to one session have the form `<prefix>:<session id>`.
 /// Whoever adds such a key adds its prefix here: deleting a session must leave nothing of it behind.
-const SESSION_META_PREFIXES: [&str; 27] = [
+const SESSION_META_PREFIXES: [&str; 29] = [
     "agy_route",
     "auto_selection",
     "auto_slump_protection",
@@ -79,6 +79,7 @@ const SESSION_META_PREFIXES: [&str; 27] = [
     "context_ack:claude",
     "context_ack:claude-bridge",
     "evidence_read_meter",
+    "handoff_picture_plans",
     "job_stop_fence",
     "job_wake_failures",
     "job_wake_paused",
@@ -90,6 +91,7 @@ const SESSION_META_PREFIXES: [&str; 27] = [
     "provider_resume:claude",
     "provider_resume:claude-bridge",
     "run_code_stored",
+    "sdk_handoff_picture_active",
     "session_rule",
     "stable_tools",
     "subagent_done_when",

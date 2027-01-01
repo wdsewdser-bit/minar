@@ -349,6 +349,15 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
     category: "experimental",
   },
   {
+    key: "handoff_pictures",
+    name: t("Compress context handoffs"),
+    about: t(
+      "Takes effect at the next window. Selected vision models get historical task details as pictures when cheaper. Current tasks, rules and exact file anchors stay text. Original records remain available; unsupported or uneconomical pictures fall back to text.",
+    ),
+    group: "experimental",
+    category: "experimental",
+  },
+  {
     key: "program_pictures",
     name: t("Own programs as pictures"),
     about: t(

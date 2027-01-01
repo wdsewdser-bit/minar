@@ -102,6 +102,9 @@ impl HarnessFeatures {
         if let Some(v) = patch.program_pictures {
             self.program_pictures = v;
         }
+        if let Some(v) = patch.handoff_pictures {
+            self.handoff_pictures = v;
+        }
         if let Some(v) = patch.enable_tier2_preflight {
             self.enable_tier2_preflight = v;
         }
@@ -186,6 +189,8 @@ pub struct HarnessFeaturesPatch {
     pub text_picture_styles: Option<BTreeMap<String, PictureStyle>>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_program_pictures")]
     pub program_pictures: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_pictures: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_tier2_preflight: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -285,6 +290,20 @@ mod tests {
         let mut features: HarnessFeatures = serde_json::from_value(stored).unwrap();
         features.apply_patch(&serde_json::from_value(json!({"program_pictures": true})).unwrap());
         assert!(features.program_pictures);
+    }
+
+    #[test]
+    fn handoff_pictures_are_independent_and_off_by_default() {
+        let mut features = HarnessFeatures::default();
+        assert!(!features.handoff_pictures);
+        assert!(serde_json::to_value(&features).unwrap().get("handoff_pictures").is_none());
+        features.apply_patch(
+            &serde_json::from_value(json!({"handoff_pictures": true, "text_picture_models": ["gpt-6.3-astra"]}))
+                .unwrap(),
+        );
+        assert!(features.sends_handoff_pictures_to("gpt-6.3-astra"));
+        assert!(!features.sends_pictures_to("gpt-6.3-astra"));
+        assert!(!features.sends_handoff_pictures_to("unsupported"));
     }
 
     #[test]

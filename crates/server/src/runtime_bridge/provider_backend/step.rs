@@ -15,6 +15,8 @@ pub(super) struct Step {
     live_state: Arc<Mutex<TurnLiveState>>,
     /// The model gets large texts as pictures.
     text_pictures: Option<Reader>,
+    handoff_pictures: Option<Reader>,
+    active_handoff_plans: Vec<crate::text_picture::handoff::Plan>,
     /// The programs that the model wrote go as pictures too.
     pub(super) program_pictures: bool,
     /// The session itself runs in Ultra mode. Always false for a child.
@@ -47,6 +49,8 @@ impl Step {
             identity,
             live_state,
             text_pictures: None,
+            handoff_pictures: None,
+            active_handoff_plans: Vec::new(),
             program_pictures: false,
             ultra_root,
             rule: None,
@@ -195,20 +199,61 @@ impl Step {
         plan.bridge_mcp.set_image_delivery(&self.ids.session, plan.store.clone(), visible);
         let model = &request.model_id;
         let features = plan.store.as_ref().and_then(|store| session_features(store, &self.ids.session).ok().flatten());
+        self.handoff_pictures = features
+            .as_ref()
+            .filter(|f| delivery == ImageDelivery::Everywhere && f.sends_handoff_pictures_to(model))
+            .map(|f| Reader::new(model, f.picture_style(model)));
+        let selected = features.as_ref().is_some_and(|f| f.picture_model_selected(model));
         let features = features.filter(|features| visible && features.sends_pictures_to(model));
         self.program_pictures = features.as_ref().is_some_and(|features| features.program_pictures);
         self.text_pictures = features.map(|features| Reader::new(model, features.picture_style(model)));
         plan.bridge_mcp.set_text_pictures(&self.ids.session, self.text_pictures);
         plan.bridge_mcp.set_program_pictures(&self.ids.session, self.program_pictures);
+        if delivery == ImageDelivery::Everywhere && selected {
+            // The choice and style are set at assembly, not re-evaluated in the middle of a cached window.
+            self.active_handoff_plans =
+                plan.store
+                    .as_ref()
+                    .filter(|_| {
+                        request.messages.iter().flat_map(|m| &m.blocks).any(
+                            |block| matches!(block, Block::HarnessNote { source, .. } if source == "context_window"),
+                        )
+                    })
+                    .map(|store| crate::text_picture::handoff::Plan::load(store, &self.ids.session))
+                    .unwrap_or_default();
+            self.active_handoff_plans.retain(|saved| saved.compatible_model(model)
+                && request.messages.iter().any(|message| message.source == Provenance::CoreSynthetic
+                    && message.blocks.iter().any(|block|
+                        matches!(block, Block::HarnessNote { source, text } if source == "context_window" && saved.matches(text)))));
+        }
+        let lookup = !self.active_handoff_plans.is_empty()
+            || (plan.channel == ChannelKind::ClaudeSdk
+                && plan
+                    .store
+                    .as_ref()
+                    .is_some_and(|store| crate::text_picture::handoff::sdk_active(store, &self.ids.session)));
+        plan.bridge_mcp.set_handoff_pictures(&self.ids.session, self.handoff_pictures, lookup);
     }
 
     /// Large texts become pictures in the last moment, so that everything else that reads the request finds the texts.
     pub(super) async fn draw_texts(&self, mut request: PreparedRequest) -> StepResult<PreparedRequest> {
-        let Some(reader) = self.text_pictures else { return Ok(request) };
+        let reader = self.text_pictures;
+        // A retained older catalog might not yet advertise exact lookup. Never omit
+        // keys/archival values until the model can recover them through that catalog.
+        let plans = self.active_handoff_plans.clone();
+        let has_lookup = request.tools_schema["tools"].as_array().is_some_and(|tools| {
+            tools.iter().any(|tool| {
+                tool["name"] == "ledger_read" && tool["parameters"]["properties"]["stored_keys"].is_object()
+            }) && tools.iter().any(|tool| tool["name"] == "history")
+        });
+        if reader.is_none() && (plans.is_empty() || !has_lookup) {
+            return Ok(request);
+        }
         let window = self.context_window();
         let programs = self.program_pictures;
         let drawn = tokio::task::spawn_blocking(move || {
-            draw_texts(&mut request, reader, window, programs, |name| {
+            let handoff = has_lookup.then_some(plans.as_slice());
+            draw_texts(&mut request, reader, window, programs, handoff, |name| {
                 crate::bridge_mcp::window::tool(name) || name == harness_tools::mcp::lazy::DISCOVER
             });
             request

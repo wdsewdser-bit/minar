@@ -121,6 +121,18 @@ pub(super) fn extend(
     }
 }
 
+/// Expose exact key discovery only on a route configured for compressed handoffs.
+/// ledger_read itself always stays text; do not return key names through a picture-eligible run_code result.
+pub(super) fn add_stored_lookup(tools: &mut [Value], schema_key: &str) {
+    let Some(read) = tools.iter_mut().find(|tool| tool["name"] == "ledger_read") else { return };
+    let Some(fields) = read[schema_key]["properties"].as_object_mut() else { return };
+    if fields.contains_key("stored_keys") {
+        return;
+    }
+    fields.insert("stored_keys".into(), json!({"type":"string","description":"Exact, case-sensitive substring of stored key names, or * to list all. Returns keys only; use an exact returned name with load(key)."}));
+    fields.insert("stored_after".into(), json!({"type":"string","description":"For next page, the previous next_after key, with the same stored_keys query."}));
+}
+
 pub(super) fn mistake_definition() -> Value {
     json!({
         "name": MISTAKE_TOOL,

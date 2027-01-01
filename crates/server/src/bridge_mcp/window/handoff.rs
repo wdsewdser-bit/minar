@@ -19,6 +19,7 @@ pub(super) struct Pending {
     pub(super) resume: bool,
     pub(super) tokens: u64,
     pub(super) first_sdk_request: Option<BridgeFirstRequestMetrics>,
+    pub(super) compressed_handoff: bool,
 }
 
 pub(super) fn unsafe_boundary_reason(reg: &SessionMcpRegistration) -> Option<String> {
@@ -56,6 +57,7 @@ struct Packet {
     standing: String,
     /// The numbered notes that fit; empty without them.
     experience: String,
+    stored: harness_store::stored_values::StoredValues,
     ledger: String,
     snippets: String,
     actions: Value,
@@ -199,8 +201,9 @@ impl WindowTurn {
         retained: &[(String, Value)],
     ) -> Result<String, String> {
         // Mistake notes already travel in the system memory tower.
-        let Packet { mut standing, experience, ledger, snippets, mut actions } =
+        let Packet { mut standing, experience, stored, ledger, snippets, mut actions } =
             self.packet(reg, &self.run, self.entries(None)?, false).await?;
+        let actions_for_keys = actions.clone();
         // Calls still present as retained messages are not sent twice.
         if let Some(actions) = actions.as_array_mut() {
             actions.retain(|action| {
@@ -218,20 +221,25 @@ impl WindowTurn {
         {
             standing = "(the standing field of your ledger_append call above)".into();
         }
-        Ok(prepare_prompt(
-            [
-                "(the request kept in the messages above)",
-                "(carried in the system memory tower)",
-                &ledger,
-                &snippets,
-                &actions.to_string(),
-            ],
-            &standing,
-            &experience,
-            None,
-            1,
-        )
-        .0)
+        let actions_text = actions.to_string();
+        let sections = [
+            "(the request kept in the messages above)",
+            "(carried in the system memory tower)",
+            &ledger,
+            &snippets,
+            &actions_text,
+        ];
+        let plain_experience = join_experience(&experience, &stored);
+        let prompt = prepare_prompt(sections, &standing, &plain_experience, None, 1).0;
+        if let Some(reader) = reg.handoff_pictures {
+            if let Some((plan, _)) =
+                hybrid_plan(&prompt, sections, &standing, &experience, &stored, &actions_for_keys, None, 1, reader)
+            {
+                // The actor stores the original exact text. The wire step matches its hash before drawing.
+                plan.remember(&self.store, &self.session);
+            }
+        }
+        Ok(prompt)
     }
 
     /// No switch, and why. Keep ids and counts out: the host classifies errors by their text.
@@ -277,7 +285,7 @@ impl WindowTurn {
         }
         let include_images = candidate.resume || (!candidate.automatic && needs_images(&entries));
         let epoch = required(&preview, "epoch_id", 120)?.to_owned();
-        let (prompt, first_sdk_request, pictures) =
+        let (prompt, first_sdk_request, pictures, compressed_handoff) =
             self.first_message(reg, &candidate, &preview, entries, &args["messages"]).await?;
         if candidate.economic && !cheaper_to_rebuild(state.window.tokens, &prompt) {
             return Ok(json!({"switch":false}));
@@ -302,6 +310,7 @@ impl WindowTurn {
             resume: candidate.resume,
             tokens: state.window.tokens,
             first_sdk_request,
+            compressed_handoff,
         });
         Ok(
             json!({"switch":true,"token":token,"prompt":prompt,"pictures":pictures,"include_images":include_images,"limit_tokens":self.limit,"old":candidate.old}),
@@ -460,7 +469,7 @@ impl WindowTurn {
         preview: &Value,
         entries: Vec<Value>,
         messages: &Value,
-    ) -> Result<(String, Option<BridgeFirstRequestMetrics>, Vec<Value>), String> {
+    ) -> Result<(String, Option<BridgeFirstRequestMetrics>, Vec<Value>, bool), String> {
         let Candidate { automatic, resume, forced, .. } = *candidate;
         let run = self.after_turn.as_ref().filter(|_| automatic).map_or(&self.run, |wake| &wake.origin_run);
         let original = if automatic { AUTO_WAKE_PROMPT } else { preview["user_request"].as_str().unwrap_or("") };
@@ -485,12 +494,17 @@ impl WindowTurn {
             _ => 0,
         };
         let mut pictures = Vec::new();
+        let actions_for_keys = packet.actions.clone();
+        let mut drawn_bytes = 0;
+        let mut drawn_pages = 0;
         if let Some(reader) = reg.text_pictures {
             let (kept, rest) = crate::text_picture::split_tower(&tower);
             let actions = packet.actions.as_array().into_iter().flatten().map(|action| format!("\n{action}"));
             let overview = format!("{rest}\nRecent actions:{}", actions.collect::<String>());
             let drawn = tokio::task::spawn_blocking(move || crate::text_picture::draw(&overview, reader));
             if let Some(drawn) = drawn.await.map_err(|e| e.to_string())? {
+                drawn_bytes = drawn.pages.iter().map(Vec::len).sum();
+                drawn_pages = drawn.pages.len();
                 tower = format!("{kept}\n{OVERVIEW_IN_PICTURES}");
                 packet.actions = json!("in the pictures");
                 pictures.push(json!({"type":"text","text":format!("{OVERVIEW_LABEL} {}", drawn.legend())}));
@@ -500,14 +514,65 @@ impl WindowTurn {
                 }));
             }
         }
+        let action_text = packet.actions.to_string();
+        let sections = [&request, &tower, &packet.ledger, &packet.snippets, &action_text].map(String::as_str);
         let (prompt, metrics) = prepare_prompt(
-            [&request, &tower, &packet.ledger, &packet.snippets, &packet.actions.to_string()],
+            sections,
             &packet.standing,
-            &packet.experience,
+            &join_experience(&packet.experience, &packet.stored),
             history.as_deref(),
             switch_mode,
         );
-        Ok((prompt, metrics, pictures))
+        let has_lookup = reg.catalogs.lock().expect("mcp catalogs").iter().any(|(id, tools)| {
+            id == &self.catalog
+                && tools.iter().any(|tool| {
+                    tool["name"] == "ledger_read" && tool["inputSchema"]["properties"]["stored_keys"].is_object()
+                })
+                && tools.iter().any(|tool| tool["name"] == "history")
+        });
+        if let Some(reader) = reg.handoff_pictures.filter(|_| has_lookup) {
+            if let Some((plan, mut candidate_metrics)) = hybrid_plan(
+                &prompt,
+                sections,
+                &packet.standing,
+                &packet.experience,
+                &packet.stored,
+                &actions_for_keys,
+                history.as_deref(),
+                switch_mode,
+                reader,
+            ) {
+                let picture_text = plan.archive.clone();
+                // A failed renderer or an ineligible archive is an ordinary text handoff.
+                if let Ok(Some(drawn)) =
+                    tokio::task::spawn_blocking(move || crate::text_picture::draw(&picture_text, reader)).await
+                {
+                    let candidate = plan.prompt(&drawn.legend());
+                    let bytes = drawn.pages.iter().map(Vec::len).sum::<usize>();
+                    if drawn_bytes + bytes <= 16 * 1024 * 1024
+                        && drawn_pages + drawn.pages.len() <= if self.limit > 200_000 { 500 } else { 80 }
+                        && plan.cheaper(
+                            &prompt,
+                            reader,
+                            &candidate,
+                            drawn.pages.iter().map(|page| crate::text_picture::handoff::dimensions(page)),
+                        )
+                    {
+                        if let Some(metrics) = &mut candidate_metrics {
+                            let extra = candidate.len() - plan.core.len();
+                            metrics.intro_bytes += extra as u64;
+                            metrics.text_utf8_bytes += extra as u64;
+                        }
+                        pictures.extend(drawn.pages.iter().map(|page| {
+                            let data = harness_providers::encode_base64(page);
+                            json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}})
+                        }));
+                        return Ok((candidate, candidate_metrics, pictures, true));
+                    }
+                }
+            }
+        }
+        Ok((prompt, metrics, pictures, false))
     }
 
     /// What both kinds of a switch take from the store and the workspace.
@@ -535,13 +600,9 @@ impl WindowTurn {
         }
         let ledger = self.handoff_ledger(entries, include_mistakes)?;
         let stored = self.store.read_with(|db| harness_store::stored_values::get(db, &self.session));
-        let mut experience = self.experience()?.section();
-        let stored = stored_section(&stored.map_err(|e| e.to_string())?);
-        if !experience.is_empty() && !stored.is_empty() {
-            experience.push_str("\n\n");
-        }
-        experience.push_str(&stored);
-        Ok(Packet { standing, experience, ledger, snippets, actions })
+        let experience = self.experience()?.section();
+        let stored = stored.map_err(|e| e.to_string())?;
+        Ok(Packet { standing, experience, stored, ledger, snippets, actions })
     }
 
     /// The number of the message that the run answers.
@@ -612,6 +673,9 @@ impl WindowTurn {
             .bridge_handoff(self.run.clone(), Some(pending.epoch), Some(migration))
             .await
             .map_err(|e| e.to_string())?;
+        if pending.compressed_handoff || crate::text_picture::handoff::sdk_active(&self.store, &self.session) {
+            crate::text_picture::handoff::note_sdk_commit(&self.store, &self.session, pending.compressed_handoff);
+        }
         // Carry only run-level counters. Request, observed, terminal, hint and retry
         // flags belong to the previous native window, not to the rest of the run.
         let stalled = if pending.resume || state.window.progressed { 0 } else { state.window.stalled + 1 };

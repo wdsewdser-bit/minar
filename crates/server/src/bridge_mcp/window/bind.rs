@@ -26,6 +26,9 @@ impl BridgeMcpServer {
         };
         if let Some(tools) = schema["tools"].as_array_mut() {
             extend(tools, "parameters", mode, mistake_trial, turn.numbered_experience);
+            if reg.handoff_lookup {
+                add_stored_lookup(tools, "parameters");
+            }
             reg.api_window = Some(match previous {
                 Some(w) if w.same_api_turn(&turn) => w,
                 Some(w) if w.api_run(turn.run()) => Arc::new(turn.inherit(&w)),
@@ -155,6 +158,9 @@ impl BridgeMcpServer {
         let mistake_notes = reg.mistake_trial_allowed(mistake_notes);
         let mut tools = base.tools.to_vec();
         extend(&mut tools, "inputSchema", mode, mistake_notes, numbered_experience);
+        if reg.handoff_lookup || (mode == WindowMode::ClaudeSdk && reg.handoff_pictures.is_some()) {
+            add_stored_lookup(&mut tools, "inputSchema");
+        }
         Some((reg.pin(tools), mistake_notes))
     }
 

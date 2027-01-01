@@ -56,12 +56,12 @@ fn request(calls: &[(&str, String)]) -> PreparedRequest {
 }
 
 fn draw(mut request: PreparedRequest, window: u64) -> PreparedRequest {
-    draw_texts(&mut request, claude(), Some(window), false, |tool| tool == "history");
+    draw_texts(&mut request, Some(claude()), Some(window), false, None, |tool| tool == "history");
     request
 }
 
 fn draw_programs(mut request: PreparedRequest) -> PreparedRequest {
-    draw_texts(&mut request, claude(), Some(1_000_000), true, |tool| tool == "history");
+    draw_texts(&mut request, Some(claude()), Some(1_000_000), true, None, |tool| tool == "history");
     request
 }
 
@@ -222,4 +222,47 @@ fn the_overview_of_a_window_becomes_its_first_message() {
     assert!(text.starts_with(OVERVIEW_LABEL) && text.contains("A grey ¶"));
     assert!(page(blob).is_some());
     assert_eq!(results(&drawn)[0].0.matches('¶').count(), 0, "the overview told how to read pictures");
+}
+
+#[test]
+fn handoff_archive_is_opt_in_exact_source_and_stable_on_wire() {
+    let archive = CODE.repeat(130);
+    let original = format!("Exact task and standing.\n{archive}");
+    let mut input = request(&[]);
+    input.messages.push(message(
+        Role::User,
+        vec![Block::HarnessNote { source: "context_window".into(), text: original.clone() }],
+    ));
+    let reader = claude();
+    let plan = super::super::handoff::Plan::new(&original, "Exact task and standing.".into(), archive, reader).unwrap();
+    let mut off = input.clone();
+    draw_texts(&mut off, None, Some(128_000), false, None, |tool| tool == "ledger_read");
+    assert_eq!(input.messages, off.messages);
+    let mut on = input.clone();
+    draw_texts(&mut on, None, Some(128_000), false, Some(std::slice::from_ref(&plan)), |tool| tool == "ledger_read");
+    let blocks = &on.messages.last().unwrap().blocks;
+    assert!(blocks.iter().any(|block| matches!(block, Block::Image { .. })));
+    assert!(
+        matches!(&blocks[0],Block::HarnessNote { text, .. } if text.contains("Exact task and standing.") && !text.contains(CODE.trim()))
+    );
+    let mut again = input.clone();
+    draw_texts(&mut again, None, Some(128_000), false, Some(std::slice::from_ref(&plan)), |tool| tool == "ledger_read");
+    assert_eq!(again.messages, on.messages, "same note and pinned render plan stay byte stable");
+    assert!(matches!(&input.messages.last().unwrap().blocks[0],Block::HarnessNote { text, .. } if text == &original));
+
+    let mut unrelated = input.clone();
+    let Block::HarnessNote { text, .. } = &mut unrelated.messages.last_mut().unwrap().blocks[0] else { panic!() };
+    text.push_str("changed");
+    let expected = unrelated.messages.clone();
+    draw_texts(&mut unrelated, None, Some(128_000), false, Some(&[plan]), |tool| tool == "ledger_read");
+    assert_eq!(unrelated.messages, expected, "different hash falls back to exact original");
+}
+
+#[test]
+fn large_exact_ledger_lookup_stays_text_on_native_wire() {
+    let keys = json!({"keys":(0..80).map(|n|format!("exact-stored-key-{n:03}-{}",CODE.repeat(2))).collect::<Vec<_>>()});
+    let original = keys.to_string();
+    let mut input = request(&[("ledger_read", original.clone())]);
+    draw_texts(&mut input, Some(claude()), Some(128_000), false, None, crate::bridge_mcp::window::tool);
+    assert_eq!(results(&input), [(original, 0)]);
 }

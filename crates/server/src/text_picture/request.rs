@@ -32,12 +32,17 @@ const MAX_BYTES: usize = 16 * 1024 * 1024;
 /// that the model wrote for them. `is_exact`: a tool whose results the model needs word for word.
 pub(crate) fn draw_texts(
     request: &mut PreparedRequest,
-    reader: Reader,
+    reader: Option<Reader>,
     window: Option<u64>,
     programs: bool,
+    handoff: Option<&[super::handoff::Plan]>,
     is_exact: fn(&str) -> bool,
 ) {
     let mut room = Room { pages: max_pages(window), bytes: MAX_BYTES };
+    if let Some(plans) = handoff {
+        draw_handoffs(request, plans, &mut room);
+    }
+    let Some(reader) = reader else { return };
     let mut told = HashSet::new();
     let mut new_rules = |sheet: &Sheet| -> Vec<&'static str> {
         sheet.rules.iter().copied().filter(|rule| told.insert(*rule)).collect()
@@ -136,6 +141,47 @@ pub(crate) fn draw_texts(
     }
     if let Some(overview) = overview {
         request.messages.insert(0, overview);
+    }
+}
+
+/// Only a trusted synthetic handoff note with matching assembly metadata can be compressed.
+/// Ordinary user text, notices and other blocks are untouched. Original history remains outside this wire copy.
+fn draw_handoffs(request: &mut PreparedRequest, plans: &[super::handoff::Plan], room: &mut Room) {
+    for message in &mut request.messages {
+        if message.role != Role::User || message.source != Provenance::CoreSynthetic || !message.native_items.is_empty()
+        {
+            continue;
+        }
+        let mut blocks = Vec::new();
+        for block in std::mem::take(&mut message.blocks) {
+            let converted = match &block {
+                Block::HarnessNote { source, text } if source == "context_window" => {
+                    plans.iter().find(|plan| plan.matches(text)).and_then(|plan| {
+                        let reader = plan.reader;
+                        let sheet = sheet(Kind::Overview, &plan.archive, reader)?;
+                        let legend = sheet.rules.join(" ") + &sheet.pieces;
+                        let prompt = plan.prompt(&legend);
+                        if !plan.cheaper(text, reader, &prompt, sheet.pages.iter().map(|p| (p.width, p.height)))
+                            || !room.take(&sheet)
+                        {
+                            return None;
+                        }
+                        let mut drawn = vec![Block::HarnessNote { source: source.clone(), text: prompt }];
+                        drawn.extend(
+                            sheet.pages.iter().map(|page| Block::Image { blob: page.blob.clone(), alt_text: None }),
+                        );
+                        Some(drawn)
+                    })
+                }
+                _ => None,
+            };
+            if let Some(converted) = converted {
+                blocks.extend(converted);
+            } else {
+                blocks.push(block);
+            }
+        }
+        message.blocks = blocks;
     }
 }
 

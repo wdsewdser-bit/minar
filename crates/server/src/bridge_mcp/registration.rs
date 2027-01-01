@@ -31,6 +31,8 @@ impl BridgeMcpServer {
                 vision: false,
                 text_pictures: None,
                 program_pictures: false,
+                handoff_pictures: None,
+                handoff_lookup: false,
                 shown: Default::default(),
                 team_dispatcher: None,
                 team_job: None,
@@ -120,6 +122,15 @@ impl BridgeMcpServer {
 
     pub(crate) fn set_text_pictures(&self, session: &str, reader: Option<crate::text_picture::Reader>) {
         self.change(session, |reg| reg.text_pictures = reader);
+    }
+
+    pub(crate) fn set_handoff_pictures(
+        &self,
+        session: &str,
+        reader: Option<crate::text_picture::Reader>,
+        lookup: bool,
+    ) {
+        self.change(session, |reg| (reg.handoff_pictures, reg.handoff_lookup) = (reader, lookup));
     }
 
     pub(crate) fn set_program_pictures(&self, session: &str, on: bool) {

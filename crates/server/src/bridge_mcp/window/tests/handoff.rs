@@ -107,6 +107,7 @@ async fn review_failed_voluntary_attempt_does_not_disable_hard_limit() {
         resume: false,
         tokens: 100,
         first_sdk_request: None,
+        compressed_handoff: false,
     };
     turn.observe(&json!({"native":"old","request":"m","tokens":101})).await.unwrap();
     turn.state.lock().await.pending = Some(failed(false));
@@ -404,6 +405,7 @@ async fn a_declined_safety_or_automatic_switch_says_why() {
         resume: false,
         tokens: 75,
         first_sdk_request: None,
+        compressed_handoff: false,
     };
     turn.state.lock().await.pending = Some(pending);
     let safety = json!({"op":"prepare_safety","native":"old"});
@@ -555,4 +557,139 @@ async fn long_programs_are_drawn_only_with_the_option_and_the_rules_are_said_onc
     turn.control(&reg, json!({"op": "drop_programs"})).await.unwrap();
     assert_eq!(turn.control(&reg, ask).await.unwrap()["rules"], first["rules"]);
     finish.await;
+}
+
+#[test]
+fn hybrid_plan_keeps_active_constraints_decisions_anchors_progress_and_guarded_numbers() {
+    let old = "This older detail is useful reference only. ".repeat(60);
+    let standing =
+        "Never modify the file.\n\nTask ledger (latest per task):\nThis marker is part of the standing rules.";
+    let request = "Original user constraints are exact.";
+    let ledger = json!([
+        {"task_id":"active","status":"in_progress","title":"Work","text":"Current edit decision","next_step":"Inspect exact file","evidence":[101]},
+        {"task_id":"decision","status":"done","title":"Decision","text":"Decision: always retain the exact rule","evidence":[102]},
+        {"task_id":"old","status":"done","title":"Done","text":format!("{old}; 17mm→1mm, 14/30 examples"),"evidence":[103]}
+    ]).to_string();
+    let actions = json!([
+        {"seq":201,"name":"run_code","is_error":false,"recorded_progress_excerpt":true,"result":"Exact progress snapshot"},
+        {"seq":202,"name":"run_code","is_error":false,"input":json!({"code":"load('key-099')"}).to_string(),"output":old},
+    ]);
+    let actions_text = actions.to_string();
+    let experience = format!("Experience notes from earlier windows\nE1 {old}\nE2 19mm→1mm");
+    let stored = (0..100).map(|i| (format!("key-{i:03}"), "1".into())).collect();
+    let sections = [request, "tower", "", "Exact disk anchor", &actions_text];
+    let sections = [sections[0], sections[1], &ledger, sections[3], sections[4]];
+    let plain = prepare_prompt(sections, standing, &join_experience(&experience, &stored), None, 1).0;
+    let reader = crate::text_picture::Reader::new("gpt-6.3-astra", None);
+    let (plan, _) = hybrid_plan(&plain, sections, standing, &experience, &stored, &actions, None, 1, reader).unwrap();
+    assert!(plan.matches(&plain));
+    for exact in [
+        request,
+        standing,
+        "Current edit decision",
+        "Inspect exact file",
+        "Decision: always retain the exact rule",
+        "Exact disk anchor",
+        "Exact progress snapshot",
+        "17mm→1mm, 14/30 examples",
+        "19mm→1mm",
+        "key-099",
+        "E1, E2",
+        "103",
+        "202",
+        "ledger_read(stored_keys:",
+    ] {
+        assert!(plan.core.contains(exact), "missing exact text {exact}");
+    }
+    assert!(!plan.core.contains(&old), "historical detail is not repeated as text");
+    assert!(plan.archive.contains(&old));
+    assert!(!plan.archive.contains(standing));
+    assert!(plain.contains(&old)); // canonical prompt remains the original
+    assert_eq!(stored.len(), 100);
+}
+
+#[tokio::test]
+async fn hybrid_native_handoff_records_a_plan_and_never_changes_the_canonical_prompt() {
+    let (_dir, turn, mut reg, finish) = active_window_fixture().await;
+    let standing = "Current rule: keep original, even if another note says archive.";
+    let entry = json!({"task_id":"active","title":"Work","status":"in_progress","text":"Current edit",
+        "next_step":"Inspect next file","standing":standing});
+    turn.execute_tool(&reg, "ledger_append", entry).await.unwrap();
+    for i in 0..8 {
+        turn.event(
+            ACTION,
+            json!({"name":"run_code","input":format!("step {i}; ").repeat(60),
+            "output":format!("historical result {i}; ").repeat(70),"is_error":false}),
+        )
+        .unwrap();
+    }
+    let plain = turn.handoff_prompt(&reg, &[]).await.unwrap();
+    assert!(crate::text_picture::handoff::Plan::load(&turn.store, &turn.session).is_empty());
+    reg.handoff_pictures = Some(crate::text_picture::Reader::new("gpt-6.3-astra", None));
+    let on = turn.handoff_prompt(&reg, &[]).await.unwrap();
+    assert_eq!(plain, on, "canonical note must not be rewritten");
+    let plans = crate::text_picture::handoff::Plan::load(&turn.store, &turn.session);
+    assert!(plans
+        .iter()
+        .any(|plan| plan.matches(&on) && plan.core.contains(standing) && plan.archive.contains("historical result")));
+    assert!(crate::text_picture::handoff::Plan::load(&turn.store, "other-session").is_empty());
+    finish.await;
+}
+
+#[tokio::test]
+async fn hybrid_sdk_handoff_is_opt_in_and_falls_back_without_recovery_catalog() {
+    let (_dir, mut turn, mut reg, finish) = active_window_fixture().await;
+    turn.observe(&json!({"native":"old","request":"m0","tokens":100})).await.unwrap();
+    let entry = json!({"task_id":"active","title":"Work","status":"in_progress","text":"Current edit","next_step":"Inspect next file"});
+    turn.execute_tool(&reg, "ledger_append", entry).await.unwrap();
+    for i in 0..8 {
+        turn.event(
+            ACTION,
+            json!({"name":"run_code","input":format!("step {i}; ").repeat(60),
+            "output":format!("historical result {i}; ").repeat(70),"is_error":false}),
+        )
+        .unwrap();
+    }
+    let plain = turn.control(&reg, json!({"op":"prepare","native":"old"})).await.unwrap();
+    assert_eq!(plain["pictures"], json!([]));
+    reg.handoff_pictures = Some(crate::text_picture::Reader::new("claude-opus-5-6", None));
+    let missing = turn.control(&reg, json!({"op":"prepare","native":"old"})).await.unwrap();
+    assert_eq!(missing["prompt"], plain["prompt"]);
+    assert_eq!(missing["pictures"], plain["pictures"]);
+    let mut tools = definitions(false);
+    add_stored_lookup(&mut tools, "inputSchema");
+    turn.catalog = reg.pin(tools).id;
+    let drawn = turn.control(&reg, json!({"op":"prepare","native":"old"})).await.unwrap();
+    assert!(drawn["pictures"].as_array().unwrap().iter().any(|value| value["type"] == "image"), "{drawn}");
+    let prompt = drawn["prompt"].as_str().unwrap();
+    assert!(prompt.contains("Inspect next file"));
+    assert!(prompt.contains("Historical archive in the pictures"));
+    assert!(!prompt.contains("historical result 3"));
+    finish.await;
+}
+
+#[test]
+fn stored_key_discovery_is_exact_paginated_and_session_scoped() {
+    let (_dir, turn) = fixture();
+    turn.store
+        .write_with(|tx, _| {
+            for i in 0..95 {
+                harness_store::stored_values::set(tx, "s", &format!("prefix-{i:03}"), Some("42"))?;
+            }
+            harness_store::stored_values::set(tx, "s", "Prefix-000", Some("not this case"))?;
+            harness_store::stored_values::set(tx, "other", "prefix-secret", Some("not this session"))
+        })
+        .unwrap();
+    let first = read_ledger(&turn.store, "s", &json!({"stored_keys":"prefix-"}), false).unwrap();
+    assert_eq!(first["keys"].as_array().unwrap().len(), 80);
+    assert_eq!(first["next_after"], "prefix-079");
+    let second =
+        read_ledger(&turn.store, "s", &json!({"stored_keys":"prefix-","stored_after":first["next_after"]}), false)
+            .unwrap();
+    assert_eq!(second["keys"].as_array().unwrap().len(), 15);
+    assert!(second["next_after"].is_null());
+    assert!(!second.to_string().contains("secret"));
+    let all = turn.store.read_with(|db| harness_store::stored_values::get(db, "s")).unwrap();
+    assert_eq!(all.len(), 96);
+    assert_eq!(all["prefix-094"], "42");
 }

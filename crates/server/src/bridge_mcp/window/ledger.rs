@@ -142,6 +142,29 @@ pub(super) fn read_ledger(
 ) -> Result<Value, String> {
     // A model with a strict schema fills the fields it does not use with "".
     let given = |field: &str| input[field].as_str().filter(|text| !text.trim().is_empty());
+    // Additive read-only lookup used by compact handoffs. It returns only the
+    // current session's exact key names, in stable lexical order, never values or guessed aliases.
+    if let Some(query) = given("stored_keys") {
+        let values =
+            store.read_with(|db| harness_store::stored_values::get(db, session)).map_err(|error| error.to_string())?;
+        let after = input["stored_after"].as_str();
+        let eligible = values
+            .keys()
+            .filter(|key| (query == "*" || key.contains(query)) && after.is_none_or(|after| key.as_str() > after));
+        let mut keys = Vec::new();
+        let mut bytes = 0;
+        let mut more = false;
+        for key in eligible {
+            if keys.len() >= 80 || (!keys.is_empty() && bytes + key.len() > 6000) {
+                more = true;
+                break;
+            }
+            bytes += key.len();
+            keys.push(key);
+        }
+        let next = if more { keys.last().copied() } else { None };
+        return Ok(json!({"keys":keys,"next_after":next}));
+    }
     let notes = || experience::Pool::of(store, session, numbered_experience);
     if let Some(words) = given("experience").filter(|_| numbered_experience) {
         return Ok(notes()?.search(words));

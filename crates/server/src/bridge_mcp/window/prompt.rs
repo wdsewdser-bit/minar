@@ -229,6 +229,220 @@ pub(super) fn stored_section(values: &harness_store::stored_values::StoredValues
     section
 }
 
+/// Exactly the original text layout when handoff compression is off.
+pub(super) fn join_experience(experience: &str, stored: &harness_store::stored_values::StoredValues) -> String {
+    let stored = stored_section(stored);
+    if experience.is_empty() || stored.is_empty() {
+        format!("{experience}{stored}")
+    } else {
+        format!("{experience}\n\n{stored}")
+    }
+}
+
+/// The exact stored-key lookup is through the session's ledger_read tool; no name or value is forgotten.
+/// Prefer keys mentioned in the latest action inputs, then deterministic alphabetical order.
+fn stored_index(values: &harness_store::stored_values::StoredValues, actions: &Value) -> String {
+    const MAX_KEYS: usize = 80;
+    if values.len() <= MAX_KEYS || values.keys().any(|key| key.len() > 1024) {
+        return stored_section(values);
+    }
+    let mut chosen = harness_store::stored_values::StoredValues::new();
+    for action in actions.as_array().into_iter().flatten().rev() {
+        let Some(input) = action["input"].as_str() else { continue };
+        let input: Value = match serde_json::from_str(input) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let Some(code) = input["code"].as_str() else { continue };
+        for (key, value) in values {
+            if chosen.len() == MAX_KEYS {
+                break;
+            }
+            let double = json!(key).to_string();
+            let single = (!key.contains(['\'', '\\', '\n', '\r'])).then(|| format!("'{key}'"));
+            if code.contains(&double) || single.as_ref().is_some_and(|word| code.contains(word)) {
+                chosen.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    for (key, value) in values {
+        if chosen.len() >= MAX_KEYS {
+            break;
+        }
+        chosen.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+    format!(
+        "{}\n({} other stored key names are not shown. Every key and value is unchanged. To find exact names call ledger_read(stored_keys:\"literal substring\"); use stored_keys:\"*\" to list all, and pass stored_after:next_after for the next page. Select the exact returned name for load(key); no approximate binding.)",
+        stored_section(&chosen), values.len() - chosen.len(),
+    )
+}
+
+/// Keep clauses with potentially ambiguous numeric fractions or changes word for word, with their record IDs.
+fn numeric_guards(record: &str, text: &str, guards: &mut Vec<String>) {
+    static RISK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[0-9]\s*(?:/|→|⇒)\s*[0-9]|[0-9]\s*(?:mm|px|MB|ms|s|%|处|帧|片)?\s*(?:→|⇒|->)\s*[0-9]")
+            .expect("numeric handoff pattern")
+    });
+    for clause in text.split_inclusive(['。', '；', ';', '\n']) {
+        if RISK.is_match(clause) {
+            guards.push(format!("{record}: {}", clause.trim_end_matches('\n')));
+        }
+    }
+}
+
+/// Archive only sections identified by their trusted structured sources at assembly. All other sections remain text.
+/// Unknown ledger shape, failed render, or an expensive picture sends the original packet instead.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn hybrid_plan(
+    original: &str,
+    sections: [&str; 5],
+    standing: &str,
+    experience: &str,
+    stored: &harness_store::stored_values::StoredValues,
+    actions_for_keys: &Value,
+    history: Option<&str>,
+    switch_mode: u8,
+    reader: crate::text_picture::Reader,
+) -> Option<(crate::text_picture::handoff::Plan, Option<BridgeFirstRequestMetrics>)> {
+    let [request, tower, ledger, anchors, actions] = sections;
+    let mut parser = serde_json::Deserializer::from_str(ledger).into_iter::<Vec<Value>>();
+    let mut entries = parser.next()?.ok()?;
+    // Mistake notes, where present, are a separate exact section after the ledger array.
+    let tail = &ledger[parser.byte_offset()..];
+    let mut archive = String::new();
+    let mut guards = Vec::new();
+
+    for entry in &mut entries {
+        if !matches!(entry["status"].as_str(), Some("done" | "superseded")) {
+            continue;
+        }
+        let id = entry["task_id"].as_str()?.to_owned();
+        let Some(text) = entry["text"].as_str() else { continue };
+        // Decisions can bind current work even after the task closed. Do not paint them.
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("decision:") || text.contains("决定") || text.contains("决策") {
+            continue;
+        }
+        archive.push_str(&format!("\n\nClosed task {id:?} (historical detail):\n{text}"));
+        numeric_guards(&format!("Task {id:?}"), text, &mut guards);
+        entry["text"] = json!("(historical detail in archive; exact original via ledger_read with this task_id)");
+    }
+    let kept_ledger = serde_json::to_string(&entries).ok()? + tail;
+
+    let mut kept_experience = String::new();
+    if !experience.is_empty() {
+        let ids: Vec<_> = experience
+            .lines()
+            .filter_map(|line| {
+                let (id, _) = line.split_once(' ')?;
+                id.strip_prefix('E')
+                    .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))?;
+                Some(id)
+            })
+            .collect();
+        if ids.is_empty() {
+            // An unfamiliar format is not evidence that a section can safely be removed.
+            kept_experience.push_str(experience);
+        } else {
+            archive.push_str(&format!(
+                "\n\nNumbered experience (historical; check whether each note still fits):\n{experience}"
+            ));
+            let mut record = "Experience".to_owned();
+            for line in experience.lines() {
+                if let Some((id, _)) = line.split_once(' ').filter(|(id, _)| ids.contains(id)) {
+                    record = id.to_owned();
+                }
+                numeric_guards(&record, line, &mut guards);
+            }
+            kept_experience.push_str(&format!(
+                "Numbered experience in the archive (historical; check whether it still fits; exact notes via ledger_read(experience:\"E<number>\")). IDs: {}.",
+                ids.join(", ")
+            ));
+            if let Some(hidden) =
+                experience.lines().last().filter(|line| line.starts_with('(') && line.contains("more not shown"))
+            {
+                kept_experience.push('\n');
+                kept_experience.push_str(hidden);
+            }
+        }
+    }
+    let stored = stored_index(stored, actions_for_keys);
+    if !stored.is_empty() {
+        if !kept_experience.is_empty() {
+            kept_experience.push_str("\n\n");
+        }
+        kept_experience.push_str(&stored);
+    }
+
+    let kept_actions = if let Ok(records) = serde_json::from_str::<Vec<Value>>(actions) {
+        let mut index = Vec::new();
+        for record in records {
+            let seq = record["seq"].as_u64()?;
+            if record["recorded_progress_excerpt"] == true {
+                index.push(record);
+                continue;
+            }
+            archive.push_str(&format!("\n\nCompleted action [#{seq}] (historical; do not replay):\n{record}"));
+            // Input/result are JSON strings in the bridge history. Guard their decoded clauses.
+            for field in ["input", "result", "output"] {
+                if let Some(value) = record[field].as_str() {
+                    numeric_guards(&format!("Action [#{seq}] {field}"), value, &mut guards);
+                }
+            }
+            index.push(json!({"seq":seq,"name":record["name"],"is_error":record["is_error"],"detail":"historical archive; exact via history.read"}));
+        }
+        serde_json::to_string(&index).ok()?
+    } else {
+        // The Claude bridge may already have drawn these in its overview. Its progress snapshot
+        // and ambiguous comparisons still remain exact in the new plan even in that case.
+        for record in actions_for_keys.as_array().into_iter().flatten() {
+            if record["recorded_progress_excerpt"] == true {
+                continue;
+            }
+            let seq = record["seq"].as_u64()?;
+            for field in ["input", "result", "output"] {
+                if let Some(value) = record[field].as_str() {
+                    numeric_guards(&format!("Action [#{seq}] {field}"), value, &mut guards);
+                }
+            }
+        }
+        let progress: Vec<_> = actions_for_keys
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|record| record["recorded_progress_excerpt"] == true)
+            .cloned()
+            .collect();
+        if progress.is_empty() {
+            actions.to_owned()
+        } else {
+            format!("{actions}\nExact progress: {}", json!(progress))
+        }
+    };
+
+    if !guards.is_empty() {
+        kept_experience.push_str("\n\nExact archival numeric clauses (historical reference only):\n");
+        // Dedup exact repeats, keeping their traversal order.
+        let mut seen = std::collections::HashSet::new();
+        for guard in guards.into_iter().filter(|guard| seen.insert(guard.clone())) {
+            kept_experience.push_str(&guard);
+            kept_experience.push('\n');
+        }
+    }
+    let (core, metrics) = prepare_prompt(
+        [request, tower, &kept_ledger, anchors, &kept_actions],
+        standing,
+        &kept_experience,
+        history,
+        switch_mode,
+    );
+    // Do not lose a recent action index due to a full handoff budget.
+    if metrics.as_ref()?.actions_bytes != (HANDOFF_PROMPT.actions.len() + kept_actions.len()) as u64 {
+        return None;
+    }
+    Some((crate::text_picture::handoff::Plan::new(original, core, archive, reader)?, metrics))
+}
+
 // Count sections at assembly, never find delimiters in user- or model-provided strings.
 pub(super) fn prepare_prompt(
     sections: [&str; 5],

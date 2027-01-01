@@ -471,7 +471,12 @@ export function FeaturesSection(props: FeaturesSectionProps) {
       </Show>
       <FeatureCard category="experimental" query={props.query}>
         <FlagRows {...props} category="experimental" />
-        <Show when={props.features.current().text_pictures && showsRow(props.query, "text_picture_models")}>
+        <Show
+          when={
+            (props.features.current().text_pictures || props.features.current().handoff_pictures) &&
+            showsRow(props.query, "text_picture_models")
+          }
+        >
           <PictureModels features={props.features} models={props.models} />
         </Show>
       </FeatureCard>

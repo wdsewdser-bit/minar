@@ -90,12 +90,12 @@ test("every section shows its cards", () => {
       `${flag.key} is explained`,
     );
 
-  const withPictures = (text_pictures: boolean) =>
+  const withPictures = (text_pictures: boolean, handoff_pictures = false) =>
     htmlOf(() =>
       Settings({
         ...baseProps,
         section: "advanced",
-        features: { ...PRESET_FEATURES.ultra_saver, text_pictures },
+        features: { ...PRESET_FEATURES.ultra_saver, text_pictures, handoff_pictures },
         availableModels: [
           { provider_id: "claude-bridge", model_id: "claude-haiku-5-5[1m]", supports_vision: true },
           { provider_id: "other", model_id: "some-model", supports_vision: true },
@@ -105,6 +105,11 @@ test("every section shows its cards", () => {
       }),
     );
   assert.ok(!withPictures(false).includes("Models that get pictures"), "asked only when pictures are on");
+  assert.ok(
+    withPictures(false, true).includes("Models that get pictures"),
+    "handoff pictures can be enabled independently",
+  );
+  assert.ok(withPictures(false).includes("Compress context handoffs"));
   assert.ok(!withPictures(false).includes("Own programs as pictures"), "offered only when pictures are on");
   assert.ok(withPictures(true).includes("Own programs as pictures"));
   const boxes = withPictures(true).match(/<input[^>]*type="checkbox"[^>]*>[^<]*/g) ?? [];

@@ -588,6 +588,9 @@ export const settings = {
   "The chosen models get large results and the overview of a new window as pictures, on every channel that takes images. A picture costs Claude less than half of the text, and GPT about two thirds. What is easy to misread goes along as text.":
     "所选模型在每个能收图的通道上，都以图片收到大段结果和新窗口的概要。Claude 看图的花费不到文字的一半，GPT 约为三分之二；容易看错的部分仍附文字。",
   "Models that get pictures": "使用图片的模型",
+  "Compress context handoffs": "压缩上下文交接包",
+  "Takes effect at the next window. Selected vision models get historical task details as pictures when cheaper. Current tasks, rules and exact file anchors stay text. Original records remain available; unsupported or uneconomical pictures fall back to text.":
+    "在换窗时，选定的视觉模型可以更低成本的图片读取历史任务详情，当前任务、规则和精确文件锚点仍为文本。原始记录仍可读取，不支持或不省的图片会退回文本。",
   "Own programs as pictures": "写过的程序也画成图片",
   "With large texts as pictures, the long programs that the chosen models write are also drawn, above what they printed, before the next request reads them. On a Claude subscription this needs the context window to change within a turn.":
     "开启“大段文字画成图片”后，所选模型写的长程序也会在下一次请求读到它之前画成图片，放在运行输出的上方。Claude 订阅通道还需要开启轮内换窗。",

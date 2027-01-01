@@ -169,6 +169,11 @@ async fn a_large_result_goes_as_pictures_only_where_the_model_reads_them() {
     assert_eq!(blocks[3]["text"], "[run_code] return: 7", "what the host says stays text");
 
     assert_eq!(types(&content("history", result.clone()).await), ["text"], "the exact words");
+    assert_eq!(
+        types(&content("ledger_read", result.clone()).await),
+        ["text"],
+        "exact stored key listing is never drawn"
+    );
     assert_eq!(types(&content("run_code", ToolExecResult { is_error: true, ..result }).await), ["text"]);
 }
 

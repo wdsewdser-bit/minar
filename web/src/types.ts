@@ -50,6 +50,7 @@ export interface HarnessFeatures {
   /** By model. The server chooses for a model that is not in it. */
   text_picture_styles: Record<string, PictureStyle>;
   program_pictures: boolean;
+  handoff_pictures: boolean;
   image_ttl_turns: number;
   handoff_soft_remind_percent: number | null;
   handoff_force_percent: number | null;

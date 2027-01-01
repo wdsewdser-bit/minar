@@ -163,6 +163,9 @@ pub struct HarnessFeatures {
     /// before the next request reads them (experimental, default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_program_pictures")]
     pub program_pictures: bool,
+    /// Optional hybrid handoff: preserve current task data as exact text; archive older material as pictures.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub handoff_pictures: bool,
     /// Enable Tier 2 compile/typecheck silent preflight (requires enable_silent_preflight, default off).
     #[serde(default)]
     pub enable_tier2_preflight: bool,
@@ -214,6 +217,7 @@ impl HarnessFeatures {
             text_picture_models: default_text_picture_models(),
             text_picture_styles: BTreeMap::new(),
             program_pictures: false,
+            handoff_pictures: false,
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
             handoff_soft_remind_percent: None,
@@ -256,6 +260,7 @@ impl HarnessFeatures {
             text_picture_models: default_text_picture_models(),
             text_picture_styles: BTreeMap::new(),
             program_pictures: false,
+            handoff_pictures: false,
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
             handoff_soft_remind_percent: None,
@@ -298,6 +303,7 @@ impl HarnessFeatures {
             text_picture_models: default_text_picture_models(),
             text_picture_styles: BTreeMap::new(),
             program_pictures: false,
+            handoff_pictures: false,
             enable_tier2_preflight: false,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
             handoff_soft_remind_percent: None,
@@ -351,7 +357,17 @@ impl HarnessFeatures {
     /// Whether a model gets large texts as pictures. The names of a model with a larger window (`[1m]`) and of a dated
     /// release are names of the same model.
     pub fn sends_pictures_to(&self, model: &str) -> bool {
-        self.text_pictures && self.text_picture_models.iter().any(|chosen| base_model(chosen) == base_model(model))
+        self.text_pictures && self.picture_model_selected(model)
+    }
+
+    /// The selected models can use the independent handoff picture option.
+    pub fn sends_handoff_pictures_to(&self, model: &str) -> bool {
+        self.handoff_pictures && self.picture_model_selected(model)
+    }
+
+    /// Selection without any individual picture feature switch.
+    pub fn picture_model_selected(&self, model: &str) -> bool {
+        self.text_picture_models.iter().any(|chosen| base_model(chosen) == base_model(model))
     }
 
     /// The style that the user chose for the pictures of a model.

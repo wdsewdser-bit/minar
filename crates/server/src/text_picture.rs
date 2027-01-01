@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 use harness_types::features::PictureStyle;
 use regex::Regex;
 
+pub(crate) mod handoff;
 pub(crate) mod request;
 mod starts;
 
@@ -72,7 +73,7 @@ const GAP: usize = 6;
 
 /// How a model counts what it reads. For the texts it is what a character of each kind costs, measured on the files of
 /// this repository; for the pictures it is what the providers document.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Billing {
     Claude,
     Gpt,
@@ -157,7 +158,7 @@ impl Billing {
 }
 
 /// A model that gets texts as pictures: how it counts them, and how they are drawn for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Reader {
     billing: Billing,
     style: PictureStyle,
