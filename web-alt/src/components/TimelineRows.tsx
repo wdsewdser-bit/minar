@@ -448,6 +448,11 @@ function ToolGroupSegmentView(props: {
   readonly onOpenSubagent?: (childId: string) => void
 }): JSX.Element {
   const open = (): boolean => props.store.isFoldOpen(props.seg.foldKey)
+  // Metric and tool-state refreshes create new view models, but their
+  // children are the same operations. A remount replays the disclosure's
+  // fade-in animation and discards the reader's selection.
+  const groupKeys = createMemo(() => props.seg.items.map(child => child.key))
+  const groupByKey = createMemo(() => new Map(props.seg.items.map(child => [child.key, child])))
   const label = (): string => {
     const s = props.seg
     if (s.runningCount > 0) return bi(`Running ${s.totalCount} operations`,`正在执行 ${s.totalCount} 项操作`)
@@ -479,21 +484,18 @@ function ToolGroupSegmentView(props: {
 
       <Show when={open()}>
         <div class="mt-1 mb-1 ml-2.5 flex flex-col gap-0.5 border-l border-line pl-2.5">
-          <For each={props.seg.items}>
-            {(child) =>
-              child.kind === 'reasoning' ? (
-                <ReasoningSegmentView seg={child} store={props.store} />
-              ) : (
-                <ToolRowView
-                  tool={child.tool}
-                  foldKey={child.foldKey}
+          <For each={groupKeys()}>
+            {(key) => (
+              <Show when={groupByKey().get(key)}>
+                {(child) => <TurnSegmentView
+                  seg={child()}
                   store={props.store}
                   onLoadDeferredTool={props.onLoadDeferredTool}
                   onSkipPrefetch={props.onSkipPrefetch}
                   onOpenSubagent={props.onOpenSubagent}
-                />
-              )
-            }
+                />}
+              </Show>
+            )}
           </For>
         </div>
       </Show>
@@ -787,6 +789,8 @@ function TurnRowView(props: {
   })
   const segmentKeys = createMemo(() => renderedSegments().map(s => s.key))
   const segmentByKey = createMemo(() => new Map(renderedSegments().map(s => [s.key, s])))
+  const preparationKeys = createMemo(() => props.row.preparation.map(tool => tool.callId))
+  const preparationByKey = createMemo(() => new Map(props.row.preparation.map(tool => [tool.callId, tool])))
 
   const copyableText = createMemo(() => {
     const parts: string[] = []
@@ -855,16 +859,18 @@ function TurnRowView(props: {
 
       <Show when={props.row.preparation.length > 0}>
         <div class="flex flex-col gap-0.5">
-          <For each={props.row.preparation}>
-            {(tool) => (
-              <ToolRowView
-                tool={tool}
-                foldKey={`prep:${tool.callId}`}
-                store={props.store}
-                onLoadDeferredTool={props.onLoadDeferredTool}
-                onSkipPrefetch={props.onSkipPrefetch}
-                onOpenSubagent={props.onOpenSubagent}
-              />
+          <For each={preparationKeys()}>
+            {(key) => (
+              <Show when={preparationByKey().get(key)}>
+                {(tool) => <ToolRowView
+                  tool={tool()}
+                  foldKey={`prep:${key}`}
+                  store={props.store}
+                  onLoadDeferredTool={props.onLoadDeferredTool}
+                  onSkipPrefetch={props.onSkipPrefetch}
+                  onOpenSubagent={props.onOpenSubagent}
+                />}
+              </Show>
             )}
           </For>
         </div>

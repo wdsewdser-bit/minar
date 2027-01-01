@@ -970,6 +970,7 @@ async function exerciseConversationAndInspector(cdp, workspaceDir, interruptStat
   await cdp.fillSelector('[data-testid="composer-input"]', 'directory background finish test')
   await cdp.clickSelector('[data-testid="composer-send-btn"]')
   await cdp.waitFor(`document.querySelector('${originalSelector}')?.dataset.running==='true'`,15000,'original row running')
+  await cdp.evalJs(`window.backgroundRowBefore=document.querySelector('${originalSelector}')`)
   await cdp.clickSelector('[data-testid="new-session-btn"]')
   await cdp.waitFor(`Boolean(document.querySelector('[data-testid="create-session-dialog"]'))`,10000,'second session dialog')
   await cdp.fillSelector('[data-testid="new-session-title"]', 'Background directory regression')
@@ -980,6 +981,7 @@ async function exerciseConversationAndInspector(cdp, workspaceDir, interruptStat
   assert.equal(await cdp.evalJs(`document.querySelector('${originalSelector}')?.dataset.running`),'true','leave the first session while it is still running')
   await cdp.waitFor(`document.querySelector('${originalSelector}')?.dataset.running==='false'`,20000,'background completion refreshes sidebar without opening the session')
   assert.equal(await cdp.evalJs("document.querySelector('[data-testid^=session-row-][aria-current=page]').dataset.testid"),otherRow)
+  assert.equal(await cdp.evalJs(`document.querySelector('${originalSelector}')===window.backgroundRowBefore`),true,'unchanged sidebar row must not remount during refresh/reordering')
   await cdp.clickSelector(originalSelector)
   console.log('[e2e] Verified closed-view session status follows background completion without selection')
 }

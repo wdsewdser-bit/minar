@@ -372,8 +372,14 @@ try{
    assert.ok(Math.abs(frame.height-start.height)<=2,JSON.stringify(frame))
    assert.ok(Math.abs(frame.gap)<5,JSON.stringify(frame))
   }
+  // A user opens a fold while following the latest message. Its header
+  // must stay where they clicked while the disclosure grows, not jump up
+  // as the bottom-following or virtualizer correction moves the viewport.
+  const beforeFold=await cdp.evalJs(`document.querySelector('${fold} button').getBoundingClientRect().top`)
   await cdp.evalJs(`document.querySelector('${fold} button').click()`)
   await sleep(150)
+  const afterFold=await cdp.evalJs(`document.querySelector('${fold} button').getBoundingClientRect().top`)
+  assert.ok(Math.abs(afterFold-beforeFold)<=3,'disclosure moved clicked header '+JSON.stringify({width,beforeFold,afterFold}))
   assert.ok(await cdp.evalJs(`document.querySelector('${fold} button').getAttribute('aria-expanded')==='true'`))
   await cdp.evalJs("window.streamMock.snapshot('Final thought.',99)")
   await sleep(100)
@@ -454,6 +460,27 @@ try{
    assert.equal(failure.userOutcome,kind==='placeholder',JSON.stringify(failure))
    if(kind==='partial')assert.equal(failure.partial,true,JSON.stringify(failure))
   }
+  await cdp.evalJs("window.streamMock.groupedTurn()")
+  const groupButton='[data-testid=turn-row-u-group] button[aria-expanded]'
+  await cdp.waitFor(`Boolean(document.querySelector('${groupButton}'))`,4000,'grouped tools')
+  await cdp.evalJs(`document.querySelector('${groupButton}').click()`)
+  await cdp.waitFor("Boolean(document.querySelector('[data-testid=tool-row-group-child]'))",4000,'expanded grouped tools')
+  await cdp.evalJs(`(() => {
+    window.groupReadBefore=document.querySelector('[data-testid=tool-row-group-read]');
+    window.groupChildBefore=document.querySelector('[data-testid=tool-row-group-child]');
+    window.groupChildBefore.querySelector('button').click();
+    window.groupBodyBefore=window.groupChildBefore.querySelector('.ui-disclosure-in');
+  })()`)
+  await cdp.evalJs("window.streamMock.updateGroupedTool()")
+  await sleep(180)
+  const groupUpdate=await cdp.evalJs(`(() => {
+    const first=document.querySelector('[data-testid=tool-row-group-read]');
+    const child=document.querySelector('[data-testid=tool-row-group-child]');
+    return {first: first===window.groupReadBefore, child: child===window.groupChildBefore,
+      body: child?.querySelector('.ui-disclosure-in')===window.groupBodyBefore, output:child?.innerText};
+  })()`)
+  assert.ok(groupUpdate.first && groupUpdate.child && groupUpdate.body && groupUpdate.output?.includes('Child finished'),
+    'Expanded tool group remounted on refresh: '+JSON.stringify(groupUpdate))
   console.log('streaming regression verified at',width)
  }
  assert.deepEqual(errors,[])

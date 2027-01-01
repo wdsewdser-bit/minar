@@ -52,7 +52,19 @@ function failedTurn(kind:string) {
  event('message.finalized',{message_id:assistant,role:'assistant',text,complete:false,finish:'partial'},run)
  event('run.finished',{status:'failed',reason:'protocol error: Request blocked. (invalid_request_error) '+kind},run)
 }
-Object.assign(window,{streamMock:{snapshot,commit,failedTurn,tool(){
+function groupedTurn(){
+ const run='r-group'
+ event('input.enqueued',{input_id:'i-group',message_id:'u-group',text:'Grouped tools'},run)
+ event('run.started',{input_ids:['i-group'],model:'mock'},run)
+ event('message.finalized',{message_id:'u-group',role:'user',text:'Grouped tools'},run)
+ event('tool.state',{call_id:'group-read',name:'read',state:'completed',output:'First tool output'},run)
+ event('message.part',{message_id:'a-group',kind:'reasoning',text:'Checking the results.'},run)
+ event('tool.state',{call_id:'group-child',name:'subagent',state:'running',rationale:'Synthetic child agent'},run)
+}
+function updateGroupedTool(){
+ event('tool.state',{call_id:'group-child',name:'subagent',state:'completed',output:'Child finished'},'r-group')
+}
+Object.assign(window,{streamMock:{snapshot,commit,failedTurn,groupedTurn,updateGroupedTool,tool(){
  event('tool.state',{call_id:'mock-tool',name:'read',state:'completed',output:'Synthetic result'},'r-live')
 },finish(){
  event('message.finalized',{message_id:'a-live',role:'assistant',text:'Done',reasoning},'r-live')

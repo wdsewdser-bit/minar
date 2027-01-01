@@ -742,6 +742,11 @@ export function Sidebar(props: SidebarProps): JSX.Element {
     return groupSessionMetas(metas, groupMode())
   })
 
+  // Refreshes rebuild display descriptions, not the actual conversations.
+  // Preserve DOM and focus by session ID rather than object identity.
+  const visibleActiveIds = createMemo(() => visibleActiveRows().map(row => row.sessionId))
+  const visibleRowById = createMemo(() => new Map(visibleActiveRows().map(row => [row.sessionId, row])))
+
   const archivedCount = createMemo(() => props.controller.store.archivedSessionIds().length)
 
   const visibleArchivedIds = createMemo<readonly string[]>(() => {
@@ -990,28 +995,31 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                 fallback={<EmptyNote label={emptyListLabel()} class="py-4" />}
               >
                 <div class="flex flex-col gap-0.5">
-                  <For each={visibleActiveRows()}>
-                    {(row, index) => (
-                      <div class="flex flex-col gap-0.5">
-                        <Show when={row.groupHeader !== null}>
-                          <div
-                            class={`truncate px-2 pb-0.5 text-[11px] font-medium text-muted ${
-                              index() === 0 ? 'pt-1' : 'pt-3'
-                            }`}
-                          >
-                            {row.groupHeader}
-                          </div>
-                        </Show>
-                        <SessionRowItem
-                          sessionId={row.sessionId}
-                          controller={props.controller}
-                          showProject={row.showProject}
-                          onClose={props.onClose}
-                          onRenameSession={props.onRenameSession}
-                          onDeleteSession={props.onDeleteSession}
-                        />
-                      </div>
-                    )}
+                  <For each={visibleActiveIds()}>
+                    {(sid, index) => {
+                      const row = () => visibleRowById().get(sid)
+                      return (
+                        <div class="flex flex-col gap-0.5">
+                          <Show when={row()?.groupHeader != null}>
+                            <div
+                              class={`truncate px-2 pb-0.5 text-[11px] font-medium text-muted ${
+                                index() === 0 ? 'pt-1' : 'pt-3'
+                              }`}
+                            >
+                              {row()?.groupHeader}
+                            </div>
+                          </Show>
+                          <SessionRowItem
+                            sessionId={sid}
+                            controller={props.controller}
+                            showProject={row()?.showProject ?? false}
+                            onClose={props.onClose}
+                            onRenameSession={props.onRenameSession}
+                            onDeleteSession={props.onDeleteSession}
+                          />
+                        </div>
+                      )
+                    }}
                   </For>
                 </div>
               </Show>

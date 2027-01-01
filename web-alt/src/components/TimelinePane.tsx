@@ -1,7 +1,7 @@
 import { bi } from '../theme/i18n.ts'
 import { timelineNoticeText } from './timelineNotice.ts'
 import { createVirtualizer } from '@tanstack/solid-virtual'
-import { createEffect, createMemo, createSignal, For, type JSX, onCleanup, Show } from 'solid-js'
+import { createEffect, createMemo, createSignal, For, type JSX, onCleanup, onMount, Show } from 'solid-js'
 import type { MinarController } from '../kernel/store.ts'
 import { createTimelineModel, type TimelineRow } from '../kernel/timelineModel.ts'
 import { Icon } from './Icon.tsx'
@@ -182,7 +182,19 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
   let lastScrollTop = 0
   let userScrollUntil = 0
   let draggingScrollbar = false
-  const markUserScroll = () => { userScrollUntil = performance.now() + 500 }
+  // Opening a disclosure is a deliberate reading action even at the bottom.
+  // Do not let the next resize or scroll event yank the clicked header away.
+  let readingDisclosure = false
+  const markUserScroll = () => { readingDisclosure = false; userScrollUntil = performance.now() + 500 }
+  const onDisclosureClick = (event: MouseEvent) => {
+    if (!(event.target instanceof Element) || !event.target.closest('button[aria-expanded]')) return
+    readingDisclosure = true
+    setFollowing(false)
+  }
+  onMount(() => {
+    scrollEl?.addEventListener('click', onDisclosureClick, true)
+    onCleanup(() => scrollEl?.removeEventListener('click', onDisclosureClick, true))
+  })
   const stopDrag = () => { draggingScrollbar = false }
   if (typeof window !== 'undefined') {
     window.addEventListener('pointerup', stopDrag)
@@ -216,7 +228,15 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
   // The virtualizer may compensate resized rows above the viewport. At the
   // bottom only our follow-to-bottom logic owns the scroll position.
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) =>
-    !following() && item.start < (instance.scrollOffset ?? 0)
+    !following() && item.end <= (instance.scrollOffset ?? 0)
+
+  // Use stable row IDs rather than virtualizer objects (which are indexed
+  // by position). A directory replay, insertion or remeasurement can change
+  // their identity without changing the message.
+  const rowIndices = createMemo(() => new Map(itemKeys().map((key, index) => [key, index])))
+  const visibleKeys = createMemo(() => virtualizer.getVirtualItems().map(item => itemKeys()[item.index]).filter((key): key is string => key !== undefined))
+  const topSpace = () => virtualizer.getVirtualItems()[0]?.start ?? 0
+  const bottomSpace = () => Math.max(0, virtualizer.getTotalSize() - (virtualizer.getVirtualItems().at(-1)?.end ?? 0))
 
   // Coalesced auto-follow bottom on new rows or ResizeObserver-driven height changes (zero polling).
   let scrollRafId: number | null = null
@@ -286,6 +306,7 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
   })
 
   const jumpToBottom = (): void => {
+    readingDisclosure = false
     setFollowing(true)
     if (scrollEl) {
       scrollEl.scrollTop = scrollEl.scrollHeight
@@ -394,11 +415,11 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
           const distanceFromBottom = el.scrollHeight - (el.scrollTop + el.clientHeight)
           const movedUp = el.scrollTop < lastScrollTop - 1
           lastScrollTop = el.scrollTop
-          if (distanceFromBottom <= 56) setFollowing(true)
+          if (distanceFromBottom <= 56 && !readingDisclosure) setFollowing(true)
           else if (movedUp && (draggingScrollbar || performance.now() < userScrollUntil)) setFollowing(false)
           else if (following()) scheduleScrollBottom()
         }}
-        style={{ 'overflow-anchor': 'none' }}
+        style={{ 'overflow-anchor': 'none', 'scrollbar-gutter': 'stable' }}
         class="min-h-0 flex-1 overflow-y-auto pt-3 pb-5"
       >
         <Show when={props.hasOlderHistory()}>
@@ -423,31 +444,28 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
           </div>
         </Show>
 
-        <div
-          style={{
-            height: `${virtualizer.getTotalSize()}px`,
-            width: '100%',
-            position: 'relative',
-          }}
-        >
-          {/* Translate the contiguous visible range as one block. Normal-flow
-              rows cannot overlap while ResizeObserver updates their heights. */}
-          <div style={{
-            position: 'absolute',
-            top: 0,
-            left: 0,
-            width: '100%',
-            transform: `translateY(${virtualizer.getVirtualItems()[0]?.start ?? 0}px)`,
-          }}>
-          <For each={virtualizer.getVirtualItems()}>
-            {(vItem) => {
-              const row = (): TimelineRow | undefined => props.rows()[vItem.index]
+        <div style={{ width: '100%', 'padding-top': `${topSpace()}px`, 'padding-bottom': `${bottomSpace()}px` }}>
+          {/* In-flow spacers avoid compositing the entire text range on a
+              changing translateY and keep adjacent rows contiguous. */}
+          <For each={visibleKeys()}>
+            {(id) => {
+              const index = () => rowIndices().get(id)
+              const row = (): TimelineRow | undefined => {
+                const i = index()
+                return i === undefined ? undefined : props.rows()[i]
+              }
+              let rowEl: HTMLDivElement | undefined
+              createEffect(() => {
+                const i = index()
+                if (i !== undefined && rowEl) virtualizer.measureElement(rowEl)
+              })
               return (
-                <Show when={row()?.id} keyed>
-                  {(_id) => (
+                <Show when={row()}>
+                  {(_row) => (
                     <div
-                      data-index={vItem.index}
+                      data-index={index()}
                       ref={(el) => {
+                        rowEl = el
                         virtualizer.measureElement(el)
                       }}
                       style={{
@@ -510,7 +528,6 @@ function VirtualizedTimeline(props: VirtualizedTimelineProps): JSX.Element {
               )
             }}
           </For>
-          </div>
         </div>
 
         <Show when={props.sessionNotices().length > 0}>
