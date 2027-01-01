@@ -44,7 +44,7 @@ export const transcript = (t, rows) => {
  * `said` the lines of the answer. It took `thinking` tokens of thought.
  */
 export async function runBatch(t, options) {
-  const { handoff = {}, reply, rows = [OTHER], recorded = true, steer = false } = options;
+  const { handoff = {}, reply, rows = [OTHER], recorded = true, steer = false, afterHandoff = false } = options;
   const { said = [call("one", "a()")], input = { code: "a()" }, thinking = 0 } = options;
   const seen = { calls: [], ops: [], events: [], prompts: [], toolRuns: 0 };
   const file = transcript(t, rows);
@@ -61,7 +61,7 @@ export async function runBatch(t, options) {
   let bridge;
   async function* claude(query) {
     const index = seen.calls.push(query.options);
-    const session_id = "old-native";
+    const session_id = afterHandoff && index > 1 ? "new-native" : "old-native";
     if (index > 1) {
       seen.prompts.push((await query.prompt[Symbol.asyncIterator]().next()).value.message.content);
     }
@@ -69,7 +69,15 @@ export async function runBatch(t, options) {
     yield { type: "system", subtype: "init", session_id };
     yield { type: "stream_event", session_id, event: { type: "message_start", message } };
     const done = { type: "result", subtype: "success", session_id, is_error: false, usage, result: "DONE" };
-    if (index === 1) {
+    if (afterHandoff && index === 1) {
+      message.content = [{ type: "tool_use", id: "handoff-tool", name: RUN, input: {} }];
+      yield { type: "assistant", session_id, uuid: "a-handoff", message };
+      yield { type: "user", session_id, message: { content: [{ type: "tool_result", tool_use_id: "handoff-tool", content: "action complete" }] } };
+      seen.toolRuns++;
+      assert.equal((await query.options.hooks.PostToolBatch[0].hooks[0]({ session_id })).continue, false);
+      return yield { ...done, stop_reason: "tool_use" };
+    }
+    if (index === (afterHandoff ? 2 : 1)) {
       message.content = [{ type: "tool_use", id: "one", name: RUN, input }];
       yield { type: "assistant", session_id, uuid: "a-one", message };
       const spent = { output_tokens: thinking + 9, output_tokens_details: { thinking_tokens: thinking } };
@@ -101,6 +109,7 @@ export async function runBatch(t, options) {
   const turn = await bridge.sendTurn({
     turn_id: "one-run",
     prompt: "Initial request",
+    system_prompt: options.systemPrompt,
     poll_quota: false,
     mcp_servers: server("base"),
     context_handoff: { endpoint: url, nonce: "private", catalog_id: "sdk", ...handoff },
@@ -111,8 +120,8 @@ export async function runBatch(t, options) {
   seen.results = events((e) => e.event === "stream_message" && e.data.type === "result");
   seen.warnings = events((e) => e.event === "warning").map((e) => e.data.code);
   seen.usages = events((e) => e.event === "window_usage");
-  assert.equal(seen.toolRuns, 1);
+  assert.equal(seen.toolRuns, afterHandoff ? 2 : 1);
   assert.equal(seen.results.length, 1);
-  assert.equal(events((e) => e.event === "window_handoff").length, 0);
+  assert.equal(events((e) => e.event === "window_handoff").length, afterHandoff ? 1 : 0);
   return seen;
 }

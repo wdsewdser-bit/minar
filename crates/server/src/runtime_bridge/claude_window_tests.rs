@@ -130,6 +130,11 @@ assert.equal(ledger.is_error,false,JSON.stringify(ledger));
   } else {
 assert.equal(round, 2);
 assert.equal(config.after_turn, true);
+// The current structured standing prefix is independent of the old opening prompt.
+assert.equal(typeof config.candidate_system_prompt, 'string');
+assert.match(config.candidate_system_prompt, /\[Layer 1:/);
+assert.match(config.candidate_system_prompt, /\[Layer 2:/);
+assert.doesNotMatch(config.candidate_system_prompt, /\[L3\.[123] /);
 const plan = await control('prepare_auto');
 assert.equal(plan.switch, true, JSON.stringify(plan));
 assert.equal(plan.old, native);
@@ -139,7 +144,7 @@ const previous_session_id = native;
 native = 'new-native';
 const first_sdk_request = { text_utf8_bytes: Buffer.byteLength(plan.prompt), image_count: 0,
   ignored: 'not persisted' };
-assert.equal((await control('commit', {native,token:plan.token,system_prompt:p.system_prompt,first_sdk_request})).committed, true);
+assert.equal((await control('commit', {native,token:plan.token,system_prompt:config.candidate_system_prompt,first_sdk_request})).committed, true);
 assert.equal((await control('commit', {native,token:plan.token,first_sdk_request: {text_utf8_bytes:0}})).committed, true);
 emit({type:'event',event:'window_handoff',data:{session_id:native,previous_session_id}});
 await control('observe', {native,request:'request-in-new-window',tokens:4000});

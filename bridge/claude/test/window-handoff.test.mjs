@@ -62,6 +62,41 @@ test("SDK window stops after a tool batch and continues one run in a fresh nativ
   );
 });
 
+test("new window replaces old tower with the host standing prefix and persists the exact new prefix", async () => {
+  const systemPrompt = "Standing rules\n\nOLD_TOWER";
+  const candidateSystemPrompt = "Standing rules";
+  const { calls, ops, candidatePrompts } = await exercise({ systemPrompt, candidateSystemPrompt });
+  assert.equal(calls[0].systemPrompt, systemPrompt);
+  assert.equal(calls[1].systemPrompt, candidateSystemPrompt);
+  assert.equal(ops.find((op) => op.op === "commit").system_prompt, candidateSystemPrompt);
+  assert.ok(candidatePrompts[0].length > 0);
+});
+
+test("a rejected new prefix never changes the old native window on fallback", async () => {
+  const systemPrompt = "Standing rules\n\nOLD_TOWER";
+  const candidateSystemPrompt = "Standing rules";
+  const { calls, summary } = await exercise({ systemPrompt, candidateSystemPrompt, rejectCommit: true });
+  assert.equal(calls[0].systemPrompt, systemPrompt);
+  assert.equal(calls[1].systemPrompt, candidateSystemPrompt);
+  assert.equal(calls[2].systemPrompt, systemPrompt);
+  assert.equal(summary.session_id, "old-native");
+});
+
+test("after A-to-B commits, a rejected B-to-C resumes B with B's prefix and no repeated tools", async () => {
+  const systemPrompt = "Standing rules\n\nOLD_TOWER";
+  const candidateSystemPrompt = "Standing rules";
+  const { calls, ops, summary, toolRuns } = await exercise({
+    systemPrompt, candidateSystemPrompt, secondCandidateFailure: true,
+  });
+  assert.deepEqual(calls.map((call) => call.systemPrompt), [
+    systemPrompt, candidateSystemPrompt, candidateSystemPrompt, candidateSystemPrompt,
+  ]);
+  assert.equal(calls[3].resume, "new-native");
+  assert.equal(summary.session_id, "new-native");
+  assert.equal(toolRuns, 2);
+  assert.equal(ops.filter((op) => op.op === "commit").length, 1);
+});
+
 test("a handoff stop behind a response cut off mid-stream still opens the new window", async () => {
   const { calls, ops, events, summary } = await exercise({ cutAtHandoff: true });
   assert.equal(calls.length, 2);

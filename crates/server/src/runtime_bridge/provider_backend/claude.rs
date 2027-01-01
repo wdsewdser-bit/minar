@@ -52,8 +52,14 @@ pub(super) async fn start(
     step.remember_parent(&request, interactive.then_some("claude_interactive_cli_unsupported"), Some(offered));
     let access = tools.access(&step, &claude, input_control.clone(), news.clone(), &cancel)?;
     let activity = access.0.tool_activity.clone();
+    // Capture the structured current rules before Course restores the old native
+    // window's byte-stable opening prompt. Only a fresh SDK candidate uses this.
+    let handoff_system = handoff_system_prompt(&request.system_layers);
     let course = Course::settle(&step, &claude, &mut request, unread, &tools.workspace).await?;
-    let options = turn_options(&step, &claude, &request, &tools, access, &course).await?;
+    let mut options = turn_options(&step, &claude, &request, &tools, access, &course).await?;
+    if let (Some(handoff), Some(system)) = (options.context_handoff.as_mut(), handoff_system) {
+        handoff.0["candidate_system_prompt"] = json!(system);
+    }
 
     step.begin_inputs(dispatch.as_deref())?;
     let events = claude
@@ -372,6 +378,45 @@ fn prepare_rewind(
     claude.validate_transcript_rewind(native, workspace, &anchor).map_err(|error| error.to_string())?;
     let added = spec.active_messages.iter().filter(|m| m.role == Role::System || m.seq > cut);
     Ok((anchor, added.map(message_text).collect::<Vec<_>>().join("\n")))
+}
+
+/// The server's handoff packet already carries the newly assembled tower,
+/// ledger, and history lookup. Only remove the host-assembled L3 slot, never
+/// parse a flattened/inherited prompt or discard additional standing layers.
+fn handoff_system_prompt(layers: &[String]) -> Option<String> {
+    if !layers.first()?.starts_with("[Layer 1: ") || !layers.get(1)?.starts_with("[Layer 2: ") {
+        return None;
+    }
+    let mut standing = layers.to_vec();
+    if standing.get(2).is_some_and(|layer| harness_context::skeletal_tower::is_tower(layer)) {
+        standing.remove(2);
+    }
+    Some(standing.join("\n\n"))
+}
+
+#[cfg(test)]
+mod handoff_system_tests {
+    use super::handoff_system_prompt;
+
+    #[test]
+    fn fresh_candidate_replaces_only_structured_tower() {
+        let layers = [
+            "[Layer 1: rules]\nkeep",
+            "[Layer 2: project]\n[L3.1 example inside project instructions]",
+            "[L3.1 old tower]\nOLD_HISTORY",
+            "Extra standing rules",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            handoff_system_prompt(&layers).unwrap(),
+            [&layers[0], &layers[1], &layers[3]].map(String::as_str).join("\n\n")
+        );
+        assert!(handoff_system_prompt(&[layers.join("\n\n")]).is_none());
+        assert_eq!(
+            handoff_system_prompt(&[layers[0].clone(), layers[1].clone(), layers[3].clone()]).unwrap(),
+            [&layers[0], &layers[1], &layers[3]].map(String::as_str).join("\n\n")
+        );
+    }
 }
 
 /// A window that was handed over keeps the system prompt it was opened with, whatever Harness would write now.

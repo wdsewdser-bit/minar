@@ -61,6 +61,27 @@ async function run(t, { draws = true, reply = true, ...turn } = {}) {
   return seen;
 }
 
+test("program picture rewrite after handoff resumes the new native session with the new prefix", async (t) => {
+  const systemPrompt = "Standing rules\n\nOLD_TOWER";
+  const candidateSystemPrompt = "Standing rules";
+  const seen = await runBatch(t, {
+    afterHandoff: true,
+    systemPrompt,
+    handoff: { draw_programs: true, candidate_system_prompt: candidateSystemPrompt },
+    reply: ({ op, native }) => {
+      if (op === "prepare" && native === "old-native")
+        return { switch: true, old: native, token: "switch", limit_tokens: 10000, prompt: "Fresh handoff" };
+      if (op === "commit") return { committed: true };
+      if (op === "draw_programs") return { programs: [{ id: "one", blocks: [label, pixel] }], note: NOTE, rules: "Rules" };
+      return { switch: false };
+    },
+  });
+  assert.deepEqual(seen.calls.map((call) => call.systemPrompt), [systemPrompt, candidateSystemPrompt, candidateSystemPrompt]);
+  assert.equal(seen.calls[2].resume, "new-native");
+  assert.equal(seen.toolRuns, 2);
+  assert.ok(seen.text.includes(NOTE));
+});
+
 test("the turn stops at the batch and the same conversation goes on with the pictures", async (t) => {
   const seen = await run(t);
   assert.deepEqual(seen.drew[0].programs, [{ id: "one", code: "a()" }]);

@@ -71,6 +71,12 @@ export class WindowedTurn {
         addToSplit(this.#usage, control.candidateUsage);
         this.#session.emit("window_usage", { usage: control.candidateUsage, rejected_candidate: true });
       }
+      // After the durable ACK, subsequent segments (including rollback from a
+      // later failed candidate and program-picture resumes) must use this
+      // window's actual opening prefix, not the run's original one.
+      if (control.candidate && control.committed) {
+        this.#p = { ...this.#p, systemPrompt: this.#next.systemPrompt };
+      }
       if (!this.#active()) {
         if (control.programs) await this.#window.call("drop_programs").catch(() => {});
         return;
@@ -119,6 +125,9 @@ export class WindowedTurn {
       mcpServers: this.#window.servers,
       sessionId: null,
       resumeSessionAt: null,
+      // The host provides a fresh structured standing prefix. Old hosts or
+      // inherited, unclassified prompts keep their existing behavior.
+      systemPrompt: this.#p.contextHandoff.candidate_system_prompt ?? this.#p.systemPrompt,
       prompt,
       streamingInput: true,
     };
@@ -380,8 +389,12 @@ class WindowControl {
     // Before any tool of the new window runs: its next batch may already offer the next updates.
     await confirmTeamOffer?.();
     const turn = this.#session.activeTurn;
+    this.#session.systemPrompt = this.#systemPrompt;
     turn?.beginNativeWindow();
-    if (turn) turn.windowTransition = false;
+    if (turn) {
+      turn.systemFingerprint = JSON.stringify(this.#systemPrompt);
+      turn.windowTransition = false;
+    }
     this.#session.emit("window_handoff", { session_id: sample.native, previous_session_id: this.#plan.old });
     return true;
   }
