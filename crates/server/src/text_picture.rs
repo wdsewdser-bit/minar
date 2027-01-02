@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 use harness_types::features::PictureStyle;
 use regex::Regex;
 
+mod astra;
 pub(crate) mod handoff;
 pub(crate) mod request;
 mod starts;
@@ -162,6 +163,9 @@ impl Billing {
 pub(crate) struct Reader {
     billing: Billing,
     style: PictureStyle,
+    // 参与图片缓存键。换窗数据保持原格式，加载时也不继承试验开关。
+    #[serde(skip)]
+    single_page: bool,
 }
 
 impl Reader {
@@ -171,7 +175,15 @@ impl Reader {
     pub fn new(model: &str, chosen: Option<PictureStyle>) -> Self {
         let billing = Billing::of(model);
         let usual = if billing == Billing::Gpt { PictureStyle::Roomy } else { PictureStyle::Standard };
-        Self { billing, style: chosen.unwrap_or(usual) }
+        Self { billing, style: chosen.unwrap_or(usual), single_page: false }
+    }
+
+    pub(crate) fn for_tools(model: &str, wire: &str, chosen: Option<PictureStyle>, enabled: bool) -> Self {
+        let single_page = enabled
+            && chosen.is_none()
+            && model.eq_ignore_ascii_case("gpt-6.3-astra")
+            && model.eq_ignore_ascii_case(wire);
+        Self { single_page, ..Self::new(model, chosen) }
     }
 }
 
@@ -244,7 +256,7 @@ impl Drawn {
 
 /// `None`: the text is short or a table of numbers, or as pictures it would not cost much less.
 pub(crate) fn draw(text: &str, reader: Reader) -> Option<Drawn> {
-    draw_from(MIN_TOKENS, text, reader)
+    draw_from(MIN_TOKENS, text, Reader { single_page: false, ..reader })
 }
 
 fn draw_from(min_tokens: f64, text: &str, reader: Reader) -> Option<Drawn> {
@@ -258,9 +270,15 @@ fn draw_from(min_tokens: f64, text: &str, reader: Reader) -> Option<Drawn> {
     let mut pieces = Pieces::default();
     let lines: Vec<_> = text.lines().map(|line| Line::from(line.trim_end())).collect();
     let starts = starts::of(&lines, strip.layout);
+    let trial = reader.single_page && astra::source(text, &lines);
+    let mut spans = Vec::new();
     for (i, (line, &start)) in lines.iter().zip(&starts).enumerate() {
         let is_end_clear = line.label.is_some() && lines.get(i + 1).is_none_or(|next| next.label.is_some());
+        let first = strip.marks.len();
         strip.line(line, start, is_end_clear, &mut pieces);
+        if trial {
+            spans.push(first..strip.marks.len() - usize::from(!is_end_clear));
+        }
     }
     let rules = rules(text, &lines, &starts, &pieces);
     let mut drawn = Drawn { rules, pieces: pieces.list(), pages: Vec::new(), is_short };
@@ -276,7 +294,13 @@ fn draw_from(min_tokens: f64, text: &str, reader: Reader) -> Option<Drawn> {
     if price(&pages) + beside > cost * billing.max_share() {
         return None;
     }
-    drawn.pages = pages.iter().map(|page| png(page.width, &strip.pixels(page))).collect();
+    if trial {
+        if let Some(page) = astra::trial(&lines, &spans, &pages, &drawn.pieces, strip.layout) {
+            drawn.pages.push(page);
+            return Some(drawn);
+        }
+    }
+    drawn.pages = pages.iter().map(|page| png(page.width, &strip.pixels(page), palette())).collect();
     Some(drawn)
 }
 
@@ -495,11 +519,12 @@ struct Page {
 struct Strip {
     marks: Vec<Mark>,
     layout: Layout,
+    compact_letters: bool,
 }
 
 impl Strip {
     fn new(layout: Layout) -> Self {
-        Self { marks: Vec::new(), layout }
+        Self { marks: Vec::new(), layout, compact_letters: false }
     }
 
     /// `is_end_clear`: this line and the next one have a number in a box, or it is the last one. So it needs no mark at
@@ -615,7 +640,9 @@ impl Strip {
             BLACK => &[self.layout.letters, Face::Narrow, Face::Regular],
             _ => &[Face::Regular],
         };
-        let condensed = Some(Face::Condensed).filter(|&face| face == self.layout.letters);
+        let condensed = Some(Face::Condensed).filter(|&face| {
+            face == self.layout.letters || self.compact_letters && ink == BLACK && c.is_ascii_alphabetic()
+        });
         let place = condensed.iter().chain(faces).find_map(|&face| GLYPHS.places.get(&(c, face)));
         let bits = place.map_or(&[][..], |place| &GLYPHS.bits[place.clone()]);
         self.push(bits, ink, if bits.is_empty() { CELL } else { bits.len() * 4 / GLYPH_HEIGHT });
@@ -747,7 +774,7 @@ static GLYPHS: LazyLock<Glyphs> = LazyLock::new(|| {
     Glyphs { bits, places }
 });
 
-fn png(width: usize, pixels: &[u8]) -> Vec<u8> {
+fn png(width: usize, pixels: &[u8], colors: Vec<u8>) -> Vec<u8> {
     let height = pixels.len() / width;
     let mut lines = Vec::with_capacity(height * (width + 1));
     for line in pixels.chunks(width) {
@@ -764,7 +791,7 @@ fn png(width: usize, pixels: &[u8]) -> Vec<u8> {
     // 8 bits for each pixel, which is an index into the palette.
     header.extend([8, 3, 0, 0, 0]);
     let mut file = b"\x89PNG\r\n\x1a\n".to_vec();
-    for (name, data) in [(b"IHDR", &header), (b"PLTE", &palette()), (b"IDAT", &packed), (b"IEND", &Vec::new())] {
+    for (name, data) in [(b"IHDR", &header), (b"PLTE", &colors), (b"IDAT", &packed), (b"IEND", &Vec::new())] {
         file.extend((data.len() as u32).to_be_bytes());
         let mut sum = flate2::Crc::new();
         for part in [&name[..], data] {
