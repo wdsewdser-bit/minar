@@ -325,6 +325,7 @@ async fn responses_early_eof_retries_one_wire_request_without_replaying_output_o
         ("partial tool", vec![format!("{created}{tool}")], ThinkingLevel::Max, 1, false),
         ("explicit rejection", vec![format!("{created}{rejected}")], ThinkingLevel::Max, 1, false),
         ("persistent", vec![created.clone()], ThinkingLevel::Persistent, 1, false),
+        ("persistent rejection", vec![format!("{created}{rejected}")], ThinkingLevel::Persistent, 1, false),
     ] {
         let transport = FakeTransport::new(bodies.into_iter().map(|s| answer([s])));
         let provider = ResponsesProvider::with_transport(
@@ -362,4 +363,27 @@ async fn responses_early_eof_retries_one_wire_request_without_replaying_output_o
             );
         }
     }
+}
+
+#[test]
+fn blocked_error_keeps_safe_correlation_metadata_but_never_becomes_retryable() {
+    let mut decoder = ResponsesStreamDecoder::new("fixture".into());
+    let mut feed = |value: Value| {
+        decoder.on_sse_event(SseEvent { event: None, data: value.to_string(), id: None, retry_ms: None })
+    };
+    feed(json!({"type":"response.created","response":{"id":"resp_abc123","status":"in_progress","output":[]}}))
+        .unwrap();
+    let err =
+        feed(json!({"type":"error","sequence_number":7,"code":"invalid_request_error","message":"Request blocked.",
+        "request_id":"req_abc123","param":"sensitive example","input":"private prompt"}))
+        .unwrap_err();
+    assert!(matches!(err, ProviderError::Protocol { ref message } if
+        message.contains("response_id=resp_abc123") && message.contains("request_id=req_abc123")
+        && message.contains("sequence=7") && message.contains("frames=2") && message.contains("invalid_request_error")
+        && !message.contains("private prompt") && !message.contains("sensitive example")));
+    let err = feed(json!({"type":"response.failed","response":{"id":"resp_encrypted_content","error":{
+        "code":"server_error","message":"Request blocked.","request_id":"req_secret\nprivate"}}}))
+    .unwrap_err();
+    assert!(matches!(err, ProviderError::Protocol { ref message } if
+        !message.contains("encrypted_content") && !message.contains("private")));
 }

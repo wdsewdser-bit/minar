@@ -381,7 +381,9 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                 }
             }
             "response.output_item.done" => self.finish_item(&val, &mut out),
-            "response.failed" | "error" => return Err(reported_error(&val)),
+            "response.failed" | "error" => {
+                return Err(reported_error(&val, kind, self.observed_id.as_deref(), self.frames))
+            }
             _ => {}
         }
         Ok(out)
@@ -417,7 +419,7 @@ fn item_key(id: &Value, event: &Value) -> String {
 }
 
 /// `response.failed` has the error in `response.error`; the `error` event has its fields at the top or in `error`.
-fn reported_error(event: &Value) -> ProviderError {
+fn reported_error(event: &Value, event_kind: &str, observed_id: Option<&str>, frames: u64) -> ProviderError {
     let nested = [&event["response"]["error"], &event["error"]];
     let field = |name: &str| {
         let mut places = nested.into_iter().chain([event]);
@@ -425,6 +427,34 @@ fn reported_error(event: &Value) -> ProviderError {
     };
     let kind = nested.iter().find_map(|error| error["type"].as_str());
     let message = field("message").unwrap_or("Responses stream error");
+    // An explicit block is not a transient transport failure. Preserve only bounded
+    // correlation metadata (never the failed request, tool arguments, or response body).
+    if message.trim().trim_end_matches('.').eq_ignore_ascii_case("Request blocked") {
+        let safe_id = |id: &str, prefix: &str| {
+            id.len() <= 128
+                && id.strip_prefix(prefix).is_some_and(|suffix| {
+                    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+        };
+        let mut details = format!("event={event_kind}, frames={frames}");
+        if let Some(seq) = event["sequence_number"].as_u64() {
+            details.push_str(&format!(", sequence={seq}"));
+        }
+        if let Some(id) = event["response"]["id"].as_str().or(observed_id).filter(|id| safe_id(id, "resp_")) {
+            details.push_str(&format!(", response_id={id}"));
+        }
+        if let Some(id) = field("request_id").filter(|id| safe_id(id, "req_")) {
+            details.push_str(&format!(", request_id={id}"));
+        }
+        let label = if field("code") == Some("invalid_request_error") || kind == Some("invalid_request_error") {
+            " (invalid_request_error)"
+        } else {
+            ""
+        };
+        return ProviderError::Protocol {
+            message: format!("Request blocked.{label} [{details}; not automatically retried]"),
+        };
+    }
     let message = labelled_error_message(message, field("code").or(kind));
     classify_inband_error(&json!({ "code": field("code"), "type": kind }), message)
 }
